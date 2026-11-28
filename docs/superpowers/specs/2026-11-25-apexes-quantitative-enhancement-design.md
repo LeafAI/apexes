@@ -183,3 +183,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Registered account-equity dispatch](2026-11-29-apexes-registered-equity-dispatch-design.md) samples local ledger equity at the existing immediate and event-time observation points, deduplicates shared handles and leaves the separate execution policy and startup restrictions unchanged.
 
 [Causal equity observations](2026-11-29-apexes-causal-equity-observations-design.md) retain actual local ledger inputs and applied-fill prefix at the equity dispatch point, qualify canonical arithmetic and independent equality, and preserve explicit valuation/provenance and startup restrictions.
+
+[Independent causal equity replay](2026-11-29-apexes-independent-equity-replay-design.md) reconstructs actual equity sample inputs from an isolated Spot ledger and causal marks after full offline transition qualification, without exchange valuation provenance or startup authority.

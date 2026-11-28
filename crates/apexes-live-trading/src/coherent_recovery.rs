@@ -1011,6 +1011,50 @@ impl CoherentRecoverySelection {
         )?)
     }
 
+    /// Stronger read-only historical qualification: require exact
+    /// independently replayed local equity samples in addition to the
+    /// complete offline transition. No live authority is returned.
+    pub async fn inspect_independent_equity_replay<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::TransitionEvidence<'_>,
+    ) -> Result<(), CoherentInspectionError> {
+        self.inspect_offline_transition(store, ems_postgres_url, strategies, evidence)
+            .await?;
+        let snapshot = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        let fills = snapshot
+            .fills
+            .into_iter()
+            .map(Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        let capture = apexes_backtest::observation_receipt::CapturedObservations::decode_durable(
+            &snapshot
+                .capture
+                .ok_or(crate::ObservationEvidenceError::Encoding)?,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(crate::ObservationEvidenceError::History)?;
+        crate::recovery_ledger_application::compare_replayed_equity(
+            &capture,
+            evidence.instruments,
+            evidence.opening,
+            evidence.allocation,
+            &fills,
+        )?;
+        Ok(())
+    }
+
     /// Compare independently retained conversion-only scope to the exact
     /// selected journal and capture. Never filters a recovery allowlist
     /// or establishes ownership, market provenance, or startup authority.
