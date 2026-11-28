@@ -166,13 +166,25 @@ async fn run_startup(
     startup: StrategyStartup<Probe>,
     manager: OrderManager,
 ) -> Result<apexes_live_trading::LiveTradingReport, ApexesError> {
+    let observed = match &startup {
+        StrategyStartup::Legacy(probe) => probe.observed.clone(),
+        StrategyStartup::Restore { candidate, .. } => candidate.observed.clone(),
+    };
     let (stop, receiver) = oneshot::channel();
+    // Stop only after the expected fresh callback is actually reached.
+    // A fixed delay races restored startup on contended CI runners.
+    // Refused startups return independently; the driver is then aborted.
     let driver = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let _ = stop.send(());
+        loop {
+            if !observed.lock().unwrap().is_empty() {
+                let _ = stop.send(());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     });
     let result = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         run_live_trading_with_startup(
             config,
             registry,
@@ -182,10 +194,9 @@ async fn run_startup(
             receiver,
         ),
     )
-    .await
-    .unwrap();
+    .await;
     driver.abort();
-    result
+    result.expect("startup fixture must finish within its bounded deadline")
 }
 
 fn restore_startup(selection: RecoverySelection, candidate: Probe) -> StrategyStartup<Probe> {
