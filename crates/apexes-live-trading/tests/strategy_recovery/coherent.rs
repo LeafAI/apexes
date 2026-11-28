@@ -2888,7 +2888,7 @@ fn risk_pair_checker(seed: bool, previous_events: usize) -> Arc<apexes_risk::Com
         jump_threshold_pct: dec!(0.05),
         sensitivity: dec!(1),
         price_source: PriceSource::Trade,
-        account_equity_volatility_threshold: None,
+        account_equity_volatility_threshold: Some(dec!(1)),
         include_spot: true,
     })
     .split();
@@ -2922,6 +2922,12 @@ fn risk_pair_checker(seed: bool, previous_events: usize) -> Arc<apexes_risk::Com
                 .on_fill(&fill, &HashMap::new(), &HashMap::new())
                 .is_err()
         );
+        for equity in [dec!(90000), dec!(95000)]
+            .into_iter()
+            .chain(std::iter::repeat_n(dec!(100000), previous_events))
+        {
+            let _ = checker.on_equity_update(equity);
+        }
         let mut event = sample_events().pop().unwrap();
         for price in [dec!(90), dec!(95)]
             .into_iter()
@@ -3214,7 +3220,8 @@ async fn exercise_receipt_bound_successor(mode: RiskPairMode) {
         let prior_opening = prior_opening.registered_risk.as_ref().unwrap();
         assert!(
             matches!(&prior_opening.pre_trade[2], RegisteredRiskState::MarketCondition(s)
-            if s.symbols[0].last_price == dec!(95) && s.symbols[0].volatility.sample_count() == 2)
+            if s.symbols[0].last_price == dec!(95) && s.symbols[0].volatility.sample_count() == 2
+                && s.equity_volatility.as_ref().is_some_and(|w| w.sample_count() == 2 && w.last() == Some(dec!(95000))))
         );
         let retained = closing.registered_risk.as_ref().unwrap();
         assert!(
@@ -3234,7 +3241,9 @@ async fn exercise_receipt_bound_successor(mode: RiskPairMode) {
         assert_ne!(prior_opening.pre_trade[2], retained.pre_trade[2]);
         assert!(
             matches!(&retained.pre_trade[2], RegisteredRiskState::MarketCondition(s)
-            if s.symbols[0].last_price == dec!(100))
+            if s.symbols[0].last_price == dec!(100)
+                && s.equity_volatility.as_ref().is_some_and(|w| w.sample_count() == 3 && w.last() == Some(dec!(100000)))
+                && s.account_wide_reduce_fraction.is_some())
         );
         let next_closing = b
             .selection
@@ -3251,7 +3260,8 @@ async fn exercise_receipt_bound_successor(mode: RiskPairMode) {
             assert!(
                 matches!(&next_closing.registered_risk.as_ref().unwrap().pre_trade[2],
                 RegisteredRiskState::MarketCondition(s)
-                if s.symbols.len() == 1 && s.symbols[0].volatility.sample_count() == 1)
+                if s.symbols.len() == 1 && s.symbols[0].volatility.sample_count() == 1
+                    && s.equity_volatility.as_ref().is_some_and(|w| w.sample_count() == 1 && w.last() == Some(dec!(100000))))
             );
         }
         let opening = independent.registered_risk.as_ref().unwrap();

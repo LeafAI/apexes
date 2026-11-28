@@ -179,3 +179,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Nontrivial registered risk-state successor coverage](2026-11-29-apexes-nontrivial-risk-successor-design.md) qualifies matching nonzero historical risk state and refuses a pristine reset through actual handoffs and independent transition qualification, without production risk restoration or startup authority.
 
 [Registered market-condition event dispatch](2026-11-29-apexes-registered-market-dispatch-design.md) advances actual registered market state before strategy evaluation, deduplicates shared event adapters by actual handle identity and preserves the existing separate de-risking policy and startup restrictions.
+
+[Registered account-equity dispatch](2026-11-29-apexes-registered-equity-dispatch-design.md) samples local ledger equity at the existing immediate and event-time observation points, deduplicates shared handles and leaves the separate execution policy and startup restrictions unchanged.
