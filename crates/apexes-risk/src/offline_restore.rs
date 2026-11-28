@@ -150,6 +150,123 @@ impl crate::MarketConditionSnapshot {
     }
 }
 
+// Conservative bounds for the ordinary indicator and reduction-fraction
+// arithmetic. Existing snapshot validation bounds all retained windows.
+fn replay_value(value: rust_decimal::Decimal) -> bool {
+    use rust_decimal::Decimal;
+    value >= Decimal::new(1, 6) && value <= Decimal::from(1_000_000_000_000_u64)
+}
+
+fn replay_market_config(state: &crate::MarketConditionSnapshot) -> Result<(), E> {
+    use rust_decimal::Decimal;
+    let c = &state.config;
+    if !replay_value(c.volatility_threshold)
+        || !replay_value(c.jump_threshold_pct)
+        || c.account_equity_volatility_threshold
+            .is_some_and(|v| !replay_value(v))
+        || c.sensitivity > Decimal::from(1_000_000)
+        || state.symbols.iter().any(|s| !replay_value(s.last_price))
+    {
+        return Err(E::Invalid);
+    }
+    Ok(())
+}
+
+fn validate_replay_inputs(
+    events: &[(&apexes_core::MarketEvent, rust_decimal::Decimal)],
+) -> Result<(), E> {
+    use apexes_core::MarketEvent;
+    if events.is_empty()
+        || events.len() > 8192
+        || events.iter().any(|(event, equity)| {
+            !replay_value(*equity)
+                || match event {
+                    MarketEvent::Trade(t) => !replay_value(t.price),
+                    MarketEvent::MarkPrice(m) => !replay_value(m.mark_price),
+                    _ => false,
+                }
+        })
+    {
+        return Err(E::Invalid);
+    }
+    Ok(())
+}
+
+fn market_slots(
+    snapshot: &RegisteredRiskSnapshot,
+) -> impl Iterator<Item = &crate::MarketConditionSnapshot> {
+    snapshot
+        .pre_trade
+        .iter()
+        .chain(snapshot.market_condition.as_deref().unwrap_or_default())
+        .filter_map(|s| match s {
+            RegisteredRiskState::MarketCondition(m) => Some(m),
+            _ => None,
+        })
+}
+
+impl RegisteredRiskSnapshot {
+    /// Replay market and equity callbacks on private built-ins only.
+    /// Other risk slots are configuration-qualified, not progression-
+    /// qualified. No reconstructed checker escapes this inspection.
+    pub fn qualify_market_replay(
+        &self,
+        closing: &Self,
+        pristine: &Self,
+        events: &[(&apexes_core::MarketEvent, rust_decimal::Decimal)],
+    ) -> Result<(), E> {
+        self.qualify_offline_candidate(pristine)?;
+        closing.qualify_offline_candidate(pristine)?;
+        validate_replay_inputs(events)?;
+        for state in market_slots(self) {
+            replay_market_config(state)?;
+        }
+        let reconstructed = reconstruct(self)?;
+        if reconstructed.inspect_registered_state()? != *self {
+            return Err(E::Mismatch);
+        }
+        for (event, equity) in events {
+            let _ = reconstructed.on_market_event(event);
+            let _ = reconstructed.on_equity_update(*equity);
+        }
+        let actual = reconstructed.inspect_registered_state()?;
+        if !market_slots(&actual).eq(market_slots(closing)) {
+            return Err(E::Mismatch);
+        }
+        Ok(())
+    }
+}
+
+impl crate::MarketConditionSnapshot {
+    /// Independently replay the separate loop-local monitor without
+    /// returning an executable monitor or granting de-risking authority.
+    pub fn qualify_market_replay(
+        &self,
+        closing: &Self,
+        pristine: &Self,
+        events: &[(&apexes_core::MarketEvent, rust_decimal::Decimal)],
+    ) -> Result<(), E> {
+        use crate::MarketConditionEventMonitor;
+        self.qualify_offline_candidate(pristine)?;
+        closing.qualify_offline_candidate(pristine)?;
+        validate_replay_inputs(events)?;
+        replay_market_config(self)?;
+        let (_, mut event_monitor, read) =
+            MarketConditionMonitor::reconstruct_offline(self)?.split();
+        if read.inspect_checkpoint()? != *self {
+            return Err(E::Mismatch);
+        }
+        for (event, equity) in events {
+            let _ = event_monitor.on_market_event(event);
+            let _ = read.on_equity_update(*equity);
+        }
+        if read.inspect_checkpoint()? != *closing {
+            return Err(E::Mismatch);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +379,92 @@ mod tests {
         } else {
             panic!("market role missing");
         }
+    }
+    #[test]
+    fn market_replay_preserves_shared_aliases_and_rejects_wrong_closing_state() {
+        use crate::MarketConditionEventMonitor;
+        let config = MarketConditionConfig {
+            volatility_window: 3,
+            volatility_threshold: dec!(1),
+            jump_threshold_pct: dec!(0.05),
+            sensitivity: dec!(1),
+            price_source: PriceSource::Trade,
+            account_equity_volatility_threshold: Some(dec!(1)),
+            include_spot: true,
+        };
+        let (pre, event, _) = MarketConditionMonitor::new(config.clone()).split();
+        let duplicate = MarketConditionEventAdapter(event.0.clone());
+        let (other_pre, other_event, _) = MarketConditionMonitor::new(config.clone()).split();
+        let checker = CompositeRiskChecker::new()
+            .with_pre_trade_check(Box::new(pre))
+            .with_pre_trade_check(Box::new(other_pre))
+            .with_market_condition_monitor(Box::new(event))
+            .with_market_condition_monitor(Box::new(duplicate))
+            .with_market_condition_monitor(Box::new(other_event));
+        let (_, mut local_event, local_read) = MarketConditionMonitor::new(config).split();
+        let pristine = checker.inspect_registered_state().unwrap();
+        let local_pristine = local_read.inspect_checkpoint().unwrap();
+        let events = [dec!(90), dec!(95), dec!(100), dec!(125)].map(|price| {
+            MarketEvent::Trade(TradeEvent {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                price,
+                quantity: dec!(1),
+                side: None,
+                trade_id: None,
+                timestamp: Utc::now(),
+            })
+        });
+        for event in &events[..2] {
+            let _ = checker.on_market_event(event);
+            let _ = checker.on_equity_update(dec!(90000));
+            let _ = local_event.on_market_event(event);
+            let _ = local_read.on_equity_update(dec!(90000));
+        }
+        let opening = checker.inspect_registered_state().unwrap();
+        let local_opening = local_read.inspect_checkpoint().unwrap();
+        let inputs = [(&events[2], dec!(95000)), (&events[3], dec!(100000))];
+        for (event, equity) in inputs {
+            let _ = checker.on_market_event(event);
+            let _ = checker.on_equity_update(equity);
+            let _ = local_event.on_market_event(event);
+            let _ = local_read.on_equity_update(equity);
+        }
+        let closing = checker.inspect_registered_state().unwrap();
+        let local_closing = local_read.inspect_checkpoint().unwrap();
+        assert_ne!(opening, closing);
+        opening
+            .qualify_market_replay(&closing, &pristine, &inputs)
+            .unwrap();
+        local_opening
+            .qualify_market_replay(&local_closing, &local_pristine, &inputs)
+            .unwrap();
+        assert_eq!(checker.inspect_registered_state().unwrap(), closing);
+        assert_eq!(local_read.inspect_checkpoint().unwrap(), local_closing);
+        let reversed = [inputs[1], inputs[0]];
+        assert_eq!(
+            opening.qualify_market_replay(&closing, &pristine, &reversed),
+            Err(E::Mismatch)
+        );
+        assert_eq!(
+            local_opening.qualify_market_replay(&local_closing, &local_pristine, &reversed),
+            Err(E::Mismatch)
+        );
+        assert_eq!(
+            opening.qualify_market_replay(&opening, &pristine, &inputs),
+            Err(E::Mismatch)
+        );
+        assert_eq!(
+            pristine.qualify_market_replay(&closing, &pristine, &inputs),
+            Err(E::Mismatch)
+        );
+        assert_eq!(
+            local_opening.qualify_market_replay(
+                &local_closing,
+                &local_pristine,
+                &[(&events[2], dec!(0))]
+            ),
+            Err(E::Invalid)
+        );
     }
 }

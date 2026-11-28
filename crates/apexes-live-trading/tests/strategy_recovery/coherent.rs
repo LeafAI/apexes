@@ -3224,6 +3224,41 @@ async fn exercise_receipt_bound_successor(mode: RiskPairMode) {
             .is_err()
     );
     if mode != RiskPairMode::Absent {
+        for (run, store, url, evidence) in [
+            (&a, &mut first_store, first.url.as_str(), &ae),
+            (&b, &mut second_store, second.url.as_str(), &be),
+        ] {
+            run.selection
+                .inspect_independent_market_replay(
+                    store,
+                    url,
+                    (Probe::new(0), Probe::new(0)),
+                    evidence,
+                    live::OpeningRiskReceiptSelection {
+                        receipt: &run.opening_risk_receipt,
+                        sha256: &run.opening_risk_digest,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            b.selection
+                .inspect_independent_market_replay(
+                    &mut second_store,
+                    &second.url,
+                    (Probe::new(0), Probe::new(0)),
+                    &be,
+                    live::OpeningRiskReceiptSelection {
+                        receipt: &a.opening_risk_receipt,
+                        sha256: &a.opening_risk_digest,
+                    },
+                )
+                .await
+                .is_err()
+        );
+    }
+    if mode != RiskPairMode::Absent {
         use apexes_risk::RegisteredRiskState;
         let closing = a
             .selection
