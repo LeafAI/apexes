@@ -800,7 +800,14 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 // trading defaults to monitor-only, gated on its own
                 // `auto_derisk_live` flag).
                 if arrivals.is_none() && (risk_checker.is_some() || market_condition_monitor.is_some()) {
-                    let equity = ledger.equity(&mark_prices).unwrap_or(Decimal::ZERO);
+                    let valuation = ledger.equity(&mark_prices).ok();
+                    let equity = valuation.unwrap_or(Decimal::ZERO);
+                    if let Some(capture) = &mut observation_capture {
+                        capture.record_equity(all_fills.len(), current_funding_boundary, ledger.balances(), &mark_prices, valuation)
+                            .map_err(|error| ApexesError::InvalidBacktestConfig {
+                                reason: format!("equity observation capture refused: {error}"),
+                            })?;
+                    }
                     if let Some(checker) = &risk_checker
                         && let Err(violations) = checker.on_equity_update(equity)
                     {
@@ -1908,7 +1915,7 @@ fn record_fill_in_split_trackers(
 
 /// Returns the most recent Binance-aligned 8-hour UTC boundary
 /// (00:00/08:00/16:00) at or before `timestamp`.
-fn last_funding_boundary(
+pub(crate) fn last_funding_boundary(
     timestamp: chrono::DateTime<chrono::Utc>,
 ) -> chrono::DateTime<chrono::Utc> {
     use chrono::Timelike;

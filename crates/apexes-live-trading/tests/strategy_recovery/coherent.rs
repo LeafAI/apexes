@@ -247,6 +247,25 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
     .unwrap()
     .unwrap();
     let (id, evidence) = driver.await.unwrap();
+    // The supplemental fill arrives after the only market sample.
+    let samples = captured.equity_observations.as_ref().unwrap();
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].applied_fills, 0);
+    assert_eq!(samples[0].observation, 1);
+    assert_eq!(samples[0].valuation, Some(dec!(100000)));
+    assert_eq!(samples[0].funding_boundary, cursor().observed_at);
+    assert_eq!(
+        samples[0].inputs,
+        vec![apexes_backtest::observation_receipt::EquityBalanceInput {
+            asset: "USDT".into(),
+            balance: dec!(100000),
+            mark: None,
+        }]
+    );
+    captured.qualify_equity_observations(samples).unwrap();
+    let mut wrong = samples.clone();
+    wrong[0].applied_fills = 1;
+    assert!(captured.qualify_equity_observations(&wrong).is_err());
     assert_eq!(report.trades.len(), 1);
     assert_eq!(report.trades[0].order_id, id);
     assert!(!health.is_engaged(), "{:?}", health.reason());
