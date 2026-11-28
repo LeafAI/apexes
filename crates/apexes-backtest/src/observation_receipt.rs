@@ -190,6 +190,59 @@ pub struct FillObservationPrefix {
     pub observations: usize,
 }
 
+/// Exact local valuation inputs used by the existing ledger equity
+/// calculation. A missing mark means the ledger used its unit-price
+/// fallback, not an independently sourced asset valuation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EquityBalanceInput {
+    pub asset: String,
+    pub balance: rust_decimal::Decimal,
+    pub mark: Option<rust_decimal::Decimal>,
+}
+
+/// Actual immediate-mode equity sample after funding and before de-risking.
+/// Fill count is the successful application prefix at this exact point,
+/// including earlier supplemental fills. No exchange provenance is implied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EquityObservation {
+    pub observation: usize,
+    pub applied_fills: usize,
+    pub funding_boundary: chrono::DateTime<chrono::Utc>,
+    pub inputs: Vec<EquityBalanceInput>,
+    /// None distinguishes an unavailable valuation from valid zero.
+    pub valuation: Option<rust_decimal::Decimal>,
+    pub dispatched: rust_decimal::Decimal,
+}
+
+impl EquityObservation {
+    fn validate(&self) -> Result<(), ObservationError> {
+        use rust_decimal::Decimal;
+        if self.inputs.len() > 128
+            || !self.inputs.windows(2).all(|w| w[0].asset < w[1].asset)
+            || self.inputs.iter().any(|i| {
+                i.asset.is_empty()
+                    || i.asset.len() > 128
+                    || i.asset.chars().any(char::is_control)
+                    || i.balance.is_zero()
+            })
+            || self.dispatched != self.valuation.unwrap_or(Decimal::ZERO)
+        {
+            return Err(ObservationError::Mismatch);
+        }
+        let computed = self.inputs.iter().try_fold(Decimal::ZERO, |sum, row| {
+            sum.checked_add(row.balance.checked_mul(row.mark.unwrap_or(Decimal::ONE))?)
+        });
+        // Unavailable results remain explicitly unqualified; a present
+        // result must match the exact local arithmetic.
+        if self.valuation.is_some() && computed != self.valuation {
+            return Err(ObservationError::Mismatch);
+        }
+        Ok(())
+    }
+}
+
 /// Actual pre-event risk state, including explicit absence of configured
 /// checkers. Timestamp is consumer UTC, not the market source clock.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -245,6 +298,9 @@ pub struct CapturedObservations {
     /// Consumer UTC at the actual closing risk inspection; absent on legacy captures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closing_risk_captured_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// None on legacy captures; empty when no risk dispatch was configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equity_observations: Option<Vec<EquityObservation>>,
 }
 
 const MAX_CAPTURE_BYTES: usize = 68 * 1024 * 1024;
@@ -295,6 +351,10 @@ impl CapturedObservations {
             }
         }
 
+        if let Some(samples) = &self.equity_observations {
+            self.validate_equity_observations(samples)?;
+        }
+
         if let Some(market) = &self.market_monitor {
             if self.market_monitor_unqualified {
                 return Err(ObservationError::Encoding);
@@ -333,6 +393,55 @@ impl CapturedObservations {
             if risk.pre_trade.iter().any(|s| matches!(s,apexes_risk::RegisteredRiskState::Limits(l) if l.day.is_some_and(|d|d>self.receipt.through.observed_at.date_naive()))) {
                 return Err(ObservationError::Time);
             }
+        }
+        Ok(())
+    }
+
+    fn validate_equity_observations(
+        &self,
+        samples: &[EquityObservation],
+    ) -> Result<(), ObservationError> {
+        let configured = self.registered_risk.is_some() || self.market_monitor.is_some();
+        if samples.len() != if configured { self.records.len() } else { 0 } {
+            return Err(ObservationError::Mismatch);
+        }
+        let prefixes = self
+            .fill_observation_prefixes
+            .as_deref()
+            .unwrap_or_default();
+        let mut previous_fills = 0;
+        for (i, sample) in samples.iter().enumerate() {
+            sample.validate()?;
+            let ordinal = i + 1;
+            let earliest = prefixes.partition_point(|p| p.observations < ordinal);
+            let latest = prefixes.partition_point(|p| p.observations <= ordinal);
+            if sample.observation != ordinal
+                || sample.applied_fills < earliest.max(previous_fills)
+                || sample.applied_fills > latest
+                || sample.funding_boundary
+                    != crate::unified_loop::last_funding_boundary(
+                        self.records[i].cursor.observed_at,
+                    )
+            {
+                return Err(ObservationError::Mismatch);
+            }
+            previous_fills = sample.applied_fills;
+        }
+        Ok(())
+    }
+
+    /// Compare independently retained samples to the exact durable inputs.
+    /// This is local evidence equality, not independently replayed ledger
+    /// state or proof of complete external valuation.
+    pub fn qualify_equity_observations(
+        &self,
+        independent: &[EquityObservation],
+    ) -> Result<(), ObservationError> {
+        self.validate()?;
+        if self.equity_observations.as_deref() != Some(independent)
+            || independent.iter().any(|s| s.valuation.is_none())
+        {
+            return Err(ObservationError::Mismatch);
         }
         Ok(())
     }
@@ -444,6 +553,7 @@ pub(crate) struct ObservationCapture {
     records: Vec<CompletedObservation>,
     bytes: usize,
     fill_observation_prefixes: Option<Vec<FillObservationPrefix>>,
+    equity_observations: Vec<EquityObservation>,
 }
 
 impl ObservationCapture {
@@ -459,6 +569,7 @@ impl ObservationCapture {
             records: Vec::new(),
             bytes: 0,
             fill_observation_prefixes: None,
+            equity_observations: Vec::new(),
         }
     }
 
@@ -506,6 +617,47 @@ impl ObservationCapture {
         Ok(())
     }
 
+    pub(crate) fn record_equity(
+        &mut self,
+        applied_fills: usize,
+        funding_boundary: chrono::DateTime<chrono::Utc>,
+        balances: &std::collections::HashMap<String, rust_decimal::Decimal>,
+        marks: &std::collections::HashMap<String, rust_decimal::Decimal>,
+        valuation: Option<rust_decimal::Decimal>,
+    ) -> Result<(), ObservationError> {
+        if self.equity_observations.len() >= MAX_RECORDS || balances.len() > 128 {
+            return Err(ObservationError::Capacity);
+        }
+        let inputs = crate::stable_order::entries(balances)
+            .into_iter()
+            .filter(|(_, balance)| !balance.is_zero())
+            .map(|(asset, balance)| EquityBalanceInput {
+                asset: asset.clone(),
+                balance: *balance,
+                mark: marks.get(asset).copied(),
+            })
+            .collect();
+        let sample = EquityObservation {
+            observation: self.records.len() + 1,
+            applied_fills,
+            funding_boundary,
+            inputs,
+            valuation,
+            dispatched: valuation.unwrap_or(rust_decimal::Decimal::ZERO),
+        };
+        sample.validate()?;
+        let size = serde_json::to_vec(&sample)
+            .map_err(|_| ObservationError::Encoding)?
+            .len();
+        self.bytes = self
+            .bytes
+            .checked_add(size)
+            .filter(|n| *n <= MAX_TOTAL_BYTES)
+            .ok_or(ObservationError::Capacity)?;
+        self.equity_observations.push(sample);
+        Ok(())
+    }
+
     pub(crate) fn finish(
         self,
         through: StateCursor,
@@ -530,6 +682,7 @@ impl ObservationCapture {
             fill_observation_prefixes: self.fill_observation_prefixes,
             opening_risk: None,
             closing_risk_captured_at: None,
+            equity_observations: Some(self.equity_observations),
         })
     }
 }
@@ -566,6 +719,59 @@ mod tests {
     }
     fn scope() -> Vec<(Venue, String)> {
         vec![(Venue::Binance, "BTCUSDT".into())]
+    }
+
+    #[test]
+    fn equity_samples_preserve_inputs_and_refuse_invalid_valuation_or_order() {
+        let mut capture =
+            ObservationCapture::new(cursor(10, 0), ObservationClock::SourceAvailability, scope());
+        let item = trade(11, 1, 1);
+        let boundary = crate::unified_loop::last_funding_boundary(item.cursor.observed_at);
+        let balances = [("BTC".into(), dec!(2)), ("USDT".into(), dec!(3))]
+            .into_iter()
+            .collect();
+        let marks = [("BTC".into(), dec!(5))].into_iter().collect();
+        capture
+            .record_equity(0, boundary, &balances, &marks, Some(dec!(13)))
+            .unwrap();
+        capture.record(item.cursor, &item.event).unwrap();
+        let mut captured = capture.finish(item.cursor).unwrap();
+        captured.registered_risk = Some(
+            apexes_risk::CompositeRiskChecker::new()
+                .inspect_registered_state()
+                .unwrap(),
+        );
+        let expected = captured.equity_observations.clone().unwrap();
+        captured.qualify_equity_observations(&expected).unwrap();
+        assert_eq!(expected[0].inputs[0].mark, Some(dec!(5)));
+        assert_eq!(expected[0].inputs[1].mark, None);
+        let bytes = captured.encode_durable().unwrap();
+        assert_eq!(
+            CapturedObservations::decode_durable(&bytes, cursor(10, 0), item.cursor).unwrap(),
+            captured
+        );
+        for mutate in [
+            |s: &mut EquityObservation| s.applied_fills = 1,
+            |s: &mut EquityObservation| s.observation = 2,
+            |s: &mut EquityObservation| s.funding_boundary += chrono::TimeDelta::seconds(1),
+            |s: &mut EquityObservation| s.inputs[0].mark = Some(dec!(6)),
+            |s: &mut EquityObservation| s.dispatched = dec!(0),
+        ] {
+            let mut changed = captured.clone();
+            mutate(&mut changed.equity_observations.as_mut().unwrap()[0]);
+            assert!(changed.encode_durable().is_err());
+        }
+        let mut legacy = captured.clone();
+        legacy.equity_observations = None;
+        assert!(legacy.encode_durable().is_ok());
+        assert!(legacy.qualify_equity_observations(&expected).is_err());
+        let mut unavailable = captured;
+        let samples = unavailable.equity_observations.as_mut().unwrap();
+        samples[0].valuation = None;
+        samples[0].dispatched = dec!(0);
+        let samples = samples.clone();
+        assert!(unavailable.encode_durable().is_ok());
+        assert!(unavailable.qualify_equity_observations(&samples).is_err());
     }
 
     #[test]
