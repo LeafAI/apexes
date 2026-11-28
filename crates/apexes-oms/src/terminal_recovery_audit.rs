@@ -285,6 +285,7 @@ mod tests {
             .collect();
         (
             CoherentRecoverySnapshot {
+                accepted_intents: vec![],
                 capture: None,
                 envelope: vec![],
                 orders,

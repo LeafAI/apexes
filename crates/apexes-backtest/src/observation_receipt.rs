@@ -243,6 +243,32 @@ impl EquityObservation {
     }
 }
 
+/// The returned identity at the actual registered acceptance callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptedRiskOrder {
+    Direct(apexes_core::OrderId),
+    Parent(uuid::Uuid),
+}
+
+/// The exact projection consumed by the built-in daily limit counters,
+/// plus local correlation and the successful fill prefix at dispatch.
+/// Not an inference from terminal order status or an execution permit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrderAcceptanceObservation {
+    pub observation: usize,
+    pub applied_fills: usize,
+    pub intent_ordinal: u64,
+    pub returned: AcceptedRiskOrder,
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub venue: Venue,
+    pub symbol: String,
+    pub asset_class: apexes_core::AssetClass,
+    pub side: apexes_core::Side,
+    pub quantity: rust_decimal::Decimal,
+}
+
 /// Actual pre-event risk state, including explicit absence of configured
 /// checkers. Timestamp is consumer UTC, not the market source clock.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -301,6 +327,9 @@ pub struct CapturedObservations {
     /// None on legacy captures; empty when no risk dispatch was configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub equity_observations: Option<Vec<EquityObservation>>,
+    /// Absent on legacy captures; empty means no registered callbacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_acceptances: Option<Vec<OrderAcceptanceObservation>>,
 }
 
 const MAX_CAPTURE_BYTES: usize = 68 * 1024 * 1024;
@@ -355,6 +384,10 @@ impl CapturedObservations {
             self.validate_equity_observations(samples)?;
         }
 
+        if let Some(accepted) = &self.order_acceptances {
+            self.validate_order_acceptances(accepted)?;
+        }
+
         if let Some(market) = &self.market_monitor {
             if self.market_monitor_unqualified {
                 return Err(ObservationError::Encoding);
@@ -393,6 +426,61 @@ impl CapturedObservations {
             if risk.pre_trade.iter().any(|s| matches!(s,apexes_risk::RegisteredRiskState::Limits(l) if l.day.is_some_and(|d|d>self.receipt.through.observed_at.date_naive()))) {
                 return Err(ObservationError::Time);
             }
+        }
+        Ok(())
+    }
+
+    fn validate_order_acceptances(
+        &self,
+        accepted: &[OrderAcceptanceObservation],
+    ) -> Result<(), ObservationError> {
+        if accepted.len() > MAX_RECORDS || (!accepted.is_empty() && self.registered_risk.is_none())
+        {
+            return Err(ObservationError::Mismatch);
+        }
+        let prefixes = self
+            .fill_observation_prefixes
+            .as_deref()
+            .unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut last = (0, 0, 0);
+        for a in accepted {
+            let index = a
+                .observation
+                .checked_sub(1)
+                .ok_or(ObservationError::Mismatch)?;
+            let record = self.records.get(index).ok_or(ObservationError::Mismatch)?;
+            let lower = prefixes.partition_point(|p| p.observations < a.observation);
+            let upper = prefixes.partition_point(|p| p.observations <= a.observation);
+            if a.observation < last.0
+                || a.applied_fills < last.1
+                || a.intent_ordinal <= last.2
+                || a.applied_fills < lower
+                || a.applied_fills > upper
+                || a.at != record.cursor.observed_at
+                || a.quantity <= rust_decimal::Decimal::ZERO
+                || !self.scope.contains(&(a.venue, a.symbol.clone()))
+                || !seen.insert(a.returned)
+                || match a.returned {
+                    AcceptedRiskOrder::Direct(id) => id.0.is_nil(),
+                    AcceptedRiskOrder::Parent(id) => id.is_nil(),
+                }
+            {
+                return Err(ObservationError::Mismatch);
+            }
+            last = (a.observation, a.applied_fills, a.intent_ordinal);
+        }
+        Ok(())
+    }
+
+    /// Independently selected exact callback projection; legacy absence refuses.
+    pub fn qualify_order_acceptances(
+        &self,
+        independent: &[OrderAcceptanceObservation],
+    ) -> Result<(), ObservationError> {
+        self.validate()?;
+        if self.order_acceptances.as_deref() != Some(independent) {
+            return Err(ObservationError::Mismatch);
         }
         Ok(())
     }
@@ -554,6 +642,7 @@ pub(crate) struct ObservationCapture {
     bytes: usize,
     fill_observation_prefixes: Option<Vec<FillObservationPrefix>>,
     equity_observations: Vec<EquityObservation>,
+    order_acceptances: Vec<OrderAcceptanceObservation>,
 }
 
 impl ObservationCapture {
@@ -570,6 +659,7 @@ impl ObservationCapture {
             bytes: 0,
             fill_observation_prefixes: None,
             equity_observations: Vec::new(),
+            order_acceptances: Vec::new(),
         }
     }
 
@@ -658,6 +748,41 @@ impl ObservationCapture {
         Ok(())
     }
 
+    pub(crate) fn record_order_acceptance(
+        &mut self,
+        intent: &apexes_strategy::OrderIntent,
+        intent_id: Option<apexes_strategy::IntentId>,
+        returned: AcceptedRiskOrder,
+        at: chrono::DateTime<chrono::Utc>,
+        applied_fills: usize,
+    ) -> Result<(), ObservationError> {
+        if self.order_acceptances.len() >= MAX_RECORDS || intent.symbol.len() > 128 {
+            return Err(ObservationError::Capacity);
+        }
+        let sample = OrderAcceptanceObservation {
+            observation: self.records.len() + 1,
+            applied_fills,
+            intent_ordinal: intent_id.ok_or(ObservationError::Mismatch)?.0,
+            returned,
+            at,
+            venue: intent.venue,
+            symbol: intent.symbol.clone(),
+            asset_class: intent.asset_class,
+            side: intent.side,
+            quantity: intent.quantity,
+        };
+        let size = serde_json::to_vec(&sample)
+            .map_err(|_| ObservationError::Encoding)?
+            .len();
+        self.bytes = self
+            .bytes
+            .checked_add(size)
+            .filter(|n| *n <= MAX_TOTAL_BYTES)
+            .ok_or(ObservationError::Capacity)?;
+        self.order_acceptances.push(sample);
+        Ok(())
+    }
+
     pub(crate) fn finish(
         self,
         through: StateCursor,
@@ -683,6 +808,7 @@ impl ObservationCapture {
             opening_risk: None,
             closing_risk_captured_at: None,
             equity_observations: Some(self.equity_observations),
+            order_acceptances: Some(self.order_acceptances),
         })
     }
 }

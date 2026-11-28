@@ -231,21 +231,34 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
             },
         )
     });
+    let opening_dir =
+        std::env::temp_dir().join(format!("apexes-limit-opening-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&opening_dir).unwrap();
+    let opening_path = opening_dir.join("opening.json");
+    let (opening_sender, opening_receiver) = oneshot::channel();
     let (stop, receiver) = oneshot::channel();
     let (report, receipt, captured) = tokio::time::timeout(
         Duration::from_secs(10),
-        apexes_live_trading::run_live_trading_with_observation_capture_on_stop(
+        apexes_live_trading::run_live_trading_with_opening_risk_handoff_on_stop(
             config,
             &registry,
             execution_startup(selection.clone(), stop, false),
             manager,
             stream,
             receiver,
+            apexes_live_trading::OpeningRiskHandoff {
+                path: opening_path.clone(),
+                digest: opening_sender,
+            },
         ),
     )
     .await
     .unwrap()
     .unwrap();
+    let opening_digest = opening_receiver.await.unwrap();
+    let opening_receipt =
+        apexes_live_trading::OpeningRiskReceipt::read(&opening_path, &opening_digest).unwrap();
+    std::fs::remove_dir_all(opening_dir).unwrap();
     let (id, evidence) = driver.await.unwrap();
     // The supplemental fill arrives after the only market sample.
     let samples = captured.equity_observations.as_ref().unwrap();
@@ -266,6 +279,32 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
     let mut wrong = samples.clone();
     wrong[0].applied_fills = 1;
     assert!(captured.qualify_equity_observations(&wrong).is_err());
+    let acceptances = captured.order_acceptances.as_ref().unwrap();
+    assert_eq!(
+        acceptances,
+        &vec![
+            apexes_backtest::observation_receipt::OrderAcceptanceObservation {
+                observation: 1,
+                applied_fills: 0,
+                intent_ordinal: 1,
+                returned: apexes_backtest::observation_receipt::AcceptedRiskOrder::Direct(id),
+                at: cursor().observed_at + chrono::TimeDelta::seconds(1),
+                venue: Venue::Binance,
+                symbol: "BTCUSDT".into(),
+                asset_class: AssetClass::Spot,
+                side: Side::Buy,
+                quantity: dec!(1),
+            }
+        ]
+    );
+    captured.qualify_order_acceptances(acceptances).unwrap();
+    let mut wrong_acceptances = acceptances.clone();
+    wrong_acceptances[0].quantity = dec!(2);
+    assert!(
+        captured
+            .qualify_order_acceptances(&wrong_acceptances)
+            .is_err()
+    );
     assert_eq!(report.trades.len(), 1);
     assert_eq!(report.trades[0].order_id, id);
     assert!(!health.is_engaged(), "{:?}", health.reason());
@@ -1127,6 +1166,34 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
         )
         .await
         .unwrap();
+    coherent
+        .inspect_independent_limit_replay(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &transition,
+            apexes_live_trading::OpeningRiskReceiptSelection {
+                receipt: &opening_receipt,
+                sha256: &opening_digest,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        coherent
+            .inspect_independent_limit_replay(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                &transition,
+                apexes_live_trading::OpeningRiskReceiptSelection {
+                    receipt: &opening_receipt,
+                    sha256: &"0".repeat(64)
+                },
+            )
+            .await
+            .is_err()
+    );
     let witness = coherent
         .inspect_offline_transition(
             &mut store,
