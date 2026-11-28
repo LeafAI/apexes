@@ -39,6 +39,10 @@ pub enum LedgerContinuityError {
     FeeMismatch,
     #[error("isolated ledger fill application failed or exact closing state differed")]
     ApplicationMismatch,
+    #[error(
+        "retained equity sample differs from independently replayed local ledger inputs or is unqualified"
+    )]
+    EquityMismatch,
 }
 
 /// Independently retained closing position evidence. Only a read-only
@@ -651,6 +655,151 @@ mod tests {
         let mut altered = capture;
         altered.fill_observation_prefixes = None;
         assert_eq!(compare(&altered), Err(LedgerContinuityError::FeeMismatch));
+    }
+
+    #[test]
+    fn independent_equity_replay_checks_prefix_balances_and_causal_marks() {
+        use apexes_backtest::{
+            ledger::PortfolioLedger,
+            observation_receipt::{
+                CapturedObservations, CompletedObservation, EquityBalanceInput, EquityObservation,
+                FillObservationPrefix, ObservationClock, ObservationReceipt,
+            },
+        };
+        use apexes_core::{MarkPriceUpdate, MarketEvent};
+        let (opening, _, _, _, instruments, mut fills) = fixture();
+        fills.truncate(1);
+        fills[0].fee = dec!(0);
+        fills[0].fee_currency = None;
+        let allocation = crate::OpeningTrackedAssetEvidence {
+            version: 1,
+            predecessor: opening.predecessor.clone(),
+            owner_fingerprint: "owner".into(),
+            captured_at: opening.wallet.window.finished_at,
+            balances: vec![("BTC".into(), dec!(4)), ("USDT".into(), dec!(1000))],
+        };
+        let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+        let records = [dec!(100), dec!(120)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, price)| {
+                let timestamp = at(2 + i as i64);
+                CompletedObservation {
+                    cursor: StateCursor {
+                        ordinal: 2 + i as u64,
+                        observed_at: timestamp,
+                    },
+                    event: MarketEvent::MarkPrice(MarkPriceUpdate {
+                        symbol: "BTCUSDT".into(),
+                        venue: Venue::Binance,
+                        mark_price: price,
+                        timestamp,
+                    }),
+                }
+            })
+            .collect::<Vec<_>>();
+        let through = records[1].cursor;
+        let receipt = ObservationReceipt::build(
+            opening.predecessor.cursor,
+            through,
+            ObservationClock::SourceAvailability,
+            &scope,
+            &records,
+        )
+        .unwrap();
+        let mut ledger = PortfolioLedger::new(
+            instruments
+                .iter()
+                .map(|i| (i.symbol.clone(), i.clone()))
+                .collect(),
+            allocation.balances.iter().cloned().collect(),
+        );
+        ledger.apply_fill(&fills[0]).unwrap();
+        let sample = |observation, applied_fills, btc, usdt, price, valuation| EquityObservation {
+            observation,
+            applied_fills,
+            funding_boundary: DateTime::from_timestamp((at(2).timestamp() / 28800) * 28800, 0)
+                .unwrap(),
+            inputs: vec![
+                EquityBalanceInput {
+                    asset: "BTC".into(),
+                    balance: btc,
+                    mark: Some(price),
+                },
+                EquityBalanceInput {
+                    asset: "USDT".into(),
+                    balance: usdt,
+                    mark: None,
+                },
+            ],
+            valuation: Some(valuation),
+            dispatched: valuation,
+        };
+        let capture = CapturedObservations {
+            receipt,
+            scope,
+            records,
+            registered_risk: Some(
+                apexes_risk::CompositeRiskChecker::new()
+                    .inspect_registered_state()
+                    .unwrap(),
+            ),
+            market_monitor_unqualified: false,
+            margin_monitor_unqualified: false,
+            market_monitor: None,
+            margin_tiers: None,
+            ledger: Some(ledger.inspect_evidence().unwrap()),
+            fill_observation_prefixes: Some(vec![FillObservationPrefix {
+                fill_id: fills[0].id,
+                observations: 1,
+            }]),
+            opening_risk: None,
+            closing_risk_captured_at: None,
+            equity_observations: Some(vec![
+                sample(1, 0, dec!(4), dec!(1000), dec!(100), dec!(1400)),
+                sample(2, 1, dec!(5), dec!(900), dec!(120), dec!(1500)),
+            ]),
+        };
+        let compare = |c: &CapturedObservations| {
+            crate::recovery_ledger_application::compare_replayed_equity(
+                c,
+                &instruments,
+                &opening,
+                &allocation,
+                &fills,
+            )
+        };
+        compare(&capture).unwrap();
+        let mut changed = capture.clone();
+        // Self-consistent arithmetic, but the mark belongs to the next event.
+        changed.equity_observations.as_mut().unwrap()[0] =
+            sample(1, 0, dec!(4), dec!(1000), dec!(120), dec!(1480));
+        assert!(changed.encode_durable().is_ok());
+        assert_eq!(
+            compare(&changed),
+            Err(LedgerContinuityError::EquityMismatch)
+        );
+        let mut changed = capture.clone();
+        changed.equity_observations.as_mut().unwrap()[0] =
+            sample(1, 0, dec!(5), dec!(900), dec!(100), dec!(1400));
+        assert!(changed.encode_durable().is_ok());
+        assert_eq!(
+            compare(&changed),
+            Err(LedgerContinuityError::EquityMismatch)
+        );
+        let mut changed = capture.clone();
+        let first = &mut changed.equity_observations.as_mut().unwrap()[0];
+        first.inputs[0].mark = None;
+        first.valuation = Some(dec!(1004));
+        first.dispatched = dec!(1004);
+        assert!(changed.encode_durable().is_ok());
+        assert_eq!(
+            compare(&changed),
+            Err(LedgerContinuityError::EquityMismatch)
+        );
+        let mut legacy = capture;
+        legacy.equity_observations = None;
+        assert_eq!(compare(&legacy), Err(LedgerContinuityError::EquityMismatch));
     }
 
     #[test]

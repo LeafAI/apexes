@@ -1118,6 +1118,15 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
         market_monitor: Some(&candidate_market),
         margin_tiers: Some(&independent_tiers),
     };
+    coherent
+        .inspect_independent_equity_replay(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &transition,
+        )
+        .await
+        .unwrap();
     let witness = coherent
         .inspect_offline_transition(
             &mut store,
