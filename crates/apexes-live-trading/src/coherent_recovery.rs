@@ -1023,6 +1023,26 @@ impl CoherentRecoverySelection {
     ) -> Result<(), CoherentInspectionError> {
         self.inspect_offline_transition(store, ems_postgres_url, strategies, evidence)
             .await?;
+        self.inspect_replayed_equity_capture(
+            store,
+            ems_postgres_url,
+            evidence.instruments,
+            evidence.opening,
+            evidence.allocation,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn inspect_replayed_equity_capture(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        instruments: &[Instrument],
+        opening: &crate::OpeningWalletEvidence,
+        allocation: &crate::OpeningTrackedAssetEvidence,
+    ) -> Result<apexes_backtest::observation_receipt::CapturedObservations, CoherentInspectionError>
+    {
         let snapshot = store
             .inspect_coherent_recovery(
                 self.predecessor.receipt(),
@@ -1047,11 +1067,85 @@ impl CoherentRecoverySelection {
         .map_err(crate::ObservationEvidenceError::History)?;
         crate::recovery_ledger_application::compare_replayed_equity(
             &capture,
-            evidence.instruments,
-            evidence.opening,
-            evidence.allocation,
+            instruments,
+            opening,
+            allocation,
             &fills,
         )?;
+        Ok(capture)
+    }
+
+    /// Requalify both independent wallet collections, the full offline
+    /// transition and causal equity inputs. Use only the selected actual
+    /// opening risk handoff to replay the market-monitor slots.
+    pub async fn inspect_independent_market_replay<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::ReceiptTransitionEvidence<'_>,
+        opening_risk: crate::OpeningRiskReceiptSelection<'_>,
+    ) -> Result<(), CoherentInspectionError> {
+        let (_, opening, _) = self
+            .qualify_receipt_bound_transition(store, ems_postgres_url, strategies, evidence)
+            .await?;
+        let independent = self
+            .inspect_opening_risk_receipt(
+                store,
+                ems_postgres_url,
+                opening_risk.receipt,
+                opening_risk.sha256,
+            )
+            .await?;
+        let capture = self
+            .inspect_replayed_equity_capture(
+                store,
+                ems_postgres_url,
+                evidence.instruments,
+                &opening.opening,
+                &opening.allocation,
+            )
+            .await?;
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::ObservationError::Mismatch;
+        if capture.opening_risk.as_ref() != Some(&independent) {
+            return Err(History(Mismatch).into());
+        }
+        let samples = capture
+            .equity_observations
+            .as_deref()
+            .ok_or(History(Mismatch))?;
+        if samples.len() != capture.records.len() {
+            return Err(History(Mismatch).into());
+        }
+        let events = capture
+            .records
+            .iter()
+            .zip(samples)
+            .map(|(r, s)| (&r.event, s.dispatched))
+            .collect::<Vec<_>>();
+        match (
+            &independent.registered_risk,
+            &capture.registered_risk,
+            evidence.registered_risk,
+        ) {
+            (Some(a), Some(b), Some(p)) => a
+                .qualify_market_replay(b, p, &events)
+                .map_err(|_| History(Mismatch))?,
+            (None, None, None) => (),
+            _ => return Err(History(Mismatch).into()),
+        }
+        match (
+            &independent.market_monitor,
+            &capture.market_monitor,
+            evidence.market_monitor,
+        ) {
+            (Some(a), Some(b), Some(p)) => a
+                .qualify_market_replay(b, p, &events)
+                .map_err(|_| History(Mismatch))?,
+            (None, None, None) => (),
+            _ => return Err(History(Mismatch).into()),
+        }
         Ok(())
     }
 
