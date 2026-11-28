@@ -505,9 +505,16 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     }
                     // Sample current marked equity once before matching.
                     // Execution-induced changes become visible next event.
-                    if let Some((_, _, monitor)) = &market_condition_monitor {
+                    if risk_checker.is_some() || market_condition_monitor.is_some() {
                         let equity = ledger.equity(&mark_prices).unwrap_or(Decimal::ZERO);
-                        if let Err(violations) = monitor.on_equity_update(equity) {
+                        if let Some(checker) = &risk_checker
+                            && let Err(violations) = checker.on_equity_update(equity)
+                        {
+                            tracing::warn!(?violations, "registered account-wide market condition violation");
+                        }
+                        if let Some((_, _, monitor)) = &market_condition_monitor
+                            && let Err(violations) = monitor.on_equity_update(equity)
+                        {
                             tracing::warn!(?violations, "account-wide market condition violation");
                         }
                     }
@@ -792,14 +799,20 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 // `liquidation_policy` allows it for this reason (live
                 // trading defaults to monitor-only, gated on its own
                 // `auto_derisk_live` flag).
-                if let Some((_, _, read_handle)) = &market_condition_monitor {
-                    if arrivals.is_none() {
-                        let equity_for_volatility = ledger.equity(&mark_prices).unwrap_or(Decimal::ZERO);
-                        if let Err(violations) = read_handle.on_equity_update(equity_for_volatility) {
-                            tracing::warn!(?violations, "account-wide market condition violation");
-                        }
+                if arrivals.is_none() && (risk_checker.is_some() || market_condition_monitor.is_some()) {
+                    let equity = ledger.equity(&mark_prices).unwrap_or(Decimal::ZERO);
+                    if let Some(checker) = &risk_checker
+                        && let Err(violations) = checker.on_equity_update(equity)
+                    {
+                        tracing::warn!(?violations, "registered account-wide market condition violation");
                     }
-
+                    if let Some((_, _, monitor)) = &market_condition_monitor
+                        && let Err(violations) = monitor.on_equity_update(equity)
+                    {
+                        tracing::warn!(?violations, "account-wide market condition violation");
+                    }
+                }
+                if let Some((_, _, read_handle)) = &market_condition_monitor {
                     let open_symbols: Vec<String> = ledger.positions().keys().cloned().collect();
                     let reduce_fractions = read_handle.reduce_fractions(&open_symbols);
                     let de_risking_orders =

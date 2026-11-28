@@ -40,6 +40,12 @@ pub trait MarketConditionEventMonitor: Send + Sync {
     }
 
     fn on_market_event(&mut self, event: &MarketEvent) -> Result<(), Vec<RiskViolation>>;
+
+    /// One ledger equity observation per admitted market event.
+    /// Custom event-only monitors remain source compatible.
+    fn on_equity_update(&mut self, _equity: Decimal) -> Result<(), Vec<RiskViolation>> {
+        Ok(())
+    }
 }
 
 pub struct MarketConditionMonitor {
@@ -335,6 +341,11 @@ impl MarketConditionEventMonitor for MarketConditionEventAdapter {
     fn on_market_event(&mut self, event: &MarketEvent) -> Result<(), Vec<RiskViolation>> {
         let mut monitor = self.0.lock().unwrap_or_else(|p| p.into_inner());
         monitor.on_market_event_impl(event)
+    }
+
+    fn on_equity_update(&mut self, equity: Decimal) -> Result<(), Vec<RiskViolation>> {
+        let mut monitor = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        monitor.on_equity_update_impl(equity)
     }
 }
 

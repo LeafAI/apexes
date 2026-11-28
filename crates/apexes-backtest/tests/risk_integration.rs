@@ -2243,3 +2243,74 @@ async fn deterministic_ems_repeats_parent_ids_child_arrivals_and_report() {
 
     assert_eq!(*failures.lock().unwrap(), vec!["BTCUSDT", "ETHUSDT"]);
 }
+
+#[tokio::test]
+async fn registered_equity_dispatch_follows_market_event_before_strategy_in_both_replay_modes() {
+    use apexes_risk::{MarketConditionEventMonitor, RiskViolation};
+    use rust_decimal::Decimal;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Step {
+        Market,
+        Equity(Decimal),
+        Strategy,
+    }
+    struct Monitor(Arc<Mutex<Vec<Step>>>);
+    impl MarketConditionEventMonitor for Monitor {
+        fn on_market_event(&mut self, _: &MarketEvent) -> Result<(), Vec<RiskViolation>> {
+            self.0.lock().unwrap().push(Step::Market);
+            Ok(())
+        }
+
+        fn on_equity_update(&mut self, equity: Decimal) -> Result<(), Vec<RiskViolation>> {
+            self.0.lock().unwrap().push(Step::Equity(equity));
+            Ok(())
+        }
+    }
+    struct Observe(Arc<Mutex<Vec<Step>>>);
+    impl Strategy for Observe {
+        fn on_market_event(&mut self, _: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
+            self.0.lock().unwrap().push(Step::Strategy);
+            vec![]
+        }
+    }
+    for event_time in [false, true] {
+        let steps = Arc::new(Mutex::new(vec![]));
+        let registry = apexes_core::registry::Registry::new();
+        let checker = CompositeRiskChecker::new()
+            .with_market_condition_monitor(Box::new(Monitor(steps.clone())));
+        registry
+            .register::<Arc<CompositeRiskChecker>, ()>((), Arc::new(checker))
+            .unwrap();
+        if event_time {
+            registry
+                .register::<apexes_backtest::EventLatencyPolicy, ()>(
+                    (),
+                    apexes_backtest::EventLatencyPolicy { delay_ms: 500 },
+                )
+                .unwrap();
+        }
+        let report = run_backtest(
+            base_config(chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap()),
+            &registry,
+            InMemoryMarketDataSource::new(sample_events()),
+            Observe(steps.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(report.trades.is_empty());
+        assert_eq!(
+            *steps.lock().unwrap(),
+            vec![
+                Step::Market,
+                Step::Equity(dec!(100000)),
+                Step::Strategy,
+                Step::Market,
+                Step::Equity(dec!(100000)),
+                Step::Strategy,
+            ],
+            "event_time={event_time}"
+        );
+    }
+}
