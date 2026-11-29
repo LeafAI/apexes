@@ -2311,6 +2311,8 @@ impl MarketDataProvider for ProgressionFeed {
 struct ProgressionProbe {
     state: Probe,
     roundtrip: bool,
+    buy_quantity: rust_decimal::Decimal,
+    sell_quantity: rust_decimal::Decimal,
     submitted: u64,
     completed: u64,
     terminal: futures::channel::mpsc::UnboundedSender<u64>,
@@ -2329,9 +2331,11 @@ impl Strategy for ProgressionProbe {
         {
             assert_eq!(self.submitted, self.completed);
             let mut intent = callback_probe_intent(false);
+            intent.quantity = self.buy_quantity;
             if self.submitted == 1 {
-                assert_eq!(ctx.positions["BTCUSDT"].quantity, dec!(1));
+                assert_eq!(ctx.positions["BTCUSDT"].quantity, self.sell_quantity);
                 intent.side = Side::Sell;
+                intent.quantity = self.sell_quantity;
             }
             self.submitted += 1;
             return vec![intent];
@@ -2428,11 +2432,12 @@ enum SuccessorCoverage {
     Registered,
     Executed,
     FeeBearing,
+    BaseFee,
 }
 
 impl SuccessorCoverage {
     fn two_executed(self) -> bool {
-        matches!(self, Self::Executed | Self::FeeBearing)
+        matches!(self, Self::Executed | Self::FeeBearing | Self::BaseFee)
     }
 }
 
@@ -2465,6 +2470,12 @@ async fn two_executed_flat_boundaries_qualify_disjoint_progression_successor() {
 #[ignore = "requires isolated PostgreSQL"]
 async fn fee_bearing_flat_boundaries_qualify_net_progression_successor() {
     exercise_execution_progression(true, Some(SuccessorCoverage::FeeBearing)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn base_fee_flat_boundaries_qualify_net_inventory_successor() {
+    exercise_execution_progression(true, Some(SuccessorCoverage::BaseFee)).await;
 }
 
 // Only the registered limits are seeded by the test's independently known
@@ -2532,11 +2543,37 @@ async fn run_execution_progression(
     use apexes_live_trading as live;
     use apexes_oms::SpotEvidenceBalance;
     let fixture = Fixture::new().await;
-    let fee_bearing = successor == Some(SuccessorCoverage::FeeBearing);
-    let buy_fee = if fee_bearing { dec!(0.10) } else { dec!(0) };
-    let sell_fee = if fee_bearing { dec!(0.11) } else { dec!(0) };
-    let total_fee = buy_fee + sell_fee;
-    let net = dec!(10) - total_fee;
+    let base_fee = successor == Some(SuccessorCoverage::BaseFee);
+    let fee_bearing = base_fee || successor == Some(SuccessorCoverage::FeeBearing);
+    let buy_fee = if base_fee {
+        dec!(0.001)
+    } else if fee_bearing {
+        dec!(0.10)
+    } else {
+        dec!(0)
+    };
+    let buy_quantity = if base_fee { dec!(1.001) } else { dec!(1) };
+    let sell_quantity = dec!(1);
+    let buy_cost = buy_quantity * dec!(100);
+    let sell_fee = if fee_bearing {
+        sell_quantity * dec!(0.11)
+    } else {
+        dec!(0)
+    };
+    let buy_quote_fee = if base_fee { dec!(0) } else { buy_fee };
+    let buy_fee_value = if base_fee {
+        buy_fee * dec!(100)
+    } else {
+        buy_fee
+    };
+    let total_fee = buy_fee_value + sell_fee;
+    let marked_fee = if base_fee {
+        buy_fee * dec!(110) + sell_fee
+    } else {
+        total_fee
+    };
+    let post_buy_gain = sell_quantity * dec!(110) - buy_cost - buy_quote_fee;
+    let net = post_buy_gain - sell_fee;
     let mut predecessor = predecessor;
     let (previous, quote) = if let Some(prior) = predecessor.as_mut() {
         let checkpoint = &prior.selection.receipt().checkpoint;
@@ -2710,16 +2747,27 @@ async fn run_execution_progression(
                     format!("progression-fill-{ordinal}")
                 },
                 price: if ordinal == 1 { dec!(100) } else { dec!(110) },
-                quantity: dec!(1),
+                quantity: if ordinal == 1 {
+                    buy_quantity
+                } else {
+                    sell_quantity
+                },
                 fee: if ordinal == 1 { buy_fee } else { sell_fee },
-                fee_currency: fee_bearing.then(|| "USDT".into()),
+                fee_currency: fee_bearing.then(|| {
+                    if base_fee && ordinal == 1 {
+                        "BTC".into()
+                    } else {
+                        "USDT".into()
+                    }
+                }),
                 filled_at: Utc::now(),
             };
             // Reflect the exchange-side settled wallet independently of
             // the local durable position; managed sell preflight checks both.
-            gateway.set_spot_sell_inventory("BTC", if ordinal == 1 { dec!(1) } else { dec!(0) });
+            gateway
+                .set_spot_sell_inventory("BTC", if ordinal == 1 { sell_quantity } else { dec!(0) });
             gateway.set_spot_free_quote(if ordinal == 1 {
-                quote - dec!(100) - buy_fee
+                quote - buy_cost - buy_quote_fee
             } else {
                 quote + net
             });
@@ -2742,7 +2790,11 @@ async fn run_execution_progression(
                     exchange_order_id: exchange_id,
                     execution: apexes_oms::OrderExecutionSnapshot {
                         status: OrderStatus::Filled,
-                        executed_quantity: dec!(1),
+                        executed_quantity: if ordinal == 1 {
+                            buy_quantity
+                        } else {
+                            sell_quantity
+                        },
                     },
                     trades: vec![trade],
                 },
@@ -2793,6 +2845,8 @@ async fn run_execution_progression(
                 active: ProgressionProbe {
                     state: Probe::new(999),
                     roundtrip,
+                    buy_quantity,
+                    sell_quantity,
                     submitted: 0,
                     completed: 0,
                     terminal: terminal_tx.clone(),
@@ -2801,6 +2855,8 @@ async fn run_execution_progression(
                 candidate: ProgressionProbe {
                     state: Probe::new(0),
                     roundtrip,
+                    buy_quantity,
+                    sell_quantity,
                     submitted: 0,
                     completed: 0,
                     terminal: terminal_tx,
@@ -2849,7 +2905,7 @@ async fn run_execution_progression(
                 free: if roundtrip {
                     quote + net
                 } else {
-                    quote - dec!(100) - buy_fee
+                    quote - buy_cost - buy_quote_fee
                 },
                 locked: dec!(0),
             },
@@ -2899,12 +2955,30 @@ async fn run_execution_progression(
         version: 1,
         boundary: boundary.clone(),
         owner_fingerprint: OWNER_SHA256.into(),
-        rates: vec![],
+        rates: if base_fee {
+            let last_trade = sent
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    MarketEvent::Trade(t) => Some(t),
+                    _ => None,
+                })
+                .unwrap();
+            vec![live::ClosingFeeMarkRate {
+                venue: Venue::Binance,
+                asset: "BTC".into(),
+                quote: "USDT".into(),
+                observed_at: last_trade.timestamp,
+                rate: last_trade.price,
+            }]
+        } else {
+            vec![]
+        },
         symbols: vec![live::ClosingFeeRevaluation {
             symbol: "BTCUSDT".into(),
             fee_at_execution: total_fee,
-            fee_at_mark: total_fee,
-            fee_revaluation: dec!(0),
+            fee_at_mark: marked_fee,
+            fee_revaluation: marked_fee - total_fee,
         }],
     };
     let conversion = live::ConversionScopeEvidence {
@@ -3010,8 +3084,13 @@ async fn run_execution_progression(
     );
     let risk = captured.registered_risk.as_ref().unwrap();
     let cumulative_count = count + if second_run { 2 } else { 0 };
+    let cumulative_volume = if base_fee {
+        dec!(2.001) * if second_run { dec!(2) } else { dec!(1) }
+    } else {
+        rust_decimal::Decimal::from(cumulative_count)
+    };
     assert!(
-        matches!(&risk.pre_trade[0], apexes_risk::RegisteredRiskState::Limits(s) if s.trade_count == cumulative_count as u32 && s.traded_volume == rust_decimal::Decimal::from(cumulative_count))
+        matches!(&risk.pre_trade[0], apexes_risk::RegisteredRiskState::Limits(s) if s.trade_count == cumulative_count as u32 && s.traded_volume == cumulative_volume)
     );
     if successor != Some(SuccessorCoverage::Limits) {
         assert!(
@@ -3034,8 +3113,8 @@ async fn run_execution_progression(
                 .collect::<Vec<_>>(),
             vec![
                 quote,
-                quote + dec!(10) - buy_fee,
-                quote + dec!(10) - buy_fee,
+                quote + post_buy_gain,
+                quote + post_buy_gain,
                 quote + net
             ]
         );
@@ -3044,37 +3123,71 @@ async fn run_execution_progression(
             vec![
                 apexes_backtest::observation_receipt::EquityBalanceInput {
                     asset: "BTC".into(),
-                    balance: dec!(1),
+                    balance: sell_quantity,
                     mark: Some(dec!(110))
                 },
                 apexes_backtest::observation_receipt::EquityBalanceInput {
                     asset: "USDT".into(),
-                    balance: quote - dec!(100) - buy_fee,
+                    balance: quote - buy_cost - buy_quote_fee,
                     mark: None
                 },
             ]
         );
         let ledger = captured.ledger.as_ref().unwrap();
         assert!(ledger.positions.iter().all(|p| p.quantity.is_zero()));
-        assert_eq!(ledger.realized_pnl, vec![("BTCUSDT".into(), dec!(10))]);
+        let ledger_realized = (dec!(110) - buy_cost / sell_quantity) * sell_quantity;
+        assert_eq!(
+            ledger.realized_pnl,
+            vec![("BTCUSDT".into(), ledger_realized)]
+        );
         if fee_bearing {
             use apexes_backtest::fee_evidence::FeeDecisionSource;
             let attribution = ledger.fee_valuation.as_ref().unwrap();
             let account = &attribution.accounts[0];
-            assert_eq!(account.gross_quantity, dec!(0));
-            assert_eq!(account.gross_realized, dec!(10));
-            assert_eq!(account.fees, vec![("USDT".into(), total_fee)]);
+            assert_eq!(account.gross_quantity, buy_quantity - sell_quantity);
+            assert_eq!(account.gross_realized, dec!(10) * sell_quantity);
+            let expected_fees = if base_fee {
+                vec![("BTC".into(), buy_fee), ("USDT".into(), sell_fee)]
+            } else {
+                vec![("USDT".into(), total_fee)]
+            };
+            assert_eq!(account.fees, expected_fees);
             assert_eq!(account.historical_fee, total_fee);
-            assert_eq!(account.gross_realized - account.historical_fee, net);
+            if base_fee {
+                assert_eq!(ledger_realized, dec!(9.90));
+                assert_eq!(total_fee, dec!(0.21));
+                assert_eq!(marked_fee, dec!(0.22));
+                assert_eq!(net, dec!(9.79));
+                assert_eq!(account.gross_quantity, dec!(0.001));
+                assert_eq!(
+                    captured.risk_fill_observations.as_ref().unwrap()[0].positions,
+                    vec![("BTCUSDT".into(), dec!(1))]
+                );
+            }
+            assert_eq!(
+                account.gross_realized + account.gross_quantity * dec!(10) - marked_fee,
+                net
+            );
             assert_eq!(account.missing_execution_valuations, 0);
             assert!(account.external_fees.is_empty());
             let decisions = attribution.decisions.as_ref().unwrap();
             assert_eq!(decisions.len(), 2);
-            for (decision, fee) in decisions.iter().zip([buy_fee, sell_fee]) {
-                assert_eq!(decision.asset, "USDT");
+            for (i, (decision, fee)) in decisions.iter().zip([buy_fee, sell_fee]).enumerate() {
+                let is_base = base_fee && i == 0;
+                assert_eq!(decision.asset, if is_base { "BTC" } else { "USDT" });
                 assert_eq!(decision.fee, fee);
-                assert_eq!(decision.value, Some(fee));
-                assert_eq!(decision.source, FeeDecisionSource::Quote);
+                assert_eq!(
+                    decision.value,
+                    Some(if is_base { buy_fee_value } else { fee })
+                );
+                assert_eq!(
+                    decision.source,
+                    if is_base {
+                        FeeDecisionSource::Base
+                    } else {
+                        FeeDecisionSource::Quote
+                    }
+                );
                 assert!(!decision.external_fee);
             }
         }
@@ -3097,8 +3210,15 @@ async fn run_execution_progression(
         // Independently retained fee totals must match both actual fill
         // attribution and the selected closing mark evidence.
         let mut wrong_marks = marks.clone();
-        wrong_marks.symbols[0].fee_at_execution = dec!(0);
-        wrong_marks.symbols[0].fee_at_mark = dec!(0);
+        if base_fee {
+            // Keeping the execution fee valuation at the closing mark
+            // would erase the actual base-fee revaluation.
+            wrong_marks.symbols[0].fee_at_mark = total_fee;
+            wrong_marks.symbols[0].fee_revaluation = dec!(0);
+        } else {
+            wrong_marks.symbols[0].fee_at_execution = dec!(0);
+            wrong_marks.symbols[0].fee_at_mark = dec!(0);
+        }
         let wrong_inputs = live::ReceiptTransitionEvidence {
             instruments: inputs.instruments,
             collections: live::OpeningClosingEvidenceSelection {
@@ -3278,13 +3398,30 @@ async fn qualify_two_executed_boundaries(
     let opening = opening_risk.registered_risk.unwrap();
     let closing = closing_risk.registered_risk.unwrap();
     assert_eq!(opening.aliases, closing.aliases);
+    let prior_volume: rust_decimal::Decimal = prior
+        .terminals
+        .iter()
+        .flat_map(|o| match &o.remote {
+            apexes_oms::RemoteTerminalEvidence::Found { trades, .. } => trades.as_slice(),
+            _ => panic!("expected terminal fill"),
+        })
+        .map(|f| f.quantity)
+        .sum();
+    let next_volume: rust_decimal::Decimal = terminals
+        .iter()
+        .flat_map(|o| match &o.remote {
+            apexes_oms::RemoteTerminalEvidence::Found { trades, .. } => trades.as_slice(),
+            _ => panic!("expected terminal fill"),
+        })
+        .map(|f| f.quantity)
+        .sum();
     assert!(
         matches!(&opening.pre_trade[0], apexes_risk::RegisteredRiskState::Limits(s)
-        if s.trade_count == 2 && s.traded_volume == dec!(2))
+        if s.trade_count == 2 && s.traded_volume == prior_volume)
     );
     assert!(
         matches!(&closing.pre_trade[0], apexes_risk::RegisteredRiskState::Limits(s)
-        if s.trade_count == 4 && s.traded_volume == dec!(4))
+        if s.trade_count == 4 && s.traded_volume == prior_volume + next_volume)
     );
     assert_ne!(opening.pre_trade[2], closing.pre_trade[2]);
     assert!(
@@ -3460,16 +3597,22 @@ fn seed_executed_risk(
     let checker = match coverage {
         SuccessorCoverage::Limits => successor_limit_checker(),
         SuccessorCoverage::Registered => registered_progression_checker(true, 2),
-        SuccessorCoverage::Executed | SuccessorCoverage::FeeBearing => {
-            registered_progression_checker(true, 4)
-        }
+        SuccessorCoverage::Executed
+        | SuccessorCoverage::FeeBearing
+        | SuccessorCoverage::BaseFee => registered_progression_checker(true, 4),
     };
     if case == ExecutedSuccessorCase::ResetRisk {
         return checker;
     }
-    let buy = callback_probe_intent(false);
+    let mut buy = callback_probe_intent(false);
+    if coverage == SuccessorCoverage::BaseFee {
+        buy.quantity = dec!(1.001);
+    }
     let mut sell = buy.clone();
     sell.side = Side::Sell;
+    if coverage == SuccessorCoverage::BaseFee {
+        sell.quantity = dec!(1);
+    }
     checker.on_order_accepted(&buy, at);
     checker.on_order_accepted(&sell, at);
     if coverage == SuccessorCoverage::Limits {
@@ -3485,7 +3628,10 @@ fn seed_executed_risk(
             trade.price = price;
             checker.on_market_event(&event).unwrap();
         }
-        let equity_history = if coverage == SuccessorCoverage::FeeBearing {
+        let equity_history = if matches!(
+            coverage,
+            SuccessorCoverage::BaseFee | SuccessorCoverage::FeeBearing
+        ) {
             [
                 dec!(100000),
                 dec!(100009.90),
