@@ -307,3 +307,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Rollback-only multi-boundary staging qualification](2026-11-29-apexes-rollback-batch-staging-design.md) stages the exact selected chain against real OMS checkpoint locks and rows with mandatory rollback; no new persistent acknowledgement schema, commit path or recovery authority.
 
 [Managed final-stop rollback staging](2026-11-29-apexes-managed-final-stop-staging-design.md) qualifies the exact actual quiesced final capture and durable selected periodic chain before ordinary publication, keeping diagnostic outcome and acknowledged checkpoint separate.
+
+[Persistent batch acknowledgement schema and inspection](2026-11-29-apexes-persistent-batch-inspection-design.md) reserves the actual bounded batch/member schema, qualifies rollback-only staging and restart-safe exact independently selected inspection; production batch commit and repeatable startup remain disabled.

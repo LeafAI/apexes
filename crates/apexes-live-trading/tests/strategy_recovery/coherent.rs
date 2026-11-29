@@ -2064,7 +2064,7 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
         let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
         if fail_commit {
             let function = if terminal_only {
-                "CREATE FUNCTION refuse_periodic_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF to_regclass('pg_temp.apexes_rollback_batch_members') IS NULL THEN RAISE EXCEPTION 'injected periodic commit failure'; END IF; RETURN NEW; END; $$"
+                "CREATE FUNCTION refuse_periodic_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NOT EXISTS(SELECT 1 FROM strategy_checkpoint_batch) THEN RAISE EXCEPTION 'injected periodic commit failure'; END IF; RETURN NEW; END; $$"
             } else {
                 "CREATE FUNCTION refuse_periodic_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected periodic commit failure'; END; $$"
             };
@@ -2611,6 +2611,17 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
             }
             Some(b_receipt)
         };
+        // Neither successful nor refused diagnostic staging commits
+        // persistent acknowledgement rows.
+        let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        for query in [
+            "SELECT count(*) FROM strategy_checkpoint_batch",
+            "SELECT count(*) FROM strategy_checkpoint_batch_members",
+        ] {
+            let count: i64 = sqlx::query_scalar(query).fetch_one(&pool).await.unwrap();
+            assert_eq!(count, 0);
+        }
+        pool.close().await;
         assert_eq!(fixture.claim_count().await, 1);
         if fail_commit {
             assert!(
@@ -2666,6 +2677,17 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
                 .unwrap()
                 .unwrap();
             assert_eq!(retained, later.envelope);
+            drop(store);
+            if !collision {
+                let proposal = staging.outcome().unwrap().as_ref().unwrap();
+                super::persistent_batch_fixture::exercise(
+                    &fixture,
+                    &terminal,
+                    proposal,
+                    staging.retained(),
+                )
+                .await;
+            }
         }
         let reopened_early =
             apexes_live_trading::periodic_candidate_receipt::PeriodicCandidateReceipt::read(
@@ -3314,6 +3336,13 @@ async fn periodic_extension_requires_fresh_locked_execution() {
             .await
             .unwrap();
         assert_eq!(count, 0);
+        for query in [
+            "SELECT count(*) FROM strategy_checkpoint_batch",
+            "SELECT count(*) FROM strategy_checkpoint_batch_members",
+        ] {
+            let count: i64 = sqlx::query_scalar(query).fetch_one(&pool).await.unwrap();
+            assert_eq!(count, 0);
+        }
     };
     assert_original().await;
     // Invalid digests, real claim/head/journal lock contention, and
@@ -3334,6 +3363,7 @@ async fn periodic_extension_requires_fresh_locked_execution() {
         "SELECT singleton FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE",
         "SELECT singleton FROM strategy_checkpoint_head WHERE singleton FOR UPDATE",
         "LOCK TABLE orders IN ACCESS EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch_members IN ACCESS EXCLUSIVE MODE NOWAIT",
     ] {
         let mut tx = pool.begin().await.unwrap();
         sqlx::query(lock).execute(&mut *tx).await.unwrap();
@@ -3346,6 +3376,21 @@ async fn periodic_extension_requires_fresh_locked_execution() {
         assert_original().await;
         assert!(!health.is_engaged());
     }
+    sqlx::query("CREATE FUNCTION alter_staged_batch_member() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.attachment = decode('00','hex'); RETURN NEW; END; $$")
+        .execute(&pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER alter_staged_batch_member BEFORE INSERT ON strategy_checkpoint_batch_members FOR EACH ROW EXECUTE FUNCTION alter_staged_batch_member()")
+        .execute(&pool).await.unwrap();
+    assert!(
+        stage_periodic_batch_rollback(&mut manager, &periodic, final_selected)
+            .await
+            .is_err()
+    );
+    assert_original().await;
+    assert!(!health.is_engaged());
+    sqlx::query("DROP TRIGGER alter_staged_batch_member ON strategy_checkpoint_batch_members")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("CREATE FUNCTION alter_staged_periodic_boundary() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.capture = decode('00','hex'); RETURN NEW; END; $$")
         .execute(&pool).await.unwrap();
     sqlx::query("CREATE TRIGGER alter_staged_periodic_boundary BEFORE INSERT ON strategy_checkpoint_boundary FOR EACH ROW EXECUTE FUNCTION alter_staged_periodic_boundary()")
