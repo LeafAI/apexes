@@ -497,16 +497,40 @@ impl OpeningEquityPreview {
     }
 }
 
-/// Verify the selected opening history separately from the actual cold
-/// capture; only then reconstruct a counterfactual first equity sample.
-pub(crate) fn preview_opening_equity(
+/// Private isolated mark projection; never exposed to a runtime initializer.
+pub(crate) struct OpeningMarkProjection {
+    ledger: PortfolioLedger,
+    instruments: HashMap<String, Instrument>,
+    marks: HashMap<String, Decimal>,
+    sources: HashMap<String, DateTime<Utc>>,
+    quote: String,
+}
+
+impl OpeningMarkProjection {
+    pub(crate) fn inputs_at(
+        &self,
+        at: DateTime<Utc>,
+    ) -> Result<(Vec<EquityBalanceInput>, Decimal), E> {
+        equity_inputs(&self.ledger, &self.marks, &self.sources, at, &self.quote)
+    }
+
+    pub(crate) fn mark_sources(
+        &self,
+        inputs: &[EquityBalanceInput],
+    ) -> Vec<(String, DateTime<Utc>)> {
+        inputs
+            .iter()
+            .filter_map(|r| self.sources.get(&r.asset).map(|t| (r.asset.clone(), *t)))
+            .collect()
+    }
+}
+
+pub(crate) fn reconstruct_opening_marks(
     instruments: &[Instrument],
     opening: &OpeningWalletEvidence,
     allocation: &OpeningTrackedAssetEvidence,
     history: (&crate::OpeningObservationEvidence, &[CompletedObservation]),
-    first: &CompletedObservation,
-    retained_first: &EquityObservation,
-) -> Result<OpeningEquityPreview, crate::CoherentInspectionError> {
+) -> Result<OpeningMarkProjection, crate::CoherentInspectionError> {
     let initial = allocation.opening_map(opening)?;
     let quote = instruments
         .first()
@@ -518,7 +542,7 @@ pub(crate) fn preview_opening_equity(
         || initial.len() > 128
         || initial.values().any(|b| !bounded(*b))
         || history.1.len() > 8192
-        || history.1.iter().chain(std::iter::once(first)).any(|r| {
+        || history.1.iter().any(|r| {
             matches!(&r.event, MarketEvent::Trade(t) if !bounded(t.price) || t.price <= Decimal::ZERO)
         })
         || instruments.iter().any(|i| {
@@ -530,16 +554,6 @@ pub(crate) fn preview_opening_equity(
                     .is_none_or(|b| b == quote || !bases.insert(b))
                 || by_symbol.insert(i.symbol.clone(), i.clone()).is_some()
         })
-        || first.cursor.ordinal
-            != opening
-                .predecessor
-                .cursor
-                .ordinal
-                .checked_add(1)
-                .ok_or(E::EquityMismatch)?
-        || first.cursor.observed_at <= opening.wallet.window.finished_at
-        || retained_first.observation != 1
-        || retained_first.applied_fills != 0
     {
         return Err(E::EquityMismatch.into());
     }
@@ -573,15 +587,48 @@ pub(crate) fn preview_opening_equity(
         opening.predecessor.cursor.observed_at,
         quote,
     )?;
+    Ok(OpeningMarkProjection {
+        ledger,
+        instruments: by_symbol,
+        marks,
+        sources,
+        quote: quote.into(),
+    })
+}
+
+/// Verify the selected opening history separately from the actual cold
+/// capture; only then reconstruct a counterfactual first equity sample.
+pub(crate) fn preview_opening_equity(
+    instruments: &[Instrument],
+    opening: &OpeningWalletEvidence,
+    allocation: &OpeningTrackedAssetEvidence,
+    history: (&crate::OpeningObservationEvidence, &[CompletedObservation]),
+    first: &CompletedObservation,
+    retained_first: &EquityObservation,
+) -> Result<OpeningEquityPreview, crate::CoherentInspectionError> {
+    if first.cursor.ordinal
+        != opening
+            .predecessor
+            .cursor
+            .ordinal
+            .checked_add(1)
+            .ok_or(E::EquityMismatch)?
+        || first.cursor.observed_at <= opening.wallet.window.finished_at
+        || retained_first.observation != 1
+        || retained_first.applied_fills != 0
+        || matches!(&first.event, MarketEvent::Trade(t) if !bounded(t.price) || t.price <= Decimal::ZERO)
+    {
+        return Err(E::EquityMismatch.into());
+    }
+    let mut projection = reconstruct_opening_marks(instruments, opening, allocation, history)?;
     observe(
-        &mut ledger,
+        &mut projection.ledger,
         std::slice::from_ref(first),
-        &by_symbol,
-        &mut marks,
-        Some(&mut sources),
+        &projection.instruments,
+        &mut projection.marks,
+        Some(&mut projection.sources),
     )?;
-    let (first_inputs, first_equity) =
-        equity_inputs(&ledger, &marks, &sources, first.cursor.observed_at, quote)?;
+    let (first_inputs, first_equity) = projection.inputs_at(first.cursor.observed_at)?;
     // The actual first sample must at least use the same allocation;
     // mark/value differences are reported rather than declared qualified.
     if !retained_first
@@ -592,10 +639,7 @@ pub(crate) fn preview_opening_equity(
     {
         return Err(E::EquityMismatch.into());
     }
-    let first_mark_sources = first_inputs
-        .iter()
-        .filter_map(|r| sources.get(&r.asset).map(|t| (r.asset.clone(), *t)))
-        .collect();
+    let first_mark_sources = projection.mark_sources(&first_inputs);
     Ok(OpeningEquityPreview {
         first_observed_at: first.cursor.observed_at,
         first_inputs,

@@ -2859,6 +2859,156 @@ async fn managed_multi_asset_opening_preview_qualifies_but_cold_progression_refu
     assert!(evidence.write_new(&path).is_err());
     let reopened = live::OpeningObservationEvidence::read(&path).unwrap();
     assert_eq!(reopened, evidence);
+    let mark_evidence = live::OpeningMarkEvidenceSelection {
+        opening: &opening,
+        opening_sha256: opening.sha256(),
+        tracked_balances: &tracked,
+        instruments: &instruments,
+        history: &reopened,
+        records: &records,
+    };
+    let mark_receipt = previous
+        .inspect_opening_mark_receipt(mark_evidence)
+        .unwrap();
+    assert_eq!(mark_receipt.equity(), dec!(1700));
+    assert_eq!(mark_receipt.collected_at(), opening.collected_at());
+    assert_eq!(
+        mark_receipt.inputs(),
+        &[
+            EquityBalanceInput {
+                asset: "BNB".into(),
+                balance: dec!(1),
+                mark: Some(dec!(300))
+            },
+            EquityBalanceInput {
+                asset: "BTC".into(),
+                balance: dec!(4),
+                mark: Some(dec!(100))
+            },
+            EquityBalanceInput {
+                asset: "USDT".into(),
+                balance: dec!(1000),
+                mark: None
+            },
+        ]
+    );
+    assert_eq!(
+        mark_receipt.marks(),
+        &[
+            live::OpeningMarkSource {
+                asset: "BNB".into(),
+                venue: Venue::Binance,
+                symbol: "BNBUSDT".into(),
+                price: dec!(300),
+                source_at: checkpoint_cursor.observed_at
+            },
+            live::OpeningMarkSource {
+                asset: "BTC".into(),
+                venue: Venue::Binance,
+                symbol: "BTCUSDT".into(),
+                price: dec!(100),
+                source_at: checkpoint_cursor.observed_at - chrono::TimeDelta::seconds(10)
+            },
+        ]
+    );
+    let mark_path = dir.join("opening-marks.json");
+    mark_receipt.write_new(&mark_path).unwrap();
+    assert!(mark_receipt.write_new(&mark_path).is_err());
+    assert!(live::OpeningMarkReceipt::read(&mark_path, &"0".repeat(64)).is_err());
+    let sealed = live::OpeningMarkReceipt::read(&mark_path, mark_receipt.sha256()).unwrap();
+    sealed
+        .requalify(&previous, mark_evidence, mark_receipt.sha256())
+        .unwrap();
+    assert!(
+        sealed
+            .requalify(&previous, mark_evidence, &"0".repeat(64))
+            .is_err()
+    );
+    for (history, rows) in [
+        (&missing, missing_records.as_slice()),
+        (&stale, stale_records.as_slice()),
+        (&expires, expires_records.as_slice()),
+    ] {
+        let result = previous.inspect_opening_mark_receipt(live::OpeningMarkEvidenceSelection {
+            history,
+            records: rows,
+            ..mark_evidence
+        });
+        assert!(
+            matches!(
+                result,
+                Err(live::CoherentInspectionError::Ledger(
+                    live::LedgerContinuityError::EquityMismatch
+                ))
+            ),
+            "{result:?}"
+        );
+    }
+    let altered_marks = vec![
+        record(9, -10, "BTCUSDT", dec!(100)),
+        record(10, 0, "BNBUSDT", dec!(301)),
+    ];
+    assert!(
+        previous
+            .inspect_opening_mark_receipt(live::OpeningMarkEvidenceSelection {
+                records: &altered_marks,
+                ..mark_evidence
+            })
+            .is_err()
+    );
+    let alternate_history = make_history(&altered_marks);
+    let alternate = live::OpeningMarkEvidenceSelection {
+        history: &alternate_history,
+        records: &altered_marks,
+        ..mark_evidence
+    };
+    assert_eq!(
+        previous
+            .inspect_opening_mark_receipt(alternate)
+            .unwrap()
+            .equity(),
+        dec!(1701)
+    );
+    assert!(
+        sealed
+            .requalify(&previous, alternate, mark_receipt.sha256())
+            .is_err()
+    );
+    let mut changed_allocation = tracked.clone();
+    changed_allocation[0].1 = dec!(2);
+    assert!(
+        previous
+            .inspect_opening_mark_receipt(live::OpeningMarkEvidenceSelection {
+                tracked_balances: &changed_allocation,
+                ..mark_evidence
+            })
+            .is_err()
+    );
+    assert!(
+        previous
+            .inspect_opening_mark_receipt(live::OpeningMarkEvidenceSelection {
+                opening_sha256: &"0".repeat(64),
+                ..mark_evidence
+            })
+            .is_err()
+    );
+    assert!(
+        previous
+            .inspect_opening_mark_receipt(live::OpeningMarkEvidenceSelection {
+                instruments: &instruments[..1],
+                ..mark_evidence
+            })
+            .is_err()
+    );
+    // A changed receipt body cannot pass the independent digest selection.
+    let mut tampered: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&mark_path).unwrap()).unwrap();
+    tampered["body"]["marks"][0]["price"] = serde_json::json!("301");
+    let tampered_path = dir.join("tampered-marks.json");
+    std::fs::write(&tampered_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+    assert!(live::OpeningMarkReceipt::read(&tampered_path, mark_receipt.sha256()).is_err());
+    assert_eq!(fixture.claim_count().await, 0);
+    let prior_selection = previous.clone();
     drop(store);
     let checker = registered_progression_checker(true, 2);
     let pristine = checker.inspect_registered_state().unwrap();
@@ -3052,6 +3202,9 @@ async fn managed_multi_asset_opening_preview_qualifies_but_cold_progression_refu
         .await
         .unwrap()
     );
+    sealed
+        .requalify(&prior_selection, mark_evidence, mark_receipt.sha256())
+        .unwrap();
     assert_eq!(fixture.claim_count().await, 1);
     store
         .verify_coherent_boundary(run.selection.receipt())

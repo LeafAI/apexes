@@ -85,6 +85,10 @@ pub use recovery_warmup::{WarmupInspectionError, inspect_no_order_warmup};
 
 mod recovery_ledger_application;
 pub use recovery_ledger_application::OpeningEquityPreview;
+mod recovery_opening_marks;
+pub use recovery_opening_marks::{
+    OpeningMarkEvidenceSelection, OpeningMarkReceipt, OpeningMarkSource,
+};
 mod recovery_limit_replay;
 
 mod recovery_transition;
