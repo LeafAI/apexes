@@ -22,6 +22,8 @@ pub enum SuccessorContinuityError {
     Inventory,
     #[error("successor opening history disagrees with retained observations")]
     OpeningHistory,
+    #[error("selected market source evidence does not qualify against the reference")]
+    SourceEvidence,
     #[error("execution identities overlap between runs")]
     ExecutionOverlap,
     #[error(

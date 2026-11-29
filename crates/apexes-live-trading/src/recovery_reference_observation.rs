@@ -105,6 +105,9 @@ impl ReferenceObservationReceipt {
         }
         Ok(bytes)
     }
+    pub(crate) fn scope(&self) -> &[(Venue, String)] {
+        &self.body.scope
+    }
     pub(crate) fn history(&self) -> &ObservationReceipt {
         &self.body.history
     }
