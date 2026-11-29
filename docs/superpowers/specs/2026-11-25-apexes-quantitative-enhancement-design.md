@@ -197,3 +197,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Unified receipt-bound risk progression](2026-11-29-apexes-unified-risk-progression-design.md) composes the supported registered and separate monitor progression checks with exact wallet and risk handoffs into a distinct historical witness, without live restoration or startup authority.
 
 [Progression-bound successor qualification](2026-11-29-apexes-progression-bound-successor-design.md) requalifies both independently selected progression witnesses and binds their exact digests to the complete dual-handoff successor result, without live restoration or startup authority.
+
+[Nonzero direct Spot progression](2026-11-29-apexes-nonzero-spot-progression-design.md) exercises the unified risk progression witness on actual managed local order and fill callbacks with independently selected mock exchange evidence, without granting startup authority.
