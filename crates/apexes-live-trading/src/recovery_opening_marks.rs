@@ -282,7 +282,8 @@ pub struct SeededFirstEquityPreview {
 }
 
 /// One exact counterfactual valuation alongside the corresponding actual sample.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SeededEquitySample {
     pub cursor: StateCursor,
     pub inputs: Vec<EquityBalanceInput>,
@@ -291,8 +292,9 @@ pub struct SeededEquitySample {
     pub retained: apexes_backtest::observation_receipt::EquityObservation,
 }
 
-/// Complete no-order counterfactual history, not a runnable risk state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Complete counterfactual history, not a runnable risk state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SeededEquityHistory {
     pub opening_mark_sha256: String,
     pub transition_sha256: String,
@@ -370,6 +372,26 @@ impl crate::CoherentRecoverySelection {
         evidence: &crate::ReceiptTransitionEvidence<'_>,
         seed: SeededFirstEquitySelection<'_>,
     ) -> Result<SeededEquityHistory, CoherentInspectionError> {
+        Ok(self
+            .qualify_seeded_execution_equity(store, ems_postgres_url, strategies, evidence, seed)
+            .await?
+            .0)
+    }
+
+    pub(crate) async fn qualify_seeded_execution_equity<S: apexes_strategy::Strategy>(
+        &self,
+        store: &mut apexes_oms::OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::ReceiptTransitionEvidence<'_>,
+        seed: SeededFirstEquitySelection<'_>,
+    ) -> Result<
+        (
+            SeededEquityHistory,
+            Vec<apexes_backtest::observation_receipt::FillObservationPrefix>,
+        ),
+        CoherentInspectionError,
+    > {
         let (transition, _, _) = self
             .qualify_receipt_bound_transition(store, ems_postgres_url, strategies, evidence)
             .await?;
@@ -404,13 +426,17 @@ impl crate::CoherentRecoverySelection {
             &fills,
             (boundary.order_count, boundary.fill_count),
         )?;
-        seeded_history_result(
+        let history = seeded_history_result(
             evidence.instruments,
             &qualified,
             &transition,
             &capture,
             previews,
-        )
+        )?;
+        let prefixes = capture
+            .fill_observation_prefixes
+            .ok_or(crate::LedgerContinuityError::FeeMismatch)?;
+        Ok((history, prefixes))
     }
 
     /// Independently requalify the actual transition and the selected opening
