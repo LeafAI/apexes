@@ -84,6 +84,7 @@ mod recovery_warmup;
 pub use recovery_warmup::{WarmupInspectionError, inspect_no_order_warmup};
 
 mod recovery_ledger_application;
+pub use recovery_ledger_application::OpeningEquityPreview;
 mod recovery_limit_replay;
 
 mod recovery_transition;
