@@ -293,3 +293,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Reference depth source qualification](2026-11-29-apexes-reference-depth-source-design.md) rechecks independently selected original collector journals and ordered manifests against an exact reference depth window, without treating supplied collector integrity as authenticated source provenance.
 
 [Durable reference-depth source witness](2026-11-29-apexes-sealed-depth-source-design.md) seals the original selected coverage and exact collector identity mappings and classifications, requiring fresh original evidence without granting provenance or runtime authority.
+
+[Opt-in periodic coherent candidates](2026-11-29-apexes-periodic-candidate-capture-design.md) inspect completed callback boundaries without publishing an authoritative intermediate checkpoint or consuming the existing one-time claim.

@@ -192,6 +192,7 @@ pub async fn run_unified_event_loop(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -229,6 +230,44 @@ pub async fn run_unified_event_loop_with_observation_capture(
         None,
         None,
         observations,
+        None,
+    )
+    .await
+}
+
+/// Optional detached candidates at completed market callback boundaries.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_unified_event_loop_with_periodic_capture(
+    config: UnifiedLoopConfig,
+    market_events: impl Stream<Item = MarketEvent> + Unpin,
+    clock: BacktestClock,
+    executor: Arc<dyn OrderExecutor>,
+    liquidation_policy: Arc<dyn LiquidationPolicy>,
+    supplemental_fills: impl SupplementalFillSource,
+    ems: Arc<dyn Ems>,
+    strategy: impl Strategy,
+    stop_signal: Option<tokio::sync::oneshot::Receiver<()>>,
+    latency_model: Option<LatencyModel>,
+    observations: Option<&mut Option<crate::observation_receipt::CapturedObservations>>,
+    periodic: Option<&mut crate::periodic_capture::PeriodicCapture>,
+) -> Result<BacktestReport, ApexesError> {
+    run_unified_event_loop_with_attribution(
+        config,
+        market_events,
+        clock,
+        executor,
+        liquidation_policy,
+        supplemental_fills,
+        ems,
+        strategy,
+        stop_signal,
+        latency_model,
+        None,
+        None,
+        None,
+        None,
+        observations,
+        periodic,
     )
     .await
 }
@@ -250,6 +289,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     lifecycle_evidence: Option<&mut crate::lifecycle_archive::Evidence>,
     mut submission_journal: Option<&mut crate::submission_journal::Journal>,
     observations: Option<&mut Option<crate::observation_receipt::CapturedObservations>>,
+    mut periodic: Option<&mut crate::periodic_capture::PeriodicCapture>,
 ) -> Result<BacktestReport, ApexesError> {
     let instruments_by_symbol: HashMap<String, Instrument> = config
         .instruments
@@ -353,6 +393,15 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     let checkpoint_predecessor = executor.checkpoint_predecessor();
     let mut checkpoint_cursor = checkpoint_predecessor.as_ref().map(|p| p.cursor);
     let mut checkpoint_invalid = arrivals.is_some() || latency_model.is_some();
+    if periodic.as_ref().is_some_and(|p| {
+        !p.attempts().is_empty()
+            || observations.is_none()
+            || checkpoint_predecessor.is_none()
+            || checkpoint_invalid
+    }) {
+        return Err(ApexesError::InvalidBacktestConfig {reason:"periodic candidates require a fresh output, explicit stop capture and compatible clock".into()});
+    }
+    let mut periodic_invalid = false;
     let mut observation_capture = if let Some(output) = observations.as_ref() {
         let previous = checkpoint_predecessor
             .as_ref()
@@ -1303,6 +1352,30 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     }
                 }
 
+                if let (Some(periodic),Some(previous),Some(cursor),Some(capture)) =
+                    (periodic.as_deref_mut(),checkpoint_predecessor.as_ref(),checkpoint_cursor,observation_capture.as_ref())
+                    && periodic.due(previous.cursor,cursor)
+                {
+                    use crate::periodic_capture::PeriodicRefusal as R;
+                    let snapshot=(|| {
+                        if checkpoint_invalid || periodic_invalid {return Err(R::InvalidBoundary);}
+                        let mut captured=capture.clone().finish(cursor).map_err(|_|R::CaptureFailed)?;
+                        captured.opening_risk=opening_risk.clone();
+                        captured.ledger=Some(ledger.inspect_evidence().map_err(|_|R::CaptureFailed)?);
+                        captured.registered_risk=risk_checker.as_ref().map(|c|c.inspect_registered_state()).transpose().map_err(|_|R::CaptureFailed)?;
+                        captured.market_monitor=market_condition_monitor.as_ref().map(|(_,_,m)|m.inspect_checkpoint()).transpose().map_err(|_|R::CaptureFailed)?;
+                        if !config.margin_tiers.is_empty() {
+                            if config.margin_tiers.len()>128 || config.margin_tiers.values().any(|t|t.tiers.len()>128) {return Err(R::CaptureFailed);}
+                            let mut tiers=config.margin_tiers.iter().map(|(s,t)|(s.clone(),t.clone())).collect::<Vec<_>>();
+                            tiers.sort_by(|a,b|a.0.cmp(&b.0));
+                            captured.margin_tiers=Some(tiers);
+                        }
+                        captured.closing_risk_captured_at=Some(chrono::Utc::now());
+                        Ok(captured)
+                    })();
+                    Box::pin(periodic.inspect(previous,cursor,correlation.last_intent(),&strategy,executor.as_ref(),snapshot)).await;
+                }
+
                 if let Some(handle) = &mut control {
                     let drain_result = handle.drain_commands(&mut strategy);
                     if drain_result.stop_requested {
@@ -1429,6 +1502,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     Some(evidence) => notifications.deliver_persisted(&mut strategy, now, newly_applied, &evidence),
                     None => notifications.deliver(&mut strategy, now, FillSource::Supplemental, newly_applied, &correlation),
                 };
+                if !applied || !returned { periodic_invalid=true; }
                 if applied {
                     executor.acknowledge_supplemental_notifications(newly_applied, returned).await;
                     if returned {

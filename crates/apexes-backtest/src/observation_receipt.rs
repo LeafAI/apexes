@@ -787,6 +787,7 @@ impl CapturedObservations {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ObservationCapture {
     predecessor: StateCursor,
     clock: ObservationClock,

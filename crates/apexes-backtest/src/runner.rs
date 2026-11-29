@@ -400,6 +400,7 @@ pub async fn run_backtest(
         lifecycle_evidence.as_mut(),
         submission_journal.as_mut(),
         None,
+        None,
     )
     .await?;
     if fill_origins.len() != report.trades.len() {
