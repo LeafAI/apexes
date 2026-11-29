@@ -1972,6 +1972,7 @@ async fn zero_fill_terminal_callback_is_included_in_the_coherent_boundary() {
 struct FlatTransitionFixture {
     selection: apexes_live_trading::CoherentRecoverySelection,
     instruments: Vec<Instrument>,
+    records: Vec<apexes_backtest::observation_receipt::CompletedObservation>,
     opening_risk_receipt: apexes_live_trading::OpeningRiskReceipt,
     opening_risk_digest: String,
     closing_risk_receipt: apexes_live_trading::ClosingRiskReceipt,
@@ -2043,6 +2044,9 @@ async fn flat_boundary_with_checker(
 enum MarkHistory {
     Opening,
     MultiAsset,
+    MultiExpired,
+    MultiReplacement,
+    MultiReordered,
     Expired,
     Replacement,
     Reordered,
@@ -2071,7 +2075,15 @@ async fn flat_boundary_with_quote(
     };
     use apexes_live_trading as live;
     let start = previous.receipt().cursor.observed_at;
-    let multi = mark_history == Some(MarkHistory::MultiAsset);
+    let multi = matches!(
+        mark_history,
+        Some(
+            MarkHistory::MultiAsset
+                | MarkHistory::MultiExpired
+                | MarkHistory::MultiReplacement
+                | MarkHistory::MultiReordered
+        )
+    );
     let instruments = if multi {
         multi_asset_instruments()
     } else {
@@ -2102,6 +2114,26 @@ async fn flat_boundary_with_quote(
         let (trade_at, price) = match history {
             MarkHistory::Opening | MarkHistory::MultiAsset => {
                 (at + chrono::TimeDelta::microseconds(1), dec!(110))
+            }
+            MarkHistory::MultiExpired => (at + chrono::TimeDelta::seconds(12), dec!(110)),
+            MarkHistory::MultiReplacement => {
+                let replacement_at = at + chrono::TimeDelta::seconds(12);
+                let mut replacement = mark(replacement_at, dec!(310));
+                let MarketEvent::MarkPrice(update) = &mut replacement else {
+                    unreachable!()
+                };
+                update.symbol = "BNBUSDT".into();
+                events.push(replacement);
+                expected_marks.push(dec!(110));
+                (
+                    replacement_at + chrono::TimeDelta::microseconds(1),
+                    dec!(110),
+                )
+            }
+            MarkHistory::MultiReordered => {
+                events.push(mark(at - chrono::TimeDelta::seconds(1), dec!(120)));
+                expected_marks.push(dec!(120));
+                (at + chrono::TimeDelta::seconds(1), dec!(120))
             }
             MarkHistory::Expired => (at + chrono::TimeDelta::seconds(301), dec!(110)),
             MarkHistory::Replacement => {
@@ -2138,7 +2170,13 @@ async fn flat_boundary_with_quote(
     let event_count = events.len();
     let delayed = matches!(
         mark_history,
-        Some(MarkHistory::Expired | MarkHistory::Replacement)
+        Some(
+            MarkHistory::Expired
+                | MarkHistory::Replacement
+                | MarkHistory::MultiExpired
+                | MarkHistory::MultiReplacement
+                | MarkHistory::MultiReordered
+        )
     );
     let (market_tx, market_rx) = futures::channel::mpsc::unbounded();
     let provider: Arc<dyn MarketDataProvider> = if delayed {
@@ -2153,7 +2191,14 @@ async fn flat_boundary_with_quote(
     let registry = registry_with(Arc::new(MockExecutionGateway::new()), provider);
     let consumer_clock = matches!(
         mark_history,
-        Some(MarkHistory::Expired | MarkHistory::Replacement | MarkHistory::Reordered)
+        Some(
+            MarkHistory::Expired
+                | MarkHistory::Replacement
+                | MarkHistory::Reordered
+                | MarkHistory::MultiExpired
+                | MarkHistory::MultiReplacement
+                | MarkHistory::MultiReordered
+        )
     );
     if consumer_clock {
         registry
@@ -2248,8 +2293,16 @@ async fn flat_boundary_with_quote(
         use apexes_backtest::observation_receipt::EquityBalanceInput;
         let samples = capture.equity_observations.as_ref().unwrap();
         assert_eq!(samples.len(), expected_marks.len());
-        for (sample, price) in samples.iter().zip(expected_marks) {
-            let equity = quote + base * price + if multi { dec!(1) } else { dec!(0) };
+        for (index, (sample, price)) in samples.iter().zip(expected_marks).enumerate() {
+            let bnb_mark = (mark_history == Some(MarkHistory::MultiReplacement) && index > 0)
+                .then_some(dec!(310));
+            let equity = quote
+                + base * price
+                + if multi {
+                    bnb_mark.unwrap_or(dec!(1))
+                } else {
+                    dec!(0)
+                };
             assert_eq!(sample.applied_fills, 0);
             assert_eq!(sample.valuation, Some(equity));
             assert_eq!(sample.dispatched, equity);
@@ -2273,7 +2326,7 @@ async fn flat_boundary_with_quote(
                     EquityBalanceInput {
                         asset: "BNB".into(),
                         balance: dec!(1),
-                        mark: None,
+                        mark: bnb_mark,
                     },
                 );
             }
@@ -2357,6 +2410,32 @@ async fn flat_boundary_with_quote(
                     (chrono::TimeDelta::zero()..=chrono::TimeDelta::minutes(5))
                         .contains(&(times[1] - reordered.timestamp))
                 );
+            }
+            MarkHistory::MultiExpired | MarkHistory::MultiReplacement => {
+                let bnb_source = start - chrono::TimeDelta::seconds(280);
+                assert!(times[0] - bnb_source <= chrono::TimeDelta::minutes(5));
+                assert!(times[1] - bnb_source > chrono::TimeDelta::minutes(5));
+                if mark_history == Some(MarkHistory::MultiReplacement) {
+                    let MarketEvent::MarkPrice(replacement) = &events[1] else {
+                        unreachable!()
+                    };
+                    assert_eq!(replacement.symbol, "BNBUSDT");
+                    assert!(times[1] >= replacement.timestamp);
+                    assert!(
+                        times
+                            .last()
+                            .unwrap()
+                            .signed_duration_since(replacement.timestamp)
+                            <= chrono::TimeDelta::minutes(5)
+                    );
+                }
+            }
+            MarkHistory::MultiReordered => {
+                let MarketEvent::MarkPrice(reordered) = &events[1] else {
+                    unreachable!()
+                };
+                assert!(reordered.timestamp < at);
+                assert!(times[1] - reordered.timestamp <= chrono::TimeDelta::minutes(5));
             }
             MarkHistory::Opening | MarkHistory::MultiAsset => unreachable!(),
         }
@@ -2458,6 +2537,7 @@ async fn flat_boundary_with_quote(
         selection: live::CoherentRecoverySelection::new(previous.clone(), boundary.clone())
             .unwrap(),
         instruments,
+        records,
         opening_risk_receipt,
         opening_risk_digest,
         closing_risk_receipt,
@@ -3402,6 +3482,358 @@ async fn managed_multi_asset_opening_preview_qualifies_but_cold_progression_refu
         .await
         .unwrap()
     );
+    assert_eq!(fixture.claim_count().await, 1);
+    store
+        .verify_coherent_boundary(run.selection.receipt())
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    drop(store);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_seeded_multi_asset_histories_qualify_replacement_and_refuse_expiry_or_regression()
+{
+    for history in [
+        MarkHistory::MultiReplacement,
+        MarkHistory::MultiExpired,
+        MarkHistory::MultiReordered,
+    ] {
+        Box::pin(exercise_seeded_mark_history(history)).await;
+    }
+}
+
+async fn exercise_seeded_mark_history(history: MarkHistory) {
+    use apexes_backtest::observation_receipt::{
+        CompletedObservation, EquityBalanceInput, ObservationClock, ObservationReceipt,
+    };
+    use apexes_live_trading as live;
+    use apexes_oms::SpotEvidenceBalance;
+    let fixture = Fixture::new().await;
+    let mut store = fixture.store().await;
+    let mut state_identity = identity();
+    state_identity.scope = "live:strategy-restore-owner:BNBUSDT,BTCUSDT".into();
+    let checkpoint_cursor = StateCursor {
+        ordinal: 10,
+        observed_at: Utc::now() - chrono::TimeDelta::seconds(10),
+    };
+    let envelope = capture(&Probe::new(42), state_identity.clone(), checkpoint_cursor).unwrap();
+    let receipt = store
+        .publish_strategy_checkpoint(None, &state_identity, checkpoint_cursor, &envelope)
+        .await
+        .unwrap();
+    let previous = RecoverySelection::new(OWNER_SHA256.into(), receipt, HashMap::new()).unwrap();
+    let instruments = multi_asset_instruments();
+    let tracked = vec![
+        ("BNB".to_string(), dec!(1)),
+        ("BTC".to_string(), dec!(4)),
+        ("USDT".to_string(), dec!(1000)),
+    ];
+    let source = CollectionSource {
+        terminal: None,
+        owner: OWNER_SHA256.into(),
+        open: 0,
+        wallet: Some(
+            tracked
+                .iter()
+                .map(|(asset, amount)| {
+                    (
+                        asset.clone(),
+                        SpotEvidenceBalance {
+                            free: *amount,
+                            locked: dec!(0),
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        calls: Default::default(),
+    };
+    let strategy = serde_json::json!({"RustNative":{"name":"fixture"}});
+    let opening = previous
+        .collect_opening_spot_receipt(
+            &mut store,
+            &fixture.url,
+            &source,
+            &strategy,
+            &instruments,
+            &tracked,
+        )
+        .await
+        .unwrap();
+    let bnb_source = checkpoint_cursor.observed_at
+        - chrono::TimeDelta::seconds(if history == MarkHistory::MultiReordered {
+            10
+        } else {
+            280
+        });
+    let record = |ordinal, timestamp, symbol: &str, price| CompletedObservation {
+        cursor: StateCursor {
+            ordinal,
+            observed_at: timestamp,
+        },
+        event: MarketEvent::MarkPrice(apexes_core::MarkPriceUpdate {
+            venue: Venue::Binance,
+            symbol: symbol.into(),
+            mark_price: price,
+            timestamp,
+        }),
+    };
+    let records = vec![
+        record(9, bnb_source, "BNBUSDT", dec!(300)),
+        record(10, checkpoint_cursor.observed_at, "BTCUSDT", dec!(100)),
+    ];
+    let scope = instruments
+        .iter()
+        .map(|i| (i.venue, i.symbol.clone()))
+        .collect::<Vec<_>>();
+    let selected = live::OpeningObservationEvidence::new(
+        OWNER_SHA256.into(),
+        previous.receipt().clone(),
+        ObservationReceipt::build(
+            StateCursor {
+                ordinal: 8,
+                observed_at: checkpoint_cursor.observed_at - chrono::TimeDelta::seconds(400),
+            },
+            checkpoint_cursor,
+            ObservationClock::SourceAvailability,
+            &scope,
+            &records,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!("apexes-seeded-history-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let history_path = dir.join("history.json");
+    selected.write_new(&history_path).unwrap();
+    let selected = live::OpeningObservationEvidence::read(&history_path).unwrap();
+    let mark_evidence = live::OpeningMarkEvidenceSelection {
+        opening: &opening,
+        opening_sha256: opening.sha256(),
+        tracked_balances: &tracked,
+        instruments: &instruments,
+        history: &selected,
+        records: &records,
+    };
+    let marks = previous
+        .inspect_opening_mark_receipt(mark_evidence)
+        .unwrap();
+    assert_eq!(marks.equity(), dec!(1700));
+    let mark_path = dir.join("marks.json");
+    marks.write_new(&mark_path).unwrap();
+    assert!(marks.write_new(&mark_path).is_err());
+    let sealed = live::OpeningMarkReceipt::read(&mark_path, marks.sha256()).unwrap();
+    assert_eq!(fixture.claim_count().await, 0);
+    let prior = previous.clone();
+    drop(store);
+    let checker = registered_progression_checker(true, 2);
+    let pristine = checker.inspect_registered_state().unwrap();
+    let at = Utc::now();
+    let mut run = Box::pin(flat_boundary_with_quote(
+        &fixture,
+        previous,
+        at,
+        Some(Arc::new(checker)),
+        dec!(1000),
+        dec!(4),
+        Some(history),
+    ))
+    .await;
+    let mut store = fixture.store().await;
+    let closing = run
+        .selection
+        .collect_spot_evidence_receipt(&mut store, &fixture.url, &source, &strategy, &instruments)
+        .await
+        .unwrap();
+    let retained = run
+        .selection
+        .inspect_spot_collection_receipt(
+            &mut store,
+            &fixture.url,
+            &instruments,
+            &closing,
+            closing.sha256(),
+        )
+        .await
+        .unwrap();
+    run.positions.captured_at = retained.wallet.window.finished_at;
+    let inputs = live::ReceiptTransitionEvidence {
+        instruments: &run.instruments,
+        collections: live::OpeningClosingEvidenceSelection {
+            opening: &opening,
+            opening_sha256: opening.sha256(),
+            tracked_balances: &tracked,
+            closing: &closing,
+            closing_sha256: closing.sha256(),
+        },
+        positions: &run.positions,
+        fees: &run.fees,
+        marks: &run.marks,
+        conversion: &run.conversion,
+        observations: &run.observations,
+        registered_risk: Some(&pristine),
+        market_monitor: None,
+        margin_tiers: None,
+    };
+    let transition = Box::pin(run.selection.inspect_receipt_bound_transition(
+        &mut store,
+        &fixture.url,
+        (Probe::new(0), Probe::new(0)),
+        &inputs,
+    ))
+    .await
+    .unwrap();
+    let seed = live::SeededFirstEquitySelection {
+        receipt: &sealed,
+        receipt_sha256: marks.sha256(),
+        history: &selected,
+        records: &records,
+    };
+    let first = Box::pin(run.selection.inspect_seeded_first_equity(
+        &mut store,
+        &fixture.url,
+        (Probe::new(0), Probe::new(0)),
+        &inputs,
+        seed,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(first.equity.first_equity, dec!(1740));
+    assert_eq!(first.equity.retained_first.valuation, Some(dec!(1441)));
+    assert_eq!(first.first_cursor, run.records[0].cursor);
+    assert_eq!(first.first_marks[0].source_at, bnb_source);
+    assert_eq!(first.first_marks[1].source_at, at);
+    let result = Box::pin(run.selection.inspect_seeded_equity_history(
+        &mut store,
+        &fixture.url,
+        (Probe::new(0), Probe::new(0)),
+        &inputs,
+        seed,
+    ))
+    .await;
+    if history == MarkHistory::MultiReplacement {
+        let qualified = result.unwrap();
+        assert_eq!(qualified.opening_mark_sha256, marks.sha256());
+        assert_eq!(qualified.transition_sha256, transition.sha256());
+        assert_eq!(qualified.samples.len(), 4);
+        let replacement_at = at + chrono::TimeDelta::seconds(12);
+        for (i, sample) in qualified.samples.iter().enumerate() {
+            assert_eq!(sample.cursor, run.records[i].cursor);
+            let bnb_mark = if i == 0 { dec!(300) } else { dec!(310) };
+            let expected = vec![
+                EquityBalanceInput {
+                    asset: "BNB".into(),
+                    balance: dec!(1),
+                    mark: Some(bnb_mark),
+                },
+                EquityBalanceInput {
+                    asset: "BTC".into(),
+                    balance: dec!(4),
+                    mark: Some(dec!(110)),
+                },
+                EquityBalanceInput {
+                    asset: "USDT".into(),
+                    balance: dec!(1000),
+                    mark: None,
+                },
+            ];
+            assert_eq!(sample.inputs, expected);
+            assert_eq!(sample.equity, dec!(1440) + bnb_mark);
+            let mut expected_marks = first.first_marks.clone();
+            if i > 0 {
+                expected_marks[0].price = dec!(310);
+                expected_marks[0].source_at = replacement_at;
+            }
+            assert_eq!(sample.marks, expected_marks);
+            assert_eq!(sample.retained.observation, i + 1);
+            assert_eq!(sample.retained.applied_fills, 0);
+            assert_eq!(
+                sample.retained.valuation,
+                Some(if i == 0 { dec!(1441) } else { dec!(1750) })
+            );
+            assert_eq!(
+                sample.retained.dispatched,
+                sample.retained.valuation.unwrap()
+            );
+            let mut actual = expected;
+            if i == 0 {
+                actual[0].mark = None;
+            }
+            assert_eq!(sample.retained.inputs, actual);
+        }
+        let reopened = live::OpeningMarkReceipt::read(&mark_path, marks.sha256()).unwrap();
+        let reopened_history = live::OpeningObservationEvidence::read(&history_path).unwrap();
+        assert_eq!(
+            qualified,
+            Box::pin(run.selection.inspect_seeded_equity_history(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                &inputs,
+                live::SeededFirstEquitySelection {
+                    receipt: &reopened,
+                    history: &reopened_history,
+                    ..seed
+                },
+            ))
+            .await
+            .unwrap()
+        );
+    } else {
+        assert!(
+            matches!(
+                result,
+                Err(live::CoherentInspectionError::Ledger(
+                    live::LedgerContinuityError::EquityMismatch
+                ))
+            ),
+            "{history:?}: {result:?}"
+        );
+    }
+    let actual = Box::pin(run.selection.inspect_receipt_bound_risk_progression(
+        &mut store,
+        &fixture.url,
+        (Probe::new(0), Probe::new(0)),
+        &inputs,
+        live::RiskProgressionHandoffSelection {
+            opening: live::OpeningRiskReceiptSelection {
+                receipt: &run.opening_risk_receipt,
+                sha256: &run.opening_risk_digest,
+            },
+            closing: live::ClosingRiskReceiptSelection {
+                receipt: &run.closing_risk_receipt,
+                sha256: &run.closing_risk_digest,
+            },
+        },
+    ))
+    .await;
+    assert!(
+        matches!(
+            actual,
+            Err(live::CoherentInspectionError::Ledger(
+                live::LedgerContinuityError::EquityMismatch
+            ))
+        ),
+        "{actual:?}"
+    );
+    sealed
+        .requalify(&prior, mark_evidence, marks.sha256())
+        .unwrap();
+    transition
+        .compare(
+            &Box::pin(run.selection.inspect_receipt_bound_transition(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                &inputs,
+            ))
+            .await
+            .unwrap(),
+        )
+        .unwrap();
     assert_eq!(fixture.claim_count().await, 1);
     store
         .verify_coherent_boundary(run.selection.receipt())
