@@ -229,3 +229,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Managed rounded open inventory](2026-11-29-apexes-managed-rounded-open-design.md) qualifies managed receipt-bound nonflat transition and risk progression, and explicitly refuses a separately qualified no-order transition as a successor. Opening mark provenance for the comparison run remains unqualified.
 
 [Causal opening wallet marks](2026-11-29-apexes-causal-opening-marks-design.md) qualify independently selected fresh first-observation marks and exact opening risk equity, and independently qualified progression-bound successor histories still refuse nonflat inventory. No startup authority is introduced.
+
+[Per-sample causal equity mark freshness](2026-11-29-apexes-equity-mark-freshness-design.md) qualifies bounded mark source age throughout independent equity replay, rejects source regression and conflicting equal-time updates, and accepts causal fresh replacement. Runtime risk and startup authority remain unchanged.
