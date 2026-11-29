@@ -21,6 +21,13 @@ pub trait Strategy: Send {
         ctx: &StrategyContext,
     ) -> Vec<OrderIntent>;
 
+    /// Optional explicit motive for an intent, captured once at decision time by
+    /// historical attribution. Never inferred from order type, price or P&L.
+    /// Existing strategies and order literals remain source-compatible.
+    fn exit_motive(&self, _intent: &OrderIntent) -> apexes_core::order::ExitMotive {
+        apexes_core::order::ExitMotive::Unknown
+    }
+
     /// Optional notification of a direct strategy order attempt.
     /// Return no new intents; this is not a recursive decision callback.
     fn on_order_outcome(&mut self, _outcome: &crate::OrderOutcome<'_>) {}
@@ -94,6 +101,10 @@ impl Strategy for Box<dyn Strategy> {
         ctx: &StrategyContext,
     ) -> Vec<OrderIntent> {
         (**self).on_market_event(event, ctx)
+    }
+
+    fn exit_motive(&self, intent: &OrderIntent) -> apexes_core::order::ExitMotive {
+        (**self).exit_motive(intent)
     }
 
     fn on_order_outcome(&mut self, outcome: &crate::OrderOutcome<'_>) {
@@ -371,6 +382,50 @@ mod tests {
                 margin_mode: None,
             }]
         }
+    }
+
+    #[test]
+    fn explicit_exit_motive_hook_is_optional_and_forwarded_by_box() {
+        struct Tagged;
+        impl Strategy for Tagged {
+            fn on_market_event(
+                &mut self,
+                _: &MarketEvent,
+                _: &StrategyContext,
+            ) -> Vec<OrderIntent> {
+                Vec::new()
+            }
+            fn exit_motive(&self, _: &OrderIntent) -> apexes_core::order::ExitMotive {
+                apexes_core::order::ExitMotive::TakeProfit
+            }
+        }
+        let intent = OrderIntent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            asset_class: AssetClass::Spot,
+            side: Side::Sell,
+            order_type: OrderType::Market,
+            quantity: dec!(1),
+            price: None,
+            stop_price: None,
+            execution_algo: None,
+            routing: OrderRouting::Fixed,
+            leverage: None,
+            margin_mode: None,
+        };
+        let legacy = AlwaysBuyOneUnit {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+        };
+        assert_eq!(
+            legacy.exit_motive(&intent),
+            apexes_core::order::ExitMotive::Unknown
+        );
+        let boxed: Box<dyn Strategy> = Box::new(Tagged);
+        assert_eq!(
+            boxed.exit_motive(&intent),
+            apexes_core::order::ExitMotive::TakeProfit
+        );
     }
 
     #[test]

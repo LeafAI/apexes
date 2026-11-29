@@ -50,3 +50,49 @@ format/diff checks passed. Full workspace CI and independent review
 pending. Actual variable rates, exchange funding and complete
 mark-to-market reconciliation are outside this slice. No exchange
 accounts, orders or production databases accessed.
+
+## Observed-rate replay extension (F03.05)
+
+Register `observed_funding::ObservedFundingPolicy` in the historical runner's
+`Registry` alongside a verified `DatasetManifest` and `EventLatencyPolicy`.
+Each `FundingObservation` supplies symbol, venue, UTC eight-hour boundary,
+publication time of the final rate, signed `rate_bps`, and positive
+`settlement_price`. The retained `source_id` identifies the supplied evidence;
+it does not authenticate an exchange source. The report retains the full
+policy, so a result can be reproduced without guessing its rate inputs.
+
+This mode requires unit-multiplier linear perpetuals, no external control,
+and `CostModel::funding_rate_bps: None`. It rejects duplicate symbol/boundary
+observations, out-of-scope instruments, rates outside ±10000 bps, future
+publication times and missing exact boundary events. Every crossed boundary
+must have an event: unlike legacy fixed-rate simulation, there is no gap
+interpolation or single-payment approximation. Each held leveraged symbol
+must have an observation at settlement; missing data is an error, never zero
+funding or a fixed-rate fallback. Settlement occurs before order arrivals at
+that boundary against the position held entering the event. Starting midway
+through an interval does not fabricate a prior settlement.
+
+The signed cash movement is `-signed_quantity * settlement_price * rate_bps /
+10000` in quote currency. `ObservedSettlement` distinguishes its valuation
+from a replay mark or entry-price fallback. Checked arithmetic rejects overflow,
+nonzero payments rounded to zero, and balance precision loss; it prepares all
+symbol movements and the new balances before applying any balance change.
+Income, expenses and realized-plus-funding reconciliation use the same
+existing report path. Neither Spot accounting nor paper/live funding changes.
+
+Reproduce the synthetic, sealed historical fixture with
+`cargo test -p apexes-backtest --test observed_funding -- --test-threads=1`
+and unit edge cases with
+`cargo test -p apexes-backtest --lib observed_funding -- --test-threads=1`.
+The fixture includes long/short positions, positive and negative variable
+rates, nonzero entry/exit fees, two boundaries, exact closed-account equity
+reconciliation and missing-rate/gap/conflicting-policy rejection. It is
+local methodology evidence, not verified external historical-rate provenance
+or exchange qualification.
+
+The variable-rate fixture also registers the leveraged reference policy and
+compares only after both positions are closed. Starting from 1000 USDT, the
+long pays 0.12 and receives 0.055 in funding; the short receives 0.12 and pays
+0.055. With 0.21 total execution fees, terminal equity reconciles exactly to
+1009.725 (long) and 989.855 (short). Repeated runs use a fixed replay namespace
+and must produce identical canonical report fingerprints.

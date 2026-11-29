@@ -105,6 +105,9 @@ pub async fn run_backtest(
     let mut depth = crate::SimulatedDepthPolicy::from_registry(registry)?;
     let latency =
         crate::EventLatencyPolicy::from_registry(registry)?.map(crate::LatencyModel::EventTime);
+    let observed_funding = registry
+        .try_one::<crate::observed_funding::ObservedFundingPolicy>()
+        .map_err(|error| crate::observed_funding::invalid(error.to_string()))?;
     let simulated_fees = config.cost_model.freeze_fees(&config.instruments)?;
     let events = market_data.events().await?;
     let manifest = registry
@@ -122,6 +125,15 @@ pub async fn run_backtest(
         .map_err(|reason| ApexesError::InvalidBacktestConfig {
             reason: format!("historical dataset verification failed: {reason}"),
         })?;
+
+    if let Some(policy) = &observed_funding {
+        policy.prepare(
+            &config,
+            &events,
+            historical_dataset.is_some(),
+            latency.is_some(),
+        )?;
+    }
 
     let collector = registry
         .try_one::<crate::collector_receipts::CollectorEvidence>()
@@ -380,9 +392,10 @@ pub async fn run_backtest(
         strategy,
         None,
         latency,
-        Some(crate::funding_attribution::FundingReport::new(
-            funding_rate_bps,
-        )),
+        Some(crate::funding_attribution::FundingReport {
+            observed_policy: observed_funding,
+            ..crate::funding_attribution::FundingReport::new(funding_rate_bps)
+        }),
         Some(&mut fill_origins),
         lifecycle_evidence.as_mut(),
         submission_journal.as_mut(),
