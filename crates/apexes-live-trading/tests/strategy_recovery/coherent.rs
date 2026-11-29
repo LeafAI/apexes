@@ -2311,6 +2311,7 @@ impl MarketDataProvider for ProgressionFeed {
 struct ProgressionProbe {
     state: Probe,
     roundtrip: bool,
+    accumulated: bool,
     buy_quantity: rust_decimal::Decimal,
     sell_quantity: rust_decimal::Decimal,
     submitted: u64,
@@ -2322,17 +2323,44 @@ struct ProgressionProbe {
 impl Strategy for ProgressionProbe {
     fn on_market_event(&mut self, event: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
         self.state.on_market_event(event, ctx);
-        if self.roundtrip && self.completed == 2 && matches!(event, MarketEvent::MarkPrice(_)) {
+        let count = if self.accumulated {
+            4
+        } else if self.roundtrip {
+            2
+        } else {
+            1
+        };
+        if self.roundtrip && self.completed == count && matches!(event, MarketEvent::MarkPrice(_)) {
             assert!(ctx.positions.values().all(|p| p.quantity.is_zero()));
             self.stop.take().unwrap().send(()).unwrap();
         }
-        if matches!(event, MarketEvent::Trade(_))
-            && self.submitted < if self.roundtrip { 2 } else { 1 }
-        {
+        if matches!(event, MarketEvent::Trade(_)) && self.submitted < count {
             assert_eq!(self.submitted, self.completed);
             let mut intent = callback_probe_intent(false);
             intent.quantity = self.buy_quantity;
-            if self.submitted == 1 {
+            if self.accumulated {
+                match self.submitted {
+                    0 => {}
+                    1 => {
+                        assert_eq!(ctx.positions["BTCUSDT"].quantity, dec!(0.999));
+                        // The mock market-buy cap is 100; the second buy
+                        // explicitly reserves its actual higher limit.
+                        intent.order_type = OrderType::Limit;
+                        intent.price = Some(dec!(102));
+                    }
+                    2 | 3 => {
+                        let (owned, quantity) = if self.submitted == 2 {
+                            (dec!(1.998), dec!(0.5))
+                        } else {
+                            (dec!(1.498), dec!(1.498))
+                        };
+                        assert_eq!(ctx.positions["BTCUSDT"].quantity, owned);
+                        intent.side = Side::Sell;
+                        intent.quantity = quantity;
+                    }
+                    _ => unreachable!(),
+                }
+            } else if self.submitted == 1 {
                 assert_eq!(ctx.positions["BTCUSDT"].quantity, self.sell_quantity);
                 intent.side = Side::Sell;
                 intent.quantity = self.sell_quantity;
@@ -2434,13 +2462,18 @@ enum SuccessorCoverage {
     FeeBearing,
     BaseFee,
     RepeatingBaseFee,
+    Accumulated,
 }
 
 impl SuccessorCoverage {
     fn two_executed(self) -> bool {
         matches!(
             self,
-            Self::Executed | Self::FeeBearing | Self::BaseFee | Self::RepeatingBaseFee
+            Self::Executed
+                | Self::FeeBearing
+                | Self::BaseFee
+                | Self::RepeatingBaseFee
+                | Self::Accumulated
         )
     }
 }
@@ -2486,6 +2519,12 @@ async fn base_fee_flat_boundaries_qualify_net_inventory_successor() {
 #[ignore = "requires isolated PostgreSQL"]
 async fn repeating_cost_basis_qualifies_bounded_flat_successor() {
     exercise_execution_progression(true, Some(SuccessorCoverage::RepeatingBaseFee)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn accumulated_rounding_qualifies_managed_four_fill_successor() {
+    exercise_execution_progression(true, Some(SuccessorCoverage::Accumulated)).await;
 }
 
 // Only the registered limits are seeded by the test's independently known
@@ -2553,7 +2592,8 @@ async fn run_execution_progression(
     use apexes_live_trading as live;
     use apexes_oms::SpotEvidenceBalance;
     let fixture = Fixture::new().await;
-    let repeating = successor == Some(SuccessorCoverage::RepeatingBaseFee);
+    let accumulated = successor == Some(SuccessorCoverage::Accumulated);
+    let repeating = accumulated || successor == Some(SuccessorCoverage::RepeatingBaseFee);
     let base_fee = repeating || successor == Some(SuccessorCoverage::BaseFee);
     let fee_bearing = base_fee || successor == Some(SuccessorCoverage::FeeBearing);
     let buy_fee = if base_fee {
@@ -2581,14 +2621,31 @@ async fn run_execution_progression(
     } else {
         buy_fee
     };
-    let total_fee = buy_fee_value + sell_fee;
-    let marked_fee = if base_fee {
+    let total_fee = if accumulated {
+        dec!(0.39182)
+    } else {
+        buy_fee_value + sell_fee
+    };
+    let marked_fee = if accumulated {
+        dec!(0.36982)
+    } else if base_fee {
         buy_fee * dec!(110) + sell_fee
     } else {
         total_fee
     };
     let post_buy_gain = sell_quantity * dec!(110) - buy_cost - buy_quote_fee;
-    let net = post_buy_gain - sell_fee;
+    let net = if accumulated {
+        dec!(-12.36982)
+    } else {
+        post_buy_gain - sell_fee
+    };
+    let count = if accumulated {
+        4
+    } else if roundtrip {
+        2
+    } else {
+        1
+    };
     let mut predecessor = predecessor;
     let (previous, quote) = if let Some(prior) = predecessor.as_mut() {
         let checkpoint = &prior.selection.receipt().checkpoint;
@@ -2637,7 +2694,17 @@ async fn run_execution_progression(
     };
     let mut store = fixture.store().await;
     if fee_bearing && predecessor.is_some() {
-        let gross_allocation = vec![("BTC".into(), dec!(0)), ("USDT".into(), dec!(100010))];
+        let gross_allocation = vec![
+            ("BTC".into(), dec!(0)),
+            (
+                "USDT".into(),
+                if accumulated {
+                    dec!(99988)
+                } else {
+                    dec!(100010)
+                },
+            ),
+        ];
         assert!(matches!(
             previous
                 .collect_opening_spot_receipt(
@@ -2711,7 +2778,9 @@ async fn run_execution_progression(
         } else {
             registered_progression_checker(
                 roundtrip,
-                if successor.is_some_and(SuccessorCoverage::two_executed) {
+                if accumulated {
+                    8
+                } else if successor.is_some_and(SuccessorCoverage::two_executed) {
                     4
                 } else {
                     2
@@ -2745,7 +2814,50 @@ async fn run_execution_progression(
     let mut sent = vec![event.clone()];
     let driver = tokio::spawn(async move {
         let mut terminals = Vec::new();
-        for ordinal in 1..=if roundtrip { 2_i64 } else { 1 } {
+        for ordinal in 1..=count {
+            let scripted = if accumulated {
+                Some(match ordinal {
+                    1 => (
+                        Side::Buy,
+                        dec!(1),
+                        dec!(100),
+                        dec!(0.001),
+                        "BTC",
+                        dec!(0.999),
+                        dec!(-100),
+                    ),
+                    2 => (
+                        Side::Buy,
+                        dec!(1),
+                        dec!(102),
+                        dec!(0.001),
+                        "BTC",
+                        dec!(1.998),
+                        dec!(-202),
+                    ),
+                    3 => (
+                        Side::Sell,
+                        dec!(0.5),
+                        dec!(110),
+                        dec!(0.055),
+                        "USDT",
+                        dec!(1.498),
+                        dec!(-147.055),
+                    ),
+                    4 => (
+                        Side::Sell,
+                        dec!(1.498),
+                        dec!(90),
+                        dec!(0.13482),
+                        "USDT",
+                        dec!(0),
+                        dec!(-12.36982),
+                    ),
+                    _ => unreachable!(),
+                })
+            } else {
+                None
+            };
             let (id, exchange_id) = tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
                     let row: Option<(uuid::Uuid, String)> = sqlx::query_as(
@@ -2755,7 +2867,7 @@ async fn run_execution_progression(
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }).await.expect("expected accepted direct order");
-            let trade = ExchangeFill {
+            let mut trade = ExchangeFill {
                 exchange_trade_id: if second_run && reuse != ExecutionReuse::Trade {
                     format!("successor-fill-{ordinal}")
                 } else {
@@ -2777,6 +2889,12 @@ async fn run_execution_progression(
                 }),
                 filled_at: Utc::now(),
             };
+            if let Some((_, quantity, price, fee, asset, _, _)) = scripted {
+                trade.quantity = quantity;
+                trade.price = price;
+                trade.fee = fee;
+                trade.fee_currency = Some(asset.into());
+            }
             // Reflect the exchange-side settled wallet independently of
             // the local durable position; managed sell preflight checks both.
             gateway
@@ -2786,6 +2904,10 @@ async fn run_execution_progression(
             } else {
                 quote + net
             });
+            if let Some((_, _, _, _, _, inventory, delta)) = scripted {
+                gateway.set_spot_sell_inventory("BTC", inventory);
+                gateway.set_spot_free_quote(quote + delta);
+            }
             gateway.set_fills_for_order(id, vec![trade.clone()]);
             gateway.set_exchange_state(id, OrderStatus::Filled);
             updates
@@ -2800,16 +2922,12 @@ async fn run_execution_progression(
                 venue: Venue::Binance,
                 asset_class: AssetClass::Spot,
                 symbol: "BTCUSDT".into(),
-                side: if ordinal == 1 { Side::Buy } else { Side::Sell },
+                side: scripted.map_or(if ordinal == 1 { Side::Buy } else { Side::Sell }, |s| s.0),
                 remote: apexes_oms::RemoteTerminalEvidence::Found {
                     exchange_order_id: exchange_id,
                     execution: apexes_oms::OrderExecutionSnapshot {
                         status: OrderStatus::Filled,
-                        executed_quantity: if ordinal == 1 {
-                            buy_quantity
-                        } else {
-                            sell_quantity
-                        },
+                        executed_quantity: trade.quantity,
                     },
                     trades: vec![trade],
                 },
@@ -2818,21 +2936,30 @@ async fn run_execution_progression(
             if roundtrip {
                 // Only send a new observation after the actual strategy
                 // terminal callback (and hence applied fill callback).
+                let next_price = if accumulated {
+                    match ordinal {
+                        1 => dec!(102),
+                        2 => dec!(110),
+                        _ => dec!(90),
+                    }
+                } else {
+                    dec!(110)
+                };
                 let mark = MarketEvent::MarkPrice(apexes_core::MarkPriceUpdate {
                     symbol: "BTCUSDT".into(),
                     venue: Venue::Binance,
-                    mark_price: dec!(110),
+                    mark_price: next_price,
                     timestamp: Utc::now(),
                 });
                 market_tx.unbounded_send(mark.clone()).unwrap();
                 sent.push(mark);
-                if ordinal == 1 {
+                if ordinal < count {
                     let mut trade = sample_events().pop().unwrap();
                     let MarketEvent::Trade(t) = &mut trade else {
                         panic!("trade fixture");
                     };
                     t.timestamp = Utc::now();
-                    t.price = dec!(110);
+                    t.price = next_price;
                     market_tx.unbounded_send(trade.clone()).unwrap();
                     sent.push(trade);
                 }
@@ -2860,6 +2987,7 @@ async fn run_execution_progression(
                 active: ProgressionProbe {
                     state: Probe::new(999),
                     roundtrip,
+                    accumulated,
                     buy_quantity,
                     sell_quantity,
                     submitted: 0,
@@ -2870,6 +2998,7 @@ async fn run_execution_progression(
                 candidate: ProgressionProbe {
                     state: Probe::new(0),
                     roundtrip,
+                    accumulated,
                     buy_quantity,
                     sell_quantity,
                     submitted: 0,
@@ -2898,7 +3027,6 @@ async fn run_execution_progression(
     .unwrap()
     .unwrap();
     assert!(!health.is_engaged());
-    let count = if roundtrip { 2 } else { 1 };
     assert_eq!((boundary.order_count, boundary.fill_count), (count, count));
     assert_eq!(report.trades.len(), count as usize);
     let (terminals, sent, _keep_open) = driver.await.unwrap();
@@ -3098,8 +3226,10 @@ async fn run_execution_progression(
             .is_empty()
     );
     let risk = captured.registered_risk.as_ref().unwrap();
-    let cumulative_count = count + if second_run { 2 } else { 0 };
-    let cumulative_volume = if base_fee {
+    let cumulative_count = count * if second_run { 2 } else { 1 };
+    let cumulative_volume = if accumulated {
+        dec!(3.998) * if second_run { dec!(2) } else { dec!(1) }
+    } else if base_fee {
         (buy_quantity + sell_quantity) * if second_run { dec!(2) } else { dec!(1) }
     } else {
         rust_decimal::Decimal::from(cumulative_count)
@@ -3115,7 +3245,104 @@ async fn run_execution_progression(
             matches!(&risk.pre_trade[2], apexes_risk::RegisteredRiskState::MarketCondition(s) if s.symbols.len()==1)
         );
     }
-    if roundtrip {
+    if accumulated {
+        let samples = captured.equity_observations.as_ref().unwrap();
+        assert_eq!(
+            samples.iter().map(|s| s.applied_fills).collect::<Vec<_>>(),
+            vec![0, 1, 1, 2, 2, 3, 3, 4]
+        );
+        assert_eq!(
+            samples
+                .iter()
+                .map(|s| s.valuation.unwrap())
+                .collect::<Vec<_>>(),
+            [
+                dec!(0),
+                dec!(1.898),
+                dec!(1.898),
+                dec!(17.78),
+                dec!(17.78),
+                dec!(-12.235),
+                dec!(-12.235),
+                dec!(-12.36982)
+            ]
+            .map(|d| quote + d)
+        );
+        let ledger = captured.ledger.as_ref().unwrap();
+        assert!(ledger.positions.iter().all(|p| p.quantity.is_zero()));
+        assert_eq!(
+            ledger.balances,
+            vec![("BTC".into(), dec!(0)), ("USDT".into(), quote + net)]
+        );
+        let attribution = ledger.fee_valuation.as_ref().unwrap();
+        let account = &attribution.accounts[0];
+        assert_eq!(account.gross_quantity, dec!(0.002));
+        assert_eq!(account.gross_realized, dec!(-11.978));
+        assert_eq!(account.entry, dec!(101));
+        assert_eq!(account.historical_fee, total_fee);
+        assert_eq!(
+            account.fees,
+            vec![("BTC".into(), dec!(0.002)), ("USDT".into(), dec!(0.18982))]
+        );
+        assert_eq!(
+            account.gross_realized + account.gross_quantity * (dec!(90) - account.entry)
+                - marked_fee,
+            net
+        );
+        assert_eq!(account.missing_execution_valuations, 0);
+        assert!(account.external_fees.is_empty());
+        let decisions = attribution.decisions.as_ref().unwrap();
+        assert_eq!(decisions.len(), 4);
+        use apexes_backtest::fee_evidence::FeeDecisionSource;
+        for (decision, (asset, fee, value, expected_source)) in decisions.iter().zip([
+            ("BTC", dec!(0.001), dec!(0.1), FeeDecisionSource::Base),
+            ("BTC", dec!(0.001), dec!(0.102), FeeDecisionSource::Base),
+            ("USDT", dec!(0.055), dec!(0.055), FeeDecisionSource::Quote),
+            (
+                "USDT",
+                dec!(0.13482),
+                dec!(0.13482),
+                FeeDecisionSource::Quote,
+            ),
+        ]) {
+            assert_eq!(decision.asset, asset);
+            assert_eq!(decision.fee, fee);
+            assert_eq!(decision.value, Some(value));
+            assert_eq!(decision.source, expected_source);
+            assert!(!decision.external_fee);
+        }
+        // The locked runtime rounds book value at the intermediate
+        // acquisition. The independent reference already qualified the
+        // retained basis and P&L exactly.
+        let basis = (dec!(0.999) * (dec!(100) / dec!(0.999)) + dec!(102)) / dec!(1.998);
+        let realized = (dec!(110) - basis) * dec!(0.5) + (dec!(90) - basis) * dec!(1.498);
+        assert_eq!(ledger.positions[0].average_entry_price, basis);
+        assert_eq!(ledger.realized_pnl, vec![("BTCUSDT".into(), realized)]);
+        assert_eq!(
+            captured
+                .risk_fill_observations
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|f| f
+                    .positions
+                    .iter()
+                    .find(|(s, _)| s == "BTCUSDT")
+                    .map_or(dec!(0), |(_, q)| *q))
+                .collect::<Vec<_>>(),
+            vec![dec!(0.999), dec!(1.998), dec!(1.498), dec!(0)]
+        );
+        assert_eq!(
+            captured
+                .fill_observation_prefixes
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|p| p.observations)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 5, 7]
+        );
+    } else if roundtrip {
         let samples = captured.equity_observations.as_ref().unwrap();
         assert_eq!(
             samples.iter().map(|s| s.applied_fills).collect::<Vec<_>>(),
@@ -3443,16 +3670,16 @@ async fn qualify_two_executed_boundaries(
         .sum();
     assert!(
         matches!(&opening.pre_trade[0], apexes_risk::RegisteredRiskState::Limits(s)
-        if s.trade_count == 2 && s.traded_volume == prior_volume)
+        if s.trade_count == prior.terminals.len() as u32 && s.traded_volume == prior_volume)
     );
     assert!(
         matches!(&closing.pre_trade[0], apexes_risk::RegisteredRiskState::Limits(s)
-        if s.trade_count == 4 && s.traded_volume == prior_volume + next_volume)
+        if s.trade_count == (prior.terminals.len() + terminals.len()) as u32 && s.traded_volume == prior_volume + next_volume)
     );
     assert_ne!(opening.pre_trade[2], closing.pre_trade[2]);
     assert!(
         matches!(&closing.pre_trade[2], apexes_risk::RegisteredRiskState::MarketCondition(s)
-        if s.symbols.len() == 1 && s.symbols[0].last_price == dec!(110)
+        if s.symbols.len() == 1 && s.symbols[0].last_price == if terminals.len() == 4 { dec!(90) } else { dec!(110) }
         && s.equity_volatility.as_ref().and_then(|e| e.last()) == Some(closing_equity))
     );
     assert_eq!(opening.pre_trade[1], closing.pre_trade[1]);
@@ -3623,12 +3850,48 @@ fn seed_executed_risk(
     let checker = match coverage {
         SuccessorCoverage::Limits => successor_limit_checker(),
         SuccessorCoverage::Registered => registered_progression_checker(true, 2),
+        SuccessorCoverage::Accumulated => registered_progression_checker(true, 8),
         SuccessorCoverage::Executed
         | SuccessorCoverage::FeeBearing
         | SuccessorCoverage::BaseFee
         | SuccessorCoverage::RepeatingBaseFee => registered_progression_checker(true, 4),
     };
     if case == ExecutedSuccessorCase::ResetRisk {
+        return checker;
+    }
+    if coverage == SuccessorCoverage::Accumulated {
+        for (side, quantity) in [
+            (Side::Buy, dec!(1)),
+            (Side::Buy, dec!(1)),
+            (Side::Sell, dec!(0.5)),
+            (Side::Sell, dec!(1.498)),
+        ] {
+            let mut intent = callback_probe_intent(false);
+            intent.side = side;
+            intent.quantity = quantity;
+            checker.on_order_accepted(&intent, at);
+        }
+        let mut event = sample_events().pop().unwrap();
+        for price in [dec!(100), dec!(102), dec!(110), dec!(90)] {
+            let MarketEvent::Trade(trade) = &mut event else {
+                panic!("trade fixture");
+            };
+            trade.timestamp = at;
+            trade.price = price;
+            checker.on_market_event(&event).unwrap();
+        }
+        for equity in [
+            dec!(100000),
+            dec!(100001.898),
+            dec!(100001.898),
+            dec!(100017.78),
+            dec!(100017.78),
+            dec!(99987.765),
+            dec!(99987.765),
+            dec!(99987.63018),
+        ] {
+            checker.on_equity_update(equity).unwrap();
+        }
         return checker;
     }
     let mut buy = callback_probe_intent(false);
