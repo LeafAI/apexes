@@ -333,6 +333,7 @@ pub struct SeededRiskSuccessorQualification {
     pub prior_closing_retained_at: chrono::DateTime<chrono::Utc>,
     pub next_opening: apexes_backtest::observation_receipt::OpeningRiskSnapshot,
     pub opening_history_overlap: crate::OpeningHistoryOverlap,
+    pub opening_history_agreement: Option<crate::OpeningHistoryAgreement>,
 }
 
 /// Fully requalify both complete seeded-risk witnesses. Link only the
@@ -479,6 +480,13 @@ pub async fn inspect_seeded_risk_successor<S: Strategy, T: Strategy>(
         next.evidence.execution.sha256,
     )?
     .ok_or(E::OpeningHistory)?;
+    let opening_history_agreement =
+        crate::recovery_opening_history_overlap::compare_opening_histories(
+            prior.evidence.seed,
+            prior.evidence.execution.sha256,
+            next.evidence.seed,
+            next.evidence.execution.sha256,
+        )?;
     compare_seeded_handoffs(&prior_closing, &next_opening)?;
     compare_opening_risk(
         &capture,
@@ -496,6 +504,7 @@ pub async fn inspect_seeded_risk_successor<S: Strategy, T: Strategy>(
         prior_closing_retained_at: retained_at,
         next_opening,
         opening_history_overlap,
+        opening_history_agreement,
     })
 }
 

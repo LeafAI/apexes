@@ -4808,6 +4808,8 @@ enum SeededChainCase {
     NonadjacentTrade,
     AlteredHistory,
     NonadjacentHistory,
+    AlteredPrehistory,
+    NonadjacentPrehistory,
 }
 
 fn reborrow_seeded_run<'a>(
@@ -5023,6 +5025,7 @@ async fn verify_seeded_chain<'a>(
                 SeededChainCase::ProjectedOpening,
                 SeededChainCase::ReusedTrade,
                 SeededChainCase::AlteredHistory,
+                SeededChainCase::AlteredPrehistory,
             ] {
                 run_execution_progression(
                     true,
@@ -5096,7 +5099,7 @@ async fn verify_seeded_chain<'a>(
                     );
                     return;
                 }
-                SeededChainCase::AlteredHistory => {
+                SeededChainCase::AlteredHistory | SeededChainCase::AlteredPrehistory => {
                     assert!(
                         matches!(
                             result,
@@ -5109,7 +5112,9 @@ async fn verify_seeded_chain<'a>(
                     return;
                 }
                 SeededChainCase::Actual => (),
-                SeededChainCase::NonadjacentTrade | SeededChainCase::NonadjacentHistory => {
+                SeededChainCase::NonadjacentTrade
+                | SeededChainCase::NonadjacentHistory
+                | SeededChainCase::NonadjacentPrehistory => {
                     unreachable!()
                 }
             }
@@ -5153,6 +5158,16 @@ async fn verify_seeded_chain<'a>(
                 linked.opening_history_overlap.prior_boundary,
                 prior_risk.boundary
             );
+            let agreement = linked.opening_history_agreement.as_ref().unwrap();
+            assert_eq!(agreement.count, 2);
+            assert_eq!(
+                agreement.earlier_opening_mark_sha256,
+                prior_risk.opening_mark_sha256
+            );
+            assert_eq!(
+                agreement.later_opening_mark_sha256,
+                next_risk.opening_mark_sha256
+            );
             assert_eq!(linked.opening_history_overlap.count, 5);
             assert_eq!(
                 linked.opening_history_overlap.opening_mark_sha256,
@@ -5195,6 +5210,7 @@ async fn verify_seeded_chain<'a>(
                 SeededChainCase::Actual,
                 SeededChainCase::NonadjacentTrade,
                 SeededChainCase::NonadjacentHistory,
+                SeededChainCase::NonadjacentPrehistory,
             ] {
                 run_execution_progression(
                     true,
@@ -5245,12 +5261,26 @@ async fn verify_seeded_sequence(
     case: SeededChainCase,
 ) {
     use apexes_live_trading as live;
-    let link = Box::pin(live::inspect_seeded_risk_successor_receipt(
+    let result = Box::pin(live::inspect_seeded_risk_successor_receipt(
         reborrow_seeded_run(middle),
         reborrow_seeded_run(last),
     ))
-    .await
-    .unwrap();
+    .await;
+    // The first capture is now also covered by the middle opening
+    // history, so the stricter adjacent gate detects this earlier.
+    if case == SeededChainCase::NonadjacentHistory {
+        assert!(
+            matches!(
+                result,
+                Err(live::SuccessorInspectionError::Link(
+                    live::SuccessorContinuityError::OpeningHistory
+                ))
+            ),
+            "{result:?}"
+        );
+        return;
+    }
+    let link = result.unwrap();
     let path = dir.join("sequence-second-link.json");
     link.write_new(&path).unwrap();
     let reopened = live::SeededRiskSuccessorReceipt::read(&path, link.sha256()).unwrap();
@@ -5307,7 +5337,7 @@ async fn verify_seeded_sequence(
         ));
         return;
     }
-    if case == SeededChainCase::NonadjacentHistory {
+    if case == SeededChainCase::NonadjacentPrehistory {
         assert!(
             matches!(
                 result,
@@ -5329,6 +5359,33 @@ async fn verify_seeded_sequence(
         return;
     }
     let qualified = result.unwrap();
+    assert_eq!(qualified.opening_history_agreements.len(), 3);
+    for (row, (older, later, count)) in
+        qualified
+            .opening_history_agreements
+            .iter()
+            .zip([(0, 1, 2), (0, 2, 3), (1, 2, 7)])
+    {
+        assert_eq!(row.count, count);
+        assert_eq!(
+            row.earlier_opening_mark_sha256,
+            expected[older].opening_mark_sha256
+        );
+        assert_eq!(
+            row.later_opening_mark_sha256,
+            expected[later].opening_mark_sha256
+        );
+        assert_eq!(
+            row.earlier_execution_sha256,
+            expected[older].circuit.execution_sha256
+        );
+        assert_eq!(
+            row.later_execution_sha256,
+            expected[later].circuit.execution_sha256
+        );
+        assert_eq!(row.through, expected[older].predecessor.cursor);
+        assert_eq!(row.observations_sha256.len(), 64);
+    }
     assert_eq!(qualified.opening_history_overlaps.len(), 3);
     for (row, (older, later)) in
         qualified
@@ -6348,7 +6405,7 @@ async fn run_execution_progression_inner(
                 timestamp: observed_at,
             }),
         };
-        let records = vec![
+        let mut records = vec![
             pre(
                 9,
                 cursor.observed_at - chrono::TimeDelta::seconds(10),
@@ -6357,9 +6414,48 @@ async fn run_execution_progression_inner(
             ),
             pre(10, cursor.observed_at, "BTCUSDT", dec!(100)),
         ];
+        // Include an obsolete BTC mark before the useful opening marks.
+        // It is superseded before valuation, but remains exact prehistory.
+        if matches!(chain, SeededChain::First) {
+            records.insert(
+                0,
+                pre(
+                    8,
+                    cursor.observed_at - chrono::TimeDelta::seconds(350),
+                    "BTCUSDT",
+                    dec!(99),
+                ),
+            );
+        }
         let (records, history_start) = if let SeededChain::Next(prior) = &chain {
             let mut all = prior.run.evidence.seed.records.to_vec();
             all.extend(prior.captured.records.iter().cloned());
+            let mut start = prior.history_start;
+            if let Some(ancestor) = &prior.ancestor {
+                // Reintroduce the independently retained older history
+                // before the shortened middle history's cursor.
+                let prefix = ancestor.run.evidence.seed.records.first().unwrap().clone();
+                assert_eq!(prefix.cursor, start);
+                all.insert(0, prefix);
+                start = StateCursor {
+                    ordinal: 7,
+                    observed_at: ancestor.run.evidence.seed.records[0].cursor.observed_at
+                        - chrono::TimeDelta::seconds(50),
+                };
+            } else if prior.case != SeededChainCase::AlteredPrehistory {
+                // Drop only the obsolete mark, not the usable BNB mark.
+                start = all.remove(0).cursor;
+            }
+            if matches!(
+                prior.case,
+                SeededChainCase::AlteredPrehistory | SeededChainCase::NonadjacentPrehistory
+            ) {
+                let MarketEvent::MarkPrice(mark) = &mut all[0].event else {
+                    panic!("expected old BTC mark");
+                };
+                mark.mark_price = dec!(98);
+            }
+
             // Alter the retained trade quantity without altering its mark or time.
             if matches!(
                 prior.case,
@@ -6382,12 +6478,12 @@ async fn run_execution_progression_inner(
                 trade.quantity += dec!(1);
             }
 
-            (all, prior.history_start)
+            (all, start)
         } else {
             (
                 records,
                 StateCursor {
-                    ordinal: 8,
+                    ordinal: if chain_run { 7 } else { 8 },
                     observed_at: cursor.observed_at - chrono::TimeDelta::seconds(400),
                 },
             )

@@ -281,3 +281,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Opening-history overlap qualification](2026-11-29-apexes-opening-history-overlap-design.md) compares independently selected successor opening-mark histories with exact acknowledged prior observations across adjacent and nonadjacent retained ranges, without claiming completeness outside the overlap.
 
 [Durable opening-history overlap witness](2026-11-29-apexes-sealed-opening-history-overlap-design.md) seals all expected retained intersections against independently selected successor or sequence receipts. Reopening proves only structure; fresh full qualification with original selections remains mandatory.
+
+[Mutual opening-history agreement](2026-11-29-apexes-opening-history-agreement-design.md) checks all pairwise independently selected opening-history intersections, including pre-first-run observations. Agreement between supplied witnesses is not acknowledged capture equality or authoritative source provenance.
