@@ -5370,6 +5370,117 @@ async fn run_execution_progression(
             .await
             .is_err()
         );
+        let risk_evidence = || live::SeededMarketRiskEvidence {
+            transition: &inputs,
+            seed,
+            execution: chosen,
+            handoffs: handoffs(),
+        };
+        let risk = Box::pin(selection.inspect_seeded_market_risk(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            risk_evidence(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(risk.execution_sha256, witness.sha256());
+        assert_eq!(risk.transition_sha256, transition.sha256());
+        assert_eq!(risk.opening_risk_sha256, od);
+        assert_eq!(risk.closing_risk_sha256, cd);
+        assert_eq!(risk.through, expected_cursor);
+        assert_eq!(risk.projected.len(), 2);
+        assert_eq!(risk.actual_closing.len(), 2);
+        assert_eq!(risk.projected[0].state, risk.projected[1].state);
+        assert_eq!(risk.projected[0].alias, risk.projected[1].alias);
+        assert!(risk.projected[0].pre_trade);
+        assert_eq!(risk.projected[0].index, 2);
+        assert!(!risk.projected[1].pre_trade);
+        assert_eq!(risk.projected[1].index, 0);
+        assert_ne!(risk.projected, risk.actual_closing);
+        // Independently script both market monitor histories using the
+        // expected callback values, not the returned projected rows.
+        use apexes_risk::MarketConditionEventMonitor;
+        let reference = |equities: [rust_decimal::Decimal; 5]| {
+            let (_, mut monitor, read) =
+                apexes_risk::MarketConditionMonitor::new(progression_market_config(true)).split();
+            for (record, equity) in records.iter().zip(equities) {
+                let _ = monitor.on_market_event(&record.event);
+                let _ = read.on_equity_update(equity);
+            }
+            read.inspect_checkpoint().unwrap()
+        };
+        let expected_seeded = reference([
+            dec!(100300),
+            dec!(100300),
+            dec!(100309.9),
+            dec!(100309.9),
+            dec!(100309.79),
+        ]);
+        let expected_actual = reference([
+            dec!(100001),
+            dec!(100001),
+            dec!(100010.9),
+            dec!(100010.9),
+            dec!(100010.79),
+        ]);
+        assert_eq!(risk.projected[0].state, expected_seeded);
+        assert_eq!(risk.actual_closing[0].state, expected_actual);
+        assert_eq!(
+            risk.projected[0].state.symbols,
+            risk.actual_closing[0].state.symbols
+        );
+        assert_eq!(
+            risk,
+            Box::pin(selection.inspect_seeded_market_risk(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                risk_evidence(),
+            ))
+            .await
+            .unwrap()
+        );
+        for bad in [
+            live::SeededMarketRiskEvidence {
+                execution: live::SeededExecutionReceiptSelection {
+                    sha256: &"0".repeat(64),
+                    ..chosen
+                },
+                ..risk_evidence()
+            },
+            live::SeededMarketRiskEvidence {
+                handoffs: live::RiskProgressionHandoffSelection {
+                    opening: live::OpeningRiskReceiptSelection {
+                        receipt: &opening_risk,
+                        sha256: &"0".repeat(64),
+                    },
+                    closing: handoffs().closing,
+                },
+                ..risk_evidence()
+            },
+            live::SeededMarketRiskEvidence {
+                handoffs: live::RiskProgressionHandoffSelection {
+                    opening: handoffs().opening,
+                    closing: live::ClosingRiskReceiptSelection {
+                        receipt: &closing_risk,
+                        sha256: &"0".repeat(64),
+                    },
+                },
+                ..risk_evidence()
+            },
+        ] {
+            assert!(
+                Box::pin(selection.inspect_seeded_market_risk(
+                    &mut store,
+                    &fixture.url,
+                    (Probe::new(0), Probe::new(0)),
+                    bad,
+                ))
+                .await
+                .is_err()
+            );
+        }
         // Valid canonical bytes with a recomputed digest are not independent
         // provenance. Change a source timestamp within its freshness window.
         let bytes = std::fs::read_to_string(&path).unwrap();
