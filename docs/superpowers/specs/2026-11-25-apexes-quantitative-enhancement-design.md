@@ -285,3 +285,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Mutual opening-history agreement](2026-11-29-apexes-opening-history-agreement-design.md) checks all pairwise independently selected opening-history intersections, including pre-first-run observations. Agreement between supplied witnesses is not acknowledged capture equality or authoritative source provenance.
 
 [Durable opening-history agreement witness](2026-11-29-apexes-sealed-history-agreement-design.md) seals all declared opening-history ranges and ordered pairwise agreements against the independently selected retained capture-overlap receipt, preserving the distinction between supplied-history agreement and authoritative provenance.
+
+[Independent reference observation qualification](2026-11-29-apexes-reference-observation-history-design.md) compares the retained observation union to an independently selected supplied reference and identifies reference-only ranges without treating them as actual execution or authenticated source data.

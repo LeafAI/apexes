@@ -1,6 +1,9 @@
 //! Real unified-loop capture and atomic publication of current-run callback
 //! progress. Exchange and market transport are mocked; PostgreSQL is real.
 use super::*;
+use apexes_backtest::observation_receipt::{
+    CompletedObservation, ObservationClock, ObservationReceipt,
+};
 use apexes_live_trading::run_live_trading_with_checkpoint_on_stop;
 use apexes_strategy::{
     FillOutcome, IntentId, OrderOutcome, OrderOutcomeKind, TerminalKind, TerminalOutcome,
@@ -5756,6 +5759,59 @@ async fn verify_history_agreement_successor(
         receipt: &reopened,
         sha256: receipt.sha256(),
     };
+    {
+        let a = prior
+            .selection
+            .inspect_durable_capture(prior.store, prior.ems_postgres_url)
+            .await
+            .unwrap();
+        let b = next
+            .selection
+            .inspect_durable_capture(next.store, next.ems_postgres_url)
+            .await
+            .unwrap();
+        let mut records = prior.evidence.seed.records.to_vec();
+        records.extend(a.records);
+        records.extend(b.records);
+        let scope = prior
+            .evidence
+            .transition
+            .instruments
+            .iter()
+            .map(|i| (i.venue, i.symbol.clone()))
+            .collect::<Vec<_>>();
+        let start = StateCursor {
+            ordinal: 7,
+            observed_at: records[0].cursor.observed_at - chrono::TimeDelta::seconds(50),
+        };
+        let reference = build_reference_history(
+            OWNER_SHA256,
+            &scope,
+            start,
+            ObservationClock::SourceAvailability,
+            &records,
+        );
+        let selected = live::ReferenceSuccessorSelection {
+            source,
+            overlap,
+            agreement: selected,
+        };
+        let qualified = Box::pin(live::inspect_reference_observation_successor(
+            reborrow_seeded_run(prior),
+            reborrow_seeded_run(next),
+            selected,
+            live::ReferenceObservationSelection {
+                receipt: &reference,
+                sha256: reference.sha256(),
+                records: &records,
+            },
+        ))
+        .await
+        .unwrap();
+        assert_eq!(qualified.distinct_covered_observations, 13);
+        assert!(qualified.reference_only.is_empty());
+        assert_eq!(qualified.runs.len(), 2);
+    }
     Box::pin(live::requalify_opening_history_successor_agreement_receipt(
         reborrow_seeded_run(prior),
         reborrow_seeded_run(next),
@@ -5778,6 +5834,220 @@ async fn verify_history_agreement_successor(
         ))
         .await
         .is_err()
+    );
+}
+
+fn build_reference_history(
+    owner: &str,
+    scope: &[(Venue, String)],
+    start: StateCursor,
+    clock: ObservationClock,
+    records: &[CompletedObservation],
+) -> apexes_live_trading::ReferenceObservationReceipt {
+    let history =
+        ObservationReceipt::build(start, records.last().unwrap().cursor, clock, scope, records)
+            .unwrap();
+    apexes_live_trading::ReferenceObservationReceipt::new(owner.into(), scope, history, records)
+        .unwrap()
+}
+
+async fn verify_reference_history_sequence(
+    runs: &mut [apexes_live_trading::SeededRiskSequenceRun<'_>],
+    links: &[apexes_live_trading::SeededRiskSuccessorReceiptSelection<'_>],
+    selected: apexes_live_trading::ReferenceSequenceSelection<'_>,
+    dir: &std::path::Path,
+) {
+    use apexes_live_trading as live;
+    let instances = |_| {
+        (
+            (Probe::new(0), Probe::new(0)),
+            (Probe::new(0), Probe::new(0)),
+        )
+    };
+    let mut records = runs[0].evidence.seed.records.to_vec();
+    let start = StateCursor {
+        ordinal: 7,
+        observed_at: records[0].cursor.observed_at - chrono::TimeDelta::seconds(50),
+    };
+    let scope = runs[0]
+        .evidence
+        .transition
+        .instruments
+        .iter()
+        .map(|i| (i.venue, i.symbol.clone()))
+        .collect::<Vec<_>>();
+    let mut original_captures = Vec::new();
+    for run in runs.iter_mut() {
+        let capture = run
+            .selection
+            .inspect_durable_capture(run.store, run.ems_postgres_url)
+            .await
+            .unwrap();
+        original_captures.push(capture.receipt);
+        records.extend(capture.records);
+    }
+    let through = records.last().unwrap().cursor;
+    let mut extra = records.last().unwrap().clone();
+    extra.cursor.ordinal += 1;
+    extra.cursor.observed_at += chrono::TimeDelta::seconds(1);
+    extra.event = MarketEvent::MarkPrice(apexes_core::MarkPriceUpdate {
+        symbol: "BTCUSDT".into(),
+        venue: Venue::Binance,
+        mark_price: dec!(110),
+        timestamp: extra.cursor.observed_at,
+    });
+    records.push(extra);
+    let reference = build_reference_history(
+        OWNER_SHA256,
+        &scope,
+        start,
+        ObservationClock::SourceAvailability,
+        &records,
+    );
+    let path = dir.join("independent-reference-history.json");
+    reference.write_new(&path).unwrap();
+    assert!(reference.write_new(&path).is_err());
+    assert!(live::ReferenceObservationReceipt::read(&path, &"0".repeat(64)).is_err());
+    let reopened = live::ReferenceObservationReceipt::read(&path, reference.sha256()).unwrap();
+    assert_eq!(reference, reopened);
+    let evidence = live::ReferenceObservationSelection {
+        receipt: &reopened,
+        sha256: reference.sha256(),
+        records: &records,
+    };
+    let qualified = Box::pin(live::inspect_reference_observation_sequence(
+        runs, links, instances, selected, evidence,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(qualified.agreement_sha256, selected.agreement.sha256);
+    assert_eq!(qualified.reference_sha256, reference.sha256());
+    assert_eq!(qualified.distinct_covered_observations, 18);
+    assert_eq!(
+        qualified.reference_only,
+        vec![live::ReferenceOnlyRange {
+            predecessor: through,
+            through: records.last().unwrap().cursor,
+            count: 1
+        }]
+    );
+    assert_eq!(
+        qualified
+            .runs
+            .iter()
+            .map(|r| r.capture.clone())
+            .collect::<Vec<_>>(),
+        original_captures
+    );
+    assert_eq!(
+        qualified
+            .runs
+            .iter()
+            .map(|r| r.opening.count)
+            .collect::<Vec<_>>(),
+        vec![3, 7, 13]
+    );
+    assert!(
+        Box::pin(live::inspect_reference_observation_sequence(
+            runs,
+            links,
+            instances,
+            selected,
+            live::ReferenceObservationSelection {
+                sha256: &"0".repeat(64),
+                ..evidence
+            }
+        ))
+        .await
+        .is_err()
+    );
+    let mut changed = records.clone();
+    let MarketEvent::MarkPrice(mark) = &mut changed[0].event else {
+        panic!("obsolete mark expected")
+    };
+    mark.mark_price = dec!(98);
+    let mut changed_capture = records.clone();
+    let MarketEvent::Trade(trade) = &mut changed_capture[3].event else {
+        panic!("retained trade expected")
+    };
+    trade.quantity += dec!(1);
+    let mut wrong_scope = scope.clone();
+    wrong_scope.push((Venue::Binance, "ETHUSDT".into()));
+    for (owner, scope, start, clock, rows) in [
+        (
+            OWNER_SHA256,
+            scope.as_slice(),
+            start,
+            ObservationClock::SourceAvailability,
+            changed.as_slice(),
+        ),
+        (
+            OWNER_SHA256,
+            scope.as_slice(),
+            start,
+            ObservationClock::SourceAvailability,
+            changed_capture.as_slice(),
+        ),
+        (
+            OWNER_SHA256,
+            scope.as_slice(),
+            records[0].cursor,
+            ObservationClock::SourceAvailability,
+            &records[1..],
+        ),
+        (
+            OWNER_SHA256,
+            scope.as_slice(),
+            start,
+            ObservationClock::SourceAvailability,
+            &records[..records.len() - 2],
+        ),
+        (
+            OWNER_SHA256,
+            scope.as_slice(),
+            start,
+            ObservationClock::ConsumerUtc,
+            records.as_slice(),
+        ),
+        (
+            OWNER_SHA256,
+            wrong_scope.as_slice(),
+            start,
+            ObservationClock::SourceAvailability,
+            records.as_slice(),
+        ),
+        (
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            scope.as_slice(),
+            start,
+            ObservationClock::SourceAvailability,
+            records.as_slice(),
+        ),
+    ] {
+        let alternate = build_reference_history(owner, scope, start, clock, rows);
+        assert!(
+            Box::pin(live::inspect_reference_observation_sequence(
+                runs,
+                links,
+                instances,
+                selected,
+                live::ReferenceObservationSelection {
+                    receipt: &alternate,
+                    sha256: alternate.sha256(),
+                    records: rows
+                },
+            ))
+            .await
+            .is_err()
+        );
+    }
+    assert_eq!(
+        qualified,
+        Box::pin(live::inspect_reference_observation_sequence(
+            runs, links, instances, selected, evidence
+        ))
+        .await
+        .unwrap()
     );
 }
 
@@ -5819,6 +6089,17 @@ async fn verify_history_agreement_sequence(
         receipt: &reopened,
         sha256: receipt.sha256(),
     };
+    Box::pin(verify_reference_history_sequence(
+        runs,
+        links,
+        live::ReferenceSequenceSelection {
+            source,
+            overlap,
+            agreement: selected,
+        },
+        dir,
+    ))
+    .await;
     Box::pin(live::requalify_opening_history_sequence_agreement_receipt(
         runs, links, instances, source, overlap, selected,
     ))
