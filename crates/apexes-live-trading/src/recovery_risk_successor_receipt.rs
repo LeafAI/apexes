@@ -140,6 +140,7 @@ pub async fn inspect_risk_bound_successor_receipt<S: Strategy, T: Strategy>(
 
 /// Independently selected capture-time opening risk handoff, rather than
 /// a detached snapshot reconstructed from the closing database.
+#[derive(Clone, Copy)]
 pub struct OpeningRiskReceiptSelection<'a> {
     pub receipt: &'a OpeningRiskReceipt,
     pub sha256: &'a str,
@@ -254,6 +255,7 @@ async fn qualify_opening_handoff<S: Strategy, T: Strategy>(
 }
 
 /// Independently selected actual prior closing handoff.
+#[derive(Clone, Copy)]
 pub struct ClosingRiskReceiptSelection<'a> {
     pub receipt: &'a crate::ClosingRiskReceipt,
     pub sha256: &'a str,

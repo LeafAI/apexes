@@ -9,6 +9,7 @@ use apexes_risk::{MarketConditionSnapshot, RegisteredMarketSlot};
 use apexes_strategy::{Strategy, checkpoint::StateCursor};
 
 /// Independent selections for the historical execution and actual risk handoffs.
+#[derive(Clone, Copy)]
 pub struct SeededMarketRiskEvidence<'a> {
     pub transition: &'a ReceiptTransitionEvidence<'a>,
     pub seed: SeededFirstEquitySelection<'a>,
