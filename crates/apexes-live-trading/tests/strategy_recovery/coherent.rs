@@ -2027,7 +2027,24 @@ async fn flat_boundary_with_checker(
     at: chrono::DateTime<Utc>,
     checker: Option<Arc<apexes_risk::CompositeRiskChecker>>,
 ) -> FlatTransitionFixture {
-    flat_boundary_with_quote(fixture, previous, at, checker, dec!(100000), dec!(0), false).await
+    Box::pin(flat_boundary_with_quote(
+        fixture,
+        previous,
+        at,
+        checker,
+        dec!(100000),
+        dec!(0),
+        None,
+    ))
+    .await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkHistory {
+    Opening,
+    Expired,
+    Replacement,
+    Reordered,
 }
 
 async fn flat_boundary_with_quote(
@@ -2037,7 +2054,7 @@ async fn flat_boundary_with_quote(
     checker: Option<Arc<apexes_risk::CompositeRiskChecker>>,
     quote: rust_decimal::Decimal,
     base: rust_decimal::Decimal,
-    opening_mark: bool,
+    mark_history: Option<MarkHistory>,
 ) -> FlatTransitionFixture {
     use apexes_backtest::observation_receipt::{
         CompletedObservation, ObservationClock, ObservationReceipt,
@@ -2050,34 +2067,71 @@ async fn flat_boundary_with_quote(
     } else {
         panic!("trade fixture expected");
     }
-    let events = if opening_mark {
-        vec![
-            MarketEvent::MarkPrice(apexes_core::MarkPriceUpdate {
-                symbol: "BTCUSDT".into(),
-                venue: Venue::Binance,
-                mark_price: dec!(110),
-                timestamp: at,
-            }),
-            {
-                let MarketEvent::Trade(mut trade) = event else {
-                    panic!("trade fixture")
-                };
-                trade.timestamp = at + chrono::TimeDelta::microseconds(1);
-                trade.price = dec!(110);
-                MarketEvent::Trade(trade)
-            },
-        ]
+    let mark = |timestamp, mark_price| {
+        MarketEvent::MarkPrice(apexes_core::MarkPriceUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            mark_price,
+            timestamp,
+        })
+    };
+    let mut expected_marks = vec![];
+    let events = if let Some(history) = mark_history {
+        let mut events = vec![mark(at, dec!(110))];
+        expected_marks.push(dec!(110));
+        let (trade_at, price) = match history {
+            MarkHistory::Opening => (at + chrono::TimeDelta::microseconds(1), dec!(110)),
+            MarkHistory::Expired => (at + chrono::TimeDelta::seconds(301), dec!(110)),
+            MarkHistory::Replacement => {
+                events.push(mark(at + chrono::TimeDelta::seconds(301), dec!(120)));
+                expected_marks.push(dec!(120));
+                (at + chrono::TimeDelta::seconds(302), dec!(120))
+            }
+            MarkHistory::Reordered => {
+                events.push(mark(at - chrono::TimeDelta::seconds(1), dec!(120)));
+                expected_marks.push(dec!(120));
+                (at + chrono::TimeDelta::seconds(1), dec!(120))
+            }
+        };
+        let MarketEvent::Trade(mut trade) = event else {
+            panic!("trade fixture")
+        };
+        trade.timestamp = trade_at;
+        trade.price = price;
+        events.push(MarketEvent::Trade(trade));
+        expected_marks.push(price);
+        events
     } else {
         vec![event]
     };
     let event_count = events.len();
-    let registry = registry_with(
-        Arc::new(MockExecutionGateway::new()),
+    let delayed = matches!(
+        mark_history,
+        Some(MarkHistory::Expired | MarkHistory::Replacement)
+    );
+    let (market_tx, market_rx) = futures::channel::mpsc::unbounded();
+    let provider: Arc<dyn MarketDataProvider> = if delayed {
+        market_tx.unbounded_send(events[0].clone()).unwrap();
+        Arc::new(ProgressionFeed(std::sync::Mutex::new(Some(market_rx))))
+    } else {
         Arc::new(MockMarketDataProvider {
             events: events.clone(),
             keep_open: true,
-        }),
+        })
+    };
+    let registry = registry_with(Arc::new(MockExecutionGateway::new()), provider);
+    let consumer_clock = matches!(
+        mark_history,
+        Some(MarkHistory::Expired | MarkHistory::Replacement | MarkHistory::Reordered)
     );
+    if consumer_clock {
+        registry
+            .register::<apexes_backtest::clock::LiveObservationPolicy, ()>(
+                (),
+                apexes_backtest::clock::LiveObservationPolicy::ConsumerUtc,
+            )
+            .unwrap();
+    }
     if let Some(checker) = checker {
         registry
             .register::<Arc<apexes_risk::CompositeRiskChecker>, ()>((), checker)
@@ -2086,18 +2140,37 @@ async fn flat_boundary_with_quote(
     let (manager, mut config, _) = fixture.manager(&registry).await;
     config.initial_balances.insert("BTC".into(), base);
     config.initial_balances.insert("USDT".into(), quote);
-    if opening_mark {
+    if mark_history.is_some() {
         // Report valuation uses a different map. It does not seed risk marks.
         config.initial_prices.insert("BTCUSDT".into(), dec!(110));
     }
     let instruments = config.instruments.clone();
     let candidate = Probe::new(0);
     let observed = candidate.observed.clone();
+    let callback_times = candidate.observed_at.clone();
     let (stop, receiver) = oneshot::channel();
     // Wait for the restored strategy to process the actual market event.
     // The unified loop completes its current iteration before honoring
     // stop; sleeping for a fixed time can stop during slow CI startup.
+    let later_events = events[1..].to_vec();
     let driver = tokio::spawn(async move {
+        if delayed {
+            while observed.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for event in later_events {
+                let source_at = match &event {
+                    MarketEvent::MarkPrice(m) => m.timestamp,
+                    MarketEvent::Trade(t) => t.timestamp,
+                    _ => unreachable!(),
+                };
+                // Keep the initial source fresh, then let it expire without
+                // inserting an intermediate valuation sample.
+                let delay = (source_at - Utc::now()).to_std().unwrap_or_default();
+                tokio::time::sleep(delay + Duration::from_millis(10)).await;
+                market_tx.unbounded_send(event).unwrap();
+            }
+        }
         loop {
             if observed.lock().unwrap().len() == event_count {
                 let _ = stop.send(());
@@ -2136,12 +2209,12 @@ async fn flat_boundary_with_quote(
     .await;
     driver.abort();
     let (_, boundary, capture) = boundary_result.unwrap().unwrap();
-    if opening_mark {
+    if mark_history.is_some() {
         use apexes_backtest::observation_receipt::EquityBalanceInput;
-        let equity = quote + base * dec!(110);
         let samples = capture.equity_observations.as_ref().unwrap();
-        assert_eq!(samples.len(), 2);
-        for sample in samples {
+        assert_eq!(samples.len(), expected_marks.len());
+        for (sample, price) in samples.iter().zip(expected_marks) {
+            let equity = quote + base * price;
             assert_eq!(sample.applied_fills, 0);
             assert_eq!(sample.valuation, Some(equity));
             assert_eq!(sample.dispatched, equity);
@@ -2151,7 +2224,7 @@ async fn flat_boundary_with_quote(
                     EquityBalanceInput {
                         asset: "BTC".into(),
                         balance: base,
-                        mark: Some(dec!(110))
+                        mark: Some(price)
                     },
                     EquityBalanceInput {
                         asset: "USDT".into(),
@@ -2208,15 +2281,49 @@ async fn flat_boundary_with_quote(
     assert!(live::ClosingRiskReceipt::read(&tampered_path, &closing_risk_digest).is_err());
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
+    let times = callback_times.lock().unwrap().clone();
+    assert_eq!(times.len(), events.len());
+    if consumer_clock {
+        // Check that the intended negative case is not accidentally an
+        // already expired opening sample, including on a slower runner.
+        let age = times[0] - at;
+        assert!((chrono::TimeDelta::zero()..=chrono::TimeDelta::minutes(5)).contains(&age));
+        assert!(times.windows(2).all(|pair| pair[0] <= pair[1]));
+        match mark_history.unwrap() {
+            MarkHistory::Expired => {
+                assert!(times[1] - at > chrono::TimeDelta::minutes(5));
+            }
+            MarkHistory::Replacement => {
+                assert!(times[1] - at > chrono::TimeDelta::minutes(5));
+                let MarketEvent::MarkPrice(replacement) = &events[1] else {
+                    unreachable!()
+                };
+                assert!(replacement.timestamp > at);
+                for time in &times[1..] {
+                    assert!(
+                        (chrono::TimeDelta::zero()..=chrono::TimeDelta::minutes(5))
+                            .contains(&(*time - replacement.timestamp))
+                    );
+                }
+            }
+            MarkHistory::Reordered => {
+                let MarketEvent::MarkPrice(reordered) = &events[1] else {
+                    unreachable!()
+                };
+                assert!(reordered.timestamp < at);
+                assert!(
+                    (chrono::TimeDelta::zero()..=chrono::TimeDelta::minutes(5))
+                        .contains(&(times[1] - reordered.timestamp))
+                );
+            }
+            MarkHistory::Opening => unreachable!(),
+        }
+    }
     let records = events
         .into_iter()
         .enumerate()
         .map(|(i, event)| {
-            let observed_at = match &event {
-                MarketEvent::Trade(t) => t.timestamp,
-                MarketEvent::MarkPrice(m) => m.timestamp,
-                _ => unreachable!(),
-            };
+            let observed_at = times[i];
             CompletedObservation {
                 cursor: StateCursor {
                     ordinal: previous.receipt().cursor.ordinal + i as u64 + 1,
@@ -2257,18 +2364,19 @@ async fn flat_boundary_with_quote(
         ]),
     };
     let opening_at = start + chrono::TimeDelta::seconds(3);
-    let closing_at = at + chrono::TimeDelta::seconds(2);
+    let end = expected_cursor.observed_at;
+    let closing_at = end + chrono::TimeDelta::seconds(2);
     let opening = live::OpeningWalletEvidence {
         predecessor: previous.receipt().clone(),
         wallet: wallet(opening_at),
     };
     let window = live::RecoveryEvidenceWindow {
-        terminal_window: point(at),
+        terminal_window: point(end),
         terminal_owner_fingerprint: OWNER_SHA256.into(),
         terminal_evidence_complete: true,
         terminal_orders: vec![],
         open_orders: live::OpenOrderCoverage {
-            window: point(at + chrono::TimeDelta::seconds(1)),
+            window: point(end + chrono::TimeDelta::seconds(1)),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
             owner_fingerprint: OWNER_SHA256.into(),
@@ -2281,7 +2389,11 @@ async fn flat_boundary_with_quote(
     let history = ObservationReceipt::build(
         previous.receipt().cursor,
         expected_cursor,
-        ObservationClock::SourceAvailability,
+        if consumer_clock {
+            ObservationClock::ConsumerUtc
+        } else {
+            ObservationClock::SourceAvailability
+        },
         &scope,
         &records,
     )
@@ -2310,7 +2422,7 @@ async fn flat_boundary_with_quote(
             predecessor: previous.receipt().clone(),
             owner_fingerprint: OWNER_SHA256.into(),
             captured_at: opening_at,
-            balances: vec![("BTC".into(), dec!(0)), ("USDT".into(), quote)],
+            balances: vec![("BTC".into(), base), ("USDT".into(), quote)],
         },
         fees: live::ThirdAssetFeeEvidence {
             version: 1,
@@ -2376,6 +2488,201 @@ impl MarketDataProvider for ProgressionFeed {
                 .take()
                 .expect("single upstream subscription"),
         ))
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_mark_histories_qualify_replacement_and_refuse_expiry_or_reordering() {
+    use apexes_live_trading as live;
+    use apexes_oms::SpotEvidenceBalance;
+
+    for history in [
+        MarkHistory::Expired,
+        MarkHistory::Replacement,
+        MarkHistory::Reordered,
+    ] {
+        let fixture = Fixture::new().await;
+        let previous = fixture.seed().await;
+        let mut store = fixture.store().await;
+        let base = dec!(0.498498);
+        let quote = dec!(99955);
+        let tracked = vec![("BTC".to_string(), base), ("USDT".to_string(), quote)];
+        let source = CollectionSource {
+            terminal: None,
+            owner: OWNER_SHA256.into(),
+            open: 0,
+            wallet: Some(
+                tracked
+                    .iter()
+                    .map(|(asset, amount)| {
+                        (
+                            asset.clone(),
+                            SpotEvidenceBalance {
+                                free: *amount,
+                                locked: dec!(0),
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            calls: Default::default(),
+        };
+        let strategy = serde_json::json!({"RustNative":{"name":"fixture"}});
+        let instruments = base_config().instruments;
+        let opening = previous
+            .collect_opening_spot_receipt(
+                &mut store,
+                &fixture.url,
+                &source,
+                &strategy,
+                &instruments,
+                &tracked,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fixture.claim_count().await, 0);
+        drop(store);
+        let checker = registered_progression_checker(true, 2);
+        let pristine = checker.inspect_registered_state().unwrap();
+        let at = Utc::now()
+            - chrono::TimeDelta::seconds(if history == MarkHistory::Reordered {
+                10
+            } else {
+                290
+            });
+        let mut run = Box::pin(flat_boundary_with_quote(
+            &fixture,
+            previous,
+            at,
+            Some(Arc::new(checker)),
+            quote,
+            base,
+            Some(history),
+        ))
+        .await;
+        let mut store = fixture.store().await;
+        let closing = run
+            .selection
+            .collect_spot_evidence_receipt(
+                &mut store,
+                &fixture.url,
+                &source,
+                &strategy,
+                &run.instruments,
+            )
+            .await
+            .unwrap();
+        let retained = run
+            .selection
+            .inspect_spot_collection_receipt(
+                &mut store,
+                &fixture.url,
+                &run.instruments,
+                &closing,
+                closing.sha256(),
+            )
+            .await
+            .unwrap();
+        run.positions.captured_at = retained.wallet.window.finished_at;
+        let inputs = live::ReceiptTransitionEvidence {
+            instruments: &run.instruments,
+            collections: live::OpeningClosingEvidenceSelection {
+                opening: &opening,
+                opening_sha256: opening.sha256(),
+                tracked_balances: &tracked,
+                closing: &closing,
+                closing_sha256: closing.sha256(),
+            },
+            positions: &run.positions,
+            fees: &run.fees,
+            marks: &run.marks,
+            conversion: &run.conversion,
+            observations: &run.observations,
+            registered_risk: Some(&pristine),
+            market_monitor: None,
+            margin_tiers: None,
+        };
+        let handoffs = || live::RiskProgressionHandoffSelection {
+            opening: live::OpeningRiskReceiptSelection {
+                receipt: &run.opening_risk_receipt,
+                sha256: &run.opening_risk_digest,
+            },
+            closing: live::ClosingRiskReceiptSelection {
+                receipt: &run.closing_risk_receipt,
+                sha256: &run.closing_risk_digest,
+            },
+        };
+        let transition = Box::pin(run.selection.inspect_receipt_bound_transition(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &inputs,
+        ))
+        .await
+        .unwrap();
+        let result = Box::pin(run.selection.inspect_receipt_bound_risk_progression(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &inputs,
+            handoffs(),
+        ))
+        .await;
+        if history == MarkHistory::Replacement {
+            let witness = result.unwrap();
+            let dir =
+                std::env::temp_dir().join(format!("apexes-mark-witness-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("progression.json");
+            witness.write_new(&path).unwrap();
+            assert!(witness.write_new(&path).is_err());
+            assert!(live::RiskProgressionWitness::read(&path, &"0".repeat(64)).is_err());
+            let reopened = live::RiskProgressionWitness::read(&path, witness.sha256()).unwrap();
+            reopened
+                .compare(
+                    &Box::pin(run.selection.inspect_receipt_bound_risk_progression(
+                        &mut store,
+                        &fixture.url,
+                        (Probe::new(0), Probe::new(0)),
+                        &inputs,
+                        handoffs(),
+                    ))
+                    .await
+                    .unwrap(),
+                )
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(live::CoherentInspectionError::Ledger(
+                        live::LedgerContinuityError::EquityMismatch
+                    ))
+                ),
+                "{history:?}: {result:?}"
+            );
+        }
+        transition
+            .compare(
+                &Box::pin(run.selection.inspect_receipt_bound_transition(
+                    &mut store,
+                    &fixture.url,
+                    (Probe::new(0), Probe::new(0)),
+                    &inputs,
+                ))
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(fixture.claim_count().await, 1);
+        store
+            .verify_coherent_boundary(run.selection.receipt())
+            .await
+            .unwrap();
+        drop(store);
+        fixture.cleanup().await;
     }
 }
 
@@ -4676,7 +4983,7 @@ async fn qualify_executed_successor(
         Some(checker),
         quote,
         base,
-        rounded_open && case == ExecutedSuccessorCase::Matching,
+        (rounded_open && case == ExecutedSuccessorCase::Matching).then_some(MarkHistory::Opening),
     ))
     .await;
     let mut store = second.store().await;
