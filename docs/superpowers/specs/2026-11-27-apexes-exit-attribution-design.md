@@ -40,3 +40,26 @@ formatting/diff checks passed. Full workspace CI and independent
 review pending. Delivery-path attribution does not infer stop-loss,
 take-profit or other user-defined motives. Actual exchange orders,
 accounts and production databases were not accessed.
+
+## Explicit exit motives (F03.05 extension)
+
+`apexes_core::order::ExitMotive` adds `Unknown`, `StopLoss`, `TakeProfit`,
+`Signal`, `Rebalance` and `TimeExit`. A native strategy may override the
+backward-compatible `Strategy::exit_motive(&OrderIntent)` hook. The unified
+loop calls it once when capturing the emitted intent, before admission;
+the default is `Unknown`, including existing scripted strategies. It is a
+strategy declaration, not a classification inferred from profitability,
+order type, execution path or prices. No required fields are added to
+`OrderIntent`, `Order` or `Fill`.
+
+The session's authoritative intent/order/parent/child correlation retains
+the captured declaration for direct, delayed, resting and EMS child fills.
+Missing or ambiguous correlation stays `Unknown`. Liquidation and de-risk
+fills never inherit a strategy motive. `ClosingExecution.reason` and
+`ExitAttribution.by_reason` retain their legacy execution-origin meanings;
+`ExecutionOrigin` is an explicit alias. The new `motive` and `by_motive`
+fields independently attribute the same fee-allocated reducing slices,
+including partial closes and reversals, without crediting an opening slice
+as an exit. Legacy reports default missing motives to `Unknown` and missing
+motive totals to empty. Motives do not change scheduling, risk checks,
+quantity sizing or ledger accounting.

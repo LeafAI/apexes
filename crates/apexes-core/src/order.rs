@@ -5,6 +5,21 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Strategy-declared exit intent, independent of execution origin and realized P&L.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitMotive {
+    #[default]
+    Unknown,
+    StopLoss,
+    TakeProfit,
+    Signal,
+    Rebalance,
+    TimeExit,
+}
+
 /// Lifecycle state of an order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OrderStatus {
@@ -115,6 +130,23 @@ pub struct Order {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_motives_have_stable_labels_and_default_to_unknown() {
+        assert_eq!(ExitMotive::default(), ExitMotive::Unknown);
+        for (motive, label) in [
+            (ExitMotive::Unknown, "unknown"),
+            (ExitMotive::StopLoss, "stop_loss"),
+            (ExitMotive::TakeProfit, "take_profit"),
+            (ExitMotive::Signal, "signal"),
+            (ExitMotive::Rebalance, "rebalance"),
+            (ExitMotive::TimeExit, "time_exit"),
+        ] {
+            let json = serde_json::to_string(&motive).unwrap();
+            assert_eq!(json, format!("\"{label}\""));
+            assert_eq!(serde_json::from_str::<ExitMotive>(&json).unwrap(), motive);
+        }
+    }
 
     #[test]
     fn new_to_partially_filled_is_valid() {

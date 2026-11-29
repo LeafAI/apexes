@@ -1,5 +1,5 @@
 //! F03.05: realized closing-fill economics in explicit quote units.
-use crate::exit_attribution::{ClosingSlice, ExitAttribution, ExitReason};
+use crate::exit_attribution::{ClosingSlice, ExitAttribution, FillAttribution};
 use apexes_core::{AssetClass, Fill, Instrument, Side};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,7 @@ pub struct ClosingPerformance {
     pub profit_factor: Option<Decimal>,
     pub open_quantity: Decimal,
     pub unallocated_entry_fees: Decimal,
-    /// Closing-fill delivery origin, absent in legacy reports.
+    /// Closing-fill origin and explicit motive, absent in legacy reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_attribution: Option<ExitAttribution>,
 }
@@ -179,7 +179,7 @@ impl Accumulator {
 
 fn summarize(
     instrument: &Instrument,
-    fills: &[(&Fill, Option<ExitReason>)],
+    fills: &[(&Fill, Option<FillAttribution>)],
     attributed: bool,
 ) -> Result<ClosingPerformance, String> {
     let quote = instrument
@@ -227,9 +227,9 @@ fn summarize(
 pub(crate) fn evaluate(
     instruments: &[Instrument],
     fills: &[Fill],
-    origins: Option<&[ExitReason]>,
+    origins: Option<&[FillAttribution]>,
 ) -> ExecutionPerformance {
-    let mut by_symbol: BTreeMap<String, Vec<(&Fill, Option<ExitReason>)>> = BTreeMap::new();
+    let mut by_symbol: BTreeMap<String, Vec<(&Fill, Option<FillAttribution>)>> = BTreeMap::new();
     let mut lookup: HashMap<&str, Option<&Instrument>> = HashMap::new();
     for instrument in instruments {
         lookup
@@ -265,6 +265,7 @@ pub(crate) fn evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exit_attribution::ExitReason;
     use apexes_core::{FillId, MarketType, OrderId, Venue};
     use rust_decimal_macros::dec;
 
@@ -411,6 +412,67 @@ mod tests {
         ));
     }
     #[test]
+    fn explicit_motives_are_independent_of_origin_and_price_and_legacy_defaults_unknown() {
+        use crate::exit_attribution::{ExitMotive, FillAttribution};
+        let fills = [
+            fill(Side::Buy, dec!(2), dec!(100), dec!(2)),
+            fill(Side::Sell, dec!(3), dec!(110), dec!(6)),
+            fill(Side::Buy, dec!(1), dec!(90), dec!(1)),
+        ];
+        let result = evaluate(
+            &[instrument(AssetClass::Spot)],
+            &fills,
+            Some(&[
+                FillAttribution {
+                    origin: ExitReason::Strategy,
+                    motive: ExitMotive::TakeProfit,
+                },
+                FillAttribution {
+                    origin: ExitReason::Resting,
+                    motive: ExitMotive::StopLoss,
+                },
+                FillAttribution {
+                    origin: ExitReason::Ems,
+                    motive: ExitMotive::Unknown,
+                },
+            ]),
+        );
+        let SymbolExecutionPerformance::Available(metrics) = &result.per_symbol["BTCUSDT"] else {
+            panic!("missing metrics")
+        };
+        let exits = metrics.exit_attribution.as_ref().unwrap();
+        assert_eq!(exits.closes.len(), 2);
+        assert_eq!(exits.closes[0].reason, ExitReason::Resting);
+        assert_eq!(exits.closes[0].motive, ExitMotive::StopLoss);
+        assert_eq!(exits.closes[0].closed_quantity, dec!(2));
+        assert_eq!(
+            exits.by_motive[&ExitMotive::StopLoss].net_realized,
+            dec!(14)
+        );
+        assert_eq!(exits.by_motive[&ExitMotive::Unknown].net_realized, dec!(17));
+        assert!(!exits.by_motive.contains_key(&ExitMotive::TakeProfit));
+        assert_eq!(
+            exits
+                .by_motive
+                .values()
+                .map(|t| t.net_realized)
+                .sum::<Decimal>(),
+            metrics.net_realized
+        );
+        let roundtrip: ExitAttribution =
+            serde_json::from_value(serde_json::to_value(exits).unwrap()).unwrap();
+        assert_eq!(&roundtrip, exits);
+        let mut legacy = serde_json::to_value(exits).unwrap();
+        legacy.as_object_mut().unwrap().remove("by_motive");
+        for close in legacy["closes"].as_array_mut().unwrap() {
+            close.as_object_mut().unwrap().remove("motive");
+        }
+        let old: ExitAttribution = serde_json::from_value(legacy).unwrap();
+        assert!(old.by_motive.is_empty());
+        assert!(old.closes.iter().all(|c| c.motive == ExitMotive::Unknown));
+    }
+
+    #[test]
     fn attributed_flip_counts_only_reducing_slice_and_allocates_fees() {
         let mut fills = vec![
             fill(Side::Buy, dec!(1), dec!(100), dec!(1)),
@@ -423,7 +485,11 @@ mod tests {
         let result = evaluate(
             &[instrument(AssetClass::Perpetual)],
             &fills,
-            Some(&[ExitReason::Strategy, ExitReason::Ems, ExitReason::Derisk]),
+            Some(&[
+                ExitReason::Strategy.into(),
+                ExitReason::Ems.into(),
+                ExitReason::Derisk.into(),
+            ]),
         );
         let SymbolExecutionPerformance::Available(metrics) = &result.per_symbol["BTCUSDT"] else {
             panic!("missing metrics")
@@ -445,6 +511,16 @@ mod tests {
             dec!(2)
         );
         assert_eq!(metrics.net_realized, dec!(9));
+        assert_eq!(
+            attribution.by_motive[&crate::exit_attribution::ExitMotive::Unknown].closing_count,
+            2
+        );
+        assert!(
+            attribution
+                .closes
+                .iter()
+                .all(|close| close.motive == crate::exit_attribution::ExitMotive::Unknown)
+        );
         let mut legacy = serde_json::to_value(&**metrics).unwrap();
         legacy.as_object_mut().unwrap().remove("exit_attribution");
         let legacy: ClosingPerformance = serde_json::from_value(legacy).unwrap();

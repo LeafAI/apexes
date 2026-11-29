@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 pub enum FundingPriceSource {
     Mark,
     EntryFallback,
+    ObservedSettlement,
 }
 
 /// The actual simulated ledger credit (negative for a debit).
@@ -59,8 +60,11 @@ pub enum SymbolFunding {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundingReport {
-    /// None explicitly means disabled; this is a simulated fixed rate.
+    /// Simulated fixed rate; disabled when both this and `observed_policy` are absent.
     pub rate_bps: Option<Decimal>,
+    /// Exact supplied historical rates and prices; absent on legacy fixed-rate reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_policy: Option<crate::observed_funding::ObservedFundingPolicy>,
     pub observed_settlement_passes: u64,
     pub settlements: Vec<FundingSettlement>,
     pub per_symbol: BTreeMap<String, SymbolFunding>,
@@ -70,6 +74,7 @@ impl FundingReport {
     pub(crate) fn new(rate_bps: Option<Decimal>) -> Self {
         Self {
             rate_bps,
+            observed_policy: None,
             observed_settlement_passes: 0,
             settlements: Vec::new(),
             per_symbol: BTreeMap::new(),
@@ -144,9 +149,27 @@ pub(crate) fn settle(
     observed_at: DateTime<Utc>,
     report: Option<&mut FundingReport>,
 ) -> Result<(), ApexesError> {
-    let movements = ledger.settle_funding(mark_prices, cost_model)?;
+    let movements = match report.as_ref().and_then(|r| r.observed_policy.as_ref()) {
+        Some(policy) => {
+            if boundary != observed_at {
+                if ledger
+                    .positions()
+                    .values()
+                    .any(|p| p.leverage.is_some() && !p.quantity.is_zero())
+                {
+                    return Err(crate::observed_funding::invalid(
+                        "open position crossed a boundary without an exact event",
+                    ));
+                }
+                return Ok(());
+            } else {
+                ledger.settle_observed_funding(policy, boundary)?
+            }
+        }
+        None => ledger.settle_funding(mark_prices, cost_model)?,
+    };
     if let Some(report) = report
-        && report.rate_bps.is_some()
+        && (report.rate_bps.is_some() || report.observed_policy.is_some())
     {
         report.observed_settlement_passes += 1;
         report

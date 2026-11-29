@@ -33,6 +33,14 @@ pub struct BenchmarkComparison {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum BenchmarkEvidence {
+    LeveragedAvailable {
+        policy: crate::leveraged_benchmark::LeveragedBenchmarkPolicy,
+        comparison: Box<crate::leveraged_benchmark::LeveragedComparison>,
+    },
+    LeveragedUnavailable {
+        policy: crate::leveraged_benchmark::LeveragedBenchmarkPolicy,
+        reason: String,
+    },
     Available {
         policy: BenchmarkPolicy,
         comparison: Box<BenchmarkComparison>,
@@ -57,12 +65,24 @@ pub(crate) struct Reference {
 }
 
 impl BenchmarkPolicy {
-    pub(crate) fn from_registry(registry: &Registry) -> Result<Option<Self>, ApexesError> {
-        registry
+    pub(crate) fn from_registry(
+        registry: &Registry,
+    ) -> Result<Option<RegisteredBenchmark>, ApexesError> {
+        let invalid = |error: String| ApexesError::InvalidBacktestConfig { reason: error };
+        let spot = registry
             .try_one::<Self>()
-            .map_err(|error| ApexesError::InvalidBacktestConfig {
-                reason: error.to_string(),
-            })
+            .map_err(|e| invalid(e.to_string()))?;
+        let leveraged = registry
+            .try_one::<crate::leveraged_benchmark::LeveragedBenchmarkPolicy>()
+            .map_err(|e| invalid(e.to_string()))?;
+        match (spot, leveraged) {
+            (Some(_), Some(_)) => Err(invalid(
+                "Spot and leveraged benchmark policies are mutually exclusive".into(),
+            )),
+            (Some(policy), None) => Ok(Some(RegisteredBenchmark::Spot(policy))),
+            (None, Some(policy)) => Ok(Some(RegisteredBenchmark::Leveraged(policy))),
+            (None, None) => Ok(None),
+        }
     }
 
     pub(crate) fn prepare(
@@ -216,5 +236,58 @@ impl Reference {
             excess_vs_cash: strategy_return,
             excess_vs_buy_hold,
         })
+    }
+}
+
+// Internal dispatch preserves the legacy public policy and report fields.
+pub(crate) enum RegisteredBenchmark {
+    Spot(BenchmarkPolicy),
+    Leveraged(crate::leveraged_benchmark::LeveragedBenchmarkPolicy),
+}
+
+pub(crate) enum RegisteredReference {
+    Spot(Reference),
+    Leveraged(Box<crate::leveraged_benchmark::LeveragedReference>),
+}
+
+impl RegisteredBenchmark {
+    pub(crate) fn prepare(
+        &self,
+        config: &BacktestConfig,
+        events: &[MarketEvent],
+        verified: bool,
+        event_time: bool,
+    ) -> Result<RegisteredReference, String> {
+        match self {
+            Self::Spot(policy) => policy
+                .prepare(config, events, verified, event_time)
+                .map(RegisteredReference::Spot),
+            Self::Leveraged(policy) => policy
+                .prepare(config, events, verified, event_time)
+                .map(|reference| RegisteredReference::Leveraged(Box::new(reference))),
+        }
+    }
+
+    pub(crate) fn finish(
+        self,
+        reference: Result<RegisteredReference, String>,
+        report: &BacktestReport,
+    ) -> BenchmarkEvidence {
+        match self {
+            Self::Spot(policy) => policy.finish(
+                reference.and_then(|r| match r {
+                    RegisteredReference::Spot(r) => Ok(r),
+                    _ => Err("incompatible benchmark reference".into()),
+                }),
+                report,
+            ),
+            Self::Leveraged(policy) => policy.finish(
+                reference.and_then(|r| match r {
+                    RegisteredReference::Leveraged(r) => Ok(*r),
+                    _ => Err("incompatible benchmark reference".into()),
+                }),
+                report,
+            ),
+        }
     }
 }
