@@ -617,15 +617,29 @@ pub(crate) fn project_first_equity(
     first: &CompletedObservation,
     retained_first: &EquityObservation,
 ) -> Result<OpeningEquityPreview, crate::CoherentInspectionError> {
-    if first.cursor.ordinal
-        != opening
-            .predecessor
-            .cursor
-            .ordinal
-            .checked_add(1)
-            .ok_or(E::EquityMismatch)?
-        || first.cursor.observed_at <= opening.wallet.window.finished_at
-        || retained_first.observation != 1
+    project_equity_sample(
+        &mut projection,
+        opening.predecessor.cursor,
+        opening.wallet.window.finished_at,
+        1,
+        first,
+        retained_first,
+    )
+}
+
+/// Advance only the isolated mark projection, with exact sample coverage.
+fn project_equity_sample(
+    projection: &mut OpeningMarkProjection,
+    previous: apexes_strategy::checkpoint::StateCursor,
+    earliest: DateTime<Utc>,
+    index: usize,
+    first: &CompletedObservation,
+    retained_first: &EquityObservation,
+) -> Result<OpeningEquityPreview, crate::CoherentInspectionError> {
+    if first.cursor.ordinal != previous.ordinal.checked_add(1).ok_or(E::EquityMismatch)?
+        || first.cursor.observed_at < previous.observed_at
+        || first.cursor.observed_at <= earliest
+        || retained_first.observation != index
         || retained_first.applied_fills != 0
         || matches!(&first.event, MarketEvent::Trade(t) if !bounded(t.price) || t.price <= Decimal::ZERO)
     {
@@ -657,6 +671,49 @@ pub(crate) fn project_first_equity(
         first_equity,
         retained_first: retained_first.clone(),
     })
+}
+
+/// Require complete no-order/no-fill capture coverage. The caller has
+/// independently verified the actual transition and durable receipt.
+pub(crate) fn project_no_order_equity(
+    mut projection: OpeningMarkProjection,
+    predecessor: apexes_strategy::checkpoint::StateCursor,
+    collected_at: DateTime<Utc>,
+    capture: &CapturedObservations,
+    counts: (i64, i64),
+) -> Result<Vec<OpeningEquityPreview>, crate::CoherentInspectionError> {
+    let samples = capture
+        .equity_observations
+        .as_deref()
+        .ok_or(E::EquityMismatch)?;
+    if counts != (0, 0)
+        || capture.fill_observation_prefixes.as_deref() != Some(&[])
+        || capture.records.is_empty()
+        || capture.records.len() > 8192
+        || samples.len() != capture.records.len()
+        || capture.receipt.predecessor != predecessor
+        || samples.iter().any(|s| s.applied_fills != 0)
+    {
+        return Err(E::EquityMismatch.into());
+    }
+    let mut previous = predecessor;
+    let mut previews = Vec::with_capacity(samples.len());
+    for (i, (record, sample)) in capture.records.iter().zip(samples).enumerate() {
+        let preview = project_equity_sample(
+            &mut projection,
+            previous,
+            collected_at,
+            i + 1,
+            record,
+            sample,
+        )?;
+        previews.push(preview);
+        previous = record.cursor;
+    }
+    if previous != capture.receipt.through {
+        return Err(E::EquityMismatch.into());
+    }
+    Ok(previews)
 }
 
 impl crate::CoherentRecoverySelection {

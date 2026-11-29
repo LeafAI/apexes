@@ -1241,6 +1241,140 @@ mod tests {
             record(3, 0, "BNBUSDT", dec!(300)),
         ];
         let selected = history(&records);
+        // Reconstruct every sample from the independently selected marks.
+        // The original cold inputs are independently scripted below.
+        use crate::recovery_ledger_application::{
+            project_no_order_equity, reconstruct_opening_marks,
+        };
+        let run_history = |candidate: &CapturedObservations, counts| {
+            let projection = reconstruct_opening_marks(
+                &instruments,
+                &opening,
+                &allocation,
+                (&selected, &records),
+            )
+            .unwrap();
+            project_no_order_equity(
+                projection,
+                opening.predecessor.cursor,
+                opening.wallet.window.finished_at,
+                candidate,
+                counts,
+            )
+        };
+        let candidate = |next: CompletedObservation, last: CompletedObservation| {
+            let mut candidate = capture.clone();
+            candidate.records.extend([next, last]);
+            candidate.receipt = ObservationReceipt::build(
+                opening.predecessor.cursor,
+                candidate.records.last().unwrap().cursor,
+                ObservationClock::ConsumerUtc,
+                &scope,
+                &candidate.records,
+            )
+            .unwrap();
+            let mut cold_marks = HashMap::new();
+            candidate.equity_observations = Some(
+                candidate
+                    .records
+                    .iter()
+                    .enumerate()
+                    .map(|(i, record)| {
+                        let MarketEvent::MarkPrice(m) = &record.event else {
+                            unreachable!()
+                        };
+                        let asset = if m.symbol == "BTCUSDT" { "BTC" } else { "BNB" };
+                        cold_marks.insert(asset.to_string(), m.mark_price);
+                        let mut sample = retained.clone();
+                        sample.observation = i + 1;
+                        sample.funding_boundary = DateTime::from_timestamp(
+                            (record.cursor.observed_at.timestamp() / 28800) * 28800,
+                            0,
+                        )
+                        .unwrap();
+                        for input in &mut sample.inputs {
+                            input.mark = cold_marks.get(&input.asset).copied();
+                        }
+                        sample.dispatched = ledger.equity(&cold_marks).unwrap();
+                        sample.valuation = Some(sample.dispatched);
+                        sample
+                    })
+                    .collect(),
+            );
+            assert!(candidate.encode_durable().is_ok());
+            candidate
+        };
+        // At age exactly 300 the BNB mark still qualifies. Replace it
+        // at the next sample, preserving the BTC source.
+        let good = candidate(
+            record(5, 300, "BTCUSDT", dec!(120)),
+            record(6, 301, "BNBUSDT", dec!(310)),
+        );
+        let projected = run_history(&good, (0, 0)).unwrap();
+        assert_eq!(
+            projected.iter().map(|s| s.first_equity).collect::<Vec<_>>(),
+            vec![dec!(1740), dec!(1780), dec!(1790)]
+        );
+        assert_eq!(
+            projected[1].first_mark_sources,
+            vec![("BNB".into(), at(0)), ("BTC".into(), at(300))]
+        );
+        assert_eq!(
+            projected[2].first_mark_sources,
+            vec![("BNB".into(), at(301)), ("BTC".into(), at(300))]
+        );
+        assert_eq!(
+            projected[2].first_inputs,
+            projected[2].retained_first.inputs
+        );
+        // A later update to another asset cannot rescue a stale BNB mark.
+        let expired = candidate(
+            record(5, 300, "BTCUSDT", dec!(120)),
+            record(6, 301, "BTCUSDT", dec!(125)),
+        );
+        assert!(matches!(
+            run_history(&expired, (0, 0)),
+            Err(CoherentInspectionError::Ledger(
+                LedgerContinuityError::EquityMismatch
+            ))
+        ));
+        let mut reordered = record(6, 301, "BTCUSDT", dec!(125));
+        let MarketEvent::MarkPrice(m) = &mut reordered.event else {
+            unreachable!()
+        };
+        m.timestamp = at(299);
+        let reordered = candidate(record(5, 300, "BTCUSDT", dec!(120)), reordered);
+        assert!(run_history(&reordered, (0, 0)).is_err());
+        let mut duplicate = record(5, 300, "BTCUSDT", dec!(110));
+        let MarketEvent::MarkPrice(m) = &mut duplicate.event else {
+            unreachable!()
+        };
+        m.timestamp = at(2);
+        let duplicate = candidate(duplicate, record(6, 303, "BNBUSDT", dec!(310)));
+        assert!(run_history(&duplicate, (0, 0)).is_err());
+        assert!(run_history(&good, (1, 0)).is_err());
+        assert!(run_history(&good, (1, 1)).is_err());
+        let mut bad = good.clone();
+        bad.fill_observation_prefixes = None;
+        assert!(run_history(&bad, (0, 0)).is_err());
+        bad = good.clone();
+        bad.fill_observation_prefixes = Some(vec![
+            apexes_backtest::observation_receipt::FillObservationPrefix {
+                fill_id: FillId(Uuid::new_v4()),
+                observations: 2,
+            },
+        ]);
+        assert!(run_history(&bad, (0, 0)).is_err());
+        bad = good.clone();
+        bad.equity_observations.as_mut().unwrap()[1].applied_fills = 1;
+        assert!(run_history(&bad, (0, 0)).is_err());
+        bad = good.clone();
+        bad.equity_observations.as_mut().unwrap().pop();
+        assert!(run_history(&bad, (0, 0)).is_err());
+        bad = good.clone();
+        bad.equity_observations.as_mut().unwrap()[1].inputs[0].balance = dec!(2);
+        assert!(run_history(&bad, (0, 0)).is_err());
+
         let inspect = |evidence: &OpeningObservationEvidence,
                        records: &[CompletedObservation],
                        sample: &EquityObservation| {
