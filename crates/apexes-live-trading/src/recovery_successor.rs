@@ -302,6 +302,201 @@ async fn inspect_receipt_bound_successor_inner<S: Strategy, T: Strategy>(
     Ok(())
 }
 
+/// One independently preserved executed run, with all original seeded
+/// evidence and independent selections of its complete risk witness.
+pub struct SeededRiskSuccessorRun<'a, S> {
+    pub selection: &'a CoherentRecoverySelection,
+    pub store: &'a mut OrderStore,
+    pub ems_postgres_url: &'a str,
+    pub strategies: ((S, S), (S, S)),
+    pub evidence: crate::SeededMarketRiskEvidence<'a>,
+    pub selected: crate::RemainingSeededRiskSelection<'a>,
+    pub remaining: crate::RemainingSeededRiskReceiptSelection<'a>,
+}
+
+/// Historical linkage only. Counterfactual states remain separate per run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeededRiskSuccessorQualification {
+    pub prior_remaining_sha256: String,
+    pub next_remaining_sha256: String,
+    pub prior: crate::CombinedSeededRiskProjection,
+    pub next: crate::CombinedSeededRiskProjection,
+    pub prior_closing: crate::ClosingRiskSnapshot,
+    pub prior_closing_retained_at: chrono::DateTime<chrono::Utc>,
+    pub next_opening: apexes_backtest::observation_receipt::OpeningRiskSnapshot,
+}
+
+/// Fully requalify both complete seeded-risk witnesses. Link only the
+/// independently selected *actual* closing/opening risk handoffs, never
+/// the projected states. Neither a successful link nor flat inventory is
+/// a live startup permit, and unseen activity is not ruled out.
+pub async fn inspect_seeded_risk_successor<S: Strategy, T: Strategy>(
+    prior: SeededRiskSuccessorRun<'_, S>,
+    next: SeededRiskSuccessorRun<'_, T>,
+) -> Result<SeededRiskSuccessorQualification, SuccessorInspectionError> {
+    use SuccessorContinuityError as E;
+    compare_selection(prior.selection, next.selection)?;
+    let a = prior.evidence.transition;
+    let b = next.evidence.transition;
+    if a.instruments != b.instruments
+        || a.conversion.instruments != b.conversion.instruments
+        || a.registered_risk != b.registered_risk
+        || a.market_monitor != b.market_monitor
+        || a.margin_tiers != b.margin_tiers
+    {
+        return Err(E::Identity.into());
+    }
+    if prior.remaining.sha256 == next.remaining.sha256 {
+        return Err(crate::StrategyRecoveryError::InvalidReceipt.into());
+    }
+    let (_, prior_wallet) = prior
+        .selection
+        .inspect_opening_closing_pair(
+            prior.store,
+            prior.ems_postgres_url,
+            a.instruments,
+            a.collections,
+        )
+        .await?;
+    let (next_wallet, next_closing_wallet) = next
+        .selection
+        .inspect_opening_closing_pair(
+            next.store,
+            next.ems_postgres_url,
+            b.instruments,
+            b.collections,
+        )
+        .await?;
+    let prior_closing = prior
+        .selection
+        .inspect_closing_risk_receipt(
+            prior.store,
+            prior.ems_postgres_url,
+            prior.evidence.handoffs.closing.receipt,
+            prior.evidence.handoffs.closing.sha256,
+        )
+        .await?;
+    let next_opening = next
+        .selection
+        .inspect_opening_risk_receipt(
+            next.store,
+            next.ems_postgres_url,
+            next.evidence.handoffs.opening.receipt,
+            next.evidence.handoffs.opening.sha256,
+        )
+        .await?;
+    let retained_at = prior.evidence.handoffs.closing.receipt.retained_at();
+    if prior_wallet.inspected_at > next_wallet.open_before.started_at
+        || retained_at > next_wallet.open_before.started_at
+        || prior_closing.captured_at > retained_at
+        || retained_at > next_opening.captured_at
+    {
+        return Err(E::Interval.into());
+    }
+    compare_wallets(
+        &prior_wallet.wallet,
+        &next_wallet.opening.wallet,
+        prior_wallet.inspected_at,
+    )?;
+    compare_execution(
+        &prior_wallet.window.terminal_orders,
+        &next_closing_wallet.window.terminal_orders,
+    )?;
+    let prior_fills = prior.evidence.execution.receipt.fill_prefixes();
+    let next_fills = next.evidence.execution.receipt.fill_prefixes();
+    let mut ids = HashSet::new();
+    if prior_fills
+        .iter()
+        .chain(next_fills)
+        .any(|f| !ids.insert(f.fill_id))
+    {
+        return Err(E::ExecutionOverlap.into());
+    }
+    // Read-only independent selection and fresh qualification of both
+    // complete witnesses; the selected receipts cannot grant authority.
+    Box::pin(prior.selection.requalify_remaining_seeded_risk_receipt(
+        prior.store,
+        prior.ems_postgres_url,
+        prior.strategies,
+        prior.evidence,
+        prior.selected,
+        prior.remaining,
+    ))
+    .await?;
+    Box::pin(next.selection.requalify_remaining_seeded_risk_receipt(
+        next.store,
+        next.ems_postgres_url,
+        next.strategies,
+        next.evidence,
+        next.selected,
+        next.remaining,
+    ))
+    .await?;
+    let capture = prior
+        .selection
+        .inspect_durable_capture(prior.store, prior.ems_postgres_url)
+        .await?;
+    let next_capture = next
+        .selection
+        .inspect_durable_capture(next.store, next.ems_postgres_url)
+        .await?;
+    compare_inventory(
+        capture.ledger.as_ref().ok_or(E::Inventory)?,
+        a.positions,
+        &next_wallet.allocation,
+    )?;
+    if !b.positions.positions.is_empty()
+        || next_capture
+            .ledger
+            .as_ref()
+            .ok_or(E::Inventory)?
+            .positions
+            .iter()
+            .any(|p| !p.quantity.is_zero())
+    {
+        return Err(E::Inventory.into());
+    }
+    if next_capture
+        .records
+        .first()
+        .is_none_or(|r| r.cursor.observed_at <= next_wallet.inspected_at)
+    {
+        return Err(E::Interval.into());
+    }
+    compare_seeded_handoffs(&prior_closing, &next_opening)?;
+    compare_opening_risk(
+        &capture,
+        &next_capture,
+        &next_opening,
+        next_wallet.inspected_at,
+        next_closing_wallet.window.terminal_window.started_at,
+    )?;
+    Ok(SeededRiskSuccessorQualification {
+        prior_remaining_sha256: prior.remaining.sha256.into(),
+        next_remaining_sha256: next.remaining.sha256.into(),
+        prior: prior.selected.combined.receipt.projection(),
+        next: next.selected.combined.receipt.projection(),
+        prior_closing,
+        prior_closing_retained_at: retained_at,
+        next_opening,
+    })
+}
+
+fn compare_seeded_handoffs(
+    closing: &crate::ClosingRiskSnapshot,
+    opening: &apexes_backtest::observation_receipt::OpeningRiskSnapshot,
+) -> Result<(), SuccessorContinuityError> {
+    if closing.market_monitor_unqualified
+        || closing.margin_monitor_unqualified
+        || closing.registered_risk.is_none()
+        || closing.registered_risk != opening.registered_risk
+        || closing.market_monitor != opening.market_monitor
+    {
+        return Err(SuccessorContinuityError::RiskState);
+    }
+    Ok(())
+}
+
 // Both captures have already undergone complete independent isolated
 // risk qualification. The actual pre-event state must equal the prior
 // closing state, not merely its configuration; no reset is assumed.
