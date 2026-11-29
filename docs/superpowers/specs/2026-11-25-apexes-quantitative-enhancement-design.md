@@ -227,3 +227,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Rounded open inventory inspection](2026-11-29-apexes-rounded-open-inventory-design.md) reconciles remaining rounded book value and realized P&L against exact execution cash flows at open read-only boundaries. Flat-only successor admission is unchanged.
 
 [Managed rounded open inventory](2026-11-29-apexes-managed-rounded-open-design.md) qualifies managed receipt-bound nonflat transition and risk progression, and explicitly refuses a separately qualified no-order transition as a successor. Opening mark provenance for the comparison run remains unqualified.
+
+[Causal opening wallet marks](2026-11-29-apexes-causal-opening-marks-design.md) qualify independently selected fresh first-observation marks and exact opening risk equity, and independently qualified progression-bound successor histories still refuse nonflat inventory. No startup authority is introduced.
