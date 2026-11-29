@@ -235,3 +235,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Managed causal mark histories](2026-11-29-apexes-managed-mark-freshness-design.md) independently qualify fresh replacement and reject expired or reordered marks in managed receipt-bound risk progression; valid transition boundaries and existing startup gates remain unchanged.
 
 [Multi-asset opening equity preview](2026-11-29-apexes-multi-asset-opening-equity-design.md) independently reconstructs exact counterfactual first equity from complete fresh pre-start marks and selected opening allocation. Actual cold capture and risk progression refusal remain separate; no startup authority is granted.
+
+[Managed multi-asset opening equity preview](2026-11-29-apexes-managed-multi-asset-preview-design.md) independently requalifies the public preview on a managed no-order boundary, with exact wallet equity and explicit cold risk progression refusal; existing startup readiness and authority gates remain unchanged.

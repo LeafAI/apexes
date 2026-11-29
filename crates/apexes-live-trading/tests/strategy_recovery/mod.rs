@@ -113,8 +113,18 @@ impl Fixture {
         &self,
         registry: &Registry,
     ) -> (OrderManager, LiveTradingConfig, Arc<apexes_oms::KillSwitch>) {
+        self.manager_with_instruments(registry, base_config().instruments)
+            .await
+    }
+
+    async fn manager_with_instruments(
+        &self,
+        registry: &Registry,
+        instruments: Vec<Instrument>,
+    ) -> (OrderManager, LiveTradingConfig, Arc<apexes_oms::KillSwitch>) {
         let health = Arc::new(apexes_oms::KillSwitch::managed());
         let mut config = base_config();
+        config.instruments = instruments;
         config.ems_postgres_url = self.url.clone();
         config.kill_switch = Some(health.clone());
         let mut manager = OrderManager::new(self.store().await, registry)
