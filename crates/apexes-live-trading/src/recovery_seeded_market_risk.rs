@@ -18,7 +18,8 @@ pub struct SeededMarketRiskEvidence<'a> {
 
 /// Registered and separate loop-local market slots are projected only.
 /// Actual closing snapshots remain separate from counterfactual state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SeededMarketRiskProjection {
     pub execution_sha256: String,
     pub transition_sha256: String,

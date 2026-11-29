@@ -5604,6 +5604,187 @@ async fn run_execution_progression(
                 .is_err()
             );
         }
+        {
+            let market_receipt = Box::pin(selection.inspect_seeded_market_risk_receipt(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                risk_evidence(),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(market_receipt.projection(), &risk);
+            let market_path = dir.join("seeded-market-risk.json");
+            market_receipt.write_new(&market_path).unwrap();
+            assert!(market_receipt.write_new(&market_path).is_err());
+            assert!(live::SeededMarketRiskReceipt::read(&market_path, &"0".repeat(64)).is_err());
+            let retained_market =
+                live::SeededMarketRiskReceipt::read(&market_path, market_receipt.sha256()).unwrap();
+            assert_eq!(retained_market, market_receipt);
+            let selected_market = live::SeededMarketRiskReceiptSelection {
+                receipt: &retained_market,
+                sha256: market_receipt.sha256(),
+            };
+            Box::pin(selection.requalify_seeded_market_risk_receipt(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                risk_evidence(),
+                selected_market,
+            ))
+            .await
+            .unwrap();
+            assert!(
+                Box::pin(selection.requalify_seeded_market_risk_receipt(
+                    &mut store,
+                    &fixture.url,
+                    (Probe::new(0), Probe::new(0)),
+                    risk_evidence(),
+                    live::SeededMarketRiskReceiptSelection {
+                        sha256: &"0".repeat(64),
+                        ..selected_market
+                    },
+                ))
+                .await
+                .is_err()
+            );
+            let market_bytes = std::fs::read_to_string(&market_path).unwrap();
+            let market_body = market_bytes
+                .strip_prefix("{\"body\":")
+                .unwrap()
+                .rsplit_once(",\"sha256\":")
+                .unwrap()
+                .0;
+            let reseal_market = |body: &str, name: &str| {
+                use sha2::{Digest, Sha256};
+                let mut hash = Sha256::new();
+                hash.update(b"apexes-seeded-market-risk-receipt-v1:");
+                hash.update(body.as_bytes());
+                let digest = format!("{:x}", hash.finalize());
+                let path = dir.join(format!("{name}.json"));
+                std::fs::write(
+                    &path,
+                    format!("{{\"body\":{body},\"sha256\":\"{digest}\"}}"),
+                )
+                .unwrap();
+                (path, digest)
+            };
+            // Substituting actual snapshots for the projected ones can be
+            // structurally consistent. It must fail fresh qualification.
+            let projection_json = serde_json::to_string(&risk.projected).unwrap();
+            let actual_json = serde_json::to_string(&risk.actual_closing).unwrap();
+            let substituted = market_body.replace(
+                &format!("\"projected\":{projection_json}"),
+                &format!("\"projected\":{actual_json}"),
+            );
+            assert_ne!(market_body, substituted);
+            let (path, digest) = reseal_market(&substituted, "market-substitution");
+            assert!(live::SeededMarketRiskReceipt::read(&path, market_receipt.sha256()).is_err());
+            let substituted = live::SeededMarketRiskReceipt::read(&path, &digest).unwrap();
+            assert!(
+                Box::pin(selection.requalify_seeded_market_risk_receipt(
+                    &mut store,
+                    &fixture.url,
+                    (Probe::new(0), Probe::new(0)),
+                    risk_evidence(),
+                    live::SeededMarketRiskReceiptSelection {
+                        receipt: &substituted,
+                        sha256: &digest
+                    },
+                ))
+                .await
+                .is_err()
+            );
+            // A changed handoff digest alone also cannot establish provenance.
+            let bad_handoff = market_body.replace(&cd, &"f".repeat(64));
+            assert_ne!(market_body, bad_handoff);
+            let (path, digest) = reseal_market(&bad_handoff, "market-bad-handoff");
+            let substituted = live::SeededMarketRiskReceipt::read(&path, &digest).unwrap();
+            assert!(
+                Box::pin(selection.requalify_seeded_market_risk_receipt(
+                    &mut store,
+                    &fixture.url,
+                    (Probe::new(0), Probe::new(0)),
+                    risk_evidence(),
+                    live::SeededMarketRiskReceiptSelection {
+                        receipt: &substituted,
+                        sha256: &digest
+                    },
+                ))
+                .await
+                .is_err()
+            );
+            let mut malformed = risk.projected.clone();
+            malformed[0].alias = 511;
+            let changed = market_body.replace(
+                &format!("\"projected\":{projection_json}"),
+                &format!(
+                    "\"projected\":{}",
+                    serde_json::to_string(&malformed).unwrap()
+                ),
+            );
+            assert_ne!(market_body, changed);
+            let (path, digest) = reseal_market(&changed, "market-bad-alias");
+            assert!(live::SeededMarketRiskReceipt::read(&path, &digest).is_err());
+            if seeded_local {
+                let local = serde_json::to_string(&risk.projected_local).unwrap();
+                let actual_local = serde_json::to_string(&risk.actual_closing_local).unwrap();
+                let missing = market_body.replace(
+                    &format!("\"projected_local\":{local}"),
+                    "\"projected_local\":null",
+                );
+                assert_ne!(market_body, missing);
+                let (path, digest) = reseal_market(&missing, "market-missing-local");
+                assert!(live::SeededMarketRiskReceipt::read(&path, &digest).is_err());
+                let substituted = market_body.replace(
+                    &format!("\"projected_local\":{local}"),
+                    &format!("\"projected_local\":{actual_local}"),
+                );
+                assert_ne!(market_body, substituted);
+                let (path, digest) = reseal_market(&substituted, "market-local-substitution");
+                let substituted = live::SeededMarketRiskReceipt::read(&path, &digest).unwrap();
+                assert!(
+                    Box::pin(selection.requalify_seeded_market_risk_receipt(
+                        &mut store,
+                        &fixture.url,
+                        (Probe::new(0), Probe::new(0)),
+                        risk_evidence(),
+                        live::SeededMarketRiskReceiptSelection {
+                            receipt: &substituted,
+                            sha256: &digest
+                        },
+                    ))
+                    .await
+                    .is_err()
+                );
+            }
+            let noncanonical_market = dir.join("market-noncanonical.json");
+            std::fs::write(&noncanonical_market, format!("{market_bytes}\n")).unwrap();
+            assert!(
+                live::SeededMarketRiskReceipt::read(&noncanonical_market, market_receipt.sha256())
+                    .is_err()
+            );
+            let oversized_market = dir.join("market-oversized.json");
+            std::fs::File::create(&oversized_market)
+                .unwrap()
+                .set_len(16 * 1024 * 1024 + 1)
+                .unwrap();
+            assert!(
+                live::SeededMarketRiskReceipt::read(&oversized_market, market_receipt.sha256())
+                    .is_err()
+            );
+            assert_eq!(
+                market_receipt,
+                Box::pin(selection.inspect_seeded_market_risk_receipt(
+                    &mut store,
+                    &fixture.url,
+                    (Probe::new(0), Probe::new(0)),
+                    risk_evidence(),
+                ))
+                .await
+                .unwrap()
+            );
+        }
         // Valid canonical bytes with a recomputed digest are not independent
         // provenance. Change a source timestamp within its freshness window.
         let bytes = std::fs::read_to_string(&path).unwrap();
