@@ -15,6 +15,7 @@ use apexes_backtest::{
 };
 use apexes_core::{AssetClass, Instrument, MarketEvent, Venue};
 use apexes_strategy::{Strategy, checkpoint::StateCursor};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
@@ -40,7 +41,8 @@ pub fn depth_source_manifest_sha256(
     digest(b"apexes-reference-depth-manifest-v1:", manifest)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceDepthMatch {
     pub cursor: StateCursor,
     /// Index in the exact, independently selected complete collector run.
@@ -50,28 +52,32 @@ pub struct SourceDepthMatch {
     pub snapshot: bool,
     pub invalidation: bool,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceDepthEvidence {
     pub collector: CollectorReport,
     pub manifest_sha256: String,
     pub replay_sha256: String,
     pub matches: Vec<SourceDepthMatch>,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SourceRangeKind {
     CoveredDepth,
     ReferenceOnlyDepth,
     CoveredUnsupported,
     ReferenceOnlyUnsupported,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReferenceSourceRange {
     pub predecessor: StateCursor,
     pub through: StateCursor,
     pub count: usize,
     pub kind: SourceRangeKind,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReferenceSourceQualification {
     pub coverage_sha256: String,
     pub reference_sha256: String,

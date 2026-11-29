@@ -5773,6 +5773,20 @@ async fn verify_history_agreement_successor(
         let mut records = prior.evidence.seed.records.to_vec();
         records.extend(a.records);
         records.extend(b.records);
+        let depth_start = records.last().unwrap().cursor;
+        let source_events = reference_depth_events(depth_start.observed_at);
+        for (i, event) in source_events.iter().cloned().enumerate() {
+            let MarketEvent::Depth(d) = &event else {
+                unreachable!()
+            };
+            records.push(CompletedObservation {
+                cursor: StateCursor {
+                    ordinal: depth_start.ordinal + i as u64 + 1,
+                    observed_at: d.timestamp,
+                },
+                event,
+            });
+        }
         let scope = prior
             .evidence
             .transition
@@ -5809,7 +5823,8 @@ async fn verify_history_agreement_successor(
         .await
         .unwrap();
         assert_eq!(qualified.distinct_covered_observations, 13);
-        assert!(qualified.reference_only.is_empty());
+        assert_eq!(qualified.reference_only.len(), 1);
+        assert_eq!(qualified.reference_only[0].count, 2);
         assert_eq!(qualified.runs.len(), 2);
         let evidence = live::ReferenceObservationSelection {
             receipt: &reference,
@@ -5838,6 +5853,61 @@ async fn verify_history_agreement_successor(
             live::ReferenceCoverageReceiptSelection {
                 receipt: &reopened,
                 sha256: sealed.sha256(),
+            },
+        ))
+        .await
+        .unwrap();
+        let (journal, manifest, journal_sha, manifest_sha) =
+            source_fixture(&reference_depth_events(depth_start.observed_at));
+        let sources = [live::DepthSourceSelection {
+            journal: &journal,
+            journal_sha256: &journal_sha,
+            manifest: &manifest,
+            manifest_sha256: &manifest_sha,
+            source_id: &manifest.definition.source_id,
+            events: &source_events,
+        }];
+        let depth = live::ReferenceDepthSourceSelection {
+            reference: evidence,
+            coverage: live::ReferenceCoverageReceiptSelection {
+                receipt: &reopened,
+                sha256: sealed.sha256(),
+            },
+            sources: &sources,
+        };
+        let receipt = Box::pin(live::inspect_reference_successor_depth_source_receipt(
+            reborrow_seeded_run(prior),
+            reborrow_seeded_run(next),
+            selected,
+            depth,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            receipt
+                .qualification()
+                .ranges
+                .iter()
+                .map(|r| (r.kind, r.count))
+                .collect::<Vec<_>>(),
+            vec![
+                (live::SourceRangeKind::CoveredUnsupported, 13),
+                (live::SourceRangeKind::ReferenceOnlyDepth, 2)
+            ]
+        );
+        let path = dir.join("reference-depth-source-successor.json");
+        receipt.write_new(&path).unwrap();
+        assert!(receipt.write_new(&path).is_err());
+        let reopened = live::ReferenceDepthSourceReceipt::read(&path, receipt.sha256()).unwrap();
+        assert_eq!(receipt, reopened);
+        Box::pin(live::requalify_reference_successor_depth_source_receipt(
+            reborrow_seeded_run(prior),
+            reborrow_seeded_run(next),
+            selected,
+            depth,
+            live::ReferenceDepthSourceReceiptSelection {
+                receipt: &reopened,
+                sha256: receipt.sha256(),
             },
         ))
         .await
@@ -6264,6 +6334,19 @@ async fn verify_reference_depth_source_sequence(
             (live::SourceRangeKind::ReferenceOnlyDepth, 2),
         ]
     );
+    Box::pin(verify_sealed_depth_source_sequence(
+        runs,
+        links,
+        original,
+        live::ReferenceDepthSourceSelection {
+            reference,
+            coverage,
+            sources: &[selected],
+        },
+        &qualified,
+        dir,
+    ))
+    .await;
     for sources in [
         vec![],
         vec![selected, selected],
@@ -6337,6 +6420,185 @@ async fn verify_reference_depth_source_sequence(
             reference,
             coverage,
             &[selected]
+        ))
+        .await
+        .unwrap()
+    );
+}
+
+async fn verify_sealed_depth_source_sequence(
+    runs: &mut [apexes_live_trading::SeededRiskSequenceRun<'_>],
+    links: &[apexes_live_trading::SeededRiskSuccessorReceiptSelection<'_>],
+    original: apexes_live_trading::ReferenceSequenceSelection<'_>,
+    source: apexes_live_trading::ReferenceDepthSourceSelection<'_>,
+    expected: &apexes_live_trading::ReferenceSourceQualification,
+    dir: &std::path::Path,
+) {
+    use apexes_live_trading as live;
+    use sha2::{Digest, Sha256};
+    let instances = |_| {
+        (
+            (Probe::new(0), Probe::new(0)),
+            (Probe::new(0), Probe::new(0)),
+        )
+    };
+    let receipt = Box::pin(live::inspect_reference_sequence_depth_source_receipt(
+        runs, links, instances, original, source,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(receipt.qualification(), expected);
+    let path = dir.join("reference-depth-source-receipt.json");
+    receipt.write_new(&path).unwrap();
+    assert!(receipt.write_new(&path).is_err());
+    assert!(live::ReferenceDepthSourceReceipt::read(&path, &"0".repeat(64)).is_err());
+    let reopened = live::ReferenceDepthSourceReceipt::read(&path, receipt.sha256()).unwrap();
+    assert_eq!(receipt, reopened);
+    let selected = live::ReferenceDepthSourceReceiptSelection {
+        receipt: &reopened,
+        sha256: receipt.sha256(),
+    };
+    Box::pin(live::requalify_reference_sequence_depth_source_receipt(
+        runs, links, instances, original, source, selected,
+    ))
+    .await
+    .unwrap();
+    assert!(
+        Box::pin(live::requalify_reference_sequence_depth_source_receipt(
+            runs,
+            &links[..1],
+            instances,
+            original,
+            source,
+            selected
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        Box::pin(live::requalify_reference_sequence_depth_source_receipt(
+            runs,
+            links,
+            instances,
+            original,
+            live::ReferenceDepthSourceSelection {
+                sources: &[],
+                ..source
+            },
+            selected
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        Box::pin(live::requalify_reference_sequence_depth_source_receipt(
+            runs,
+            links,
+            instances,
+            original,
+            live::ReferenceDepthSourceSelection {
+                sources: &[live::DepthSourceSelection {
+                    journal_sha256: &"0".repeat(64),
+                    ..source.sources[0]
+                }],
+                ..source
+            },
+            selected
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        Box::pin(live::requalify_reference_sequence_depth_source_receipt(
+            runs,
+            links,
+            instances,
+            original,
+            source,
+            live::ReferenceDepthSourceReceiptSelection {
+                sha256: &"0".repeat(64),
+                ..selected
+            }
+        ))
+        .await
+        .is_err()
+    );
+    let bytes = std::fs::read_to_string(&path).unwrap();
+    let body = bytes
+        .strip_prefix("{\"body\":")
+        .unwrap()
+        .rsplit_once(",\"sha256\":")
+        .unwrap()
+        .0;
+    let serialized = serde_json::to_string(expected).unwrap();
+    let mut missing = expected.clone();
+    missing.sources[0].matches.remove(0);
+    let mut reordered = expected.clone();
+    reordered.sources[0].matches.swap(0, 1);
+    let mut index = expected.clone();
+    index.sources[0].matches[1].source_event_index = 0;
+    let mut native = expected.clone();
+    native.sources[0].matches[1].sequence = Some(102);
+    let mut gap = expected.clone();
+    gap.ranges.remove(1);
+    let mut kind = expected.clone();
+    kind.ranges[2].kind = live::SourceRangeKind::CoveredDepth;
+    let mut attested = expected.clone();
+    attested.sources[0].collector.independently_attested = true;
+    let mut forged = expected.clone();
+    forged.sources[0].manifest_sha256 = "e".repeat(64);
+    for (i, q) in [
+        missing, reordered, index, native, gap, kind, attested, forged,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let changed = body.replace(&serialized, &serde_json::to_string(q).unwrap());
+        assert_ne!(changed, body);
+        let mut hash = Sha256::new();
+        hash.update(b"apexes-reference-depth-source-receipt-v1:");
+        hash.update(changed.as_bytes());
+        let digest = format!("{:x}", hash.finalize());
+        let path = dir.join(format!("source-receipt-alternate-{i}.json"));
+        std::fs::write(
+            &path,
+            format!("{{\"body\":{changed},\"sha256\":\"{digest}\"}}"),
+        )
+        .unwrap();
+        if i < 7 {
+            assert!(live::ReferenceDepthSourceReceipt::read(&path, &digest).is_err());
+        } else {
+            let alternate = live::ReferenceDepthSourceReceipt::read(&path, &digest).unwrap();
+            assert!(
+                Box::pin(live::requalify_reference_sequence_depth_source_receipt(
+                    runs,
+                    links,
+                    instances,
+                    original,
+                    source,
+                    live::ReferenceDepthSourceReceiptSelection {
+                        receipt: &alternate,
+                        sha256: &digest
+                    }
+                ))
+                .await
+                .is_err()
+            );
+        }
+    }
+    let path = dir.join("source-receipt-noncanonical.json");
+    std::fs::write(&path, format!("{bytes}\n")).unwrap();
+    assert!(live::ReferenceDepthSourceReceipt::read(&path, receipt.sha256()).is_err());
+    let path = dir.join("source-receipt-oversized.json");
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(live::ReferenceDepthSourceReceipt::read(&path, receipt.sha256()).is_err());
+    assert_eq!(
+        receipt,
+        Box::pin(live::inspect_reference_sequence_depth_source_receipt(
+            runs, links, instances, original, source
         ))
         .await
         .unwrap()

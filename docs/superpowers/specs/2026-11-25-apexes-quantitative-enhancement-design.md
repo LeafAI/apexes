@@ -291,3 +291,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Durable reference-coverage witness](2026-11-29-apexes-sealed-reference-coverage-design.md) retains independently selected agreement and reference receipts, ordered coverage and exact union/complement arithmetic; fresh original evidence remains mandatory.
 
 [Reference depth source qualification](2026-11-29-apexes-reference-depth-source-design.md) rechecks independently selected original collector journals and ordered manifests against an exact reference depth window, without treating supplied collector integrity as authenticated source provenance.
+
+[Durable reference-depth source witness](2026-11-29-apexes-sealed-depth-source-design.md) seals the original selected coverage and exact collector identity mappings and classifications, requiring fresh original evidence without granting provenance or runtime authority.
