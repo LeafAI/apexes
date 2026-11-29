@@ -10,6 +10,7 @@ pub mod error;
 pub mod margin_tier;
 pub mod mark_price_provider;
 pub mod order_executor;
+pub mod periodic_journal;
 pub mod strategy;
 pub mod venue_scorer;
 

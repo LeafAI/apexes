@@ -72,6 +72,7 @@ pub mod report;
 pub mod runner;
 
 pub mod periodic_capture;
+pub mod periodic_commitment;
 pub mod unified_loop;
 
 pub use apexes_strategy::{OrderIntent, OrderRouting, Position, Strategy, StrategyContext};

@@ -6,7 +6,7 @@ use apexes_strategy::{
 };
 
 const MAX_ATTEMPTS: usize = 16;
-const MAX_RETAINED_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_RETAINED_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeriodicRefusal {
@@ -18,7 +18,7 @@ pub enum PeriodicRefusal {
 
 /// Detached bytes are deliberately not a coherent checkpoint receipt.
 /// The original predecessor remains the only eligible head/claim.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PeriodicCandidate {
     pub predecessor: CheckpointReceipt,
     pub cursor: StateCursor,
@@ -91,7 +91,8 @@ impl PeriodicCapture {
                 .inspect_periodic_candidate_prefix(previous, cursor, last_intent, &envelope)
                 .await
                 .ok_or(PeriodicRefusal::ExecutionPrefixUnavailable)?;
-            if execution.last_intent != last_intent
+            if !execution.valid_rows()
+                || execution.last_intent != last_intent
                 || usize::try_from(execution.fill_count).ok()
                     != Some(
                         snapshot
@@ -102,14 +103,22 @@ impl PeriodicCapture {
             {
                 return Err(PeriodicRefusal::ExecutionPrefixUnavailable);
             }
-            self.bytes = bytes;
-            Ok(PeriodicCandidate {
+            let candidate = PeriodicCandidate {
                 predecessor: previous.clone(),
                 cursor,
                 envelope,
                 observation_bytes,
                 execution,
-            })
+            };
+            let (_, commitment_bytes) = candidate
+                .commitment()
+                .map_err(|_| PeriodicRefusal::CaptureFailed)?;
+            let bytes = bytes
+                .checked_add(commitment_bytes)
+                .filter(|n| *n <= MAX_RETAINED_BYTES)
+                .ok_or(PeriodicRefusal::Capacity)?;
+            self.bytes = bytes;
+            Ok(candidate)
         }
         .await;
         self.attempts.push(PeriodicAttempt { cursor, result });
