@@ -19,8 +19,9 @@ use std::sync::Arc;
 
 use apexes_backtest::clock::BacktestClock;
 use apexes_backtest::observation_receipt::CapturedObservations;
+use apexes_backtest::periodic_capture::PeriodicCapture;
 use apexes_backtest::unified_loop::{
-    UnifiedLoopConfig, run_unified_event_loop_with_observation_capture,
+    UnifiedLoopConfig, run_unified_event_loop_with_periodic_capture,
 };
 use apexes_backtest::{CostModel, PerformanceSummary, ReplaySpeed};
 use apexes_core::registry::Registry;
@@ -228,6 +229,7 @@ pub async fn run_live_trading_with_startup<S: Strategy>(
         stop_signal,
         None,
         None,
+        None,
     )
     .await
 }
@@ -251,6 +253,7 @@ pub async fn run_live_trading_with_checkpoint_on_stop<S: Strategy>(
         order_manager,
         exchange_updates,
         stop_signal,
+        None,
         None,
         None,
     )
@@ -285,6 +288,44 @@ pub async fn run_live_trading_with_observation_capture_on_stop<S: Strategy>(
         None,
     )
     .await
+}
+
+/// Explicit library-only detached periodic candidates alongside the
+/// unchanged terminal coherent checkpoint. Output survives terminal refusal
+/// for inspection only; no candidate can be selected as a committed head.
+pub async fn run_live_trading_with_periodic_candidates_on_stop<S: Strategy>(
+    config: LiveTradingConfig,
+    registry: &Registry,
+    startup: StrategyStartup<S>,
+    order_manager: OrderManager,
+    exchange_updates: impl Stream<Item = ExchangeUpdate> + Unpin + Send,
+    stop_signal: oneshot::Receiver<()>,
+    periodic: &mut PeriodicCapture,
+) -> Result<
+    (
+        LiveTradingReport,
+        apexes_oms::CoherentCheckpointReceipt,
+        CapturedObservations,
+    ),
+    ApexesError,
+> {
+    let mut observations = None;
+    let (report, receipt) = run_checkpoint_on_stop(
+        config,
+        registry,
+        startup,
+        order_manager,
+        exchange_updates,
+        stop_signal,
+        Some(&mut observations),
+        None,
+        Some(periodic),
+    )
+    .await?;
+    let observations = observations.ok_or_else(|| ApexesError::InvalidBacktestConfig {
+        reason: "no acknowledged completed observation capture".into(),
+    })?;
+    Ok((report, receipt, observations))
 }
 
 /// Opt-in to durable pre-event opening risk handoff. The caller must
@@ -394,6 +435,7 @@ async fn run_observation_capture<S: Strategy>(
         stop_signal,
         Some(&mut observations),
         handoff,
+        None,
     )
     .await?;
     let observations = observations.ok_or_else(|| ApexesError::InvalidBacktestConfig {
@@ -412,7 +454,16 @@ async fn run_checkpoint_on_stop<S: Strategy>(
     stop_signal: oneshot::Receiver<()>,
     observations: Option<&mut Option<CapturedObservations>>,
     handoff: Option<crate::OpeningRiskHandoff>,
+    periodic: Option<&mut PeriodicCapture>,
 ) -> Result<(LiveTradingReport, apexes_oms::CoherentCheckpointReceipt), ApexesError> {
+    if periodic
+        .as_ref()
+        .is_some_and(|p| !p.attempts().is_empty() || observations.is_none())
+    {
+        return Err(ApexesError::InvalidBacktestConfig {
+            reason: "periodic capture requires fresh output and stop observation capture".into(),
+        });
+    }
     let StrategyStartup::Restore { selection, .. } = &startup else {
         return Err(ApexesError::InvalidBacktestConfig {
             reason: "coherent checkpoint requires explicit restored startup".into(),
@@ -435,6 +486,7 @@ async fn run_checkpoint_on_stop<S: Strategy>(
         stop_signal,
         Some(request.clone()),
         observations,
+        periodic,
     )
     .await;
     if result.is_err()
@@ -466,6 +518,7 @@ async fn run_live_trading_inner<S: Strategy>(
     stop_signal: oneshot::Receiver<()>,
     stop_checkpoint: Option<Arc<StopCheckpoint>>,
     observations: Option<&mut Option<CapturedObservations>>,
+    periodic: Option<&mut PeriodicCapture>,
 ) -> Result<LiveTradingReport, ApexesError> {
     if config.reconcile_interval.is_zero() {
         return Err(ApexesError::InvalidBacktestConfig {
@@ -681,7 +734,7 @@ async fn run_live_trading_inner<S: Strategy>(
         symbol_rules: config.symbol_rules,
     };
 
-    let report = run_unified_event_loop_with_observation_capture(
+    let report = run_unified_event_loop_with_periodic_capture(
         unified_loop_config,
         market_events,
         clock,
@@ -693,6 +746,7 @@ async fn run_live_trading_inner<S: Strategy>(
         None,
         None,
         observations,
+        periodic,
     )
     .await;
     halt_tasks.shutdown().await;

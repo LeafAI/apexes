@@ -1768,6 +1768,136 @@ async fn commit_failure_rolls_back_both_head_and_boundary_receipt() {
     fixture.cleanup().await;
 }
 
+struct PeriodicProbe {
+    probe: Probe,
+    fail_at: Option<u64>,
+}
+impl Strategy for PeriodicProbe {
+    fn on_market_event(&mut self, event: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
+        self.probe.on_market_event(event, ctx)
+    }
+    fn checkpoint_schema_version(&self) -> Option<u32> {
+        Some(1)
+    }
+    fn checkpoint_payload(&self) -> Result<String, CheckpointError> {
+        if self.fail_at == Some(self.probe.value) {
+            return Err(CheckpointError::Payload);
+        }
+        self.probe.checkpoint_payload()
+    }
+    fn restore_checkpoint(&mut self, state: &ValidatedState<'_>) -> Result<(), CheckpointError> {
+        self.probe.restore_checkpoint(state)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn periodic_candidates_are_detached_and_failed_attempts_do_not_change_terminal_publication() {
+    use apexes_backtest::observation_receipt::CapturedObservations;
+    use apexes_backtest::periodic_capture::{PeriodicCapture, PeriodicRefusal};
+    for (fail_at, every, limit) in [(None, 2, 2), (Some(43), 1, 3)] {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let mut events = sample_events();
+        for i in 2..=4 {
+            let mut event = events[1].clone();
+            let MarketEvent::Trade(t) = &mut event else {
+                unreachable!()
+            };
+            t.timestamp = cursor().observed_at + chrono::TimeDelta::seconds(i);
+            events.push(event);
+        }
+        let reg = registry_with(
+            Arc::new(MockExecutionGateway::new()),
+            Arc::new(MockMarketDataProvider {
+                events,
+                keep_open: true,
+            }),
+        );
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        let startup = StrategyStartup::Restore {
+            active: PeriodicProbe {
+                probe: Probe::new(0),
+                fail_at: None,
+            },
+            candidate: PeriodicProbe { probe, fail_at },
+            selection: Box::new(selection.clone()),
+        };
+        let (stop, receiver) = oneshot::channel();
+        let driver = tokio::spawn(async move {
+            loop {
+                if observed.lock().unwrap().len() == 4 {
+                    let _ = stop.send(());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let mut periodic = PeriodicCapture::new(every, limit).unwrap();
+        let (_, terminal, captured) = tokio::time::timeout(
+            Duration::from_secs(20),
+            apexes_live_trading::run_live_trading_with_periodic_candidates_on_stop(
+                config,
+                &reg,
+                startup,
+                manager,
+                futures::stream::empty(),
+                receiver,
+                &mut periodic,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        driver.abort();
+        assert_eq!(terminal.checkpoint.cursor.ordinal, 14);
+        assert_eq!(captured.records.len(), 4);
+        assert_eq!(periodic.attempts().len(), limit);
+        for (i, attempt) in periodic.attempts().iter().enumerate() {
+            let count = (i + 1) * every as usize;
+            assert_eq!(attempt.cursor.ordinal, 10 + count as u64);
+            if i == 0 && fail_at.is_some() {
+                assert!(matches!(
+                    attempt.result,
+                    Err(PeriodicRefusal::CaptureFailed)
+                ));
+            } else {
+                let candidate = attempt.result.as_ref().unwrap();
+                assert_eq!(&candidate.predecessor, selection.receipt());
+                assert_eq!(candidate.cursor, attempt.cursor);
+                assert_eq!(candidate.execution.run_scope, terminal.run_scope);
+                assert_eq!(candidate.execution.fill_count, 0);
+                let bytes = CapturedObservations::decode_durable(
+                    &candidate.observation_bytes,
+                    selection.receipt().cursor,
+                    attempt.cursor,
+                )
+                .unwrap();
+                assert_eq!(bytes.records, &captured.records[..count]);
+                assert!(bytes.ledger.is_some());
+                assert_eq!(
+                    apexes_strategy::checkpoint::verify_checkpoint(
+                        &candidate.envelope,
+                        &selection.receipt().identity,
+                        attempt.cursor
+                    )
+                    .unwrap()
+                    .cursor,
+                    attempt.cursor
+                );
+            }
+        }
+        assert_eq!(fixture.claim_count().await, 1);
+        let mut store = fixture.store().await;
+        store.verify_coherent_boundary(&terminal).await.unwrap();
+        assert!(!health.is_engaged());
+        drop(store);
+        fixture.cleanup().await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn no_completed_market_observation_does_not_publish_a_checkpoint() {
@@ -1811,7 +1941,7 @@ async fn no_completed_market_observation_does_not_publish_a_checkpoint() {
 async fn incomplete_fill_and_terminal_callback_prefixes_never_publish() {
     // Each interruption uses a separate owner and one-time claim. An
     // incomplete prefix may not be promoted merely by inventing an envelope.
-    for interruption in 0..4 {
+    for interruption in 0..=4 {
         let fixture = Fixture::new().await;
         let selection = fixture.seed().await;
         let gateway = Arc::new(MockExecutionGateway::new());
@@ -1855,6 +1985,18 @@ async fn incomplete_fill_and_terminal_callback_prefixes_never_publish() {
             .await
             .unwrap();
         assert!(manager.open_orders().is_empty());
+        let next = StateCursor {
+            ordinal: cursor().ordinal + 1,
+            observed_at: cursor().observed_at + chrono::TimeDelta::seconds(1),
+        };
+        let envelope = capture(&Probe::new(43), identity(), next).unwrap();
+        assert!(
+            manager
+                .inspect_periodic_candidate_prefix(selection.receipt(), next, scope, 1, &envelope)
+                .await
+                .is_err()
+        );
+        assert!(!health.is_engaged());
         let staged = manager.durable_fill_batch().await.unwrap();
         assert_eq!(staged.len(), 1);
         let ids = [staged[0].id];
@@ -1868,12 +2010,61 @@ async fn incomplete_fill_and_terminal_callback_prefixes_never_publish() {
             let batch = manager.ready_terminal_batch().await;
             assert_eq!(batch.len(), 1);
         }
+        if interruption == 4 {
+            manager.acknowledge_terminal_batch(&[id]);
+            let candidate = manager
+                .inspect_periodic_candidate_prefix(selection.receipt(), next, scope, 1, &envelope)
+                .await
+                .unwrap();
+            assert_eq!(candidate.order_count, 1);
+            assert_eq!(candidate.fill_count, 1);
+            assert_eq!(candidate.last_intent, 1);
+            assert_eq!(
+                candidate,
+                manager
+                    .inspect_periodic_candidate_prefix(
+                        selection.receipt(),
+                        next,
+                        scope,
+                        1,
+                        &envelope
+                    )
+                    .await
+                    .unwrap()
+            );
+            let terminal = manager
+                .publish_coherent_strategy_checkpoint(
+                    selection.receipt(),
+                    next,
+                    scope,
+                    1,
+                    &envelope,
+                )
+                .await
+                .unwrap();
+            assert_eq!(terminal.journal_sha256, candidate.journal_sha256);
+            assert_eq!(terminal.fill_sequence, candidate.fill_sequence);
+            assert_eq!(terminal.terminal_sequence, candidate.terminal_sequence);
+            assert!(!health.is_engaged());
+            drop(manager);
+            let mut store = fixture.store().await;
+            store.verify_coherent_boundary(&terminal).await.unwrap();
+            assert_eq!(fixture.claim_count().await, 1);
+            drop(store);
+            fixture.cleanup().await;
+            continue;
+        }
         assert!(!health.is_engaged());
-        let next = StateCursor {
-            ordinal: cursor().ordinal + 1,
-            observed_at: cursor().observed_at + chrono::TimeDelta::seconds(1),
-        };
-        let envelope = capture(&Probe::new(43), identity(), next).unwrap();
+        assert!(
+            manager
+                .inspect_periodic_candidate_prefix(selection.receipt(), next, scope, 1, &envelope)
+                .await
+                .is_err()
+        );
+        assert!(
+            !health.is_engaged(),
+            "candidate refusal must not fault the gate"
+        );
         assert!(
             matches!(
                 manager

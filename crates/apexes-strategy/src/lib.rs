@@ -18,7 +18,8 @@ pub use error::StrategyError;
 pub use margin_tier::{MarginTier, MarginTierTable, PositionMarginStatus};
 pub use mark_price_provider::MarkPriceProvider;
 pub use order_executor::{
-    LiquidationPolicy, LiquidationReason, OrderExecutor, SupplementalFillSource,
+    LiquidationPolicy, LiquidationReason, OrderExecutor, PeriodicExecutionPrefix,
+    SupplementalFillSource,
 };
 pub use strategy::{
     ExecutionAlgoSpec, OrderIntent, OrderRouting, ParentOrderId, ParentOrderStatus, Position,

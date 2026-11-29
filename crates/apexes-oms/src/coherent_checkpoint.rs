@@ -258,6 +258,38 @@ impl OrderStore {
         finish(tx, result).await
     }
 
+    /// Inspect a candidate while the original head and claim remain intact.
+    /// Roll back even on success; no boundary row or head is written.
+    pub(crate) async fn inspect_periodic_prefix(
+        &mut self,
+        previous: &CheckpointReceipt,
+        cursor: StateCursor,
+        envelope: &[u8],
+        prefix: CompletedPrefix,
+    ) -> Result<apexes_strategy::PeriodicExecutionPrefix> {
+        let next = verify_checkpoint(envelope, &previous.identity, cursor)?;
+        validate_transition(Some(previous), &next)?;
+        let (owner, connection) = self.checkpoint_connection()?;
+        let mut tx = connection.begin().await?;
+        let result = async {
+            require_absent(&mut tx).await?;
+            let claim: Option<(String,String)> = sqlx::query_as(
+                "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE NOWAIT",
+            ).fetch_optional(&mut *tx).await?;
+            let expected=serde_json::to_string(previous).map_err(|_|CheckpointStoreError::Corrupt)?;
+            if claim != Some((owner.to_owned(),expected)) {return Err(CheckpointStoreError::Boundary);}
+            select_head(&mut tx,owner,Some(previous)).await?;
+            let row=witness(&mut tx,prefix,next).await?;
+            Ok(apexes_strategy::PeriodicExecutionPrefix {
+                run_scope:row.run_scope,last_intent:row.last_intent,
+                fill_sequence:row.fill_sequence,terminal_sequence:row.terminal_sequence,
+                order_count:row.order_count,fill_count:row.fill_count,journal_sha256:row.journal_sha256,
+            })
+        }.await;
+        tx.rollback().await?;
+        result
+    }
+
     /// Read-only qualification against an independently retained exact
     /// receipt. This is intentionally not a restore/startup API.
     pub async fn verify_coherent_boundary(

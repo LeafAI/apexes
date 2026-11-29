@@ -52,6 +52,7 @@ pub use runner::{
     LiveTradingConfig, LiveTradingReport, run_live_trading,
     run_live_trading_with_checkpoint_on_stop, run_live_trading_with_observation_capture_on_stop,
     run_live_trading_with_opening_risk_handoff_on_stop,
+    run_live_trading_with_periodic_candidates_on_stop,
     run_live_trading_with_risk_boundary_handoffs_on_stop, run_live_trading_with_startup,
 };
 pub use spot_recovery::{SpotRecoveryError, SpotWalletBalance, recover_spot_positions};

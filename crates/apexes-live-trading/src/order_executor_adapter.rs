@@ -193,6 +193,32 @@ impl OrderExecutor for OrderManagerExecutor {
         Ok(())
     }
 
+    async fn inspect_periodic_candidate_prefix(
+        &self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        last_intent: u64,
+        envelope: &[u8],
+    ) -> Option<apexes_strategy::PeriodicExecutionPrefix> {
+        self.stop_checkpoint
+            .as_ref()
+            .filter(|r| &r.previous == previous)?;
+        let mut manager = self.order_manager.try_lock().ok()?;
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            manager.inspect_periodic_candidate_prefix(
+                previous,
+                cursor,
+                self.intent_scope,
+                last_intent,
+                envelope,
+            ),
+        )
+        .await
+        .ok()?
+        .ok()
+    }
+
     async fn publish_completed_checkpoint(
         &self,
         previous: &apexes_strategy::checkpoint::CheckpointReceipt,

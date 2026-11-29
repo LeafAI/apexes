@@ -219,6 +219,18 @@ pub trait OrderExecutor: Send + Sync {
         None
     }
 
+    /// Detached inspection only; never publishes or consumes a claim.
+    /// Unsupported backends refuse rather than infer callback completion.
+    async fn inspect_periodic_candidate_prefix(
+        &self,
+        _previous: &crate::checkpoint::CheckpointReceipt,
+        _cursor: crate::checkpoint::StateCursor,
+        _last_intent: u64,
+        _envelope: &[u8],
+    ) -> Option<PeriodicExecutionPrefix> {
+        None
+    }
+
     /// The loop calls this only after all synchronous callbacks for its
     /// completed observations and supplemental batches returned. The
     /// backend must independently verify the durable execution prefix.
@@ -252,6 +264,19 @@ pub trait OrderExecutor: Send + Sync {
     /// Observe returns from the callbacks for a fully applied supplemental batch.
     /// This does not persist strategy state or replay callbacks after restart.
     async fn acknowledge_supplemental_notifications(&self, _fills: &[Fill], _returned: bool) {}
+}
+
+/// Current-process durable execution-prefix inspection, not a committed
+/// checkpoint receipt or startup authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeriodicExecutionPrefix {
+    pub run_scope: uuid::Uuid,
+    pub last_intent: u64,
+    pub fill_sequence: i64,
+    pub terminal_sequence: i64,
+    pub order_count: i64,
+    pub fill_count: i64,
+    pub journal_sha256: String,
 }
 
 /// Distinguishes why a position is being force/partially-closed, since

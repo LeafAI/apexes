@@ -365,6 +365,56 @@ impl OrderManager {
         result
     }
 
+    /// Conservative read-only candidate inspection. Unlike stop publication
+    /// this neither prunes reservations nor mutates/faults the claim or gate.
+    pub async fn inspect_periodic_candidate_prefix(
+        &mut self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        run_scope: Uuid,
+        last_intent: u64,
+        envelope: &[u8],
+    ) -> Result<apexes_strategy::PeriodicExecutionPrefix, crate::CheckpointStoreError> {
+        let healthy = self
+            .kill_switch
+            .as_ref()
+            .is_some_and(|g| g.phase() == Some(crate::SessionPhase::Running) && !g.is_engaged());
+        let d = self
+            .fill_delivery
+            .as_ref()
+            .filter(|d| {
+                healthy
+                    && self.claimed_checkpoint.as_ref() == Some(previous)
+                    && self.open_orders.is_empty()
+                    && self
+                        .spot_reservations
+                        .keys()
+                        .all(|id| !self.open_orders.contains_key(id))
+                    && !self.reservation_breached
+                    && self.spot_scope.is_some()
+                    && d.recovered_checkpoint == 0
+                    && d.recovered_terminal_checkpoint == 0
+                    && d.checkpoint == d.notification_checkpoint
+                    && !d.failed
+                    && !d.notification_failed
+                    && !d.terminal_failed
+                    && !d.dirty
+                    && d.pending.is_none()
+                    && d.notification_pending.is_none()
+                    && d.terminal_pending.is_none()
+            })
+            .ok_or(crate::CheckpointStoreError::Boundary)?;
+        let prefix = crate::store::CompletedPrefix {
+            run_scope,
+            last_intent,
+            fill_sequence: d.notification_checkpoint,
+            terminal_sequence: d.terminal_checkpoint,
+        };
+        self.store
+            .inspect_periodic_prefix(previous, cursor, envelope, prefix)
+            .await
+    }
+
     /// Managed sessions deliver from the journal, not from return values of
     /// reconciliation/cancellation tasks. Legacy adapters use None.
     pub async fn durable_fill_batch(&mut self) -> Option<Vec<Fill>> {
