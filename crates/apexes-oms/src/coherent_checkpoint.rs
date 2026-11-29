@@ -268,6 +268,184 @@ async fn witness(
     })
 }
 
+/// Borrowed evidence for rollback-only staging. The live caller must
+/// separately qualify canonical observation and callback extension;
+/// OMS checks the byte binding and exact locked journal rows.
+pub struct RollbackBatchMember<'a> {
+    pub checkpoint: &'a CheckpointReceipt,
+    pub execution: &'a apexes_strategy::PeriodicExecutionPrefix,
+    pub envelope: &'a [u8],
+    pub capture: &'a [u8],
+    pub attachment: &'a [u8],
+    pub candidate_sha256: &'a str,
+    pub attachment_sha256: &'a str,
+}
+
+const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BATCH_MEMBERS: usize = 17;
+
+fn hash_bytes(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn valid_digest(d: &str) -> bool {
+    d.len() == 64
+        && d.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl RollbackBatchMember<'_> {
+    fn validate(&self, previous: &CheckpointReceipt) -> Result<()> {
+        if !self.execution.valid_rows()
+            || !valid_digest(self.candidate_sha256)
+            || self.capture.is_empty()
+            || self.envelope.len().saturating_add(self.capture.len()) > self.attachment.len()
+            || self.attachment.len() > MAX_BATCH_BYTES
+            || hash_bytes(self.attachment) != self.attachment_sha256
+            || verify_checkpoint(self.envelope, &previous.identity, self.checkpoint.cursor)?
+                != *self.checkpoint
+        {
+            return Err(CheckpointStoreError::Boundary);
+        }
+        // Match the existing durable receipt framing exactly. No
+        // reinterpretation of payloads or trusting a detached hash alone.
+        #[derive(Serialize)]
+        struct Header<'a> {
+            version: u32,
+            predecessor: &'a CheckpointReceipt,
+            cursor: StateCursor,
+            execution: &'a apexes_strategy::PeriodicExecutionPrefix,
+            sha256: &'a str,
+        }
+        let header = serde_json::to_vec(&Header {
+            version: 1,
+            predecessor: previous,
+            cursor: self.checkpoint.cursor,
+            execution: self.execution,
+            sha256: self.candidate_sha256,
+        })
+        .map_err(|_| CheckpointStoreError::Corrupt)?;
+        if header.len() > 4 * 1024 * 1024 {
+            return Err(CheckpointStoreError::Boundary);
+        }
+        let mut frame = [0u8; 20];
+        frame[..8].copy_from_slice(b"APXPC001");
+        for (offset, size) in [
+            (8, header.len()),
+            (12, self.envelope.len()),
+            (16, self.capture.len()),
+        ] {
+            frame[offset..offset + 4].copy_from_slice(
+                &u32::try_from(size)
+                    .map_err(|_| CheckpointStoreError::Boundary)?
+                    .to_be_bytes(),
+            );
+        }
+        let mut remaining = self.attachment;
+        for expected in [&frame[..], &header, self.envelope, self.capture] {
+            remaining = remaining
+                .strip_prefix(expected)
+                .ok_or(CheckpointStoreError::Corrupt)?;
+        }
+        if !remaining.is_empty() {
+            return Err(CheckpointStoreError::Corrupt);
+        }
+        // Independently reproduce the existing candidate commitment.
+        #[derive(Serialize)]
+        struct Body<'a> {
+            version: u32,
+            predecessor: &'a CheckpointReceipt,
+            cursor: StateCursor,
+            envelope_sha256: String,
+            capture_sha256: String,
+            execution: &'a apexes_strategy::PeriodicExecutionPrefix,
+        }
+        let body = serde_json::to_vec(&Body {
+            version: 1,
+            predecessor: previous,
+            cursor: self.checkpoint.cursor,
+            envelope_sha256: self.checkpoint.envelope_sha256.clone(),
+            capture_sha256: hash_bytes(self.capture),
+            execution: self.execution,
+        })
+        .map_err(|_| CheckpointStoreError::Corrupt)?;
+        let mut hash = Sha256::new();
+        hash.update(b"apexes-periodic-candidate-v1:");
+        hash.update(body);
+        if format!("{:x}", hash.finalize()) != self.candidate_sha256 {
+            return Err(CheckpointStoreError::Corrupt);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct StagedMember<'a> {
+    checkpoint: &'a CheckpointReceipt,
+    candidate_sha256: &'a str,
+    attachment_sha256: &'a str,
+    capture_sha256: String,
+    journal_sha256: &'a str,
+    last_intent: u64,
+    fill_sequence: i64,
+    terminal_sequence: i64,
+    order_count: i64,
+    fill_count: i64,
+}
+
+fn validate_staging_batch(
+    previous: &CheckpointReceipt,
+    members: &[RollbackBatchMember<'_>],
+    batch_sha256: &str,
+) -> Result<Vec<String>> {
+    if !(2..=MAX_BATCH_MEMBERS).contains(&members.len()) || !valid_digest(batch_sha256) {
+        return Err(CheckpointStoreError::Boundary);
+    }
+    let mut total = 0usize;
+    let mut prior = previous;
+    let mut prior_execution: Option<&apexes_strategy::PeriodicExecutionPrefix> = None;
+    let mut rows = Vec::with_capacity(members.len());
+    for member in members {
+        total = total
+            .checked_add(member.attachment.len())
+            .filter(|n| *n <= MAX_BATCH_BYTES)
+            .ok_or(CheckpointStoreError::Boundary)?;
+        member.validate(previous)?;
+        validate_transition(Some(prior), member.checkpoint)?;
+        if prior_execution.is_some_and(|p| !member.execution.extends_rows(p)) {
+            return Err(CheckpointStoreError::JournalChanged);
+        }
+        prior = member.checkpoint;
+        prior_execution = Some(member.execution);
+        let e = member.execution;
+        rows.push(StagedMember {
+            checkpoint: member.checkpoint,
+            candidate_sha256: member.candidate_sha256,
+            attachment_sha256: member.attachment_sha256,
+            capture_sha256: hash_bytes(member.capture),
+            journal_sha256: &e.journal_sha256,
+            last_intent: e.last_intent,
+            fill_sequence: e.fill_sequence,
+            terminal_sequence: e.terminal_sequence,
+            order_count: e.order_count,
+            fill_count: e.fill_count,
+        });
+    }
+    let first = members[0].execution;
+    let mut hash = Sha256::new();
+    hash.update(b"apexes-periodic-batch-proposal-v1:");
+    hash.update(
+        serde_json::to_vec(&(1u32, previous, &first.owner_sha256, first.run_scope, &rows))
+            .map_err(|_| CheckpointStoreError::Corrupt)?,
+    );
+    if format!("{:x}", hash.finalize()) != batch_sha256 {
+        return Err(CheckpointStoreError::Corrupt);
+    }
+    rows.iter()
+        .map(|r| serde_json::to_string(r).map_err(|_| CheckpointStoreError::Corrupt))
+        .collect()
+}
+
 impl OrderStore {
     pub(crate) async fn publish_coherent_boundary(
         &mut self,
@@ -306,6 +484,80 @@ impl OrderStore {
             Ok(receipt)
         }.await;
         finish(tx, result).await
+    }
+
+    /// Exercise the actual owner-bound head and terminal boundary write
+    /// inside a mandatory rollback transaction. No persistent batch schema,
+    /// commit branch, or acknowledgement is returned.
+    pub(crate) async fn stage_periodic_batch_rollback(
+        &mut self,
+        previous: &CheckpointReceipt,
+        members: &[RollbackBatchMember<'_>],
+        batch_sha256: &str,
+        prefix: CompletedPrefix,
+    ) -> Result<()> {
+        let member_json = validate_staging_batch(previous, members, batch_sha256)?;
+        let final_member = members.last().ok_or(CheckpointStoreError::Boundary)?;
+        let (owner, connection) = self.checkpoint_connection()?;
+        let mut tx = connection.begin().await?;
+        let result = async {
+            sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
+            sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
+            require_absent(&mut tx).await?;
+            let claim: Option<(String,String)> = sqlx::query_as(
+                "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE NOWAIT",
+            ).fetch_optional(&mut *tx).await?;
+            let expected = serde_json::to_string(previous).map_err(|_| CheckpointStoreError::Corrupt)?;
+            if claim != Some((owner.to_owned(),expected.clone())) {
+                return Err(CheckpointStoreError::Boundary);
+            }
+            select_head(&mut tx,owner,Some(previous)).await?.ok_or(CheckpointStoreError::Missing)?;
+            let mut receipt = witness(&mut tx,prefix,final_member.checkpoint.clone()).await?;
+            let actual = apexes_strategy::PeriodicExecutionPrefix {
+                owner_sha256: hash_bytes(owner.as_bytes()),
+                rows: periodic_rows(&mut tx,&receipt).await?,
+                run_scope:receipt.run_scope,last_intent:receipt.last_intent,
+                fill_sequence:receipt.fill_sequence,terminal_sequence:receipt.terminal_sequence,
+                order_count:receipt.order_count,fill_count:receipt.fill_count,journal_sha256:receipt.journal_sha256.clone(),
+            };
+            if !actual.valid_rows() || &actual != final_member.execution {
+                return Err(CheckpointStoreError::JournalChanged);
+            }
+            // Transaction-local member table: intentionally not a
+            // production migration or an eligible recovery lookup.
+            sqlx::query("CREATE TEMP TABLE apexes_rollback_batch_members (ordinal INTEGER PRIMARY KEY CHECK(ordinal>=0 AND ordinal<17), batch_sha256 TEXT NOT NULL, member TEXT NOT NULL, attachment BYTEA NOT NULL) ON COMMIT DROP")
+                .execute(&mut *tx).await?;
+            for (i,(member,json)) in members.iter().zip(&member_json).enumerate() {
+                sqlx::query("INSERT INTO pg_temp.apexes_rollback_batch_members VALUES ($1,$2,$3,$4)")
+                    .bind(i as i32).bind(batch_sha256).bind(json).bind(member.attachment).execute(&mut *tx).await?;
+            }
+            receipt.capture_sha256 = Some(hash_bytes(final_member.capture));
+            let head_json = serde_json::to_string(final_member.checkpoint).map_err(|_| CheckpointStoreError::Corrupt)?;
+            write_head(&mut tx,owner,Some(previous),final_member.checkpoint,&head_json,final_member.envelope).await?;
+            let receipt_json = serde_json::to_string(&receipt).map_err(|_| CheckpointStoreError::Corrupt)?;
+            sqlx::query("INSERT INTO strategy_checkpoint_boundary (singleton,owner,receipt,capture) VALUES (TRUE,$1,$2,$3)")
+                .bind(owner).bind(receipt_json).bind(final_member.capture).execute(&mut *tx).await?;
+            // Force deferred checks without ever committing.
+            sqlx::query("SET CONSTRAINTS ALL IMMEDIATE").execute(&mut *tx).await?;
+            let (envelope,capture) = verify_boundary(&mut tx,owner,&receipt).await?;
+            if envelope != final_member.envelope || capture.as_deref() != Some(final_member.capture) {
+                return Err(CheckpointStoreError::Corrupt);
+            }
+            let staged: Vec<(i32,String,String,Vec<u8>)> = sqlx::query_as("SELECT ordinal,batch_sha256,member,attachment FROM pg_temp.apexes_rollback_batch_members ORDER BY ordinal")
+                .fetch_all(&mut *tx).await?;
+            if staged.len() != members.len() || staged.iter().zip(members.iter().zip(&member_json)).enumerate().any(|(i,((ordinal,digest,json,bytes),(member,expected_json)))|
+                *ordinal != i as i32 || digest != batch_sha256 || json != expected_json || bytes != member.attachment
+            ) {return Err(CheckpointStoreError::Corrupt);}
+            let unchanged: Option<(String,String)> = sqlx::query_as("SELECT owner,receipt FROM strategy_checkpoint_startup_claim WHERE singleton")
+                .fetch_optional(&mut *tx).await?;
+            if unchanged != Some((owner.to_owned(),expected)) {
+                return Err(CheckpointStoreError::Corrupt);
+            }
+            Ok(())
+        }.await;
+        // No finish() or commit path. Flush rollback on both outcomes.
+        tx.rollback().await?;
+        result
     }
 
     /// Inspect a candidate while the original head and claim remain intact.

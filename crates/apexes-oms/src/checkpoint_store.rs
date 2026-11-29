@@ -12,8 +12,8 @@ use super::OrderStore;
 mod coherent_checkpoint;
 use crate::OmsError;
 pub use coherent_checkpoint::CoherentCheckpointReceipt;
-pub use coherent_checkpoint::CoherentRecoverySnapshot;
 pub(crate) use coherent_checkpoint::CompletedPrefix;
+pub use coherent_checkpoint::{CoherentRecoverySnapshot, RollbackBatchMember};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CheckpointStoreError {

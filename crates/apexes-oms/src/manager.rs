@@ -375,6 +375,18 @@ impl OrderManager {
         last_intent: u64,
         envelope: &[u8],
     ) -> Result<apexes_strategy::PeriodicExecutionPrefix, crate::CheckpointStoreError> {
+        let prefix = self.completed_periodic_prefix(previous, run_scope, last_intent)?;
+        self.store
+            .inspect_periodic_prefix(previous, cursor, envelope, prefix)
+            .await
+    }
+
+    fn completed_periodic_prefix(
+        &self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        run_scope: Uuid,
+        last_intent: u64,
+    ) -> Result<crate::store::CompletedPrefix, crate::CheckpointStoreError> {
         let healthy = self
             .kill_switch
             .as_ref()
@@ -404,14 +416,32 @@ impl OrderManager {
                     && d.terminal_pending.is_none()
             })
             .ok_or(crate::CheckpointStoreError::Boundary)?;
-        let prefix = crate::store::CompletedPrefix {
+        Ok(crate::store::CompletedPrefix {
             run_scope,
             last_intent,
             fill_sequence: d.notification_checkpoint,
             terminal_sequence: d.terminal_checkpoint,
-        };
+        })
+    }
+
+    /// Explicit diagnostic only. Writes the actual checkpoint rows in a
+    /// transaction that always rolls back. No running-loop integration.
+    pub async fn stage_periodic_batch_rollback(
+        &mut self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        members: &[crate::RollbackBatchMember<'_>],
+        batch_sha256: &str,
+    ) -> Result<(), crate::CheckpointStoreError> {
+        let terminal = members
+            .last()
+            .ok_or(crate::CheckpointStoreError::Boundary)?;
+        let prefix = self.completed_periodic_prefix(
+            previous,
+            terminal.execution.run_scope,
+            terminal.execution.last_intent,
+        )?;
         self.store
-            .inspect_periodic_prefix(previous, cursor, envelope, prefix)
+            .stage_periodic_batch_rollback(previous, members, batch_sha256, prefix)
             .await
     }
 
