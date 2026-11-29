@@ -299,3 +299,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Managed continued periodic execution qualification](2026-11-29-apexes-periodic-execution-design.md) exercises detached executed prefixes and terminal failure isolation with real PostgreSQL; exact whole-row commitments are required to qualify historical prefix extension before multi-boundary publication.
 
 [Bounded historical periodic journal commitments](2026-11-29-apexes-periodic-row-commitments-design.md) retain exact row commitments under the existing locked inspection and bind the entire detached candidate with separately selected digest and fresh later-prefix qualification; no publication authority.
+
+[Durable detached periodic candidate receipts](2026-11-29-apexes-durable-periodic-candidates-design.md) persist exact selected candidate evidence with bounded canonical framing and fresh later-execution qualification, including terminal rollback isolation; no startup or publication authority.

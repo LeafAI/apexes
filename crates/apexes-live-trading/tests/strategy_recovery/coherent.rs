@@ -1933,6 +1933,101 @@ async fn periodic_fixture_journal(
     format!("{:x}", hash.finalize())
 }
 
+fn persist_periodic_candidate(
+    dir: &std::path::Path,
+    name: &str,
+    selected: apexes_backtest::periodic_commitment::PeriodicCandidateSelection<'_>,
+) -> apexes_live_trading::periodic_candidate_receipt::PeriodicCandidateReceipt {
+    use apexes_live_trading::periodic_candidate_receipt::PeriodicCandidateReceipt;
+    let path = dir.join(name);
+    let receipt = PeriodicCandidateReceipt::seal(selected).unwrap();
+    assert_eq!(receipt.sha256(), selected.sha256);
+    receipt.write_new(&path).unwrap();
+    assert!(receipt.write_new(&path).is_err());
+    let reopened = PeriodicCandidateReceipt::read(&path, selected.sha256).unwrap();
+    let c = reopened.candidate();
+    let original = selected.candidate;
+    assert_eq!(c.predecessor, original.predecessor);
+    assert_eq!(c.cursor, original.cursor);
+    assert_eq!(c.envelope, original.envelope);
+    assert_eq!(c.observation_bytes, original.observation_bytes);
+    assert_eq!(c.execution, original.execution);
+    assert_eq!(c.commitment_sha256().unwrap(), selected.sha256);
+    reopened
+}
+
+fn refuse_malformed_periodic_files(
+    dir: &std::path::Path,
+    selected: apexes_backtest::periodic_commitment::PeriodicCandidateSelection<'_>,
+    name: &str,
+) {
+    use apexes_live_trading::periodic_candidate_receipt::PeriodicCandidateReceipt;
+    assert!(
+        PeriodicCandidateReceipt::seal(
+            apexes_backtest::periodic_commitment::PeriodicCandidateSelection {
+                sha256: &"0".repeat(64),
+                ..selected
+            }
+        )
+        .is_err()
+    );
+    let path = dir.join(name);
+    assert!(PeriodicCandidateReceipt::read(&path, &"0".repeat(64)).is_err());
+    let bytes = std::fs::read(&path).unwrap();
+    let header_len = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let envelope_len = u32::from_be_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let check = |name: &str, altered: &[u8]| {
+        let path = dir.join(name);
+        std::fs::write(&path, altered).unwrap();
+        assert!(
+            PeriodicCandidateReceipt::read(&path, selected.sha256).is_err(),
+            "{name}"
+        );
+    };
+    for size in [0, 19, 20, 20 + header_len - 1, bytes.len() - 1] {
+        check("truncated", &bytes[..size]);
+    }
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    check("trailing", &trailing);
+    let mut version = bytes.clone();
+    version[7] = b'2';
+    check("version", &version);
+    let mut malformed = bytes.clone();
+    malformed[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+    check("invalid-length", &malformed);
+    let mut noncanonical = bytes.clone();
+    noncanonical.insert(20 + header_len, b' ');
+    noncanonical[8..12].copy_from_slice(&((header_len + 1) as u32).to_be_bytes());
+    check("noncanonical-header", &noncanonical);
+    let mut unknown = bytes.clone();
+    let extra = b"\"unknown\":0,";
+    unknown.splice(21..21, extra.iter().copied());
+    unknown[8..12].copy_from_slice(&((header_len + extra.len()) as u32).to_be_bytes());
+    check("unknown-header-field", &unknown);
+    let mut wrong_version = bytes.clone();
+    let version = b"\"version\":1";
+    let offset = wrong_version[20..20 + header_len]
+        .windows(version.len())
+        .position(|w| w == version)
+        .unwrap();
+    wrong_version[20 + offset + version.len() - 1] = b'2';
+    check("header-version", &wrong_version);
+    let mut altered = bytes.clone();
+    altered[20 + header_len + envelope_len] ^= 1;
+    check("altered-observation", &altered);
+    let mut altered = bytes.clone();
+    altered[20 + header_len] ^= 1;
+    check("altered-envelope", &altered);
+    let oversized = dir.join("oversized");
+    std::fs::File::create(&oversized)
+        .unwrap()
+        .set_len(32 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(PeriodicCandidateReceipt::read(&oversized, selected.sha256).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
 // Drive real fill and terminal callbacks between observations.
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
@@ -2163,6 +2258,38 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
             candidate: later,
             sha256: &later_digest,
         };
+        use apexes_live_trading::periodic_candidate_receipt::{
+            PeriodicCandidateReceiptSelection, compare_periodic_receipt_extension,
+        };
+        let receipt_dir =
+            std::env::temp_dir().join(format!("apexes-periodic-receipts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&receipt_dir).unwrap();
+        let early_receipt = persist_periodic_candidate(&receipt_dir, "early", earlier_selected);
+        let late_receipt = persist_periodic_candidate(&receipt_dir, "late", later_selected);
+        let early_receipt_selected = PeriodicCandidateReceiptSelection {
+            receipt: &early_receipt,
+            sha256: &earlier_digest,
+        };
+        let late_receipt_selected = PeriodicCandidateReceiptSelection {
+            receipt: &late_receipt,
+            sha256: &later_digest,
+        };
+        compare_periodic_receipt_extension(early_receipt_selected, late_receipt_selected).unwrap();
+        assert!(
+            compare_periodic_receipt_extension(late_receipt_selected, early_receipt_selected)
+                .is_err()
+        );
+        assert!(
+            compare_periodic_receipt_extension(
+                early_receipt_selected,
+                PeriodicCandidateReceiptSelection {
+                    sha256: &"0".repeat(64),
+                    ..late_receipt_selected
+                }
+            )
+            .is_err()
+        );
+        refuse_malformed_periodic_files(&receipt_dir, later_selected, "late");
         compare_periodic_extension(earlier_selected, later_selected).unwrap();
         assert!(compare_periodic_extension(later_selected, earlier_selected).is_err());
         assert!(
@@ -2192,6 +2319,24 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
             .sha256[0] ^= 1;
         changed.execution.journal_sha256 = changed.execution.rows.journal_sha256();
         let changed_digest = changed.commitment_sha256().unwrap();
+        let changed_receipt = persist_periodic_candidate(
+            &receipt_dir,
+            "changed-old-row",
+            PeriodicCandidateSelection {
+                candidate: &changed,
+                sha256: &changed_digest,
+            },
+        );
+        assert!(
+            compare_periodic_receipt_extension(
+                early_receipt_selected,
+                PeriodicCandidateReceiptSelection {
+                    receipt: &changed_receipt,
+                    sha256: &changed_digest
+                }
+            )
+            .is_err()
+        );
         assert!(
             compare_periodic_extension(
                 earlier_selected,
@@ -2413,6 +2558,30 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
                 .unwrap();
             assert_eq!(retained, later.envelope);
         }
+        let reopened_early =
+            apexes_live_trading::periodic_candidate_receipt::PeriodicCandidateReceipt::read(
+                &receipt_dir.join("early"),
+                &earlier_digest,
+            )
+            .unwrap();
+        let reopened_late =
+            apexes_live_trading::periodic_candidate_receipt::PeriodicCandidateReceipt::read(
+                &receipt_dir.join("late"),
+                &later_digest,
+            )
+            .unwrap();
+        compare_periodic_receipt_extension(
+            PeriodicCandidateReceiptSelection {
+                receipt: &reopened_early,
+                sha256: &earlier_digest,
+            },
+            PeriodicCandidateReceiptSelection {
+                receipt: &reopened_late,
+                sha256: &later_digest,
+            },
+        )
+        .unwrap();
+        std::fs::remove_dir_all(receipt_dir).unwrap();
         fixture.cleanup().await;
     }
 }
@@ -2567,6 +2736,20 @@ async fn periodic_extension_requires_fresh_locked_execution() {
         candidate: &earlier,
         sha256: &earlier_digest,
     };
+    use apexes_live_trading::periodic_candidate_receipt::{
+        PeriodicCandidateReceipt, PeriodicCandidateReceiptSelection,
+        qualify_periodic_receipt_extension,
+    };
+    let receipt_dir = std::env::temp_dir().join(format!(
+        "apexes-periodic-fresh-receipts-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&receipt_dir).unwrap();
+    let early_receipt = persist_periodic_candidate(&receipt_dir, "early", earlier_selected);
+    let early_receipt_selected = PeriodicCandidateReceiptSelection {
+        receipt: &early_receipt,
+        sha256: &earlier_digest,
+    };
     let second = records[1].cursor;
     let second_envelope = capture(&Probe::new(44), identity(), second).unwrap();
     let second_empty = make_candidate(2, empty, &ledger, vec![]);
@@ -2575,6 +2758,19 @@ async fn periodic_extension_requires_fresh_locked_execution() {
         candidate: &second_empty,
         sha256: &second_empty_digest,
     };
+    let empty_receipt =
+        persist_periodic_candidate(&receipt_dir, "empty-later", second_empty_selected);
+    let empty_receipt_selected = PeriodicCandidateReceiptSelection {
+        receipt: &empty_receipt,
+        sha256: &second_empty_digest,
+    };
+    qualify_periodic_receipt_extension(
+        &mut manager,
+        early_receipt_selected,
+        empty_receipt_selected,
+    )
+    .await
+    .unwrap();
     qualify_periodic_extension(&mut manager, earlier_selected, second_empty_selected)
         .await
         .unwrap();
@@ -2640,6 +2836,35 @@ async fn periodic_extension_requires_fresh_locked_execution() {
         qualify_periodic_extension(&mut manager, earlier_selected, second_empty_selected).await,
         Err(PeriodicCommitmentError::FreshInspection)
     );
+    let late_receipt = persist_periodic_candidate(&receipt_dir, "executed-later", later_selected);
+    let late_receipt_selected = PeriodicCandidateReceiptSelection {
+        receipt: &late_receipt,
+        sha256: &later_digest,
+    };
+    qualify_periodic_receipt_extension(&mut manager, early_receipt_selected, late_receipt_selected)
+        .await
+        .unwrap();
+    assert_eq!(
+        qualify_periodic_receipt_extension(
+            &mut manager,
+            early_receipt_selected,
+            empty_receipt_selected
+        )
+        .await,
+        Err(PeriodicCommitmentError::FreshInspection)
+    );
+    assert_eq!(
+        qualify_periodic_receipt_extension(
+            &mut manager,
+            early_receipt_selected,
+            PeriodicCandidateReceiptSelection {
+                sha256: &"0".repeat(64),
+                ..late_receipt_selected
+            }
+        )
+        .await,
+        Err(PeriodicCommitmentError::Digest)
+    );
     let mut forged = later.clone();
     forged.execution.rows.orders[0].sha256[0] ^= 1;
     forged.execution.journal_sha256 = forged.execution.rows.journal_sha256();
@@ -2651,6 +2876,20 @@ async fn periodic_extension_requires_fresh_locked_execution() {
     compare_periodic_extension(earlier_selected, forged_selected).unwrap();
     assert_eq!(
         qualify_periodic_extension(&mut manager, earlier_selected, forged_selected).await,
+        Err(PeriodicCommitmentError::FreshInspection)
+    );
+    let forged_receipt = persist_periodic_candidate(&receipt_dir, "forged", forged_selected);
+    assert!(PeriodicCandidateReceipt::read(&receipt_dir.join("forged"), &later_digest).is_err());
+    assert_eq!(
+        qualify_periodic_receipt_extension(
+            &mut manager,
+            early_receipt_selected,
+            PeriodicCandidateReceiptSelection {
+                receipt: &forged_receipt,
+                sha256: &forged_digest
+            }
+        )
+        .await,
         Err(PeriodicCommitmentError::FreshInspection)
     );
     let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
@@ -2665,15 +2904,82 @@ async fn periodic_extension_requires_fresh_locked_execution() {
         qualify_periodic_extension(&mut manager, earlier_selected, later_selected).await,
         Err(PeriodicCommitmentError::FreshInspection)
     );
+    assert_eq!(
+        qualify_periodic_receipt_extension(
+            &mut manager,
+            early_receipt_selected,
+            late_receipt_selected
+        )
+        .await,
+        Err(PeriodicCommitmentError::FreshInspection)
+    );
     lease.rollback().await.unwrap();
     pool.close().await;
     qualify_periodic_extension(&mut manager, earlier_selected, later_selected)
         .await
         .unwrap();
+    qualify_periodic_receipt_extension(&mut manager, early_receipt_selected, late_receipt_selected)
+        .await
+        .unwrap();
     assert!(!health.is_engaged());
+    // Both valid files were created before attempting terminal publication.
+    // A deferred failure must leave their contents intact but never
+    // turn them into an acknowledged checkpoint or fallback claim.
+    let earlier_bytes = std::fs::read(receipt_dir.join("early")).unwrap();
+    let later_bytes = std::fs::read(receipt_dir.join("executed-later")).unwrap();
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    sqlx::query("CREATE FUNCTION refuse_durable_periodic_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected durable periodic terminal failure'; END; $$")
+        .execute(&pool).await.unwrap();
+    sqlx::query("CREATE CONSTRAINT TRIGGER durable_periodic_commit_failure AFTER INSERT ON strategy_checkpoint_boundary DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_durable_periodic_commit()")
+        .execute(&pool).await.unwrap();
+    pool.close().await;
+    let error = manager
+        .publish_coherent_strategy_checkpoint_with_capture(
+            selection.receipt(),
+            second,
+            scope,
+            1,
+            &later.envelope,
+            Some(&later.observation_bytes),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("checkpoint database operation failed")
+    );
+    assert!(health.is_engaged());
+    let reopened_earlier =
+        PeriodicCandidateReceipt::read(&receipt_dir.join("early"), &earlier_digest).unwrap();
+    let reopened_later =
+        PeriodicCandidateReceipt::read(&receipt_dir.join("executed-later"), &later_digest).unwrap();
+    let a = PeriodicCandidateReceiptSelection {
+        receipt: &reopened_earlier,
+        sha256: &earlier_digest,
+    };
+    let b = PeriodicCandidateReceiptSelection {
+        receipt: &reopened_later,
+        sha256: &later_digest,
+    };
+    apexes_live_trading::periodic_candidate_receipt::compare_periodic_receipt_extension(a, b)
+        .unwrap();
+    assert_eq!(
+        qualify_periodic_receipt_extension(&mut manager, a, b).await,
+        Err(PeriodicCommitmentError::FreshInspection)
+    );
+    assert_eq!(
+        std::fs::read(receipt_dir.join("early")).unwrap(),
+        earlier_bytes
+    );
+    assert_eq!(
+        std::fs::read(receipt_dir.join("executed-later")).unwrap(),
+        later_bytes
+    );
     drop(manager);
     assert_old_head(&fixture, &selection).await;
     assert_eq!(fixture.claim_count().await, 1);
+    std::fs::remove_dir_all(receipt_dir).unwrap();
     fixture.cleanup().await;
 }
 
