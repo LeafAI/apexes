@@ -24,6 +24,55 @@ pub struct OpeningHistoryOverlap {
     pub observations_sha256: String,
 }
 
+/// Agreement between two supplied opening histories, not equality with
+/// an acknowledged execution capture or independently authenticated data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpeningHistoryAgreement {
+    pub earlier_history_sha256: String,
+    pub later_history_sha256: String,
+    pub earlier_opening_mark_sha256: String,
+    pub later_opening_mark_sha256: String,
+    pub earlier_execution_sha256: String,
+    pub later_execution_sha256: String,
+    pub predecessor: StateCursor,
+    pub through: StateCursor,
+    pub count: usize,
+    pub observations_sha256: String,
+}
+
+/// Both selected histories must have undergone full independent opening
+/// seed qualification. Compare only shared ordinals; verify the common
+/// cursor even when the intersection contains no observation.
+pub(crate) fn compare_opening_histories(
+    earlier: SeededFirstEquitySelection<'_>,
+    earlier_execution: &str,
+    later: SeededFirstEquitySelection<'_>,
+    later_execution: &str,
+) -> Result<Option<OpeningHistoryAgreement>, SuccessorInspectionError> {
+    let a = earlier.history.history_receipt();
+    let b = later.history.history_receipt();
+    let Some((predecessor, count, observations_sha256)) =
+        compare_records(a, earlier.records, b, later.records)?
+    else {
+        return Ok(None);
+    };
+    let history_digest = |seed: SeededFirstEquitySelection<'_>| {
+        crate::recovery_collection_receipt::digest(b"apexes-opening-mark-history-v1:", seed.history)
+    };
+    Ok(Some(OpeningHistoryAgreement {
+        earlier_history_sha256: history_digest(earlier)?,
+        later_history_sha256: history_digest(later)?,
+        earlier_opening_mark_sha256: earlier.receipt_sha256.into(),
+        later_opening_mark_sha256: later.receipt_sha256.into(),
+        earlier_execution_sha256: earlier_execution.into(),
+        later_execution_sha256: later_execution.into(),
+        predecessor,
+        through: a.through,
+        count,
+        observations_sha256,
+    }))
+}
+
 fn record_at(
     records: &[CompletedObservation],
     start: StateCursor,

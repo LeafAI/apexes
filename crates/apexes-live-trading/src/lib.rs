@@ -138,7 +138,7 @@ pub use recovery_opening_history_overlap_receipt::{
     requalify_opening_history_sequence_receipt, requalify_opening_history_successor_receipt,
 };
 mod recovery_opening_history_overlap;
-pub use recovery_opening_history_overlap::OpeningHistoryOverlap;
+pub use recovery_opening_history_overlap::{OpeningHistoryAgreement, OpeningHistoryOverlap};
 mod recovery_seeded_risk_sequence;
 pub use recovery_seeded_risk_sequence::{
     SeededRiskSequenceQualification, SeededRiskSequenceRun, SeededRunExecutionIdentity,
