@@ -49,9 +49,9 @@ struct SymbolState {
     gross: Inventory,
     last: Option<DateTime<Utc>>,
     historical_fee: Decimal,
-    // Only an isolated first base-fee buy and its full close may use
-    // the independently bounded rounded reference.
-    rounded_purchase_cost: Option<Decimal>,
+    // The rounded reference starts only at the first base-fee acquisition.
+    // It must finish flat before the evidence can qualify.
+    rounded: Option<crate::recovery_rounding::RoundedInventory>,
     rounded_closed: bool,
 }
 
@@ -69,37 +69,35 @@ impl SymbolState {
         match fill.side {
             Side::Buy => {
                 let cost = exact_mul(fill.quantity, fill.price)?;
-                if self.rounded_purchase_cost.is_some() {
-                    return Err(E::Arithmetic);
-                }
                 let received = exact_add(fill.quantity, -base_fee)?;
                 if received <= Decimal::ZERO {
                     return Err(E::Execution);
                 }
-                match self.owned.buy(received, cost) {
-                    Ok(()) => {}
-                    Err(E::Arithmetic) if first && base_fee > Decimal::ZERO => {
-                        self.owned.quantity = received;
-                        self.owned.entry = crate::recovery_rounding::rounded_basis(cost, received)?;
-                        self.rounded_purchase_cost = Some(cost);
+                if let Some(rounded) = &mut self.rounded {
+                    rounded.buy(received, cost)?;
+                } else {
+                    match self.owned.buy(received, cost) {
+                        Ok(()) => {}
+                        Err(E::Arithmetic) if first && base_fee > Decimal::ZERO => {
+                            let mut rounded = crate::recovery_rounding::RoundedInventory::default();
+                            rounded.buy(received, cost)?;
+                            self.rounded = Some(rounded);
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
                 }
                 self.gross.buy(fill.quantity, cost)?;
             }
             Side::Sell => {
-                if let Some(cost) = self.rounded_purchase_cost {
-                    if !base_fee.is_zero() || fill.quantity != self.owned.quantity {
+                if let Some(rounded) = &mut self.rounded {
+                    if !base_fee.is_zero() {
                         return Err(E::Arithmetic);
                     }
-                    self.owned.realized = Some(crate::recovery_rounding::rounded_full_close(
-                        cost,
-                        self.owned.entry,
-                        fill.quantity,
-                        fill.price,
-                    )?);
-                    self.owned.quantity = Decimal::ZERO;
-                    self.rounded_closed = true;
+                    rounded.sell(fill.quantity, fill.price)?;
+                    if rounded.quantity.is_zero() {
+                        rounded.qualify_flat()?;
+                        self.rounded_closed = true;
+                    }
                 } else {
                     self.owned.sell(fill.quantity, fill.price, base_fee)?;
                 }
@@ -152,9 +150,15 @@ pub(crate) fn compare_fee_bearing_pnl(
     }
     let mut realized = Vec::new();
     for (symbol, s) in states {
-        if s.rounded_purchase_cost.is_some() && !s.rounded_closed {
-            return Err(E::Arithmetic);
+        if let Some(rounded) = &s.rounded {
+            rounded.qualify_flat()?;
         }
+        let (quantity, entry, owned_realized) = s
+            .rounded
+            .as_ref()
+            .map_or((s.owned.quantity, s.owned.entry, s.owned.realized), |r| {
+                (r.quantity, r.entry, r.realized)
+            });
         let a = fees
             .accounts
             .iter()
@@ -165,8 +169,8 @@ pub(crate) fn compare_fee_bearing_pnl(
             .iter()
             .find(|p| p.symbol == symbol)
             .ok_or(E::RealizedPnlMismatch)?;
-        if p.quantity != s.owned.quantity
-            || p.average_entry_price != s.owned.entry
+        if p.quantity != quantity
+            || p.average_entry_price != entry
             || a.gross_quantity != s.gross.quantity
             || a.entry != s.gross.entry
             || a.gross_realized != s.gross.realized.unwrap_or_default()
@@ -180,7 +184,7 @@ pub(crate) fn compare_fee_bearing_pnl(
         if expected_net != retained_net {
             return Err(E::RealizedPnlMismatch);
         }
-        if let Some(pnl) = s.owned.realized {
+        if let Some(pnl) = owned_realized {
             realized.push((symbol.to_string(), pnl));
         }
     }
@@ -413,6 +417,73 @@ mod tests {
         assert_eq!(
             compare_fee_bearing_pnl(&evidence, &instruments, &base_sell),
             Err(E::Arithmetic)
+        );
+    }
+
+    #[test]
+    fn accumulated_rounding_matches_actual_ledger_after_multiple_acquisitions_and_partial_sales() {
+        use apexes_backtest::ledger::PortfolioLedger;
+        let (_, instruments, templates) = fixture();
+        let mut ledger = PortfolioLedger::new(
+            instruments
+                .iter()
+                .map(|i| (i.symbol.clone(), i.clone()))
+                .collect(),
+            HashMap::from([("BTC".into(), dec!(0)), ("USDT".into(), dec!(1000))]),
+        );
+        let mut fills = Vec::new();
+        // Two different acquisition prices; one partial profit and a final
+        // loss. The gross shadow average remains exactly representable.
+        for (i, (side, quantity, price, fee, asset)) in [
+            (Side::Buy, dec!(1), dec!(100), dec!(0.001), "BTC"),
+            (Side::Buy, dec!(1), dec!(102), dec!(0.001), "BTC"),
+            (Side::Sell, dec!(0.5), dec!(110), dec!(0.055), "USDT"),
+            (Side::Sell, dec!(1.498), dec!(90), dec!(0.13482), "USDT"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut f = templates[0].clone();
+            f.id = FillId(Uuid::new_v4());
+            f.order_id = OrderId(Uuid::new_v4());
+            f.filled_at = DateTime::from_timestamp(1_800_000_001 + i as i64, 0).unwrap();
+            f.side = side;
+            f.quantity = quantity;
+            f.price = price;
+            f.fee = fee;
+            f.fee_currency = Some(asset.into());
+            ledger.observe_spot_price(&f.symbol, f.filled_at, f.price);
+            ledger.apply_fill(&f).unwrap();
+            fills.push(f);
+            if i < 3 {
+                assert_eq!(
+                    compare_fee_bearing_pnl(
+                        &ledger.inspect_evidence().unwrap(),
+                        &instruments,
+                        &fills
+                    ),
+                    Err(E::Arithmetic)
+                );
+            }
+        }
+        let captured = ledger.inspect_evidence().unwrap();
+        assert_eq!(captured.positions[0].quantity, dec!(0));
+        assert_eq!(
+            captured.balances,
+            vec![("BTC".into(), dec!(0)), ("USDT".into(), dec!(987.63018))]
+        );
+        compare_fee_bearing_pnl(&captured, &instruments, &fills).unwrap();
+        let mut altered = captured.clone();
+        altered.realized_pnl[0].1 += dec!(0.000000000000000000000001);
+        assert_eq!(
+            compare_fee_bearing_pnl(&altered, &instruments, &fills),
+            Err(E::RealizedPnlMismatch)
+        );
+        let mut altered = captured.clone();
+        altered.positions[0].average_entry_price += dec!(0.000000000000000000000001);
+        assert_eq!(
+            compare_fee_bearing_pnl(&altered, &instruments, &fills),
+            Err(E::RealizedPnlMismatch)
         );
     }
 

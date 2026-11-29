@@ -1,5 +1,5 @@
-//! F04.05: bounded independent decimal reference for an isolated base-fee
-//! purchase and full close. Cash-flow arithmetic remains exact.
+//! F04.05: bounded independent decimal reference for base-fee inventory
+//! cycles ending flat. Cash-flow arithmetic remains exact.
 use crate::recovery_ledger::{LedgerContinuityError as E, exact_add, exact_mul};
 use rust_decimal::Decimal;
 
@@ -58,40 +58,132 @@ pub(crate) fn rounded_basis(cost: Decimal, quantity: Decimal) -> Result<Decimal,
     )
 }
 
-/// Compare the reference realized value with the exact economic proceeds
-/// less cost. The maximum discrepancy is derived from the two rounding
-/// operations, not an epsilon: half a basis ULP times quantity, plus half
-/// a realized-value ULP. Integer scaling keeps the bound exact.
-pub(crate) fn rounded_full_close(
-    cost: Decimal,
-    basis: Decimal,
-    quantity: Decimal,
-    price: Decimal,
-) -> Result<Decimal, E> {
-    let difference = exact_add(price, -basis)?.normalize();
-    let quantity = quantity.normalize();
-    let product = difference
-        .mantissa()
-        .checked_mul(quantity.mantissa())
-        .ok_or(E::Arithmetic)?;
-    let realized = rounded_ratio(product, pow10(difference.scale() + quantity.scale())?)?;
-    let economic = exact_add(exact_mul(price, quantity)?, -cost)?;
-    let residual = exact_add(realized, -economic)?.abs().normalize();
-    let basis_error_scale = basis.scale() + quantity.scale();
-    let scale = residual
-        .scale()
-        .max(basis_error_scale)
-        .max(realized.scale());
-    let bound = scaled(quantity.mantissa(), scale - basis_error_scale)?
-        .checked_add(pow10(scale - realized.scale())?)
-        .ok_or(E::Arithmetic)?;
-    let error = scaled(residual.mantissa(), scale - residual.scale())?
-        .checked_mul(2)
-        .ok_or(E::Arithmetic)?;
-    if error > bound {
-        return Err(E::Arithmetic);
+/// Wider, exact intermediate arithmetic for the rounding reference and
+/// residual accounting. The envelope deliberately refuses i128 overflow.
+#[derive(Clone, Copy, Default)]
+struct Wide {
+    n: i128,
+    scale: u32,
+}
+
+impl Wide {
+    fn new(mut n: i128, mut scale: u32) -> Self {
+        while scale > 0 && n % 10 == 0 {
+            n /= 10;
+            scale -= 1;
+        }
+        Self { n, scale }
     }
-    Ok(realized)
+
+    fn decimal(value: Decimal) -> Self {
+        Self::new(value.mantissa(), value.scale())
+    }
+
+    fn add(self, other: Self) -> Result<Self, E> {
+        let scale = self.scale.max(other.scale);
+        let n = scaled(self.n, scale - self.scale)?
+            .checked_add(scaled(other.n, scale - other.scale)?)
+            .ok_or(E::Arithmetic)?;
+        Ok(Self::new(n, scale))
+    }
+
+    fn sub(self, other: Self) -> Result<Self, E> {
+        self.add(Self {
+            n: other.n.checked_neg().ok_or(E::Arithmetic)?,
+            ..other
+        })
+    }
+
+    fn product(a: Decimal, b: Decimal) -> Result<Self, E> {
+        let (a, b) = (Self::decimal(a), Self::decimal(b));
+        Ok(Self::new(
+            a.n.checked_mul(b.n).ok_or(E::Arithmetic)?,
+            a.scale + b.scale,
+        ))
+    }
+
+    fn abs(self) -> Result<Self, E> {
+        Ok(Self {
+            n: self.n.checked_abs().ok_or(E::Arithmetic)?,
+            ..self
+        })
+    }
+
+    fn round(self) -> Result<Decimal, E> {
+        rounded_ratio(self.n, pow10(self.scale)?)
+    }
+}
+
+/// For a cycle beginning with the first base-fee acquisition, independently
+/// replay each runtime operation. The exact book-cost change at a buy and
+/// the exact realized change at a sale telescope at a flat boundary. The
+/// sum of their absolute residuals bounds the accumulated economic error.
+/// This is not an acceptance tolerance for the captured state.
+#[derive(Default)]
+pub(crate) struct RoundedInventory {
+    pub(crate) quantity: Decimal,
+    pub(crate) entry: Decimal,
+    pub(crate) realized: Option<Decimal>,
+    economic: Decimal,
+    error_budget: Wide,
+}
+
+impl RoundedInventory {
+    pub(crate) fn buy(&mut self, received: Decimal, cost: Decimal) -> Result<(), E> {
+        if received <= Decimal::ZERO || cost <= Decimal::ZERO {
+            return Err(E::Execution);
+        }
+        let old_book = Wide::product(self.quantity, self.entry)?;
+        let ideal_book = old_book.add(Wide::decimal(cost))?;
+        let runtime_book = Wide::decimal(old_book.round()?)
+            .add(Wide::decimal(cost))?
+            .round()?;
+        let quantity = exact_add(self.quantity, received)?;
+        let entry = rounded_basis(runtime_book, quantity)?;
+        let residual = Wide::product(quantity, entry)?.sub(ideal_book)?.abs()?;
+        self.error_budget = self.error_budget.add(residual)?;
+        self.economic = exact_add(self.economic, -cost)?;
+        self.quantity = quantity;
+        self.entry = entry;
+        Ok(())
+    }
+
+    pub(crate) fn sell(&mut self, quantity: Decimal, price: Decimal) -> Result<(), E> {
+        if quantity <= Decimal::ZERO || price <= Decimal::ZERO || quantity > self.quantity {
+            return Err(E::Execution);
+        }
+        let proceeds = exact_mul(price, quantity)?;
+        let ideal_gain = Wide::decimal(proceeds).sub(Wide::product(quantity, self.entry)?)?;
+        let difference = Wide::decimal(price)
+            .sub(Wide::decimal(self.entry))?
+            .round()?;
+        let gain = Wide::product(difference, quantity)?.round()?;
+        let before = Wide::decimal(self.realized.unwrap_or_default());
+        let realized = before.add(Wide::decimal(gain))?.round()?;
+        let residual = Wide::decimal(realized)
+            .sub(before)?
+            .sub(ideal_gain)?
+            .abs()?;
+        self.error_budget = self.error_budget.add(residual)?;
+        self.economic = exact_add(self.economic, proceeds)?;
+        self.quantity = exact_add(self.quantity, -quantity)?;
+        self.realized = Some(realized);
+        Ok(())
+    }
+
+    pub(crate) fn qualify_flat(&self) -> Result<(), E> {
+        if !self.quantity.is_zero() {
+            return Err(E::Arithmetic);
+        }
+        let realized = self.realized.ok_or(E::Arithmetic)?;
+        let residual = Wide::decimal(realized)
+            .sub(Wide::decimal(self.economic))?
+            .abs()?;
+        if self.error_budget.sub(residual)?.n < 0 {
+            return Err(E::Arithmetic);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -103,10 +195,31 @@ mod tests {
     fn repeating_basis_and_full_close_match_integer_reference() {
         let basis = rounded_basis(dec!(100), dec!(0.999)).unwrap();
         assert_eq!(basis, dec!(100.10010010010010010010010010));
-        let pnl = rounded_full_close(dec!(100), basis, dec!(0.999), dec!(110)).unwrap();
+        let mut inventory = RoundedInventory::default();
+        inventory.buy(dec!(0.999), dec!(100)).unwrap();
+        inventory.sell(dec!(0.999), dec!(110)).unwrap();
+        inventory.qualify_flat().unwrap();
+        let pnl = inventory.realized.unwrap();
         assert_eq!(pnl, dec!(9.89));
         assert_eq!(basis, dec!(100) / dec!(0.999));
         assert_eq!(pnl, (dec!(110) - basis) * dec!(0.999));
+    }
+
+    #[test]
+    fn accumulated_residual_checks_exact_economics_at_flat_boundary() {
+        let mut inventory = RoundedInventory::default();
+        inventory.buy(dec!(0.999), dec!(100)).unwrap();
+        assert!(inventory.error_budget.n > 0);
+        inventory.buy(dec!(0.999), dec!(102)).unwrap();
+        inventory.sell(dec!(0.5), dec!(110)).unwrap();
+        assert_eq!(inventory.qualify_flat(), Err(E::Arithmetic));
+        inventory.sell(dec!(1.498), dec!(90)).unwrap();
+        assert_eq!(inventory.economic, dec!(-12.18));
+        inventory.qualify_flat().unwrap();
+        // The independently tracked economic residual cannot be bypassed
+        // even if an unrelated caller were to alter the rounded P&L.
+        inventory.realized = Some(dec!(-12.17));
+        assert_eq!(inventory.qualify_flat(), Err(E::Arithmetic));
     }
 
     #[test]
