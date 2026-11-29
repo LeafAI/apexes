@@ -90,6 +90,10 @@ pub use recovery_opening_marks::{
     OpeningMarkEvidenceSelection, OpeningMarkReceipt, OpeningMarkSource, SeededEquityHistory,
     SeededEquitySample, SeededFirstEquityPreview, SeededFirstEquitySelection,
 };
+mod recovery_seeded_execution_receipt;
+pub use recovery_seeded_execution_receipt::{
+    SeededExecutionReceipt, SeededExecutionReceiptSelection,
+};
 mod recovery_limit_replay;
 
 mod recovery_transition;

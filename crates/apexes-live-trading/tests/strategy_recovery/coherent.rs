@@ -5318,6 +5318,177 @@ async fn run_execution_progression(
             .await
             .unwrap()
         );
+        let witness = Box::pin(selection.inspect_seeded_execution_receipt(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &inputs,
+            seed,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(witness.history(), &projected);
+        assert_eq!(
+            witness.fill_prefixes(),
+            captured.fill_observation_prefixes.as_deref().unwrap()
+        );
+        let path = dir.join("seeded-execution.json");
+        witness.write_new(&path).unwrap();
+        assert!(witness.write_new(&path).is_err());
+        assert!(live::SeededExecutionReceipt::read(&path, &"0".repeat(64)).is_err());
+        let retained_witness = live::SeededExecutionReceipt::read(&path, witness.sha256()).unwrap();
+        assert_eq!(retained_witness, witness);
+        let chosen = live::SeededExecutionReceiptSelection {
+            receipt: &retained_witness,
+            sha256: witness.sha256(),
+        };
+        Box::pin(selection.requalify_seeded_execution_receipt(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &inputs,
+            live::SeededFirstEquitySelection {
+                receipt: &reopened,
+                ..seed
+            },
+            chosen,
+        ))
+        .await
+        .unwrap();
+        assert!(
+            Box::pin(selection.requalify_seeded_execution_receipt(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                &inputs,
+                seed,
+                live::SeededExecutionReceiptSelection {
+                    sha256: &"0".repeat(64),
+                    ..chosen
+                },
+            ))
+            .await
+            .is_err()
+        );
+        // Valid canonical bytes with a recomputed digest are not independent
+        // provenance. Change a source timestamp within its freshness window.
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        let body = bytes
+            .strip_prefix("{\"body\":")
+            .unwrap()
+            .rsplit_once(",\"sha256\":")
+            .unwrap()
+            .0;
+        let old_source = format!(
+            "\"source_at\":{}",
+            serde_json::to_string(&bnb_source).unwrap()
+        );
+        let new_source = format!(
+            "\"source_at\":{}",
+            serde_json::to_string(&(bnb_source + chrono::TimeDelta::seconds(1))).unwrap()
+        );
+        assert!(body.contains(&old_source));
+        use sha2::{Digest, Sha256};
+        let reseal = |body: &str, path: &std::path::Path| {
+            let mut hash = Sha256::new();
+            hash.update(b"apexes-seeded-execution-equity-receipt-v1:");
+            hash.update(body.as_bytes());
+            let digest = format!("{:x}", hash.finalize());
+            std::fs::write(path, format!("{{\"body\":{body},\"sha256\":\"{digest}\"}}")).unwrap();
+            digest
+        };
+        let forged_body = body.replace(&old_source, &new_source);
+        let forged_path = dir.join("forged-execution.json");
+        let forged_digest = reseal(&forged_body, &forged_path);
+        assert!(live::SeededExecutionReceipt::read(&forged_path, witness.sha256()).is_err());
+        let forged = live::SeededExecutionReceipt::read(&forged_path, &forged_digest).unwrap();
+        assert!(
+            Box::pin(selection.requalify_seeded_execution_receipt(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                &inputs,
+                seed,
+                live::SeededExecutionReceiptSelection {
+                    receipt: &forged,
+                    sha256: &forged_digest
+                },
+            ))
+            .await
+            .is_err()
+        );
+        // Even with a correctly recomputed checksum, malformed application
+        // prefixes, sample arithmetic and cursor coverage fail structurally.
+        let prefix = witness.fill_prefixes();
+        let first_id = serde_json::to_string(&prefix[0].fill_id).unwrap();
+        let second_id = serde_json::to_string(&prefix[1].fill_id).unwrap();
+        for (name, changed) in [
+            ("duplicate-fill", body.replace(&second_id, &first_id)),
+            (
+                "out-of-range-prefix",
+                body.replacen("\"observations\":4", "\"observations\":6", 1),
+            ),
+            (
+                "wrong-sample-equity",
+                body.replacen("\"equity\":\"100300\"", "\"equity\":\"100301\"", 1),
+            ),
+            (
+                "wrong-sample-ordinal",
+                body.replacen("\"observation\":1", "\"observation\":2", 1),
+            ),
+        ] {
+            assert_ne!(changed, body);
+            let malformed = dir.join(format!("{name}.json"));
+            let digest = reseal(&changed, &malformed);
+            assert!(
+                live::SeededExecutionReceipt::read(&malformed, &digest).is_err(),
+                "{name}"
+            );
+        }
+        // A different selected transition digest is structurally possible
+        // but cannot be substituted for the actual qualified transition.
+        let altered_transition = body.replace(transition.sha256(), &"f".repeat(64));
+        assert_ne!(altered_transition, body);
+        let altered_path = dir.join("altered-transition.json");
+        let altered_digest = reseal(&altered_transition, &altered_path);
+        let altered = live::SeededExecutionReceipt::read(&altered_path, &altered_digest).unwrap();
+        assert!(
+            Box::pin(selection.requalify_seeded_execution_receipt(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                &inputs,
+                seed,
+                live::SeededExecutionReceiptSelection {
+                    receipt: &altered,
+                    sha256: &altered_digest
+                },
+            ))
+            .await
+            .is_err()
+        );
+        let noncanonical = dir.join("noncanonical-execution.json");
+        std::fs::write(&noncanonical, format!("{bytes}\n")).unwrap();
+        assert!(live::SeededExecutionReceipt::read(&noncanonical, witness.sha256()).is_err());
+        let oversized = dir.join("oversized-execution.json");
+        std::fs::File::create(&oversized)
+            .unwrap()
+            .set_len(16 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(live::SeededExecutionReceipt::read(&oversized, witness.sha256()).is_err());
+        // A fresh independent issue must still reproduce the original bytes.
+        assert_eq!(
+            witness,
+            Box::pin(selection.inspect_seeded_execution_receipt(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                &inputs,
+                seed,
+            ))
+            .await
+            .unwrap()
+        );
         transition
             .compare(
                 &Box::pin(selection.inspect_receipt_bound_transition(
