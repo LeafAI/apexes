@@ -16,11 +16,37 @@
 > 3. Keep "Now" to one active plan. Finished plans move to "Completed" with their commit range.
 > 4. Every plan-level item links to its plan file; per-task detail lives in that plan, not here.
 
-_Last updated: 2026-11-28 (independent F05.01 research artifact implementation)_
+_Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ---
 
 ## Now — Quantitative trading enhancement
+
+F03.05 remaining-scope increment (merged in PR #204 at 25ae8b9): extend the existing
+[benchmark methodology](superpowers/specs/2026-11-27-apexes-benchmark-drawdown-design.md),
+[funding attribution](superpowers/specs/2026-11-27-apexes-funding-attribution-design.md)
+and [exit attribution](superpowers/specs/2026-11-27-apexes-exit-attribution-design.md)
+without duplicating the merged Spot/fixed-rate/origin work. Opt-in policies
+preserve legacy execution and safety behavior. Deterministic sealed fixtures
+qualify local accounting and causality only; verified external historical-rate
+provenance and hosted CI remain separate acceptance gates. The original workspace run delegated commit, DCO signature, push and PR creation to the handoff automation; PR #204 is now merged. See the submitted task report for reproducible commands
+and actual local results; do not treat prior slices' test counts as this run's
+evidence. Final verification passed 225 nonignored tests (81 core, 99 strategy,
+14 leveraged-reference, 3 observed-funding, 3 margin, 16 replay qualification and
+9 Trend Guard regressions). Final all-target Clippy with warnings denied passed
+for core, strategy, backtest, paper and live-trading; formatting/diff checks passed. Full-workspace build/test/lint
+qualification is **blocked in this runner**: serial, debug-disabled builds
+suffered sustained compiler memory pressure; disabling incremental
+compilation and increasing codegen units did not complete the broad suite
+within a ten-minute cap, and workspace Clippy timed out in the Vulkan `ash`
+dependency. Re-run the workspace gates in the hosted CI environment rather
+than interpreting focused fixture or static-review evidence as a full pass.
+Externally authenticated funding-rate provenance remains separately blocked
+until retained source evidence is available.
+Integration of PR #204 into PR #205: 490 backtest tests passed (two
+ClickHouse-dependent cases require an unavailable local service), 360
+PostgreSQL-backed risk/OMS/EMS/live-trading tests passed, and strict
+workspace Clippy and formatting passed. Updated hosted CI remains required.
 
 F05.01 independent remaining-scope implementation:
 [research artifact design, usage and verification](research.md).

@@ -810,8 +810,20 @@ async fn resting_limit_and_ems_closing_fills_keep_distinct_origins() {
         execution_performance::SymbolExecutionPerformance, exit_attribution::ExitReason,
     };
     use apexes_strategy::{FillOutcome, FillSource};
-    struct ExitStrategy(Arc<std::sync::Mutex<Vec<(FillSource, apexes_core::FillId)>>>);
+    struct ExitStrategy(
+        Arc<std::sync::Mutex<Vec<(FillSource, apexes_core::FillId)>>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    );
     impl Strategy for ExitStrategy {
+        fn exit_motive(&self, intent: &OrderIntent) -> apexes_core::order::ExitMotive {
+            use apexes_core::order::ExitMotive;
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match (intent.side, intent.order_type) {
+                (Side::Sell, OrderType::Limit) => ExitMotive::StopLoss,
+                (Side::Sell, _) => ExitMotive::TakeProfit,
+                _ => ExitMotive::Unknown,
+            }
+        }
         fn on_fill(&mut self, outcome: &FillOutcome<'_>) {
             self.0
                 .lock()
@@ -869,11 +881,12 @@ async fn resting_limit_and_ems_closing_fills_keep_distinct_origins() {
         .register::<_, ()>((), EventLatencyPolicy { delay_ms: 500 })
         .unwrap();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let motive_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let report = run_backtest(
         configuration(AssetClass::Spot, None),
         &registry,
         InMemoryMarketDataSource::new(events),
-        ExitStrategy(seen.clone()),
+        ExitStrategy(seen.clone(), motive_calls.clone()),
     )
     .await
     .unwrap();
@@ -898,7 +911,32 @@ async fn resting_limit_and_ems_closing_fills_keep_distinct_origins() {
     let exits = metrics.exit_attribution.as_ref().unwrap();
     assert_eq!(report.trades.len(), 4, "{:?}", report.trades);
     assert_eq!(exits.closes.len(), 3);
+    assert_eq!(motive_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     assert_eq!(exits.closes[0].reason, ExitReason::Resting);
+    use apexes_core::order::ExitMotive;
+    assert_eq!(exits.closes[0].motive, ExitMotive::StopLoss);
+    assert!(exits.closes[0].gross_realized > Decimal::ZERO);
+    assert!(
+        exits.closes[1..]
+            .iter()
+            .all(|c| c.motive == ExitMotive::TakeProfit)
+    );
+    assert_eq!(
+        exits.by_motive[&ExitMotive::StopLoss].closed_quantity,
+        dec!(1)
+    );
+    assert_eq!(
+        exits.by_motive[&ExitMotive::TakeProfit].closed_quantity,
+        dec!(2)
+    );
+    assert_eq!(
+        exits
+            .by_motive
+            .values()
+            .map(|t| t.net_realized)
+            .sum::<Decimal>(),
+        metrics.net_realized
+    );
     assert_eq!(
         exits.by_reason[&ExitReason::Resting].closed_quantity,
         dec!(1)

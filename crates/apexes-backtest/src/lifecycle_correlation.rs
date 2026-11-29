@@ -10,6 +10,7 @@ use std::{
 #[derive(Default)]
 pub(crate) struct LifecycleCorrelation {
     next: u64,
+    exit_motives: HashMap<IntentId, apexes_core::order::ExitMotive>,
     orders: HashMap<OrderId, Option<IntentId>>,
     parents: HashMap<ParentOrderId, Option<IntentId>>,
     children: HashMap<OrderId, Option<ParentOrderId>>,
@@ -61,6 +62,24 @@ impl LifecycleCorrelation {
             ambiguous_parents,
             ..Default::default()
         }
+    }
+
+    pub(crate) fn capture_exit_motive(
+        &mut self,
+        id: Option<IntentId>,
+        motive: apexes_core::order::ExitMotive,
+    ) {
+        if let Some(id) = id
+            && motive != apexes_core::order::ExitMotive::Unknown
+        {
+            self.exit_motives.insert(id, motive);
+        }
+    }
+
+    pub(crate) fn exit_motive(&self, order: OrderId) -> apexes_core::order::ExitMotive {
+        self.order(order)
+            .and_then(|id| self.exit_motives.get(&id).copied())
+            .unwrap_or_default()
     }
 
     pub(crate) fn last_intent(&self) -> u64 {
@@ -139,6 +158,29 @@ impl LifecycleCorrelation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_motives_follow_authoritative_membership_and_conflicts_remain_unknown() {
+        use apexes_core::order::ExitMotive;
+        let mut c = LifecycleCorrelation::default();
+        let a = c.allocate();
+        let b = c.allocate();
+        c.capture_exit_motive(a, ExitMotive::StopLoss);
+        c.capture_exit_motive(b, ExitMotive::TakeProfit);
+        let direct = OrderId(uuid::Uuid::from_u128(1));
+        let parent = ParentOrderId(uuid::Uuid::from_u128(2));
+        let child = OrderId(uuid::Uuid::from_u128(3));
+        assert_eq!(c.exit_motive(direct), ExitMotive::Unknown);
+        c.bind_order(direct, a);
+        c.bind_parent(parent, b);
+        c.bind_child(child, parent);
+        assert_eq!(c.exit_motive(direct), ExitMotive::StopLoss);
+        assert_eq!(c.exit_motive(child), ExitMotive::TakeProfit);
+        c.bind_order(direct, b);
+        assert_eq!(c.exit_motive(direct), ExitMotive::Unknown);
+        c.bind_order(child, a);
+        assert_eq!(c.exit_motive(child), ExitMotive::Unknown);
+    }
+
     #[test]
     fn child_associations_never_guess_or_recover_conflicts() {
         let mut c = LifecycleCorrelation::default();

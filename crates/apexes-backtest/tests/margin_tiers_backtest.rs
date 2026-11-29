@@ -23,6 +23,10 @@ struct LeveragedBuyOnce {
 }
 
 impl Strategy for LeveragedBuyOnce {
+    fn exit_motive(&self, _: &OrderIntent) -> apexes_core::order::ExitMotive {
+        apexes_core::order::ExitMotive::TakeProfit
+    }
+
     fn on_market_event(&mut self, event: &MarketEvent, _ctx: &StrategyContext) -> Vec<OrderIntent> {
         if !self.bought && matches!(event, MarketEvent::Trade(_)) {
             self.bought = true;
@@ -204,6 +208,19 @@ async fn run_backtest_auto_liquidates_leveraged_position_when_margin_tiers_suppl
     assert_eq!(exits.closes.len(), 1);
     assert_eq!(exits.closes[0].fill_id, liquidation_fill.id);
     assert_eq!(exits.closes[0].reason, ExitReason::Liquidation);
+    assert_eq!(
+        exits.closes[0].motive,
+        apexes_core::order::ExitMotive::Unknown
+    );
+    assert_eq!(
+        exits.by_motive[&apexes_core::order::ExitMotive::Unknown].net_realized,
+        dec!(-1)
+    );
+    assert!(
+        !exits
+            .by_motive
+            .contains_key(&apexes_core::order::ExitMotive::TakeProfit)
+    );
     assert_eq!(
         exits.by_reason[&ExitReason::Liquidation].net_realized,
         dec!(-1)

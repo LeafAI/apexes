@@ -34,7 +34,9 @@ use crate::clock::BacktestClock;
 use crate::control::{ControlHandle, SessionSnapshot};
 use crate::cost_model::{CostModel, FlatFeeSchedule};
 use crate::diagnostics::{Diagnostics, error_code, rule_code};
-use crate::exit_attribution::ExitReason;
+use crate::exit_attribution::{
+    ExitReason, FillAttribution, apply_fills, capture_intents, record_fill_in_split_trackers,
+};
 use crate::latency::LatencyModel;
 use crate::ledger::PortfolioLedger;
 use crate::performance::PerformanceTracker;
@@ -244,7 +246,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     mut stop_signal: Option<tokio::sync::oneshot::Receiver<()>>,
     latency_model: Option<LatencyModel>,
     mut funding_report: Option<crate::funding_attribution::FundingReport>,
-    mut fill_origins: Option<&mut Vec<ExitReason>>,
+    mut fill_origins: Option<&mut Vec<FillAttribution>>,
     lifecycle_evidence: Option<&mut crate::lifecycle_archive::Evidence>,
     mut submission_journal: Option<&mut crate::submission_journal::Journal>,
     observations: Option<&mut Option<crate::observation_receipt::CapturedObservations>>,
@@ -568,7 +570,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 }
                 for (_order_id, fills) in resting_fills {
                     apply_fills(
-                        diagnostics, ExitReason::Resting, fill_origins.as_deref_mut(),
+                        diagnostics, ExitReason::Resting, fill_origins.as_deref_mut().map(|origins| (origins, &correlation)),
                         &mut ledger,
                         &mut overall_tracker,
                         &mut per_symbol_trackers,
@@ -664,7 +666,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                         log.filled(&ems_fills);
                     }
                     apply_fills(
-                        diagnostics, ExitReason::Ems, fill_origins.as_deref_mut(),
+                        diagnostics, ExitReason::Ems, fill_origins.as_deref_mut().map(|origins| (origins, &correlation)),
                         &mut ledger,
                         &mut overall_tracker,
                         &mut per_symbol_trackers,
@@ -792,7 +794,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                             trace.accepted(&order);
                             tracing::error!(symbol = %symbol, "position force-liquidated (margin ratio breached)");
                             apply_fills(
-                                diagnostics, ExitReason::Liquidation, fill_origins.as_deref_mut(),
+                                diagnostics, ExitReason::Liquidation, fill_origins.as_deref_mut().map(|origins| (origins, &correlation)),
                                 &mut ledger,
                                 &mut overall_tracker,
                                 &mut per_symbol_trackers,
@@ -899,7 +901,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                                 trace.accepted(&order);
                                 tracing::warn!(symbol = %symbol, %quantity, "position partially closed (extreme market conditions)");
                                 apply_fills(
-                                    diagnostics, ExitReason::Derisk, fill_origins.as_deref_mut(),
+                                    diagnostics, ExitReason::Derisk, fill_origins.as_deref_mut().map(|origins| (origins, &correlation)),
                                     &mut ledger,
                                     &mut overall_tracker,
                                     &mut per_symbol_trackers,
@@ -955,7 +957,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 };
 
                 diagnostics.decision(&event, timestamp, paused, intents.len());
-                intents.into_iter().map(|intent|(intent,correlation.allocate())).collect()
+                capture_intents(intents, &mut correlation, &strategy, fill_origins.is_some())
                 };
                 use apexes_strategy::{AttemptStage, OrderOutcomeKind, order_outcome::notify_direct};
                 let stage = if arriving { AttemptStage::Arrival } else { AttemptStage::Decision };
@@ -1197,9 +1199,10 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                                         })?;
                                 }
                             }
+                            correlation.bind_order(order.id,intent_id);
                             if !fills.is_empty() {
                                 apply_fills(
-                                    diagnostics, ExitReason::Strategy, fill_origins.as_deref_mut(),
+                                    diagnostics, ExitReason::Strategy, fill_origins.as_deref_mut().map(|origins| (origins, &correlation)),
                                     &mut ledger,
                                     &mut overall_tracker,
                                     &mut per_symbol_trackers,
@@ -1228,7 +1231,6 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                                     }
                                 }
                             }
-                            correlation.bind_order(order.id,intent_id);
                             notify_direct(&mut strategy, &intent, timestamp, stage, OrderOutcomeKind::Returned { order: &order }, intent_id);
                             notifications.deliver(&mut strategy, timestamp, FillSource::Direct, &fills, &correlation);
                         }
@@ -1851,43 +1853,6 @@ fn exposure_inputs(
     (gross, largest)
 }
 
-/// Applies a batch of `Fill`s produced by the executor (or the EMS):
-/// updates the ledger, records each fill into the
-/// overall/per-symbol/per-venue `PerformanceTracker`s, and accumulates
-/// every fill into `all_fills` (the `BacktestReport.trades` source) in
-/// occurrence order.
-#[allow(clippy::too_many_arguments)]
-fn apply_fills(
-    diagnostics: Diagnostics,
-    source: ExitReason,
-    fill_origins: Option<&mut Vec<ExitReason>>,
-    ledger: &mut PortfolioLedger,
-    overall_tracker: &mut PerformanceTracker,
-    per_symbol_trackers: &mut HashMap<String, PerformanceTracker>,
-    per_venue_trackers: &mut HashMap<String, PerformanceTracker>,
-    all_fills: &mut Vec<Fill>,
-    fills: &[Fill],
-    risk_free_return: Decimal,
-) -> Result<(), ApexesError> {
-    for fill in fills {
-        let result = ledger.apply_fill(fill);
-        diagnostics.fill(fill, source.label(), result.as_ref().err());
-        result?;
-        overall_tracker.record_fill(fill);
-        record_fill_in_split_trackers(
-            per_symbol_trackers,
-            per_venue_trackers,
-            fill,
-            risk_free_return,
-        );
-    }
-    if let Some(origins) = fill_origins {
-        origins.extend(std::iter::repeat_n(source, fills.len()));
-    }
-    all_fills.extend_from_slice(fills);
-    Ok(())
-}
-
 /// Applies a batch of `Fill`s that arrived from a
 /// [`SupplementalFillSource`] -- ported from `run_live_trading`'s
 /// `apply_new_fills`. A rejected execution is never counted in the
@@ -1949,25 +1914,6 @@ fn apply_supplemental_fills(
         }
     }
     (applied, capture_error)
-}
-
-/// Records `fill` into its per-symbol and per-venue `PerformanceTracker`,
-/// creating either on first use. Shared by [`apply_fills`] and
-/// [`apply_supplemental_fills`] so the two paths cannot drift.
-fn record_fill_in_split_trackers(
-    per_symbol_trackers: &mut HashMap<String, PerformanceTracker>,
-    per_venue_trackers: &mut HashMap<String, PerformanceTracker>,
-    fill: &Fill,
-    risk_free_return: Decimal,
-) {
-    per_symbol_trackers
-        .entry(fill.symbol.clone())
-        .or_insert_with(|| PerformanceTracker::new(risk_free_return))
-        .record_fill(fill);
-    per_venue_trackers
-        .entry(format!("{:?}", fill.venue))
-        .or_insert_with(|| PerformanceTracker::new(risk_free_return))
-        .record_fill(fill);
 }
 
 /// Returns the most recent Binance-aligned 8-hour UTC boundary

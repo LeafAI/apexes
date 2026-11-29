@@ -291,6 +291,52 @@ impl PortfolioLedger {
         self.settle_funding(mark_prices, cost_model).map(|_| ())
     }
 
+    pub(crate) fn settle_observed_funding(
+        &mut self,
+        policy: &crate::observed_funding::ObservedFundingPolicy,
+        boundary: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<crate::funding_attribution::FundingMovement>, ApexesError> {
+        let settlements = crate::stable_order::entries(&self.positions)
+            .into_iter()
+            .filter(|(_, p)| p.leverage.is_some() && !p.quantity.is_zero())
+            .map(|(symbol, position)| {
+                let instrument = self
+                    .instruments
+                    .get(symbol)
+                    .ok_or_else(|| crate::observed_funding::invalid("missing instrument"))?;
+                crate::observed_funding::movement(
+                    policy.observation(symbol, boundary)?,
+                    instrument,
+                    position,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let balances =
+            settlements
+                .iter()
+                .try_fold(self.balances.clone(), |balances, movement| {
+                    let prior = balances
+                        .get(&movement.quote_currency)
+                        .copied()
+                        .unwrap_or_default();
+                    let amount = prior
+                        .checked_add(movement.balance_delta)
+                        .filter(|next| next.checked_sub(prior) == Some(movement.balance_delta))
+                        .ok_or_else(|| {
+                            crate::observed_funding::invalid("balance overflow or precision loss")
+                        })?;
+                    Ok::<_, ApexesError>(
+                        balances
+                            .into_iter()
+                            .filter(|(asset, _)| asset != &movement.quote_currency)
+                            .chain([(movement.quote_currency.clone(), amount)])
+                            .collect::<HashMap<_, _>>(),
+                    )
+                })?;
+        self.balances = balances;
+        Ok(settlements)
+    }
+
     pub(crate) fn settle_funding(
         &mut self,
         mark_prices: &HashMap<String, Decimal>,
