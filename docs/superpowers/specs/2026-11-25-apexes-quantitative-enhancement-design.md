@@ -205,3 +205,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Executed flat-boundary progression successor](2026-11-29-apexes-executed-flat-successor-design.md) qualifies exact wallet and nonzero registered limit continuity across independently preserved managed runs, refuses a reset or changed opening allocation, and persists and requalifies the historical successor receipt without introducing startup authority.
 
 [Registered risk successor qualification](2026-11-29-apexes-registered-risk-successor-design.md) extends executed flat-boundary succession to the supported registered limit, circuit, market and margin slots and their shared topology, including independent single-slot state mismatch refusals. Separate loop-local monitor restoration remains outside scope.
+
+[Two executed flat boundaries](2026-11-29-apexes-two-executed-successors-design.md) exercises independently preserved successive managed Spot round trips, cumulative registered risk progression and exact cross-run identity disjointness, refusing separately qualified reused exchange trade or order identities. No production restart authority is introduced.
