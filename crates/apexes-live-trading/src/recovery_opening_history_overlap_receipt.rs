@@ -21,13 +21,15 @@ const MAX_RECORDS: u64 = 8192;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct History {
-    predecessor: StateCursor,
-    through: StateCursor,
-    sha256: String,
+pub(crate) struct History {
+    pub(crate) predecessor: StateCursor,
+    pub(crate) through: StateCursor,
+    pub(crate) sha256: String,
 }
 impl History {
-    fn selected(seed: SeededFirstEquitySelection<'_>) -> Result<Self, StrategyRecoveryError> {
+    pub(crate) fn selected(
+        seed: SeededFirstEquitySelection<'_>,
+    ) -> Result<Self, StrategyRecoveryError> {
         let history = seed.history.history_receipt();
         Ok(Self {
             predecessor: history.predecessor,
@@ -159,7 +161,7 @@ impl OpeningHistoryOverlapReceipt {
         receipt.encode()?;
         Ok(receipt)
     }
-    fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
         let b = &self.body;
         b.source.validate()?;
         if b.version != 1 || !b.valid_overlaps() || self.sha256 != digest(DOMAIN, b)? {
@@ -171,6 +173,13 @@ impl OpeningHistoryOverlapReceipt {
         }
         Ok(bytes)
     }
+    pub(crate) fn histories(&self) -> &[History] {
+        &self.body.histories
+    }
+    pub(crate) fn links(&self) -> &[SeededRiskSuccessorReceipt] {
+        self.body.source.links()
+    }
+
     pub fn sha256(&self) -> &str {
         &self.sha256
     }

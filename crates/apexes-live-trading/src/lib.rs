@@ -131,6 +131,14 @@ pub use recovery_transition::{
     RiskProgressionHandoffSelection, RiskProgressionWitness, TransitionEvidence,
 };
 
+mod recovery_opening_history_agreement_receipt;
+pub use recovery_opening_history_agreement_receipt::{
+    OpeningHistoryAgreementReceipt, OpeningHistoryAgreementReceiptSelection,
+    inspect_opening_history_sequence_agreement_receipt,
+    inspect_opening_history_successor_agreement_receipt,
+    requalify_opening_history_sequence_agreement_receipt,
+    requalify_opening_history_successor_agreement_receipt,
+};
 mod recovery_opening_history_overlap_receipt;
 pub use recovery_opening_history_overlap_receipt::{
     OpeningHistoryOverlapReceipt, OpeningHistoryOverlapReceiptSelection,
