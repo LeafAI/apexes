@@ -2267,6 +2267,367 @@ async fn flat_boundary_with_checker(
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
+async fn nonzero_direct_execution_qualifies_complete_risk_progression() {
+    use apexes_backtest::observation_receipt::{
+        CompletedObservation, ObservationClock, ObservationReceipt,
+    };
+    use apexes_live_trading as live;
+    use apexes_oms::SpotEvidenceBalance;
+    let fixture = Fixture::new().await;
+    let previous = fixture.seed().await;
+    let instruments = base_config().instruments;
+    let strategy = serde_json::json!({"RustNative":{"name":"fixture"}});
+    let tracked = vec![("BTC".into(), dec!(0)), ("USDT".into(), dec!(100000))];
+    let mut source = CollectionSource {
+        terminal: None,
+        owner: OWNER_SHA256.into(),
+        open: 0,
+        wallet: Some(
+            tracked
+                .iter()
+                .map(|(a, v): &(String, rust_decimal::Decimal)| {
+                    (
+                        a.clone(),
+                        SpotEvidenceBalance {
+                            free: *v,
+                            locked: dec!(0),
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        calls: Default::default(),
+    };
+    let mut store = fixture.store().await;
+    let opening_wallet = previous
+        .collect_opening_spot_receipt(
+            &mut store,
+            &fixture.url,
+            &source,
+            &strategy,
+            &instruments,
+            &tracked,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fixture.claim_count().await, 0);
+    drop(store);
+    let mut event = sample_events().pop().unwrap();
+    let at = Utc::now();
+    assert!(at > opening_wallet.collected_at());
+    let MarketEvent::Trade(trade) = &mut event else {
+        panic!("trade fixture");
+    };
+    trade.timestamp = at;
+    let gateway = Arc::new(MockExecutionGateway::new());
+    let registry = registry_with(
+        gateway.clone(),
+        Arc::new(MockMarketDataProvider {
+            events: vec![event.clone()],
+            keep_open: true,
+        }),
+    );
+    let market = apexes_risk::MarketConditionConfig {
+        volatility_window: 3,
+        volatility_threshold: dec!(1),
+        jump_threshold_pct: dec!(0.05),
+        sensitivity: dec!(1),
+        price_source: apexes_risk::PriceSource::Trade,
+        account_equity_volatility_threshold: Some(dec!(1)),
+        include_spot: true,
+    };
+    let make_checker = || {
+        let (cpre, cin) = apexes_risk::CircuitBreaker::new(apexes_risk::RiskLimits {
+            min_account_equity: Some(dec!(99950)),
+            ..Default::default()
+        })
+        .split();
+        let (mpre, mevent, _) = apexes_risk::MarketConditionMonitor::new(market.clone()).split();
+        let (margin_pre, margin_position) = apexes_risk::MarginMonitor::new(dec!(1.5)).split();
+        apexes_risk::CompositeRiskChecker::new()
+            .with_pre_trade_check(Box::new(apexes_risk::LimitChecker::new(
+                apexes_risk::RiskLimits {
+                    max_daily_trade_count: Some(2),
+                    ..Default::default()
+                },
+            )))
+            .with_pre_trade_check(Box::new(cpre))
+            .with_in_trade_monitor(Box::new(cin))
+            .with_pre_trade_check(Box::new(mpre))
+            .with_market_condition_monitor(Box::new(mevent))
+            .with_pre_trade_check(Box::new(margin_pre))
+            .with_position_monitor(Box::new(margin_position))
+    };
+    let pristine = make_checker().inspect_registered_state().unwrap();
+    registry
+        .register::<Arc<apexes_risk::CompositeRiskChecker>, ()>((), Arc::new(make_checker()))
+        .unwrap();
+    let (manager, mut config, health) = fixture.manager(&registry).await;
+    config.initial_balances.insert("BTC".into(), dec!(0));
+    config.market_condition_config = Some(market.clone());
+    let (_, _, local) = apexes_risk::MarketConditionMonitor::new(market).split();
+    let pristine_local = local.inspect_checkpoint().unwrap();
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    let (updates, stream) = futures::channel::mpsc::unbounded();
+    let driver = tokio::spawn(async move {
+        let (id, exchange_id, _) = wait_for_callback_order(&pool, uuid::Uuid::nil(), false).await;
+        let trade = ExchangeFill {
+            exchange_trade_id: "progression-fill".into(),
+            price: dec!(100),
+            quantity: dec!(1),
+            fee: dec!(0),
+            fee_currency: None,
+            filled_at: Utc::now(),
+        };
+        gateway.set_fills_for_order(id, vec![trade.clone()]);
+        gateway.set_exchange_state(id, OrderStatus::Filled);
+        updates
+            .unbounded_send(ExchangeUpdate {
+                client_order_id: id,
+                exchange_order_id: exchange_id.clone(),
+                status: OrderStatus::Filled,
+            })
+            .unwrap();
+        apexes_oms::TerminalOrderEvidence {
+            client_order_id: id,
+            venue: Venue::Binance,
+            asset_class: AssetClass::Spot,
+            symbol: "BTCUSDT".into(),
+            side: Side::Buy,
+            remote: apexes_oms::RemoteTerminalEvidence::Found {
+                exchange_order_id: exchange_id.unwrap(),
+                execution: apexes_oms::OrderExecutionSnapshot {
+                    status: OrderStatus::Filled,
+                    executed_quantity: dec!(1),
+                },
+                trades: vec![trade],
+            },
+        }
+    });
+    let dir = std::env::temp_dir().join(format!(
+        "apexes-nonzero-progression-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let op = dir.join("opening-risk.json");
+    let cp = dir.join("closing-risk.json");
+    let (os, or) = oneshot::channel();
+    let (cs, cr) = oneshot::channel();
+    let (stop, receiver) = oneshot::channel();
+    let (report, boundary, captured) = Box::pin(tokio::time::timeout(
+        Duration::from_secs(20),
+        live::run_live_trading_with_risk_boundary_handoffs_on_stop(
+            config,
+            &registry,
+            execution_startup(previous.clone(), stop, false),
+            manager,
+            stream,
+            receiver,
+            live::RiskBoundaryHandoffs {
+                opening: live::OpeningRiskHandoff {
+                    path: op.clone(),
+                    digest: os,
+                },
+                closing: live::ClosingRiskHandoff {
+                    path: cp.clone(),
+                    digest: cs,
+                },
+            },
+        ),
+    ))
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!health.is_engaged());
+    assert_eq!((boundary.order_count, boundary.fill_count), (1, 1));
+    assert_eq!(report.trades.len(), 1);
+    let terminal = driver.await.unwrap();
+    let od = or.await.unwrap();
+    let cd = cr.await.unwrap();
+    let opening_risk = live::OpeningRiskReceipt::read(&op, &od).unwrap();
+    let closing_risk = live::ClosingRiskReceipt::read(&cp, &cd).unwrap();
+    source.terminal = Some(terminal);
+    source.wallet = Some(HashMap::from([
+        (
+            "BTC".into(),
+            SpotEvidenceBalance {
+                free: dec!(1),
+                locked: dec!(0),
+            },
+        ),
+        (
+            "USDT".into(),
+            SpotEvidenceBalance {
+                free: dec!(99900),
+                locked: dec!(0),
+            },
+        ),
+    ]));
+    let selection =
+        live::CoherentRecoverySelection::new(previous.clone(), boundary.clone()).unwrap();
+    let mut store = fixture.store().await;
+    let closing_wallet = selection
+        .collect_spot_evidence_receipt(&mut store, &fixture.url, &source, &strategy, &instruments)
+        .await
+        .unwrap();
+    let retained = selection
+        .inspect_spot_collection_receipt(
+            &mut store,
+            &fixture.url,
+            &instruments,
+            &closing_wallet,
+            closing_wallet.sha256(),
+        )
+        .await
+        .unwrap();
+    let positions = live::ClosingPositionEvidence {
+        version: 1,
+        owner_fingerprint: OWNER_SHA256.into(),
+        boundary: boundary.clone(),
+        captured_at: retained.wallet.window.finished_at,
+        symbols: vec!["BTCUSDT".into()],
+        positions: vec![live::ClosingSpotPosition {
+            symbol: "BTCUSDT".into(),
+            quantity: dec!(1),
+            average_entry_price: dec!(100),
+        }],
+    };
+    let fees = live::ThirdAssetFeeEvidence {
+        version: 1,
+        boundary: boundary.clone(),
+        owner_fingerprint: OWNER_SHA256.into(),
+        rates: vec![],
+    };
+    let marks = live::ClosingFeeMarkEvidence {
+        version: 1,
+        boundary: boundary.clone(),
+        owner_fingerprint: OWNER_SHA256.into(),
+        rates: vec![],
+        symbols: vec![live::ClosingFeeRevaluation {
+            symbol: "BTCUSDT".into(),
+            fee_at_execution: dec!(0),
+            fee_at_mark: dec!(0),
+            fee_revaluation: dec!(0),
+        }],
+    };
+    let conversion = live::ConversionScopeEvidence {
+        version: 1,
+        boundary: boundary.clone(),
+        owner_fingerprint: OWNER_SHA256.into(),
+        instruments: vec![live::EvidenceInstrumentScope {
+            venue: Venue::Binance,
+            symbol: "BTCUSDT".into(),
+            base: "BTC".into(),
+            quote: "USDT".into(),
+            role: live::EvidenceInstrumentRole::StrategyInventory,
+        }],
+    };
+    let expected_cursor = StateCursor {
+        ordinal: previous.receipt().cursor.ordinal + 1,
+        observed_at: at,
+    };
+    assert_eq!(boundary.checkpoint.cursor, expected_cursor);
+    let history = ObservationReceipt::build(
+        previous.receipt().cursor,
+        expected_cursor,
+        ObservationClock::SourceAvailability,
+        &[(Venue::Binance, "BTCUSDT".into())],
+        &[CompletedObservation {
+            cursor: expected_cursor,
+            event,
+        }],
+    )
+    .unwrap();
+    let observations = live::ObservationBoundaryEvidence::new(
+        OWNER_SHA256.into(),
+        previous.receipt().clone(),
+        boundary.clone(),
+        history,
+    )
+    .unwrap();
+    let inputs = live::ReceiptTransitionEvidence {
+        instruments: &instruments,
+        collections: live::OpeningClosingEvidenceSelection {
+            opening: &opening_wallet,
+            opening_sha256: opening_wallet.sha256(),
+            tracked_balances: &tracked,
+            closing: &closing_wallet,
+            closing_sha256: closing_wallet.sha256(),
+        },
+        positions: &positions,
+        fees: &fees,
+        marks: &marks,
+        conversion: &conversion,
+        observations: &observations,
+        registered_risk: Some(&pristine),
+        market_monitor: Some(&pristine_local),
+        margin_tiers: None,
+    };
+    let handoffs = || live::RiskProgressionHandoffSelection {
+        opening: live::OpeningRiskReceiptSelection {
+            receipt: &opening_risk,
+            sha256: &od,
+        },
+        closing: live::ClosingRiskReceiptSelection {
+            receipt: &closing_risk,
+            sha256: &cd,
+        },
+    };
+    let witness = Box::pin(selection.inspect_receipt_bound_risk_progression(
+        &mut store,
+        &fixture.url,
+        (Probe::new(0), Probe::new(0)),
+        &inputs,
+        handoffs(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(captured.order_acceptances.as_ref().unwrap().len(), 1);
+    assert_eq!(captured.risk_fill_observations.as_ref().unwrap().len(), 1);
+    assert_eq!(
+        captured.equity_observations.as_ref().unwrap()[0].valuation,
+        Some(dec!(100000))
+    );
+    assert!(
+        captured.margin_ticks.as_ref().unwrap()[0]
+            .statuses
+            .is_empty()
+    );
+    let risk = captured.registered_risk.as_ref().unwrap();
+    assert!(
+        matches!(&risk.pre_trade[0], apexes_risk::RegisteredRiskState::Limits(s) if s.trade_count == 1 && s.traded_volume == dec!(1))
+    );
+    assert!(
+        matches!(&risk.pre_trade[1], apexes_risk::RegisteredRiskState::Circuit(s) if s.account_tripped)
+    );
+    assert!(
+        matches!(&risk.pre_trade[2], apexes_risk::RegisteredRiskState::MarketCondition(s) if s.symbols.len()==1)
+    );
+    let path = dir.join("witness.json");
+    witness.write_new(&path).unwrap();
+    let reopened = live::RiskProgressionWitness::read(&path, witness.sha256()).unwrap();
+    reopened
+        .compare(
+            &Box::pin(selection.inspect_receipt_bound_risk_progression(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                &inputs,
+                handoffs(),
+            ))
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(fixture.claim_count().await, 1);
+    store.verify_coherent_boundary(&boundary).await.unwrap();
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
 async fn independently_preserved_flat_successor_boundaries_requalify_without_claim_mutation() {
     use apexes_live_trading as live;
     let first = Fixture::new().await;
