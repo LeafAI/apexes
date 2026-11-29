@@ -4233,6 +4233,204 @@ async fn managed_seeded_execution_qualifies_separate_local_market_monitor() {
     .await;
 }
 
+// Keep the aggregate receipt assertions off the already large shared
+// execution-progression future (including non-seeded successor cases).
+async fn verify_combined_seeded_risk_receipt<'a>(
+    selection: &apexes_live_trading::CoherentRecoverySelection,
+    store: &mut apexes_oms::OrderStore,
+    url: &str,
+    dir: &std::path::Path,
+    risk_evidence: impl Fn() -> apexes_live_trading::SeededMarketRiskEvidence<'a>,
+    combined_selection: apexes_live_trading::CombinedSeededRiskSelection<'a>,
+    expected: (
+        &apexes_live_trading::CombinedSeededRiskProjection,
+        apexes_live_trading::SeededCircuitRiskReceiptSelection<'a>,
+    ),
+) {
+    use apexes_live_trading as live;
+    use live::UnprojectedRiskKind as Kind;
+    let (combined, forged_component) = expected;
+    let instances = || {
+        (
+            (Probe::new(0), Probe::new(0)),
+            (Probe::new(0), Probe::new(0)),
+        )
+    };
+    assert_eq!(combined.registration_counts, [4, 1, 1, 1]);
+    let aggregate = Box::pin(selection.inspect_combined_seeded_risk_receipt(
+        store,
+        url,
+        instances(),
+        risk_evidence(),
+        combined_selection,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(aggregate.projection(), *combined);
+    let aggregate_path = dir.join("combined-seeded-risk.json");
+    aggregate.write_new(&aggregate_path).unwrap();
+    assert!(aggregate.write_new(&aggregate_path).is_err());
+    assert!(live::CombinedSeededRiskReceipt::read(&aggregate_path, &"0".repeat(64)).is_err());
+    let reopened =
+        live::CombinedSeededRiskReceipt::read(&aggregate_path, aggregate.sha256()).unwrap();
+    assert_eq!(reopened, aggregate);
+    let selected = live::CombinedSeededRiskReceiptSelection {
+        receipt: &reopened,
+        sha256: aggregate.sha256(),
+    };
+    Box::pin(selection.requalify_combined_seeded_risk_receipt(
+        store,
+        url,
+        instances(),
+        risk_evidence(),
+        combined_selection,
+        selected,
+    ))
+    .await
+    .unwrap();
+    assert!(
+        Box::pin(selection.requalify_combined_seeded_risk_receipt(
+            store,
+            url,
+            instances(),
+            risk_evidence(),
+            combined_selection,
+            live::CombinedSeededRiskReceiptSelection {
+                sha256: &"0".repeat(64),
+                ..selected
+            },
+        ))
+        .await
+        .is_err()
+    );
+    let aggregate_bytes = std::fs::read_to_string(&aggregate_path).unwrap();
+    let aggregate_body = aggregate_bytes
+        .strip_prefix("{\"body\":")
+        .unwrap()
+        .rsplit_once(",\"sha256\":")
+        .unwrap()
+        .0;
+    let reseal = |body: &str, name: &str| {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"apexes-combined-seeded-risk-receipt-v1:");
+        hash.update(body.as_bytes());
+        let digest = format!("{:x}", hash.finalize());
+        let path = dir.join(format!("{name}.json"));
+        std::fs::write(
+            &path,
+            format!("{{\"body\":{body},\"sha256\":\"{digest}\"}}"),
+        )
+        .unwrap();
+        (path, digest)
+    };
+    let coverage_json = serde_json::to_string(&combined.unprojected_slots).unwrap();
+    let change_coverage = |rows: &[live::UnprojectedRiskSlot]| {
+        let changed = aggregate_body.replace(
+            &format!("\"unprojected_slots\":{coverage_json}"),
+            &format!(
+                "\"unprojected_slots\":{}",
+                serde_json::to_string(rows).unwrap()
+            ),
+        );
+        assert_ne!(changed, aggregate_body);
+        changed
+    };
+    let mut missing = combined.unprojected_slots.clone();
+    missing.pop();
+    let (path, digest) = reseal(&change_coverage(&missing), "combined-missing-slot");
+    assert!(live::CombinedSeededRiskReceipt::read(&path, &digest).is_err());
+    let mut overlap = combined.unprojected_slots.clone();
+    overlap[0].index = 1;
+    let (path, digest) = reseal(&change_coverage(&overlap), "combined-overlapping-slot");
+    assert!(live::CombinedSeededRiskReceipt::read(&path, &digest).is_err());
+    let mut collision = combined.unprojected_slots.clone();
+    collision[1].alias = combined.circuit.actual_closing[0].alias;
+    collision[2].alias = collision[1].alias;
+    let (path, digest) = reseal(&change_coverage(&collision), "combined-cross-kind-alias");
+    assert!(live::CombinedSeededRiskReceipt::read(&path, &digest).is_err());
+    // Structurally plausible coverage is not proof of the
+    // independently selected actual registration.
+    let mut alternate = combined.unprojected_slots.clone();
+    alternate[0].kind = Kind::SymbolVenueList;
+    let (path, digest) = reseal(&change_coverage(&alternate), "combined-false-coverage");
+    assert!(live::CombinedSeededRiskReceipt::read(&path, aggregate.sha256()).is_err());
+    let forged = live::CombinedSeededRiskReceipt::read(&path, &digest).unwrap();
+    assert!(
+        Box::pin(selection.requalify_combined_seeded_risk_receipt(
+            store,
+            url,
+            instances(),
+            risk_evidence(),
+            combined_selection,
+            live::CombinedSeededRiskReceiptSelection {
+                receipt: &forged,
+                sha256: &digest
+            },
+        ))
+        .await
+        .is_err()
+    );
+    // Valid nested digest and common metadata are insufficient.
+    let old_circuit = serde_json::to_string(combined_selection.circuit.receipt).unwrap();
+    let replacement = serde_json::to_string(forged_component.receipt).unwrap();
+    let changed = aggregate_body.replace(
+        &format!("\"circuit\":{old_circuit}"),
+        &format!("\"circuit\":{replacement}"),
+    );
+    assert_ne!(changed, aggregate_body);
+    let (path, digest) = reseal(&changed, "combined-false-component");
+    let forged = live::CombinedSeededRiskReceipt::read(&path, &digest).unwrap();
+    let forged_selection = live::CombinedSeededRiskReceiptSelection {
+        receipt: &forged,
+        sha256: &digest,
+    };
+    for components in [
+        combined_selection,
+        live::CombinedSeededRiskSelection {
+            circuit: live::SeededCircuitRiskReceiptSelection {
+                receipt: forged_component.receipt,
+                sha256: forged_component.sha256,
+            },
+            ..combined_selection
+        },
+    ] {
+        assert!(
+            Box::pin(selection.requalify_combined_seeded_risk_receipt(
+                store,
+                url,
+                instances(),
+                risk_evidence(),
+                components,
+                forged_selection,
+            ))
+            .await
+            .is_err()
+        );
+    }
+    let path = dir.join("combined-noncanonical.json");
+    std::fs::write(&path, format!("{aggregate_bytes}\n")).unwrap();
+    assert!(live::CombinedSeededRiskReceipt::read(&path, aggregate.sha256()).is_err());
+    let path = dir.join("combined-oversized.json");
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(live::CombinedSeededRiskReceipt::read(&path, aggregate.sha256()).is_err());
+    assert_eq!(
+        aggregate,
+        Box::pin(selection.inspect_combined_seeded_risk_receipt(
+            store,
+            url,
+            instances(),
+            risk_evidence(),
+            combined_selection,
+        ))
+        .await
+        .unwrap()
+    );
+}
+
 async fn run_execution_progression(
     roundtrip: bool,
     successor: Option<SuccessorCoverage>,
@@ -6020,6 +6218,22 @@ async fn run_execution_progression(
                     .is_err()
                 );
             }
+            Box::pin(verify_combined_seeded_risk_receipt(
+                &selection,
+                &mut store,
+                &fixture.url,
+                &dir,
+                risk_evidence,
+                combined_selection,
+                (
+                    &combined,
+                    live::SeededCircuitRiskReceiptSelection {
+                        receipt: &forged_circuit,
+                        sha256: &forged_circuit_digest,
+                    },
+                ),
+            ))
+            .await;
             let market_bytes = std::fs::read_to_string(&market_path).unwrap();
             let market_body = market_bytes
                 .strip_prefix("{\"body\":")

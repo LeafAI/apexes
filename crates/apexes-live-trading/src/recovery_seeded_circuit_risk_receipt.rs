@@ -167,7 +167,7 @@ impl SeededCircuitRiskReceipt {
         Ok(receipt)
     }
 
-    fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
         let b = &self.body;
         let p = &b.projection;
         let prefixes = &b.fill_prefixes;
@@ -259,6 +259,15 @@ impl SeededCircuitRiskReceipt {
             return Err(StrategyRecoveryError::InvalidReceipt);
         }
         Ok(bytes)
+    }
+
+    pub(crate) fn context(&self) -> (&str, &CheckpointReceipt, &CoherentCheckpointReceipt, &str) {
+        (
+            &self.body.owner_fingerprint,
+            &self.body.predecessor,
+            &self.body.boundary,
+            &self.body.opening_mark_sha256,
+        )
     }
 
     pub fn sha256(&self) -> &str {
