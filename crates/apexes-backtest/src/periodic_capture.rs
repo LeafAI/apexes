@@ -125,6 +125,55 @@ impl PeriodicCapture {
     }
 }
 
+/// Opt-in diagnostic at the real completed stop boundary, after the
+/// supplemental source has quiesced and before ordinary publication.
+/// Implementations cannot replace the final envelope or capture bytes.
+#[async_trait::async_trait]
+pub trait FinalStopDiagnostic: Send {
+    async fn inspect(
+        &mut self,
+        attempts: &[PeriodicAttempt],
+        final_candidate: Result<PeriodicCandidate, PeriodicRefusal>,
+    );
+}
+
+/// Capture from the exact bytes that will be passed to the terminal
+/// publisher. Do not call the strategy checkpoint hook a second time.
+pub(crate) async fn inspect_final_candidate(
+    previous: &CheckpointReceipt,
+    cursor: StateCursor,
+    last_intent: u64,
+    envelope: &[u8],
+    observation_bytes: &[u8],
+    executor: &dyn OrderExecutor,
+    invalid: bool,
+) -> Result<PeriodicCandidate, PeriodicRefusal> {
+    if invalid {
+        return Err(PeriodicRefusal::InvalidBoundary);
+    }
+    if envelope.len().saturating_add(observation_bytes.len()) > MAX_RETAINED_BYTES {
+        return Err(PeriodicRefusal::Capacity);
+    }
+    let execution = executor
+        .inspect_periodic_candidate_prefix(previous, cursor, last_intent, envelope)
+        .await
+        .ok_or(PeriodicRefusal::ExecutionPrefixUnavailable)?;
+    if execution.last_intent != last_intent {
+        return Err(PeriodicRefusal::ExecutionPrefixUnavailable);
+    }
+    let candidate = PeriodicCandidate {
+        predecessor: previous.clone(),
+        cursor,
+        envelope: envelope.to_vec(),
+        observation_bytes: observation_bytes.to_vec(),
+        execution,
+    };
+    candidate
+        .commitment_sha256()
+        .map_err(|_| PeriodicRefusal::CaptureFailed)?;
+    Ok(candidate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

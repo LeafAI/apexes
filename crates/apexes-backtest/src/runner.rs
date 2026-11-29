@@ -401,6 +401,7 @@ pub async fn run_backtest(
         submission_journal.as_mut(),
         None,
         None,
+        None,
     )
     .await?;
     if fill_origins.len() != report.trades.len() {

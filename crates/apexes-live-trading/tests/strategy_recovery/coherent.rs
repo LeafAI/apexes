@@ -1696,20 +1696,38 @@ async fn working_order_refuses_coherent_publication_and_preserves_predecessor() 
     let reg = registry();
     let (manager, config, health) = fixture.manager(&reg).await;
     let (stop, receiver) = oneshot::channel();
+    let staging_dir =
+        std::env::temp_dir().join(format!("apexes-working-stop-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&staging_dir).unwrap();
+    let mut staging =
+        apexes_live_trading::final_stop_staging::FinalStopStaging::new(staging_dir.clone());
+    let mut periodic = apexes_backtest::periodic_capture::PeriodicCapture::new(1, 4).unwrap();
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        run_live_trading_with_checkpoint_on_stop(
+        apexes_live_trading::run_live_trading_with_final_stop_staging(
             config,
             &reg,
             execution_startup(selection.clone(), stop, true),
             manager,
             futures::stream::empty(),
             receiver,
+            &mut periodic,
+            &mut staging,
         ),
     )
     .await
     .unwrap();
     assert!(result.is_err());
+    assert!(matches!(
+        staging.outcome(),
+        Some(Err(
+            apexes_live_trading::final_stop_staging::FinalStopRefusal::Candidate(
+                apexes_backtest::periodic_capture::PeriodicRefusal::ExecutionPrefixUnavailable
+            )
+        ))
+    ));
+    assert!(staging.retained().is_empty());
+    std::fs::remove_dir_all(staging_dir).unwrap();
     assert!(health.is_engaged());
     let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
     let count: i64 = sqlx::query_scalar(
@@ -2034,13 +2052,23 @@ fn refuse_malformed_periodic_files(
 async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
     use apexes_backtest::observation_receipt::CapturedObservations;
     use apexes_backtest::periodic_capture::{PeriodicCapture, PeriodicRefusal};
-    for fail_commit in [false, true] {
+    use apexes_live_trading::final_stop_staging::{FinalStopRefusal, FinalStopStaging};
+    for (fail_commit, collision, terminal_only) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
         let fixture = Fixture::new().await;
         let selection = fixture.seed().await;
         let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
         if fail_commit {
-            sqlx::query("CREATE FUNCTION refuse_periodic_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected periodic commit failure'; END; $$")
-                .execute(&pool).await.unwrap();
+            let function = if terminal_only {
+                "CREATE FUNCTION refuse_periodic_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF to_regclass('pg_temp.apexes_rollback_batch_members') IS NULL THEN RAISE EXCEPTION 'injected periodic commit failure'; END IF; RETURN NEW; END; $$"
+            } else {
+                "CREATE FUNCTION refuse_periodic_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected periodic commit failure'; END; $$"
+            };
+            sqlx::query(function).execute(&pool).await.unwrap();
             sqlx::query("CREATE CONSTRAINT TRIGGER periodic_commit_failure AFTER INSERT ON strategy_checkpoint_boundary DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_periodic_commit()")
                 .execute(&pool).await.unwrap();
         }
@@ -2176,10 +2204,17 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
             }
             (sent, ids, journal_digests, market_tx)
         });
+        let staging_dir =
+            std::env::temp_dir().join(format!("apexes-actual-stop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&staging_dir).unwrap();
+        if collision {
+            std::fs::write(staging_dir.join("periodic-12.receipt"), b"untouched").unwrap();
+        }
+        let mut staging = FinalStopStaging::new(staging_dir.clone());
         let mut periodic = PeriodicCapture::new(1, 4).unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(25),
-            apexes_live_trading::run_live_trading_with_periodic_candidates_on_stop(
+            apexes_live_trading::run_live_trading_with_final_stop_staging(
                 config,
                 &reg,
                 startup,
@@ -2187,6 +2222,7 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
                 stream,
                 receiver,
                 &mut periodic,
+                &mut staging,
             ),
         )
         .await
@@ -2515,6 +2551,66 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
         );
         journal.rollback().await.unwrap();
         journal_pool.close().await;
+        let staged_final = if collision {
+            assert_eq!(staging.outcome(), Some(&Err(FinalStopRefusal::Persistence)));
+            assert!(staging.retained().is_empty());
+            assert_eq!(
+                std::fs::read(staging_dir.join("periodic-12.receipt")).unwrap(),
+                b"untouched"
+            );
+            None
+        } else {
+            assert_eq!(staging.retained().len(), 2);
+            let a = &staging.retained()[0];
+            let b = &staging.retained()[1];
+            assert_eq!(a.sha256, earlier_digest);
+            let a_receipt =
+                apexes_live_trading::periodic_candidate_receipt::PeriodicCandidateReceipt::read(
+                    &a.path, &a.sha256,
+                )
+                .unwrap();
+            let b_receipt =
+                apexes_live_trading::periodic_candidate_receipt::PeriodicCandidateReceipt::read(
+                    &b.path, &b.sha256,
+                )
+                .unwrap();
+            assert_eq!(b_receipt.candidate().envelope, later.envelope);
+            assert_eq!(b_receipt.candidate().execution, later.execution);
+            let actual = CapturedObservations::decode_durable(
+                &b_receipt.candidate().observation_bytes,
+                selection.receipt().cursor,
+                later.cursor,
+            )
+            .unwrap();
+            assert_eq!(actual.records, late.records);
+            assert_eq!(actual.ledger, late.ledger);
+            assert_eq!(actual.opening_risk, late.opening_risk);
+            assert_eq!(actual.registered_risk, late.registered_risk);
+            assert_eq!(actual.market_monitor, late.market_monitor);
+            assert_eq!(actual.equity_observations, late.equity_observations);
+            assert_eq!(actual.order_acceptances, late.order_acceptances);
+            assert_eq!(actual.risk_fill_observations, late.risk_fill_observations);
+            assert_eq!(actual.margin_ticks, late.margin_ticks);
+            let a = PeriodicCandidateReceiptSelection {
+                receipt: &a_receipt,
+                sha256: &a.sha256,
+            };
+            let b = PeriodicCandidateReceiptSelection {
+                receipt: &b_receipt,
+                sha256: &b.sha256,
+            };
+            let proposed =
+                apexes_live_trading::periodic_batch::inspect_periodic_batch(&[a], b).unwrap();
+            if fail_commit && !terminal_only {
+                assert!(matches!(
+                    staging.outcome(),
+                    Some(Err(FinalStopRefusal::Batch(_)))
+                ));
+            } else {
+                assert_eq!(staging.outcome(), Some(&Ok(proposed)));
+            }
+            Some(b_receipt)
+        };
         assert_eq!(fixture.claim_count().await, 1);
         if fail_commit {
             assert!(
@@ -2524,6 +2620,19 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
             assert_old_head(&fixture, &selection).await;
         } else {
             let (_, terminal, captured) = result.unwrap();
+            if let Some(staged) = &staged_final {
+                let c = staged.candidate();
+                assert_eq!(c.observation_bytes, captured.encode_durable().unwrap());
+                use sha2::{Digest, Sha256};
+                assert_eq!(
+                    terminal.capture_sha256,
+                    Some(format!("{:x}", Sha256::digest(&c.observation_bytes)))
+                );
+                assert_eq!(
+                    terminal.checkpoint.envelope_sha256,
+                    format!("{:x}", Sha256::digest(&c.envelope))
+                );
+            }
             assert_eq!(terminal.checkpoint.cursor, later.cursor);
             assert_eq!(terminal.run_scope, later.execution.run_scope);
             assert_eq!(terminal.last_intent, later.execution.last_intent);
@@ -2582,6 +2691,72 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
         )
         .unwrap();
         std::fs::remove_dir_all(receipt_dir).unwrap();
+        std::fs::remove_dir_all(staging_dir).unwrap();
+        fixture.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn final_stop_staging_refuses_missing_earlier_boundary_and_closed_sender() {
+    use apexes_live_trading::final_stop_staging::{FinalStopRefusal, FinalStopStaging};
+    for explicit in [true, false] {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let reg = registry();
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        let (stop, receiver) = oneshot::channel();
+        let driver = tokio::spawn(async move {
+            loop {
+                if !observed.lock().unwrap().is_empty() {
+                    if explicit {
+                        stop.send(()).unwrap();
+                    } else {
+                        drop(stop);
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let dir =
+            std::env::temp_dir().join(format!("apexes-refused-stop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut staging = FinalStopStaging::new(dir.clone());
+        let mut periodic = apexes_backtest::periodic_capture::PeriodicCapture::new(1, 1).unwrap();
+        let (_, terminal, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            apexes_live_trading::run_live_trading_with_final_stop_staging(
+                config,
+                &reg,
+                restore_startup(selection.clone(), probe),
+                manager,
+                futures::stream::empty(),
+                receiver,
+                &mut periodic,
+                &mut staging,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        driver.await.unwrap();
+        assert_eq!(terminal.checkpoint.cursor.ordinal, 11);
+        let refusal = if explicit {
+            FinalStopRefusal::MissingEarlierCandidate
+        } else {
+            FinalStopRefusal::NotExplicitStop
+        };
+        assert_eq!(staging.outcome(), Some(&Err(refusal)));
+        assert!(staging.retained().is_empty());
+        assert!(!health.is_engaged());
+        assert_eq!(fixture.claim_count().await, 1);
+        let mut store = fixture.store().await;
+        store.verify_coherent_boundary(&terminal).await.unwrap();
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
         fixture.cleanup().await;
     }
 }

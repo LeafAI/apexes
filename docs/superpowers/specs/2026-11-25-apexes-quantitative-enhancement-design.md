@@ -305,3 +305,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Atomic multi-boundary acknowledgement qualification](2026-11-29-apexes-multi-boundary-qualification-design.md) defines the bounded ordered detached receipt proposal and fresh final execution inspection, with an isolated PostgreSQL acknowledgement model; the actual production write path and repeatable recovery remain disabled.
 
 [Rollback-only multi-boundary staging qualification](2026-11-29-apexes-rollback-batch-staging-design.md) stages the exact selected chain against real OMS checkpoint locks and rows with mandatory rollback; no new persistent acknowledgement schema, commit path or recovery authority.
+
+[Managed final-stop rollback staging](2026-11-29-apexes-managed-final-stop-staging-design.md) qualifies the exact actual quiesced final capture and durable selected periodic chain before ordinary publication, keeping diagnostic outcome and acknowledged checkpoint separate.
