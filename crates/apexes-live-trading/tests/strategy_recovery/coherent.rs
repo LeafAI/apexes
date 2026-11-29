@@ -3898,7 +3898,8 @@ impl Strategy for ProgressionProbe {
             }
             self.stop.take().unwrap().send(()).unwrap();
         }
-        if matches!(event, MarketEvent::Trade(_)) && self.submitted < count {
+        if matches!(event, MarketEvent::Trade(t) if t.symbol == "BTCUSDT") && self.submitted < count
+        {
             assert_eq!(self.submitted, self.completed);
             let mut intent = callback_probe_intent(false);
             intent.quantity = self.buy_quantity;
@@ -4200,13 +4201,26 @@ fn registered_progression_checker(
 }
 
 async fn exercise_execution_progression(roundtrip: bool, successor: Option<SuccessorCoverage>) {
-    Box::pin(run_execution_progression(roundtrip, successor, None)).await;
+    Box::pin(run_execution_progression(roundtrip, successor, None, false)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_multi_asset_seeded_execution_qualifies_native_and_quote_fees() {
+    Box::pin(run_execution_progression(
+        true,
+        Some(SuccessorCoverage::BaseFee),
+        None,
+        true,
+    ))
+    .await;
 }
 
 async fn run_execution_progression(
     roundtrip: bool,
     successor: Option<SuccessorCoverage>,
     predecessor: Option<ExecutedPredecessor<'_>>,
+    seeded_multi: bool,
 ) {
     use apexes_backtest::observation_receipt::{
         CompletedObservation, ObservationClock, ObservationReceipt,
@@ -4314,12 +4328,41 @@ async fn run_execution_progression(
             RecoverySelection::new(OWNER_SHA256.into(), receipt, HashMap::new()).unwrap(),
             dec!(100000) + net,
         )
+    } else if seeded_multi {
+        let mut identity = identity();
+        identity.scope = "live:strategy-restore-owner:BNBUSDT,BTCUSDT".into();
+        let cursor = StateCursor {
+            ordinal: 10,
+            observed_at: Utc::now() - chrono::TimeDelta::seconds(10),
+        };
+        let envelope = capture(&Probe::new(42), identity.clone(), cursor).unwrap();
+        let receipt = fixture
+            .store()
+            .await
+            .publish_strategy_checkpoint(None, &identity, cursor, &envelope)
+            .await
+            .unwrap();
+        (
+            RecoverySelection::new(OWNER_SHA256.into(), receipt, HashMap::new()).unwrap(),
+            dec!(100000),
+        )
     } else {
         (fixture.seed().await, dec!(100000))
     };
-    let instruments = base_config().instruments;
+    let instruments = if seeded_multi {
+        multi_asset_instruments()
+    } else {
+        base_config().instruments
+    };
     let strategy = serde_json::json!({"RustNative":{"name":"fixture"}});
-    let tracked = vec![("BTC".into(), dec!(0)), ("USDT".into(), quote)];
+    let mut tracked = vec![("BTC".into(), dec!(0)), ("USDT".into(), quote)];
+    if seeded_multi {
+        tracked.insert(0, ("BNB".into(), dec!(1)));
+    }
+    let scope = instruments
+        .iter()
+        .map(|i| (i.venue, i.symbol.clone()))
+        .collect::<Vec<_>>();
     let mut source = CollectionSource {
         terminal: None,
         owner: OWNER_SHA256.into(),
@@ -4386,6 +4429,68 @@ async fn run_execution_progression(
         .await
         .unwrap();
     assert_eq!(fixture.claim_count().await, 0);
+    let dir = std::env::temp_dir().join(format!(
+        "apexes-nonzero-progression-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let seeded = if seeded_multi {
+        let cursor = previous.receipt().cursor;
+        let pre = |ordinal, observed_at, symbol: &str, price| CompletedObservation {
+            cursor: StateCursor {
+                ordinal,
+                observed_at,
+            },
+            event: MarketEvent::MarkPrice(apexes_core::MarkPriceUpdate {
+                symbol: symbol.into(),
+                venue: Venue::Binance,
+                mark_price: price,
+                timestamp: observed_at,
+            }),
+        };
+        let records = vec![
+            pre(
+                9,
+                cursor.observed_at - chrono::TimeDelta::seconds(10),
+                "BNBUSDT",
+                dec!(300),
+            ),
+            pre(10, cursor.observed_at, "BTCUSDT", dec!(100)),
+        ];
+        let history = live::OpeningObservationEvidence::new(
+            OWNER_SHA256.into(),
+            previous.receipt().clone(),
+            ObservationReceipt::build(
+                StateCursor {
+                    ordinal: 8,
+                    observed_at: cursor.observed_at - chrono::TimeDelta::seconds(400),
+                },
+                cursor,
+                ObservationClock::SourceAvailability,
+                &scope,
+                &records,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let marks = previous
+            .inspect_opening_mark_receipt(live::OpeningMarkEvidenceSelection {
+                opening: &opening_wallet,
+                opening_sha256: opening_wallet.sha256(),
+                tracked_balances: &tracked,
+                instruments: &instruments,
+                history: &history,
+                records: &records,
+            })
+            .unwrap();
+        assert_eq!(marks.equity(), dec!(100300));
+        history.write_new(&dir.join("seed-history.json")).unwrap();
+        marks.write_new(&dir.join("seed-marks.json")).unwrap();
+        assert!(marks.write_new(&dir.join("seed-marks.json")).is_err());
+        Some((records, marks))
+    } else {
+        None
+    };
     drop(store);
     let mut event = sample_events().pop().unwrap();
     let at = Utc::now();
@@ -4419,7 +4524,20 @@ async fn run_execution_progression(
         });
     }
     let (market_tx, market_rx) = futures::channel::mpsc::unbounded();
+    let mut initial_events = vec![];
+    if seeded_multi {
+        let mut bnb = event.clone();
+        let MarketEvent::Trade(t) = &mut bnb else {
+            unreachable!()
+        };
+        t.symbol = "BNBUSDT".into();
+        t.price = dec!(300);
+        t.timestamp = at - chrono::TimeDelta::microseconds(1);
+        market_tx.unbounded_send(bnb.clone()).unwrap();
+        initial_events.push(bnb);
+    }
     market_tx.unbounded_send(event.clone()).unwrap();
+    initial_events.push(event.clone());
     let registry = registry_with(
         gateway.clone(),
         Arc::new(ProgressionFeed(std::sync::Mutex::new(Some(market_rx)))),
@@ -4459,7 +4577,13 @@ async fn run_execution_progression(
     registry
         .register::<Arc<apexes_risk::CompositeRiskChecker>, ()>((), Arc::new(checker))
         .unwrap();
-    let (manager, mut config, health) = fixture.manager(&registry).await;
+    let (manager, mut config, health) = fixture
+        .manager_with_instruments(&registry, instruments.clone())
+        .await;
+    if seeded_multi {
+        config.initial_balances.insert("BNB".into(), dec!(1));
+        config.initial_prices.insert("BNBUSDT".into(), dec!(300));
+    }
     config.initial_balances.insert("BTC".into(), dec!(0));
     config.initial_balances.insert("USDT".into(), quote);
     config.market_condition_config = successor.is_none().then_some(market.clone());
@@ -4469,7 +4593,7 @@ async fn run_execution_progression(
     });
     let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
     let (updates, stream) = futures::channel::mpsc::unbounded();
-    let mut sent = vec![event.clone()];
+    let mut sent = initial_events;
     let driver = tokio::spawn(async move {
         let mut terminals = Vec::new();
         for ordinal in 1..=count {
@@ -4712,11 +4836,6 @@ async fn run_execution_progression(
         // Keep the market channel open through the final observation and stop.
         (terminals, sent, market_tx)
     });
-    let dir = std::env::temp_dir().join(format!(
-        "apexes-nonzero-progression-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir(&dir).unwrap();
     let op = dir.join("opening-risk.json");
     let cp = dir.join("closing-risk.json");
     let (os, or) = oneshot::channel();
@@ -4810,6 +4929,15 @@ async fn run_execution_progression(
             },
         ),
     ]));
+    if seeded_multi {
+        source.wallet.as_mut().unwrap().insert(
+            "BNB".into(),
+            SpotEvidenceBalance {
+                free: dec!(1),
+                locked: dec!(0),
+            },
+        );
+    }
     let selection =
         live::CoherentRecoverySelection::new(previous.clone(), boundary.clone()).unwrap();
     let mut store = fixture.store().await;
@@ -4833,7 +4961,11 @@ async fn run_execution_progression(
         owner_fingerprint: OWNER_SHA256.into(),
         boundary: boundary.clone(),
         captured_at: retained.wallet.window.finished_at,
-        symbols: vec!["BTCUSDT".into()],
+        symbols: if seeded_multi {
+            vec!["BNBUSDT".into(), "BTCUSDT".into()]
+        } else {
+            vec!["BTCUSDT".into()]
+        },
         positions: if rounded_open {
             vec![live::ClosingSpotPosition {
                 symbol: "BTCUSDT".into(),
@@ -4890,13 +5022,20 @@ async fn run_execution_progression(
         version: 1,
         boundary: boundary.clone(),
         owner_fingerprint: OWNER_SHA256.into(),
-        instruments: vec![live::EvidenceInstrumentScope {
-            venue: Venue::Binance,
-            symbol: "BTCUSDT".into(),
-            base: "BTC".into(),
-            quote: "USDT".into(),
-            role: live::EvidenceInstrumentRole::StrategyInventory,
-        }],
+        instruments: {
+            let mut scopes = instruments
+                .iter()
+                .map(|i| live::EvidenceInstrumentScope {
+                    venue: i.venue,
+                    symbol: i.symbol.clone(),
+                    base: i.base_currency.clone().unwrap(),
+                    quote: i.quote_currency.clone().unwrap(),
+                    role: live::EvidenceInstrumentRole::StrategyInventory,
+                })
+                .collect::<Vec<_>>();
+            scopes.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+            scopes
+        },
     };
     let records: Vec<_> = sent
         .into_iter()
@@ -4922,7 +5061,7 @@ async fn run_execution_progression(
         previous.receipt().cursor,
         expected_cursor,
         ObservationClock::SourceAvailability,
-        &[(Venue::Binance, "BTCUSDT".into())],
+        &scope,
         &records,
     )
     .unwrap();
@@ -4961,6 +5100,246 @@ async fn run_execution_progression(
             sha256: &cd,
         },
     };
+    if let Some((pre_records, seed_marks)) = seeded {
+        let history_path = dir.join("seed-history.json");
+        let mark_path = dir.join("seed-marks.json");
+        let history = live::OpeningObservationEvidence::read(&history_path).unwrap();
+        let sealed = live::OpeningMarkReceipt::read(&mark_path, seed_marks.sha256()).unwrap();
+        let seed = live::SeededFirstEquitySelection {
+            receipt: &sealed,
+            receipt_sha256: seed_marks.sha256(),
+            history: &history,
+            records: &pre_records,
+        };
+        let transition = Box::pin(selection.inspect_receipt_bound_transition(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &inputs,
+        ))
+        .await
+        .unwrap();
+        let projected = Box::pin(selection.inspect_seeded_execution_equity(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &inputs,
+            seed,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(projected.opening_mark_sha256, seed_marks.sha256());
+        assert_eq!(projected.transition_sha256, transition.sha256());
+        assert_eq!(projected.samples.len(), 5);
+        use apexes_backtest::observation_receipt::EquityBalanceInput;
+        let bnb_source = pre_records[0].cursor.observed_at;
+        for (i, sample) in projected.samples.iter().enumerate() {
+            assert_eq!(sample.cursor, records[i].cursor);
+            assert_eq!(
+                sample.equity,
+                [
+                    dec!(100300),
+                    dec!(100300),
+                    dec!(100309.9),
+                    dec!(100309.9),
+                    dec!(100309.79)
+                ][i]
+            );
+            assert_eq!(
+                sample.retained.valuation,
+                Some(
+                    [
+                        dec!(100001),
+                        dec!(100001),
+                        dec!(100010.9),
+                        dec!(100010.9),
+                        dec!(100010.79)
+                    ][i]
+                )
+            );
+            assert_eq!(sample.retained.applied_fills, [0, 0, 1, 1, 2][i]);
+            assert_eq!(
+                sample.retained,
+                captured.equity_observations.as_ref().unwrap()[i]
+            );
+            let mut expected = vec![EquityBalanceInput {
+                asset: "BNB".into(),
+                balance: dec!(1),
+                mark: Some(dec!(300)),
+            }];
+            if i == 2 || i == 3 {
+                expected.push(EquityBalanceInput {
+                    asset: "BTC".into(),
+                    balance: dec!(1),
+                    mark: Some(dec!(110)),
+                });
+            }
+            expected.push(EquityBalanceInput {
+                asset: "USDT".into(),
+                balance: [
+                    dec!(100000),
+                    dec!(100000),
+                    dec!(99899.9),
+                    dec!(99899.9),
+                    dec!(100009.79),
+                ][i],
+                mark: None,
+            });
+            assert_eq!(sample.inputs, expected);
+            let mut actual_inputs = expected.clone();
+            actual_inputs[0].mark = None;
+            assert_eq!(sample.retained.inputs, actual_inputs);
+            assert_eq!(
+                sample.retained.dispatched,
+                sample.retained.valuation.unwrap()
+            );
+            assert_eq!(sample.retained.observation, i + 1);
+            let mut mark_sources = vec![live::OpeningMarkSource {
+                asset: "BNB".into(),
+                venue: Venue::Binance,
+                symbol: "BNBUSDT".into(),
+                price: dec!(300),
+                source_at: bnb_source,
+            }];
+            if i == 2 || i == 3 {
+                mark_sources.push(live::OpeningMarkSource {
+                    asset: "BTC".into(),
+                    venue: Venue::Binance,
+                    symbol: "BTCUSDT".into(),
+                    price: dec!(110),
+                    source_at: records[2].cursor.observed_at,
+                });
+            }
+            assert_eq!(sample.marks, mark_sources);
+        }
+        assert_eq!(
+            captured
+                .fill_observation_prefixes
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|p| p.observations)
+                .collect::<Vec<_>>(),
+            vec![2, 4]
+        );
+        assert_eq!(
+            captured.ledger.as_ref().unwrap().balances,
+            vec![
+                ("BNB".into(), dec!(1)),
+                ("BTC".into(), dec!(0)),
+                ("USDT".into(), dec!(100009.79))
+            ]
+        );
+        assert!(
+            Box::pin(selection.inspect_seeded_equity_history(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                &inputs,
+                seed
+            ))
+            .await
+            .is_err()
+        );
+        assert!(
+            Box::pin(selection.inspect_seeded_execution_equity(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                &inputs,
+                live::SeededFirstEquitySelection {
+                    receipt_sha256: &"0".repeat(64),
+                    ..seed
+                }
+            ))
+            .await
+            .is_err()
+        );
+        let cold = Box::pin(selection.inspect_receipt_bound_risk_progression(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &inputs,
+            handoffs(),
+        ))
+        .await;
+        assert!(
+            matches!(
+                cold,
+                Err(live::CoherentInspectionError::Ledger(
+                    live::LedgerContinuityError::EquityMismatch
+                ))
+            ),
+            "{cold:?}"
+        );
+        let ledger = captured.ledger.as_ref().unwrap();
+        assert!(ledger.positions.iter().all(|p| p.quantity.is_zero()));
+        let attribution = ledger.fee_valuation.as_ref().unwrap();
+        let account = attribution
+            .accounts
+            .iter()
+            .find(|a| a.symbol == "BTCUSDT")
+            .unwrap();
+        assert_eq!(account.historical_fee, dec!(0.21));
+        assert_eq!(
+            account.fees,
+            vec![("BTC".into(), dec!(0.001)), ("USDT".into(), dec!(0.11))]
+        );
+        let decisions = attribution.decisions.as_ref().unwrap();
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].asset, "BTC");
+        assert_eq!(decisions[0].fee, dec!(0.001));
+        assert_eq!(decisions[0].value, Some(dec!(0.10)));
+        assert_eq!(
+            decisions[0].source,
+            apexes_backtest::fee_evidence::FeeDecisionSource::Base
+        );
+        assert_eq!(decisions[1].asset, "USDT");
+        assert_eq!(decisions[1].fee, dec!(0.11));
+        assert_eq!(decisions[1].value, Some(dec!(0.11)));
+        assert_eq!(
+            decisions[1].source,
+            apexes_backtest::fee_evidence::FeeDecisionSource::Quote
+        );
+        assert!(decisions.iter().all(|d| !d.external_fee));
+        let reopened = live::OpeningMarkReceipt::read(&mark_path, seed_marks.sha256()).unwrap();
+        assert_eq!(
+            projected,
+            Box::pin(selection.inspect_seeded_execution_equity(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                &inputs,
+                live::SeededFirstEquitySelection {
+                    receipt: &reopened,
+                    ..seed
+                }
+            ))
+            .await
+            .unwrap()
+        );
+        transition
+            .compare(
+                &Box::pin(selection.inspect_receipt_bound_transition(
+                    &mut store,
+                    &fixture.url,
+                    (Probe::new(0), Probe::new(0)),
+                    &inputs,
+                ))
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(fixture.claim_count().await, 1);
+        store
+            .verify_coherent_boundary(selection.receipt())
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        drop(store);
+        fixture.cleanup().await;
+        return;
+    }
     let witness = Box::pin(selection.inspect_receipt_bound_risk_progression(
         &mut store,
         &fixture.url,
@@ -5544,6 +5923,7 @@ async fn run_execution_progression(
                     terminals: &source.terminals,
                     reuse,
                 }),
+                false,
             ))
             .await;
         }
