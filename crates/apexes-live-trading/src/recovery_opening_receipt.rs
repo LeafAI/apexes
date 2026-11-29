@@ -152,7 +152,7 @@ impl OpeningCollectionReceipt {
         Ok(receipt)
     }
 
-    fn select(
+    pub(crate) fn select(
         &self,
         selection: &RecoverySelection,
         instruments: &[Instrument],

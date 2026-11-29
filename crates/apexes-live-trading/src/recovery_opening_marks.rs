@@ -1,0 +1,240 @@
+//! F04.05: sealed historical pre-event risk mark projection.
+//! No runnable mark map, risk checker, startup claim or restoration authority.
+use crate::{
+    CoherentInspectionError, OpeningCollectionReceipt, OpeningObservationEvidence,
+    RecoverySelection, StrategyRecoveryError,
+    recovery_collection_receipt::digest,
+    recovery_ledger_application::reconstruct_opening_marks,
+    strategy_recovery::{digest_valid, read_bounded_receipt_file, write_receipt_file},
+};
+use apexes_backtest::observation_receipt::{CompletedObservation, EquityBalanceInput};
+use apexes_core::{Instrument, Venue};
+use apexes_strategy::checkpoint::CheckpointReceipt;
+use chrono::{DateTime, TimeDelta, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+const MAX_BYTES: usize = 1024 * 1024;
+const DOMAIN: &[u8] = b"apexes-opening-risk-mark-receipt-v1:";
+
+/// Independently chosen opening collection and pre-start observations.
+/// The collection digest must be retained separately by the caller.
+#[derive(Clone, Copy)]
+pub struct OpeningMarkEvidenceSelection<'a> {
+    pub opening: &'a OpeningCollectionReceipt,
+    pub opening_sha256: &'a str,
+    pub tracked_balances: &'a [(String, Decimal)],
+    pub instruments: &'a [Instrument],
+    pub history: &'a OpeningObservationEvidence,
+    pub records: &'a [CompletedObservation],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpeningMarkSource {
+    pub asset: String,
+    pub venue: Venue,
+    pub symbol: String,
+    pub price: Decimal,
+    pub source_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Body {
+    version: u32,
+    predecessor: CheckpointReceipt,
+    owner_fingerprint: String,
+    opening_sha256: String,
+    instruments_sha256: String,
+    history_sha256: String,
+    allocation: Vec<(String, Decimal)>,
+    collected_at: DateTime<Utc>,
+    inputs: Vec<EquityBalanceInput>,
+    marks: Vec<OpeningMarkSource>,
+    equity: Decimal,
+}
+
+/// A digest-sealed counterfactual projection, not a live initialization token.
+/// Reopening verifies integrity only; requalification requires original inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpeningMarkReceipt {
+    body: Body,
+    sha256: String,
+}
+
+impl OpeningMarkReceipt {
+    fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
+        let b = &self.body;
+        if b.version != 1
+            || b.predecessor.cursor.ordinal == 0
+            || !digest_valid(&b.predecessor.envelope_sha256)
+            || !digest_valid(&b.owner_fingerprint)
+            || !digest_valid(&b.opening_sha256)
+            || !digest_valid(&b.instruments_sha256)
+            || !digest_valid(&b.history_sha256)
+            || b.collected_at < b.predecessor.cursor.observed_at
+            || b.allocation.len() > 128
+            || b.inputs.len() > 128
+            || b.marks.len() > 128
+            || !b.allocation.windows(2).all(|w| w[0].0 < w[1].0)
+            || !b.inputs.windows(2).all(|w| w[0].asset < w[1].asset)
+            || !b.marks.windows(2).all(|w| w[0].asset < w[1].asset)
+            || b.marks.iter().any(|m| {
+                m.venue != Venue::Binance
+                    || m.price <= Decimal::ZERO
+                    || m.source_at > b.predecessor.cursor.observed_at
+                    || b.collected_at - m.source_at > TimeDelta::minutes(5)
+            })
+            || !b
+                .allocation
+                .iter()
+                .filter(|(_, v)| !v.is_zero())
+                .map(|(a, v)| (a, *v))
+                .eq(b.inputs.iter().map(|r| (&r.asset, r.balance)))
+            || !b
+                .inputs
+                .iter()
+                .filter_map(|r| r.mark.map(|p| (&r.asset, p)))
+                .eq(b.marks.iter().map(|m| (&m.asset, m.price)))
+            || b.inputs.iter().any(|r| r.balance < Decimal::ZERO)
+            || b.inputs
+                .iter()
+                .try_fold(Decimal::ZERO, |sum, row| {
+                    crate::recovery_ledger::exact_add(
+                        sum,
+                        crate::recovery_ledger::exact_mul(
+                            row.balance,
+                            row.mark.unwrap_or(Decimal::ONE),
+                        )?,
+                    )
+                })
+                .ok()
+                != Some(b.equity)
+            || self.sha256 != digest(DOMAIN, b)?
+        {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        let bytes = serde_json::to_vec(self).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Ok(bytes)
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+    pub fn collected_at(&self) -> DateTime<Utc> {
+        self.body.collected_at
+    }
+    pub fn inputs(&self) -> &[EquityBalanceInput] {
+        &self.body.inputs
+    }
+    pub fn marks(&self) -> &[OpeningMarkSource] {
+        &self.body.marks
+    }
+    pub fn equity(&self) -> Decimal {
+        self.body.equity
+    }
+
+    pub fn write_new(&self, path: &Path) -> Result<(), StrategyRecoveryError> {
+        write_receipt_file(path, &self.encode()?)
+    }
+
+    pub fn read(path: &Path, selected_sha256: &str) -> Result<Self, StrategyRecoveryError> {
+        let bytes = read_bounded_receipt_file(path, MAX_BYTES)?;
+        let receipt: Self =
+            serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+        if receipt.sha256 != selected_sha256 || receipt.encode()? != bytes {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Ok(receipt)
+    }
+
+    /// Independently rerun all selected evidence checks; never trust the
+    /// serialized mark rows merely because the receipt is self-consistent.
+    pub fn requalify(
+        &self,
+        selection: &RecoverySelection,
+        evidence: OpeningMarkEvidenceSelection<'_>,
+        selected_sha256: &str,
+    ) -> Result<(), CoherentInspectionError> {
+        self.encode()?;
+        if self.sha256 != selected_sha256
+            || *self != selection.inspect_opening_mark_receipt(evidence)?
+        {
+            return Err(StrategyRecoveryError::InvalidReceipt.into());
+        }
+        Ok(())
+    }
+}
+
+impl RecoverySelection {
+    /// Seal a historical isolated projection at the independently selected
+    /// opening collection completion, not at the current wall clock.
+    /// Complete mark coverage must hold at checkpoint and collection time.
+    pub fn inspect_opening_mark_receipt(
+        &self,
+        evidence: OpeningMarkEvidenceSelection<'_>,
+    ) -> Result<OpeningMarkReceipt, CoherentInspectionError> {
+        let opening = evidence.opening.select(
+            self,
+            evidence.instruments,
+            evidence.tracked_balances,
+            evidence.opening_sha256,
+        )?;
+        let projection = reconstruct_opening_marks(
+            evidence.instruments,
+            &opening.opening,
+            &opening.allocation,
+            (evidence.history, evidence.records),
+        )?;
+        let (inputs, equity) = projection.inputs_at(opening.inspected_at)?;
+        let marks = projection
+            .mark_sources(&inputs)
+            .into_iter()
+            .map(|(asset, source_at)| {
+                let instrument = evidence
+                    .instruments
+                    .iter()
+                    .find(|i| i.base_currency.as_deref() == Some(asset.as_str()))
+                    .ok_or(crate::LedgerContinuityError::EquityMismatch)?;
+                let price = inputs
+                    .iter()
+                    .find(|r| r.asset == asset)
+                    .and_then(|r| r.mark)
+                    .ok_or(crate::LedgerContinuityError::EquityMismatch)?;
+                Ok(OpeningMarkSource {
+                    asset,
+                    venue: instrument.venue,
+                    symbol: instrument.symbol.clone(),
+                    price,
+                    source_at,
+                })
+            })
+            .collect::<Result<Vec<_>, crate::LedgerContinuityError>>()?;
+        let body = Body {
+            version: 1,
+            predecessor: self.receipt().clone(),
+            owner_fingerprint: self.owner_fingerprint().into(),
+            opening_sha256: evidence.opening_sha256.into(),
+            instruments_sha256: digest(
+                b"apexes-opening-mark-instruments-v1:",
+                &evidence.instruments,
+            )?,
+            history_sha256: digest(b"apexes-opening-mark-history-v1:", evidence.history)?,
+            allocation: opening.allocation.balances,
+            collected_at: opening.inspected_at,
+            inputs,
+            marks,
+            equity,
+        };
+        let sha256 = digest(DOMAIN, &body)?;
+        let receipt = OpeningMarkReceipt { body, sha256 };
+        receipt.encode()?;
+        Ok(receipt)
+    }
+}
