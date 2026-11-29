@@ -2427,6 +2427,13 @@ enum SuccessorCoverage {
     Limits,
     Registered,
     Executed,
+    FeeBearing,
+}
+
+impl SuccessorCoverage {
+    fn two_executed(self) -> bool {
+        matches!(self, Self::Executed | Self::FeeBearing)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2452,6 +2459,12 @@ struct ExecutedPredecessor<'a> {
 #[ignore = "requires isolated PostgreSQL"]
 async fn two_executed_flat_boundaries_qualify_disjoint_progression_successor() {
     exercise_execution_progression(true, Some(SuccessorCoverage::Executed)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn fee_bearing_flat_boundaries_qualify_net_progression_successor() {
+    exercise_execution_progression(true, Some(SuccessorCoverage::FeeBearing)).await;
 }
 
 // Only the registered limits are seeded by the test's independently known
@@ -2519,6 +2532,11 @@ async fn run_execution_progression(
     use apexes_live_trading as live;
     use apexes_oms::SpotEvidenceBalance;
     let fixture = Fixture::new().await;
+    let fee_bearing = successor == Some(SuccessorCoverage::FeeBearing);
+    let buy_fee = if fee_bearing { dec!(0.10) } else { dec!(0) };
+    let sell_fee = if fee_bearing { dec!(0.11) } else { dec!(0) };
+    let total_fee = buy_fee + sell_fee;
+    let net = dec!(10) - total_fee;
     let mut predecessor = predecessor;
     let (previous, quote) = if let Some(prior) = predecessor.as_mut() {
         let checkpoint = &prior.selection.receipt().checkpoint;
@@ -2537,7 +2555,7 @@ async fn run_execution_progression(
         assert_eq!(&receipt, checkpoint);
         (
             RecoverySelection::new(OWNER_SHA256.into(), receipt, HashMap::new()).unwrap(),
-            dec!(100010),
+            dec!(100000) + net,
         )
     } else {
         (fixture.seed().await, dec!(100000))
@@ -2566,6 +2584,25 @@ async fn run_execution_progression(
         calls: Default::default(),
     };
     let mut store = fixture.store().await;
+    if fee_bearing && predecessor.is_some() {
+        let gross_allocation = vec![("BTC".into(), dec!(0)), ("USDT".into(), dec!(100010))];
+        assert!(matches!(
+            previous
+                .collect_opening_spot_receipt(
+                    &mut store,
+                    &fixture.url,
+                    &source,
+                    &strategy,
+                    &instruments,
+                    &gross_allocation,
+                )
+                .await,
+            Err(live::OpeningCollectionError::Allocation(
+                live::LedgerContinuityError::Balance
+            ))
+        ));
+        assert_eq!(fixture.claim_count().await, 0);
+    }
     let opening_wallet = previous
         .collect_opening_spot_receipt(
             &mut store,
@@ -2588,6 +2625,9 @@ async fn run_execution_progression(
     trade.timestamp = at;
     let gateway = Arc::new(MockExecutionGateway::new());
     gateway.set_spot_free_quote(quote);
+    if fee_bearing {
+        gateway.set_spot_commission(dec!(0.001), None);
+    }
     let reuse = predecessor
         .as_ref()
         .map_or(ExecutionReuse::Disjoint, |p| p.reuse);
@@ -2619,7 +2659,7 @@ async fn run_execution_progression(
         } else {
             registered_progression_checker(
                 roundtrip,
-                if successor == Some(SuccessorCoverage::Executed) {
+                if successor.is_some_and(SuccessorCoverage::two_executed) {
                     4
                 } else {
                     2
@@ -2630,7 +2670,7 @@ async fn run_execution_progression(
     let pristine = make_checker().inspect_registered_state().unwrap();
     let checker = if let Some(prior) = predecessor.as_ref() {
         seed_executed_risk(
-            SuccessorCoverage::Executed,
+            successor.unwrap(),
             ExecutedSuccessorCase::Matching,
             prior.first_at,
         )
@@ -2671,17 +2711,17 @@ async fn run_execution_progression(
                 },
                 price: if ordinal == 1 { dec!(100) } else { dec!(110) },
                 quantity: dec!(1),
-                fee: dec!(0),
-                fee_currency: None,
+                fee: if ordinal == 1 { buy_fee } else { sell_fee },
+                fee_currency: fee_bearing.then(|| "USDT".into()),
                 filled_at: Utc::now(),
             };
             // Reflect the exchange-side settled wallet independently of
             // the local durable position; managed sell preflight checks both.
             gateway.set_spot_sell_inventory("BTC", if ordinal == 1 { dec!(1) } else { dec!(0) });
             gateway.set_spot_free_quote(if ordinal == 1 {
-                quote - dec!(100)
+                quote - dec!(100) - buy_fee
             } else {
-                quote + dec!(10)
+                quote + net
             });
             gateway.set_fills_for_order(id, vec![trade.clone()]);
             gateway.set_exchange_state(id, OrderStatus::Filled);
@@ -2807,9 +2847,9 @@ async fn run_execution_progression(
             "USDT".into(),
             SpotEvidenceBalance {
                 free: if roundtrip {
-                    quote + dec!(10)
+                    quote + net
                 } else {
-                    quote - dec!(100)
+                    quote - dec!(100) - buy_fee
                 },
                 locked: dec!(0),
             },
@@ -2862,8 +2902,8 @@ async fn run_execution_progression(
         rates: vec![],
         symbols: vec![live::ClosingFeeRevaluation {
             symbol: "BTCUSDT".into(),
-            fee_at_execution: dec!(0),
-            fee_at_mark: dec!(0),
+            fee_at_execution: total_fee,
+            fee_at_mark: total_fee,
             fee_revaluation: dec!(0),
         }],
     };
@@ -2992,7 +3032,12 @@ async fn run_execution_progression(
                 .iter()
                 .map(|s| s.valuation.unwrap())
                 .collect::<Vec<_>>(),
-            vec![quote, quote + dec!(10), quote + dec!(10), quote + dec!(10)]
+            vec![
+                quote,
+                quote + dec!(10) - buy_fee,
+                quote + dec!(10) - buy_fee,
+                quote + net
+            ]
         );
         assert_eq!(
             samples[1].inputs,
@@ -3004,7 +3049,7 @@ async fn run_execution_progression(
                 },
                 apexes_backtest::observation_receipt::EquityBalanceInput {
                     asset: "USDT".into(),
-                    balance: quote - dec!(100),
+                    balance: quote - dec!(100) - buy_fee,
                     mark: None
                 },
             ]
@@ -3012,9 +3057,30 @@ async fn run_execution_progression(
         let ledger = captured.ledger.as_ref().unwrap();
         assert!(ledger.positions.iter().all(|p| p.quantity.is_zero()));
         assert_eq!(ledger.realized_pnl, vec![("BTCUSDT".into(), dec!(10))]);
+        if fee_bearing {
+            use apexes_backtest::fee_evidence::FeeDecisionSource;
+            let attribution = ledger.fee_valuation.as_ref().unwrap();
+            let account = &attribution.accounts[0];
+            assert_eq!(account.gross_quantity, dec!(0));
+            assert_eq!(account.gross_realized, dec!(10));
+            assert_eq!(account.fees, vec![("USDT".into(), total_fee)]);
+            assert_eq!(account.historical_fee, total_fee);
+            assert_eq!(account.gross_realized - account.historical_fee, net);
+            assert_eq!(account.missing_execution_valuations, 0);
+            assert!(account.external_fees.is_empty());
+            let decisions = attribution.decisions.as_ref().unwrap();
+            assert_eq!(decisions.len(), 2);
+            for (decision, fee) in decisions.iter().zip([buy_fee, sell_fee]) {
+                assert_eq!(decision.asset, "USDT");
+                assert_eq!(decision.fee, fee);
+                assert_eq!(decision.value, Some(fee));
+                assert_eq!(decision.source, FeeDecisionSource::Quote);
+                assert!(!decision.external_fee);
+            }
+        }
         assert_eq!(
             ledger.balances,
-            vec![("BTC".into(), dec!(0)), ("USDT".into(), quote + dec!(10))]
+            vec![("BTC".into(), dec!(0)), ("USDT".into(), quote + net)]
         );
         assert_eq!(
             captured
@@ -3026,6 +3092,45 @@ async fn run_execution_progression(
                 .collect::<Vec<_>>(),
             vec![1, 3]
         );
+    }
+    if fee_bearing {
+        // Independently retained fee totals must match both actual fill
+        // attribution and the selected closing mark evidence.
+        let mut wrong_marks = marks.clone();
+        wrong_marks.symbols[0].fee_at_execution = dec!(0);
+        wrong_marks.symbols[0].fee_at_mark = dec!(0);
+        let wrong_inputs = live::ReceiptTransitionEvidence {
+            instruments: inputs.instruments,
+            collections: live::OpeningClosingEvidenceSelection {
+                opening: &opening_wallet,
+                opening_sha256: opening_wallet.sha256(),
+                tracked_balances: &tracked,
+                closing: &closing_wallet,
+                closing_sha256: closing_wallet.sha256(),
+            },
+            positions: &positions,
+            fees: &fees,
+            marks: &wrong_marks,
+            conversion: &conversion,
+            observations: &observations,
+            registered_risk: Some(&pristine),
+            market_monitor: pristine_local.as_ref(),
+            margin_tiers: None,
+        };
+        assert!(matches!(
+            Box::pin(selection.inspect_receipt_bound_risk_progression(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                &wrong_inputs,
+                handoffs(),
+            ))
+            .await,
+            Err(live::CoherentInspectionError::Ledger(
+                live::LedgerContinuityError::FeeMismatch
+            ))
+        ));
+        assert_eq!(fixture.claim_count().await, 1);
     }
     let path = dir.join("witness.json");
     witness.write_new(&path).unwrap();
@@ -3053,15 +3158,21 @@ async fn run_execution_progression(
             &reopened,
             handoffs(),
             &source.terminals,
+            quote + net,
             &dir,
         ))
         .await;
-    } else if successor == Some(SuccessorCoverage::Executed) {
-        for reuse in [
-            ExecutionReuse::Disjoint,
-            ExecutionReuse::Trade,
-            ExecutionReuse::Order,
-        ] {
+    } else if successor.is_some_and(SuccessorCoverage::two_executed) {
+        let cases = if fee_bearing {
+            vec![ExecutionReuse::Disjoint]
+        } else {
+            vec![
+                ExecutionReuse::Disjoint,
+                ExecutionReuse::Trade,
+                ExecutionReuse::Order,
+            ]
+        };
+        for reuse in cases {
             Box::pin(run_execution_progression(
                 true,
                 successor,
@@ -3131,6 +3242,7 @@ async fn qualify_two_executed_boundaries(
     progression: &apexes_live_trading::RiskProgressionWitness,
     handoffs: apexes_live_trading::RiskProgressionHandoffSelection<'_>,
     terminals: &[apexes_oms::TerminalOrderEvidence],
+    closing_equity: rust_decimal::Decimal,
     dir: &std::path::Path,
 ) {
     use apexes_live_trading as live;
@@ -3178,7 +3290,7 @@ async fn qualify_two_executed_boundaries(
     assert!(
         matches!(&closing.pre_trade[2], apexes_risk::RegisteredRiskState::MarketCondition(s)
         if s.symbols.len() == 1 && s.symbols[0].last_price == dec!(110)
-        && s.equity_volatility.as_ref().and_then(|e| e.last()) == Some(dec!(100020)))
+        && s.equity_volatility.as_ref().and_then(|e| e.last()) == Some(closing_equity))
     );
     assert_eq!(opening.pre_trade[1], closing.pre_trade[1]);
     assert_eq!(opening.pre_trade[3], closing.pre_trade[3]);
@@ -3348,7 +3460,9 @@ fn seed_executed_risk(
     let checker = match coverage {
         SuccessorCoverage::Limits => successor_limit_checker(),
         SuccessorCoverage::Registered => registered_progression_checker(true, 2),
-        SuccessorCoverage::Executed => registered_progression_checker(true, 4),
+        SuccessorCoverage::Executed | SuccessorCoverage::FeeBearing => {
+            registered_progression_checker(true, 4)
+        }
     };
     if case == ExecutedSuccessorCase::ResetRisk {
         return checker;
@@ -3371,7 +3485,17 @@ fn seed_executed_risk(
             trade.price = price;
             checker.on_market_event(&event).unwrap();
         }
-        for equity in [dec!(100000), dec!(100010), dec!(100010), dec!(100010)] {
+        let equity_history = if coverage == SuccessorCoverage::FeeBearing {
+            [
+                dec!(100000),
+                dec!(100009.90),
+                dec!(100009.90),
+                dec!(100009.79),
+            ]
+        } else {
+            [dec!(100000), dec!(100010), dec!(100010), dec!(100010)]
+        };
+        for equity in equity_history {
             checker.on_equity_update(equity).unwrap();
         }
     }
