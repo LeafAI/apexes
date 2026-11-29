@@ -51,7 +51,15 @@ pub(crate) fn compare_applied_ledger(
     allocation: &OpeningTrackedAssetEvidence,
     fills: &[Fill],
 ) -> Result<(), E> {
-    compare(capture, instruments, opening, allocation, fills, false)
+    compare(
+        capture,
+        instruments,
+        opening,
+        allocation,
+        fills,
+        false,
+        false,
+    )
 }
 
 /// Require actual equity observations and reconstruct their inputs from
@@ -63,7 +71,35 @@ pub(crate) fn compare_replayed_equity(
     allocation: &OpeningTrackedAssetEvidence,
     fills: &[Fill],
 ) -> Result<(), E> {
-    compare(capture, instruments, opening, allocation, fills, true)
+    compare(
+        capture,
+        instruments,
+        opening,
+        allocation,
+        fills,
+        true,
+        false,
+    )
+}
+
+/// Reconstruct each actual registered fill callback projection at its
+/// applied-fill prefix (a batch may expose its final ledger to every callback).
+pub(crate) fn compare_replayed_risk_fills(
+    capture: &CapturedObservations,
+    instruments: &[Instrument],
+    opening: &OpeningWalletEvidence,
+    allocation: &OpeningTrackedAssetEvidence,
+    fills: &[Fill],
+) -> Result<(), E> {
+    compare(
+        capture,
+        instruments,
+        opening,
+        allocation,
+        fills,
+        false,
+        true,
+    )
 }
 
 fn compare(
@@ -73,6 +109,7 @@ fn compare(
     allocation: &OpeningTrackedAssetEvidence,
     fills: &[Fill],
     qualify_equity: bool,
+    qualify_risk_fills: bool,
 ) -> Result<(), E> {
     let retained = capture.ledger.as_ref().ok_or(E::CapturedLedgerMismatch)?;
     let prefixes = capture
@@ -146,6 +183,29 @@ fn compare(
     {
         return Err(E::EquityMismatch);
     }
+    let callbacks = if qualify_risk_fills {
+        let callbacks = capture
+            .risk_fill_observations
+            .as_deref()
+            .ok_or(E::RiskFillMismatch)?;
+        capture
+            .qualify_risk_fills(callbacks)
+            .map_err(|_| E::RiskFillMismatch)?;
+        // Narrow complete coverage: every applied fill must have exactly
+        // one registered callback, in application order.
+        if callbacks.len() != prefixes.len()
+            || callbacks
+                .iter()
+                .zip(prefixes)
+                .any(|(c, p)| c.fill_id != p.fill_id)
+        {
+            return Err(E::RiskFillMismatch);
+        }
+        callbacks
+    } else {
+        &[]
+    };
+    let mut callback_index = 0;
     let mut ledger = PortfolioLedger::new(by_symbol.clone(), initial.into_iter().collect());
     let mut marks = HashMap::new();
     let mut consumed = 0;
@@ -169,6 +229,30 @@ fn compare(
                 .apply_fill(fill)
                 .map_err(|_| E::ApplicationMismatch)?;
             applied += 1;
+            while let Some(callback) = callbacks.get(callback_index)
+                && callback.applied_fills == applied
+            {
+                let mut positions = ledger
+                    .positions()
+                    .iter()
+                    .map(|(s, p)| (s.clone(), p.quantity))
+                    .collect::<Vec<_>>();
+                let mut balances = ledger
+                    .balances()
+                    .iter()
+                    .map(|(s, b)| (s.clone(), *b))
+                    .collect::<Vec<_>>();
+                positions.sort_by(|a, b| a.0.cmp(&b.0));
+                balances.sort_by(|a, b| a.0.cmp(&b.0));
+                if callback.observations != consumed
+                    || callback.positions != positions
+                    || callback.balances != balances
+                    || positions.iter().chain(&balances).any(|(_, v)| !bounded(*v))
+                {
+                    return Err(E::RiskFillMismatch);
+                }
+                callback_index += 1;
+            }
         }
         let through = sample.map_or(capture.records.len(), |s| s.observation);
         if through < consumed || through > capture.records.len() {
@@ -184,6 +268,9 @@ fn compare(
         if let Some(sample) = sample {
             compare_sample(sample, &ledger, &marks, quote.ok_or(E::EquityMismatch)?)?;
         }
+    }
+    if callback_index != callbacks.len() {
+        return Err(E::RiskFillMismatch);
     }
     if !journal.is_empty()
         || ledger

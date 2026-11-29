@@ -1202,6 +1202,110 @@ impl CoherentRecoverySelection {
         Ok(())
     }
 
+    /// Independently qualify the actual registered risk fill callbacks,
+    /// then compare exact circuit-breaker progression from the selected
+    /// opening risk handoff. No live checker or submission authority.
+    pub async fn inspect_independent_circuit_replay<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::TransitionEvidence<'_>,
+        opening_risk: crate::OpeningRiskReceiptSelection<'_>,
+    ) -> Result<(), CoherentInspectionError> {
+        self.inspect_independent_limit_replay(
+            store,
+            ems_postgres_url,
+            strategies,
+            evidence,
+            crate::OpeningRiskReceiptSelection {
+                receipt: opening_risk.receipt,
+                sha256: opening_risk.sha256,
+            },
+        )
+        .await?;
+        let opening = self
+            .inspect_opening_risk_receipt(
+                store,
+                ems_postgres_url,
+                opening_risk.receipt,
+                opening_risk.sha256,
+            )
+            .await?;
+        let journal = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::{
+            CapturedObservations, ObservationError::Mismatch,
+        };
+        let capture = CapturedObservations::decode_durable(
+            journal.capture.as_deref().ok_or(History(Mismatch))?,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(History)?;
+        if capture.opening_risk.as_ref() != Some(&opening) {
+            return Err(History(Mismatch).into());
+        }
+        let fills = journal
+            .fills
+            .into_iter()
+            .map(Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        crate::recovery_ledger_application::compare_replayed_risk_fills(
+            &capture,
+            evidence.instruments,
+            evidence.opening,
+            evidence.allocation,
+            &fills,
+        )?;
+        let by_id: std::collections::HashMap<_, _> = fills.iter().map(|f| (f.id, f)).collect();
+        let inputs = capture
+            .risk_fill_observations
+            .as_deref()
+            .ok_or(History(Mismatch))?
+            .iter()
+            .map(|c| {
+                let fill = by_id.get(&c.fill_id).ok_or(History(Mismatch))?;
+                let quantity = c
+                    .positions
+                    .iter()
+                    .find(|(s, _)| s == &fill.symbol)
+                    .map_or(rust_decimal::Decimal::ZERO, |(_, q)| *q);
+                let total_balance = c
+                    .balances
+                    .iter()
+                    .try_fold(rust_decimal::Decimal::ZERO, |total, (_, v)| {
+                        total.checked_add(*v)
+                    })
+                    .ok_or(History(Mismatch))?;
+                Ok::<_, crate::ObservationEvidenceError>(apexes_risk::CircuitFillInput {
+                    symbol: fill.symbol.clone(),
+                    quantity,
+                    total_balance,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        opening
+            .registered_risk
+            .as_ref()
+            .ok_or(History(Mismatch))?
+            .qualify_circuit_replay(
+                capture.registered_risk.as_ref().ok_or(History(Mismatch))?,
+                evidence.registered_risk.ok_or(History(Mismatch))?,
+                &inputs,
+            )
+            .map_err(|_| History(Mismatch))?;
+        Ok(())
+    }
+
     /// Compare independently retained conversion-only scope to the exact
     /// selected journal and capture. Never filters a recovery allowlist
     /// or establishes ownership, market provenance, or startup authority.

@@ -43,6 +43,8 @@ pub enum LedgerContinuityError {
         "retained equity sample differs from independently replayed local ledger inputs or is unqualified"
     )]
     EquityMismatch,
+    #[error("retained risk fill callback coverage or independently replayed inputs differ")]
+    RiskFillMismatch,
 }
 
 /// Independently retained closing position evidence. Only a read-only
@@ -564,7 +566,7 @@ mod tests {
             ledger::PortfolioLedger,
             observation_receipt::{
                 CapturedObservations, CompletedObservation, FillObservationPrefix,
-                ObservationClock, ObservationReceipt,
+                ObservationClock, ObservationReceipt, RiskFillObservation,
             },
         };
         use apexes_core::{MarketEvent, TradeEvent};
@@ -586,6 +588,7 @@ mod tests {
             allocation.balances.iter().cloned().collect(),
         );
         let mut prefixes = Vec::new();
+        let mut callbacks = Vec::new();
         for (i, fill) in fills.iter().enumerate() {
             let event = MarketEvent::Trade(TradeEvent {
                 symbol: fill.symbol.clone(),
@@ -606,6 +609,25 @@ mod tests {
             prefixes.push(FillObservationPrefix {
                 fill_id: fill.id,
                 observations: i + 1,
+            });
+            let mut positions = ledger
+                .positions()
+                .iter()
+                .map(|(s, p)| (s.clone(), p.quantity))
+                .collect::<Vec<_>>();
+            let mut balances = ledger
+                .balances()
+                .iter()
+                .map(|(s, b)| (s.clone(), *b))
+                .collect::<Vec<_>>();
+            positions.sort_by(|a, b| a.0.cmp(&b.0));
+            balances.sort_by(|a, b| a.0.cmp(&b.0));
+            callbacks.push(RiskFillObservation {
+                fill_id: fill.id,
+                observations: i + 1,
+                applied_fills: i + 1,
+                positions,
+                balances,
             });
         }
         let receipt = ObservationReceipt::build(
@@ -633,6 +655,7 @@ mod tests {
             opening_risk: None,
             closing_risk_captured_at: None,
             order_acceptances: None,
+            risk_fill_observations: None,
             equity_observations: None,
         };
         let compare = |capture: &apexes_backtest::observation_receipt::CapturedObservations| {
@@ -645,6 +668,41 @@ mod tests {
             )
         };
         compare(&capture).unwrap();
+        let replay = |capture: &CapturedObservations| {
+            crate::recovery_ledger_application::compare_replayed_risk_fills(
+                capture,
+                &instruments,
+                &opening,
+                &allocation,
+                &fills,
+            )
+        };
+        let mut qualified = capture.clone();
+        qualified.registered_risk = Some(
+            apexes_risk::CompositeRiskChecker::new()
+                .inspect_registered_state()
+                .unwrap(),
+        );
+        qualified.risk_fill_observations = Some(callbacks);
+        replay(&qualified).unwrap();
+        let mut changed = qualified.clone();
+        changed.risk_fill_observations.as_mut().unwrap()[0].balances[0].1 += dec!(1);
+        assert_eq!(
+            replay(&changed),
+            Err(LedgerContinuityError::RiskFillMismatch)
+        );
+        let mut changed = qualified.clone();
+        changed.risk_fill_observations.as_mut().unwrap().remove(0);
+        assert_eq!(
+            replay(&changed),
+            Err(LedgerContinuityError::RiskFillMismatch)
+        );
+        let mut changed = qualified;
+        changed.risk_fill_observations = None;
+        assert_eq!(
+            replay(&changed),
+            Err(LedgerContinuityError::RiskFillMismatch)
+        );
         let mut altered = capture.clone();
         altered.ledger.as_mut().unwrap().balances[0].1 += dec!(1);
         assert_eq!(
@@ -758,6 +816,7 @@ mod tests {
             opening_risk: None,
             closing_risk_captured_at: None,
             order_acceptances: None,
+            risk_fill_observations: None,
             equity_observations: Some(vec![
                 sample(1, 0, dec!(4), dec!(1000), dec!(100), dec!(1400)),
                 sample(2, 1, dec!(5), dec!(900), dec!(120), dec!(1500)),

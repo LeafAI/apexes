@@ -136,6 +136,11 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
     };
     let make_checker = || {
         let (margin_pre, margin_position) = apexes_risk::MarginMonitor::new(dec!(1.5)).split();
+        let (circuit_pre, circuit_in) = apexes_risk::CircuitBreaker::new(apexes_risk::RiskLimits {
+            min_account_equity: Some(dec!(99950)),
+            ..Default::default()
+        })
+        .split();
 
         apexes_risk::CompositeRiskChecker::new()
             .with_pre_trade_check(Box::new(apexes_risk::LimitChecker::new(
@@ -148,6 +153,8 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
             .with_pre_trade_check(Box::new(apexes_risk::SelfTradePreventer))
             .with_pre_trade_check(Box::new(margin_pre))
             .with_position_monitor(Box::new(margin_position))
+            .with_pre_trade_check(Box::new(circuit_pre))
+            .with_in_trade_monitor(Box::new(circuit_in))
     };
     let checker = Arc::new(make_checker());
     let candidate = make_checker();
@@ -444,9 +451,9 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
     let registered = captured.registered_risk.as_ref().unwrap();
     assert!(!registered.has_unsupported_slots());
     let aliases = registered.aliases.as_ref().unwrap();
-    assert_eq!(aliases.pre_trade, vec![None, None, None, Some(0)]);
+    assert_eq!(aliases.pre_trade, vec![None, None, None, Some(0), Some(1)]);
     assert_eq!(aliases.position, vec![Some(0)]);
-    assert!(aliases.in_trade.is_empty());
+    assert_eq!(aliases.in_trade, vec![Some(1)]);
     assert!(aliases.market_condition.is_empty());
 
     assert!(!captured.market_monitor_unqualified);
@@ -480,7 +487,11 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
         matches!(&registered.pre_trade[0], apexes_risk::RegisteredRiskState::Limits(s)
         if s.trade_count==1 && s.traded_volume==dec!(1) && s.limits==risk_limits)
     );
-    assert_eq!(registered.pre_trade.len(), 4);
+    assert_eq!(registered.pre_trade.len(), 5);
+    assert!(
+        matches!(&registered.pre_trade[4], apexes_risk::RegisteredRiskState::Circuit(c) if c.account_tripped)
+    );
+    assert_eq!(registered.in_trade[0], registered.pre_trade[4]);
     assert!(
         matches!(&registered.pre_trade[1], apexes_risk::RegisteredRiskState::SymbolVenueList(s)
         if s.symbols == apexes_risk::ListState::Whitelist(vec!["BTCUSDT".into()])
@@ -612,6 +623,8 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
     assert!(invalid_prefix.encode_durable().is_err());
     let mut legacy = captured.clone();
     legacy.fill_observation_prefixes = None;
+    assert!(legacy.encode_durable().is_err());
+    legacy.risk_fill_observations = None;
     let legacy_bytes = legacy.encode_durable().unwrap();
     assert_eq!(
         apexes_backtest::observation_receipt::CapturedObservations::decode_durable(
@@ -649,8 +662,8 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
             .unwrap(),
         captured
     );
-    let records = captured.records;
-    let history = captured.receipt;
+    let records = captured.records.clone();
+    let history = captured.receipt.clone();
     let retained = apexes_live_trading::ObservationBoundaryEvidence::new(
         OWNER_SHA256.into(),
         selection.receipt().clone(),
@@ -1194,6 +1207,30 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
             .await
             .is_err()
     );
+    let callbacks = captured.risk_fill_observations.as_ref().unwrap();
+    assert_eq!(callbacks.len(), 1);
+    assert_eq!(callbacks[0].fill_id, report.trades[0].id);
+    assert_eq!(callbacks[0].observations, 1);
+    assert_eq!(callbacks[0].applied_fills, 1);
+    assert_eq!(callbacks[0].positions, vec![("BTCUSDT".into(), dec!(1))]);
+    assert_eq!(callbacks[0].balances, expected_ledger_balances);
+    captured.qualify_risk_fills(callbacks).unwrap();
+    let mut wrong = callbacks.clone();
+    wrong[0].balances[0].1 += dec!(1);
+    assert!(captured.qualify_risk_fills(&wrong).is_err());
+    coherent
+        .inspect_independent_circuit_replay(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &transition,
+            apexes_live_trading::OpeningRiskReceiptSelection {
+                receipt: &opening_receipt,
+                sha256: &opening_digest,
+            },
+        )
+        .await
+        .unwrap();
     let witness = coherent
         .inspect_offline_transition(
             &mut store,
