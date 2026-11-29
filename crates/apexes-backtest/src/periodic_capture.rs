@@ -130,11 +130,13 @@ impl PeriodicCapture {
 /// Implementations cannot replace the final envelope or capture bytes.
 #[async_trait::async_trait]
 pub trait FinalStopDiagnostic: Send {
+    /// Return true only when the exact final bytes were acknowledged by
+    /// an alternate explicit terminal publisher. Errors forbid fallback.
     async fn inspect(
         &mut self,
         attempts: &[PeriodicAttempt],
         final_candidate: Result<PeriodicCandidate, PeriodicRefusal>,
-    );
+    ) -> Result<bool, apexes_core::ApexesError>;
 }
 
 /// Capture from the exact bytes that will be passed to the terminal

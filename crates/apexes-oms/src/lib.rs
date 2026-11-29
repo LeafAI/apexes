@@ -33,8 +33,8 @@ pub use kill_switch::{KillSwitch, SessionPhase};
 pub use manager::{CancelAllReport, FillDeliveryProgress, OrderManager, TerminalDeliveryProgress};
 pub use mock_gateway::MockExecutionGateway;
 pub use store::{
-    CheckpointStoreError, CoherentCheckpointReceipt, CoherentRecoverySnapshot, OrderStore,
-    RollbackBatchMember, SubmissionState, TerminalEvidence,
+    BatchCommitState, BatchPublicationError, CheckpointStoreError, CoherentCheckpointReceipt,
+    CoherentRecoverySnapshot, OrderStore, RollbackBatchMember, SubmissionState, TerminalEvidence,
 };
 
 pub mod identity_evidence;

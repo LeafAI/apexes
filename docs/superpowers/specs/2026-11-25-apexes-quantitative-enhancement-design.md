@@ -309,3 +309,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Managed final-stop rollback staging](2026-11-29-apexes-managed-final-stop-staging-design.md) qualifies the exact actual quiesced final capture and durable selected periodic chain before ordinary publication, keeping diagnostic outcome and acknowledged checkpoint separate.
 
 [Persistent batch acknowledgement schema and inspection](2026-11-29-apexes-persistent-batch-inspection-design.md) reserves the actual bounded batch/member schema, qualifies rollback-only staging and restart-safe exact independently selected inspection; production batch commit and repeatable startup remain disabled.
+
+[Explicit atomic batch publication and outcome inspection](2026-11-30-apexes-atomic-batch-publication-design.md) adds the controlled library-only one-shot commit and independently selected read-only outcome resolution; no default engine wiring, fallback or repeatable startup authority.
