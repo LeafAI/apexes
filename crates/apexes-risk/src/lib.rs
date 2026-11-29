@@ -51,4 +51,4 @@ pub use shared_inspection::SharedMonitorRef;
 mod offline_qualification;
 
 mod offline_restore;
-pub use offline_restore::{CircuitFillInput, RegisteredMarketSlot};
+pub use offline_restore::{CircuitFillInput, RegisteredCircuitSlot, RegisteredMarketSlot};

@@ -5406,6 +5406,109 @@ async fn run_execution_progression(
             execution: chosen,
             handoffs: handoffs(),
         };
+        let circuit = Box::pin(selection.inspect_seeded_circuit_risk(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            risk_evidence(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(circuit.execution_sha256, witness.sha256());
+        assert_eq!(circuit.transition_sha256, transition.sha256());
+        assert_eq!(circuit.opening_risk_sha256, od);
+        assert_eq!(circuit.closing_risk_sha256, cd);
+        assert_eq!(circuit.through, expected_cursor);
+        assert_eq!(circuit.callbacks.len(), 2);
+        let retained_callbacks = captured.risk_fill_observations.as_ref().unwrap();
+        for (i, c) in circuit.callbacks.iter().enumerate() {
+            assert_eq!(&c.retained, &retained_callbacks[i]);
+            assert_eq!(c.retained.applied_fills, i + 1);
+            assert_eq!(c.retained.observations, [2, 4][i]);
+            assert_eq!(c.cursor, records[[1, 3][i]].cursor);
+            assert_eq!(c.symbol, "BTCUSDT");
+            assert_eq!(c.quantity, [dec!(1), dec!(0)][i]);
+            assert_eq!(
+                c.actual_unpriced_balance,
+                [dec!(99901.9), dec!(100010.79)][i]
+            );
+            assert_eq!(c.seeded_equity, [dec!(100299.9), dec!(100309.79)][i]);
+            let mut expected = vec![EquityBalanceInput {
+                asset: "BNB".into(),
+                balance: dec!(1),
+                mark: Some(dec!(300)),
+            }];
+            let mut sources = vec![("BNB".into(), pre_records[0].cursor.observed_at)];
+            if i == 0 {
+                expected.push(EquityBalanceInput {
+                    asset: "BTC".into(),
+                    balance: dec!(1),
+                    mark: Some(dec!(100)),
+                });
+                sources.push(("BTC".into(), pre_records[1].cursor.observed_at));
+            }
+            expected.push(EquityBalanceInput {
+                asset: "USDT".into(),
+                balance: [dec!(99899.9), dec!(100009.79)][i],
+                mark: None,
+            });
+            assert_eq!(c.inputs, expected);
+            assert_eq!(c.mark_sources, sources);
+        }
+        // The buy callback predates the next BTC mark; it must not
+        // inherit the post-buy sample's 110 mark.
+        assert_ne!(
+            circuit.callbacks[0].seeded_equity,
+            projected.samples[2].equity
+        );
+        assert_eq!(circuit.projected.len(), 2);
+        assert_eq!(circuit.projected, circuit.actual_closing);
+        assert_eq!(
+            circuit.actual_closing,
+            captured
+                .registered_risk
+                .as_ref()
+                .unwrap()
+                .inspect_circuit_slots()
+                .unwrap()
+        );
+        assert_eq!(circuit.projected[0].alias, circuit.projected[1].alias);
+        assert_eq!(
+            (circuit.projected[0].pre_trade, circuit.projected[0].index),
+            (true, 1)
+        );
+        assert_eq!(
+            (circuit.projected[1].pre_trade, circuit.projected[1].index),
+            (false, 0)
+        );
+        assert!(!circuit.projected[0].state.account_tripped);
+        assert_eq!(
+            circuit,
+            Box::pin(selection.inspect_seeded_circuit_risk(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                risk_evidence(),
+            ))
+            .await
+            .unwrap()
+        );
+        assert!(
+            Box::pin(selection.inspect_seeded_circuit_risk(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                live::SeededMarketRiskEvidence {
+                    execution: live::SeededExecutionReceiptSelection {
+                        sha256: &"0".repeat(64),
+                        ..chosen
+                    },
+                    ..risk_evidence()
+                },
+            ))
+            .await
+            .is_err()
+        );
         let risk = Box::pin(selection.inspect_seeded_market_risk(
             &mut store,
             &fixture.url,

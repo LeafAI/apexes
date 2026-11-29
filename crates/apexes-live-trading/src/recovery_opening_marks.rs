@@ -302,7 +302,7 @@ pub struct SeededEquityHistory {
 }
 
 impl crate::CoherentRecoverySelection {
-    fn qualify_selected_seed(
+    pub(crate) fn qualify_selected_seed(
         &self,
         evidence: &crate::ReceiptTransitionEvidence<'_>,
         seed: SeededFirstEquitySelection<'_>,

@@ -725,7 +725,7 @@ pub(crate) fn project_no_order_equity(
 }
 
 mod seeded_execution;
-pub(crate) use seeded_execution::project_executed_equity;
+pub(crate) use seeded_execution::{project_executed_equity, project_execution};
 
 impl crate::CoherentRecoverySelection {
     /// Read-only counterfactual multi-asset opening valuation. Require a
