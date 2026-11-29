@@ -652,6 +652,14 @@ fn project_equity_sample(
         &mut projection.marks,
         Some(&mut projection.sources),
     )?;
+    project_retained_sample(projection, first, retained_first)
+}
+
+fn project_retained_sample(
+    projection: &OpeningMarkProjection,
+    first: &CompletedObservation,
+    retained_first: &EquityObservation,
+) -> Result<OpeningEquityPreview, crate::CoherentInspectionError> {
     let (first_inputs, first_equity) = projection.inputs_at(first.cursor.observed_at)?;
     // The actual first sample must at least use the same allocation;
     // mark/value differences are reported rather than declared qualified.
@@ -715,6 +723,9 @@ pub(crate) fn project_no_order_equity(
     }
     Ok(previews)
 }
+
+mod seeded_execution;
+pub(crate) use seeded_execution::project_executed_equity;
 
 impl crate::CoherentRecoverySelection {
     /// Read-only counterfactual multi-asset opening valuation. Require a

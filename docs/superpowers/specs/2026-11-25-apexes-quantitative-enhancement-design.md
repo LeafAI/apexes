@@ -245,3 +245,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Receipt-bound seeded no-order equity history](2026-11-29-apexes-seeded-equity-history-design.md) advances the independently requalified isolated opening projection for each retained no-order sample, rejects stale/reordered marks and unsupported execution prefixes, and preserves the actual cold samples separately. No runtime initialization or restoration authority is introduced.
 
 [Managed seeded mark histories](2026-11-29-apexes-managed-seeded-mark-history-design.md) qualify the public seeded history API with fresh BNB replacement and explicitly refuse later expiry and BTC source regression. Actual cold progression, startup gates and acknowledged claims remain unchanged.
+
+[Receipt-bound seeded execution equity](2026-11-29-apexes-seeded-execution-equity-design.md) reconstructs bounded native/quote-fee execution application prefixes against independently qualified sealed opening marks and the exact actual transition. Actual samples remain distinct; no startup authority or runnable state is issued.
