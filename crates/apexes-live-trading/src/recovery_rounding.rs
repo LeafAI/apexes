@@ -1,5 +1,5 @@
 //! F04.05: bounded independent decimal reference for base-fee inventory
-//! cycles ending flat. Cash-flow arithmetic remains exact.
+//! cycles at read-only boundaries. Cash-flow arithmetic remains exact.
 use crate::recovery_ledger::{LedgerContinuityError as E, exact_add, exact_mul};
 use rust_decimal::Decimal;
 
@@ -193,18 +193,30 @@ impl RoundedInventory {
         Ok(())
     }
 
-    pub(crate) fn qualify_flat(&self) -> Result<(), E> {
-        if !self.quantity.is_zero() {
+    /// Independently reconcile the retained rounded book value and
+    /// accumulated realized change against exact economic cash flows.
+    /// At any prefix, R - B - cash telescopes to signed local residuals.
+    /// This is an inspection check, not permission to restore inventory.
+    pub(crate) fn qualify_boundary(&self) -> Result<(), E> {
+        if self.quantity < Decimal::ZERO || self.entry <= Decimal::ZERO {
             return Err(E::Arithmetic);
         }
-        let realized = self.realized.ok_or(E::Arithmetic)?;
-        let residual = Wide::decimal(realized)
+        let book = Wide::product(self.quantity, self.entry)?;
+        let residual = Wide::decimal(self.realized.unwrap_or_default())
+            .sub(book)?
             .sub(Wide::decimal(self.economic))?
             .abs()?;
         if self.error_budget.sub(residual)?.n < 0 {
             return Err(E::Arithmetic);
         }
         Ok(())
+    }
+
+    pub(crate) fn qualify_flat(&self) -> Result<(), E> {
+        if !self.quantity.is_zero() || self.realized.is_none() {
+            return Err(E::Arithmetic);
+        }
+        self.qualify_boundary()
     }
 }
 
@@ -234,8 +246,12 @@ mod tests {
         let mut inventory = RoundedInventory::default();
         inventory.buy(dec!(0.999), dec!(100)).unwrap();
         assert!(inventory.error_budget.n > 0);
+        inventory.qualify_boundary().unwrap();
+        assert_eq!(inventory.realized, None);
         inventory.buy(dec!(0.999), dec!(102)).unwrap();
+        inventory.qualify_boundary().unwrap();
         inventory.sell(dec!(0.5), dec!(110), Decimal::ZERO).unwrap();
+        inventory.qualify_boundary().unwrap();
         assert_eq!(inventory.qualify_flat(), Err(E::Arithmetic));
         inventory
             .sell(dec!(1.498), dec!(90), Decimal::ZERO)
@@ -317,6 +333,34 @@ mod tests {
         inventory.qualify_flat().unwrap();
         inventory.realized = Some(realized + dec!(0.0001));
         assert_eq!(inventory.qualify_flat(), Err(E::Arithmetic));
+    }
+
+    #[test]
+    fn open_book_value_and_realized_reconcile_at_every_interleaved_prefix() {
+        let mut inventory = RoundedInventory::default();
+        inventory.buy(dec!(0.998998), dec!(100)).unwrap();
+        assert_eq!(inventory.realized, None);
+        inventory.qualify_boundary().unwrap();
+        inventory.sell(dec!(0.5), dec!(110), dec!(0.0005)).unwrap();
+        assert_eq!(inventory.quantity, dec!(0.498498));
+        assert_eq!(inventory.economic, dec!(-45));
+        inventory.qualify_boundary().unwrap();
+        let realized = inventory.realized;
+        inventory.buy(dec!(0.999), dec!(103)).unwrap();
+        assert_eq!(inventory.realized, realized);
+        assert_eq!(inventory.quantity, dec!(1.497498));
+        assert_eq!(inventory.economic, dec!(-148));
+        inventory.qualify_boundary().unwrap();
+        assert_eq!(inventory.qualify_flat(), Err(E::Arithmetic));
+        let entry = inventory.entry;
+        inventory.entry += dec!(0.0001);
+        assert_eq!(inventory.qualify_boundary(), Err(E::Arithmetic));
+        inventory.entry = entry;
+        inventory.realized = Some(realized.unwrap() + dec!(0.0001));
+        assert_eq!(inventory.qualify_boundary(), Err(E::Arithmetic));
+        inventory.realized = realized;
+        inventory.quantity += dec!(0.0001);
+        assert_eq!(inventory.qualify_boundary(), Err(E::Arithmetic));
     }
 
     #[test]
