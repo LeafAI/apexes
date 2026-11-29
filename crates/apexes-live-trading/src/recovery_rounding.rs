@@ -223,6 +223,37 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_reacquisition_preserves_prior_realized_and_residual_budget() {
+        let mut inventory = RoundedInventory::default();
+        inventory.buy(dec!(0.999), dec!(100)).unwrap();
+        let first_entry = inventory.entry;
+        inventory.sell(dec!(0.5), dec!(110)).unwrap();
+        let partial = inventory.realized.unwrap();
+        assert_eq!(partial, (dec!(110) - first_entry) * dec!(0.5));
+        assert_eq!(inventory.quantity, dec!(0.499));
+        let partial_budget = inventory.error_budget;
+        inventory.buy(dec!(0.999), dec!(103)).unwrap();
+        assert_eq!(inventory.quantity, dec!(1.498));
+        assert_eq!(inventory.realized, Some(partial));
+        assert_eq!(
+            inventory.entry,
+            (dec!(0.499) * first_entry + dec!(103)) / dec!(1.498)
+        );
+        assert!(inventory.error_budget.sub(partial_budget).unwrap().n >= 0);
+        assert_eq!(inventory.qualify_flat(), Err(E::Arithmetic));
+        inventory.sell(dec!(1.498), dec!(90)).unwrap();
+        assert_eq!(inventory.economic, dec!(-13.18));
+        assert_eq!(
+            inventory.realized,
+            Some(partial + (dec!(90) - inventory.entry) * dec!(1.498))
+        );
+        inventory.qualify_flat().unwrap();
+        assert!(inventory.error_budget.n > 0);
+        inventory.realized = Some(dec!(-13.17));
+        assert_eq!(inventory.qualify_flat(), Err(E::Arithmetic));
+    }
+
+    #[test]
     fn nearest_even_at_decimal_precision_and_bounded_failure() {
         assert_eq!(rounded_ratio(25, 10).unwrap(), dec!(2.5));
         let d = 2 * 10_i128.pow(28);
