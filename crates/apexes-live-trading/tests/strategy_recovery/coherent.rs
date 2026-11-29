@@ -4237,6 +4237,7 @@ async fn verify_remaining_seeded_risk<'a, 'b>(
     selection: &apexes_live_trading::CoherentRecoverySelection,
     store: &mut apexes_oms::OrderStore,
     url: &str,
+    dir: &std::path::Path,
     risk_evidence: &impl Fn() -> apexes_live_trading::SeededMarketRiskEvidence<'a>,
     selected: apexes_live_trading::RemainingSeededRiskSelection<'b>,
     captured: &apexes_backtest::observation_receipt::CapturedObservations,
@@ -4373,6 +4374,211 @@ async fn verify_remaining_seeded_risk<'a, 'b>(
         .await
         .is_err()
     );
+    Box::pin(verify_remaining_receipt(
+        selection,
+        store,
+        url,
+        dir,
+        risk_evidence,
+        selected,
+        &qualified,
+    ))
+    .await;
+}
+
+async fn verify_remaining_receipt<'a, 'b>(
+    selection: &apexes_live_trading::CoherentRecoverySelection,
+    store: &mut apexes_oms::OrderStore,
+    url: &str,
+    dir: &std::path::Path,
+    risk_evidence: &impl Fn() -> apexes_live_trading::SeededMarketRiskEvidence<'a>,
+    selected: apexes_live_trading::RemainingSeededRiskSelection<'b>,
+    qualified: &apexes_live_trading::RemainingSeededRiskQualification,
+) {
+    use apexes_live_trading as live;
+    use apexes_risk::RegisteredRiskState as R;
+    let instances = || {
+        (
+            (Probe::new(0), Probe::new(0)),
+            (Probe::new(0), Probe::new(0)),
+        )
+    };
+    let receipt = Box::pin(selection.inspect_remaining_seeded_risk_receipt(
+        store,
+        url,
+        instances(),
+        risk_evidence(),
+        selected,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(receipt.qualification(), qualified);
+    let path = dir.join("remaining-seeded-risk.json");
+    receipt.write_new(&path).unwrap();
+    assert!(receipt.write_new(&path).is_err());
+    assert!(live::RemainingSeededRiskReceipt::read(&path, &"0".repeat(64)).is_err());
+    let reopened = live::RemainingSeededRiskReceipt::read(&path, receipt.sha256()).unwrap();
+    assert_eq!(reopened, receipt);
+    let retained = live::RemainingSeededRiskReceiptSelection {
+        receipt: &reopened,
+        sha256: receipt.sha256(),
+    };
+    Box::pin(selection.requalify_remaining_seeded_risk_receipt(
+        store,
+        url,
+        instances(),
+        risk_evidence(),
+        selected,
+        retained,
+    ))
+    .await
+    .unwrap();
+    assert!(
+        Box::pin(selection.requalify_remaining_seeded_risk_receipt(
+            store,
+            url,
+            instances(),
+            risk_evidence(),
+            selected,
+            live::RemainingSeededRiskReceiptSelection {
+                sha256: &"0".repeat(64),
+                ..retained
+            },
+        ))
+        .await
+        .is_err()
+    );
+    let bytes = std::fs::read_to_string(&path).unwrap();
+    let body = bytes
+        .strip_prefix("{\"body\":")
+        .unwrap()
+        .rsplit_once(",\"sha256\":")
+        .unwrap()
+        .0;
+    let original = serde_json::to_string(qualified).unwrap();
+    let reseal = |changed: &live::RemainingSeededRiskQualification, name: &str| {
+        use sha2::{Digest, Sha256};
+        let changed_body = body.replace(
+            &format!("\"qualification\":{original}"),
+            &format!(
+                "\"qualification\":{}",
+                serde_json::to_string(changed).unwrap()
+            ),
+        );
+        assert_ne!(body, changed_body);
+        let mut hash = Sha256::new();
+        hash.update(b"apexes-remaining-seeded-risk-receipt-v1:");
+        hash.update(changed_body.as_bytes());
+        let digest = format!("{:x}", hash.finalize());
+        let path = dir.join(format!("{name}.json"));
+        std::fs::write(
+            &path,
+            format!("{{\"body\":{changed_body},\"sha256\":\"{digest}\"}}"),
+        )
+        .unwrap();
+        (path, digest)
+    };
+    let mut changed = qualified.clone();
+    changed.acceptances.pop();
+    let (path, digest) = reseal(&changed, "remaining-missing-acceptance");
+    assert!(live::RemainingSeededRiskReceipt::read(&path, &digest).is_err());
+    let mut changed = qualified.clone();
+    changed.acceptances[0].quantity += dec!(1);
+    let (path, digest) = reseal(&changed, "remaining-wrong-volume");
+    assert!(live::RemainingSeededRiskReceipt::read(&path, &digest).is_err());
+    let mut changed = qualified.clone();
+    changed.margin_ticks[0].applied_fills = 1;
+    let (path, digest) = reseal(&changed, "remaining-wrong-prefix");
+    assert!(live::RemainingSeededRiskReceipt::read(&path, &digest).is_err());
+    let mut changed = qualified.clone();
+    changed.margin_ticks[0].funding_boundary += chrono::TimeDelta::hours(8);
+    let (path, digest) = reseal(&changed, "remaining-wrong-funding");
+    assert!(live::RemainingSeededRiskReceipt::read(&path, &digest).is_err());
+    let mut changed = qualified.clone();
+    changed.actual_slots.pop();
+    let (path, digest) = reseal(&changed, "remaining-missing-slot");
+    assert!(live::RemainingSeededRiskReceipt::read(&path, &digest).is_err());
+    let mut changed = qualified.clone();
+    if let R::Margin(m) = &mut changed.actual_slots[1].opening {
+        m.warning_threshold += dec!(1);
+    } else {
+        panic!("expected margin");
+    }
+    changed.actual_slots[1].closing = changed.actual_slots[1].opening.clone();
+    let (path, digest) = reseal(&changed, "remaining-alias-conflict");
+    assert!(live::RemainingSeededRiskReceipt::read(&path, &digest).is_err());
+    // Structurally plausible but false actual order identity.
+    let mut changed = qualified.clone();
+    changed.acceptances[0].returned =
+        apexes_backtest::observation_receipt::AcceptedRiskOrder::Direct(apexes_core::OrderId(
+            uuid::Uuid::new_v4(),
+        ));
+    let (path, digest) = reseal(&changed, "remaining-false-acceptance");
+    assert!(live::RemainingSeededRiskReceipt::read(&path, receipt.sha256()).is_err());
+    let forged = live::RemainingSeededRiskReceipt::read(&path, &digest).unwrap();
+    assert!(
+        Box::pin(selection.requalify_remaining_seeded_risk_receipt(
+            store,
+            url,
+            instances(),
+            risk_evidence(),
+            selected,
+            live::RemainingSeededRiskReceiptSelection {
+                receipt: &forged,
+                sha256: &digest
+            },
+        ))
+        .await
+        .is_err()
+    );
+    // Consistent alias state with a different configuration still cannot qualify.
+    let mut changed = qualified.clone();
+    for s in &mut changed.actual_slots[1..] {
+        if let R::Margin(m) = &mut s.opening {
+            m.warning_threshold += dec!(1);
+        } else {
+            panic!("expected margin");
+        }
+        s.closing = s.opening.clone();
+    }
+    let (path, digest) = reseal(&changed, "remaining-false-configuration");
+    let forged = live::RemainingSeededRiskReceipt::read(&path, &digest).unwrap();
+    assert!(
+        Box::pin(selection.requalify_remaining_seeded_risk_receipt(
+            store,
+            url,
+            instances(),
+            risk_evidence(),
+            selected,
+            live::RemainingSeededRiskReceiptSelection {
+                receipt: &forged,
+                sha256: &digest
+            },
+        ))
+        .await
+        .is_err()
+    );
+    let path = dir.join("remaining-noncanonical.json");
+    std::fs::write(&path, format!("{bytes}\n")).unwrap();
+    assert!(live::RemainingSeededRiskReceipt::read(&path, receipt.sha256()).is_err());
+    let path = dir.join("remaining-oversized.json");
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(live::RemainingSeededRiskReceipt::read(&path, receipt.sha256()).is_err());
+    assert_eq!(
+        receipt,
+        Box::pin(selection.inspect_remaining_seeded_risk_receipt(
+            store,
+            url,
+            instances(),
+            risk_evidence(),
+            selected,
+        ))
+        .await
+        .unwrap()
+    );
 }
 
 // Keep the aggregate receipt assertions off the already large shared
@@ -4450,6 +4656,7 @@ async fn verify_combined_seeded_risk_receipt<'a>(
         selection,
         store,
         url,
+        dir,
         &risk_evidence,
         live::RemainingSeededRiskSelection {
             combined: selected,

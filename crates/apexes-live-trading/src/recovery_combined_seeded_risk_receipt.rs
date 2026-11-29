@@ -164,7 +164,7 @@ impl CombinedSeededRiskReceipt {
         Ok(receipt)
     }
 
-    fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
         let b = &self.body;
         b.market.encode()?;
         b.circuit.encode()?;
@@ -187,6 +187,12 @@ impl CombinedSeededRiskReceipt {
             return Err(StrategyRecoveryError::InvalidReceipt);
         }
         Ok(bytes)
+    }
+
+    pub(crate) fn fill_prefixes(
+        &self,
+    ) -> &[apexes_backtest::observation_receipt::FillObservationPrefix] {
+        self.body.circuit.fill_prefixes()
     }
 
     pub fn sha256(&self) -> &str {

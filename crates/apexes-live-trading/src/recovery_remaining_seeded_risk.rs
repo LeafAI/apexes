@@ -22,7 +22,8 @@ pub struct RemainingSeededRiskSelection<'a> {
 }
 
 /// Actual slot progression, not a hypothetical admission decision.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActualRemainingRiskSlot {
     pub registration: UnprojectedRiskSlot,
     pub opening: RegisteredRiskState,
@@ -32,7 +33,8 @@ pub struct ActualRemainingRiskSlot {
 /// Actual remaining slots and independently compared callback rows. The
 /// selected aggregate retains distinct actual and hypothetical market and
 /// circuit states; this result neither changes them nor qualifies cold equity.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemainingSeededRiskQualification {
     pub combined_sha256: String,
     pub execution_sha256: String,
