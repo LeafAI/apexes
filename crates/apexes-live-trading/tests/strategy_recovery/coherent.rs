@@ -2027,7 +2027,7 @@ async fn flat_boundary_with_checker(
     at: chrono::DateTime<Utc>,
     checker: Option<Arc<apexes_risk::CompositeRiskChecker>>,
 ) -> FlatTransitionFixture {
-    flat_boundary_with_quote(fixture, previous, at, checker, dec!(100000)).await
+    flat_boundary_with_quote(fixture, previous, at, checker, dec!(100000), dec!(0)).await
 }
 
 async fn flat_boundary_with_quote(
@@ -2036,6 +2036,7 @@ async fn flat_boundary_with_quote(
     at: chrono::DateTime<Utc>,
     checker: Option<Arc<apexes_risk::CompositeRiskChecker>>,
     quote: rust_decimal::Decimal,
+    base: rust_decimal::Decimal,
 ) -> FlatTransitionFixture {
     use apexes_backtest::observation_receipt::{
         CompletedObservation, ObservationClock, ObservationReceipt,
@@ -2061,7 +2062,7 @@ async fn flat_boundary_with_quote(
             .unwrap();
     }
     let (manager, mut config, _) = fixture.manager(&registry).await;
-    config.initial_balances.insert("BTC".into(), dec!(0));
+    config.initial_balances.insert("BTC".into(), base);
     config.initial_balances.insert("USDT".into(), quote);
     let instruments = config.instruments.clone();
     let candidate = Probe::new(0);
@@ -2169,7 +2170,7 @@ async fn flat_boundary_with_quote(
             (
                 "BTC".into(),
                 live::spot_recovery::SpotWalletBalance {
-                    free: dec!(0),
+                    free: base,
                     locked: dec!(0),
                 },
             ),
@@ -2314,6 +2315,7 @@ struct ProgressionProbe {
     accumulated: bool,
     interleaved: bool,
     native_sell: bool,
+    rounded_open: bool,
     buy_quantity: rust_decimal::Decimal,
     sell_quantity: rust_decimal::Decimal,
     submitted: u64,
@@ -2325,7 +2327,9 @@ struct ProgressionProbe {
 impl Strategy for ProgressionProbe {
     fn on_market_event(&mut self, event: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
         self.state.on_market_event(event, ctx);
-        let count = if self.native_sell {
+        let count = if self.rounded_open {
+            2
+        } else if self.native_sell {
             3
         } else if self.accumulated {
             4
@@ -2335,7 +2339,11 @@ impl Strategy for ProgressionProbe {
             1
         };
         if self.roundtrip && self.completed == count && matches!(event, MarketEvent::MarkPrice(_)) {
-            assert!(ctx.positions.values().all(|p| p.quantity.is_zero()));
+            if self.rounded_open {
+                assert_eq!(ctx.positions["BTCUSDT"].quantity, dec!(0.498498));
+            } else {
+                assert!(ctx.positions.values().all(|p| p.quantity.is_zero()));
+            }
             self.stop.take().unwrap().send(()).unwrap();
         }
         if matches!(event, MarketEvent::Trade(_)) && self.submitted < count {
@@ -2504,6 +2512,7 @@ enum SuccessorCoverage {
     Accumulated,
     Interleaved,
     NativeSell,
+    RoundedOpen,
 }
 
 impl SuccessorCoverage {
@@ -2582,6 +2591,12 @@ async fn native_sell_commission_qualifies_managed_rounded_successor() {
     exercise_execution_progression(true, Some(SuccessorCoverage::NativeSell)).await;
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_rounded_open_boundary_qualifies_inspection_but_refuses_successor() {
+    exercise_execution_progression(true, Some(SuccessorCoverage::RoundedOpen)).await;
+}
+
 // Only the registered limits are seeded by the test's independently known
 // historical acceptance callbacks. No live risk restore API is introduced.
 fn successor_limit_checker() -> apexes_risk::CompositeRiskChecker {
@@ -2647,7 +2662,8 @@ async fn run_execution_progression(
     use apexes_live_trading as live;
     use apexes_oms::SpotEvidenceBalance;
     let fixture = Fixture::new().await;
-    let native_sell = successor == Some(SuccessorCoverage::NativeSell);
+    let rounded_open = successor == Some(SuccessorCoverage::RoundedOpen);
+    let native_sell = rounded_open || successor == Some(SuccessorCoverage::NativeSell);
     let interleaved = successor == Some(SuccessorCoverage::Interleaved);
     let accumulated = interleaved || successor == Some(SuccessorCoverage::Accumulated);
     let repeating =
@@ -2681,7 +2697,9 @@ async fn run_execution_progression(
     } else {
         buy_fee
     };
-    let total_fee = if native_sell {
+    let total_fee = if rounded_open {
+        dec!(0.1552)
+    } else if native_sell {
         dec!(0.20002)
     } else if interleaved {
         dec!(0.39282)
@@ -2690,7 +2708,9 @@ async fn run_execution_progression(
     } else {
         buy_fee_value + sell_fee
     };
-    let marked_fee = if native_sell {
+    let marked_fee = if rounded_open {
+        dec!(0.16522)
+    } else if native_sell {
         dec!(0.18)
     } else if accumulated {
         dec!(0.36982)
@@ -2700,7 +2720,9 @@ async fn run_execution_progression(
         total_fee
     };
     let post_buy_gain = sell_quantity * dec!(110) - buy_cost - buy_quote_fee;
-    let net = if native_sell {
+    let net = if rounded_open {
+        dec!(-45)
+    } else if native_sell {
         dec!(-0.18)
     } else if interleaved {
         dec!(-13.36982)
@@ -2709,7 +2731,9 @@ async fn run_execution_progression(
     } else {
         post_buy_gain - sell_fee
     };
-    let count = if native_sell {
+    let count = if rounded_open {
+        2
+    } else if native_sell {
         3
     } else if accumulated {
         4
@@ -2856,7 +2880,9 @@ async fn run_execution_progression(
         } else {
             registered_progression_checker(
                 roundtrip,
-                if native_sell {
+                if rounded_open {
+                    2
+                } else if native_sell {
                     6
                 } else if accumulated {
                     8
@@ -3091,7 +3117,11 @@ async fn run_execution_progression(
                 // Only send a new observation after the actual strategy
                 // terminal callback (and hence applied fill callback).
                 let next_price = if native_sell {
-                    if ordinal == 1 { dec!(110) } else { dec!(90) }
+                    if ordinal == 1 || rounded_open {
+                        dec!(110)
+                    } else {
+                        dec!(90)
+                    }
                 } else if interleaved {
                     match ordinal {
                         1 => dec!(110),
@@ -3152,6 +3182,7 @@ async fn run_execution_progression(
                     accumulated,
                     interleaved,
                     native_sell,
+                    rounded_open,
                     buy_quantity,
                     sell_quantity,
                     submitted: 0,
@@ -3165,6 +3196,7 @@ async fn run_execution_progression(
                     accumulated,
                     interleaved,
                     native_sell,
+                    rounded_open,
                     buy_quantity,
                     sell_quantity,
                     submitted: 0,
@@ -3204,7 +3236,13 @@ async fn run_execution_progression(
         (
             "BTC".into(),
             SpotEvidenceBalance {
-                free: if roundtrip { dec!(0) } else { dec!(1) },
+                free: if rounded_open {
+                    dec!(0.498498)
+                } else if roundtrip {
+                    dec!(0)
+                } else {
+                    dec!(1)
+                },
                 locked: dec!(0),
             },
         ),
@@ -3244,7 +3282,13 @@ async fn run_execution_progression(
         boundary: boundary.clone(),
         captured_at: retained.wallet.window.finished_at,
         symbols: vec!["BTCUSDT".into()],
-        positions: if roundtrip {
+        positions: if rounded_open {
+            vec![live::ClosingSpotPosition {
+                symbol: "BTCUSDT".into(),
+                quantity: dec!(0.498498),
+                average_entry_price: dec!(100) / dec!(0.998998),
+            }]
+        } else if roundtrip {
             vec![]
         } else {
             vec![live::ClosingSpotPosition {
@@ -3393,7 +3437,9 @@ async fn run_execution_progression(
     );
     let risk = captured.registered_risk.as_ref().unwrap();
     let cumulative_count = count * if second_run { 2 } else { 1 };
-    let cumulative_volume = if native_sell {
+    let cumulative_volume = if rounded_open {
+        dec!(1.5)
+    } else if native_sell {
         dec!(1.998) * if second_run { dec!(2) } else { dec!(1) }
     } else if accumulated {
         dec!(3.998) * if second_run { dec!(2) } else { dec!(1) }
@@ -3413,7 +3459,84 @@ async fn run_execution_progression(
             matches!(&risk.pre_trade[2], apexes_risk::RegisteredRiskState::MarketCondition(s) if s.symbols.len()==1)
         );
     }
-    if native_sell {
+    if rounded_open {
+        let samples = captured.equity_observations.as_ref().unwrap();
+        assert_eq!(
+            samples.iter().map(|s| s.applied_fills).collect::<Vec<_>>(),
+            vec![0, 1, 1, 2]
+        );
+        assert_eq!(
+            samples
+                .iter()
+                .map(|s| s.valuation.unwrap())
+                .collect::<Vec<_>>(),
+            [
+                dec!(100000),
+                dec!(100009.88978),
+                dec!(100009.88978),
+                dec!(100009.83478)
+            ]
+        );
+        let ledger = captured.ledger.as_ref().unwrap();
+        assert_eq!(
+            ledger.balances,
+            vec![("BTC".into(), dec!(0.498498)), ("USDT".into(), dec!(99955))]
+        );
+        let basis = dec!(100) / dec!(0.998998);
+        let realized = (dec!(110) - basis) * dec!(0.5) - basis * dec!(0.0005);
+        assert_eq!(ledger.positions[0].quantity, dec!(0.498498));
+        assert_eq!(ledger.positions[0].average_entry_price, basis);
+        assert_eq!(ledger.realized_pnl, vec![("BTCUSDT".into(), realized)]);
+        let attribution = ledger.fee_valuation.as_ref().unwrap();
+        let account = &attribution.accounts[0];
+        assert_eq!(account.gross_quantity, dec!(0.5));
+        assert_eq!(account.entry, dec!(100));
+        assert_eq!(account.gross_realized, dec!(5));
+        assert_eq!(account.historical_fee, total_fee);
+        assert_eq!(account.fees, vec![("BTC".into(), dec!(0.001502))]);
+        assert_eq!(
+            account.gross_realized + account.gross_quantity * dec!(10) - marked_fee,
+            dec!(9.83478)
+        );
+        let decisions = attribution.decisions.as_ref().unwrap();
+        assert_eq!(decisions.len(), 2);
+        for (d, (fee, value)) in decisions
+            .iter()
+            .zip([(dec!(0.001002), dec!(0.1002)), (dec!(0.0005), dec!(0.055))])
+        {
+            assert_eq!(d.asset, "BTC");
+            assert_eq!(d.fee, fee);
+            assert_eq!(d.value, Some(value));
+            assert_eq!(
+                d.source,
+                apexes_backtest::fee_evidence::FeeDecisionSource::Base
+            );
+            assert!(!d.external_fee);
+        }
+        assert_eq!(
+            captured
+                .risk_fill_observations
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|f| f.positions.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                vec![("BTCUSDT".into(), dec!(0.998998))],
+                vec![("BTCUSDT".into(), dec!(0.498498))]
+            ]
+        );
+        assert_eq!(
+            captured
+                .fill_observation_prefixes
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|p| p.observations)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+    } else if native_sell {
         let samples = captured.equity_observations.as_ref().unwrap();
         assert_eq!(
             samples.iter().map(|s| s.applied_fills).collect::<Vec<_>>(),
@@ -3873,7 +3996,9 @@ async fn run_execution_progression(
             .await;
         }
     } else if let Some(coverage) = successor {
-        let cases = if coverage == SuccessorCoverage::Registered {
+        let cases = if coverage == SuccessorCoverage::RoundedOpen {
+            vec![ExecutedSuccessorCase::Matching]
+        } else if coverage == SuccessorCoverage::Registered {
             vec![
                 ExecutedSuccessorCase::Matching,
                 ExecutedSuccessorCase::ResetMarket,
@@ -4160,6 +4285,7 @@ fn seed_executed_risk(
         SuccessorCoverage::Limits => successor_limit_checker(),
         SuccessorCoverage::Registered => registered_progression_checker(true, 2),
         SuccessorCoverage::NativeSell => registered_progression_checker(true, 6),
+        SuccessorCoverage::RoundedOpen => registered_progression_checker(true, 2),
         SuccessorCoverage::Accumulated | SuccessorCoverage::Interleaved => {
             registered_progression_checker(true, 8)
         }
@@ -4169,6 +4295,32 @@ fn seed_executed_risk(
         | SuccessorCoverage::RepeatingBaseFee => registered_progression_checker(true, 4),
     };
     if case == ExecutedSuccessorCase::ResetRisk {
+        return checker;
+    }
+    if coverage == SuccessorCoverage::RoundedOpen {
+        for (side, quantity) in [(Side::Buy, dec!(1)), (Side::Sell, dec!(0.5))] {
+            let mut intent = callback_probe_intent(false);
+            intent.side = side;
+            intent.quantity = quantity;
+            checker.on_order_accepted(&intent, at);
+        }
+        let mut event = sample_events().pop().unwrap();
+        for price in [dec!(100), dec!(110)] {
+            let MarketEvent::Trade(trade) = &mut event else {
+                panic!("trade fixture");
+            };
+            trade.timestamp = at;
+            trade.price = price;
+            checker.on_market_event(&event).unwrap();
+        }
+        for equity in [
+            dec!(100000),
+            dec!(100009.88978),
+            dec!(100009.88978),
+            dec!(100009.83478),
+        ] {
+            checker.on_equity_update(equity).unwrap();
+        }
         return checker;
     }
     if coverage == SuccessorCoverage::NativeSell {
@@ -4398,12 +4550,20 @@ async fn qualify_executed_successor(
         .unwrap();
     assert_eq!(receipt, boundary.checkpoint);
     let previous = RecoverySelection::new(OWNER_SHA256.into(), receipt, HashMap::new()).unwrap();
-    let quote = if case == ExecutedSuccessorCase::AlteredAllocation {
+    let rounded_open = coverage == SuccessorCoverage::RoundedOpen;
+    let base = if rounded_open {
+        dec!(0.498498)
+    } else {
+        dec!(0)
+    };
+    let quote = if rounded_open {
+        dec!(99955)
+    } else if case == ExecutedSuccessorCase::AlteredAllocation {
         dec!(100009)
     } else {
         dec!(100010)
     };
-    let tracked = vec![("BTC".into(), dec!(0)), ("USDT".into(), quote)];
+    let tracked = vec![("BTC".into(), base), ("USDT".into(), quote)];
     let strategy = serde_json::json!({"RustNative":{"name":"fixture"}});
     let opening = previous
         .collect_opening_spot_receipt(
@@ -4441,6 +4601,7 @@ async fn qualify_executed_successor(
         Utc::now(),
         Some(checker),
         quote,
+        base,
     ))
     .await;
     let mut store = second.store().await;
@@ -4540,15 +4701,6 @@ async fn qualify_executed_successor(
         };
         assert_eq!(differing_slots, expected);
     }
-    let next_progression = Box::pin(next.selection.inspect_receipt_bound_risk_progression(
-        &mut store,
-        &second.url,
-        (Probe::new(0), Probe::new(0)),
-        &next_inputs,
-        handoffs(),
-    ))
-    .await
-    .unwrap();
     let prior_transition = Box::pin(prior.inspect_receipt_bound_transition(
         first_store,
         &first.url,
@@ -4562,6 +4714,77 @@ async fn qualify_executed_successor(
         &second.url,
         (Probe::new(0), Probe::new(0)),
         &next_inputs,
+    ))
+    .await
+    .unwrap();
+
+    if rounded_open {
+        // A cold comparison run owns no position, but retains the same
+        // nonzero wallet allocation. Its transition qualifies independently.
+        // Without a causal opening mark its risk progression must refuse.
+        assert!(matches!(
+            Box::pin(next.selection.inspect_receipt_bound_risk_progression(
+                &mut store,
+                &second.url,
+                (Probe::new(0), Probe::new(0)),
+                &next_inputs,
+                handoffs(),
+            ))
+            .await,
+            Err(live::CoherentInspectionError::Ledger(
+                live::LedgerContinuityError::EquityMismatch
+            ))
+        ));
+        let result = Box::pin(live::inspect_receipt_bound_successor(
+            live::ReceiptBoundSuccessorRun {
+                selection: prior,
+                store: first_store,
+                ems_postgres_url: &first.url,
+                strategies: (Probe::new(0), Probe::new(0)),
+                evidence: prior_inputs,
+                witness: &prior_transition,
+                witness_sha256: prior_transition.sha256(),
+            },
+            live::ReceiptBoundSuccessorRun {
+                selection: &next.selection,
+                store: &mut store,
+                ems_postgres_url: &second.url,
+                strategies: (Probe::new(0), Probe::new(0)),
+                evidence: &next_inputs,
+                witness: &next_transition,
+                witness_sha256: next_transition.sha256(),
+            },
+        ))
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(live::SuccessorInspectionError::Link(
+                    live::SuccessorContinuityError::Inventory
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(first.claim_count().await, 1);
+        assert_eq!(second.claim_count().await, 1);
+        first_store
+            .verify_coherent_boundary(boundary)
+            .await
+            .unwrap();
+        store
+            .verify_coherent_boundary(next.selection.receipt())
+            .await
+            .unwrap();
+        drop(store);
+        second.cleanup().await;
+        return;
+    }
+    let next_progression = Box::pin(next.selection.inspect_receipt_bound_risk_progression(
+        &mut store,
+        &second.url,
+        (Probe::new(0), Probe::new(0)),
+        &next_inputs,
+        handoffs(),
     ))
     .await
     .unwrap();
