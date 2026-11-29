@@ -71,7 +71,7 @@ impl PeriodicCandidateReceipt {
         &self.candidate
     }
 
-    fn encode(&self) -> Result<Vec<u8>> {
+    pub(super) fn encode(&self) -> Result<Vec<u8>> {
         use StrategyRecoveryError::InvalidReceipt;
         PeriodicCandidateSelection {
             candidate: &self.candidate,

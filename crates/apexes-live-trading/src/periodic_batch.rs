@@ -1,0 +1,153 @@
+//! F04.05 read-only multi-boundary acknowledgement proposal.
+//! No production publication or recovery authority.
+use crate::periodic_candidate_receipt::{
+    PeriodicCandidateReceiptSelection, compare_periodic_receipt_extension,
+    qualify_periodic_receipt_extension,
+};
+use apexes_backtest::periodic_commitment::PeriodicCommitmentError;
+use apexes_oms::OrderManager;
+use apexes_strategy::checkpoint::{CheckpointReceipt, verify_checkpoint};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+const MAX_PERIODIC: usize = 16;
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+const DOMAIN: &[u8] = b"apexes-periodic-batch-proposal-v1:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeriodicBatchError {
+    Capacity,
+    Evidence(PeriodicCommitmentError),
+}
+impl From<PeriodicCommitmentError> for PeriodicBatchError {
+    fn from(value: PeriodicCommitmentError) -> Self {
+        Self::Evidence(value)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PeriodicBatchMember {
+    pub checkpoint: CheckpointReceipt,
+    pub candidate_sha256: String,
+    pub attachment_sha256: String,
+    pub capture_sha256: String,
+    pub journal_sha256: String,
+    pub last_intent: u64,
+    pub fill_sequence: i64,
+    pub terminal_sequence: i64,
+    pub order_count: i64,
+    pub fill_count: i64,
+}
+
+/// Immutable proposal, not an acknowledged batch. The final member is
+/// the proposed head; earlier members cannot authorize startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PeriodicBatchProposal {
+    version: u32,
+    predecessor: CheckpointReceipt,
+    owner_sha256: String,
+    run_scope: uuid::Uuid,
+    members: Vec<PeriodicBatchMember>,
+    sha256: String,
+}
+impl PeriodicBatchProposal {
+    pub fn predecessor(&self) -> &CheckpointReceipt {
+        &self.predecessor
+    }
+    pub fn owner_sha256(&self) -> &str {
+        &self.owner_sha256
+    }
+    pub fn run_scope(&self) -> uuid::Uuid {
+        self.run_scope
+    }
+    pub fn members(&self) -> &[PeriodicBatchMember] {
+        &self.members
+    }
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+    pub fn proposed_head(&self) -> &CheckpointReceipt {
+        // Construction requires a periodic member and the terminal member.
+        &self.members[self.members.len() - 1].checkpoint
+    }
+}
+
+/// Compare every separately selected member, including the separately
+/// selected final candidate. This is structural, not a claim of quiescence.
+pub fn inspect_periodic_batch(
+    periodic: &[PeriodicCandidateReceiptSelection<'_>],
+    terminal: PeriodicCandidateReceiptSelection<'_>,
+) -> Result<PeriodicBatchProposal, PeriodicBatchError> {
+    if periodic.is_empty() || periodic.len() > MAX_PERIODIC {
+        return Err(PeriodicBatchError::Capacity);
+    }
+    let mut total = 0usize;
+    let mut members = Vec::with_capacity(periodic.len() + 1);
+    let mut previous = None;
+    for selected in periodic.iter().copied().chain(std::iter::once(terminal)) {
+        if selected.sha256 != selected.receipt.sha256() {
+            return Err(PeriodicCommitmentError::Digest.into());
+        }
+        let encoded = selected
+            .receipt
+            .encode()
+            .map_err(|_| PeriodicCommitmentError::Invalid)?;
+        total = total
+            .checked_add(encoded.len())
+            .filter(|n| *n <= MAX_BYTES)
+            .ok_or(PeriodicBatchError::Capacity)?;
+        if let Some(earlier) = previous {
+            compare_periodic_receipt_extension(earlier, selected)?;
+        }
+        let c = selected.receipt.candidate();
+        let checkpoint = verify_checkpoint(&c.envelope, &c.predecessor.identity, c.cursor)
+            .map_err(|_| PeriodicCommitmentError::Invalid)?;
+        members.push(PeriodicBatchMember {
+            checkpoint,
+            candidate_sha256: selected.sha256.to_owned(),
+            attachment_sha256: format!("{:x}", Sha256::digest(&encoded)),
+            capture_sha256: format!("{:x}", Sha256::digest(&c.observation_bytes)),
+            journal_sha256: c.execution.journal_sha256.clone(),
+            last_intent: c.execution.last_intent,
+            fill_sequence: c.execution.fill_sequence,
+            terminal_sequence: c.execution.terminal_sequence,
+            order_count: c.execution.order_count,
+            fill_count: c.execution.fill_count,
+        });
+        previous = Some(selected);
+    }
+    let first = periodic[0].receipt.candidate();
+    let mut hash = Sha256::new();
+    hash.update(DOMAIN);
+    hash.update(
+        serde_json::to_vec(&(
+            1u32,
+            &first.predecessor,
+            &first.execution.owner_sha256,
+            first.execution.run_scope,
+            &members,
+        ))
+        .map_err(|_| PeriodicCommitmentError::Invalid)?,
+    );
+    Ok(PeriodicBatchProposal {
+        version: 1,
+        predecessor: first.predecessor.clone(),
+        owner_sha256: first.execution.owner_sha256.clone(),
+        run_scope: first.execution.run_scope,
+        members,
+        sha256: format!("{:x}", hash.finalize()),
+    })
+}
+
+/// Fresh locked final-execution inspection after full structural comparison.
+/// No locks are retained on return; this result cannot authorize a write.
+pub async fn qualify_periodic_batch(
+    manager: &mut OrderManager,
+    periodic: &[PeriodicCandidateReceiptSelection<'_>],
+    terminal: PeriodicCandidateReceiptSelection<'_>,
+) -> Result<PeriodicBatchProposal, PeriodicBatchError> {
+    let proposal = inspect_periodic_batch(periodic, terminal)?;
+    let last = periodic.last().ok_or(PeriodicBatchError::Capacity)?;
+    qualify_periodic_receipt_extension(manager, *last, terminal).await?;
+    Ok(proposal)
+}
