@@ -3499,6 +3499,115 @@ async fn exercise_receipt_bound_successor(mode: RiskPairMode) {
                 .await
                 .is_err()
         );
+        macro_rules! progression_pair {
+            ($prior:expr, $prior_digest:expr, $next:expr, $next_digest:expr) => {
+                Box::pin(live::inspect_progression_bound_successor_receipt(
+                    live::ProgressionBoundSuccessorRun {
+                        run: live::ReceiptBoundSuccessorRun {
+                            selection: &a.selection,
+                            store: &mut first_store,
+                            ems_postgres_url: &first.url,
+                            strategies: (Probe::new(0), Probe::new(0)),
+                            evidence: &ae,
+                            witness: &aw,
+                            witness_sha256: aw.sha256(),
+                        },
+                        progression_strategies: (Probe::new(0), Probe::new(0)),
+                        progression: $prior,
+                        progression_sha256: $prior_digest,
+                        handoffs: handoffs(&a),
+                    },
+                    live::ProgressionBoundSuccessorRun {
+                        run: live::ReceiptBoundSuccessorRun {
+                            selection: &b.selection,
+                            store: &mut second_store,
+                            ems_postgres_url: &second.url,
+                            strategies: (Probe::new(0), Probe::new(0)),
+                            evidence: &be,
+                            witness: &bw,
+                            witness_sha256: bw.sha256(),
+                        },
+                        progression_strategies: (Probe::new(0), Probe::new(0)),
+                        progression: $next,
+                        progression_sha256: $next_digest,
+                        handoffs: handoffs(&b),
+                    },
+                ))
+                .await
+            };
+        }
+        let pair = progression_pair!(
+            &first_result,
+            first_result.sha256(),
+            &reopened,
+            second_result.sha256()
+        );
+        if mode == RiskPairMode::Retained {
+            let pair = pair.unwrap();
+            let pair_path = dir.join("progression-successor.json");
+            pair.write_new(&pair_path).unwrap();
+            assert!(pair.write_new(&pair_path).is_err());
+            let retained =
+                live::ProgressionBoundSuccessorReceipt::read(&pair_path, pair.sha256()).unwrap();
+            assert!(
+                live::ProgressionBoundSuccessorReceipt::read(&pair_path, first_result.sha256())
+                    .is_err()
+            );
+            assert!(
+                live::DualRiskHandoffSuccessorReceipt::read(&pair_path, pair.sha256()).is_err()
+            );
+            retained
+                .compare(
+                    &progression_pair!(
+                        &first_result,
+                        first_result.sha256(),
+                        &reopened,
+                        second_result.sha256()
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            assert!(
+                progression_pair!(
+                    &first_result,
+                    &"0".repeat(64),
+                    &reopened,
+                    second_result.sha256()
+                )
+                .is_err()
+            );
+            assert!(
+                progression_pair!(
+                    &reopened,
+                    second_result.sha256(),
+                    &first_result,
+                    first_result.sha256()
+                )
+                .is_err()
+            );
+            assert!(
+                progression_pair!(
+                    &first_result,
+                    first_result.sha256(),
+                    &first_result,
+                    first_result.sha256()
+                )
+                .is_err()
+            );
+            let mut tampered: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&pair_path).unwrap()).unwrap();
+            tampered["body"]["prior_progression_sha256"] = serde_json::json!("0".repeat(64));
+            let changed = dir.join("changed-successor.json");
+            std::fs::write(&changed, serde_json::to_vec(&tampered).unwrap()).unwrap();
+            assert!(live::ProgressionBoundSuccessorReceipt::read(&changed, pair.sha256()).is_err());
+        } else {
+            assert!(matches!(
+                pair,
+                Err(live::SuccessorInspectionError::Link(
+                    live::SuccessorContinuityError::RiskState
+                ))
+            ));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
     if mode != RiskPairMode::Absent {

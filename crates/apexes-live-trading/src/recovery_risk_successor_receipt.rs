@@ -405,6 +405,164 @@ pub async fn inspect_dual_risk_handoff_successor_receipt<S: Strategy, T: Strateg
     Ok(receipt)
 }
 
+/// A complete independently selected historical run, including fresh
+/// isolated strategy candidates for the progression requalification.
+/// The original successor inspection consumes its own candidate pair.
+pub struct ProgressionBoundSuccessorRun<'a, S> {
+    pub run: ReceiptBoundSuccessorRun<'a, S>,
+    pub progression_strategies: (S, S),
+    pub progression: &'a crate::RiskProgressionWitness,
+    pub progression_sha256: &'a str,
+    pub handoffs: crate::RiskProgressionHandoffSelection<'a>,
+}
+
+const PROGRESSION_SUCCESSOR_DOMAIN: &[u8] = b"apexes-progression-bound-successor-v1:";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProgressionSuccessorBody {
+    version: u32,
+    qualification: DualRiskHandoffSuccessorReceipt,
+    prior_progression_sha256: String,
+    next_progression_sha256: String,
+}
+
+/// Durable historical result binding the exact per-run progression
+/// witnesses to the dual-handoff successor. No startup authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressionBoundSuccessorReceipt {
+    body: ProgressionSuccessorBody,
+    sha256: String,
+}
+
+impl ProgressionBoundSuccessorReceipt {
+    fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
+        let b = &self.body;
+        b.qualification.encode()?;
+        if b.version != 1
+            || !digest_valid(&b.prior_progression_sha256)
+            || !digest_valid(&b.next_progression_sha256)
+            || b.prior_progression_sha256 == b.next_progression_sha256
+            || self.sha256 != digest(PROGRESSION_SUCCESSOR_DOMAIN, b)?
+        {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        let bytes = serde_json::to_vec(self).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+        if bytes.len() > MAX_RECEIPT_FILE_BYTES {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Ok(bytes)
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub fn write_new(&self, path: &Path) -> Result<(), StrategyRecoveryError> {
+        write_receipt_file(path, &self.encode()?)
+    }
+
+    pub fn read(
+        path: &Path,
+        independently_selected_sha256: &str,
+    ) -> Result<Self, StrategyRecoveryError> {
+        let bytes = read_receipt_file(path)?;
+        let receipt: Self =
+            serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+        if receipt.sha256 != independently_selected_sha256 || receipt.encode()? != bytes {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Ok(receipt)
+    }
+
+    pub fn compare(&self, qualified: &Self) -> Result<(), StrategyRecoveryError> {
+        self.encode()?;
+        qualified.encode()?;
+        if self != qualified {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Ok(())
+    }
+}
+
+async fn qualify_progression_run<'a, S: Strategy>(
+    selected: ProgressionBoundSuccessorRun<'a, S>,
+) -> Result<
+    (
+        ReceiptBoundSuccessorRun<'a, S>,
+        crate::RiskProgressionHandoffSelection<'a>,
+    ),
+    SuccessorInspectionError,
+> {
+    let ProgressionBoundSuccessorRun {
+        run,
+        progression_strategies,
+        progression,
+        progression_sha256,
+        handoffs,
+    } = selected;
+    if progression.sha256() != progression_sha256 || run.witness.sha256() != run.witness_sha256 {
+        return Err(StrategyRecoveryError::InvalidReceipt.into());
+    }
+    // Do not allow a progression from a different transition or evidence set.
+    progression.transition().compare(run.witness)?;
+    let fresh = Box::pin(run.selection.inspect_receipt_bound_risk_progression(
+        run.store,
+        run.ems_postgres_url,
+        progression_strategies,
+        run.evidence,
+        crate::RiskProgressionHandoffSelection {
+            opening: OpeningRiskReceiptSelection {
+                receipt: handoffs.opening.receipt,
+                sha256: handoffs.opening.sha256,
+            },
+            closing: ClosingRiskReceiptSelection {
+                receipt: handoffs.closing.receipt,
+                sha256: handoffs.closing.sha256,
+            },
+        },
+    ))
+    .await?;
+    progression.compare(&fresh)?;
+    Ok((run, handoffs))
+}
+
+/// Independently requalify both complete risk progressions before
+/// enforcing the existing exact successor and dual-handoff continuity.
+/// Never infer continuity from two individually valid witnesses.
+pub async fn inspect_progression_bound_successor_receipt<S: Strategy, T: Strategy>(
+    prior: ProgressionBoundSuccessorRun<'_, S>,
+    next: ProgressionBoundSuccessorRun<'_, T>,
+) -> Result<ProgressionBoundSuccessorReceipt, SuccessorInspectionError> {
+    let prior_progression_sha256 = prior.progression_sha256.to_owned();
+    let next_progression_sha256 = next.progression_sha256.to_owned();
+    if prior_progression_sha256 == next_progression_sha256 {
+        return Err(StrategyRecoveryError::InvalidReceipt.into());
+    }
+    let (prior, prior_handoffs) = Box::pin(qualify_progression_run(prior)).await?;
+    let (next, next_handoffs) = Box::pin(qualify_progression_run(next)).await?;
+    let qualification = Box::pin(inspect_dual_risk_handoff_successor_receipt(
+        prior,
+        next,
+        DualRiskHandoffSelection {
+            prior_closing: prior_handoffs.closing,
+            next_opening: next_handoffs.opening,
+        },
+    ))
+    .await?;
+    let body = ProgressionSuccessorBody {
+        version: 1,
+        qualification,
+        prior_progression_sha256,
+        next_progression_sha256,
+    };
+    let sha256 = digest(PROGRESSION_SUCCESSOR_DOMAIN, &body)?;
+    let receipt = ProgressionBoundSuccessorReceipt { body, sha256 };
+    receipt.encode()?;
+    Ok(receipt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

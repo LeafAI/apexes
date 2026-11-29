@@ -113,9 +113,10 @@ pub use recovery_opening_receipt::{OpeningClosingEvidenceSelection, OpeningColle
 mod recovery_risk_successor_receipt;
 pub use recovery_risk_successor_receipt::{
     ClosingRiskReceiptSelection, DualRiskHandoffSelection, DualRiskHandoffSuccessorReceipt,
-    OpeningRiskReceiptSelection, RiskBoundSuccessorReceipt, RiskHandoffSuccessorReceipt,
-    inspect_dual_risk_handoff_successor_receipt, inspect_risk_bound_successor_receipt,
-    inspect_risk_handoff_successor_receipt,
+    OpeningRiskReceiptSelection, ProgressionBoundSuccessorReceipt, ProgressionBoundSuccessorRun,
+    RiskBoundSuccessorReceipt, RiskHandoffSuccessorReceipt,
+    inspect_dual_risk_handoff_successor_receipt, inspect_progression_bound_successor_receipt,
+    inspect_risk_bound_successor_receipt, inspect_risk_handoff_successor_receipt,
 };
 
 mod recovery_opening_risk_receipt;
