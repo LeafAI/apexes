@@ -239,3 +239,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Managed multi-asset opening equity preview](2026-11-29-apexes-managed-multi-asset-preview-design.md) independently requalifies the public preview on a managed no-order boundary, with exact wallet equity and explicit cold risk progression refusal; existing startup readiness and authority gates remain unchanged.
 
 [Sealed pre-event opening mark receipts](2026-11-29-apexes-sealed-opening-marks-design.md) bind independently selected opening collection and mark history to exact isolated opening equity, retain source provenance and requalify against original evidence. No runtime initialization or admission authority is introduced.
+
+[Receipt-bound seeded first equity](2026-11-29-apexes-seeded-first-equity-design.md) independently reconstructs the sealed opening projection and consumes only the actual retained first observation in isolation. The output binds selected receipt and actual transition digests, exact first inputs and mark provenance; actual cold progression and startup authority remain unchanged.

@@ -606,6 +606,17 @@ pub(crate) fn preview_opening_equity(
     first: &CompletedObservation,
     retained_first: &EquityObservation,
 ) -> Result<OpeningEquityPreview, crate::CoherentInspectionError> {
+    let projection = reconstruct_opening_marks(instruments, opening, allocation, history)?;
+    project_first_equity(projection, opening, first, retained_first)
+}
+
+/// Consume only the actual first observation in an isolated projection.
+pub(crate) fn project_first_equity(
+    mut projection: OpeningMarkProjection,
+    opening: &OpeningWalletEvidence,
+    first: &CompletedObservation,
+    retained_first: &EquityObservation,
+) -> Result<OpeningEquityPreview, crate::CoherentInspectionError> {
     if first.cursor.ordinal
         != opening
             .predecessor
@@ -620,7 +631,6 @@ pub(crate) fn preview_opening_equity(
     {
         return Err(E::EquityMismatch.into());
     }
-    let mut projection = reconstruct_opening_marks(instruments, opening, allocation, history)?;
     observe(
         &mut projection.ledger,
         std::slice::from_ref(first),
