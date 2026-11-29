@@ -221,3 +221,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Interleaved rounded reacquisition](2026-11-29-apexes-interleaved-rounding-design.md) qualifies a partial liquidation before reacquisition and final flat close in two separately preserved managed histories, including carried realized P&L, residual budget and causal risk/equity progression. No production arithmetic or admission changes.
 
 [Rounded base sell commissions](2026-11-29-apexes-rounded-base-sell-fees-design.md) qualifies the separate rounded sale gain and native fee-cost loss, exact inventory debit and accumulated residual at a flat boundary. Existing runtime ledger and startup authority are unchanged.
+
+[Managed native sell-fee successor](2026-11-29-apexes-managed-native-sell-fees-design.md) qualifies two independent rounded three-fill Spot cycles with conservative native sell-fee reservation, exact fee evidence and causal risk progression. No production startup authority is introduced.
