@@ -953,6 +953,135 @@ mod tests {
             assert!(delayed.encode_durable().is_ok());
             assert_eq!(compare(&delayed), expected);
         }
+        let tick = |timestamp| {
+            MarketEvent::Tick(apexes_core::Tick {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                bid_price: dec!(119),
+                bid_size: dec!(1),
+                ask_price: dec!(121),
+                ask_size: dec!(1),
+                timestamp,
+            })
+        };
+        // Rehash every candidate from its independently selected event
+        // history. The captured equity is arithmetically consistent even
+        // when its causal source is expired or regressed.
+        let candidate = |event: MarketEvent, available, price: Decimal| {
+            let mut c = capture.clone();
+            c.records[1].event = event;
+            c.records[1].cursor.observed_at = available;
+            c.receipt = ObservationReceipt::build(
+                capture.receipt.predecessor,
+                c.records[1].cursor,
+                ObservationClock::ConsumerUtc,
+                &c.scope,
+                &c.records,
+            )
+            .unwrap();
+            let mut second = sample(2, 1, dec!(5), dec!(900), price, dec!(900) + dec!(5) * price);
+            second.funding_boundary =
+                DateTime::from_timestamp((available.timestamp() / 28800) * 28800, 0).unwrap();
+            c.equity_observations.as_mut().unwrap()[1] = second;
+            assert!(c.encode_durable().is_ok());
+            c
+        };
+        let mark = |timestamp, mark_price| {
+            MarketEvent::MarkPrice(MarkPriceUpdate {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                mark_price,
+                timestamp,
+            })
+        };
+        for (event, available, price, expected) in [
+            // No intervening mark: the first source remains usable exactly
+            // through the five-minute limit, not a second longer.
+            (tick(at(302)), at(302), dec!(100), Ok(())),
+            (
+                tick(at(303)),
+                at(303),
+                dec!(100),
+                Err(LedgerContinuityError::EquityMismatch),
+            ),
+            // A newer mark arriving after the old one expires is valid at
+            // this sample, provided no earlier sample used an expired mark.
+            (mark(at(303), dec!(120)), at(303), dec!(120), Ok(())),
+            // An unchanged source time never refreshes a mark.
+            (mark(at(2), dec!(100)), at(302), dec!(100), Ok(())),
+            (
+                mark(at(2), dec!(100)),
+                at(303),
+                dec!(100),
+                Err(LedgerContinuityError::EquityMismatch),
+            ),
+            // Arrival ordering cannot legitimize older or conflicting sources.
+            (
+                mark(at(1), dec!(120)),
+                at(3),
+                dec!(120),
+                Err(LedgerContinuityError::EquityMismatch),
+            ),
+            (
+                mark(at(2), dec!(120)),
+                at(3),
+                dec!(120),
+                Err(LedgerContinuityError::EquityMismatch),
+            ),
+            // A replacement can itself be too old.
+            (
+                mark(at(3), dec!(120)),
+                at(304),
+                dec!(120),
+                Err(LedgerContinuityError::EquityMismatch),
+            ),
+        ] {
+            assert_eq!(compare(&candidate(event, available, price)), expected);
+        }
+
+        // A quote-only opening does not need a mark, but the first
+        // subsequent nonquote balance must have one. No trade or tick
+        // may substitute for a missing risk mark.
+        let mut opening_quote = opening.clone();
+        opening_quote.wallet.balances.get_mut("BTC").unwrap().free = dec!(0);
+        let mut allocation_quote = allocation.clone();
+        allocation_quote.balances[0].1 = dec!(0);
+        let mut quote_ledger = PortfolioLedger::new(
+            instruments
+                .iter()
+                .map(|i| (i.symbol.clone(), i.clone()))
+                .collect(),
+            allocation_quote.balances.iter().cloned().collect(),
+        );
+        quote_ledger.apply_fill(&fills[0]).unwrap();
+        let mut missing = capture.clone();
+        missing.ledger = Some(quote_ledger.inspect_evidence().unwrap());
+        missing.records[0].event = tick(at(2));
+        missing.records[1].event = tick(at(3));
+        missing.receipt = ObservationReceipt::build(
+            capture.receipt.predecessor,
+            missing.records[1].cursor,
+            ObservationClock::SourceAvailability,
+            &missing.scope,
+            &missing.records,
+        )
+        .unwrap();
+        let mut first = sample(1, 0, dec!(0), dec!(1000), dec!(100), dec!(1000));
+        first.inputs.remove(0);
+        let mut second = sample(2, 1, dec!(1), dec!(900), dec!(1), dec!(901));
+        second.inputs[0].mark = None;
+        missing.equity_observations = Some(vec![first, second]);
+        assert!(missing.encode_durable().is_ok());
+        assert_eq!(
+            crate::recovery_ledger_application::compare_replayed_equity(
+                &missing,
+                &instruments,
+                &opening_quote,
+                &allocation_quote,
+                &fills,
+            ),
+            Err(LedgerContinuityError::EquityMismatch)
+        );
         let mut legacy = capture;
         legacy.equity_observations = None;
         assert_eq!(compare(&legacy), Err(LedgerContinuityError::EquityMismatch));

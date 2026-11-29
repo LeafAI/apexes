@@ -9,6 +9,7 @@ use apexes_backtest::{
     },
 };
 use apexes_core::{AssetClass, Fill, Instrument, MarketEvent, Venue};
+use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 
@@ -17,23 +18,41 @@ fn observe(
     records: &[CompletedObservation],
     instruments: &HashMap<String, Instrument>,
     marks: &mut HashMap<String, Decimal>,
-) {
+    mut equity_sources: Option<&mut HashMap<String, DateTime<Utc>>>,
+) -> Result<(), E> {
     for record in records {
         match &record.event {
             MarketEvent::Trade(trade) => {
                 ledger.observe_spot_price(&trade.symbol, trade.timestamp, trade.price);
             }
             MarketEvent::MarkPrice(update) => {
-                if let Some(base) = instruments
-                    .get(&update.symbol)
-                    .and_then(|i| i.base_currency.as_ref())
-                {
+                let instrument = instruments.get(&update.symbol);
+                let base = instrument.and_then(|i| i.base_currency.as_ref());
+                if let Some(sources) = equity_sources.as_deref_mut() {
+                    let base = base.ok_or(E::EquityMismatch)?;
+                    if instrument.is_none_or(|i| i.venue != update.venue)
+                        || update.mark_price <= Decimal::ZERO
+                        || !bounded(update.mark_price)
+                        || update.timestamp > record.cursor.observed_at
+                        || sources.get(base).is_some_and(|previous| {
+                            update.timestamp < *previous
+                                || (update.timestamp == *previous
+                                    && marks.get(base) != Some(&update.mark_price))
+                        })
+                    {
+                        return Err(E::EquityMismatch);
+                    }
+                    // An identical duplicate does not renew source freshness.
+                    sources.insert(base.clone(), update.timestamp);
+                }
+                if let Some(base) = base {
                     marks.insert(base.clone(), update.mark_price);
                 }
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
 /// This deliberately conservative numeric envelope bounds the unchecked
@@ -66,7 +85,7 @@ fn qualify_opening_marks(
         }) || mark.mark_price <= Decimal::ZERO
             || !bounded(mark.mark_price)
             || mark.timestamp > first.cursor.observed_at
-            || first.cursor.observed_at - mark.timestamp > chrono::TimeDelta::minutes(5)
+            || first.cursor.observed_at - mark.timestamp > TimeDelta::minutes(5)
         {
             return Err(E::EquityMismatch);
         }
@@ -293,6 +312,7 @@ fn compare(
         )?;
     }
     let mut marks = HashMap::new();
+    let mut equity_sources = qualify_equity.then(HashMap::new);
     let mut consumed = 0;
     let mut applied = 0;
     // One selected projection kind per isolated replay.
@@ -314,7 +334,8 @@ fn compare(
                 &capture.records[consumed..prefix.observations],
                 &by_symbol,
                 &mut marks,
-            );
+                equity_sources.as_mut(),
+            )?;
             consumed = prefix.observations;
             let fill = journal.remove(&prefix.fill_id).ok_or(E::FeeMismatch)?;
             ledger
@@ -358,10 +379,18 @@ fn compare(
             &capture.records[consumed..through],
             &by_symbol,
             &mut marks,
-        );
+            equity_sources.as_mut(),
+        )?;
         consumed = through;
         if let Some(sample) = sample {
-            compare_sample(sample, &ledger, &marks, quote.ok_or(E::EquityMismatch)?)?;
+            compare_sample(
+                sample,
+                &ledger,
+                &marks,
+                equity_sources.as_ref().ok_or(E::EquityMismatch)?,
+                capture.records[through - 1].cursor.observed_at,
+                quote.ok_or(E::EquityMismatch)?,
+            )?;
         }
         if let Some(tick) = tick {
             // The enclosing replay refuses leveraged fills/instruments.
@@ -397,6 +426,8 @@ fn compare_sample(
     sample: &EquityObservation,
     ledger: &PortfolioLedger,
     marks: &HashMap<String, Decimal>,
+    sources: &HashMap<String, DateTime<Utc>>,
+    observed_at: DateTime<Utc>,
     quote: &str,
 ) -> Result<(), E> {
     let mut inputs = Vec::new();
@@ -407,7 +438,11 @@ fn compare_sample(
         let mark = marks.get(asset).copied();
         if !bounded(*balance)
             || (asset == quote && mark.is_some())
-            || (asset != quote && !mark.is_some_and(|v| v > Decimal::ZERO && bounded(v)))
+            || (asset != quote
+                && (!mark.is_some_and(|v| v > Decimal::ZERO && bounded(v))
+                    || !sources.get(asset).is_some_and(|source| {
+                        *source <= observed_at && observed_at - *source <= TimeDelta::minutes(5)
+                    })))
         {
             return Err(E::EquityMismatch);
         }
