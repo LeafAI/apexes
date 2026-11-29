@@ -17,6 +17,7 @@ pub mod coherent_recovery;
 pub mod flatten;
 pub mod halt;
 pub mod order_executor_adapter;
+pub mod periodic_batch;
 pub mod periodic_candidate_receipt;
 pub mod periodic_extension;
 mod recovery_conversion_scope;

@@ -2922,6 +2922,125 @@ async fn periodic_extension_requires_fresh_locked_execution() {
         .await
         .unwrap();
     assert!(!health.is_engaged());
+    // Select a strictly later final observation with the same completed
+    // execution prefix. The final capture is test-constructed, not an
+    // assertion of real live-loop quiescence.
+    use apexes_live_trading::periodic_batch::{
+        PeriodicBatchError, inspect_periodic_batch, qualify_periodic_batch,
+    };
+    let final_cursor = records[2].cursor;
+    let final_envelope = capture(&Probe::new(45), identity(), final_cursor).unwrap();
+    let final_execution = manager
+        .inspect_periodic_candidate_prefix(
+            selection.receipt(),
+            final_cursor,
+            scope,
+            1,
+            &final_envelope,
+        )
+        .await
+        .unwrap();
+    let final_candidate = make_candidate(
+        3,
+        final_execution,
+        &ledger,
+        vec![FillObservationPrefix {
+            fill_id: fill_ids[0],
+            observations: 1,
+        }],
+    );
+    let final_digest = final_candidate.commitment_sha256().unwrap();
+    let final_receipt = persist_periodic_candidate(
+        &receipt_dir,
+        "final",
+        PeriodicCandidateSelection {
+            candidate: &final_candidate,
+            sha256: &final_digest,
+        },
+    );
+    let final_selected = PeriodicCandidateReceiptSelection {
+        receipt: &final_receipt,
+        sha256: &final_digest,
+    };
+    let periodic = [early_receipt_selected, late_receipt_selected];
+    let proposal = inspect_periodic_batch(&periodic, final_selected).unwrap();
+    assert_eq!(
+        proposal,
+        qualify_periodic_batch(&mut manager, &periodic, final_selected)
+            .await
+            .unwrap()
+    );
+    assert_eq!(proposal.predecessor(), selection.receipt());
+    assert_eq!(proposal.owner_sha256(), OWNER_SHA256);
+    assert_eq!(proposal.run_scope(), scope);
+    assert_eq!(proposal.members().len(), 3);
+    assert_eq!(proposal.proposed_head().cursor, final_cursor);
+    assert_eq!(
+        proposal
+            .members()
+            .iter()
+            .map(|m| m.candidate_sha256.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            earlier_digest.as_str(),
+            later_digest.as_str(),
+            final_digest.as_str()
+        ]
+    );
+    assert_eq!(
+        inspect_periodic_batch(&[], final_selected),
+        Err(PeriodicBatchError::Capacity)
+    );
+    assert_eq!(
+        inspect_periodic_batch(&[early_receipt_selected; 17], final_selected),
+        Err(PeriodicBatchError::Capacity)
+    );
+    assert!(
+        inspect_periodic_batch(
+            &[late_receipt_selected, early_receipt_selected],
+            final_selected
+        )
+        .is_err()
+    );
+    assert!(inspect_periodic_batch(&periodic, late_receipt_selected).is_err());
+    assert!(
+        inspect_periodic_batch(
+            &[early_receipt_selected, early_receipt_selected],
+            final_selected
+        )
+        .is_err()
+    );
+    assert!(
+        inspect_periodic_batch(
+            &periodic,
+            PeriodicCandidateReceiptSelection {
+                sha256: &"0".repeat(64),
+                ..final_selected
+            }
+        )
+        .is_err()
+    );
+    let competing = inspect_periodic_batch(&[early_receipt_selected], final_selected).unwrap();
+    assert_ne!(competing.sha256(), proposal.sha256());
+    assert_eq!(competing.proposed_head(), proposal.proposed_head());
+    let attachments = ["early", "executed-later", "final"]
+        .map(|name| std::fs::read(receipt_dir.join(name)).unwrap());
+    let competing_attachments = [attachments[0].clone(), attachments[2].clone()];
+    super::periodic_batch_model::exercise(
+        &fixture.url,
+        &proposal,
+        &attachments,
+        &competing,
+        &competing_attachments,
+    )
+    .await;
+    assert_eq!(
+        proposal,
+        qualify_periodic_batch(&mut manager, &periodic, final_selected)
+            .await
+            .unwrap()
+    );
+    assert!(!health.is_engaged());
     // Both valid files were created before attempting terminal publication.
     // A deferred failure must leave their contents intact but never
     // turn them into an acknowledged checkpoint or fallback claim.
@@ -2975,6 +3094,16 @@ async fn periodic_extension_requires_fresh_locked_execution() {
     assert_eq!(
         std::fs::read(receipt_dir.join("executed-later")).unwrap(),
         later_bytes
+    );
+    assert_eq!(
+        inspect_periodic_batch(&periodic, final_selected).unwrap(),
+        proposal
+    );
+    assert_eq!(
+        qualify_periodic_batch(&mut manager, &periodic, final_selected).await,
+        Err(PeriodicBatchError::Evidence(
+            PeriodicCommitmentError::FreshInspection
+        ))
     );
     drop(manager);
     assert_old_head(&fixture, &selection).await;

@@ -301,3 +301,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Bounded historical periodic journal commitments](2026-11-29-apexes-periodic-row-commitments-design.md) retain exact row commitments under the existing locked inspection and bind the entire detached candidate with separately selected digest and fresh later-prefix qualification; no publication authority.
 
 [Durable detached periodic candidate receipts](2026-11-29-apexes-durable-periodic-candidates-design.md) persist exact selected candidate evidence with bounded canonical framing and fresh later-execution qualification, including terminal rollback isolation; no startup or publication authority.
+
+[Atomic multi-boundary acknowledgement qualification](2026-11-29-apexes-multi-boundary-qualification-design.md) defines the bounded ordered detached receipt proposal and fresh final execution inspection, with an isolated PostgreSQL acknowledgement model; the actual production write path and repeatable recovery remain disabled.
