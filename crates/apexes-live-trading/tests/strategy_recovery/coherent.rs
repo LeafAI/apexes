@@ -2433,11 +2433,15 @@ enum SuccessorCoverage {
     Executed,
     FeeBearing,
     BaseFee,
+    RepeatingBaseFee,
 }
 
 impl SuccessorCoverage {
     fn two_executed(self) -> bool {
-        matches!(self, Self::Executed | Self::FeeBearing | Self::BaseFee)
+        matches!(
+            self,
+            Self::Executed | Self::FeeBearing | Self::BaseFee | Self::RepeatingBaseFee
+        )
     }
 }
 
@@ -2476,6 +2480,12 @@ async fn fee_bearing_flat_boundaries_qualify_net_progression_successor() {
 #[ignore = "requires isolated PostgreSQL"]
 async fn base_fee_flat_boundaries_qualify_net_inventory_successor() {
     exercise_execution_progression(true, Some(SuccessorCoverage::BaseFee)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn repeating_cost_basis_qualifies_bounded_flat_successor() {
+    exercise_execution_progression(true, Some(SuccessorCoverage::RepeatingBaseFee)).await;
 }
 
 // Only the registered limits are seeded by the test's independently known
@@ -2543,7 +2553,8 @@ async fn run_execution_progression(
     use apexes_live_trading as live;
     use apexes_oms::SpotEvidenceBalance;
     let fixture = Fixture::new().await;
-    let base_fee = successor == Some(SuccessorCoverage::BaseFee);
+    let repeating = successor == Some(SuccessorCoverage::RepeatingBaseFee);
+    let base_fee = repeating || successor == Some(SuccessorCoverage::BaseFee);
     let fee_bearing = base_fee || successor == Some(SuccessorCoverage::FeeBearing);
     let buy_fee = if base_fee {
         dec!(0.001)
@@ -2552,8 +2563,12 @@ async fn run_execution_progression(
     } else {
         dec!(0)
     };
-    let buy_quantity = if base_fee { dec!(1.001) } else { dec!(1) };
-    let sell_quantity = dec!(1);
+    let buy_quantity = if base_fee && !repeating {
+        dec!(1.001)
+    } else {
+        dec!(1)
+    };
+    let sell_quantity = if repeating { dec!(0.999) } else { dec!(1) };
     let buy_cost = buy_quantity * dec!(100);
     let sell_fee = if fee_bearing {
         sell_quantity * dec!(0.11)
@@ -3085,7 +3100,7 @@ async fn run_execution_progression(
     let risk = captured.registered_risk.as_ref().unwrap();
     let cumulative_count = count + if second_run { 2 } else { 0 };
     let cumulative_volume = if base_fee {
-        dec!(2.001) * if second_run { dec!(2) } else { dec!(1) }
+        (buy_quantity + sell_quantity) * if second_run { dec!(2) } else { dec!(1) }
     } else {
         rust_decimal::Decimal::from(cumulative_count)
     };
@@ -3154,14 +3169,25 @@ async fn run_execution_progression(
             assert_eq!(account.fees, expected_fees);
             assert_eq!(account.historical_fee, total_fee);
             if base_fee {
-                assert_eq!(ledger_realized, dec!(9.90));
-                assert_eq!(total_fee, dec!(0.21));
-                assert_eq!(marked_fee, dec!(0.22));
-                assert_eq!(net, dec!(9.79));
+                if repeating {
+                    assert_eq!(
+                        ledger.positions[0].average_entry_price,
+                        dec!(100.10010010010010010010010010)
+                    );
+                    assert_eq!(ledger_realized, dec!(9.89));
+                    assert_eq!(total_fee, dec!(0.20989));
+                    assert_eq!(marked_fee, dec!(0.21989));
+                    assert_eq!(net, dec!(9.78011));
+                } else {
+                    assert_eq!(ledger_realized, dec!(9.90));
+                    assert_eq!(total_fee, dec!(0.21));
+                    assert_eq!(marked_fee, dec!(0.22));
+                    assert_eq!(net, dec!(9.79));
+                }
                 assert_eq!(account.gross_quantity, dec!(0.001));
                 assert_eq!(
                     captured.risk_fill_observations.as_ref().unwrap()[0].positions,
-                    vec![("BTCUSDT".into(), dec!(1))]
+                    vec![("BTCUSDT".into(), sell_quantity)]
                 );
             }
             assert_eq!(
@@ -3599,7 +3625,8 @@ fn seed_executed_risk(
         SuccessorCoverage::Registered => registered_progression_checker(true, 2),
         SuccessorCoverage::Executed
         | SuccessorCoverage::FeeBearing
-        | SuccessorCoverage::BaseFee => registered_progression_checker(true, 4),
+        | SuccessorCoverage::BaseFee
+        | SuccessorCoverage::RepeatingBaseFee => registered_progression_checker(true, 4),
     };
     if case == ExecutedSuccessorCase::ResetRisk {
         return checker;
@@ -3612,6 +3639,8 @@ fn seed_executed_risk(
     sell.side = Side::Sell;
     if coverage == SuccessorCoverage::BaseFee {
         sell.quantity = dec!(1);
+    } else if coverage == SuccessorCoverage::RepeatingBaseFee {
+        sell.quantity = dec!(0.999);
     }
     checker.on_order_accepted(&buy, at);
     checker.on_order_accepted(&sell, at);
@@ -3628,7 +3657,14 @@ fn seed_executed_risk(
             trade.price = price;
             checker.on_market_event(&event).unwrap();
         }
-        let equity_history = if matches!(
+        let equity_history = if coverage == SuccessorCoverage::RepeatingBaseFee {
+            [
+                dec!(100000),
+                dec!(100009.89),
+                dec!(100009.89),
+                dec!(100009.78011),
+            ]
+        } else if matches!(
             coverage,
             SuccessorCoverage::BaseFee | SuccessorCoverage::FeeBearing
         ) {

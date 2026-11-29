@@ -33,6 +33,7 @@ pub use recovery_fee_mark::{ClosingFeeMarkEvidence, ClosingFeeMarkRate, ClosingF
 mod recovery_fee_ownership;
 pub use recovery_fee_ownership::OpeningTrackedAssetEvidence;
 mod recovery_pnl;
+mod recovery_rounding;
 pub use recovery_fee::{ThirdAssetFeeEvidence, ThirdAssetFeeRate};
 pub mod recovery_ledger;
 pub mod recovery_observation;
