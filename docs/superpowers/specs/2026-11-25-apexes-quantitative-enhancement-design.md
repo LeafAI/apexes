@@ -201,3 +201,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Nonzero direct Spot progression](2026-11-29-apexes-nonzero-spot-progression-design.md) exercises the unified risk progression witness on actual managed local order and fill callbacks with independently selected mock exchange evidence, without granting startup authority.
 
 [Causal post-fill valuation and flat Spot round trip](2026-11-29-apexes-roundtrip-progression-design.md) exercises two managed direct fills and their causal equity samples and qualifies the flat closing ledger using independently selected mock exchange evidence. No startup authority changes.
+
+[Executed flat-boundary progression successor](2026-11-29-apexes-executed-flat-successor-design.md) qualifies exact wallet and nonzero registered limit continuity across independently preserved managed runs, refuses a reset or changed opening allocation, and persists and requalifies the historical successor receipt without introducing startup authority.
