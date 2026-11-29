@@ -133,7 +133,13 @@ pub use recovery_transition::{
 
 mod recovery_seeded_risk_sequence;
 pub use recovery_seeded_risk_sequence::{
-    SeededRiskSequenceQualification, SeededRiskSequenceRun, inspect_seeded_risk_sequence,
+    SeededRiskSequenceQualification, SeededRiskSequenceRun, SeededRunExecutionIdentity,
+    inspect_seeded_risk_sequence,
+};
+mod recovery_seeded_risk_sequence_receipt;
+pub use recovery_seeded_risk_sequence_receipt::{
+    SeededRiskSequenceReceipt, SeededRiskSequenceReceiptSelection,
+    inspect_seeded_risk_sequence_receipt, requalify_seeded_risk_sequence_receipt,
 };
 mod recovery_seeded_risk_successor_receipt;
 pub use recovery_seeded_risk_successor_receipt::{

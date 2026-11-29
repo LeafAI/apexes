@@ -275,3 +275,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Durable seeded-risk successor continuity witness](2026-11-29-apexes-sealed-seeded-successor-design.md) retains a compact canonical reference to both independently qualified complete risk witnesses, linked boundaries, actual handoffs and configuration. Fresh qualification with all original selections remains mandatory; no runtime restoration follows.
 
 [Bounded multi-run seeded-risk continuity](2026-11-29-apexes-seeded-risk-sequence-design.md) freshly requalifies independently selected adjacent successor links with one shared run selection per boundary and globally disjoint execution identities, including nonadjacent runs. No startup authority follows.
+
+[Durable seeded-risk sequence witness](2026-11-29-apexes-sealed-seeded-sequence-design.md) seals ordered successor references and canonical per-run execution identity commitments; independent original run and link selections and fresh global qualification remain mandatory.
