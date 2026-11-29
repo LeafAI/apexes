@@ -241,3 +241,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Sealed pre-event opening mark receipts](2026-11-29-apexes-sealed-opening-marks-design.md) bind independently selected opening collection and mark history to exact isolated opening equity, retain source provenance and requalify against original evidence. No runtime initialization or admission authority is introduced.
 
 [Receipt-bound seeded first equity](2026-11-29-apexes-seeded-first-equity-design.md) independently reconstructs the sealed opening projection and consumes only the actual retained first observation in isolation. The output binds selected receipt and actual transition digests, exact first inputs and mark provenance; actual cold progression and startup authority remain unchanged.
+
+[Receipt-bound seeded no-order equity history](2026-11-29-apexes-seeded-equity-history-design.md) advances the independently requalified isolated opening projection for each retained no-order sample, rejects stale/reordered marks and unsupported execution prefixes, and preserves the actual cold samples separately. No runtime initialization or restoration authority is introduced.

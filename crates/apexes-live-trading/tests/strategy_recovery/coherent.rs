@@ -3163,6 +3163,50 @@ async fn managed_multi_asset_opening_preview_qualifies_but_cold_progression_refu
             },
         ]
     );
+    let seeded_history = Box::pin(run.selection.inspect_seeded_equity_history(
+        &mut store,
+        &fixture.url,
+        (Probe::new(0), Probe::new(0)),
+        &inputs,
+        seed,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        seeded_history.opening_mark_sha256,
+        seeded.opening_mark_sha256
+    );
+    assert_eq!(seeded_history.transition_sha256, seeded.transition_sha256);
+    assert_eq!(seeded_history.samples.len(), 3);
+    for (i, sample) in seeded_history.samples.iter().enumerate() {
+        assert_eq!(
+            sample.cursor,
+            StateCursor {
+                ordinal: checkpoint_cursor.ordinal + i as u64 + 1,
+                observed_at: at + chrono::TimeDelta::microseconds(i as i64),
+            }
+        );
+        assert_eq!(sample.equity, dec!(1740));
+        assert_eq!(sample.inputs, seeded.equity.first_inputs);
+        assert_eq!(sample.marks, seeded.first_marks);
+        let mut expected_actual = seeded.equity.retained_first.clone();
+        expected_actual.observation = i + 1;
+        assert_eq!(sample.retained, expected_actual);
+    }
+    assert!(
+        Box::pin(run.selection.inspect_seeded_equity_history(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &inputs,
+            live::SeededFirstEquitySelection {
+                receipt_sha256: &"0".repeat(64),
+                ..seed
+            },
+        ))
+        .await
+        .is_err()
+    );
     let alternate_receipt = prior_selection
         .inspect_opening_mark_receipt(alternate)
         .unwrap();
@@ -3329,6 +3373,22 @@ async fn managed_multi_asset_opening_preview_qualifies_but_cold_progression_refu
     assert_eq!(
         seeded,
         Box::pin(run.selection.inspect_seeded_first_equity(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &inputs,
+            live::SeededFirstEquitySelection {
+                receipt: &reopened_seed,
+                history: &reopened_again,
+                ..seed
+            },
+        ))
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        seeded_history,
+        Box::pin(run.selection.inspect_seeded_equity_history(
             &mut store,
             &fixture.url,
             (Probe::new(0), Probe::new(0)),

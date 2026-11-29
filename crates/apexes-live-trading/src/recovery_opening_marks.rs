@@ -5,7 +5,8 @@ use crate::{
     RecoverySelection, StrategyRecoveryError,
     recovery_collection_receipt::digest,
     recovery_ledger_application::{
-        OpeningMarkProjection, project_first_equity, reconstruct_opening_marks,
+        OpeningMarkProjection, project_first_equity, project_no_order_equity,
+        reconstruct_opening_marks,
     },
     strategy_recovery::{digest_valid, read_bounded_receipt_file, write_receipt_file},
 };
@@ -280,22 +281,30 @@ pub struct SeededFirstEquityPreview {
     pub equity: crate::OpeningEquityPreview,
 }
 
+/// One exact counterfactual valuation alongside the corresponding actual sample.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeededEquitySample {
+    pub cursor: StateCursor,
+    pub inputs: Vec<EquityBalanceInput>,
+    pub marks: Vec<OpeningMarkSource>,
+    pub equity: Decimal,
+    pub retained: apexes_backtest::observation_receipt::EquityObservation,
+}
+
+/// Complete no-order counterfactual history, not a runnable risk state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeededEquityHistory {
+    pub opening_mark_sha256: String,
+    pub transition_sha256: String,
+    pub samples: Vec<SeededEquitySample>,
+}
+
 impl crate::CoherentRecoverySelection {
-    /// Independently requalify the actual transition and the selected opening
-    /// mark receipt. Apply the retained first event to the same isolated
-    /// reconstructed projection that matched the receipt, never to live state.
-    pub async fn inspect_seeded_first_equity<S: apexes_strategy::Strategy>(
+    fn qualify_selected_seed(
         &self,
-        store: &mut apexes_oms::OrderStore,
-        ems_postgres_url: &str,
-        strategies: (S, S),
         evidence: &crate::ReceiptTransitionEvidence<'_>,
         seed: SeededFirstEquitySelection<'_>,
-    ) -> Result<SeededFirstEquityPreview, CoherentInspectionError> {
-        use crate::LedgerContinuityError as E;
-        let (transition, opening, _) = self
-            .qualify_receipt_bound_transition(store, ems_postgres_url, strategies, evidence)
-            .await?;
+    ) -> Result<(OpeningMarkReceipt, OpeningMarkProjection), CoherentInspectionError> {
         seed.receipt.encode()?;
         if seed.receipt.sha256() != seed.receipt_sha256 {
             return Err(StrategyRecoveryError::InvalidReceipt.into());
@@ -313,6 +322,76 @@ impl crate::CoherentRecoverySelection {
         if qualified != *seed.receipt {
             return Err(StrategyRecoveryError::InvalidReceipt.into());
         }
+        Ok((qualified, projection))
+    }
+
+    /// Independently qualify the entire retained no-order history in an
+    /// isolated seeded projection. Reject any execution-bearing boundary.
+    pub async fn inspect_seeded_equity_history<S: apexes_strategy::Strategy>(
+        &self,
+        store: &mut apexes_oms::OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::ReceiptTransitionEvidence<'_>,
+        seed: SeededFirstEquitySelection<'_>,
+    ) -> Result<SeededEquityHistory, CoherentInspectionError> {
+        let (transition, _, _) = self
+            .qualify_receipt_bound_transition(store, ems_postgres_url, strategies, evidence)
+            .await?;
+        let (qualified, projection) = self.qualify_selected_seed(evidence, seed)?;
+        let capture = self
+            .inspect_durable_capture(store, ems_postgres_url)
+            .await?;
+        let boundary = self.receipt();
+        let previews = project_no_order_equity(
+            projection,
+            self.predecessor.receipt().cursor,
+            qualified.collected_at(),
+            &capture,
+            (boundary.order_count, boundary.fill_count),
+        )?;
+        let samples = capture
+            .records
+            .iter()
+            .zip(previews)
+            .map(|(record, preview)| {
+                let marks = mark_rows(
+                    evidence.instruments,
+                    &preview.first_inputs,
+                    preview.first_mark_sources,
+                )?;
+                Ok(SeededEquitySample {
+                    cursor: record.cursor,
+                    inputs: preview.first_inputs,
+                    marks,
+                    equity: preview.first_equity,
+                    retained: preview.retained_first,
+                })
+            })
+            .collect::<Result<Vec<_>, crate::LedgerContinuityError>>()?;
+        Ok(SeededEquityHistory {
+            opening_mark_sha256: qualified.sha256().into(),
+            transition_sha256: transition.sha256().into(),
+            samples,
+        })
+    }
+
+    /// Independently requalify the actual transition and the selected opening
+    /// mark receipt. Apply the retained first event to the same isolated
+    /// reconstructed projection that matched the receipt, never to live state.
+    pub async fn inspect_seeded_first_equity<S: apexes_strategy::Strategy>(
+        &self,
+        store: &mut apexes_oms::OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::ReceiptTransitionEvidence<'_>,
+        seed: SeededFirstEquitySelection<'_>,
+    ) -> Result<SeededFirstEquityPreview, CoherentInspectionError> {
+        use crate::LedgerContinuityError as E;
+        let (transition, opening, _) = self
+            .qualify_receipt_bound_transition(store, ems_postgres_url, strategies, evidence)
+            .await?;
+        let (qualified, projection) = self.qualify_selected_seed(evidence, seed)?;
         let capture = self
             .inspect_durable_capture(store, ems_postgres_url)
             .await?;
