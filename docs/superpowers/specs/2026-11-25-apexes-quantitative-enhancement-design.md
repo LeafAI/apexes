@@ -265,3 +265,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Combined seeded risk qualification](2026-11-29-apexes-combined-seeded-risk-design.md) requalifies the independently selected market and circuit receipts for one exact execution and actual risk boundary, compares the complete actual covered registration and reports the unprojected slots. No runtime restoration authority follows.
 
 [Durable combined seeded-risk witness](2026-11-29-apexes-sealed-combined-risk-design.md) seals the independently selected full component receipts, common boundary and explicit registration coverage. Reading validates integrity and structure; independent complete combined qualification remains mandatory.
+
+[Remaining actual risk qualification](2026-11-29-apexes-remaining-seeded-risk-design.md) independently qualifies limit-counter acceptance progression, Spot margin ticks and unchanged static checks alongside the selected aggregate. It preserves the distinction between actual callback progression and counterfactual risk and does not qualify cold causal equity or grant restoration authority.

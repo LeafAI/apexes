@@ -102,6 +102,10 @@ mod recovery_combined_seeded_risk_receipt;
 pub use recovery_combined_seeded_risk_receipt::{
     CombinedSeededRiskReceipt, CombinedSeededRiskReceiptSelection,
 };
+mod recovery_remaining_seeded_risk;
+pub use recovery_remaining_seeded_risk::{
+    ActualRemainingRiskSlot, RemainingSeededRiskQualification, RemainingSeededRiskSelection,
+};
 mod recovery_combined_seeded_risk;
 pub use recovery_combined_seeded_risk::{
     CombinedSeededRiskProjection, CombinedSeededRiskSelection, RiskSlotRole, UnprojectedRiskKind,
