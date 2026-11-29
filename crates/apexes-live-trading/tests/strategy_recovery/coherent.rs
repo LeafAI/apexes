@@ -3028,7 +3028,7 @@ async fn dual_handoff_qualifies_nonzero_registered_risk_and_rejects_reset() {
 // callbacks rather than checkpoint DTO mutation.
 fn risk_pair_checker(seed: bool, previous_events: usize) -> Arc<apexes_risk::CompositeRiskChecker> {
     use apexes_risk::{
-        CircuitBreaker, CompositeRiskChecker, LimitChecker, MarketConditionConfig,
+        CircuitBreaker, CompositeRiskChecker, LimitChecker, MarginMonitor, MarketConditionConfig,
         MarketConditionMonitor, PriceSource, RiskLimits,
     };
     let limits = RiskLimits {
@@ -3047,13 +3047,16 @@ fn risk_pair_checker(seed: bool, previous_events: usize) -> Arc<apexes_risk::Com
         include_spot: true,
     })
     .split();
+    let (margin_pre, margin_position) = MarginMonitor::new(dec!(1.5)).split();
     let checker = Arc::new(
         CompositeRiskChecker::new()
             .with_pre_trade_check(Box::new(LimitChecker::new(limits)))
             .with_pre_trade_check(Box::new(cpre))
             .with_pre_trade_check(Box::new(mpre))
             .with_in_trade_monitor(Box::new(cin))
-            .with_market_condition_monitor(Box::new(mevent)),
+            .with_market_condition_monitor(Box::new(mevent))
+            .with_pre_trade_check(Box::new(margin_pre))
+            .with_position_monitor(Box::new(margin_position)),
     );
     if seed {
         let at = cursor().observed_at;
@@ -3075,6 +3078,17 @@ fn risk_pair_checker(seed: bool, previous_events: usize) -> Arc<apexes_risk::Com
         assert!(
             checker
                 .on_fill(&fill, &HashMap::new(), &HashMap::new())
+                .is_err()
+        );
+        assert!(
+            checker
+                .on_tick(&HashMap::from([(
+                    "BTCUSDT".into(),
+                    apexes_strategy::PositionMarginStatus {
+                        margin_ratio: Some(dec!(1.2)),
+                        liquidation_price: None,
+                    }
+                )]))
                 .is_err()
         );
         for equity in [dec!(90000), dec!(95000)]
@@ -3350,6 +3364,18 @@ async fn exercise_receipt_bound_successor(mode: RiskPairMode) {
             .await
             .is_err()
     );
+    fn handoffs(run: &FlatTransitionFixture) -> live::RiskProgressionHandoffSelection<'_> {
+        live::RiskProgressionHandoffSelection {
+            opening: live::OpeningRiskReceiptSelection {
+                receipt: &run.opening_risk_receipt,
+                sha256: &run.opening_risk_digest,
+            },
+            closing: live::ClosingRiskReceiptSelection {
+                receipt: &run.closing_risk_receipt,
+                sha256: &run.closing_risk_digest,
+            },
+        }
+    }
     if mode != RiskPairMode::Absent {
         for (run, store, url, evidence) in [
             (&a, &mut first_store, first.url.as_str(), &ae),
@@ -3384,6 +3410,96 @@ async fn exercise_receipt_bound_successor(mode: RiskPairMode) {
                 .await
                 .is_err()
         );
+    }
+    if mode == RiskPairMode::Absent {
+        assert!(
+            a.selection
+                .inspect_receipt_bound_risk_progression(
+                    &mut first_store,
+                    &first.url,
+                    (Probe::new(0), Probe::new(0)),
+                    &ae,
+                    handoffs(&a),
+                )
+                .await
+                .is_err()
+        );
+    } else {
+        let first_result = a
+            .selection
+            .inspect_receipt_bound_risk_progression(
+                &mut first_store,
+                &first.url,
+                (Probe::new(0), Probe::new(0)),
+                &ae,
+                handoffs(&a),
+            )
+            .await
+            .unwrap();
+        let second_result = b
+            .selection
+            .inspect_receipt_bound_risk_progression(
+                &mut second_store,
+                &second.url,
+                (Probe::new(0), Probe::new(0)),
+                &be,
+                handoffs(&b),
+            )
+            .await
+            .unwrap();
+        assert_ne!(first_result.sha256(), second_result.sha256());
+        assert!(first_result.compare(&second_result).is_err());
+        let dir = std::env::temp_dir().join(format!("apexes-progression-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("progression.json");
+        second_result.write_new(&path).unwrap();
+        assert!(second_result.write_new(&path).is_err());
+        let reopened = live::RiskProgressionWitness::read(&path, second_result.sha256()).unwrap();
+        assert!(live::RiskProgressionWitness::read(&path, first_result.sha256()).is_err());
+        assert!(live::ReceiptBoundTransitionWitness::read(&path, second_result.sha256()).is_err());
+        reopened
+            .compare(
+                &b.selection
+                    .inspect_receipt_bound_risk_progression(
+                        &mut second_store,
+                        &second.url,
+                        (Probe::new(0), Probe::new(0)),
+                        &be,
+                        handoffs(&b),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut wrong = handoffs(&b);
+        wrong.closing = handoffs(&a).closing;
+        assert!(
+            b.selection
+                .inspect_receipt_bound_risk_progression(
+                    &mut second_store,
+                    &second.url,
+                    (Probe::new(0), Probe::new(0)),
+                    &be,
+                    wrong,
+                )
+                .await
+                .is_err()
+        );
+        let mut wrong = handoffs(&b);
+        wrong.opening.sha256 = first_result.sha256();
+        assert!(
+            b.selection
+                .inspect_receipt_bound_risk_progression(
+                    &mut second_store,
+                    &second.url,
+                    (Probe::new(0), Probe::new(0)),
+                    &be,
+                    wrong,
+                )
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
     if mode != RiskPairMode::Absent {
         use apexes_risk::RegisteredRiskState;
@@ -3424,6 +3540,13 @@ async fn exercise_receipt_bound_successor(mode: RiskPairMode) {
             matches!(&retained.pre_trade[2], RegisteredRiskState::MarketCondition(s) if s.symbols.len() == 1 && s.symbols[0].volatility.sample_count() == 3)
         );
         assert_eq!(retained.in_trade[0], retained.pre_trade[1]);
+        assert!(
+            matches!(&retained.pre_trade[3], RegisteredRiskState::Margin(s) if s.tripped_symbols == vec!["BTCUSDT".to_string()])
+        );
+        assert_eq!(
+            retained.position.as_ref().unwrap()[0],
+            retained.pre_trade[3]
+        );
         assert_eq!(
             retained.market_condition.as_ref().unwrap()[0],
             retained.pre_trade[2]

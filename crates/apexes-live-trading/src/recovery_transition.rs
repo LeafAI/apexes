@@ -283,6 +283,120 @@ impl ReceiptBoundTransitionWitness {
     }
 }
 
+/// Both handoffs belong to the same independently selected transition.
+pub struct RiskProgressionHandoffSelection<'a> {
+    pub opening: crate::OpeningRiskReceiptSelection<'a>,
+    pub closing: crate::ClosingRiskReceiptSelection<'a>,
+}
+
+const PROGRESSION_DOMAIN: &[u8] = b"apexes-risk-progression-witness-v1:";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RiskProgressionBody {
+    version: u32,
+    transition: ReceiptBoundTransitionWitness,
+    opening_risk_sha256: String,
+    closing_risk_sha256: String,
+    opening_captured_at: DateTime<Utc>,
+    closing_captured_at: DateTime<Utc>,
+    closing_retained_at: DateTime<Utc>,
+}
+
+/// Durable historical qualification of the supported risk progression.
+/// Reopening checks integrity only; independently requalify and compare.
+/// This is not a startup permit or a runnable restored risk checker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RiskProgressionWitness {
+    body: RiskProgressionBody,
+    sha256: String,
+}
+
+impl RiskProgressionWitness {
+    pub(crate) fn issue(
+        transition: ReceiptBoundTransitionWitness,
+        opening_risk_sha256: &str,
+        closing_risk_sha256: &str,
+        opening_captured_at: DateTime<Utc>,
+        closing_captured_at: DateTime<Utc>,
+        closing_retained_at: DateTime<Utc>,
+    ) -> Result<Self, StrategyRecoveryError> {
+        let body = RiskProgressionBody {
+            version: 1,
+            transition,
+            opening_risk_sha256: opening_risk_sha256.into(),
+            closing_risk_sha256: closing_risk_sha256.into(),
+            opening_captured_at,
+            closing_captured_at,
+            closing_retained_at,
+        };
+        let sha256 = digest(PROGRESSION_DOMAIN, &body)?;
+        let witness = Self { body, sha256 };
+        witness.encode()?;
+        Ok(witness)
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
+        let b = &self.body;
+        b.transition.encode()?;
+        let digests = [
+            &b.opening_risk_sha256,
+            &b.closing_risk_sha256,
+            &b.transition.body.opening_sha256,
+            &b.transition.body.closing_sha256,
+        ];
+        if b.version != 1
+            || digests.iter().any(|d| !digest_valid(d))
+            || digests
+                .iter()
+                .enumerate()
+                .any(|(i, d)| digests[..i].contains(d))
+            || b.opening_captured_at > b.closing_captured_at
+            || b.closing_captured_at > b.closing_retained_at
+            || b.closing_retained_at > b.transition.body.transition.body.inspected_at
+            || self.sha256 != digest(PROGRESSION_DOMAIN, b)?
+        {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        let bytes = serde_json::to_vec(self).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+        if bytes.len() > MAX_RECEIPT_FILE_BYTES {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Ok(bytes)
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub fn write_new(&self, path: &Path) -> Result<(), StrategyRecoveryError> {
+        write_receipt_file(path, &self.encode()?)
+    }
+
+    pub fn read(
+        path: &Path,
+        independently_selected_sha256: &str,
+    ) -> Result<Self, StrategyRecoveryError> {
+        let bytes = read_receipt_file(path)?;
+        let witness: Self =
+            serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+        if witness.sha256 != independently_selected_sha256 || witness.encode()? != bytes {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Ok(witness)
+    }
+
+    pub fn compare(&self, qualified: &Self) -> Result<(), StrategyRecoveryError> {
+        self.encode()?;
+        qualified.encode()?;
+        if self != qualified {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Ok(())
+    }
+}
+
 impl crate::CoherentRecoverySelection {
     /// Reinspect both exact collection receipts and derive all wallet
     /// inputs from them. Run the unchanged complete isolated accounting,
