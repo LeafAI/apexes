@@ -148,6 +148,56 @@ async fn hash_rows(
     Ok(())
 }
 
+// Read row commitments while the v1 witness's journal locks are held.
+async fn periodic_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    witness: &CoherentCheckpointReceipt,
+) -> Result<apexes_strategy::periodic_journal::PeriodicJournalRows> {
+    use apexes_strategy::periodic_journal::{
+        MAX_PERIODIC_ROWS, PeriodicFillRow, PeriodicJournalRows, PeriodicOrderRow,
+    };
+    use rust_decimal::prelude::ToPrimitive;
+    if witness.order_count < 0
+        || witness.fill_count < 0
+        || witness.order_count.saturating_add(witness.fill_count) > MAX_PERIODIC_ROWS as i64
+    {
+        return Err(CheckpointStoreError::Boundary);
+    }
+    let orders: Vec<(Uuid, Decimal, Option<i64>, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, intent_ordinal, terminal_delivery_seq, sha256(convert_to(to_jsonb(t)::text,'UTF8')) FROM orders t ORDER BY id LIMIT $1",
+    ).bind(witness.order_count + 1).fetch_all(&mut **tx).await?;
+    let fills: Vec<(Uuid, Uuid, i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, order_id, delivery_seq, sha256(convert_to(to_jsonb(t)::text,'UTF8')) FROM fills t ORDER BY id LIMIT $1",
+    ).bind(witness.fill_count + 1).fetch_all(&mut **tx).await?;
+    let orders = orders
+        .into_iter()
+        .map(|(id, intent, terminal_sequence, hash)| {
+            let n = intent
+                .to_u64()
+                .filter(|n| Decimal::from(*n) == intent)
+                .ok_or(CheckpointStoreError::Corrupt)?;
+            Ok(PeriodicOrderRow {
+                id,
+                intent: n,
+                terminal_sequence,
+                sha256: hash.try_into().map_err(|_| CheckpointStoreError::Corrupt)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let fills = fills
+        .into_iter()
+        .map(|(id, order_id, delivery_sequence, hash)| {
+            Ok(PeriodicFillRow {
+                id,
+                order_id,
+                delivery_sequence,
+                sha256: hash.try_into().map_err(|_| CheckpointStoreError::Corrupt)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(PeriodicJournalRows { orders, fills })
+}
+
 async fn witness(
     tx: &mut Transaction<'_, Postgres>,
     prefix: CompletedPrefix,
@@ -280,11 +330,16 @@ impl OrderStore {
             if claim != Some((owner.to_owned(),expected)) {return Err(CheckpointStoreError::Boundary);}
             select_head(&mut tx,owner,Some(previous)).await?;
             let row=witness(&mut tx,prefix,next).await?;
-            Ok(apexes_strategy::PeriodicExecutionPrefix {
+            let rows = periodic_rows(&mut tx, &row).await?;
+            let result = apexes_strategy::PeriodicExecutionPrefix {
+                owner_sha256: format!("{:x}", Sha256::digest(owner.as_bytes())),
+                rows,
                 run_scope:row.run_scope,last_intent:row.last_intent,
                 fill_sequence:row.fill_sequence,terminal_sequence:row.terminal_sequence,
                 order_count:row.order_count,fill_count:row.fill_count,journal_sha256:row.journal_sha256,
-            })
+            };
+            if !result.valid_rows() {return Err(CheckpointStoreError::Boundary);}
+            Ok(result)
         }.await;
         tx.rollback().await?;
         result

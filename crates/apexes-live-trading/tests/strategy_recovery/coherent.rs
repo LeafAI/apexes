@@ -2150,6 +2150,127 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
         }
         let (earlier, early) = &successes[0];
         let (later, late) = &successes[1];
+        use apexes_backtest::periodic_commitment::{
+            PeriodicCandidateSelection, compare_periodic_extension,
+        };
+        let earlier_digest = earlier.commitment_sha256().unwrap();
+        let later_digest = later.commitment_sha256().unwrap();
+        let earlier_selected = PeriodicCandidateSelection {
+            candidate: earlier,
+            sha256: &earlier_digest,
+        };
+        let later_selected = PeriodicCandidateSelection {
+            candidate: later,
+            sha256: &later_digest,
+        };
+        compare_periodic_extension(earlier_selected, later_selected).unwrap();
+        assert!(compare_periodic_extension(later_selected, earlier_selected).is_err());
+        assert!(
+            compare_periodic_extension(
+                earlier_selected,
+                PeriodicCandidateSelection {
+                    sha256: &"0".repeat(64),
+                    ..later_selected
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(earlier.execution.owner_sha256, OWNER_SHA256);
+        assert_eq!(later.execution.owner_sha256, OWNER_SHA256);
+        assert_eq!(earlier.execution.rows.orders[0].id, ids[0].0);
+        assert_eq!(earlier.execution.rows.orders[0].intent, 1);
+        assert_eq!(later.execution.rows.orders.len(), 2);
+        assert_eq!(later.execution.rows.fills.len(), 2);
+        let mut changed = (*later).clone();
+        changed
+            .execution
+            .rows
+            .orders
+            .iter_mut()
+            .find(|r| r.id == ids[0].0)
+            .unwrap()
+            .sha256[0] ^= 1;
+        changed.execution.journal_sha256 = changed.execution.rows.journal_sha256();
+        let changed_digest = changed.commitment_sha256().unwrap();
+        assert!(
+            compare_periodic_extension(
+                earlier_selected,
+                PeriodicCandidateSelection {
+                    candidate: &changed,
+                    sha256: &changed_digest
+                }
+            )
+            .is_err()
+        );
+        let mut changed = (*later).clone();
+        changed
+            .execution
+            .rows
+            .fills
+            .iter_mut()
+            .find(|r| r.order_id == ids[0].0)
+            .unwrap()
+            .sha256[0] ^= 1;
+        changed.execution.journal_sha256 = changed.execution.rows.journal_sha256();
+        let changed_digest = changed.commitment_sha256().unwrap();
+        assert!(
+            compare_periodic_extension(
+                earlier_selected,
+                PeriodicCandidateSelection {
+                    candidate: &changed,
+                    sha256: &changed_digest
+                }
+            )
+            .is_err()
+        );
+        let mut changed = (*later).clone();
+        changed
+            .execution
+            .rows
+            .fills
+            .iter_mut()
+            .find(|r| r.order_id == ids[1].0)
+            .unwrap()
+            .order_id = ids[0].0;
+        let changed_digest = changed.commitment_sha256().unwrap();
+        assert!(
+            compare_periodic_extension(
+                earlier_selected,
+                PeriodicCandidateSelection {
+                    candidate: &changed,
+                    sha256: &changed_digest
+                }
+            )
+            .is_err()
+        );
+        let mut changed = (*later).clone();
+        changed.execution.owner_sha256 = "a".repeat(64);
+        let changed_digest = changed.commitment_sha256().unwrap();
+        assert!(
+            compare_periodic_extension(
+                earlier_selected,
+                PeriodicCandidateSelection {
+                    candidate: &changed,
+                    sha256: &changed_digest
+                }
+            )
+            .is_err()
+        );
+        let mut changed = (*later).clone();
+        changed.envelope = capture(&Probe::new(9999), identity(), changed.cursor).unwrap();
+        assert!(
+            compare_periodic_extension(
+                earlier_selected,
+                PeriodicCandidateSelection {
+                    candidate: &changed,
+                    sha256: &later_digest
+                }
+            )
+            .is_err()
+        );
+        let mut changed = (*later).clone();
+        changed.observation_bytes.push(b' ');
+        assert!(changed.commitment_sha256().is_err());
         assert_eq!(earlier.execution.run_scope, later.execution.run_scope);
         assert!(earlier.execution.fill_sequence < later.execution.fill_sequence);
         assert!(earlier.execution.terminal_sequence < later.execution.terminal_sequence);
@@ -2331,6 +2452,228 @@ async fn no_completed_market_observation_does_not_publish_a_checkpoint() {
     assert!(result.is_err());
     assert!(health.is_engaged());
     assert_old_head(&fixture, &selection).await;
+    fixture.cleanup().await;
+}
+
+// The actual locked journal is qualified against separately constructed
+// test-only observation evidence; this does not model live replay provenance.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn periodic_extension_requires_fresh_locked_execution() {
+    use apexes_backtest::{
+        PortfolioLedger,
+        observation_receipt::{CapturedObservations, FillObservationPrefix},
+        periodic_capture::PeriodicCandidate,
+        periodic_commitment::{
+            PeriodicCandidateSelection, PeriodicCommitmentError, compare_periodic_extension,
+        },
+    };
+    use apexes_live_trading::periodic_extension::qualify_periodic_extension;
+    let fixture = Fixture::new().await;
+    let selection = fixture.seed().await;
+    let gateway = Arc::new(MockExecutionGateway::new());
+    let registry = registry_with(
+        gateway.clone(),
+        Arc::new(MockMarketDataProvider {
+            events: vec![],
+            keep_open: true,
+        }),
+    );
+    let (mut manager, config, health) = fixture.manager(&registry).await;
+    manager
+        .claim_strategy_startup(selection.receipt(), OWNER_SHA256, &config.ems_postgres_url)
+        .await
+        .unwrap();
+    health.startup_ready();
+    let scope = uuid::Uuid::new_v4();
+    let mut ledger = PortfolioLedger::new(
+        config
+            .instruments
+            .iter()
+            .map(|i| (i.symbol.clone(), i.clone()))
+            .collect(),
+        config.initial_balances.clone(),
+    );
+    let records = (1..=3)
+        .map(|i| {
+            let mut event = sample_events().pop().unwrap();
+            let at = cursor().observed_at + chrono::TimeDelta::seconds(i);
+            if let MarketEvent::Trade(t) = &mut event {
+                t.timestamp = at;
+            }
+            CompletedObservation {
+                cursor: StateCursor {
+                    ordinal: cursor().ordinal + i as u64,
+                    observed_at: at,
+                },
+                event,
+            }
+        })
+        .collect::<Vec<_>>();
+    let make_candidate = |count: usize, execution, ledger: &PortfolioLedger, prefixes| {
+        let through = records[count - 1].cursor;
+        let event_scope = vec![(Venue::Binance, "BTCUSDT".into())];
+        let capture = CapturedObservations {
+            receipt: ObservationReceipt::build(
+                cursor(),
+                through,
+                ObservationClock::SourceAvailability,
+                &event_scope,
+                &records[..count],
+            )
+            .unwrap(),
+            scope: event_scope,
+            records: records[..count].to_vec(),
+            registered_risk: None,
+            market_monitor_unqualified: false,
+            margin_monitor_unqualified: false,
+            market_monitor: None,
+            margin_tiers: None,
+            ledger: Some(ledger.inspect_evidence().unwrap()),
+            fill_observation_prefixes: Some(prefixes),
+            opening_risk: Some(apexes_backtest::observation_receipt::OpeningRiskSnapshot {
+                captured_at: cursor().observed_at,
+                registered_risk: None,
+                market_monitor: None,
+            }),
+            closing_risk_captured_at: Some(through.observed_at),
+            equity_observations: Some(vec![]),
+            order_acceptances: Some(vec![]),
+            risk_fill_observations: Some(vec![]),
+            margin_ticks: Some(vec![]),
+        };
+        PeriodicCandidate {
+            predecessor: selection.receipt().clone(),
+            cursor: through,
+            envelope: apexes_strategy::checkpoint::capture(
+                &Probe::new(42 + count as u64),
+                identity(),
+                through,
+            )
+            .unwrap(),
+            observation_bytes: capture.encode_durable().unwrap(),
+            execution,
+        }
+    };
+    let first = records[0].cursor;
+    let first_envelope = capture(&Probe::new(43), identity(), first).unwrap();
+    let empty = manager
+        .inspect_periodic_candidate_prefix(selection.receipt(), first, scope, 0, &first_envelope)
+        .await
+        .unwrap();
+    let earlier = make_candidate(1, empty.clone(), &ledger, vec![]);
+    let earlier_digest = earlier.commitment_sha256().unwrap();
+    let earlier_selected = PeriodicCandidateSelection {
+        candidate: &earlier,
+        sha256: &earlier_digest,
+    };
+    let second = records[1].cursor;
+    let second_envelope = capture(&Probe::new(44), identity(), second).unwrap();
+    let second_empty = make_candidate(2, empty, &ledger, vec![]);
+    let second_empty_digest = second_empty.commitment_sha256().unwrap();
+    let second_empty_selected = PeriodicCandidateSelection {
+        candidate: &second_empty,
+        sha256: &second_empty_digest,
+    };
+    qualify_periodic_extension(&mut manager, earlier_selected, second_empty_selected)
+        .await
+        .unwrap();
+    let id = manager
+        .submit_correlated_order(
+            callback_probe_intent(false),
+            &HashMap::new(),
+            &config.initial_balances,
+            apexes_oms::IntentLink {
+                run_scope: scope,
+                intent_id: IntentId(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        qualify_periodic_extension(&mut manager, earlier_selected, second_empty_selected).await,
+        Err(PeriodicCommitmentError::FreshInspection)
+    );
+    let exchange_id = manager.open_orders()[&id].exchange_order_id.clone();
+    let (updates, _stream) = futures::channel::mpsc::unbounded();
+    publish_mock_fill(
+        &gateway,
+        &updates,
+        id,
+        exchange_id.clone(),
+        "periodic-fresh-fill",
+    );
+    manager
+        .apply_exchange_update(id, exchange_id, OrderStatus::Filled)
+        .await
+        .unwrap();
+    let staged = manager.durable_fill_batch().await.unwrap();
+    assert_eq!(staged.len(), 1);
+    ledger.apply_fill(&staged[0]).unwrap();
+    let fill_ids = [staged[0].id];
+    manager.acknowledge_fill_batch(&fill_ids, true).await;
+    manager.acknowledge_fill_notifications(&fill_ids, true);
+    assert_eq!(manager.ready_terminal_batch().await.len(), 1);
+    manager.acknowledge_terminal_batch(&[id]);
+    let completed = manager
+        .inspect_periodic_candidate_prefix(selection.receipt(), second, scope, 1, &second_envelope)
+        .await
+        .unwrap();
+    let later = make_candidate(
+        2,
+        completed,
+        &ledger,
+        vec![FillObservationPrefix {
+            fill_id: fill_ids[0],
+            observations: 1,
+        }],
+    );
+    let later_digest = later.commitment_sha256().unwrap();
+    let later_selected = PeriodicCandidateSelection {
+        candidate: &later,
+        sha256: &later_digest,
+    };
+    qualify_periodic_extension(&mut manager, earlier_selected, later_selected)
+        .await
+        .unwrap();
+    assert_eq!(
+        qualify_periodic_extension(&mut manager, earlier_selected, second_empty_selected).await,
+        Err(PeriodicCommitmentError::FreshInspection)
+    );
+    let mut forged = later.clone();
+    forged.execution.rows.orders[0].sha256[0] ^= 1;
+    forged.execution.journal_sha256 = forged.execution.rows.journal_sha256();
+    let forged_digest = forged.commitment_sha256().unwrap();
+    let forged_selected = PeriodicCandidateSelection {
+        candidate: &forged,
+        sha256: &forged_digest,
+    };
+    compare_periodic_extension(earlier_selected, forged_selected).unwrap();
+    assert_eq!(
+        qualify_periodic_extension(&mut manager, earlier_selected, forged_selected).await,
+        Err(PeriodicCommitmentError::FreshInspection)
+    );
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    let mut lease = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT singleton FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE",
+    )
+    .fetch_one(&mut *lease)
+    .await
+    .unwrap();
+    assert_eq!(
+        qualify_periodic_extension(&mut manager, earlier_selected, later_selected).await,
+        Err(PeriodicCommitmentError::FreshInspection)
+    );
+    lease.rollback().await.unwrap();
+    pool.close().await;
+    qualify_periodic_extension(&mut manager, earlier_selected, later_selected)
+        .await
+        .unwrap();
+    assert!(!health.is_engaged());
+    drop(manager);
+    assert_old_head(&fixture, &selection).await;
+    assert_eq!(fixture.claim_count().await, 1);
     fixture.cleanup().await;
 }
 

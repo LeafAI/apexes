@@ -268,8 +268,11 @@ pub trait OrderExecutor: Send + Sync {
 
 /// Current-process durable execution-prefix inspection, not a committed
 /// checkpoint receipt or startup authority.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PeriodicExecutionPrefix {
+    pub owner_sha256: String,
+    pub rows: crate::periodic_journal::PeriodicJournalRows,
     pub run_scope: uuid::Uuid,
     pub last_intent: u64,
     pub fill_sequence: i64,
