@@ -167,7 +167,7 @@ impl ReferenceCoverageReceipt {
         receipt.encode()?;
         Ok(receipt)
     }
-    fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
         let b = &self.body;
         b.agreement.encode()?;
         b.reference.encode()?;
@@ -182,6 +182,9 @@ impl ReferenceCoverageReceipt {
     }
     pub fn sha256(&self) -> &str {
         &self.sha256
+    }
+    pub(crate) fn reference(&self) -> &ReferenceObservationReceipt {
+        &self.body.reference
     }
     pub fn qualification(&self) -> &ReferenceObservationQualification {
         &self.body.coverage

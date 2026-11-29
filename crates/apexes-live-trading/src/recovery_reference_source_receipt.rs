@@ -1,0 +1,526 @@
+//! F04.05: durable raw-depth comparison evidence, not authenticated origin.
+use crate::{
+    DepthSourceSelection, ReferenceCoverageReceipt, ReferenceCoverageReceiptSelection,
+    ReferenceObservationSelection, ReferenceSequenceSelection, ReferenceSourceQualification,
+    ReferenceSuccessorSelection, SeededRiskSequenceRun, SeededRiskSuccessorReceiptSelection,
+    SeededRiskSuccessorRun, SourceDepthEvidence, SourceRangeKind, StrategyRecoveryError,
+    SuccessorInspectionError, inspect_reference_sequence_depth_sources,
+    inspect_reference_successor_depth_sources,
+    recovery_collection_receipt::digest,
+    strategy_recovery::{digest_valid, read_bounded_receipt_file, write_receipt_file},
+};
+use apexes_backtest::{collector_receipts::CaptureMarket, observation_receipt::ObservationClock};
+use apexes_core::Venue;
+use apexes_strategy::{Strategy, checkpoint::StateCursor};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+};
+use uuid::Uuid;
+
+const DOMAIN: &[u8] = b"apexes-reference-depth-source-receipt-v1:";
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_EVENTS: usize = 8192;
+
+#[derive(Clone, Copy)]
+pub struct ReferenceDepthSourceSelection<'a> {
+    pub reference: ReferenceObservationSelection<'a>,
+    pub coverage: ReferenceCoverageReceiptSelection<'a>,
+    pub sources: &'a [DepthSourceSelection<'a>],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Body {
+    version: u32,
+    coverage: ReferenceCoverageReceipt,
+    qualification: ReferenceSourceQualification,
+}
+
+// The report is retained as a commitment to the reconciled original
+// collector. Validate the partition of its complete event-index range;
+// never infer unseen events or authentication from these summaries.
+fn valid_source(source: &SourceDepthEvidence) -> bool {
+    let c = &source.collector;
+    if c.market != CaptureMarket::Spot
+        || c.independently_attested
+        || c.upstream_completeness_verified
+        || Uuid::parse_str(&c.run_id)
+            .ok()
+            .is_none_or(|id| id.to_string() != c.run_id)
+        || c.source_id != format!("binance-raw:spot:{}", c.run_id)
+        || c.symbol.is_empty()
+        || c.symbol.len() > 128
+        || !c
+            .symbol
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        || !digest_valid(&c.journal_sha256)
+        || !digest_valid(&source.manifest_sha256)
+        || !digest_valid(&source.replay_sha256)
+        || !(1..=MAX_EVENTS).contains(&c.event_count)
+        || !(1..=c.event_count).contains(&c.committed_batches)
+        || c.event_count > c.committed_batches.saturating_mul(64)
+        || c.invalidations > c.event_count
+        || source.matches.is_empty()
+        || source.matches.len() > c.event_count
+    {
+        return false;
+    }
+    let Some(s) = &c.segmentation else {
+        return false;
+    };
+    if s.segments.is_empty() || s.segments.len() + s.gaps.len() > c.event_count {
+        return false;
+    }
+    let mut parts = Vec::new();
+    for seg in &s.segments {
+        if seg.increments == 0
+            || seg.end_index_exclusive.checked_sub(seg.start_index) != seg.increments.checked_add(1)
+            || seg.final_sequence <= seg.snapshot_sequence
+            || seg.first_observed_at > seg.last_observed_at
+        {
+            return false;
+        }
+        parts.push((
+            seg.start_index,
+            seg.end_index_exclusive,
+            false,
+            seg.first_observed_at,
+            seg.last_observed_at,
+        ));
+    }
+    let mut invalidations = 0usize;
+    for gap in &s.gaps {
+        let Some(n) = gap
+            .end_index_exclusive
+            .checked_sub(gap.first_invalidation_index)
+            .filter(|n| *n > 0)
+        else {
+            return false;
+        };
+        let Some(total) = invalidations.checked_add(n) else {
+            return false;
+        };
+        invalidations = total;
+        if gap.first_invalidation_at > gap.last_invalidation_at {
+            return false;
+        }
+        parts.push((
+            gap.first_invalidation_index,
+            gap.end_index_exclusive,
+            true,
+            gap.first_invalidation_at,
+            gap.last_invalidation_at,
+        ));
+    }
+    if invalidations != c.invalidations
+        || !s
+            .segments
+            .windows(2)
+            .all(|w| w[0].start_index < w[1].start_index)
+        || !s
+            .gaps
+            .windows(2)
+            .all(|w| w[0].first_invalidation_index < w[1].first_invalidation_index)
+    {
+        return false;
+    }
+    parts.sort_by_key(|p| p.0);
+    if parts.first().is_none_or(|p| p.0 != 0)
+        || parts.last().is_none_or(|p| p.1 != c.event_count)
+        || !parts
+            .windows(2)
+            .all(|w| w[0].1 == w[1].0 && w[0].2 != w[1].2 && w[0].4 <= w[1].3)
+    {
+        return false;
+    }
+    for gap in &s.gaps {
+        let prev = s
+            .segments
+            .iter()
+            .find(|seg| seg.end_index_exclusive == gap.first_invalidation_index);
+        let next = s
+            .segments
+            .iter()
+            .find(|seg| seg.start_index == gap.end_index_exclusive);
+        if gap.previous_valid_at != prev.map(|seg| seg.last_observed_at)
+            || gap.next_snapshot_at != next.map(|seg| seg.first_observed_at)
+        {
+            return false;
+        }
+    }
+    if !source.matches.windows(2).all(|w| {
+        w[0].source_event_index.checked_add(1) == Some(w[1].source_event_index)
+            && w[0].cursor.ordinal < w[1].cursor.ordinal
+            && w[0].cursor.observed_at <= w[1].cursor.observed_at
+    }) {
+        return false;
+    }
+    for (i, m) in source.matches.iter().enumerate() {
+        let index = m.source_event_index;
+        let at = m.cursor.observed_at;
+        if index >= c.event_count {
+            return false;
+        }
+        if let Some(gap) = s
+            .gaps
+            .iter()
+            .find(|g| g.first_invalidation_index <= index && index < g.end_index_exclusive)
+        {
+            if !m.invalidation
+                || !m.snapshot
+                || m.sequence.is_some()
+                || m.source_range.is_some()
+                || at < gap.first_invalidation_at
+                || at > gap.last_invalidation_at
+                || (index == gap.first_invalidation_index && at != gap.first_invalidation_at)
+                || (index + 1 == gap.end_index_exclusive && at != gap.last_invalidation_at)
+            {
+                return false;
+            }
+        } else if let Some(seg) = s
+            .segments
+            .iter()
+            .find(|s| s.start_index <= index && index < s.end_index_exclusive)
+        {
+            let Some(seq) = m.sequence else {
+                return false;
+            };
+            if m.invalidation
+                || at < seg.first_observed_at
+                || at > seg.last_observed_at
+                || (index + 1 == seg.end_index_exclusive
+                    && (seq != seg.final_sequence || at != seg.last_observed_at))
+            {
+                return false;
+            }
+            if index == seg.start_index {
+                if !m.snapshot
+                    || m.source_range.is_some()
+                    || seq != seg.snapshot_sequence
+                    || at != seg.first_observed_at
+                {
+                    return false;
+                }
+            } else {
+                let Some(r) = m.source_range else {
+                    return false;
+                };
+                if m.snapshot
+                    || r.previous_final.is_some()
+                    || r.first > r.last
+                    || r.last != seq
+                    || seq <= seg.snapshot_sequence
+                    || seq > seg.final_sequence
+                {
+                    return false;
+                }
+                if i > 0 {
+                    let Some(prior) = source.matches[i - 1].sequence else {
+                        return false;
+                    };
+                    if seq <= prior
+                        || prior
+                            .checked_add(1)
+                            .is_none_or(|n| n < r.first || n > r.last)
+                    {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+impl Body {
+    fn valid(&self) -> bool {
+        let q = &self.qualification;
+        let reference = self.coverage.reference();
+        let h = reference.history();
+        let c = self.coverage.qualification();
+        if self.version != 1
+            || q.coverage_sha256 != self.coverage.sha256()
+            || q.reference_sha256 != reference.sha256()
+            || h.clock != ObservationClock::SourceAvailability
+            || q.sources.is_empty()
+            || q.sources.len() > 128
+            || !q
+                .sources
+                .windows(2)
+                .all(|w| w[0].collector.symbol < w[1].collector.symbol)
+            || q.ranges.is_empty()
+            || q.ranges.len() > h.count
+        {
+            return false;
+        }
+        let index = |cursor: StateCursor| {
+            let n = usize::try_from(cursor.ordinal.checked_sub(h.predecessor.ordinal)?).ok()?;
+            (n <= h.count
+                && cursor.observed_at >= h.predecessor.observed_at
+                && cursor.observed_at <= h.through.observed_at)
+                .then_some(n)
+        };
+        let mut anchors = BTreeMap::from([(0, h.predecessor), (h.count, h.through)]);
+        let mut anchor = |cursor: StateCursor| {
+            let Some(n) = index(cursor) else {
+                return false;
+            };
+            match anchors.entry(n) {
+                std::collections::btree_map::Entry::Occupied(e) => *e.get() == cursor,
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(cursor);
+                    true
+                }
+            }
+        };
+        let mut only = vec![false; h.count];
+        for r in &c.reference_only {
+            let (Some(a), Some(b)) = (index(r.predecessor), index(r.through)) else {
+                return false;
+            };
+            if !anchor(r.predecessor) || !anchor(r.through) || a >= b {
+                return false;
+            }
+            only[a..b].fill(true);
+        }
+        for r in &c.runs {
+            if !anchor(r.opening.predecessor)
+                || !anchor(r.opening.through)
+                || !anchor(r.capture.predecessor)
+                || !anchor(r.capture.through)
+            {
+                return false;
+            }
+        }
+        let mut supported = vec![false; h.count];
+        let mut ids = HashSet::new();
+        let mut total = 0usize;
+        for source in &q.sources {
+            if !valid_source(source)
+                || !ids.insert(&source.collector.source_id)
+                || !reference
+                    .scope()
+                    .contains(&(Venue::Binance, source.collector.symbol.clone()))
+            {
+                return false;
+            }
+            // Known segment/gap endpoints inside the reference window
+            // cannot be omitted from the claimed contiguous mapping.
+            let segmentation = source.collector.segmentation.as_ref().expect("validated");
+            let inside = |at| at > h.predecessor.observed_at && at <= h.through.observed_at;
+            let first = source.matches[0].source_event_index;
+            let last = source.matches.last().expect("validated").source_event_index;
+            for (a, b, at_a, at_b) in segmentation
+                .segments
+                .iter()
+                .map(|s| {
+                    (
+                        s.start_index,
+                        s.end_index_exclusive,
+                        s.first_observed_at,
+                        s.last_observed_at,
+                    )
+                })
+                .chain(segmentation.gaps.iter().map(|g| {
+                    (
+                        g.first_invalidation_index,
+                        g.end_index_exclusive,
+                        g.first_invalidation_at,
+                        g.last_invalidation_at,
+                    )
+                }))
+            {
+                if (inside(at_a) && !(first..=last).contains(&a))
+                    || (inside(at_b) && !(first..=last).contains(&(b - 1)))
+                {
+                    return false;
+                }
+            }
+            total += source.collector.event_count;
+            if total > MAX_EVENTS {
+                return false;
+            }
+            for m in &source.matches {
+                let Some(n) = index(m.cursor).filter(|n| *n > 0) else {
+                    return false;
+                };
+                if m.cursor.observed_at <= h.predecessor.observed_at
+                    || !anchor(m.cursor)
+                    || supported[n - 1]
+                {
+                    return false;
+                }
+                supported[n - 1] = true;
+            }
+        }
+        let kind = |i| match (only[i], supported[i]) {
+            (false, true) => SourceRangeKind::CoveredDepth,
+            (true, true) => SourceRangeKind::ReferenceOnlyDepth,
+            (false, false) => SourceRangeKind::CoveredUnsupported,
+            (true, false) => SourceRangeKind::ReferenceOnlyUnsupported,
+        };
+        let mut end = 0usize;
+        let mut prior = None;
+        for r in &q.ranges {
+            let (Some(a), Some(b)) = (index(r.predecessor), index(r.through)) else {
+                return false;
+            };
+            if a != end
+                || a >= b
+                || b - a != r.count
+                || prior == Some(r.kind)
+                || !anchor(r.predecessor)
+                || !anchor(r.through)
+                || (a..b).any(|i| kind(i) != r.kind)
+            {
+                return false;
+            }
+            end = b;
+            prior = Some(r.kind);
+        }
+        end == h.count
+            && anchors
+                .values()
+                .zip(anchors.values().skip(1))
+                .all(|(a, b)| a.observed_at <= b.observed_at)
+    }
+}
+
+/// Structural validation alone does not prove source payload or identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceDepthSourceReceipt {
+    body: Body,
+    sha256: String,
+}
+#[derive(Clone, Copy)]
+pub struct ReferenceDepthSourceReceiptSelection<'a> {
+    pub receipt: &'a ReferenceDepthSourceReceipt,
+    pub sha256: &'a str,
+}
+impl ReferenceDepthSourceReceipt {
+    fn issue(body: Body) -> Result<Self, StrategyRecoveryError> {
+        let sha256 = digest(DOMAIN, &body)?;
+        let receipt = Self { body, sha256 };
+        receipt.encode()?;
+        Ok(receipt)
+    }
+    fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
+        self.body.coverage.encode()?;
+        if !self.body.valid() || self.sha256 != digest(DOMAIN, &self.body)? {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        let bytes = serde_json::to_vec(self).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Ok(bytes)
+    }
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+    pub fn qualification(&self) -> &ReferenceSourceQualification {
+        &self.body.qualification
+    }
+    pub fn write_new(&self, path: &Path) -> Result<(), StrategyRecoveryError> {
+        write_receipt_file(path, &self.encode()?)
+    }
+    pub fn read(path: &Path, selected: &str) -> Result<Self, StrategyRecoveryError> {
+        let bytes = read_bounded_receipt_file(path, MAX_BYTES)?;
+        let receipt: Self =
+            serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+        if receipt.sha256 != selected || receipt.encode()? != bytes {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Ok(receipt)
+    }
+}
+
+pub async fn inspect_reference_successor_depth_source_receipt<S: Strategy, T: Strategy>(
+    prior: SeededRiskSuccessorRun<'_, S>,
+    next: SeededRiskSuccessorRun<'_, T>,
+    original: ReferenceSuccessorSelection<'_>,
+    source: ReferenceDepthSourceSelection<'_>,
+) -> Result<ReferenceDepthSourceReceipt, SuccessorInspectionError> {
+    let qualification = Box::pin(inspect_reference_successor_depth_sources(
+        prior,
+        next,
+        original,
+        source.reference,
+        source.coverage,
+        source.sources,
+    ))
+    .await?;
+    Ok(ReferenceDepthSourceReceipt::issue(Body {
+        version: 1,
+        coverage: source.coverage.receipt.clone(),
+        qualification,
+    })?)
+}
+pub async fn requalify_reference_successor_depth_source_receipt<S: Strategy, T: Strategy>(
+    prior: SeededRiskSuccessorRun<'_, S>,
+    next: SeededRiskSuccessorRun<'_, T>,
+    original: ReferenceSuccessorSelection<'_>,
+    source: ReferenceDepthSourceSelection<'_>,
+    selected: ReferenceDepthSourceReceiptSelection<'_>,
+) -> Result<(), SuccessorInspectionError> {
+    selected.receipt.encode()?;
+    if selected.sha256 != selected.receipt.sha256()
+        || *selected.receipt
+            != Box::pin(inspect_reference_successor_depth_source_receipt(
+                prior, next, original, source,
+            ))
+            .await?
+    {
+        return Err(StrategyRecoveryError::InvalidReceipt.into());
+    }
+    Ok(())
+}
+pub async fn inspect_reference_sequence_depth_source_receipt<S: Strategy>(
+    runs: &mut [SeededRiskSequenceRun<'_>],
+    links: &[SeededRiskSuccessorReceiptSelection<'_>],
+    strategies: impl FnMut(usize) -> ((S, S), (S, S)),
+    original: ReferenceSequenceSelection<'_>,
+    source: ReferenceDepthSourceSelection<'_>,
+) -> Result<ReferenceDepthSourceReceipt, SuccessorInspectionError> {
+    let qualification = Box::pin(inspect_reference_sequence_depth_sources(
+        runs,
+        links,
+        strategies,
+        original,
+        source.reference,
+        source.coverage,
+        source.sources,
+    ))
+    .await?;
+    Ok(ReferenceDepthSourceReceipt::issue(Body {
+        version: 1,
+        coverage: source.coverage.receipt.clone(),
+        qualification,
+    })?)
+}
+pub async fn requalify_reference_sequence_depth_source_receipt<S: Strategy>(
+    runs: &mut [SeededRiskSequenceRun<'_>],
+    links: &[SeededRiskSuccessorReceiptSelection<'_>],
+    strategies: impl FnMut(usize) -> ((S, S), (S, S)),
+    original: ReferenceSequenceSelection<'_>,
+    source: ReferenceDepthSourceSelection<'_>,
+    selected: ReferenceDepthSourceReceiptSelection<'_>,
+) -> Result<(), SuccessorInspectionError> {
+    selected.receipt.encode()?;
+    if selected.sha256 != selected.receipt.sha256()
+        || *selected.receipt
+            != Box::pin(inspect_reference_sequence_depth_source_receipt(
+                runs, links, strategies, original, source,
+            ))
+            .await?
+    {
+        return Err(StrategyRecoveryError::InvalidReceipt.into());
+    }
+    Ok(())
+}

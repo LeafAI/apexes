@@ -131,6 +131,14 @@ pub use recovery_transition::{
     RiskProgressionHandoffSelection, RiskProgressionWitness, TransitionEvidence,
 };
 
+mod recovery_reference_source_receipt;
+pub use recovery_reference_source_receipt::{
+    ReferenceDepthSourceReceipt, ReferenceDepthSourceReceiptSelection,
+    ReferenceDepthSourceSelection, inspect_reference_sequence_depth_source_receipt,
+    inspect_reference_successor_depth_source_receipt,
+    requalify_reference_sequence_depth_source_receipt,
+    requalify_reference_successor_depth_source_receipt,
+};
 mod recovery_reference_source;
 pub use recovery_reference_source::{
     DepthSourceSelection, ReferenceSourceQualification, ReferenceSourceRange, SourceDepthEvidence,
