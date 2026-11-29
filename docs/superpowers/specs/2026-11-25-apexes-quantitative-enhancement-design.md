@@ -289,3 +289,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Independent reference observation qualification](2026-11-29-apexes-reference-observation-history-design.md) compares the retained observation union to an independently selected supplied reference and identifies reference-only ranges without treating them as actual execution or authenticated source data.
 
 [Durable reference-coverage witness](2026-11-29-apexes-sealed-reference-coverage-design.md) retains independently selected agreement and reference receipts, ordered coverage and exact union/complement arithmetic; fresh original evidence remains mandatory.
+
+[Reference depth source qualification](2026-11-29-apexes-reference-depth-source-design.md) rechecks independently selected original collector journals and ordered manifests against an exact reference depth window, without treating supplied collector integrity as authenticated source provenance.

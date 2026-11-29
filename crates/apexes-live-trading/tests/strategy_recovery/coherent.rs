@@ -5928,6 +5928,23 @@ async fn verify_reference_history_sequence(
         timestamp: extra.cursor.observed_at,
     });
     records.push(extra);
+    let depth_start = records.last().unwrap().cursor;
+    for (i, event) in reference_depth_events(depth_start.observed_at)
+        .into_iter()
+        .enumerate()
+    {
+        let MarketEvent::Depth(d) = &event else {
+            unreachable!()
+        };
+        records.push(CompletedObservation {
+            cursor: StateCursor {
+                ordinal: depth_start.ordinal + i as u64 + 1,
+                observed_at: d.timestamp,
+            },
+            event,
+        });
+    }
+
     let reference = build_reference_history(
         OWNER_SHA256,
         &scope,
@@ -5959,7 +5976,7 @@ async fn verify_reference_history_sequence(
         vec![live::ReferenceOnlyRange {
             predecessor: through,
             through: records.last().unwrap().cursor,
-            count: 1
+            count: 3
         }]
     );
     assert_eq!(
@@ -6035,7 +6052,7 @@ async fn verify_reference_history_sequence(
             scope.as_slice(),
             start,
             ObservationClock::SourceAvailability,
-            &records[..records.len() - 2],
+            &records[..records.len() - 4],
         ),
         (
             OWNER_SHA256,
@@ -6080,6 +6097,246 @@ async fn verify_reference_history_sequence(
         qualified,
         Box::pin(live::inspect_reference_observation_sequence(
             runs, links, instances, selected, evidence
+        ))
+        .await
+        .unwrap()
+    );
+}
+
+fn reference_depth_events(at: chrono::DateTime<chrono::Utc>) -> Vec<MarketEvent> {
+    use apexes_core::{DepthSourceRange, DepthUpdate, PriceLevel};
+    vec![
+        MarketEvent::Depth(DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids: vec![PriceLevel {
+                price: dec!(109),
+                quantity: dec!(1),
+            }],
+            asks: vec![PriceLevel {
+                price: dec!(111),
+                quantity: dec!(2),
+            }],
+            sequence: Some(100),
+            source_range: None,
+            is_snapshot: true,
+            timestamp: at + chrono::TimeDelta::seconds(1),
+        }),
+        MarketEvent::Depth(DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids: vec![PriceLevel {
+                price: dec!(109),
+                quantity: dec!(3),
+            }],
+            asks: vec![],
+            sequence: Some(101),
+            source_range: Some(DepthSourceRange {
+                first: 101,
+                last: 101,
+                previous_final: None,
+            }),
+            is_snapshot: false,
+            timestamp: at + chrono::TimeDelta::seconds(2),
+        }),
+    ]
+}
+
+fn source_fixture(
+    events: &[MarketEvent],
+) -> (
+    apexes_backtest::collector_receipts::CollectorEvidence,
+    apexes_backtest::historical_dataset::DatasetManifest,
+    String,
+    String,
+) {
+    use apexes_backtest::{
+        collector_receipts::CollectorEvidence,
+        historical_dataset::{DatasetDefinition, DatasetStream, StreamKind, seal_dataset},
+    };
+    use sha2::{Digest, Sha256};
+    let run_id = "12345678-1234-4234-8234-123456789abc";
+    let id = format!("binance-raw:spot:{run_id}");
+    let MarketEvent::Depth(first) = &events[0] else {
+        unreachable!()
+    };
+    let MarketEvent::Depth(last) = events.last().unwrap() else {
+        unreachable!()
+    };
+    let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(events).unwrap()));
+    let journal = format!(
+        "{}\n{}\n{}\n{}\n",
+        serde_json::json!({"kind":"header","schema_version":1,"run_id":run_id,"symbol":"BTCUSDT","market":"spot","started_at":first.timestamp-chrono::TimeDelta::seconds(1)}),
+        serde_json::json!({"kind":"intent","batch_index":0,"expected_count":events.len(),"payload_sha256":hash,"invalidations":0}),
+        serde_json::json!({"kind":"commit","batch_index":0}),
+        serde_json::json!({"kind":"terminal","stopped":true,"reason":null,"committed_batches":1}),
+    );
+    let manifest = seal_dataset(
+        DatasetDefinition {
+            dataset_id: "reference-source-test".into(),
+            version: "v1".into(),
+            source_id: id,
+            start_day: first.timestamp.date_naive(),
+            end_day_exclusive: last.timestamp.date_naive().succ_opt().unwrap(),
+            streams: vec![DatasetStream {
+                venue: Venue::Binance,
+                symbol: "BTCUSDT".into(),
+                kind: StreamKind::Depth,
+            }],
+        },
+        events,
+    )
+    .unwrap();
+    let journal_sha = format!("{:x}", Sha256::digest(journal.as_bytes()));
+    let manifest_sha = apexes_live_trading::depth_source_manifest_sha256(&manifest).unwrap();
+    (
+        CollectorEvidence { journal },
+        manifest,
+        journal_sha,
+        manifest_sha,
+    )
+}
+
+async fn verify_reference_depth_source_sequence(
+    runs: &mut [apexes_live_trading::SeededRiskSequenceRun<'_>],
+    links: &[apexes_live_trading::SeededRiskSuccessorReceiptSelection<'_>],
+    original: apexes_live_trading::ReferenceSequenceSelection<'_>,
+    reference: apexes_live_trading::ReferenceObservationSelection<'_>,
+    coverage: apexes_live_trading::ReferenceCoverageReceiptSelection<'_>,
+    dir: &std::path::Path,
+) {
+    use apexes_live_trading as live;
+    let instances = |_| {
+        (
+            (Probe::new(0), Probe::new(0)),
+            (Probe::new(0), Probe::new(0)),
+        )
+    };
+    // Independently construct the mocked original collector export, not
+    // from the reference's depth payloads.
+    let start = reference.records[reference.records.len() - 3].cursor;
+    let events = reference_depth_events(start.observed_at);
+    let (journal, manifest, journal_sha, manifest_sha) = source_fixture(&events);
+    let path = dir.join("reference-depth-original.jsonl");
+    std::fs::write(&path, &journal.journal).unwrap();
+    let retained = apexes_backtest::collector_receipts::CollectorEvidence {
+        journal: std::fs::read_to_string(&path).unwrap(),
+    };
+    let selected = live::DepthSourceSelection {
+        journal: &retained,
+        journal_sha256: &journal_sha,
+        manifest: &manifest,
+        manifest_sha256: &manifest_sha,
+        source_id: &manifest.definition.source_id,
+        events: &events,
+    };
+    let qualified = Box::pin(live::inspect_reference_sequence_depth_sources(
+        runs,
+        links,
+        instances,
+        original,
+        reference,
+        coverage,
+        &[selected],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(qualified.coverage_sha256, coverage.sha256);
+    assert_eq!(qualified.reference_sha256, reference.sha256);
+    assert_eq!(qualified.sources.len(), 1);
+    let source = &qualified.sources[0];
+    assert!(
+        !source.collector.independently_attested
+            && !source.collector.upstream_completeness_verified
+    );
+    assert_eq!(source.matches.len(), 2);
+    assert_eq!(source.matches[0].source_event_index, 0);
+    assert_eq!(source.matches[1].sequence, Some(101));
+    assert_eq!(
+        qualified
+            .ranges
+            .iter()
+            .map(|r| (r.kind, r.count))
+            .collect::<Vec<_>>(),
+        vec![
+            (live::SourceRangeKind::CoveredUnsupported, 18),
+            (live::SourceRangeKind::ReferenceOnlyUnsupported, 1),
+            (live::SourceRangeKind::ReferenceOnlyDepth, 2),
+        ]
+    );
+    for sources in [
+        vec![],
+        vec![selected, selected],
+        vec![live::DepthSourceSelection {
+            journal_sha256: &"0".repeat(64),
+            ..selected
+        }],
+        vec![live::DepthSourceSelection {
+            manifest_sha256: &"0".repeat(64),
+            ..selected
+        }],
+    ] {
+        assert!(
+            Box::pin(live::inspect_reference_sequence_depth_sources(
+                runs, links, instances, original, reference, coverage, &sources
+            ))
+            .await
+            .is_err()
+        );
+    }
+    assert!(
+        Box::pin(live::inspect_reference_sequence_depth_sources(
+            runs,
+            links,
+            instances,
+            original,
+            reference,
+            live::ReferenceCoverageReceiptSelection {
+                sha256: &"0".repeat(64),
+                ..coverage
+            },
+            &[selected]
+        ))
+        .await
+        .is_err()
+    );
+    // Fully reseal an independently consistent alternative capture.
+    let mut changed = events.clone();
+    let MarketEvent::Depth(d) = &mut changed[1] else {
+        unreachable!()
+    };
+    d.bids[0].quantity = dec!(4);
+    let (j, m, jsha, msha) = source_fixture(&changed);
+    assert!(
+        Box::pin(live::inspect_reference_sequence_depth_sources(
+            runs,
+            links,
+            instances,
+            original,
+            reference,
+            coverage,
+            &[live::DepthSourceSelection {
+                journal: &j,
+                journal_sha256: &jsha,
+                manifest: &m,
+                manifest_sha256: &msha,
+                source_id: &m.definition.source_id,
+                events: &changed
+            }]
+        ))
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        qualified,
+        Box::pin(live::inspect_reference_sequence_depth_sources(
+            runs,
+            links,
+            instances,
+            original,
+            reference,
+            coverage,
+            &[selected]
         ))
         .await
         .unwrap()
@@ -6165,6 +6422,10 @@ async fn verify_reference_coverage_sequence(
         .await
         .is_err()
     );
+    Box::pin(verify_reference_depth_source_sequence(
+        runs, links, source, reference, selected, dir,
+    ))
+    .await;
     let bytes = std::fs::read_to_string(&path).unwrap();
     let body = bytes
         .strip_prefix("{\"body\":")
