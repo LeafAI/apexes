@@ -366,6 +366,10 @@ impl RiskProgressionWitness {
         Ok(bytes)
     }
 
+    pub(crate) fn transition(&self) -> &ReceiptBoundTransitionWitness {
+        &self.body.transition
+    }
+
     pub fn sha256(&self) -> &str {
         &self.sha256
     }
