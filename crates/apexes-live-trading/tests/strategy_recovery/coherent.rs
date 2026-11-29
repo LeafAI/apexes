@@ -2027,6 +2027,16 @@ async fn flat_boundary_with_checker(
     at: chrono::DateTime<Utc>,
     checker: Option<Arc<apexes_risk::CompositeRiskChecker>>,
 ) -> FlatTransitionFixture {
+    flat_boundary_with_quote(fixture, previous, at, checker, dec!(100000)).await
+}
+
+async fn flat_boundary_with_quote(
+    fixture: &Fixture,
+    previous: RecoverySelection,
+    at: chrono::DateTime<Utc>,
+    checker: Option<Arc<apexes_risk::CompositeRiskChecker>>,
+    quote: rust_decimal::Decimal,
+) -> FlatTransitionFixture {
     use apexes_backtest::observation_receipt::{
         CompletedObservation, ObservationClock, ObservationReceipt,
     };
@@ -2052,6 +2062,7 @@ async fn flat_boundary_with_checker(
     }
     let (manager, mut config, _) = fixture.manager(&registry).await;
     config.initial_balances.insert("BTC".into(), dec!(0));
+    config.initial_balances.insert("USDT".into(), quote);
     let instruments = config.instruments.clone();
     let candidate = Probe::new(0);
     let observed = candidate.observed.clone();
@@ -2165,7 +2176,7 @@ async fn flat_boundary_with_checker(
             (
                 "USDT".into(),
                 live::spot_recovery::SpotWalletBalance {
-                    free: dec!(100000),
+                    free: quote,
                     locked: dec!(0),
                 },
             ),
@@ -2228,7 +2239,7 @@ async fn flat_boundary_with_checker(
             predecessor: previous.receipt().clone(),
             owner_fingerprint: OWNER_SHA256.into(),
             captured_at: opening_at,
-            balances: vec![("BTC".into(), dec!(0)), ("USDT".into(), dec!(100000))],
+            balances: vec![("BTC".into(), dec!(0)), ("USDT".into(), quote)],
         },
         fees: live::ThirdAssetFeeEvidence {
             version: 1,
@@ -2268,13 +2279,13 @@ async fn flat_boundary_with_checker(
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn nonzero_direct_execution_qualifies_complete_risk_progression() {
-    exercise_execution_progression(false).await;
+    exercise_execution_progression(false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn roundtrip_qualifies_post_fill_equity_and_flat_boundary() {
-    exercise_execution_progression(true).await;
+    exercise_execution_progression(true, false).await;
 }
 
 struct ProgressionFeed(
@@ -2399,7 +2410,24 @@ impl apexes_oms::SpotEvidenceSource for ProgressionClosingSource {
     }
 }
 
-async fn exercise_execution_progression(roundtrip: bool) {
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn executed_flat_boundary_qualifies_progression_successor() {
+    exercise_execution_progression(true, true).await;
+}
+
+// Only the registered limits are seeded by the test's independently known
+// historical acceptance callbacks. No live risk restore API is introduced.
+fn successor_limit_checker() -> apexes_risk::CompositeRiskChecker {
+    apexes_risk::CompositeRiskChecker::new().with_pre_trade_check(Box::new(
+        apexes_risk::LimitChecker::new(apexes_risk::RiskLimits {
+            max_daily_trade_count: Some(2),
+            ..Default::default()
+        }),
+    ))
+}
+
+async fn exercise_execution_progression(roundtrip: bool, successor: bool) {
     use apexes_backtest::observation_receipt::{
         CompletedObservation, ObservationClock, ObservationReceipt,
     };
@@ -2469,6 +2497,9 @@ async fn exercise_execution_progression(roundtrip: bool) {
         include_spot: true,
     };
     let make_checker = || {
+        if successor {
+            return successor_limit_checker();
+        }
         let (cpre, cin) = apexes_risk::CircuitBreaker::new(apexes_risk::RiskLimits {
             min_account_equity: Some(if roundtrip { dec!(99000) } else { dec!(99950) }),
             ..Default::default()
@@ -2496,9 +2527,11 @@ async fn exercise_execution_progression(roundtrip: bool) {
         .unwrap();
     let (manager, mut config, health) = fixture.manager(&registry).await;
     config.initial_balances.insert("BTC".into(), dec!(0));
-    config.market_condition_config = Some(market.clone());
-    let (_, _, local) = apexes_risk::MarketConditionMonitor::new(market).split();
-    let pristine_local = local.inspect_checkpoint().unwrap();
+    config.market_condition_config = (!successor).then_some(market.clone());
+    let pristine_local = (!successor).then(|| {
+        let (_, _, local) = apexes_risk::MarketConditionMonitor::new(market).split();
+        local.inspect_checkpoint().unwrap()
+    });
     let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
     let (updates, stream) = futures::channel::mpsc::unbounded();
     let mut sent = vec![event.clone()];
@@ -2772,7 +2805,7 @@ async fn exercise_execution_progression(roundtrip: bool) {
         conversion: &conversion,
         observations: &observations,
         registered_risk: Some(&pristine),
-        market_monitor: Some(&pristine_local),
+        market_monitor: pristine_local.as_ref(),
         margin_tiers: None,
     };
     let handoffs = || live::RiskProgressionHandoffSelection {
@@ -2815,12 +2848,14 @@ async fn exercise_execution_progression(roundtrip: bool) {
     assert!(
         matches!(&risk.pre_trade[0], apexes_risk::RegisteredRiskState::Limits(s) if s.trade_count == count as u32 && s.traded_volume == rust_decimal::Decimal::from(count))
     );
-    assert!(
-        matches!(&risk.pre_trade[1], apexes_risk::RegisteredRiskState::Circuit(s) if s.account_tripped != roundtrip)
-    );
-    assert!(
-        matches!(&risk.pre_trade[2], apexes_risk::RegisteredRiskState::MarketCondition(s) if s.symbols.len()==1)
-    );
+    if !successor {
+        assert!(
+            matches!(&risk.pre_trade[1], apexes_risk::RegisteredRiskState::Circuit(s) if s.account_tripped != roundtrip)
+        );
+        assert!(
+            matches!(&risk.pre_trade[2], apexes_risk::RegisteredRiskState::MarketCondition(s) if s.symbols.len()==1)
+        );
+    }
     if roundtrip {
         let samples = captured.equity_observations.as_ref().unwrap();
         assert_eq!(
@@ -2879,11 +2914,285 @@ async fn exercise_execution_progression(roundtrip: bool) {
             .unwrap(),
         )
         .unwrap();
+    if successor {
+        for case in [
+            ExecutedSuccessorCase::Matching,
+            ExecutedSuccessorCase::ResetRisk,
+            ExecutedSuccessorCase::AlteredAllocation,
+        ] {
+            Box::pin(qualify_executed_successor(
+                &fixture,
+                &mut store,
+                &selection,
+                &inputs,
+                &reopened,
+                handoffs(),
+                &source.source,
+                at,
+                case,
+                &dir,
+            ))
+            .await;
+        }
+    }
     assert_eq!(fixture.claim_count().await, 1);
     store.verify_coherent_boundary(&boundary).await.unwrap();
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
     fixture.cleanup().await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExecutedSuccessorCase {
+    Matching,
+    ResetRisk,
+    AlteredAllocation,
+}
+
+// Each successor uses its own store, wallet collection, callbacks and
+// receipt selection. A reset is independently qualified but cannot
+// continue the prior run; a smaller allocation fails opening collection.
+#[allow(clippy::too_many_arguments)]
+async fn qualify_executed_successor(
+    first: &Fixture,
+    first_store: &mut OrderStore,
+    prior: &apexes_live_trading::CoherentRecoverySelection,
+    prior_inputs: &apexes_live_trading::ReceiptTransitionEvidence<'_>,
+    prior_progression: &apexes_live_trading::RiskProgressionWitness,
+    prior_handoffs: apexes_live_trading::RiskProgressionHandoffSelection<'_>,
+    source: &CollectionSource,
+    at: chrono::DateTime<Utc>,
+    case: ExecutedSuccessorCase,
+    dir: &std::path::Path,
+) {
+    use apexes_live_trading as live;
+    let second = Fixture::new().await;
+    let boundary = prior.receipt();
+    let bytes = first_store
+        .load_strategy_checkpoint(Some(&boundary.checkpoint))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut store = second.store().await;
+    let receipt = store
+        .publish_strategy_checkpoint(
+            None,
+            &boundary.checkpoint.identity,
+            boundary.checkpoint.cursor,
+            &bytes,
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt, boundary.checkpoint);
+    let previous = RecoverySelection::new(OWNER_SHA256.into(), receipt, HashMap::new()).unwrap();
+    let quote = if case == ExecutedSuccessorCase::AlteredAllocation {
+        dec!(100009)
+    } else {
+        dec!(100010)
+    };
+    let tracked = vec![("BTC".into(), dec!(0)), ("USDT".into(), quote)];
+    let strategy = serde_json::json!({"RustNative":{"name":"fixture"}});
+    let opening = previous
+        .collect_opening_spot_receipt(
+            &mut store,
+            &second.url,
+            source,
+            &strategy,
+            prior_inputs.instruments,
+            &tracked,
+        )
+        .await;
+    assert_eq!(second.claim_count().await, 0);
+    if case == ExecutedSuccessorCase::AlteredAllocation {
+        assert!(matches!(
+            opening,
+            Err(live::OpeningCollectionError::Allocation(
+                live::LedgerContinuityError::Balance
+            ))
+        ));
+        assert_eq!(first.claim_count().await, 1);
+        first_store
+            .verify_coherent_boundary(boundary)
+            .await
+            .unwrap();
+        drop(store);
+        second.cleanup().await;
+        return;
+    }
+    let opening = opening.unwrap();
+    drop(store);
+    let checker = Arc::new(successor_limit_checker());
+    if case == ExecutedSuccessorCase::Matching {
+        let buy = callback_probe_intent(false);
+        let mut sell = buy.clone();
+        sell.side = Side::Sell;
+        checker.on_order_accepted(&buy, at);
+        checker.on_order_accepted(&sell, at);
+    }
+    let mut next = Box::pin(flat_boundary_with_quote(
+        &second,
+        previous,
+        Utc::now(),
+        Some(checker),
+        quote,
+    ))
+    .await;
+    let mut store = second.store().await;
+    let closing = next
+        .selection
+        .collect_spot_evidence_receipt(
+            &mut store,
+            &second.url,
+            source,
+            &strategy,
+            &next.instruments,
+        )
+        .await
+        .unwrap();
+    let retained = next
+        .selection
+        .inspect_spot_collection_receipt(
+            &mut store,
+            &second.url,
+            &next.instruments,
+            &closing,
+            closing.sha256(),
+        )
+        .await
+        .unwrap();
+    next.positions.captured_at = retained.wallet.window.finished_at;
+    let next_inputs = live::ReceiptTransitionEvidence {
+        instruments: &next.instruments,
+        collections: live::OpeningClosingEvidenceSelection {
+            opening: &opening,
+            opening_sha256: opening.sha256(),
+            tracked_balances: &tracked,
+            closing: &closing,
+            closing_sha256: closing.sha256(),
+        },
+        positions: &next.positions,
+        fees: &next.fees,
+        marks: &next.marks,
+        conversion: &next.conversion,
+        observations: &next.observations,
+        registered_risk: prior_inputs.registered_risk,
+        market_monitor: None,
+        margin_tiers: None,
+    };
+    let handoffs = || live::RiskProgressionHandoffSelection {
+        opening: live::OpeningRiskReceiptSelection {
+            receipt: &next.opening_risk_receipt,
+            sha256: &next.opening_risk_digest,
+        },
+        closing: live::ClosingRiskReceiptSelection {
+            receipt: &next.closing_risk_receipt,
+            sha256: &next.closing_risk_digest,
+        },
+    };
+    let next_progression = Box::pin(next.selection.inspect_receipt_bound_risk_progression(
+        &mut store,
+        &second.url,
+        (Probe::new(0), Probe::new(0)),
+        &next_inputs,
+        handoffs(),
+    ))
+    .await
+    .unwrap();
+    let prior_transition = Box::pin(prior.inspect_receipt_bound_transition(
+        first_store,
+        &first.url,
+        (Probe::new(0), Probe::new(0)),
+        prior_inputs,
+    ))
+    .await
+    .unwrap();
+    let next_transition = Box::pin(next.selection.inspect_receipt_bound_transition(
+        &mut store,
+        &second.url,
+        (Probe::new(0), Probe::new(0)),
+        &next_inputs,
+    ))
+    .await
+    .unwrap();
+    macro_rules! pair {
+        () => {
+            Box::pin(live::inspect_progression_bound_successor_receipt(
+                live::ProgressionBoundSuccessorRun {
+                    run: live::ReceiptBoundSuccessorRun {
+                        selection: prior,
+                        store: first_store,
+                        ems_postgres_url: &first.url,
+                        strategies: (Probe::new(0), Probe::new(0)),
+                        evidence: prior_inputs,
+                        witness: &prior_transition,
+                        witness_sha256: prior_transition.sha256(),
+                    },
+                    progression_strategies: (Probe::new(0), Probe::new(0)),
+                    progression: prior_progression,
+                    progression_sha256: prior_progression.sha256(),
+                    handoffs: live::RiskProgressionHandoffSelection {
+                        opening: live::OpeningRiskReceiptSelection {
+                            receipt: prior_handoffs.opening.receipt,
+                            sha256: prior_handoffs.opening.sha256,
+                        },
+                        closing: live::ClosingRiskReceiptSelection {
+                            receipt: prior_handoffs.closing.receipt,
+                            sha256: prior_handoffs.closing.sha256,
+                        },
+                    },
+                },
+                live::ProgressionBoundSuccessorRun {
+                    run: live::ReceiptBoundSuccessorRun {
+                        selection: &next.selection,
+                        store: &mut store,
+                        ems_postgres_url: &second.url,
+                        strategies: (Probe::new(0), Probe::new(0)),
+                        evidence: &next_inputs,
+                        witness: &next_transition,
+                        witness_sha256: next_transition.sha256(),
+                    },
+                    progression_strategies: (Probe::new(0), Probe::new(0)),
+                    progression: &next_progression,
+                    progression_sha256: next_progression.sha256(),
+                    handoffs: handoffs(),
+                },
+            ))
+            .await
+        };
+    }
+    let result = pair!();
+    if case == ExecutedSuccessorCase::ResetRisk {
+        assert!(
+            matches!(
+                result,
+                Err(live::SuccessorInspectionError::Link(
+                    live::SuccessorContinuityError::RiskState
+                ))
+            ),
+            "{result:?}"
+        );
+    } else {
+        let receipt = result.unwrap();
+        let path = dir.join("executed-successor.json");
+        receipt.write_new(&path).unwrap();
+        assert!(receipt.write_new(&path).is_err());
+        assert!(live::ProgressionBoundSuccessorReceipt::read(&path, &"0".repeat(64)).is_err());
+        let reopened =
+            live::ProgressionBoundSuccessorReceipt::read(&path, receipt.sha256()).unwrap();
+        reopened.compare(&pair!().unwrap()).unwrap();
+    }
+    assert_eq!(first.claim_count().await, 1);
+    assert_eq!(second.claim_count().await, 1);
+    first_store
+        .verify_coherent_boundary(boundary)
+        .await
+        .unwrap();
+    store
+        .verify_coherent_boundary(next.selection.receipt())
+        .await
+        .unwrap();
+    drop(store);
+    second.cleanup().await;
 }
 
 #[tokio::test]
