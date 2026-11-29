@@ -173,6 +173,9 @@ impl SeededRiskSuccessorReceipt {
         &self.body.next
     }
 
+    pub(crate) fn owner_fingerprint(&self) -> &str {
+        &self.body.owner_fingerprint
+    }
     pub fn sha256(&self) -> &str {
         &self.sha256
     }

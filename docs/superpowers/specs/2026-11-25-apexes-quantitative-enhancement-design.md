@@ -287,3 +287,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Durable opening-history agreement witness](2026-11-29-apexes-sealed-history-agreement-design.md) seals all declared opening-history ranges and ordered pairwise agreements against the independently selected retained capture-overlap receipt, preserving the distinction between supplied-history agreement and authoritative provenance.
 
 [Independent reference observation qualification](2026-11-29-apexes-reference-observation-history-design.md) compares the retained observation union to an independently selected supplied reference and identifies reference-only ranges without treating them as actual execution or authenticated source data.
+
+[Durable reference-coverage witness](2026-11-29-apexes-sealed-reference-coverage-design.md) retains independently selected agreement and reference receipts, ordered coverage and exact union/complement arithmetic; fresh original evidence remains mandatory.

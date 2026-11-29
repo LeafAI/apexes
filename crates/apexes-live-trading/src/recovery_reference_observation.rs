@@ -83,7 +83,7 @@ impl ReferenceObservationReceipt {
         receipt.encode()?;
         Ok(receipt)
     }
-    fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
         let b = &self.body;
         if b.version != 1
             || !digest_valid(&b.owner_fingerprint)
@@ -104,6 +104,12 @@ impl ReferenceObservationReceipt {
             return Err(StrategyRecoveryError::InvalidReceipt);
         }
         Ok(bytes)
+    }
+    pub(crate) fn history(&self) -> &ObservationReceipt {
+        &self.body.history
+    }
+    pub(crate) fn owner_fingerprint(&self) -> &str {
+        &self.body.owner_fingerprint
     }
     pub fn sha256(&self) -> &str {
         &self.sha256
@@ -135,7 +141,8 @@ pub struct ReferenceSuccessorSelection<'a> {
     pub overlap: OpeningHistoryOverlapReceiptSelection<'a>,
     pub agreement: OpeningHistoryAgreementReceiptSelection<'a>,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReferenceRunCoverage {
     pub boundary: CoherentCheckpointReceipt,
     pub opening_mark_sha256: String,
@@ -144,13 +151,15 @@ pub struct ReferenceRunCoverage {
     pub opening: ObservationReceipt,
     pub capture: ObservationReceipt,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReferenceOnlyRange {
     pub predecessor: StateCursor,
     pub through: StateCursor,
     pub count: usize,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReferenceObservationQualification {
     pub agreement_sha256: String,
     pub reference_sha256: String,

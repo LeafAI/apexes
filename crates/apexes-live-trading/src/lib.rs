@@ -131,6 +131,12 @@ pub use recovery_transition::{
     RiskProgressionHandoffSelection, RiskProgressionWitness, TransitionEvidence,
 };
 
+mod recovery_reference_coverage_receipt;
+pub use recovery_reference_coverage_receipt::{
+    ReferenceCoverageReceipt, ReferenceCoverageReceiptSelection,
+    inspect_reference_sequence_coverage_receipt, inspect_reference_successor_coverage_receipt,
+    requalify_reference_sequence_coverage_receipt, requalify_reference_successor_coverage_receipt,
+};
 mod recovery_reference_observation;
 pub use recovery_reference_observation::{
     ReferenceObservationQualification, ReferenceObservationReceipt, ReferenceObservationSelection,
