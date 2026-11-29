@@ -5509,7 +5509,7 @@ async fn run_execution_progression(
             .await
             .is_err()
         );
-        {
+        let (retained_circuit, circuit_digest, forged_circuit, forged_circuit_digest) = {
             let receipt = Box::pin(selection.inspect_seeded_circuit_risk_receipt(
                 &mut store,
                 &fixture.url,
@@ -5681,7 +5681,8 @@ async fn run_execution_progression(
                 .await
                 .unwrap()
             );
-        }
+            (reopened, receipt.sha256().to_owned(), forged, digest)
+        };
         let risk = Box::pin(selection.inspect_seeded_market_risk(
             &mut store,
             &fixture.url,
@@ -5924,6 +5925,101 @@ async fn run_execution_progression(
                 .await
                 .is_err()
             );
+            let combined_selection = live::CombinedSeededRiskSelection {
+                market: selected_market,
+                circuit: live::SeededCircuitRiskReceiptSelection {
+                    receipt: &retained_circuit,
+                    sha256: &circuit_digest,
+                },
+            };
+            let instances = || {
+                (
+                    (Probe::new(0), Probe::new(0)),
+                    (Probe::new(0), Probe::new(0)),
+                )
+            };
+            let combined = Box::pin(selection.inspect_combined_seeded_risk(
+                &mut store,
+                &fixture.url,
+                instances(),
+                risk_evidence(),
+                combined_selection,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(combined.market, risk);
+            assert_eq!(combined.circuit, circuit);
+            assert_eq!(combined.market_sha256, market_receipt.sha256());
+            assert_eq!(combined.circuit_sha256, circuit_digest);
+            assert_eq!(combined.boundary, *selection.receipt());
+            assert_eq!(combined.predecessor, *previous.receipt());
+            assert_eq!(combined.owner_fingerprint, OWNER_SHA256);
+            assert_eq!(combined.opening_mark_sha256, seed.receipt_sha256);
+            assert_eq!(combined.unprojected_slots.len(), 3);
+            use live::{RiskSlotRole as Role, UnprojectedRiskKind as Kind};
+            assert_eq!(
+                combined
+                    .unprojected_slots
+                    .iter()
+                    .map(|s| (s.role, s.index, s.kind))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (Role::PreTrade, 0, Kind::Limits),
+                    (Role::PreTrade, 3, Kind::Margin),
+                    (Role::Position, 0, Kind::Margin)
+                ]
+            );
+            assert_eq!(
+                combined.unprojected_slots[1].alias,
+                combined.unprojected_slots[2].alias
+            );
+            assert_eq!(
+                combined,
+                Box::pin(selection.inspect_combined_seeded_risk(
+                    &mut store,
+                    &fixture.url,
+                    instances(),
+                    risk_evidence(),
+                    combined_selection,
+                ))
+                .await
+                .unwrap()
+            );
+            for bad in [
+                live::CombinedSeededRiskSelection {
+                    market: live::SeededMarketRiskReceiptSelection {
+                        sha256: &"0".repeat(64),
+                        ..selected_market
+                    },
+                    ..combined_selection
+                },
+                live::CombinedSeededRiskSelection {
+                    circuit: live::SeededCircuitRiskReceiptSelection {
+                        sha256: &"0".repeat(64),
+                        ..combined_selection.circuit
+                    },
+                    ..combined_selection
+                },
+                live::CombinedSeededRiskSelection {
+                    circuit: live::SeededCircuitRiskReceiptSelection {
+                        receipt: &forged_circuit,
+                        sha256: &forged_circuit_digest,
+                    },
+                    ..combined_selection
+                },
+            ] {
+                assert!(
+                    Box::pin(selection.inspect_combined_seeded_risk(
+                        &mut store,
+                        &fixture.url,
+                        instances(),
+                        risk_evidence(),
+                        bad,
+                    ))
+                    .await
+                    .is_err()
+                );
+            }
             let market_bytes = std::fs::read_to_string(&market_path).unwrap();
             let market_body = market_bytes
                 .strip_prefix("{\"body\":")
@@ -5972,6 +6068,23 @@ async fn run_execution_progression(
                 .is_err()
             );
             // A changed handoff digest alone also cannot establish provenance.
+            assert!(
+                Box::pin(selection.inspect_combined_seeded_risk(
+                    &mut store,
+                    &fixture.url,
+                    instances(),
+                    risk_evidence(),
+                    live::CombinedSeededRiskSelection {
+                        market: live::SeededMarketRiskReceiptSelection {
+                            receipt: &substituted,
+                            sha256: &digest
+                        },
+                        ..combined_selection
+                    },
+                ))
+                .await
+                .is_err()
+            );
             let bad_handoff = market_body.replace(&cd, &"f".repeat(64));
             assert_ne!(market_body, bad_handoff);
             let (path, digest) = reseal_market(&bad_handoff, "market-bad-handoff");
@@ -5985,6 +6098,23 @@ async fn run_execution_progression(
                     live::SeededMarketRiskReceiptSelection {
                         receipt: &substituted,
                         sha256: &digest
+                    },
+                ))
+                .await
+                .is_err()
+            );
+            assert!(
+                Box::pin(selection.inspect_combined_seeded_risk(
+                    &mut store,
+                    &fixture.url,
+                    instances(),
+                    risk_evidence(),
+                    live::CombinedSeededRiskSelection {
+                        market: live::SeededMarketRiskReceiptSelection {
+                            receipt: &substituted,
+                            sha256: &digest
+                        },
+                        ..combined_selection
                     },
                 ))
                 .await
