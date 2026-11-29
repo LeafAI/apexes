@@ -205,18 +205,59 @@ fn market_slots(
         })
 }
 
+/// A read-only market slot projection with its original role and alias.
+/// No non-market slot or runnable handle is returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredMarketSlot {
+    pub pre_trade: bool,
+    pub index: usize,
+    pub alias: u16,
+    pub state: crate::MarketConditionSnapshot,
+}
+
 impl RegisteredRiskSnapshot {
-    /// Replay market and equity callbacks on private built-ins only.
-    /// Other risk slots are configuration-qualified, not progression-
-    /// qualified. No reconstructed checker escapes this inspection.
-    pub fn qualify_market_replay(
+    /// Select only the market slots from validated built-in registration.
+    pub fn inspect_market_slots(&self) -> Result<Vec<RegisteredMarketSlot>, E> {
+        self.validate()?;
+        if self.has_unsupported_slots() {
+            return Err(E::Invalid);
+        }
+        let aliases = self.aliases.as_ref().ok_or(E::Invalid)?;
+        let mut result = Vec::new();
+        for (pre_trade, states, ids) in [
+            (
+                true,
+                self.pre_trade.as_slice(),
+                aliases.pre_trade.as_slice(),
+            ),
+            (
+                false,
+                self.market_condition.as_deref().unwrap_or_default(),
+                aliases.market_condition.as_slice(),
+            ),
+        ] {
+            for (index, (state, id)) in states.iter().zip(ids).enumerate() {
+                if let RegisteredRiskState::MarketCondition(state) = state {
+                    result.push(RegisteredMarketSlot {
+                        pre_trade,
+                        index,
+                        alias: id.ok_or(E::Invalid)?,
+                        state: state.clone(),
+                    });
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Project market callbacks on private built-ins, preserving shared aliases.
+    /// Returned rows describe only market slots; other slots are not replayed.
+    pub fn project_market_replay(
         &self,
-        closing: &Self,
         pristine: &Self,
         events: &[(&apexes_core::MarketEvent, rust_decimal::Decimal)],
-    ) -> Result<(), E> {
+    ) -> Result<Vec<RegisteredMarketSlot>, E> {
         self.qualify_offline_candidate(pristine)?;
-        closing.qualify_offline_candidate(pristine)?;
         validate_replay_inputs(events)?;
         for state in market_slots(self) {
             replay_market_config(state)?;
@@ -229,8 +270,21 @@ impl RegisteredRiskSnapshot {
             let _ = reconstructed.on_market_event(event);
             let _ = reconstructed.on_equity_update(*equity);
         }
-        let actual = reconstructed.inspect_registered_state()?;
-        if !market_slots(&actual).eq(market_slots(closing)) {
+        reconstructed
+            .inspect_registered_state()?
+            .inspect_market_slots()
+    }
+
+    /// Replay market and equity callbacks on private built-ins only.
+    /// Other risk slots are configuration-qualified, not progression-qualified.
+    pub fn qualify_market_replay(
+        &self,
+        closing: &Self,
+        pristine: &Self,
+        events: &[(&apexes_core::MarketEvent, rust_decimal::Decimal)],
+    ) -> Result<(), E> {
+        closing.qualify_offline_candidate(pristine)?;
+        if self.project_market_replay(pristine, events)? != closing.inspect_market_slots()? {
             return Err(E::Mismatch);
         }
         Ok(())
@@ -627,6 +681,47 @@ mod tests {
             .unwrap();
         assert_eq!(checker.inspect_registered_state().unwrap(), closing);
         assert_eq!(local_read.inspect_checkpoint().unwrap(), local_closing);
+        let projection = opening.project_market_replay(&pristine, &inputs).unwrap();
+        assert_eq!(projection, closing.inspect_market_slots().unwrap());
+        assert_eq!(projection.len(), 5);
+        assert_eq!(
+            (
+                projection[0].pre_trade,
+                projection[0].index,
+                projection[0].alias
+            ),
+            (true, 0, 0)
+        );
+        assert_eq!(
+            (
+                projection[2].pre_trade,
+                projection[2].index,
+                projection[2].alias
+            ),
+            (false, 0, 0)
+        );
+        assert_eq!(projection[2].state, projection[3].state);
+        assert_eq!(projection[0].state, projection[2].state);
+        assert_ne!(projection[1].alias, projection[0].alias);
+        let seeded = [(&events[2], dec!(96000)), (&events[3], dec!(101000))];
+        let counterfactual = opening.project_market_replay(&pristine, &seeded).unwrap();
+        assert_ne!(counterfactual, projection);
+        assert_eq!(counterfactual[0].state.symbols, projection[0].state.symbols);
+        assert_eq!(counterfactual[0].state, counterfactual[3].state);
+        let mut unsupported = opening.clone();
+        unsupported.market_condition.as_mut().unwrap()[0] = RegisteredRiskState::Unsupported;
+        assert!(
+            unsupported
+                .project_market_replay(&pristine, &seeded)
+                .is_err()
+        );
+        let mut legacy = opening.clone();
+        legacy.aliases = None;
+        assert!(legacy.project_market_replay(&pristine, &seeded).is_err());
+        assert_eq!(
+            opening.project_market_replay(&pristine, &[(&events[2], dec!(0))]),
+            Err(E::Invalid)
+        );
         let reversed = [inputs[1], inputs[0]];
         assert_eq!(
             opening.qualify_market_replay(&closing, &pristine, &reversed),

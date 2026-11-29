@@ -251,3 +251,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Managed seeded executions](2026-11-29-apexes-managed-seeded-executions-design.md) qualify the public seeded execution projection across independently collected multi-asset wallet evidence and native/quote fee application prefixes, preserving the actual cold samples and cold-risk refusal.
 
 [Durable seeded execution receipt](2026-11-29-apexes-sealed-execution-history-design.md) seals the qualified execution equity history and fill prefixes, independently selected digests and coherent boundary. Reopening is integrity checking; fresh historical qualification is mandatory before comparison. No runtime state or startup authority is issued.
+
+[Seeded registered market-risk projection](2026-11-29-apexes-seeded-market-risk-design.md) freshly qualifies the seeded execution receipt and independently selected actual opening/closing risk handoffs, replaying market slots privately with separate actual dispatched and counterfactual equity values. No non-market progression or runtime restoration authority is implied.
