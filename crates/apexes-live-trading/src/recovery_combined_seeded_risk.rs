@@ -16,7 +16,7 @@ pub struct CombinedSeededRiskSelection<'a> {
     pub circuit: SeededCircuitRiskReceiptSelection<'a>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RiskSlotRole {
     PreTrade,
     InTrade,
@@ -24,7 +24,7 @@ pub enum RiskSlotRole {
     MarketCondition,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UnprojectedRiskKind {
     Limits,
     Margin,
@@ -33,7 +33,8 @@ pub enum UnprojectedRiskKind {
 }
 
 /// Registration coverage only, not a qualified non-market snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnprojectedRiskSlot {
     pub role: RiskSlotRole,
     pub index: usize,
@@ -54,6 +55,8 @@ pub struct CombinedSeededRiskProjection {
     pub circuit_sha256: String,
     pub market: SeededMarketRiskProjection,
     pub circuit: SeededCircuitRiskProjection,
+    /// Counts in pre-trade, in-trade, position, market-condition order.
+    pub registration_counts: [usize; 4],
     pub unprojected_slots: Vec<UnprojectedRiskSlot>,
 }
 
@@ -219,6 +222,12 @@ impl CoherentRecoverySelection {
             circuit_sha256: selected.circuit.sha256.into(),
             market: market.clone(),
             circuit: circuit.clone(),
+            registration_counts: [
+                registered.pre_trade.len(),
+                registered.in_trade.len(),
+                registered.position_monitor_count,
+                registered.market_condition_monitor_count,
+            ],
             unprojected_slots,
         })
     }
