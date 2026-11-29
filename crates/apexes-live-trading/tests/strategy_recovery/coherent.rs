@@ -4233,6 +4233,148 @@ async fn managed_seeded_execution_qualifies_separate_local_market_monitor() {
     .await;
 }
 
+async fn verify_remaining_seeded_risk<'a, 'b>(
+    selection: &apexes_live_trading::CoherentRecoverySelection,
+    store: &mut apexes_oms::OrderStore,
+    url: &str,
+    risk_evidence: &impl Fn() -> apexes_live_trading::SeededMarketRiskEvidence<'a>,
+    selected: apexes_live_trading::RemainingSeededRiskSelection<'b>,
+    captured: &apexes_backtest::observation_receipt::CapturedObservations,
+) {
+    use apexes_live_trading as live;
+    use apexes_risk::RegisteredRiskState as R;
+    let instances = || {
+        (
+            (Probe::new(0), Probe::new(0)),
+            (Probe::new(0), Probe::new(0)),
+        )
+    };
+    let qualified = Box::pin(selection.inspect_remaining_seeded_risk(
+        store,
+        url,
+        instances(),
+        risk_evidence(),
+        selected,
+    ))
+    .await
+    .unwrap();
+    let aggregate = selected.combined.receipt.projection();
+    assert_eq!(qualified.combined_sha256, selected.combined.sha256);
+    assert_eq!(
+        qualified.execution_sha256,
+        aggregate.circuit.execution_sha256
+    );
+    assert_eq!(
+        qualified.opening_risk_sha256,
+        aggregate.circuit.opening_risk_sha256
+    );
+    assert_eq!(
+        qualified.closing_risk_sha256,
+        aggregate.circuit.closing_risk_sha256
+    );
+    assert_eq!(qualified.through, aggregate.boundary.checkpoint.cursor);
+    assert_eq!(
+        qualified.acceptances,
+        *captured.order_acceptances.as_ref().unwrap()
+    );
+    assert_eq!(
+        qualified.margin_ticks,
+        *captured.margin_ticks.as_ref().unwrap()
+    );
+    assert_eq!(qualified.acceptances.len(), 2);
+    for (i, a) in qualified.acceptances.iter().enumerate() {
+        assert_eq!(a.symbol, "BTCUSDT");
+        assert_eq!(a.observation, [2, 4][i]);
+        assert_eq!(a.applied_fills, i);
+        assert_eq!(a.intent_ordinal, (i + 1) as u64);
+        assert_eq!(a.quantity, [dec!(1.001), dec!(1)][i]);
+        assert_eq!(a.side, [Side::Buy, Side::Sell][i]);
+    }
+    assert_eq!(qualified.margin_ticks.len(), 5);
+    for (i, t) in qualified.margin_ticks.iter().enumerate() {
+        assert_eq!(t.observation, i + 1);
+        assert_eq!(t.applied_fills, [0, 0, 1, 1, 2][i]);
+        assert!(t.statuses.is_empty());
+    }
+    let start = captured
+        .opening_risk
+        .as_ref()
+        .unwrap()
+        .registered_risk
+        .as_ref()
+        .unwrap();
+    let end = captured.registered_risk.as_ref().unwrap();
+    assert_eq!(
+        qualified
+            .actual_slots
+            .iter()
+            .map(|s| s.registration.clone())
+            .collect::<Vec<_>>(),
+        aggregate.unprojected_slots
+    );
+    assert_eq!(qualified.actual_slots.len(), 3);
+    assert_eq!(qualified.actual_slots[0].opening, start.pre_trade[0]);
+    assert_eq!(qualified.actual_slots[0].closing, end.pre_trade[0]);
+    assert!(
+        matches!(&qualified.actual_slots[0].opening, R::Limits(s) if s.trade_count == 0 && s.traded_volume.is_zero())
+    );
+    assert!(
+        matches!(&qualified.actual_slots[0].closing, R::Limits(s) if s.trade_count == 2 && s.traded_volume == dec!(2.001))
+    );
+    assert_eq!(qualified.actual_slots[1].opening, start.pre_trade[3]);
+    assert_eq!(qualified.actual_slots[1].closing, end.pre_trade[3]);
+    assert_eq!(
+        qualified.actual_slots[2].opening,
+        start.position.as_ref().unwrap()[0]
+    );
+    assert_eq!(
+        qualified.actual_slots[2].closing,
+        end.position.as_ref().unwrap()[0]
+    );
+    assert_eq!(
+        qualified.actual_slots[1].opening,
+        qualified.actual_slots[2].opening
+    );
+    assert_eq!(
+        qualified.actual_slots[1].closing,
+        qualified.actual_slots[2].closing
+    );
+    assert!(
+        matches!(&qualified.actual_slots[1].closing, R::Margin(s) if s.tripped_symbols.is_empty())
+    );
+    assert_eq!(
+        qualified,
+        Box::pin(selection.inspect_remaining_seeded_risk(
+            store,
+            url,
+            instances(),
+            risk_evidence(),
+            selected,
+        ))
+        .await
+        .unwrap()
+    );
+    let wrong_digest = "0".repeat(64);
+    let bad = live::RemainingSeededRiskSelection {
+        combined: live::CombinedSeededRiskReceiptSelection {
+            sha256: &wrong_digest,
+            ..selected.combined
+        },
+        ..selected
+    };
+    assert!(
+        Box::pin(selection.inspect_remaining_seeded_risk(
+            store,
+            url,
+            instances(),
+            risk_evidence(),
+            bad,
+        ))
+        .await
+        .is_err()
+    );
+}
+
 // Keep the aggregate receipt assertions off the already large shared
 // execution-progression future (including non-seeded successor cases).
 async fn verify_combined_seeded_risk_receipt<'a>(
@@ -4245,11 +4387,12 @@ async fn verify_combined_seeded_risk_receipt<'a>(
     expected: (
         &apexes_live_trading::CombinedSeededRiskProjection,
         apexes_live_trading::SeededCircuitRiskReceiptSelection<'a>,
+        &apexes_backtest::observation_receipt::CapturedObservations,
     ),
 ) {
     use apexes_live_trading as live;
     use live::UnprojectedRiskKind as Kind;
-    let (combined, forged_component) = expected;
+    let (combined, forged_component, captured) = expected;
     let instances = || {
         (
             (Probe::new(0), Probe::new(0)),
@@ -4303,6 +4446,18 @@ async fn verify_combined_seeded_risk_receipt<'a>(
         .await
         .is_err()
     );
+    Box::pin(verify_remaining_seeded_risk(
+        selection,
+        store,
+        url,
+        &risk_evidence,
+        live::RemainingSeededRiskSelection {
+            combined: selected,
+            components: combined_selection,
+        },
+        captured,
+    ))
+    .await;
     let aggregate_bytes = std::fs::read_to_string(&aggregate_path).unwrap();
     let aggregate_body = aggregate_bytes
         .strip_prefix("{\"body\":")
@@ -6231,6 +6386,7 @@ async fn run_execution_progression(
                         receipt: &forged_circuit,
                         sha256: &forged_circuit_digest,
                     },
+                    &captured,
                 ),
             ))
             .await;
