@@ -422,14 +422,13 @@ fn compare(
     Ok(())
 }
 
-fn compare_sample(
-    sample: &EquityObservation,
+fn equity_inputs(
     ledger: &PortfolioLedger,
     marks: &HashMap<String, Decimal>,
     sources: &HashMap<String, DateTime<Utc>>,
     observed_at: DateTime<Utc>,
     quote: &str,
-) -> Result<(), E> {
+) -> Result<(Vec<EquityBalanceInput>, Decimal), E> {
     let mut inputs = Vec::new();
     for (asset, balance) in ledger.balances() {
         if balance.is_zero() {
@@ -459,8 +458,185 @@ fn compare_sample(
             crate::recovery_ledger::exact_mul(row.balance, row.mark.unwrap_or(Decimal::ONE))?,
         )
     })?;
+    Ok((inputs, total))
+}
+
+fn compare_sample(
+    sample: &EquityObservation,
+    ledger: &PortfolioLedger,
+    marks: &HashMap<String, Decimal>,
+    sources: &HashMap<String, DateTime<Utc>>,
+    observed_at: DateTime<Utc>,
+    quote: &str,
+) -> Result<(), E> {
+    let (inputs, total) = equity_inputs(ledger, marks, sources, observed_at, quote)?;
     if inputs != sample.inputs || sample.valuation != Some(total) || sample.dispatched != total {
         return Err(E::EquityMismatch);
     }
     Ok(())
+}
+
+/// Counterfactual valuation of the independently selected opening
+/// allocation at the actual first sample. Never proof of mark consumption
+/// or permission to restore risk state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpeningEquityPreview {
+    pub first_observed_at: DateTime<Utc>,
+    pub first_inputs: Vec<EquityBalanceInput>,
+    pub first_mark_sources: Vec<(String, DateTime<Utc>)>,
+    pub first_equity: Decimal,
+    pub retained_first: EquityObservation,
+}
+
+impl OpeningEquityPreview {
+    /// Numeric equality alone cannot establish actual warm-up provenance.
+    pub fn matches_retained(&self) -> bool {
+        self.first_inputs == self.retained_first.inputs
+            && self.retained_first.valuation == Some(self.first_equity)
+            && self.retained_first.dispatched == self.first_equity
+    }
+}
+
+/// Verify the selected opening history separately from the actual cold
+/// capture; only then reconstruct a counterfactual first equity sample.
+pub(crate) fn preview_opening_equity(
+    instruments: &[Instrument],
+    opening: &OpeningWalletEvidence,
+    allocation: &OpeningTrackedAssetEvidence,
+    history: (&crate::OpeningObservationEvidence, &[CompletedObservation]),
+    first: &CompletedObservation,
+    retained_first: &EquityObservation,
+) -> Result<OpeningEquityPreview, crate::CoherentInspectionError> {
+    let initial = allocation.opening_map(opening)?;
+    let quote = instruments
+        .first()
+        .and_then(|i| i.quote_currency.as_deref())
+        .ok_or(E::EquityMismatch)?;
+    let mut bases = std::collections::HashSet::new();
+    let mut by_symbol = HashMap::new();
+    if instruments.len() > 128
+        || initial.len() > 128
+        || initial.values().any(|b| !bounded(*b))
+        || history.1.len() > 8192
+        || history.1.iter().chain(std::iter::once(first)).any(|r| {
+            matches!(&r.event, MarketEvent::Trade(t) if !bounded(t.price) || t.price <= Decimal::ZERO)
+        })
+        || instruments.iter().any(|i| {
+            i.venue != Venue::Binance
+                || i.asset_class != AssetClass::Spot
+                || i.quote_currency.as_deref() != Some(quote)
+                || i.base_currency
+                    .as_deref()
+                    .is_none_or(|b| b == quote || !bases.insert(b))
+                || by_symbol.insert(i.symbol.clone(), i.clone()).is_some()
+        })
+        || first.cursor.ordinal
+            != opening
+                .predecessor
+                .cursor
+                .ordinal
+                .checked_add(1)
+                .ok_or(E::EquityMismatch)?
+        || first.cursor.observed_at <= opening.wallet.window.finished_at
+        || retained_first.observation != 1
+        || retained_first.applied_fills != 0
+    {
+        return Err(E::EquityMismatch.into());
+    }
+    let scope = instruments
+        .iter()
+        .map(|i| (i.venue, i.symbol.clone()))
+        .collect::<Vec<_>>();
+    history.0.compare(
+        &opening.wallet.owner_fingerprint,
+        &opening.predecessor,
+        &scope,
+        history.1,
+        None,
+    )?;
+    let mut ledger = PortfolioLedger::new(by_symbol.clone(), initial.into_iter().collect());
+    let mut marks = HashMap::new();
+    let mut sources = HashMap::new();
+    observe(
+        &mut ledger,
+        history.1,
+        &by_symbol,
+        &mut marks,
+        Some(&mut sources),
+    )?;
+    // The pre-start window itself must cover every nonzero opening
+    // nonquote asset. A later first observation cannot fill a missing row.
+    equity_inputs(
+        &ledger,
+        &marks,
+        &sources,
+        opening.predecessor.cursor.observed_at,
+        quote,
+    )?;
+    observe(
+        &mut ledger,
+        std::slice::from_ref(first),
+        &by_symbol,
+        &mut marks,
+        Some(&mut sources),
+    )?;
+    let (first_inputs, first_equity) =
+        equity_inputs(&ledger, &marks, &sources, first.cursor.observed_at, quote)?;
+    // The actual first sample must at least use the same allocation;
+    // mark/value differences are reported rather than declared qualified.
+    if !retained_first
+        .inputs
+        .iter()
+        .map(|r| (&r.asset, r.balance))
+        .eq(first_inputs.iter().map(|r| (&r.asset, r.balance)))
+    {
+        return Err(E::EquityMismatch.into());
+    }
+    let first_mark_sources = first_inputs
+        .iter()
+        .filter_map(|r| sources.get(&r.asset).map(|t| (r.asset.clone(), *t)))
+        .collect();
+    Ok(OpeningEquityPreview {
+        first_observed_at: first.cursor.observed_at,
+        first_inputs,
+        first_mark_sources,
+        first_equity,
+        retained_first: retained_first.clone(),
+    })
+}
+
+impl crate::CoherentRecoverySelection {
+    /// Read-only counterfactual multi-asset opening valuation. Require a
+    /// fully qualified actual receipt-bound transition and independently
+    /// selected pre-start observation history. This API never supplies
+    /// runtime marks or changes cold-start risk progression admission.
+    pub async fn inspect_multi_asset_opening_equity_preview<S: apexes_strategy::Strategy>(
+        &self,
+        store: &mut apexes_oms::OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::ReceiptTransitionEvidence<'_>,
+        history: (&crate::OpeningObservationEvidence, &[CompletedObservation]),
+    ) -> Result<OpeningEquityPreview, crate::CoherentInspectionError> {
+        let (_, opening, _) = self
+            .qualify_receipt_bound_transition(store, ems_postgres_url, strategies, evidence)
+            .await?;
+        let capture = self
+            .inspect_durable_capture(store, ems_postgres_url)
+            .await?;
+        let first = capture.records.first().ok_or(E::EquityMismatch)?;
+        let sample = capture
+            .equity_observations
+            .as_deref()
+            .and_then(|s| s.first())
+            .ok_or(E::EquityMismatch)?;
+        preview_opening_equity(
+            evidence.instruments,
+            &opening.opening,
+            &opening.allocation,
+            history,
+            first,
+            sample,
+        )
+    }
 }

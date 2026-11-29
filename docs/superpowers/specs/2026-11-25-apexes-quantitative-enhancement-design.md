@@ -233,3 +233,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Per-sample causal equity mark freshness](2026-11-29-apexes-equity-mark-freshness-design.md) qualifies bounded mark source age throughout independent equity replay, rejects source regression and conflicting equal-time updates, and accepts causal fresh replacement. Runtime risk and startup authority remain unchanged.
 
 [Managed causal mark histories](2026-11-29-apexes-managed-mark-freshness-design.md) independently qualify fresh replacement and reject expired or reordered marks in managed receipt-bound risk progression; valid transition boundaries and existing startup gates remain unchanged.
+
+[Multi-asset opening equity preview](2026-11-29-apexes-multi-asset-opening-equity-design.md) independently reconstructs exact counterfactual first equity from complete fresh pre-start marks and selected opening allocation. Actual cold capture and risk progression refusal remain separate; no startup authority is granted.

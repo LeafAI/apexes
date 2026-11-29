@@ -1088,6 +1088,247 @@ mod tests {
     }
 
     #[test]
+    fn multi_asset_opening_equity_preview_requires_complete_causal_marks_without_cold_authority() {
+        use crate::recovery_ledger_application::{
+            compare_applied_ledger, compare_replayed_equity, preview_opening_equity,
+        };
+        use crate::{CoherentInspectionError, OpeningObservationEvidence};
+        use apexes_backtest::{
+            ledger::PortfolioLedger,
+            observation_receipt::{
+                CapturedObservations, CompletedObservation, EquityBalanceInput, EquityObservation,
+                ObservationClock, ObservationReceipt,
+            },
+        };
+        use apexes_core::{MarkPriceUpdate, MarketEvent};
+
+        let (mut opening, _, _, _, mut instruments, _) = fixture();
+        opening.wallet.owner_fingerprint = "a".repeat(64);
+        opening.predecessor.cursor.ordinal = 3;
+        instruments.push(
+            Instrument::new(
+                "BNBUSDT",
+                MarketType::Crypto,
+                Venue::Binance,
+                AssetClass::Spot,
+                Some("BNB".into()),
+                Some("USDT".into()),
+                dec!(0.01),
+                dec!(0.001),
+                dec!(1),
+            )
+            .unwrap(),
+        );
+        let allocation = crate::OpeningTrackedAssetEvidence {
+            version: 1,
+            predecessor: opening.predecessor.clone(),
+            owner_fingerprint: opening.wallet.owner_fingerprint.clone(),
+            captured_at: opening.wallet.window.finished_at,
+            balances: vec![
+                ("BNB".into(), dec!(1)),
+                ("BTC".into(), dec!(4)),
+                ("USDT".into(), dec!(1000)),
+            ],
+        };
+        let scope = instruments
+            .iter()
+            .map(|i| (i.venue, i.symbol.clone()))
+            .collect::<Vec<_>>();
+        let record = |ordinal, time, symbol: &str, price| CompletedObservation {
+            cursor: StateCursor {
+                ordinal,
+                observed_at: at(time),
+            },
+            event: MarketEvent::MarkPrice(MarkPriceUpdate {
+                symbol: symbol.into(),
+                venue: Venue::Binance,
+                mark_price: price,
+                timestamp: at(time),
+            }),
+        };
+        let history = |records: &[CompletedObservation]| {
+            let receipt = ObservationReceipt::build(
+                StateCursor {
+                    ordinal: opening.predecessor.cursor.ordinal - records.len() as u64,
+                    observed_at: at(-400),
+                },
+                opening.predecessor.cursor,
+                ObservationClock::SourceAvailability,
+                &scope,
+                records,
+            )
+            .unwrap();
+            OpeningObservationEvidence::new(
+                opening.wallet.owner_fingerprint.clone(),
+                opening.predecessor.clone(),
+                receipt,
+            )
+            .unwrap()
+        };
+        let first = record(4, 2, "BTCUSDT", dec!(110));
+        let ledger = PortfolioLedger::new(
+            instruments
+                .iter()
+                .map(|i| (i.symbol.clone(), i.clone()))
+                .collect(),
+            allocation.balances.iter().cloned().collect(),
+        );
+        let cold_marks = HashMap::from([("BTC".into(), dec!(110))]);
+        let retained_equity = ledger.equity(&cold_marks).unwrap();
+        assert_eq!(retained_equity, dec!(1441));
+        let retained = EquityObservation {
+            observation: 1,
+            applied_fills: 0,
+            funding_boundary: DateTime::from_timestamp((at(2).timestamp() / 28800) * 28800, 0)
+                .unwrap(),
+            inputs: vec![
+                EquityBalanceInput {
+                    asset: "BNB".into(),
+                    balance: dec!(1),
+                    mark: None,
+                },
+                EquityBalanceInput {
+                    asset: "BTC".into(),
+                    balance: dec!(4),
+                    mark: Some(dec!(110)),
+                },
+                EquityBalanceInput {
+                    asset: "USDT".into(),
+                    balance: dec!(1000),
+                    mark: None,
+                },
+            ],
+            valuation: Some(retained_equity),
+            dispatched: retained_equity,
+        };
+        let capture = CapturedObservations {
+            receipt: ObservationReceipt::build(
+                opening.predecessor.cursor,
+                first.cursor,
+                ObservationClock::SourceAvailability,
+                &scope,
+                std::slice::from_ref(&first),
+            )
+            .unwrap(),
+            scope: scope.clone(),
+            records: vec![first.clone()],
+            registered_risk: Some(
+                apexes_risk::CompositeRiskChecker::new()
+                    .inspect_registered_state()
+                    .unwrap(),
+            ),
+            market_monitor_unqualified: false,
+            margin_monitor_unqualified: false,
+            market_monitor: None,
+            margin_tiers: None,
+            ledger: Some(ledger.inspect_evidence().unwrap()),
+            fill_observation_prefixes: Some(vec![]),
+            opening_risk: None,
+            closing_risk_captured_at: None,
+            order_acceptances: None,
+            risk_fill_observations: None,
+            margin_ticks: None,
+            equity_observations: Some(vec![retained.clone()]),
+        };
+        assert!(capture.encode_durable().is_ok());
+        compare_applied_ledger(&capture, &instruments, &opening, &allocation, &[]).unwrap();
+        assert_eq!(
+            compare_replayed_equity(&capture, &instruments, &opening, &allocation, &[]),
+            Err(LedgerContinuityError::EquityMismatch)
+        );
+        let records = vec![
+            record(2, -10, "BTCUSDT", dec!(100)),
+            record(3, 0, "BNBUSDT", dec!(300)),
+        ];
+        let selected = history(&records);
+        let inspect = |evidence: &OpeningObservationEvidence,
+                       records: &[CompletedObservation],
+                       sample: &EquityObservation| {
+            preview_opening_equity(
+                &instruments,
+                &opening,
+                &allocation,
+                (evidence, records),
+                &first,
+                sample,
+            )
+        };
+        let preview = inspect(&selected, &records, &retained).unwrap();
+        assert_eq!(preview.first_equity, dec!(1740));
+        assert_eq!(preview.first_observed_at, at(2));
+        assert_eq!(
+            preview.first_mark_sources,
+            vec![("BNB".into(), at(0)), ("BTC".into(), at(2))]
+        );
+        let mut expected = retained.inputs.clone();
+        expected[0].mark = Some(dec!(300));
+        assert_eq!(preview.first_inputs, expected);
+        assert_eq!(preview.retained_first, retained);
+        assert!(!preview.matches_retained());
+
+        // Rehashed histories are still insufficient without complete,
+        // unambiguous fresh coverage, both at the checkpoint and first sample.
+        for invalid in [
+            vec![record(3, 0, "BTCUSDT", dec!(100))],
+            vec![record(3, 0, "BNBUSDT", dec!(300))], // first BTC update cannot repair incomplete pre-start history
+            vec![
+                record(2, -301, "BTCUSDT", dec!(100)),
+                record(3, 0, "BNBUSDT", dec!(300)),
+            ],
+            vec![
+                record(2, -299, "BNBUSDT", dec!(300)),
+                record(3, 0, "BTCUSDT", dec!(100)),
+            ],
+            vec![
+                record(2, -10, "BTCUSDT", dec!(100)),
+                record(3, 0, "BNBUSDT", dec!(0)),
+            ],
+        ] {
+            assert!(matches!(
+                inspect(&history(&invalid), &invalid, &retained),
+                Err(CoherentInspectionError::Ledger(
+                    LedgerContinuityError::EquityMismatch
+                ))
+            ));
+        }
+        let altered = vec![
+            record(2, -10, "BTCUSDT", dec!(100)),
+            record(3, 0, "BNBUSDT", dec!(301)),
+        ];
+        assert!(inspect(&selected, &altered, &retained).is_err());
+        let mut changed = retained.clone();
+        changed.inputs[0].balance = dec!(2);
+        changed.valuation = Some(dec!(1442));
+        changed.dispatched = dec!(1442);
+        assert!(matches!(
+            inspect(&selected, &records, &changed),
+            Err(CoherentInspectionError::Ledger(
+                LedgerContinuityError::EquityMismatch
+            ))
+        ));
+        changed = retained.clone();
+        changed.applied_fills = 1;
+        assert!(inspect(&selected, &records, &changed).is_err());
+        // Even a numerically matching hypothetical sample has no effect
+        // on the actual cold replay gate.
+        let mut hypothetical = retained.clone();
+        hypothetical.inputs = expected;
+        hypothetical.valuation = Some(dec!(1740));
+        hypothetical.dispatched = dec!(1740);
+        assert!(
+            inspect(&selected, &records, &hypothetical)
+                .unwrap()
+                .matches_retained()
+        );
+        let mut fabricated = capture;
+        fabricated.equity_observations = Some(vec![hypothetical]);
+        assert_eq!(
+            compare_replayed_equity(&fabricated, &instruments, &opening, &allocation, &[]),
+            Err(LedgerContinuityError::EquityMismatch)
+        );
+    }
+
+    #[test]
     fn external_fee_classification_matches_independent_opening_asset_coverage() {
         use crate::OpeningTrackedAssetEvidence;
         use crate::recovery_fee_ownership::compare_external_fee_ownership;
