@@ -5528,6 +5528,14 @@ async fn verify_seeded_sequence_receipt(
         receipt: &reopened,
         sha256: receipt.sha256(),
     };
+    Box::pin(verify_opening_history_sequence_receipt(
+        runs,
+        links,
+        selected,
+        dir,
+        &qualified.opening_history_overlaps,
+    ))
+    .await;
     Box::pin(live::requalify_seeded_risk_sequence_receipt(
         runs, links, instances, selected,
     ))
@@ -5653,6 +5661,224 @@ async fn verify_seeded_sequence_receipt(
     );
 }
 
+async fn verify_opening_history_successor_receipt(
+    prior: &mut apexes_live_trading::SeededRiskSuccessorRun<'_, Probe>,
+    next: &mut apexes_live_trading::SeededRiskSuccessorRun<'_, Probe>,
+    source: apexes_live_trading::SeededRiskSuccessorReceiptSelection<'_>,
+    dir: &std::path::Path,
+) {
+    use apexes_live_trading as live;
+    let receipt = Box::pin(live::inspect_opening_history_successor_receipt(
+        reborrow_seeded_run(prior),
+        reborrow_seeded_run(next),
+        source,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(receipt.source_sha256(), source.sha256);
+    assert_eq!(receipt.overlaps().len(), 1);
+    assert_eq!(
+        receipt.overlaps()[0].prior_boundary,
+        *prior.selection.receipt()
+    );
+    assert_eq!(receipt.overlaps()[0].count, 5);
+    let path = dir.join("opening-history-successor.json");
+    receipt.write_new(&path).unwrap();
+    assert!(receipt.write_new(&path).is_err());
+    assert!(live::OpeningHistoryOverlapReceipt::read(&path, &"0".repeat(64)).is_err());
+    let reopened = live::OpeningHistoryOverlapReceipt::read(&path, receipt.sha256()).unwrap();
+    assert_eq!(reopened, receipt);
+    let selected = live::OpeningHistoryOverlapReceiptSelection {
+        receipt: &reopened,
+        sha256: receipt.sha256(),
+    };
+    Box::pin(live::requalify_opening_history_successor_receipt(
+        reborrow_seeded_run(prior),
+        reborrow_seeded_run(next),
+        source,
+        selected,
+    ))
+    .await
+    .unwrap();
+    assert!(
+        Box::pin(live::requalify_opening_history_successor_receipt(
+            reborrow_seeded_run(prior),
+            reborrow_seeded_run(next),
+            live::SeededRiskSuccessorReceiptSelection {
+                sha256: &"0".repeat(64),
+                ..source
+            },
+            selected,
+        ))
+        .await
+        .is_err()
+    );
+}
+
+async fn verify_opening_history_sequence_receipt(
+    runs: &mut [apexes_live_trading::SeededRiskSequenceRun<'_>],
+    links: &[apexes_live_trading::SeededRiskSuccessorReceiptSelection<'_>],
+    source: apexes_live_trading::SeededRiskSequenceReceiptSelection<'_>,
+    dir: &std::path::Path,
+    expected: &[apexes_live_trading::OpeningHistoryOverlap],
+) {
+    use apexes_live_trading as live;
+    let instances = |_| {
+        (
+            (Probe::new(0), Probe::new(0)),
+            (Probe::new(0), Probe::new(0)),
+        )
+    };
+    let receipt = Box::pin(live::inspect_opening_history_sequence_receipt(
+        runs, links, instances, source,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(receipt.source_sha256(), source.sha256);
+    assert_eq!(receipt.overlaps(), expected);
+    assert_eq!(receipt.overlaps().len(), 3);
+    let path = dir.join("opening-history-sequence.json");
+    receipt.write_new(&path).unwrap();
+    assert!(receipt.write_new(&path).is_err());
+    assert!(live::OpeningHistoryOverlapReceipt::read(&path, &"0".repeat(64)).is_err());
+    let reopened = live::OpeningHistoryOverlapReceipt::read(&path, receipt.sha256()).unwrap();
+    assert_eq!(reopened, receipt);
+    let selected = live::OpeningHistoryOverlapReceiptSelection {
+        receipt: &reopened,
+        sha256: receipt.sha256(),
+    };
+    Box::pin(live::requalify_opening_history_sequence_receipt(
+        runs, links, instances, source, selected,
+    ))
+    .await
+    .unwrap();
+    assert!(
+        Box::pin(live::requalify_opening_history_sequence_receipt(
+            runs,
+            links,
+            instances,
+            source,
+            live::OpeningHistoryOverlapReceiptSelection {
+                sha256: &"0".repeat(64),
+                ..selected
+            },
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        Box::pin(live::requalify_opening_history_sequence_receipt(
+            runs,
+            &links[..1],
+            instances,
+            source,
+            selected
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        Box::pin(live::requalify_opening_history_sequence_receipt(
+            runs,
+            links,
+            instances,
+            live::SeededRiskSequenceReceiptSelection {
+                sha256: &"0".repeat(64),
+                ..source
+            },
+            selected,
+        ))
+        .await
+        .is_err()
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    // Corrupt only the new test receipt; originals remain untouched.
+    let body = std::str::from_utf8(&bytes)
+        .unwrap()
+        .strip_prefix("{\"body\":")
+        .unwrap()
+        .rsplit_once(",\"sha256\":")
+        .unwrap()
+        .0;
+    let original = serde_json::to_string(expected).unwrap();
+    let mut missing = expected.to_vec();
+    missing.remove(1);
+    let mut reordered = expected.to_vec();
+    reordered.swap(0, 1);
+    let mut count = expected.to_vec();
+    count[1].count -= 1;
+    let mut anchor = expected.to_vec();
+    anchor[1].predecessor.observed_at += chrono::TimeDelta::microseconds(1);
+    let mut wrong_mark = expected.to_vec();
+    wrong_mark[1].opening_mark_sha256 = "f".repeat(64);
+    let mut wrong_commitment = expected.to_vec();
+    wrong_commitment[1].observations_sha256 = "e".repeat(64);
+    for (n, rows) in [
+        missing,
+        reordered,
+        count,
+        anchor,
+        wrong_mark,
+        wrong_commitment,
+    ]
+    .iter()
+    .enumerate()
+    {
+        use sha2::{Digest, Sha256};
+        let changed = body.replace(&original, &serde_json::to_string(rows).unwrap());
+        assert_ne!(changed, body);
+        let mut hash = Sha256::new();
+        hash.update(b"apexes-opening-history-overlap-receipt-v1:");
+        hash.update(changed.as_bytes());
+        let digest = format!("{:x}", hash.finalize());
+        let file = dir.join(format!("overlap-invalid-{n}.json"));
+        std::fs::write(
+            &file,
+            format!("{{\"body\":{changed},\"sha256\":\"{digest}\"}}"),
+        )
+        .unwrap();
+        if n < 5 {
+            assert!(live::OpeningHistoryOverlapReceipt::read(&file, &digest).is_err());
+        } else {
+            assert!(live::OpeningHistoryOverlapReceipt::read(&file, receipt.sha256()).is_err());
+            let alternate = live::OpeningHistoryOverlapReceipt::read(&file, &digest).unwrap();
+            assert!(
+                Box::pin(live::requalify_opening_history_sequence_receipt(
+                    runs,
+                    links,
+                    instances,
+                    source,
+                    live::OpeningHistoryOverlapReceiptSelection {
+                        receipt: &alternate,
+                        sha256: &digest
+                    },
+                ))
+                .await
+                .is_err()
+            );
+        }
+    }
+    let noncanonical = dir.join("overlap-noncanonical.json");
+    let mut changed = bytes.clone();
+    changed.push(b'\n');
+    std::fs::write(&noncanonical, changed).unwrap();
+    assert!(live::OpeningHistoryOverlapReceipt::read(&noncanonical, receipt.sha256()).is_err());
+    let oversized = dir.join("overlap-oversized.json");
+    std::fs::File::create(&oversized)
+        .unwrap()
+        .set_len(4 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(live::OpeningHistoryOverlapReceipt::read(&oversized, receipt.sha256()).is_err());
+    assert_eq!(
+        receipt,
+        Box::pin(live::inspect_opening_history_sequence_receipt(
+            runs, links, instances, source
+        ))
+        .await
+        .unwrap()
+    );
+}
+
 async fn verify_seeded_successor_receipt(
     prior: &mut apexes_live_trading::SeededRiskSuccessorRun<'_, Probe>,
     next: &mut apexes_live_trading::SeededRiskSuccessorRun<'_, Probe>,
@@ -5678,6 +5904,10 @@ async fn verify_seeded_successor_receipt(
         receipt: &reopened,
         sha256: receipt.sha256(),
     };
+    Box::pin(verify_opening_history_successor_receipt(
+        prior, next, chosen, dir,
+    ))
+    .await;
     Box::pin(live::requalify_seeded_risk_successor_receipt(
         reborrow_seeded_run(prior),
         reborrow_seeded_run(next),

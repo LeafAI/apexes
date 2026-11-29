@@ -18,16 +18,16 @@ const DOMAIN: &[u8] = b"apexes-seeded-risk-successor-v1:";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Run {
-    predecessor: CheckpointReceipt,
-    boundary: CoherentCheckpointReceipt,
+pub(crate) struct Run {
+    pub(crate) predecessor: CheckpointReceipt,
+    pub(crate) boundary: CoherentCheckpointReceipt,
     remaining_sha256: String,
     combined_sha256: String,
     market_sha256: String,
     circuit_sha256: String,
-    execution_sha256: String,
+    pub(crate) execution_sha256: String,
     transition_sha256: String,
-    opening_mark_sha256: String,
+    pub(crate) opening_mark_sha256: String,
     opening_risk_sha256: String,
     closing_risk_sha256: String,
     opening_collection_sha256: String,
@@ -135,7 +135,7 @@ pub struct SeededRiskSuccessorReceiptSelection<'a> {
 }
 
 impl SeededRiskSuccessorReceipt {
-    fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
         let b = &self.body;
         if b.version != 1
             || !b.prior.valid()
@@ -164,6 +164,13 @@ impl SeededRiskSuccessorReceipt {
             return Err(StrategyRecoveryError::InvalidReceipt);
         }
         Ok(bytes)
+    }
+
+    pub(crate) fn prior_context(&self) -> &Run {
+        &self.body.prior
+    }
+    pub(crate) fn next_context(&self) -> &Run {
+        &self.body.next
     }
 
     pub fn sha256(&self) -> &str {
@@ -233,6 +240,15 @@ pub async fn inspect_seeded_risk_successor_receipt<S: Strategy, T: Strategy>(
     prior: SeededRiskSuccessorRun<'_, S>,
     next: SeededRiskSuccessorRun<'_, T>,
 ) -> Result<SeededRiskSuccessorReceipt, SuccessorInspectionError> {
+    Ok(Box::pin(qualify_successor_with_overlap(prior, next))
+        .await?
+        .0)
+}
+
+pub(crate) async fn qualify_successor_with_overlap<S: Strategy, T: Strategy>(
+    prior: SeededRiskSuccessorRun<'_, S>,
+    next: SeededRiskSuccessorRun<'_, T>,
+) -> Result<(SeededRiskSuccessorReceipt, crate::OpeningHistoryOverlap), SuccessorInspectionError> {
     let a = Run::selected(&prior);
     let n = Run::selected(&next);
     let e = prior.evidence.transition;
@@ -275,7 +291,7 @@ pub async fn inspect_seeded_risk_successor_receipt<S: Strategy, T: Strategy>(
     let sha256 = digest(DOMAIN, &body)?;
     let receipt = SeededRiskSuccessorReceipt { body, sha256 };
     receipt.encode()?;
-    Ok(receipt)
+    Ok((receipt, qualified.opening_history_overlap))
 }
 
 pub async fn requalify_seeded_risk_successor_receipt<S: Strategy, T: Strategy>(

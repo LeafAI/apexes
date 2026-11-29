@@ -279,3 +279,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Durable seeded-risk sequence witness](2026-11-29-apexes-sealed-seeded-sequence-design.md) seals ordered successor references and canonical per-run execution identity commitments; independent original run and link selections and fresh global qualification remain mandatory.
 
 [Opening-history overlap qualification](2026-11-29-apexes-opening-history-overlap-design.md) compares independently selected successor opening-mark histories with exact acknowledged prior observations across adjacent and nonadjacent retained ranges, without claiming completeness outside the overlap.
+
+[Durable opening-history overlap witness](2026-11-29-apexes-sealed-opening-history-overlap-design.md) seals all expected retained intersections against independently selected successor or sequence receipts. Reopening proves only structure; fresh full qualification with original selections remains mandatory.

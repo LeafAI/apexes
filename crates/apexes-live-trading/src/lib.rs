@@ -131,6 +131,12 @@ pub use recovery_transition::{
     RiskProgressionHandoffSelection, RiskProgressionWitness, TransitionEvidence,
 };
 
+mod recovery_opening_history_overlap_receipt;
+pub use recovery_opening_history_overlap_receipt::{
+    OpeningHistoryOverlapReceipt, OpeningHistoryOverlapReceiptSelection,
+    inspect_opening_history_sequence_receipt, inspect_opening_history_successor_receipt,
+    requalify_opening_history_sequence_receipt, requalify_opening_history_successor_receipt,
+};
 mod recovery_opening_history_overlap;
 pub use recovery_opening_history_overlap::OpeningHistoryOverlap;
 mod recovery_seeded_risk_sequence;
