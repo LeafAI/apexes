@@ -209,3 +209,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Two executed flat boundaries](2026-11-29-apexes-two-executed-successors-design.md) exercises independently preserved successive managed Spot round trips, cumulative registered risk progression and exact cross-run identity disjointness, refusing separately qualified reused exchange trade or order identities. No production restart authority is introduced.
 
 [Quote-fee-bearing flat successor](2026-11-29-apexes-fee-bearing-successor-design.md) exercises nonzero quote commission in two separately preserved managed Spot round trips, exact gross/net economics, causal equity and wallet continuity, and refuses fee-free mark evidence and gross allocation. No production restart authority is introduced.
+
+[Base-fee net-inventory successor](2026-11-29-apexes-base-fee-successor-design.md) exercises exact-cost-basis base commission and net inventory liquidation, closing fee revaluation and net allocation continuity. Nonterminating cost-basis arithmetic remains fail-closed. No production restoration authority is introduced.
