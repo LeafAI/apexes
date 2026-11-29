@@ -5038,6 +5038,16 @@ async fn verify_seeded_chain<'a>(
                 reborrow_seeded_run(&mut run),
             ))
             .await;
+            if prior.case != SeededChainCase::Actual {
+                assert!(
+                    Box::pin(live::inspect_seeded_risk_successor_receipt(
+                        reborrow_seeded_run(&mut prior.run),
+                        reborrow_seeded_run(&mut run),
+                    ))
+                    .await
+                    .is_err()
+                );
+            }
             match prior.case {
                 SeededChainCase::ProjectedOpening => {
                     assert!(
@@ -5095,6 +5105,12 @@ async fn verify_seeded_chain<'a>(
                 .await
                 .is_err()
             );
+            Box::pin(verify_seeded_successor_receipt(
+                &mut prior.run,
+                &mut run,
+                dir,
+            ))
+            .await;
             assert_eq!(linked.prior_remaining_sha256, prior_sha);
             assert_eq!(linked.next_remaining_sha256, remaining.sha256());
             assert_eq!(linked.prior, prior_risk);
@@ -5122,6 +5138,185 @@ async fn verify_seeded_chain<'a>(
         }
         SeededChain::Single => unreachable!(),
     }
+}
+
+async fn verify_seeded_successor_receipt(
+    prior: &mut apexes_live_trading::SeededRiskSuccessorRun<'_, Probe>,
+    next: &mut apexes_live_trading::SeededRiskSuccessorRun<'_, Probe>,
+    dir: &std::path::Path,
+) {
+    use apexes_live_trading as live;
+    use sha2::{Digest, Sha256};
+    let receipt = Box::pin(live::inspect_seeded_risk_successor_receipt(
+        reborrow_seeded_run(prior),
+        reborrow_seeded_run(next),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(receipt.prior_boundary(), prior.selection.receipt());
+    assert_eq!(receipt.next_boundary(), next.selection.receipt());
+    let path = dir.join("seeded-risk-successor.json");
+    receipt.write_new(&path).unwrap();
+    assert!(receipt.write_new(&path).is_err());
+    assert!(live::SeededRiskSuccessorReceipt::read(&path, &"0".repeat(64)).is_err());
+    let reopened = live::SeededRiskSuccessorReceipt::read(&path, receipt.sha256()).unwrap();
+    assert_eq!(reopened, receipt);
+    let chosen = live::SeededRiskSuccessorReceiptSelection {
+        receipt: &reopened,
+        sha256: receipt.sha256(),
+    };
+    Box::pin(live::requalify_seeded_risk_successor_receipt(
+        reborrow_seeded_run(prior),
+        reborrow_seeded_run(next),
+        chosen,
+    ))
+    .await
+    .unwrap();
+    assert!(
+        Box::pin(live::requalify_seeded_risk_successor_receipt(
+            reborrow_seeded_run(prior),
+            reborrow_seeded_run(next),
+            live::SeededRiskSuccessorReceiptSelection {
+                sha256: &"0".repeat(64),
+                ..chosen
+            },
+        ))
+        .await
+        .is_err()
+    );
+    let bytes = std::fs::read_to_string(&path).unwrap();
+    let body = bytes
+        .strip_prefix("{\"body\":")
+        .unwrap()
+        .rsplit_once(",\"sha256\":")
+        .unwrap()
+        .0;
+    let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+    let reseal = |changed: &str, name: &str| {
+        assert_ne!(changed, body);
+        let mut hash = Sha256::new();
+        hash.update(b"apexes-seeded-risk-successor-v1:");
+        hash.update(changed.as_bytes());
+        let digest = format!("{:x}", hash.finalize());
+        let path = dir.join(format!("{name}.json"));
+        std::fs::write(
+            &path,
+            format!("{{\"body\":{changed},\"sha256\":\"{digest}\"}}"),
+        )
+        .unwrap();
+        (path, digest)
+    };
+    let field = |key: &str, value: &serde_json::Value| format!("\"{key}\":{value}");
+    let change = |key: &str, old: &serde_json::Value, new: &serde_json::Value| {
+        body.replacen(&field(key, old), &field(key, new), 1)
+    };
+    for (name, changed) in [
+        (
+            "successor-reused-witness",
+            body.replace(next.remaining.sha256, prior.remaining.sha256),
+        ),
+        (
+            "successor-reused-scope",
+            body.replace(
+                &next.selection.receipt().run_scope.to_string(),
+                &prior.selection.receipt().run_scope.to_string(),
+            ),
+        ),
+        (
+            "successor-late-retention",
+            change(
+                "prior_closing_retained_at",
+                &parsed["prior_closing_retained_at"],
+                &parsed["next"]["closing_collected_at"],
+            ),
+        ),
+        (
+            "successor-bad-digest",
+            change(
+                "configuration_sha256",
+                &parsed["configuration_sha256"],
+                &serde_json::json!("bad"),
+            ),
+        ),
+    ] {
+        let (path, digest) = reseal(&changed, name);
+        assert!(
+            live::SeededRiskSuccessorReceipt::read(&path, &digest).is_err(),
+            "{name}"
+        );
+    }
+    let old = serde_json::to_string(&prior.selection.receipt().checkpoint).unwrap();
+    let different = serde_json::to_string(&next.selection.receipt().checkpoint).unwrap();
+    let changed = body.replacen(
+        &format!("\"predecessor\":{old}"),
+        &format!("\"predecessor\":{different}"),
+        1,
+    );
+    let (path, digest) = reseal(&changed, "successor-broken-link");
+    assert!(live::SeededRiskSuccessorReceipt::read(&path, &digest).is_err());
+    // Plausible but false independently selected digests can be resealed;
+    // the external source evidence must still reproduce the entire receipt.
+    for (name, changed) in [
+        (
+            "successor-false-config",
+            change(
+                "configuration_sha256",
+                &parsed["configuration_sha256"],
+                &serde_json::json!("f".repeat(64)),
+            ),
+        ),
+        (
+            "successor-false-state",
+            change(
+                "actual_handoff_state_sha256",
+                &parsed["actual_handoff_state_sha256"],
+                &serde_json::json!("e".repeat(64)),
+            ),
+        ),
+        (
+            "successor-false-component",
+            body.replace(next.selected.components.market.sha256, &"d".repeat(64)),
+        ),
+        (
+            "successor-false-handoff",
+            body.replace(next.evidence.handoffs.opening.sha256, &"c".repeat(64)),
+        ),
+    ] {
+        let (path, digest) = reseal(&changed, name);
+        assert!(live::SeededRiskSuccessorReceipt::read(&path, receipt.sha256()).is_err());
+        let forged = live::SeededRiskSuccessorReceipt::read(&path, &digest).unwrap();
+        assert!(
+            Box::pin(live::requalify_seeded_risk_successor_receipt(
+                reborrow_seeded_run(prior),
+                reborrow_seeded_run(next),
+                live::SeededRiskSuccessorReceiptSelection {
+                    receipt: &forged,
+                    sha256: &digest
+                },
+            ))
+            .await
+            .is_err(),
+            "{name}"
+        );
+    }
+    let path = dir.join("successor-noncanonical.json");
+    std::fs::write(&path, format!("{bytes}\n")).unwrap();
+    assert!(live::SeededRiskSuccessorReceipt::read(&path, receipt.sha256()).is_err());
+    let path = dir.join("successor-oversized.json");
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(64 * 1024 + 1)
+        .unwrap();
+    assert!(live::SeededRiskSuccessorReceipt::read(&path, receipt.sha256()).is_err());
+    assert_eq!(
+        receipt,
+        Box::pin(live::inspect_seeded_risk_successor_receipt(
+            reborrow_seeded_run(prior),
+            reborrow_seeded_run(next),
+        ))
+        .await
+        .unwrap()
+    );
 }
 
 #[test]

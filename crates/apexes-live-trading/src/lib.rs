@@ -131,6 +131,11 @@ pub use recovery_transition::{
     RiskProgressionHandoffSelection, RiskProgressionWitness, TransitionEvidence,
 };
 
+mod recovery_seeded_risk_successor_receipt;
+pub use recovery_seeded_risk_successor_receipt::{
+    SeededRiskSuccessorReceipt, SeededRiskSuccessorReceiptSelection,
+    inspect_seeded_risk_successor_receipt, requalify_seeded_risk_successor_receipt,
+};
 mod recovery_successor;
 pub use recovery_successor::{
     ReceiptBoundSuccessorRun, SeededRiskSuccessorQualification, SeededRiskSuccessorRun,
