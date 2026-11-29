@@ -2042,9 +2042,19 @@ async fn flat_boundary_with_checker(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MarkHistory {
     Opening,
+    MultiAsset,
     Expired,
     Replacement,
     Reordered,
+}
+
+fn multi_asset_instruments() -> Vec<Instrument> {
+    let mut instruments = base_config().instruments;
+    let mut bnb = instruments[0].clone();
+    bnb.symbol = "BNBUSDT".into();
+    bnb.base_currency = Some("BNB".into());
+    instruments.push(bnb);
+    instruments
 }
 
 async fn flat_boundary_with_quote(
@@ -2061,6 +2071,16 @@ async fn flat_boundary_with_quote(
     };
     use apexes_live_trading as live;
     let start = previous.receipt().cursor.observed_at;
+    let multi = mark_history == Some(MarkHistory::MultiAsset);
+    let instruments = if multi {
+        multi_asset_instruments()
+    } else {
+        base_config().instruments
+    };
+    let mut tracked = vec![("BTC".to_string(), base), ("USDT".to_string(), quote)];
+    if multi {
+        tracked.insert(0, ("BNB".into(), dec!(1)));
+    }
     let mut event = sample_events().pop().unwrap();
     if let MarketEvent::Trade(trade) = &mut event {
         trade.timestamp = at;
@@ -2080,7 +2100,9 @@ async fn flat_boundary_with_quote(
         let mut events = vec![mark(at, dec!(110))];
         expected_marks.push(dec!(110));
         let (trade_at, price) = match history {
-            MarkHistory::Opening => (at + chrono::TimeDelta::microseconds(1), dec!(110)),
+            MarkHistory::Opening | MarkHistory::MultiAsset => {
+                (at + chrono::TimeDelta::microseconds(1), dec!(110))
+            }
             MarkHistory::Expired => (at + chrono::TimeDelta::seconds(301), dec!(110)),
             MarkHistory::Replacement => {
                 events.push(mark(at + chrono::TimeDelta::seconds(301), dec!(120)));
@@ -2098,6 +2120,15 @@ async fn flat_boundary_with_quote(
         };
         trade.timestamp = trade_at;
         trade.price = price;
+        if multi {
+            // Readiness requires executable-market observations for both
+            // instruments; a MarkPrice alone does not establish readiness.
+            events.push(MarketEvent::Trade(trade.clone()));
+            expected_marks.push(price);
+            trade.symbol = "BNBUSDT".into();
+            trade.price = dec!(300);
+            trade.timestamp += chrono::TimeDelta::microseconds(1);
+        }
         events.push(MarketEvent::Trade(trade));
         expected_marks.push(price);
         events
@@ -2137,9 +2168,13 @@ async fn flat_boundary_with_quote(
             .register::<Arc<apexes_risk::CompositeRiskChecker>, ()>((), checker)
             .unwrap();
     }
-    let (manager, mut config, _) = fixture.manager(&registry).await;
-    config.initial_balances.insert("BTC".into(), base);
-    config.initial_balances.insert("USDT".into(), quote);
+    let (manager, mut config, _) = fixture
+        .manager_with_instruments(&registry, instruments)
+        .await;
+    config.initial_balances = tracked.iter().cloned().collect();
+    if multi {
+        config.initial_prices.insert("BNBUSDT".into(), dec!(300));
+    }
     if mark_history.is_some() {
         // Report valuation uses a different map. It does not seed risk marks.
         config.initial_prices.insert("BTCUSDT".into(), dec!(110));
@@ -2214,32 +2249,39 @@ async fn flat_boundary_with_quote(
         let samples = capture.equity_observations.as_ref().unwrap();
         assert_eq!(samples.len(), expected_marks.len());
         for (sample, price) in samples.iter().zip(expected_marks) {
-            let equity = quote + base * price;
+            let equity = quote + base * price + if multi { dec!(1) } else { dec!(0) };
             assert_eq!(sample.applied_fills, 0);
             assert_eq!(sample.valuation, Some(equity));
             assert_eq!(sample.dispatched, equity);
-            assert_eq!(
-                sample.inputs,
-                vec![
+            let mut expected_inputs = vec![
+                EquityBalanceInput {
+                    asset: "BTC".into(),
+                    balance: base,
+                    mark: Some(price),
+                },
+                EquityBalanceInput {
+                    asset: "USDT".into(),
+                    balance: quote,
+                    mark: None,
+                },
+            ];
+            if multi {
+                // Actual cold ledger uses unit fallback for the unmarked
+                // BNB balance, not the separate seeded reporting price.
+                expected_inputs.insert(
+                    0,
                     EquityBalanceInput {
-                        asset: "BTC".into(),
-                        balance: base,
-                        mark: Some(price)
+                        asset: "BNB".into(),
+                        balance: dec!(1),
+                        mark: None,
                     },
-                    EquityBalanceInput {
-                        asset: "USDT".into(),
-                        balance: quote,
-                        mark: None
-                    },
-                ]
-            );
+                );
+            }
+            assert_eq!(sample.inputs, expected_inputs);
         }
         let ledger = capture.ledger.as_ref().unwrap();
         assert!(ledger.positions.is_empty());
-        assert_eq!(
-            ledger.balances,
-            vec![("BTC".into(), base), ("USDT".into(), quote)]
-        );
+        assert_eq!(ledger.balances, tracked);
     }
     let opening_risk_digest = digest_receiver.await.unwrap();
     let opening_risk_receipt = live::OpeningRiskReceipt::read(&path, &opening_risk_digest).unwrap();
@@ -2316,7 +2358,7 @@ async fn flat_boundary_with_quote(
                         .contains(&(times[1] - reordered.timestamp))
                 );
             }
-            MarkHistory::Opening => unreachable!(),
+            MarkHistory::Opening | MarkHistory::MultiAsset => unreachable!(),
         }
     }
     let records = events
@@ -2346,22 +2388,18 @@ async fn flat_boundary_with_quote(
         venue: Venue::Binance,
         asset_class: AssetClass::Spot,
         account_wide_complete: true,
-        balances: HashMap::from([
-            (
-                "BTC".into(),
-                live::spot_recovery::SpotWalletBalance {
-                    free: base,
-                    locked: dec!(0),
-                },
-            ),
-            (
-                "USDT".into(),
-                live::spot_recovery::SpotWalletBalance {
-                    free: quote,
-                    locked: dec!(0),
-                },
-            ),
-        ]),
+        balances: tracked
+            .iter()
+            .map(|(asset, amount)| {
+                (
+                    asset.clone(),
+                    live::spot_recovery::SpotWalletBalance {
+                        free: *amount,
+                        locked: dec!(0),
+                    },
+                )
+            })
+            .collect(),
     };
     let opening_at = start + chrono::TimeDelta::seconds(3);
     let end = expected_cursor.observed_at;
@@ -2385,7 +2423,25 @@ async fn flat_boundary_with_quote(
             foreign_order_count: 0,
         },
     };
-    let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+    let scope = instruments
+        .iter()
+        .map(|i| (i.venue, i.symbol.clone()))
+        .collect::<Vec<_>>();
+    let mut symbols = scope.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>();
+    symbols.sort();
+    let conversion_scope = symbols
+        .iter()
+        .map(|symbol| {
+            let i = instruments.iter().find(|i| &i.symbol == symbol).unwrap();
+            live::EvidenceInstrumentScope {
+                venue: i.venue,
+                symbol: symbol.clone(),
+                base: i.base_currency.clone().unwrap(),
+                quote: i.quote_currency.clone().unwrap(),
+                role: live::EvidenceInstrumentRole::StrategyInventory,
+            }
+        })
+        .collect();
     let history = ObservationReceipt::build(
         previous.receipt().cursor,
         expected_cursor,
@@ -2414,7 +2470,7 @@ async fn flat_boundary_with_quote(
             owner_fingerprint: OWNER_SHA256.into(),
             boundary: boundary.clone(),
             captured_at: closing_at,
-            symbols: vec!["BTCUSDT".into()],
+            symbols,
             positions: vec![],
         },
         allocation: live::OpeningTrackedAssetEvidence {
@@ -2422,7 +2478,7 @@ async fn flat_boundary_with_quote(
             predecessor: previous.receipt().clone(),
             owner_fingerprint: OWNER_SHA256.into(),
             captured_at: opening_at,
-            balances: vec![("BTC".into(), base), ("USDT".into(), quote)],
+            balances: tracked,
         },
         fees: live::ThirdAssetFeeEvidence {
             version: 1,
@@ -2441,13 +2497,7 @@ async fn flat_boundary_with_quote(
             version: 1,
             boundary: boundary.clone(),
             owner_fingerprint: OWNER_SHA256.into(),
-            instruments: vec![live::EvidenceInstrumentScope {
-                venue: Venue::Binance,
-                symbol: "BTCUSDT".into(),
-                base: "BTC".into(),
-                quote: "USDT".into(),
-                role: live::EvidenceInstrumentRole::StrategyInventory,
-            }],
+            instruments: conversion_scope,
         },
         observations: live::ObservationBoundaryEvidence::new(
             OWNER_SHA256.into(),
@@ -2684,6 +2734,332 @@ async fn managed_mark_histories_qualify_replacement_and_refuse_expiry_or_reorder
         drop(store);
         fixture.cleanup().await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_multi_asset_opening_preview_qualifies_but_cold_progression_refuses() {
+    use apexes_backtest::observation_receipt::{
+        CompletedObservation, EquityBalanceInput, ObservationClock, ObservationReceipt,
+    };
+    use apexes_live_trading as live;
+    use apexes_oms::SpotEvidenceBalance;
+    let fixture = Fixture::new().await;
+    let mut store = fixture.store().await;
+    let mut state_identity = identity();
+    state_identity.scope = "live:strategy-restore-owner:BNBUSDT,BTCUSDT".into();
+    let checkpoint_cursor = StateCursor {
+        ordinal: 10,
+        observed_at: Utc::now() - chrono::TimeDelta::seconds(10),
+    };
+    let envelope = capture(&Probe::new(42), state_identity.clone(), checkpoint_cursor).unwrap();
+    let receipt = store
+        .publish_strategy_checkpoint(None, &state_identity, checkpoint_cursor, &envelope)
+        .await
+        .unwrap();
+    let previous = RecoverySelection::new(OWNER_SHA256.into(), receipt, HashMap::new()).unwrap();
+    let instruments = multi_asset_instruments();
+    let tracked = vec![
+        ("BNB".to_string(), dec!(1)),
+        ("BTC".to_string(), dec!(4)),
+        ("USDT".to_string(), dec!(1000)),
+    ];
+    let source = CollectionSource {
+        terminal: None,
+        owner: OWNER_SHA256.into(),
+        open: 0,
+        wallet: Some(
+            tracked
+                .iter()
+                .map(|(asset, amount)| {
+                    (
+                        asset.clone(),
+                        SpotEvidenceBalance {
+                            free: *amount,
+                            locked: dec!(0),
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        calls: Default::default(),
+    };
+    let strategy = serde_json::json!({"RustNative":{"name":"fixture"}});
+    let opening = previous
+        .collect_opening_spot_receipt(
+            &mut store,
+            &fixture.url,
+            &source,
+            &strategy,
+            &instruments,
+            &tracked,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fixture.claim_count().await, 0);
+    let scope = instruments
+        .iter()
+        .map(|i| (i.venue, i.symbol.clone()))
+        .collect::<Vec<_>>();
+    let record = |ordinal, seconds, symbol: &str, price| {
+        let timestamp = checkpoint_cursor.observed_at + chrono::TimeDelta::seconds(seconds);
+        CompletedObservation {
+            cursor: StateCursor {
+                ordinal,
+                observed_at: timestamp,
+            },
+            event: MarketEvent::MarkPrice(apexes_core::MarkPriceUpdate {
+                venue: Venue::Binance,
+                symbol: symbol.into(),
+                mark_price: price,
+                timestamp,
+            }),
+        }
+    };
+    let make_history = |records: &[CompletedObservation]| {
+        let history = ObservationReceipt::build(
+            StateCursor {
+                ordinal: checkpoint_cursor.ordinal - records.len() as u64,
+                observed_at: checkpoint_cursor.observed_at - chrono::TimeDelta::seconds(400),
+            },
+            checkpoint_cursor,
+            ObservationClock::SourceAvailability,
+            &scope,
+            records,
+        )
+        .unwrap();
+        live::OpeningObservationEvidence::new(
+            OWNER_SHA256.into(),
+            previous.receipt().clone(),
+            history,
+        )
+        .unwrap()
+    };
+    let records = vec![
+        record(9, -10, "BTCUSDT", dec!(100)),
+        record(10, 0, "BNBUSDT", dec!(300)),
+    ];
+    let evidence = make_history(&records);
+    let missing_records = vec![record(10, 0, "BTCUSDT", dec!(100))];
+    let missing = make_history(&missing_records);
+    let stale_records = vec![
+        record(9, -301, "BNBUSDT", dec!(300)),
+        record(10, 0, "BTCUSDT", dec!(100)),
+    ];
+    let stale = make_history(&stale_records);
+    let expires_records = vec![
+        record(9, -299, "BNBUSDT", dec!(300)),
+        record(10, 0, "BTCUSDT", dec!(100)),
+    ];
+    let expires = make_history(&expires_records);
+    let dir = std::env::temp_dir().join(format!("apexes-multi-opening-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("opening-observations.json");
+    evidence.write_new(&path).unwrap();
+    assert!(evidence.write_new(&path).is_err());
+    let reopened = live::OpeningObservationEvidence::read(&path).unwrap();
+    assert_eq!(reopened, evidence);
+    drop(store);
+    let checker = registered_progression_checker(true, 2);
+    let pristine = checker.inspect_registered_state().unwrap();
+    let at = Utc::now();
+    let mut run = Box::pin(flat_boundary_with_quote(
+        &fixture,
+        previous,
+        at,
+        Some(Arc::new(checker)),
+        dec!(1000),
+        dec!(4),
+        Some(MarkHistory::MultiAsset),
+    ))
+    .await;
+    let mut store = fixture.store().await;
+    let closing = run
+        .selection
+        .collect_spot_evidence_receipt(&mut store, &fixture.url, &source, &strategy, &instruments)
+        .await
+        .unwrap();
+    let retained = run
+        .selection
+        .inspect_spot_collection_receipt(
+            &mut store,
+            &fixture.url,
+            &instruments,
+            &closing,
+            closing.sha256(),
+        )
+        .await
+        .unwrap();
+    run.positions.captured_at = retained.wallet.window.finished_at;
+    let inputs = live::ReceiptTransitionEvidence {
+        instruments: &run.instruments,
+        collections: live::OpeningClosingEvidenceSelection {
+            opening: &opening,
+            opening_sha256: opening.sha256(),
+            tracked_balances: &tracked,
+            closing: &closing,
+            closing_sha256: closing.sha256(),
+        },
+        positions: &run.positions,
+        fees: &run.fees,
+        marks: &run.marks,
+        conversion: &run.conversion,
+        observations: &run.observations,
+        registered_risk: Some(&pristine),
+        market_monitor: None,
+        margin_tiers: None,
+    };
+    let handoffs = || live::RiskProgressionHandoffSelection {
+        opening: live::OpeningRiskReceiptSelection {
+            receipt: &run.opening_risk_receipt,
+            sha256: &run.opening_risk_digest,
+        },
+        closing: live::ClosingRiskReceiptSelection {
+            receipt: &run.closing_risk_receipt,
+            sha256: &run.closing_risk_digest,
+        },
+    };
+    let transition = Box::pin(run.selection.inspect_receipt_bound_transition(
+        &mut store,
+        &fixture.url,
+        (Probe::new(0), Probe::new(0)),
+        &inputs,
+    ))
+    .await
+    .unwrap();
+    let preview = Box::pin(run.selection.inspect_multi_asset_opening_equity_preview(
+        &mut store,
+        &fixture.url,
+        (Probe::new(0), Probe::new(0)),
+        &inputs,
+        (&reopened, &records),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(preview.first_equity, dec!(1740));
+    assert_eq!(preview.first_observed_at, at);
+    assert_eq!(
+        preview.first_mark_sources,
+        vec![
+            ("BNB".into(), checkpoint_cursor.observed_at),
+            ("BTC".into(), at)
+        ]
+    );
+    assert_eq!(
+        preview.first_inputs,
+        vec![
+            EquityBalanceInput {
+                asset: "BNB".into(),
+                balance: dec!(1),
+                mark: Some(dec!(300))
+            },
+            EquityBalanceInput {
+                asset: "BTC".into(),
+                balance: dec!(4),
+                mark: Some(dec!(110))
+            },
+            EquityBalanceInput {
+                asset: "USDT".into(),
+                balance: dec!(1000),
+                mark: None
+            },
+        ]
+    );
+    assert_eq!(preview.retained_first.valuation, Some(dec!(1441)));
+    assert_eq!(preview.retained_first.dispatched, dec!(1441));
+    assert_eq!(preview.retained_first.inputs[0].mark, None);
+    assert!(!preview.matches_retained());
+    for (selected, rows) in [
+        (&missing, missing_records.as_slice()),
+        (&stale, stale_records.as_slice()),
+        (&expires, expires_records.as_slice()),
+    ] {
+        let refused = Box::pin(run.selection.inspect_multi_asset_opening_equity_preview(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &inputs,
+            (selected, rows),
+        ))
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(live::CoherentInspectionError::Ledger(
+                    live::LedgerContinuityError::EquityMismatch
+                ))
+            ),
+            "{refused:?}"
+        );
+    }
+    let altered = vec![
+        record(9, -10, "BTCUSDT", dec!(100)),
+        record(10, 0, "BNBUSDT", dec!(301)),
+    ];
+    assert!(
+        Box::pin(run.selection.inspect_multi_asset_opening_equity_preview(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &inputs,
+            (&reopened, &altered),
+        ))
+        .await
+        .is_err()
+    );
+    let actual = Box::pin(run.selection.inspect_receipt_bound_risk_progression(
+        &mut store,
+        &fixture.url,
+        (Probe::new(0), Probe::new(0)),
+        &inputs,
+        handoffs(),
+    ))
+    .await;
+    assert!(
+        matches!(
+            actual,
+            Err(live::CoherentInspectionError::Ledger(
+                live::LedgerContinuityError::EquityMismatch
+            ))
+        ),
+        "{actual:?}"
+    );
+    transition
+        .compare(
+            &Box::pin(run.selection.inspect_receipt_bound_transition(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                &inputs,
+            ))
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+    // Reopen the independent receipt and rerun after the negative cases;
+    // neither the durable capture nor the selected evidence may change.
+    let reopened_again = live::OpeningObservationEvidence::read(&path).unwrap();
+    assert_eq!(reopened_again, evidence);
+    assert_eq!(
+        preview,
+        Box::pin(run.selection.inspect_multi_asset_opening_equity_preview(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &inputs,
+            (&reopened_again, &records),
+        ))
+        .await
+        .unwrap()
+    );
+    assert_eq!(fixture.claim_count().await, 1);
+    store
+        .verify_coherent_boundary(run.selection.receipt())
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    drop(store);
+    fixture.cleanup().await;
 }
 
 struct ProgressionProbe {
