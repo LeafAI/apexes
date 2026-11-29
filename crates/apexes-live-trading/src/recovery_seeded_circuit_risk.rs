@@ -16,7 +16,8 @@ use std::collections::HashMap;
 
 /// Exact actual callback and counterfactual floor at its logical market
 /// prefix. The cursor is not a measured wall-clock callback timestamp.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SeededCircuitCallback {
     pub retained: RiskFillObservation,
     pub cursor: StateCursor,
@@ -31,7 +32,8 @@ pub struct SeededCircuitCallback {
 /// The hypothetical circuit state if the account floor consumed marked
 /// equity at the same actual fill callbacks. No hypothetical fills or
 /// order admission are inferred; actual circuit state is separate.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SeededCircuitRiskProjection {
     pub execution_sha256: String,
     pub transition_sha256: String,

@@ -401,7 +401,8 @@ pub struct CircuitFillInput {
 }
 
 /// Read-only circuit slot with its original role and optional shared alias.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RegisteredCircuitSlot {
     pub pre_trade: bool,
     pub index: usize,
