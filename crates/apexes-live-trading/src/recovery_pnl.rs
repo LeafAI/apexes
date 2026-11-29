@@ -49,6 +49,10 @@ struct SymbolState {
     gross: Inventory,
     last: Option<DateTime<Utc>>,
     historical_fee: Decimal,
+    // Only an isolated first base-fee buy and its full close may use
+    // the independently bounded rounded reference.
+    rounded_purchase_cost: Option<Decimal>,
+    rounded_closed: bool,
 }
 
 impl SymbolState {
@@ -56,16 +60,49 @@ impl SymbolState {
         if self.last.is_some_and(|last| last >= fill.filled_at) {
             return Err(E::Execution);
         }
+        let first = self.last.is_none();
         self.last = Some(fill.filled_at);
+        if self.rounded_closed {
+            return Err(E::Arithmetic);
+        }
         self.historical_fee = exact_add(self.historical_fee, value)?;
         match fill.side {
             Side::Buy => {
                 let cost = exact_mul(fill.quantity, fill.price)?;
-                self.owned.buy(exact_add(fill.quantity, -base_fee)?, cost)?;
+                if self.rounded_purchase_cost.is_some() {
+                    return Err(E::Arithmetic);
+                }
+                let received = exact_add(fill.quantity, -base_fee)?;
+                if received <= Decimal::ZERO {
+                    return Err(E::Execution);
+                }
+                match self.owned.buy(received, cost) {
+                    Ok(()) => {}
+                    Err(E::Arithmetic) if first && base_fee > Decimal::ZERO => {
+                        self.owned.quantity = received;
+                        self.owned.entry = crate::recovery_rounding::rounded_basis(cost, received)?;
+                        self.rounded_purchase_cost = Some(cost);
+                    }
+                    Err(error) => return Err(error),
+                }
                 self.gross.buy(fill.quantity, cost)?;
             }
             Side::Sell => {
-                self.owned.sell(fill.quantity, fill.price, base_fee)?;
+                if let Some(cost) = self.rounded_purchase_cost {
+                    if !base_fee.is_zero() || fill.quantity != self.owned.quantity {
+                        return Err(E::Arithmetic);
+                    }
+                    self.owned.realized = Some(crate::recovery_rounding::rounded_full_close(
+                        cost,
+                        self.owned.entry,
+                        fill.quantity,
+                        fill.price,
+                    )?);
+                    self.owned.quantity = Decimal::ZERO;
+                    self.rounded_closed = true;
+                } else {
+                    self.owned.sell(fill.quantity, fill.price, base_fee)?;
+                }
                 self.gross.sell(fill.quantity, fill.price, Decimal::ZERO)?;
                 // Shadow attribution resets its entry on a complete close.
                 if self.gross.quantity.is_zero() {
@@ -115,6 +152,9 @@ pub(crate) fn compare_fee_bearing_pnl(
     }
     let mut realized = Vec::new();
     for (symbol, s) in states {
+        if s.rounded_purchase_cost.is_some() && !s.rounded_closed {
+            return Err(E::Arithmetic);
+        }
         let a = fees
             .accounts
             .iter()
@@ -298,6 +338,81 @@ mod tests {
         assert_eq!(
             compare_fee_bearing_pnl(&changed, &instruments, &fills),
             Err(E::Execution)
+        );
+    }
+
+    #[test]
+    fn rounded_base_fee_path_is_flat_only_and_rejects_mutation() {
+        let (mut evidence, instruments, mut fills) = fixture();
+        fills.truncate(2);
+        fills[0].fee = dec!(0.001);
+        fills[1].quantity = dec!(0.999);
+        fills[1].price = dec!(110);
+        fills[1].fee = dec!(0.10989);
+        fills[1].fee_currency = Some("USDT".into());
+        let fees = evidence.fee_valuation.as_mut().unwrap();
+        let decisions = fees.decisions.as_mut().unwrap();
+        decisions.truncate(2);
+        decisions[0].fee = dec!(0.001);
+        decisions[0].value = Some(dec!(0.1));
+        decisions[1].asset = "USDT".into();
+        decisions[1].price = dec!(110);
+        decisions[1].fee = dec!(0.10989);
+        decisions[1].value = Some(dec!(0.10989));
+        decisions[1].source = FeeDecisionSource::Quote;
+        let account = &mut fees.accounts[0];
+        account.gross_quantity = dec!(0.001);
+        account.gross_realized = dec!(9.99);
+        account.historical_fee = dec!(0.20989);
+        account.fees = vec![("BTC".into(), dec!(0.001)), ("USDT".into(), dec!(0.10989))];
+        evidence.positions[0].quantity = Decimal::ZERO;
+        evidence.positions[0].average_entry_price = dec!(100.10010010010010010010010010);
+        evidence.realized_pnl[0].1 = dec!(9.89);
+        compare_fee_bearing_pnl(&evidence, &instruments, &fills).unwrap();
+
+        let mut altered = evidence.clone();
+        altered.positions[0].average_entry_price = dec!(100.10010010010010010010010011);
+        assert_eq!(
+            compare_fee_bearing_pnl(&altered, &instruments, &fills),
+            Err(E::RealizedPnlMismatch)
+        );
+        let mut altered = evidence.clone();
+        altered.realized_pnl[0].1 = dec!(9.890000000000000000000000001);
+        assert_eq!(
+            compare_fee_bearing_pnl(&altered, &instruments, &fills),
+            Err(E::RealizedPnlMismatch)
+        );
+
+        let mut open = evidence.clone();
+        open.fee_valuation
+            .as_mut()
+            .unwrap()
+            .decisions
+            .as_mut()
+            .unwrap()
+            .truncate(1);
+        assert_eq!(
+            compare_fee_bearing_pnl(&open, &instruments, &fills[..1]),
+            Err(E::Arithmetic)
+        );
+
+        let mut partial = fills.clone();
+        partial[1].quantity = dec!(0.5);
+        assert_eq!(
+            compare_fee_bearing_pnl(&evidence, &instruments, &partial),
+            Err(E::Arithmetic)
+        );
+        let mut added_buy = fills.clone();
+        added_buy[1].side = Side::Buy;
+        assert_eq!(
+            compare_fee_bearing_pnl(&evidence, &instruments, &added_buy),
+            Err(E::Arithmetic)
+        );
+        let mut base_sell = fills.clone();
+        base_sell[1].fee_currency = Some("BTC".into());
+        assert_eq!(
+            compare_fee_bearing_pnl(&evidence, &instruments, &base_sell),
+            Err(E::Arithmetic)
         );
     }
 

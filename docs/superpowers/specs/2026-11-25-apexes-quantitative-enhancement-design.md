@@ -211,3 +211,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Quote-fee-bearing flat successor](2026-11-29-apexes-fee-bearing-successor-design.md) exercises nonzero quote commission in two separately preserved managed Spot round trips, exact gross/net economics, causal equity and wallet continuity, and refuses fee-free mark evidence and gross allocation. No production restart authority is introduced.
 
 [Base-fee net-inventory successor](2026-11-29-apexes-base-fee-successor-design.md) exercises exact-cost-basis base commission and net inventory liquidation, closing fee revaluation and net allocation continuity. Nonterminating cost-basis arithmetic remains fail-closed. No production restoration authority is introduced.
+
+[Bounded repeating cost basis](2026-11-29-apexes-repeating-cost-basis-design.md) independently qualifies rounded basis and full-close realized P&L for the previously refused isolated base-fee acquisition and full liquidation, using integer rounding and an analytical residual bound. Unsupported accumulated rounding and rounded open inventory remain refused. Cash-flow and startup authority gates remain unchanged.
