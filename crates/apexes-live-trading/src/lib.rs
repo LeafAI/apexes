@@ -131,6 +131,8 @@ pub use recovery_transition::{
     RiskProgressionHandoffSelection, RiskProgressionWitness, TransitionEvidence,
 };
 
+mod recovery_opening_history_overlap;
+pub use recovery_opening_history_overlap::OpeningHistoryOverlap;
 mod recovery_seeded_risk_sequence;
 pub use recovery_seeded_risk_sequence::{
     SeededRiskSequenceQualification, SeededRiskSequenceRun, SeededRunExecutionIdentity,

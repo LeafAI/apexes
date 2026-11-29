@@ -4806,6 +4806,8 @@ enum SeededChainCase {
     ProjectedOpening,
     ReusedTrade,
     NonadjacentTrade,
+    AlteredHistory,
+    NonadjacentHistory,
 }
 
 fn reborrow_seeded_run<'a>(
@@ -5020,6 +5022,7 @@ async fn verify_seeded_chain<'a>(
                 SeededChainCase::Actual,
                 SeededChainCase::ProjectedOpening,
                 SeededChainCase::ReusedTrade,
+                SeededChainCase::AlteredHistory,
             ] {
                 run_execution_progression(
                     true,
@@ -5093,8 +5096,22 @@ async fn verify_seeded_chain<'a>(
                     );
                     return;
                 }
+                SeededChainCase::AlteredHistory => {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(live::SuccessorInspectionError::Link(
+                                live::SuccessorContinuityError::OpeningHistory
+                            ))
+                        ),
+                        "{result:?}"
+                    );
+                    return;
+                }
                 SeededChainCase::Actual => (),
-                SeededChainCase::NonadjacentTrade => unreachable!(),
+                SeededChainCase::NonadjacentTrade | SeededChainCase::NonadjacentHistory => {
+                    unreachable!()
+                }
             }
             let linked = result.unwrap();
             // A different independently selected outer digest cannot qualify.
@@ -5132,6 +5149,15 @@ async fn verify_seeded_chain<'a>(
                 dir,
             ))
             .await;
+            assert_eq!(
+                linked.opening_history_overlap.prior_boundary,
+                prior_risk.boundary
+            );
+            assert_eq!(linked.opening_history_overlap.count, 5);
+            assert_eq!(
+                linked.opening_history_overlap.opening_mark_sha256,
+                next_risk.opening_mark_sha256
+            );
             assert_eq!(linked.prior_remaining_sha256, prior_sha);
             assert_eq!(linked.next_remaining_sha256, remaining.sha256());
             assert_eq!(linked.prior, prior_risk);
@@ -5165,7 +5191,11 @@ async fn verify_seeded_chain<'a>(
             let path = dir.join("sequence-first-link.json");
             link.write_new(&path).unwrap();
             let reopened = live::SeededRiskSuccessorReceipt::read(&path, link.sha256()).unwrap();
-            for case in [SeededChainCase::Actual, SeededChainCase::NonadjacentTrade] {
+            for case in [
+                SeededChainCase::Actual,
+                SeededChainCase::NonadjacentTrade,
+                SeededChainCase::NonadjacentHistory,
+            ] {
                 run_execution_progression(
                     true,
                     Some(SuccessorCoverage::BaseFee),
@@ -5277,7 +5307,51 @@ async fn verify_seeded_sequence(
         ));
         return;
     }
+    if case == SeededChainCase::NonadjacentHistory {
+        assert!(
+            matches!(
+                result,
+                Err(live::SuccessorInspectionError::Link(
+                    live::SuccessorContinuityError::OpeningHistory
+                ))
+            ),
+            "{result:?}"
+        );
+        assert!(matches!(
+            Box::pin(live::inspect_seeded_risk_sequence_receipt(
+                &mut runs, &links, instances
+            ))
+            .await,
+            Err(live::SuccessorInspectionError::Link(
+                live::SuccessorContinuityError::OpeningHistory
+            ))
+        ));
+        return;
+    }
     let qualified = result.unwrap();
+    assert_eq!(qualified.opening_history_overlaps.len(), 3);
+    for (row, (older, later)) in
+        qualified
+            .opening_history_overlaps
+            .iter()
+            .zip([(0, 1), (0, 2), (1, 2)])
+    {
+        assert_eq!(row.prior_boundary, expected[older].boundary);
+        assert_eq!(row.predecessor, expected[older].predecessor.cursor);
+        assert_eq!(row.through, expected[older].boundary.checkpoint.cursor);
+        assert_eq!(row.count, 5);
+        assert_eq!(row.opening_mark_sha256, expected[later].opening_mark_sha256);
+        assert_eq!(
+            row.execution_sha256,
+            expected[later].circuit.execution_sha256
+        );
+        assert_eq!(row.observations_sha256.len(), 64);
+    }
+    assert_eq!(
+        qualified.opening_history_overlaps[0].observations_sha256,
+        qualified.opening_history_overlaps[1].observations_sha256
+    );
+
     Box::pin(verify_seeded_sequence_receipt(
         &mut runs, &links, dir, &qualified,
     ))
@@ -6056,6 +6130,28 @@ async fn run_execution_progression_inner(
         let (records, history_start) = if let SeededChain::Next(prior) = &chain {
             let mut all = prior.run.evidence.seed.records.to_vec();
             all.extend(prior.captured.records.iter().cloned());
+            // Alter the retained trade quantity without altering its mark or time.
+            if matches!(
+                prior.case,
+                SeededChainCase::AlteredHistory | SeededChainCase::NonadjacentHistory
+            ) {
+                let ordinal = if prior.case == SeededChainCase::NonadjacentHistory {
+                    prior.ancestor.as_ref().unwrap().captured.records[0]
+                        .cursor
+                        .ordinal
+                } else {
+                    prior.captured.records[0].cursor.ordinal
+                };
+                let record = all
+                    .iter_mut()
+                    .find(|r| r.cursor.ordinal == ordinal)
+                    .unwrap();
+                let MarketEvent::Trade(trade) = &mut record.event else {
+                    panic!("expected retained BNB trade");
+                };
+                trade.quantity += dec!(1);
+            }
+
             (all, prior.history_start)
         } else {
             (
