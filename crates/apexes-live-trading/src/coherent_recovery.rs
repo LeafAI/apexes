@@ -1306,6 +1306,90 @@ impl CoherentRecoverySelection {
         Ok(())
     }
 
+    /// Qualify actual registered position-monitor ticks against the
+    /// isolated Spot ledger and the exact selected opening risk state.
+    /// Leveraged recovery is outside the coherent boundary's scope.
+    pub async fn inspect_independent_margin_replay<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::TransitionEvidence<'_>,
+        opening_risk: crate::OpeningRiskReceiptSelection<'_>,
+    ) -> Result<(), CoherentInspectionError> {
+        self.inspect_independent_circuit_replay(
+            store,
+            ems_postgres_url,
+            strategies,
+            evidence,
+            crate::OpeningRiskReceiptSelection {
+                receipt: opening_risk.receipt,
+                sha256: opening_risk.sha256,
+            },
+        )
+        .await?;
+        let opening = self
+            .inspect_opening_risk_receipt(
+                store,
+                ems_postgres_url,
+                opening_risk.receipt,
+                opening_risk.sha256,
+            )
+            .await?;
+        let journal = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::{
+            CapturedObservations, ObservationError::Mismatch,
+        };
+        let capture = CapturedObservations::decode_durable(
+            journal.capture.as_deref().ok_or(History(Mismatch))?,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(History)?;
+        if capture.opening_risk.as_ref() != Some(&opening) {
+            return Err(History(Mismatch).into());
+        }
+        let fills = journal
+            .fills
+            .into_iter()
+            .map(Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        crate::recovery_ledger_application::compare_replayed_margin_ticks(
+            &capture,
+            evidence.instruments,
+            evidence.opening,
+            evidence.allocation,
+            &fills,
+        )?;
+        let ticks = capture
+            .margin_ticks
+            .as_deref()
+            .ok_or(History(Mismatch))?
+            .iter()
+            .map(|t| t.statuses.clone())
+            .collect::<Vec<_>>();
+        opening
+            .registered_risk
+            .as_ref()
+            .ok_or(History(Mismatch))?
+            .qualify_margin_replay(
+                capture.registered_risk.as_ref().ok_or(History(Mismatch))?,
+                evidence.registered_risk.ok_or(History(Mismatch))?,
+                &ticks,
+            )
+            .map_err(|_| History(Mismatch))?;
+        Ok(())
+    }
+
     /// Compare independently retained conversion-only scope to the exact
     /// selected journal and capture. Never filters a recovery allowlist
     /// or establishes ownership, market provenance, or startup authority.

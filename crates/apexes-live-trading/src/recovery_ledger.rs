@@ -45,6 +45,8 @@ pub enum LedgerContinuityError {
     EquityMismatch,
     #[error("retained risk fill callback coverage or independently replayed inputs differ")]
     RiskFillMismatch,
+    #[error("retained margin tick coverage or independently replayed status differs")]
+    MarginTickMismatch,
 }
 
 /// Independently retained closing position evidence. Only a read-only
@@ -656,6 +658,7 @@ mod tests {
             closing_risk_captured_at: None,
             order_acceptances: None,
             risk_fill_observations: None,
+            margin_ticks: None,
             equity_observations: None,
         };
         let compare = |capture: &apexes_backtest::observation_receipt::CapturedObservations| {
@@ -696,6 +699,60 @@ mod tests {
         assert_eq!(
             replay(&changed),
             Err(LedgerContinuityError::RiskFillMismatch)
+        );
+        let replay_margin = |capture: &CapturedObservations| {
+            crate::recovery_ledger_application::compare_replayed_margin_ticks(
+                capture,
+                &instruments,
+                &opening,
+                &allocation,
+                &fills,
+            )
+        };
+        let mut margin = qualified.clone();
+        margin.margin_ticks = Some(
+            margin
+                .records
+                .iter()
+                .enumerate()
+                .map(
+                    |(i, r)| apexes_backtest::observation_receipt::MarginTickObservation {
+                        observation: i + 1,
+                        applied_fills: i + 1,
+                        funding_boundary: DateTime::from_timestamp(
+                            (r.cursor.observed_at.timestamp() / 28800) * 28800,
+                            0,
+                        )
+                        .unwrap(),
+                        statuses: vec![],
+                    },
+                )
+                .collect(),
+        );
+        replay_margin(&margin).unwrap();
+        let mut wrong = margin.clone();
+        wrong.margin_ticks.as_mut().unwrap()[0].statuses.push((
+            "BTCUSDT".into(),
+            apexes_strategy::PositionMarginStatus {
+                margin_ratio: Some(dec!(1)),
+                liquidation_price: None,
+            },
+        ));
+        assert!(wrong.encode_durable().is_ok());
+        assert_eq!(
+            replay_margin(&wrong),
+            Err(LedgerContinuityError::MarginTickMismatch)
+        );
+        let mut wrong = margin.clone();
+        wrong.margin_ticks.as_mut().unwrap().remove(0);
+        assert_eq!(
+            replay_margin(&wrong),
+            Err(LedgerContinuityError::MarginTickMismatch)
+        );
+        margin.margin_ticks = None;
+        assert_eq!(
+            replay_margin(&margin),
+            Err(LedgerContinuityError::MarginTickMismatch)
         );
         let mut changed = qualified;
         changed.risk_fill_observations = None;
@@ -817,6 +874,7 @@ mod tests {
             closing_risk_captured_at: None,
             order_acceptances: None,
             risk_fill_observations: None,
+            margin_ticks: None,
             equity_observations: Some(vec![
                 sample(1, 0, dec!(4), dec!(1000), dec!(100), dec!(1400)),
                 sample(2, 1, dec!(5), dec!(900), dec!(120), dec!(1500)),

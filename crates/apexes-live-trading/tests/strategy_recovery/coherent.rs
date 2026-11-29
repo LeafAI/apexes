@@ -1231,6 +1231,29 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
         )
         .await
         .unwrap();
+    let ticks = captured.margin_ticks.as_ref().unwrap();
+    assert_eq!(ticks.len(), 1);
+    assert_eq!(ticks[0].observation, 1);
+    assert_eq!(ticks[0].applied_fills, 0);
+    assert_eq!(ticks[0].funding_boundary, cursor().observed_at);
+    assert!(ticks[0].statuses.is_empty());
+    captured.qualify_margin_ticks(ticks).unwrap();
+    let mut wrong_ticks = ticks.clone();
+    wrong_ticks[0].applied_fills = 1;
+    assert!(captured.qualify_margin_ticks(&wrong_ticks).is_err());
+    coherent
+        .inspect_independent_margin_replay(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &transition,
+            apexes_live_trading::OpeningRiskReceiptSelection {
+                receipt: &opening_receipt,
+                sha256: &opening_digest,
+            },
+        )
+        .await
+        .unwrap();
     let witness = coherent
         .inspect_offline_transition(
             &mut store,

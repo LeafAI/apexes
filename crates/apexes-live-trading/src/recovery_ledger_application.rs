@@ -57,8 +57,7 @@ pub(crate) fn compare_applied_ledger(
         opening,
         allocation,
         fills,
-        false,
-        false,
+        ReplayMode::Ledger,
     )
 }
 
@@ -77,8 +76,7 @@ pub(crate) fn compare_replayed_equity(
         opening,
         allocation,
         fills,
-        true,
-        false,
+        ReplayMode::Equity,
     )
 }
 
@@ -97,9 +95,35 @@ pub(crate) fn compare_replayed_risk_fills(
         opening,
         allocation,
         fills,
-        false,
-        true,
+        ReplayMode::RiskFills,
     )
+}
+
+/// Recompute the actual tick projection at each retained prefix using
+/// the independently selected tier configuration. Coherent Spot only.
+pub(crate) fn compare_replayed_margin_ticks(
+    capture: &CapturedObservations,
+    instruments: &[Instrument],
+    opening: &OpeningWalletEvidence,
+    allocation: &OpeningTrackedAssetEvidence,
+    fills: &[Fill],
+) -> Result<(), E> {
+    compare(
+        capture,
+        instruments,
+        opening,
+        allocation,
+        fills,
+        ReplayMode::Margin,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayMode {
+    Ledger,
+    Equity,
+    RiskFills,
+    Margin,
 }
 
 fn compare(
@@ -108,9 +132,10 @@ fn compare(
     opening: &OpeningWalletEvidence,
     allocation: &OpeningTrackedAssetEvidence,
     fills: &[Fill],
-    qualify_equity: bool,
-    qualify_risk_fills: bool,
+    mode: ReplayMode,
 ) -> Result<(), E> {
+    let qualify_equity = mode == ReplayMode::Equity;
+    let qualify_risk_fills = mode == ReplayMode::RiskFills;
     let retained = capture.ledger.as_ref().ok_or(E::CapturedLedgerMismatch)?;
     let prefixes = capture
         .fill_observation_prefixes
@@ -205,13 +230,42 @@ fn compare(
     } else {
         &[]
     };
+    let ticks = if mode == ReplayMode::Margin {
+        let ticks = capture
+            .margin_ticks
+            .as_deref()
+            .ok_or(E::MarginTickMismatch)?;
+        capture
+            .qualify_margin_ticks(ticks)
+            .map_err(|_| E::MarginTickMismatch)?;
+        if capture.registered_risk.is_none() || ticks.len() != capture.records.len() {
+            return Err(E::MarginTickMismatch);
+        }
+        ticks
+    } else {
+        &[]
+    };
+    let tiers = capture
+        .margin_tiers
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .cloned()
+        .collect();
     let mut callback_index = 0;
     let mut ledger = PortfolioLedger::new(by_symbol.clone(), initial.into_iter().collect());
     let mut marks = HashMap::new();
     let mut consumed = 0;
     let mut applied = 0;
-    for sample in samples.iter().map(Some).chain(std::iter::once(None)) {
-        let target = sample.map_or(prefixes.len(), |s| s.applied_fills);
+    // One selected projection kind per isolated replay.
+    let sample_count = samples.len().max(ticks.len());
+    for index in 0..=sample_count {
+        let sample = samples.get(index);
+        let tick = ticks.get(index);
+        let target = sample
+            .map(|s| s.applied_fills)
+            .or_else(|| tick.map(|t| t.applied_fills))
+            .unwrap_or(prefixes.len());
         while applied < target {
             let prefix = prefixes.get(applied).ok_or(E::EquityMismatch)?;
             if prefix.observations < consumed || prefix.observations > capture.records.len() {
@@ -254,7 +308,10 @@ fn compare(
                 callback_index += 1;
             }
         }
-        let through = sample.map_or(capture.records.len(), |s| s.observation);
+        let through = sample
+            .map(|s| s.observation)
+            .or_else(|| tick.map(|t| t.observation))
+            .unwrap_or(capture.records.len());
         if through < consumed || through > capture.records.len() {
             return Err(E::EquityMismatch);
         }
@@ -267,6 +324,21 @@ fn compare(
         consumed = through;
         if let Some(sample) = sample {
             compare_sample(sample, &ledger, &marks, quote.ok_or(E::EquityMismatch)?)?;
+        }
+        if let Some(tick) = tick {
+            // The enclosing replay refuses leveraged fills/instruments.
+            // Thus no leveraged status is qualified by this API.
+            if ledger.positions().values().any(|p| p.leverage.is_some()) {
+                return Err(E::MarginTickMismatch);
+            }
+            let mut actual = ledger
+                .margin_status(&marks, &tiers)
+                .into_iter()
+                .collect::<Vec<_>>();
+            actual.sort_by(|a, b| a.0.cmp(&b.0));
+            if actual != tick.statuses {
+                return Err(E::MarginTickMismatch);
+            }
         }
     }
     if callback_index != callbacks.len() {
