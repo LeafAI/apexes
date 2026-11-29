@@ -125,7 +125,7 @@ impl OpeningHistoryAgreementReceipt {
         receipt.encode()?;
         Ok(receipt)
     }
-    fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
         let b = &self.body;
         b.source.encode()?;
         if b.version != 1 || !b.valid_agreements() || self.sha256 != digest(DOMAIN, b)? {
@@ -136,6 +136,12 @@ impl OpeningHistoryAgreementReceipt {
             return Err(StrategyRecoveryError::InvalidReceipt);
         }
         Ok(bytes)
+    }
+    pub(crate) fn histories(&self) -> &[History] {
+        &self.body.histories
+    }
+    pub(crate) fn links(&self) -> &[crate::SeededRiskSuccessorReceipt] {
+        self.body.source.links()
     }
     pub fn sha256(&self) -> &str {
         &self.sha256

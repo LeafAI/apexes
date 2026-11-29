@@ -5811,6 +5811,37 @@ async fn verify_history_agreement_successor(
         assert_eq!(qualified.distinct_covered_observations, 13);
         assert!(qualified.reference_only.is_empty());
         assert_eq!(qualified.runs.len(), 2);
+        let evidence = live::ReferenceObservationSelection {
+            receipt: &reference,
+            sha256: reference.sha256(),
+            records: &records,
+        };
+        let sealed = Box::pin(live::inspect_reference_successor_coverage_receipt(
+            reborrow_seeded_run(prior),
+            reborrow_seeded_run(next),
+            selected,
+            evidence,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(sealed.qualification(), &qualified);
+        let path = dir.join("reference-coverage-successor.json");
+        sealed.write_new(&path).unwrap();
+        assert!(sealed.write_new(&path).is_err());
+        let reopened = live::ReferenceCoverageReceipt::read(&path, sealed.sha256()).unwrap();
+        assert_eq!(sealed, reopened);
+        Box::pin(live::requalify_reference_successor_coverage_receipt(
+            reborrow_seeded_run(prior),
+            reborrow_seeded_run(next),
+            selected,
+            evidence,
+            live::ReferenceCoverageReceiptSelection {
+                receipt: &reopened,
+                sha256: sealed.sha256(),
+            },
+        ))
+        .await
+        .unwrap();
     }
     Box::pin(live::requalify_opening_history_successor_agreement_receipt(
         reborrow_seeded_run(prior),
@@ -5961,6 +5992,10 @@ async fn verify_reference_history_sequence(
         .await
         .is_err()
     );
+    Box::pin(verify_reference_coverage_sequence(
+        runs, links, selected, evidence, &qualified, dir,
+    ))
+    .await;
     let mut changed = records.clone();
     let MarketEvent::MarkPrice(mark) = &mut changed[0].event else {
         panic!("obsolete mark expected")
@@ -6045,6 +6080,171 @@ async fn verify_reference_history_sequence(
         qualified,
         Box::pin(live::inspect_reference_observation_sequence(
             runs, links, instances, selected, evidence
+        ))
+        .await
+        .unwrap()
+    );
+}
+
+async fn verify_reference_coverage_sequence(
+    runs: &mut [apexes_live_trading::SeededRiskSequenceRun<'_>],
+    links: &[apexes_live_trading::SeededRiskSuccessorReceiptSelection<'_>],
+    source: apexes_live_trading::ReferenceSequenceSelection<'_>,
+    reference: apexes_live_trading::ReferenceObservationSelection<'_>,
+    expected: &apexes_live_trading::ReferenceObservationQualification,
+    dir: &std::path::Path,
+) {
+    use apexes_live_trading as live;
+    use sha2::{Digest, Sha256};
+    let instances = |_| {
+        (
+            (Probe::new(0), Probe::new(0)),
+            (Probe::new(0), Probe::new(0)),
+        )
+    };
+    let receipt = Box::pin(live::inspect_reference_sequence_coverage_receipt(
+        runs, links, instances, source, reference,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(receipt.qualification(), expected);
+    let path = dir.join("reference-coverage-sequence.json");
+    receipt.write_new(&path).unwrap();
+    assert!(receipt.write_new(&path).is_err());
+    assert!(live::ReferenceCoverageReceipt::read(&path, &"0".repeat(64)).is_err());
+    let reopened = live::ReferenceCoverageReceipt::read(&path, receipt.sha256()).unwrap();
+    assert_eq!(receipt, reopened);
+    let selected = live::ReferenceCoverageReceiptSelection {
+        receipt: &reopened,
+        sha256: receipt.sha256(),
+    };
+    Box::pin(live::requalify_reference_sequence_coverage_receipt(
+        runs, links, instances, source, reference, selected,
+    ))
+    .await
+    .unwrap();
+    assert!(
+        Box::pin(live::requalify_reference_sequence_coverage_receipt(
+            runs,
+            &links[..1],
+            instances,
+            source,
+            reference,
+            selected
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        Box::pin(live::requalify_reference_sequence_coverage_receipt(
+            runs,
+            links,
+            instances,
+            source,
+            live::ReferenceObservationSelection {
+                sha256: &"0".repeat(64),
+                ..reference
+            },
+            selected
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        Box::pin(live::requalify_reference_sequence_coverage_receipt(
+            runs,
+            links,
+            instances,
+            source,
+            reference,
+            live::ReferenceCoverageReceiptSelection {
+                sha256: &"0".repeat(64),
+                ..selected
+            }
+        ))
+        .await
+        .is_err()
+    );
+    let bytes = std::fs::read_to_string(&path).unwrap();
+    let body = bytes
+        .strip_prefix("{\"body\":")
+        .unwrap()
+        .rsplit_once(",\"sha256\":")
+        .unwrap()
+        .0;
+    let original = serde_json::to_string(expected).unwrap();
+    let mut missing = expected.clone();
+    missing.runs.remove(1);
+    let mut reordered = expected.clone();
+    reordered.runs.swap(0, 1);
+    let mut union = expected.clone();
+    union.distinct_covered_observations += 1;
+    let mut complement = expected.clone();
+    complement.reference_only.clear();
+    let mut gap = expected.clone();
+    gap.reference_only[0].predecessor.observed_at += chrono::TimeDelta::microseconds(1);
+    let mut wrong_source = expected.clone();
+    wrong_source.runs[1].opening_history_sha256 = "e".repeat(64);
+    let mut wrong_capture = expected.clone();
+    wrong_capture.runs[1].capture.sha256 = "f".repeat(64);
+    for (i, coverage) in [
+        missing,
+        reordered,
+        union,
+        complement,
+        gap,
+        wrong_source,
+        wrong_capture,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let changed = body.replace(&original, &serde_json::to_string(coverage).unwrap());
+        assert_ne!(changed, body);
+        let mut hash = Sha256::new();
+        hash.update(b"apexes-reference-coverage-receipt-v1:");
+        hash.update(changed.as_bytes());
+        let digest = format!("{:x}", hash.finalize());
+        let file = dir.join(format!("reference-coverage-alternate-{i}.json"));
+        std::fs::write(
+            &file,
+            format!("{{\"body\":{changed},\"sha256\":\"{digest}\"}}"),
+        )
+        .unwrap();
+        if i < 6 {
+            assert!(live::ReferenceCoverageReceipt::read(&file, &digest).is_err());
+        } else {
+            let alternate = live::ReferenceCoverageReceipt::read(&file, &digest).unwrap();
+            assert!(
+                Box::pin(live::requalify_reference_sequence_coverage_receipt(
+                    runs,
+                    links,
+                    instances,
+                    source,
+                    reference,
+                    live::ReferenceCoverageReceiptSelection {
+                        receipt: &alternate,
+                        sha256: &digest
+                    }
+                ))
+                .await
+                .is_err()
+            );
+        }
+    }
+    let file = dir.join("reference-coverage-noncanonical.json");
+    std::fs::write(&file, format!("{bytes}\n")).unwrap();
+    assert!(live::ReferenceCoverageReceipt::read(&file, receipt.sha256()).is_err());
+    let file = dir.join("reference-coverage-oversized.json");
+    std::fs::File::create(&file)
+        .unwrap()
+        .set_len(10 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(live::ReferenceCoverageReceipt::read(&file, receipt.sha256()).is_err());
+    assert_eq!(
+        receipt,
+        Box::pin(live::inspect_reference_sequence_coverage_receipt(
+            runs, links, instances, source, reference
         ))
         .await
         .unwrap()
