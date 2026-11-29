@@ -303,3 +303,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Durable detached periodic candidate receipts](2026-11-29-apexes-durable-periodic-candidates-design.md) persist exact selected candidate evidence with bounded canonical framing and fresh later-execution qualification, including terminal rollback isolation; no startup or publication authority.
 
 [Atomic multi-boundary acknowledgement qualification](2026-11-29-apexes-multi-boundary-qualification-design.md) defines the bounded ordered detached receipt proposal and fresh final execution inspection, with an isolated PostgreSQL acknowledgement model; the actual production write path and repeatable recovery remain disabled.
+
+[Rollback-only multi-boundary staging qualification](2026-11-29-apexes-rollback-batch-staging-design.md) stages the exact selected chain against real OMS checkpoint locks and rows with mandatory rollback; no new persistent acknowledgement schema, commit path or recovery authority.

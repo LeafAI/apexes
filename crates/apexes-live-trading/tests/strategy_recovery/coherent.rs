@@ -3041,6 +3041,159 @@ async fn periodic_extension_requires_fresh_locked_execution() {
             .unwrap()
     );
     assert!(!health.is_engaged());
+    use apexes_live_trading::periodic_batch::stage_periodic_batch_rollback;
+    assert_eq!(
+        stage_periodic_batch_rollback(&mut manager, &periodic, final_selected)
+            .await
+            .unwrap(),
+        proposal
+    );
+    assert_eq!(
+        stage_periodic_batch_rollback(&mut manager, &periodic, final_selected)
+            .await
+            .unwrap(),
+        proposal
+    );
+    assert!(!health.is_engaged());
+    // Bypass the live wrapper and independently challenge OMS's
+    // exact framing and batch commitment validation.
+    let selected = [
+        early_receipt_selected,
+        late_receipt_selected,
+        final_selected,
+    ];
+    let mut members = selected
+        .iter()
+        .zip(&attachments)
+        .zip(proposal.members())
+        .map(|((s, bytes), m)| {
+            let c = s.receipt.candidate();
+            apexes_oms::RollbackBatchMember {
+                checkpoint: &m.checkpoint,
+                execution: &c.execution,
+                envelope: &c.envelope,
+                capture: &c.observation_bytes,
+                attachment: bytes,
+                candidate_sha256: s.sha256,
+                attachment_sha256: &m.attachment_sha256,
+            }
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        manager
+            .stage_periodic_batch_rollback(selection.receipt(), &members, &"0".repeat(64))
+            .await
+            .is_err()
+    );
+    let mut mutated = attachments[0].clone();
+    mutated[0] ^= 1;
+    use sha2::{Digest, Sha256};
+    let mutated_digest = format!("{:x}", Sha256::digest(&mutated));
+    members[0].attachment = &mutated;
+    members[0].attachment_sha256 = &mutated_digest;
+    assert!(
+        manager
+            .stage_periodic_batch_rollback(selection.receipt(), &members, proposal.sha256())
+            .await
+            .is_err()
+    );
+    let forged_selected = PeriodicCandidateReceiptSelection {
+        receipt: &forged_receipt,
+        sha256: &forged_digest,
+    };
+    assert!(inspect_periodic_batch(&[early_receipt_selected], forged_selected).is_ok());
+    assert!(
+        stage_periodic_batch_rollback(&mut manager, &[early_receipt_selected], forged_selected)
+            .await
+            .is_err()
+    );
+    // Inspect from another connection without acquiring the inventory lease.
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    let original = serde_json::to_string(selection.receipt()).unwrap();
+    let assert_original = || async {
+        let head: (String, String) =
+            sqlx::query_as("SELECT owner,receipt FROM strategy_checkpoint_head WHERE singleton")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let claim: (String, String) = sqlx::query_as(
+            "SELECT owner,receipt FROM strategy_checkpoint_startup_claim WHERE singleton",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(head, (OWNER.to_owned(), original.clone()));
+        assert_eq!(claim, head);
+        let envelope: Vec<u8> =
+            sqlx::query_scalar("SELECT envelope FROM strategy_checkpoint_head WHERE singleton")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&envelope)),
+            selection.receipt().envelope_sha256
+        );
+
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM strategy_checkpoint_boundary")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    };
+    assert_original().await;
+    // Invalid digests, real claim/head/journal lock contention, and
+    // injected mutation or deferred failure on the actual boundary.
+    assert!(
+        stage_periodic_batch_rollback(
+            &mut manager,
+            &periodic,
+            PeriodicCandidateReceiptSelection {
+                sha256: &"0".repeat(64),
+                ..final_selected
+            }
+        )
+        .await
+        .is_err()
+    );
+    for lock in [
+        "SELECT singleton FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE",
+        "SELECT singleton FROM strategy_checkpoint_head WHERE singleton FOR UPDATE",
+        "LOCK TABLE orders IN ACCESS EXCLUSIVE MODE NOWAIT",
+    ] {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(lock).execute(&mut *tx).await.unwrap();
+        assert!(
+            stage_periodic_batch_rollback(&mut manager, &periodic, final_selected)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+        assert_original().await;
+        assert!(!health.is_engaged());
+    }
+    sqlx::query("CREATE FUNCTION alter_staged_periodic_boundary() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.capture = decode('00','hex'); RETURN NEW; END; $$")
+        .execute(&pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER alter_staged_periodic_boundary BEFORE INSERT ON strategy_checkpoint_boundary FOR EACH ROW EXECUTE FUNCTION alter_staged_periodic_boundary()")
+        .execute(&pool).await.unwrap();
+    assert!(
+        stage_periodic_batch_rollback(&mut manager, &periodic, final_selected)
+            .await
+            .is_err()
+    );
+    assert_original().await;
+    assert!(!health.is_engaged());
+    sqlx::query("DROP TRIGGER alter_staged_periodic_boundary ON strategy_checkpoint_boundary")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        stage_periodic_batch_rollback(&mut manager, &periodic, final_selected)
+            .await
+            .unwrap(),
+        proposal
+    );
+    assert_original().await;
+    pool.close().await;
     // Both valid files were created before attempting terminal publication.
     // A deferred failure must leave their contents intact but never
     // turn them into an acknowledged checkpoint or fallback claim.
@@ -3052,6 +3205,13 @@ async fn periodic_extension_requires_fresh_locked_execution() {
     sqlx::query("CREATE CONSTRAINT TRIGGER durable_periodic_commit_failure AFTER INSERT ON strategy_checkpoint_boundary DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_durable_periodic_commit()")
         .execute(&pool).await.unwrap();
     pool.close().await;
+    // Deferred trigger must be forced inside the rollback-only stage.
+    assert!(
+        stage_periodic_batch_rollback(&mut manager, &periodic, final_selected)
+            .await
+            .is_err()
+    );
+    assert!(!health.is_engaged());
     let error = manager
         .publish_coherent_strategy_checkpoint_with_capture(
             selection.receipt(),

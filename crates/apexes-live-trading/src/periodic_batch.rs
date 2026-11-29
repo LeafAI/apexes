@@ -151,3 +151,49 @@ pub async fn qualify_periodic_batch(
     qualify_periodic_receipt_extension(manager, *last, terminal).await?;
     Ok(proposal)
 }
+
+/// Diagnostic staging only. Validate the full observation/callback chain,
+/// then requalify its final execution inside the actual rollback transaction.
+/// Neither a returned proposal nor successful staging authorizes a write.
+pub async fn stage_periodic_batch_rollback(
+    manager: &mut OrderManager,
+    periodic: &[PeriodicCandidateReceiptSelection<'_>],
+    terminal: PeriodicCandidateReceiptSelection<'_>,
+) -> Result<PeriodicBatchProposal, PeriodicBatchError> {
+    let proposal = inspect_periodic_batch(periodic, terminal)?;
+    let selected = periodic
+        .iter()
+        .copied()
+        .chain(std::iter::once(terminal))
+        .collect::<Vec<_>>();
+    let attachments = selected
+        .iter()
+        .map(|s| {
+            s.receipt
+                .encode()
+                .map_err(|_| PeriodicCommitmentError::Invalid)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let members = selected
+        .iter()
+        .zip(&attachments)
+        .zip(proposal.members())
+        .map(|((s, attachment), m)| {
+            let c = s.receipt.candidate();
+            apexes_oms::RollbackBatchMember {
+                checkpoint: &m.checkpoint,
+                execution: &c.execution,
+                envelope: &c.envelope,
+                capture: &c.observation_bytes,
+                attachment,
+                candidate_sha256: s.sha256,
+                attachment_sha256: &m.attachment_sha256,
+            }
+        })
+        .collect::<Vec<_>>();
+    manager
+        .stage_periodic_batch_rollback(proposal.predecessor(), &members, proposal.sha256())
+        .await
+        .map_err(|_| PeriodicCommitmentError::FreshInspection)?;
+    Ok(proposal)
+}
