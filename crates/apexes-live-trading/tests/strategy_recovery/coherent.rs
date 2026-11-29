@@ -2027,7 +2027,7 @@ async fn flat_boundary_with_checker(
     at: chrono::DateTime<Utc>,
     checker: Option<Arc<apexes_risk::CompositeRiskChecker>>,
 ) -> FlatTransitionFixture {
-    flat_boundary_with_quote(fixture, previous, at, checker, dec!(100000), dec!(0)).await
+    flat_boundary_with_quote(fixture, previous, at, checker, dec!(100000), dec!(0), false).await
 }
 
 async fn flat_boundary_with_quote(
@@ -2037,6 +2037,7 @@ async fn flat_boundary_with_quote(
     checker: Option<Arc<apexes_risk::CompositeRiskChecker>>,
     quote: rust_decimal::Decimal,
     base: rust_decimal::Decimal,
+    opening_mark: bool,
 ) -> FlatTransitionFixture {
     use apexes_backtest::observation_receipt::{
         CompletedObservation, ObservationClock, ObservationReceipt,
@@ -2049,10 +2050,31 @@ async fn flat_boundary_with_quote(
     } else {
         panic!("trade fixture expected");
     }
+    let events = if opening_mark {
+        vec![
+            MarketEvent::MarkPrice(apexes_core::MarkPriceUpdate {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                mark_price: dec!(110),
+                timestamp: at,
+            }),
+            {
+                let MarketEvent::Trade(mut trade) = event else {
+                    panic!("trade fixture")
+                };
+                trade.timestamp = at + chrono::TimeDelta::microseconds(1);
+                trade.price = dec!(110);
+                MarketEvent::Trade(trade)
+            },
+        ]
+    } else {
+        vec![event]
+    };
+    let event_count = events.len();
     let registry = registry_with(
         Arc::new(MockExecutionGateway::new()),
         Arc::new(MockMarketDataProvider {
-            events: vec![event.clone()],
+            events: events.clone(),
             keep_open: true,
         }),
     );
@@ -2064,6 +2086,10 @@ async fn flat_boundary_with_quote(
     let (manager, mut config, _) = fixture.manager(&registry).await;
     config.initial_balances.insert("BTC".into(), base);
     config.initial_balances.insert("USDT".into(), quote);
+    if opening_mark {
+        // Report valuation uses a different map. It does not seed risk marks.
+        config.initial_prices.insert("BTCUSDT".into(), dec!(110));
+    }
     let instruments = config.instruments.clone();
     let candidate = Probe::new(0);
     let observed = candidate.observed.clone();
@@ -2073,7 +2099,7 @@ async fn flat_boundary_with_quote(
     // stop; sleeping for a fixed time can stop during slow CI startup.
     let driver = tokio::spawn(async move {
         loop {
-            if !observed.lock().unwrap().is_empty() {
+            if observed.lock().unwrap().len() == event_count {
                 let _ = stop.send(());
                 break;
             }
@@ -2110,6 +2136,38 @@ async fn flat_boundary_with_quote(
     .await;
     driver.abort();
     let (_, boundary, capture) = boundary_result.unwrap().unwrap();
+    if opening_mark {
+        use apexes_backtest::observation_receipt::EquityBalanceInput;
+        let equity = quote + base * dec!(110);
+        let samples = capture.equity_observations.as_ref().unwrap();
+        assert_eq!(samples.len(), 2);
+        for sample in samples {
+            assert_eq!(sample.applied_fills, 0);
+            assert_eq!(sample.valuation, Some(equity));
+            assert_eq!(sample.dispatched, equity);
+            assert_eq!(
+                sample.inputs,
+                vec![
+                    EquityBalanceInput {
+                        asset: "BTC".into(),
+                        balance: base,
+                        mark: Some(dec!(110))
+                    },
+                    EquityBalanceInput {
+                        asset: "USDT".into(),
+                        balance: quote,
+                        mark: None
+                    },
+                ]
+            );
+        }
+        let ledger = capture.ledger.as_ref().unwrap();
+        assert!(ledger.positions.is_empty());
+        assert_eq!(
+            ledger.balances,
+            vec![("BTC".into(), base), ("USDT".into(), quote)]
+        );
+    }
     let opening_risk_digest = digest_receiver.await.unwrap();
     let opening_risk_receipt = live::OpeningRiskReceipt::read(&path, &opening_risk_digest).unwrap();
     assert!(live::OpeningRiskReceipt::read(&path, &"0".repeat(64)).is_err());
@@ -2150,10 +2208,25 @@ async fn flat_boundary_with_quote(
     assert!(live::ClosingRiskReceipt::read(&tampered_path, &closing_risk_digest).is_err());
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
-    let expected_cursor = StateCursor {
-        ordinal: previous.receipt().cursor.ordinal + 1,
-        observed_at: at,
-    };
+    let records = events
+        .into_iter()
+        .enumerate()
+        .map(|(i, event)| {
+            let observed_at = match &event {
+                MarketEvent::Trade(t) => t.timestamp,
+                MarketEvent::MarkPrice(m) => m.timestamp,
+                _ => unreachable!(),
+            };
+            CompletedObservation {
+                cursor: StateCursor {
+                    ordinal: previous.receipt().cursor.ordinal + i as u64 + 1,
+                    observed_at,
+                },
+                event,
+            }
+        })
+        .collect::<Vec<_>>();
+    let expected_cursor = records.last().unwrap().cursor;
     assert_eq!(boundary.checkpoint.cursor, expected_cursor);
     assert_eq!((boundary.order_count, boundary.fill_count), (0, 0));
     let point = |at| live::EvidenceWindow {
@@ -2210,10 +2283,7 @@ async fn flat_boundary_with_quote(
         expected_cursor,
         ObservationClock::SourceAvailability,
         &scope,
-        &[CompletedObservation {
-            cursor: expected_cursor,
-            event,
-        }],
+        &records,
     )
     .unwrap();
     FlatTransitionFixture {
@@ -3997,7 +4067,10 @@ async fn run_execution_progression(
         }
     } else if let Some(coverage) = successor {
         let cases = if coverage == SuccessorCoverage::RoundedOpen {
-            vec![ExecutedSuccessorCase::Matching]
+            vec![
+                ExecutedSuccessorCase::MissingOpeningMark,
+                ExecutedSuccessorCase::Matching,
+            ]
         } else if coverage == SuccessorCoverage::Registered {
             vec![
                 ExecutedSuccessorCase::Matching,
@@ -4266,6 +4339,7 @@ async fn qualify_two_executed_boundaries(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExecutedSuccessorCase {
     Matching,
+    MissingOpeningMark,
     ResetRisk,
     AlteredAllocation,
     ResetMarket,
@@ -4602,6 +4676,7 @@ async fn qualify_executed_successor(
         Some(checker),
         quote,
         base,
+        rounded_open && case == ExecutedSuccessorCase::Matching,
     ))
     .await;
     let mut store = second.store().await;
@@ -4718,7 +4793,7 @@ async fn qualify_executed_successor(
     .await
     .unwrap();
 
-    if rounded_open {
+    if rounded_open && case == ExecutedSuccessorCase::MissingOpeningMark {
         // A cold comparison run owns no position, but retains the same
         // nonzero wallet allocation. Its transition qualifies independently.
         // Without a causal opening mark its risk progression must refuse.
@@ -4835,7 +4910,18 @@ async fn qualify_executed_successor(
         };
     }
     let result = pair!();
-    if case != ExecutedSuccessorCase::Matching {
+    if rounded_open {
+        assert!(
+            matches!(
+                result,
+                Err(live::SuccessorInspectionError::Link(
+                    live::SuccessorContinuityError::Inventory
+                ))
+            ),
+            "{result:?}"
+        );
+        assert!(!dir.join("executed-successor.json").exists());
+    } else if case != ExecutedSuccessorCase::Matching {
         assert!(
             matches!(
                 result,

@@ -44,6 +44,36 @@ fn bounded(value: Decimal) -> bool {
     value.abs() <= Decimal::from(1_000_000_000_u64) && value.normalize().scale() <= 12
 }
 
+/// A nonzero opening nonquote balance needs a fresh mark in the
+/// independently selected first completed observation. Reporting prices
+/// and trade prints cannot stand in for the risk mark map. The same
+/// five-minute bound as closing fee marks applies to source age.
+fn qualify_opening_marks(
+    first: &CompletedObservation,
+    ledger: &PortfolioLedger,
+    instruments: &HashMap<String, Instrument>,
+    quote: &str,
+) -> Result<(), E> {
+    for (asset, balance) in ledger.balances() {
+        if asset == quote || balance.is_zero() {
+            continue;
+        }
+        let MarketEvent::MarkPrice(mark) = &first.event else {
+            return Err(E::EquityMismatch);
+        };
+        if !instruments.get(&mark.symbol).is_some_and(|i| {
+            i.venue == mark.venue && i.base_currency.as_deref() == Some(asset.as_str())
+        }) || mark.mark_price <= Decimal::ZERO
+            || !bounded(mark.mark_price)
+            || mark.timestamp > first.cursor.observed_at
+            || first.cursor.observed_at - mark.timestamp > chrono::TimeDelta::minutes(5)
+        {
+            return Err(E::EquityMismatch);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn compare_applied_ledger(
     capture: &CapturedObservations,
     instruments: &[Instrument],
@@ -254,6 +284,14 @@ fn compare(
         .collect();
     let mut callback_index = 0;
     let mut ledger = PortfolioLedger::new(by_symbol.clone(), initial.into_iter().collect());
+    if qualify_equity {
+        qualify_opening_marks(
+            capture.records.first().ok_or(E::EquityMismatch)?,
+            &ledger,
+            &by_symbol,
+            quote.ok_or(E::EquityMismatch)?,
+        )?;
+    }
     let mut marks = HashMap::new();
     let mut consumed = 0;
     let mut applied = 0;

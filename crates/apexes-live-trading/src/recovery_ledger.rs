@@ -917,6 +917,42 @@ mod tests {
             compare(&changed),
             Err(LedgerContinuityError::EquityMismatch)
         );
+        // A fully self-consistent, independently rehashed consumer-time
+        // history may still contain an old opening mark. Keep the source
+        // times unchanged; only consumer availability advances.
+        for (age, expected) in [
+            (300, Ok(())),
+            (301, Err(LedgerContinuityError::EquityMismatch)),
+        ] {
+            let mut delayed = capture.clone();
+            for record in &mut delayed.records {
+                record.cursor.observed_at += chrono::TimeDelta::seconds(age);
+            }
+            let through = delayed.records.last().unwrap().cursor;
+            delayed.receipt = ObservationReceipt::build(
+                capture.receipt.predecessor,
+                through,
+                ObservationClock::ConsumerUtc,
+                &delayed.scope,
+                &delayed.records,
+            )
+            .unwrap();
+            for (sample, record) in delayed
+                .equity_observations
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .zip(&delayed.records)
+            {
+                sample.funding_boundary = DateTime::from_timestamp(
+                    (record.cursor.observed_at.timestamp() / 28800) * 28800,
+                    0,
+                )
+                .unwrap();
+            }
+            assert!(delayed.encode_durable().is_ok());
+            assert_eq!(compare(&delayed), expected);
+        }
         let mut legacy = capture;
         legacy.equity_observations = None;
         assert_eq!(compare(&legacy), Err(LedgerContinuityError::EquityMismatch));
