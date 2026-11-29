@@ -1111,6 +1111,22 @@ impl CoherentRecoverySelection {
         if capture.opening_risk.as_ref() != Some(&independent) {
             return Err(History(Mismatch).into());
         }
+        Self::compare_market_progression(
+            &capture,
+            &independent,
+            evidence.registered_risk,
+            evidence.market_monitor,
+        )
+    }
+
+    fn compare_market_progression(
+        capture: &apexes_backtest::observation_receipt::CapturedObservations,
+        independent: &apexes_backtest::observation_receipt::OpeningRiskSnapshot,
+        registered_risk: Option<&apexes_risk::RegisteredRiskSnapshot>,
+        market_monitor: Option<&apexes_risk::MarketConditionSnapshot>,
+    ) -> Result<(), CoherentInspectionError> {
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::ObservationError::Mismatch;
         let samples = capture
             .equity_observations
             .as_deref()
@@ -1127,7 +1143,7 @@ impl CoherentRecoverySelection {
         match (
             &independent.registered_risk,
             &capture.registered_risk,
-            evidence.registered_risk,
+            registered_risk,
         ) {
             (Some(a), Some(b), Some(p)) => a
                 .qualify_market_replay(b, p, &events)
@@ -1138,7 +1154,7 @@ impl CoherentRecoverySelection {
         match (
             &independent.market_monitor,
             &capture.market_monitor,
-            evidence.market_monitor,
+            market_monitor,
         ) {
             (Some(a), Some(b), Some(p)) => a
                 .qualify_market_replay(b, p, &events)
@@ -1266,6 +1282,22 @@ impl CoherentRecoverySelection {
             evidence.allocation,
             &fills,
         )?;
+        Self::compare_circuit_progression(
+            &capture,
+            &opening,
+            evidence.registered_risk.ok_or(History(Mismatch))?,
+            &fills,
+        )
+    }
+
+    fn compare_circuit_progression(
+        capture: &apexes_backtest::observation_receipt::CapturedObservations,
+        opening: &apexes_backtest::observation_receipt::OpeningRiskSnapshot,
+        pristine: &apexes_risk::RegisteredRiskSnapshot,
+        fills: &[Fill],
+    ) -> Result<(), CoherentInspectionError> {
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::ObservationError::Mismatch;
         let by_id: std::collections::HashMap<_, _> = fills.iter().map(|f| (f.id, f)).collect();
         let inputs = capture
             .risk_fill_observations
@@ -1299,7 +1331,7 @@ impl CoherentRecoverySelection {
             .ok_or(History(Mismatch))?
             .qualify_circuit_replay(
                 capture.registered_risk.as_ref().ok_or(History(Mismatch))?,
-                evidence.registered_risk.ok_or(History(Mismatch))?,
+                pristine,
                 &inputs,
             )
             .map_err(|_| History(Mismatch))?;
@@ -1370,6 +1402,20 @@ impl CoherentRecoverySelection {
             evidence.allocation,
             &fills,
         )?;
+        Self::compare_margin_progression(
+            &capture,
+            &opening,
+            evidence.registered_risk.ok_or(History(Mismatch))?,
+        )
+    }
+
+    fn compare_margin_progression(
+        capture: &apexes_backtest::observation_receipt::CapturedObservations,
+        opening: &apexes_backtest::observation_receipt::OpeningRiskSnapshot,
+        pristine: &apexes_risk::RegisteredRiskSnapshot,
+    ) -> Result<(), CoherentInspectionError> {
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::ObservationError::Mismatch;
         let ticks = capture
             .margin_ticks
             .as_deref()
@@ -1383,11 +1429,139 @@ impl CoherentRecoverySelection {
             .ok_or(History(Mismatch))?
             .qualify_margin_replay(
                 capture.registered_risk.as_ref().ok_or(History(Mismatch))?,
-                evidence.registered_risk.ok_or(History(Mismatch))?,
+                pristine,
                 &ticks,
             )
             .map_err(|_| History(Mismatch))?;
         Ok(())
+    }
+
+    /// One historical qualification covering all supported registered
+    /// risk slot kinds, the separate market monitor, and both selected
+    /// wallet and risk handoff pairs. No live authority is returned.
+    pub async fn inspect_receipt_bound_risk_progression<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::ReceiptTransitionEvidence<'_>,
+        handoffs: crate::RiskProgressionHandoffSelection<'_>,
+    ) -> Result<crate::RiskProgressionWitness, CoherentInspectionError> {
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::{
+            CapturedObservations, ObservationError::Mismatch,
+        };
+        let (transition, opening_wallet, closing_wallet) = self
+            .qualify_receipt_bound_transition(store, ems_postgres_url, strategies, evidence)
+            .await?;
+        let opening = self
+            .inspect_opening_risk_receipt(
+                store,
+                ems_postgres_url,
+                handoffs.opening.receipt,
+                handoffs.opening.sha256,
+            )
+            .await?;
+        let closing = self
+            .inspect_closing_risk_receipt(
+                store,
+                ems_postgres_url,
+                handoffs.closing.receipt,
+                handoffs.closing.sha256,
+            )
+            .await?;
+        let retained_at = handoffs.closing.receipt.retained_at();
+        if closing.market_monitor_unqualified
+            || closing.margin_monitor_unqualified
+            || opening.captured_at < opening_wallet.inspected_at
+            || opening.captured_at > closing.captured_at
+            || closing.captured_at > retained_at
+            || retained_at > closing_wallet.window.terminal_window.started_at
+        {
+            return Err(History(Mismatch).into());
+        }
+        let journal = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        let capture = CapturedObservations::decode_durable(
+            journal.capture.as_deref().ok_or(History(Mismatch))?,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(History)?;
+        if capture.opening_risk.as_ref() != Some(&opening)
+            || capture.closing_risk_captured_at != Some(closing.captured_at)
+            || capture.registered_risk != closing.registered_risk
+            || capture.market_monitor != closing.market_monitor
+            || capture.margin_tiers != closing.margin_tiers
+            || capture.market_monitor_unqualified
+            || capture.margin_monitor_unqualified
+        {
+            return Err(History(Mismatch).into());
+        }
+        // Narrow scope: require an actual registered checker and complete
+        // independently configured supported slot topology.
+        let registered = opening.registered_risk.as_ref().ok_or(History(Mismatch))?;
+        let pristine = evidence.registered_risk.ok_or(History(Mismatch))?;
+        registered
+            .qualify_isolated_restoration(pristine)
+            .map_err(|_| History(Mismatch))?;
+        let fills = journal
+            .fills
+            .iter()
+            .cloned()
+            .map(Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        let allocation = &opening_wallet.allocation;
+        let wallet = &opening_wallet.opening;
+        let instruments = evidence.instruments;
+        crate::recovery_ledger_application::compare_replayed_equity(
+            &capture,
+            instruments,
+            wallet,
+            allocation,
+            &fills,
+        )?;
+        Self::compare_market_progression(
+            &capture,
+            &opening,
+            Some(pristine),
+            evidence.market_monitor,
+        )?;
+        crate::recovery_limit_replay::compare_limit_callbacks(
+            &capture, &journal, registered, pristine,
+        )
+        .map_err(History)?;
+        crate::recovery_ledger_application::compare_replayed_risk_fills(
+            &capture,
+            instruments,
+            wallet,
+            allocation,
+            &fills,
+        )?;
+        Self::compare_circuit_progression(&capture, &opening, pristine, &fills)?;
+        crate::recovery_ledger_application::compare_replayed_margin_ticks(
+            &capture,
+            instruments,
+            wallet,
+            allocation,
+            &fills,
+        )?;
+        Self::compare_margin_progression(&capture, &opening, pristine)?;
+        Ok(crate::RiskProgressionWitness::issue(
+            transition,
+            handoffs.opening.sha256,
+            handoffs.closing.sha256,
+            opening.captured_at,
+            closing.captured_at,
+            retained_at,
+        )?)
     }
 
     /// Compare independently retained conversion-only scope to the exact

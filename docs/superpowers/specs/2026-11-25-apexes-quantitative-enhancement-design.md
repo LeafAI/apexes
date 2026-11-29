@@ -193,3 +193,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Causal risk fill observations and circuit replay](2026-11-29-apexes-causal-risk-fill-replay-design.md) retains actual registered callback projections and independently reconstructs their ledger prefixes and closing circuit state, without live restoration or startup authority.
 
 [Causal margin tick replay](2026-11-29-apexes-causal-margin-tick-replay-design.md) retains actual registered tick projections and independently compares supported Spot ledger prefixes and closing margin slots without live restoration or startup authority.
+
+[Unified receipt-bound risk progression](2026-11-29-apexes-unified-risk-progression-design.md) composes the supported registered and separate monitor progression checks with exact wallet and risk handoffs into a distinct historical witness, without live restoration or startup authority.

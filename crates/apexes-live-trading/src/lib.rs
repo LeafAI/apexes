@@ -88,7 +88,7 @@ mod recovery_limit_replay;
 mod recovery_transition;
 pub use recovery_transition::{
     OfflineTransitionWitness, ReceiptBoundTransitionWitness, ReceiptTransitionEvidence,
-    TransitionEvidence,
+    RiskProgressionHandoffSelection, RiskProgressionWitness, TransitionEvidence,
 };
 
 mod recovery_successor;
