@@ -4201,35 +4201,42 @@ fn registered_progression_checker(
 }
 
 async fn exercise_execution_progression(roundtrip: bool, successor: Option<SuccessorCoverage>) {
-    Box::pin(run_execution_progression(
-        roundtrip, successor, None, false, false,
-    ))
+    run_execution_progression(
+        roundtrip,
+        successor,
+        None,
+        false,
+        false,
+        SeededChain::Single,
+    )
     .await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn managed_multi_asset_seeded_execution_qualifies_native_and_quote_fees() {
-    Box::pin(run_execution_progression(
+    run_execution_progression(
         true,
         Some(SuccessorCoverage::BaseFee),
         None,
         true,
         false,
-    ))
+        SeededChain::Single,
+    )
     .await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn managed_seeded_execution_qualifies_separate_local_market_monitor() {
-    Box::pin(run_execution_progression(
+    run_execution_progression(
         true,
         Some(SuccessorCoverage::BaseFee),
         None,
         true,
         true,
-    ))
+        SeededChain::Single,
+    )
     .await;
 }
 
@@ -4793,12 +4800,382 @@ async fn verify_combined_seeded_risk_receipt<'a>(
     );
 }
 
-async fn run_execution_progression(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeededChainCase {
+    Actual,
+    ProjectedOpening,
+    ReusedTrade,
+}
+
+fn reborrow_seeded_run<'a>(
+    run: &'a mut apexes_live_trading::SeededRiskSuccessorRun<'_, Probe>,
+) -> apexes_live_trading::SeededRiskSuccessorRun<'a, Probe> {
+    use apexes_live_trading as live;
+    let e = &run.evidence;
+    live::SeededRiskSuccessorRun {
+        selection: run.selection,
+        store: &mut *run.store,
+        ems_postgres_url: run.ems_postgres_url,
+        strategies: (
+            (Probe::new(0), Probe::new(0)),
+            (Probe::new(0), Probe::new(0)),
+        ),
+        evidence: live::SeededMarketRiskEvidence {
+            transition: e.transition,
+            seed: e.seed,
+            execution: e.execution,
+            handoffs: live::RiskProgressionHandoffSelection {
+                opening: live::OpeningRiskReceiptSelection {
+                    receipt: e.handoffs.opening.receipt,
+                    sha256: e.handoffs.opening.sha256,
+                },
+                closing: live::ClosingRiskReceiptSelection {
+                    receipt: e.handoffs.closing.receipt,
+                    sha256: e.handoffs.closing.sha256,
+                },
+            },
+        },
+        selected: run.selected,
+        remaining: run.remaining,
+    }
+}
+
+struct SeededChainPrior<'a> {
+    run: apexes_live_trading::SeededRiskSuccessorRun<'a, Probe>,
+    captured: &'a apexes_backtest::observation_receipt::CapturedObservations,
+    history_start: StateCursor,
+    case: SeededChainCase,
+}
+
+enum SeededChain<'a> {
+    Single,
+    First,
+    Next(Box<SeededChainPrior<'a>>),
+}
+
+#[inline(never)]
+fn boxed_verify_seeded_chain<'a>(
+    selection: &'a apexes_live_trading::CoherentRecoverySelection,
+    store: &'a mut apexes_oms::OrderStore,
+    url: &'a str,
+    dir: &'a std::path::Path,
+    inputs: (
+        &'a apexes_live_trading::ReceiptTransitionEvidence<'a>,
+        apexes_live_trading::SeededFirstEquitySelection<'a>,
+        apexes_live_trading::RiskProgressionHandoffSelection<'a>,
+    ),
+    retained: (
+        &'a apexes_backtest::observation_receipt::CapturedObservations,
+        StateCursor,
+    ),
+    chain: SeededChain<'a>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+    Box::pin(verify_seeded_chain(
+        selection, store, url, dir, inputs, retained, chain,
+    ))
+}
+
+async fn verify_seeded_chain<'a>(
+    selection: &apexes_live_trading::CoherentRecoverySelection,
+    store: &mut apexes_oms::OrderStore,
+    url: &str,
+    dir: &std::path::Path,
+    inputs: (
+        &apexes_live_trading::ReceiptTransitionEvidence<'a>,
+        apexes_live_trading::SeededFirstEquitySelection<'a>,
+        apexes_live_trading::RiskProgressionHandoffSelection<'a>,
+    ),
+    retained: (
+        &apexes_backtest::observation_receipt::CapturedObservations,
+        StateCursor,
+    ),
+    chain: SeededChain<'_>,
+) {
+    use apexes_live_trading as live;
+    let (transition, seed, handoffs) = inputs;
+    let instances = || {
+        (
+            (Probe::new(0), Probe::new(0)),
+            (Probe::new(0), Probe::new(0)),
+        )
+    };
+    let execution = Box::pin(selection.inspect_seeded_execution_receipt(
+        store,
+        url,
+        (Probe::new(0), Probe::new(0)),
+        transition,
+        seed,
+    ))
+    .await
+    .unwrap();
+    let path = dir.join("chain-execution.json");
+    execution.write_new(&path).unwrap();
+    let execution_reopened = live::SeededExecutionReceipt::read(&path, execution.sha256()).unwrap();
+    let evidence = || live::SeededMarketRiskEvidence {
+        transition,
+        seed,
+        execution: live::SeededExecutionReceiptSelection {
+            receipt: &execution_reopened,
+            sha256: execution.sha256(),
+        },
+        handoffs: live::RiskProgressionHandoffSelection {
+            opening: live::OpeningRiskReceiptSelection {
+                receipt: handoffs.opening.receipt,
+                sha256: handoffs.opening.sha256,
+            },
+            closing: live::ClosingRiskReceiptSelection {
+                receipt: handoffs.closing.receipt,
+                sha256: handoffs.closing.sha256,
+            },
+        },
+    };
+    let market = Box::pin(selection.inspect_seeded_market_risk_receipt(
+        store,
+        url,
+        (Probe::new(0), Probe::new(0)),
+        evidence(),
+    ))
+    .await
+    .unwrap();
+    let path = dir.join("chain-market.json");
+    market.write_new(&path).unwrap();
+    let market_reopened = live::SeededMarketRiskReceipt::read(&path, market.sha256()).unwrap();
+    let circuit = Box::pin(selection.inspect_seeded_circuit_risk_receipt(
+        store,
+        url,
+        (Probe::new(0), Probe::new(0)),
+        evidence(),
+    ))
+    .await
+    .unwrap();
+    let path = dir.join("chain-circuit.json");
+    circuit.write_new(&path).unwrap();
+    let circuit_reopened = live::SeededCircuitRiskReceipt::read(&path, circuit.sha256()).unwrap();
+    let components = live::CombinedSeededRiskSelection {
+        market: live::SeededMarketRiskReceiptSelection {
+            receipt: &market_reopened,
+            sha256: market.sha256(),
+        },
+        circuit: live::SeededCircuitRiskReceiptSelection {
+            receipt: &circuit_reopened,
+            sha256: circuit.sha256(),
+        },
+    };
+    let combined = Box::pin(selection.inspect_combined_seeded_risk_receipt(
+        store,
+        url,
+        instances(),
+        evidence(),
+        components,
+    ))
+    .await
+    .unwrap();
+    let path = dir.join("chain-combined.json");
+    combined.write_new(&path).unwrap();
+    let combined_reopened =
+        live::CombinedSeededRiskReceipt::read(&path, combined.sha256()).unwrap();
+    let selected = live::RemainingSeededRiskSelection {
+        combined: live::CombinedSeededRiskReceiptSelection {
+            receipt: &combined_reopened,
+            sha256: combined.sha256(),
+        },
+        components,
+    };
+    let remaining = Box::pin(selection.inspect_remaining_seeded_risk_receipt(
+        store,
+        url,
+        instances(),
+        evidence(),
+        selected,
+    ))
+    .await
+    .unwrap();
+    let path = dir.join("chain-remaining.json");
+    remaining.write_new(&path).unwrap();
+    let remaining_reopened =
+        live::RemainingSeededRiskReceipt::read(&path, remaining.sha256()).unwrap();
+    let mut run = live::SeededRiskSuccessorRun {
+        selection,
+        store,
+        ems_postgres_url: url,
+        strategies: instances(),
+        evidence: evidence(),
+        selected,
+        remaining: live::RemainingSeededRiskReceiptSelection {
+            receipt: &remaining_reopened,
+            sha256: remaining.sha256(),
+        },
+    };
+    match chain {
+        SeededChain::First => {
+            for case in [
+                SeededChainCase::Actual,
+                SeededChainCase::ProjectedOpening,
+                SeededChainCase::ReusedTrade,
+            ] {
+                run_execution_progression(
+                    true,
+                    Some(SuccessorCoverage::BaseFee),
+                    None,
+                    true,
+                    false,
+                    SeededChain::Next(Box::new(SeededChainPrior {
+                        run: reborrow_seeded_run(&mut run),
+                        captured: retained.0,
+                        history_start: retained.1,
+                        case,
+                    })),
+                )
+                .await;
+            }
+        }
+        SeededChain::Next(mut prior) => {
+            let prior_sha = prior.run.remaining.sha256.to_owned();
+            let prior_risk = prior.run.selected.combined.receipt.projection();
+            let next_risk = run.selected.combined.receipt.projection();
+            let result = Box::pin(live::inspect_seeded_risk_successor(
+                reborrow_seeded_run(&mut prior.run),
+                reborrow_seeded_run(&mut run),
+            ))
+            .await;
+            match prior.case {
+                SeededChainCase::ProjectedOpening => {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(live::SuccessorInspectionError::Link(
+                                live::SuccessorContinuityError::RiskState
+                            ))
+                        ),
+                        "{result:?}"
+                    );
+                    return;
+                }
+                SeededChainCase::ReusedTrade => {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(live::SuccessorInspectionError::Link(
+                                live::SuccessorContinuityError::ExecutionOverlap
+                            ))
+                        ),
+                        "{result:?}"
+                    );
+                    return;
+                }
+                SeededChainCase::Actual => (),
+            }
+            let linked = result.unwrap();
+            // A different independently selected outer digest cannot qualify.
+            let wrong = "0".repeat(64);
+            let mut bad = reborrow_seeded_run(&mut run);
+            bad.remaining.sha256 = &wrong;
+            assert!(
+                Box::pin(live::inspect_seeded_risk_successor(
+                    reborrow_seeded_run(&mut prior.run),
+                    bad
+                ))
+                .await
+                .is_err()
+            );
+            assert_eq!(
+                linked,
+                Box::pin(live::inspect_seeded_risk_successor(
+                    reborrow_seeded_run(&mut prior.run),
+                    reborrow_seeded_run(&mut run),
+                ))
+                .await
+                .unwrap()
+            );
+            assert!(
+                Box::pin(live::inspect_seeded_risk_successor(
+                    reborrow_seeded_run(&mut run),
+                    reborrow_seeded_run(&mut prior.run),
+                ))
+                .await
+                .is_err()
+            );
+            assert_eq!(linked.prior_remaining_sha256, prior_sha);
+            assert_eq!(linked.next_remaining_sha256, remaining.sha256());
+            assert_eq!(linked.prior, prior_risk);
+            assert_eq!(linked.next, next_risk);
+            assert_eq!(
+                linked.prior_closing.registered_risk,
+                linked.next_opening.registered_risk
+            );
+            assert_eq!(
+                linked.prior_closing.market_monitor,
+                linked.next_opening.market_monitor
+            );
+            assert_eq!(linked.prior.boundary.checkpoint, linked.next.predecessor);
+            assert_ne!(
+                linked.prior.market.projected,
+                linked.prior.market.actual_closing
+            );
+            assert_ne!(
+                linked.next.market.projected,
+                linked.next.market.actual_closing
+            );
+            assert_eq!(remaining.qualification().acceptances.len(), 2);
+            assert!(matches!(&remaining.qualification().actual_slots[0].closing,
+                apexes_risk::RegisteredRiskState::Limits(s) if s.trade_count==4 && s.traded_volume==dec!(4.002)));
+        }
+        SeededChain::Single => unreachable!(),
+    }
+}
+
+#[test]
+#[ignore = "requires isolated PostgreSQL"]
+fn seeded_risk_successor_qualifies_two_actual_flat_executions() {
+    // Scoped to this recursively nested multi-store fixture, not the
+    // production runtime or the test suite's default stack settings.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_execution_progression(
+                    true,
+                    Some(SuccessorCoverage::BaseFee),
+                    None,
+                    true,
+                    false,
+                    SeededChain::First,
+                ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[inline(never)]
+fn run_execution_progression<'a>(
+    roundtrip: bool,
+    successor: Option<SuccessorCoverage>,
+    predecessor: Option<ExecutedPredecessor<'a>>,
+    seeded_multi: bool,
+    seeded_local: bool,
+    chain: SeededChain<'a>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+    Box::pin(run_execution_progression_inner(
+        roundtrip,
+        successor,
+        predecessor,
+        seeded_multi,
+        seeded_local,
+        chain,
+    ))
+}
+
+async fn run_execution_progression_inner(
     roundtrip: bool,
     successor: Option<SuccessorCoverage>,
     predecessor: Option<ExecutedPredecessor<'_>>,
     seeded_multi: bool,
     seeded_local: bool,
+    mut chain: SeededChain<'_>,
 ) {
     use apexes_backtest::observation_receipt::{
         CompletedObservation, ObservationClock, ObservationReceipt,
@@ -4887,10 +5264,15 @@ async fn run_execution_progression(
         1
     };
     let mut predecessor = predecessor;
-    let (previous, quote) = if let Some(prior) = predecessor.as_mut() {
-        let checkpoint = &prior.selection.receipt().checkpoint;
-        let bytes = prior
-            .store
+    let prior_checkpoint = match &mut chain {
+        SeededChain::Next(prior) => Some((prior.run.selection, &mut *prior.run.store)),
+        _ => predecessor
+            .as_mut()
+            .map(|prior| (prior.selection, &mut *prior.store)),
+    };
+    let (previous, quote) = if let Some((prior_selection, prior_store)) = prior_checkpoint {
+        let checkpoint = &prior_selection.receipt().checkpoint;
+        let bytes = prior_store
             .load_strategy_checkpoint(Some(checkpoint))
             .await
             .unwrap()
@@ -5035,14 +5417,24 @@ async fn run_execution_progression(
             ),
             pre(10, cursor.observed_at, "BTCUSDT", dec!(100)),
         ];
-        let history = live::OpeningObservationEvidence::new(
-            OWNER_SHA256.into(),
-            previous.receipt().clone(),
-            ObservationReceipt::build(
+        let (records, history_start) = if let SeededChain::Next(prior) = &chain {
+            let mut all = prior.run.evidence.seed.records.to_vec();
+            all.extend(prior.captured.records.iter().cloned());
+            (all, prior.history_start)
+        } else {
+            (
+                records,
                 StateCursor {
                     ordinal: 8,
                     observed_at: cursor.observed_at - chrono::TimeDelta::seconds(400),
                 },
+            )
+        };
+        let history = live::OpeningObservationEvidence::new(
+            OWNER_SHA256.into(),
+            previous.receipt().clone(),
+            ObservationReceipt::build(
+                history_start,
                 cursor,
                 ObservationClock::SourceAvailability,
                 &scope,
@@ -5061,11 +5453,11 @@ async fn run_execution_progression(
                 records: &records,
             })
             .unwrap();
-        assert_eq!(marks.equity(), dec!(100300));
+        assert_eq!(marks.equity(), quote + dec!(300));
         history.write_new(&dir.join("seed-history.json")).unwrap();
         marks.write_new(&dir.join("seed-marks.json")).unwrap();
         assert!(marks.write_new(&dir.join("seed-marks.json")).is_err());
-        Some((records, marks))
+        Some((records, marks, history_start))
     } else {
         None
     };
@@ -5084,10 +5476,15 @@ async fn run_execution_progression(
     } else if fee_bearing {
         gateway.set_spot_commission(dec!(0.001), None);
     }
-    let reuse = predecessor
-        .as_ref()
-        .map_or(ExecutionReuse::Disjoint, |p| p.reuse);
-    let second_run = predecessor.is_some();
+    let reuse = match &chain {
+        SeededChain::Next(prior) if prior.case == SeededChainCase::ReusedTrade => {
+            ExecutionReuse::Trade
+        }
+        _ => predecessor
+            .as_ref()
+            .map_or(ExecutionReuse::Disjoint, |p| p.reuse),
+    };
+    let second_run = predecessor.is_some() || matches!(chain, SeededChain::Next(_));
     // Program a repeated exchange order identity through real mock
     // submission, not by editing durable evidence after execution.
     if reuse == ExecutionReuse::Order {
@@ -5143,7 +5540,66 @@ async fn run_execution_progression(
         }
     };
     let pristine = make_checker().inspect_registered_state().unwrap();
-    let checker = if let Some(prior) = predecessor.as_ref() {
+    let checker = if let SeededChain::Next(prior) = &chain {
+        // Test-only independent callback reconstruction. The negative
+        // fixture deliberately substitutes a hypothetical equity history.
+        let checker = make_checker();
+        for (i, record) in prior.captured.records.iter().enumerate() {
+            checker.on_market_event(&record.event).unwrap();
+            let equity = if prior.case == SeededChainCase::ProjectedOpening {
+                [
+                    dec!(100300),
+                    dec!(100300),
+                    dec!(100309.9),
+                    dec!(100309.9),
+                    dec!(100309.79),
+                ][i]
+            } else {
+                [
+                    dec!(100001),
+                    dec!(100001),
+                    dec!(100010.9),
+                    dec!(100010.9),
+                    dec!(100010.79),
+                ][i]
+            };
+            checker.on_equity_update(equity).unwrap();
+        }
+        for (side, quantity, observation) in [(Side::Buy, dec!(1.001), 1), (Side::Sell, dec!(1), 3)]
+        {
+            let mut intent = callback_probe_intent(false);
+            intent.side = side;
+            intent.quantity = quantity;
+            checker.on_order_accepted(
+                &intent,
+                prior.captured.records[observation].cursor.observed_at,
+            );
+        }
+        let reconstructed = checker.inspect_registered_state().unwrap();
+        if prior.case == SeededChainCase::ProjectedOpening {
+            assert_ne!(
+                reconstructed,
+                *prior.captured.registered_risk.as_ref().unwrap()
+            );
+            assert_eq!(
+                reconstructed.inspect_market_slots().unwrap(),
+                prior
+                    .run
+                    .selected
+                    .combined
+                    .receipt
+                    .projection()
+                    .market
+                    .projected
+            );
+        } else {
+            assert_eq!(
+                reconstructed,
+                *prior.captured.registered_risk.as_ref().unwrap()
+            );
+        }
+        checker
+    } else if let Some(prior) = predecessor.as_ref() {
         seed_executed_risk(
             successor.unwrap(),
             ExecutedSuccessorCase::Matching,
@@ -5690,7 +6146,7 @@ async fn run_execution_progression(
             sha256: &cd,
         },
     };
-    if let Some((pre_records, seed_marks)) = seeded {
+    if let Some((pre_records, seed_marks, history_start)) = seeded {
         let history_path = dir.join("seed-history.json");
         let mark_path = dir.join("seed-marks.json");
         let history = live::OpeningObservationEvidence::read(&history_path).unwrap();
@@ -5701,6 +6157,27 @@ async fn run_execution_progression(
             history: &history,
             records: &pre_records,
         };
+        if !matches!(chain, SeededChain::Single) {
+            boxed_verify_seeded_chain(
+                &selection,
+                &mut store,
+                &fixture.url,
+                &dir,
+                (&inputs, seed, handoffs()),
+                (&captured, history_start),
+                chain,
+            )
+            .await;
+            assert_eq!(fixture.claim_count().await, 1);
+            store
+                .verify_coherent_boundary(selection.receipt())
+                .await
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            drop(store);
+            fixture.cleanup().await;
+            return;
+        }
         let transition = Box::pin(selection.inspect_receipt_bound_transition(
             &mut store,
             &fixture.url,
@@ -7478,7 +7955,7 @@ async fn run_execution_progression(
             ]
         };
         for reuse in cases {
-            Box::pin(run_execution_progression(
+            run_execution_progression(
                 true,
                 successor,
                 Some(ExecutedPredecessor {
@@ -7494,7 +7971,8 @@ async fn run_execution_progression(
                 }),
                 false,
                 false,
-            ))
+                SeededChain::Single,
+            )
             .await;
         }
     } else if let Some(coverage) = successor {
