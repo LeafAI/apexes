@@ -20,6 +20,8 @@ pub enum SuccessorContinuityError {
     Wallet,
     #[error("cold successor cannot carry nonflat strategy positions or change tracked allocation")]
     Inventory,
+    #[error("successor opening history disagrees with retained observations")]
+    OpeningHistory,
     #[error("execution identities overlap between runs")]
     ExecutionOverlap,
     #[error(
@@ -330,6 +332,7 @@ pub struct SeededRiskSuccessorQualification {
     pub prior_closing: crate::ClosingRiskSnapshot,
     pub prior_closing_retained_at: chrono::DateTime<chrono::Utc>,
     pub next_opening: apexes_backtest::observation_receipt::OpeningRiskSnapshot,
+    pub opening_history_overlap: crate::OpeningHistoryOverlap,
 }
 
 /// Fully requalify both complete seeded-risk witnesses. Link only the
@@ -469,6 +472,13 @@ pub async fn inspect_seeded_risk_successor<S: Strategy, T: Strategy>(
     {
         return Err(E::Interval.into());
     }
+    let opening_history_overlap = crate::recovery_opening_history_overlap::compare_history_overlap(
+        &capture,
+        prior.selection.receipt(),
+        next.evidence.seed,
+        next.evidence.execution.sha256,
+    )?
+    .ok_or(E::OpeningHistory)?;
     compare_seeded_handoffs(&prior_closing, &next_opening)?;
     compare_opening_risk(
         &capture,
@@ -485,6 +495,7 @@ pub async fn inspect_seeded_risk_successor<S: Strategy, T: Strategy>(
         prior_closing,
         prior_closing_retained_at: retained_at,
         next_opening,
+        opening_history_overlap,
     })
 }
 

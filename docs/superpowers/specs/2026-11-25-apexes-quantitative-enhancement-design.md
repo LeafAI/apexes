@@ -277,3 +277,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Bounded multi-run seeded-risk continuity](2026-11-29-apexes-seeded-risk-sequence-design.md) freshly requalifies independently selected adjacent successor links with one shared run selection per boundary and globally disjoint execution identities, including nonadjacent runs. No startup authority follows.
 
 [Durable seeded-risk sequence witness](2026-11-29-apexes-sealed-seeded-sequence-design.md) seals ordered successor references and canonical per-run execution identity commitments; independent original run and link selections and fresh global qualification remain mandatory.
+
+[Opening-history overlap qualification](2026-11-29-apexes-opening-history-overlap-design.md) compares independently selected successor opening-mark histories with exact acknowledged prior observations across adjacent and nonadjacent retained ranges, without claiming completeness outside the overlap.

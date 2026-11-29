@@ -111,6 +111,7 @@ pub struct SeededRiskSequenceQualification {
     pub successor_sha256s: Vec<String>,
     pub runs: Vec<CombinedSeededRiskProjection>,
     pub execution_identities: Vec<SeededRunExecutionIdentity>,
+    pub opening_history_overlaps: Vec<crate::OpeningHistoryOverlap>,
 }
 
 /// Qualify 3..=16 ordered flat executed runs, with exactly one independently
@@ -149,7 +150,28 @@ pub async fn inspect_seeded_risk_sequence<S: Strategy>(
     let mut terminals = Vec::new();
     let mut fills = HashSet::new();
     let mut execution_identities = Vec::with_capacity(runs.len());
-    for run in runs.iter_mut() {
+    let mut opening_history_overlaps = Vec::new();
+    for i in 0..runs.len() {
+        let (left, right) = runs.split_at_mut(i + 1);
+        let run = &mut left[i];
+        if !right.is_empty() {
+            let capture = run
+                .selection
+                .inspect_durable_capture(run.store, run.ems_postgres_url)
+                .await?;
+            for later in right {
+                if let Some(overlap) =
+                    crate::recovery_opening_history_overlap::compare_history_overlap(
+                        &capture,
+                        run.selection.receipt(),
+                        later.evidence.seed,
+                        later.evidence.execution.sha256,
+                    )?
+                {
+                    opening_history_overlaps.push(overlap);
+                }
+            }
+        }
         let e = run.evidence.transition;
         let closing = run
             .selection
@@ -176,6 +198,7 @@ pub async fn inspect_seeded_risk_sequence<S: Strategy>(
         remaining_sha256s: runs.iter().map(|r| r.remaining.sha256.into()).collect(),
         successor_sha256s: links.iter().map(|l| l.sha256.into()).collect(),
         execution_identities,
+        opening_history_overlaps,
         runs: runs
             .iter()
             .map(|r| r.selected.combined.receipt.projection())

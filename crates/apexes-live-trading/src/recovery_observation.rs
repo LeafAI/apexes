@@ -194,6 +194,10 @@ impl OpeningObservationEvidence {
         Ok(())
     }
 
+    pub(crate) fn history_receipt(&self) -> &ObservationReceipt {
+        &self.history
+    }
+
     /// Warm-up has a strategy-specific horizon, not a fee lookback.
     pub(crate) fn verify_history(
         &self,
