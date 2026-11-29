@@ -21,7 +21,7 @@ use apexes_backtest::clock::BacktestClock;
 use apexes_backtest::observation_receipt::CapturedObservations;
 use apexes_backtest::periodic_capture::PeriodicCapture;
 use apexes_backtest::unified_loop::{
-    UnifiedLoopConfig, run_unified_event_loop_with_periodic_capture,
+    UnifiedLoopConfig, run_unified_event_loop_with_final_stop_diagnostic,
 };
 use apexes_backtest::{CostModel, PerformanceSummary, ReplaySpeed};
 use apexes_core::registry::Registry;
@@ -230,6 +230,7 @@ pub async fn run_live_trading_with_startup<S: Strategy>(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -253,6 +254,7 @@ pub async fn run_live_trading_with_checkpoint_on_stop<S: Strategy>(
         order_manager,
         exchange_updates,
         stop_signal,
+        None,
         None,
         None,
         None,
@@ -320,6 +322,47 @@ pub async fn run_live_trading_with_periodic_candidates_on_stop<S: Strategy>(
         Some(&mut observations),
         None,
         Some(periodic),
+        None,
+    )
+    .await?;
+    let observations = observations.ok_or_else(|| ApexesError::InvalidBacktestConfig {
+        reason: "no acknowledged completed observation capture".into(),
+    })?;
+    Ok((report, receipt, observations))
+}
+
+/// Controlled-database opt-in diagnostic at the real stop boundary.
+/// Staging refusal is separate from the ordinary terminal result.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_live_trading_with_final_stop_staging<S: Strategy>(
+    config: LiveTradingConfig,
+    registry: &Registry,
+    startup: StrategyStartup<S>,
+    order_manager: OrderManager,
+    exchange_updates: impl Stream<Item = ExchangeUpdate> + Unpin + Send,
+    stop_signal: oneshot::Receiver<()>,
+    periodic: &mut PeriodicCapture,
+    staging: &mut crate::final_stop_staging::FinalStopStaging,
+) -> Result<
+    (
+        LiveTradingReport,
+        apexes_oms::CoherentCheckpointReceipt,
+        CapturedObservations,
+    ),
+    ApexesError,
+> {
+    let mut observations = None;
+    let (report, receipt) = run_checkpoint_on_stop(
+        config,
+        registry,
+        startup,
+        order_manager,
+        exchange_updates,
+        stop_signal,
+        Some(&mut observations),
+        None,
+        Some(periodic),
+        Some(staging),
     )
     .await?;
     let observations = observations.ok_or_else(|| ApexesError::InvalidBacktestConfig {
@@ -436,6 +479,7 @@ async fn run_observation_capture<S: Strategy>(
         Some(&mut observations),
         handoff,
         None,
+        None,
     )
     .await?;
     let observations = observations.ok_or_else(|| ApexesError::InvalidBacktestConfig {
@@ -455,7 +499,16 @@ async fn run_checkpoint_on_stop<S: Strategy>(
     observations: Option<&mut Option<CapturedObservations>>,
     handoff: Option<crate::OpeningRiskHandoff>,
     periodic: Option<&mut PeriodicCapture>,
+    staging: Option<&mut crate::final_stop_staging::FinalStopStaging>,
 ) -> Result<(LiveTradingReport, apexes_oms::CoherentCheckpointReceipt), ApexesError> {
+    if staging
+        .as_ref()
+        .is_some_and(|s| !s.fresh() || periodic.is_none())
+    {
+        return Err(ApexesError::InvalidBacktestConfig {
+            reason: "final stop staging requires fresh output and periodic capture".into(),
+        });
+    }
     if periodic
         .as_ref()
         .is_some_and(|p| !p.attempts().is_empty() || observations.is_none())
@@ -487,6 +540,7 @@ async fn run_checkpoint_on_stop<S: Strategy>(
         Some(request.clone()),
         observations,
         periodic,
+        staging,
     )
     .await;
     if result.is_err()
@@ -519,6 +573,7 @@ async fn run_live_trading_inner<S: Strategy>(
     stop_checkpoint: Option<Arc<StopCheckpoint>>,
     observations: Option<&mut Option<CapturedObservations>>,
     periodic: Option<&mut PeriodicCapture>,
+    staging: Option<&mut crate::final_stop_staging::FinalStopStaging>,
 ) -> Result<LiveTradingReport, ApexesError> {
     if config.reconcile_interval.is_zero() {
         return Err(ApexesError::InvalidBacktestConfig {
@@ -627,6 +682,8 @@ async fn run_live_trading_inner<S: Strategy>(
         });
     }
 
+    let explicit_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_observed = explicit_stop.clone();
     let market_events =
         subscribe_all_venues(registry, &config.instruments, config.kill_switch.clone())
             .await?
@@ -671,7 +728,9 @@ async fn run_live_trading_inner<S: Strategy>(
                 }
             })
             .take_until(Box::pin(async move {
-                let _ = stop_signal.await;
+                if stop_signal.await.is_ok() {
+                    stop_observed.store(true, std::sync::atomic::Ordering::Release);
+                }
             }));
 
     // Once `exchange_updates` ends (returns `None`), chain in a
@@ -734,7 +793,15 @@ async fn run_live_trading_inner<S: Strategy>(
         symbol_rules: config.symbol_rules,
     };
 
-    let report = run_unified_event_loop_with_periodic_capture(
+    let mut diagnostic =
+        staging.map(
+            |output| crate::final_stop_staging::ManagedFinalStopDiagnostic {
+                output,
+                manager: order_manager.clone(),
+                explicit_stop,
+            },
+        );
+    let report = run_unified_event_loop_with_final_stop_diagnostic(
         unified_loop_config,
         market_events,
         clock,
@@ -747,6 +814,9 @@ async fn run_live_trading_inner<S: Strategy>(
         None,
         observations,
         periodic,
+        diagnostic
+            .as_mut()
+            .map(|d| d as &mut dyn apexes_backtest::periodic_capture::FinalStopDiagnostic),
     )
     .await;
     halt_tasks.shutdown().await;

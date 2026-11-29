@@ -14,6 +14,7 @@
 //! (account & fund management), which will supersede it.
 
 pub mod coherent_recovery;
+pub mod final_stop_staging;
 pub mod flatten;
 pub mod halt;
 pub mod order_executor_adapter;
@@ -53,7 +54,8 @@ pub use order_executor_adapter::{
 };
 pub use runner::{
     LiveTradingConfig, LiveTradingReport, run_live_trading,
-    run_live_trading_with_checkpoint_on_stop, run_live_trading_with_observation_capture_on_stop,
+    run_live_trading_with_checkpoint_on_stop, run_live_trading_with_final_stop_staging,
+    run_live_trading_with_observation_capture_on_stop,
     run_live_trading_with_opening_risk_handoff_on_stop,
     run_live_trading_with_periodic_candidates_on_stop,
     run_live_trading_with_risk_boundary_handoffs_on_stop, run_live_trading_with_startup,

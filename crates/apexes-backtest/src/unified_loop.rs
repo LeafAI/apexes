@@ -193,6 +193,7 @@ pub async fn run_unified_event_loop(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -231,6 +232,7 @@ pub async fn run_unified_event_loop_with_observation_capture(
         None,
         observations,
         None,
+        None,
     )
     .await
 }
@@ -268,6 +270,46 @@ pub async fn run_unified_event_loop_with_periodic_capture(
         None,
         observations,
         periodic,
+        None,
+    )
+    .await
+}
+
+/// Explicit diagnostic at the quiesced final stop capture.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_unified_event_loop_with_final_stop_diagnostic(
+    config: UnifiedLoopConfig,
+    market_events: impl Stream<Item = MarketEvent> + Unpin,
+    clock: BacktestClock,
+    executor: Arc<dyn OrderExecutor>,
+    liquidation_policy: Arc<dyn LiquidationPolicy>,
+    supplemental_fills: impl SupplementalFillSource,
+    ems: Arc<dyn Ems>,
+    strategy: impl Strategy,
+    stop_signal: Option<tokio::sync::oneshot::Receiver<()>>,
+    latency_model: Option<LatencyModel>,
+    observations: Option<&mut Option<crate::observation_receipt::CapturedObservations>>,
+    periodic: Option<&mut crate::periodic_capture::PeriodicCapture>,
+    diagnostic: Option<&mut dyn crate::periodic_capture::FinalStopDiagnostic>,
+) -> Result<BacktestReport, ApexesError> {
+    run_unified_event_loop_with_attribution(
+        config,
+        market_events,
+        clock,
+        executor,
+        liquidation_policy,
+        supplemental_fills,
+        ems,
+        strategy,
+        stop_signal,
+        latency_model,
+        None,
+        None,
+        None,
+        None,
+        observations,
+        periodic,
+        diagnostic,
     )
     .await
 }
@@ -290,6 +332,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     mut submission_journal: Option<&mut crate::submission_journal::Journal>,
     observations: Option<&mut Option<crate::observation_receipt::CapturedObservations>>,
     mut periodic: Option<&mut crate::periodic_capture::PeriodicCapture>,
+    diagnostic: Option<&mut dyn crate::periodic_capture::FinalStopDiagnostic>,
 ) -> Result<BacktestReport, ApexesError> {
     let instruments_by_symbol: HashMap<String, Instrument> = config
         .instruments
@@ -393,6 +436,11 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     let checkpoint_predecessor = executor.checkpoint_predecessor();
     let mut checkpoint_cursor = checkpoint_predecessor.as_ref().map(|p| p.cursor);
     let mut checkpoint_invalid = arrivals.is_some() || latency_model.is_some();
+    if diagnostic.is_some() && periodic.is_none() {
+        return Err(ApexesError::InvalidBacktestConfig {
+            reason: "final stop diagnostic requires periodic capture".into(),
+        });
+    }
     if periodic.as_ref().is_some_and(|p| {
         !p.attempts().is_empty()
             || observations.is_none()
@@ -1612,6 +1660,21 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     .map_err(|error| ApexesError::InvalidBacktestConfig {
                         reason: format!("durable observation/risk encoding refused: {error}"),
                     })?;
+            if let (Some(diagnostic), Some(periodic)) = (diagnostic, periodic.as_ref()) {
+                let final_candidate = crate::periodic_capture::inspect_final_candidate(
+                    &previous,
+                    cursor,
+                    correlation.last_intent(),
+                    &envelope,
+                    &bytes,
+                    executor.as_ref(),
+                    periodic_invalid,
+                )
+                .await;
+                diagnostic
+                    .inspect(periodic.attempts(), final_candidate)
+                    .await;
+            }
             executor
                 .publish_completed_checkpoint_with_capture(
                     &previous,
