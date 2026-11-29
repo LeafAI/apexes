@@ -1660,30 +1660,35 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     .map_err(|error| ApexesError::InvalidBacktestConfig {
                         reason: format!("durable observation/risk encoding refused: {error}"),
                     })?;
-            if let (Some(diagnostic), Some(periodic)) = (diagnostic, periodic.as_ref()) {
-                let final_candidate = crate::periodic_capture::inspect_final_candidate(
-                    &previous,
-                    cursor,
-                    correlation.last_intent(),
-                    &envelope,
-                    &bytes,
-                    executor.as_ref(),
-                    periodic_invalid,
-                )
-                .await;
-                diagnostic
-                    .inspect(periodic.attempts(), final_candidate)
+            let published =
+                if let (Some(diagnostic), Some(periodic)) = (diagnostic, periodic.as_ref()) {
+                    let final_candidate = crate::periodic_capture::inspect_final_candidate(
+                        &previous,
+                        cursor,
+                        correlation.last_intent(),
+                        &envelope,
+                        &bytes,
+                        executor.as_ref(),
+                        periodic_invalid,
+                    )
                     .await;
+                    diagnostic
+                        .inspect(periodic.attempts(), final_candidate)
+                        .await?
+                } else {
+                    false
+                };
+            if !published {
+                executor
+                    .publish_completed_checkpoint_with_capture(
+                        &previous,
+                        cursor,
+                        correlation.last_intent(),
+                        &envelope,
+                        &bytes,
+                    )
+                    .await?;
             }
-            executor
-                .publish_completed_checkpoint_with_capture(
-                    &previous,
-                    cursor,
-                    correlation.last_intent(),
-                    &envelope,
-                    &bytes,
-                )
-                .await?;
         } else {
             executor
                 .publish_completed_checkpoint(

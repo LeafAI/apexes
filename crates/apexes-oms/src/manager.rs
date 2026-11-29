@@ -445,6 +445,50 @@ impl OrderManager {
             .await
     }
 
+    /// Explicit stop-only publication. Consume the process-local claim
+    /// before awaiting a write so cancellation cannot enable a retry.
+    pub async fn publish_periodic_batch(
+        &mut self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        members: &[crate::RollbackBatchMember<'_>],
+        batch_sha256: &str,
+    ) -> Result<crate::CoherentCheckpointReceipt, crate::BatchPublicationError> {
+        let prefix = members.last().and_then(|m| {
+            self.completed_periodic_prefix(previous, m.execution.run_scope, m.execution.last_intent)
+                .ok()
+        });
+        // Dropping the future (including cancellation during COMMIT)
+        // is not a successful acknowledgement. Fail the gate on drop.
+        struct AttemptGuard {
+            gate: Option<Arc<KillSwitch>>,
+            acknowledged: bool,
+        }
+        impl Drop for AttemptGuard {
+            fn drop(&mut self) {
+                if !self.acknowledged
+                    && let Some(gate) = &self.gate
+                {
+                    gate.fault("atomic periodic batch publication refused or uncertain");
+                }
+            }
+        }
+        let mut guard = AttemptGuard {
+            gate: self.kill_switch.clone(),
+            acknowledged: false,
+        };
+        self.claimed_checkpoint = None;
+        let result = match prefix {
+            Some(prefix) => {
+                self.store
+                    .publish_periodic_batch(previous, members, batch_sha256, prefix)
+                    .await
+            }
+            None => Err(crate::BatchPublicationError::NotAttempted),
+        };
+        guard.acknowledged = result.is_ok();
+        result
+    }
+
     /// Managed sessions deliver from the journal, not from return values of
     /// reconciliation/cancellation tasks. Legacy adapters use None.
     pub async fn durable_fill_batch(&mut self) -> Option<Vec<Fill>> {

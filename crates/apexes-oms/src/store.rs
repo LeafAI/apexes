@@ -19,7 +19,8 @@ pub use terminal_evidence::TerminalEvidence;
 mod checkpoint_store;
 pub(crate) use checkpoint_store::CompletedPrefix;
 pub use checkpoint_store::{
-    CheckpointStoreError, CoherentCheckpointReceipt, CoherentRecoverySnapshot, RollbackBatchMember,
+    BatchCommitState, BatchPublicationError, CheckpointStoreError, CoherentCheckpointReceipt,
+    CoherentRecoverySnapshot, RollbackBatchMember,
 };
 
 #[path = "fill_reconciliation.rs"]

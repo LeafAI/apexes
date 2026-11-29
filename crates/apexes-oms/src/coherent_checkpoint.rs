@@ -550,6 +550,121 @@ fn terminal_receipt(member: &RollbackBatchMember<'_>) -> CoherentCheckpointRecei
     }
 }
 
+/// A failed attempt never grants permission to retry publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchPublicationError {
+    NotAttempted,
+    RolledBack,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchCommitState {
+    Acknowledged,
+    OriginalUnchanged,
+}
+
+async fn stage_locked_batch(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &str,
+    previous: &CheckpointReceipt,
+    members: &[RollbackBatchMember<'_>],
+    batch_sha256: &str,
+    member_json: &[String],
+    prefix: CompletedPrefix,
+) -> Result<CoherentCheckpointReceipt> {
+    let final_member = members.last().ok_or(CheckpointStoreError::Boundary)?;
+    sqlx::query("SET LOCAL lock_timeout = '250ms'")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut **tx)
+        .await?;
+    require_absent(tx).await?;
+    let claim: Option<(String,String)> = sqlx::query_as(
+                "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE NOWAIT",
+            ).fetch_optional(&mut **tx).await?;
+    let expected = serde_json::to_string(previous).map_err(|_| CheckpointStoreError::Corrupt)?;
+    if claim != Some((owner.to_owned(), expected.clone())) {
+        return Err(CheckpointStoreError::Boundary);
+    }
+    select_head(tx, owner, Some(previous))
+        .await?
+        .ok_or(CheckpointStoreError::Missing)?;
+    let mut receipt = witness(tx, prefix, final_member.checkpoint.clone()).await?;
+    let actual = apexes_strategy::PeriodicExecutionPrefix {
+        owner_sha256: hash_bytes(owner.as_bytes()),
+        rows: periodic_rows(tx, &receipt).await?,
+        run_scope: receipt.run_scope,
+        last_intent: receipt.last_intent,
+        fill_sequence: receipt.fill_sequence,
+        terminal_sequence: receipt.terminal_sequence,
+        order_count: receipt.order_count,
+        fill_count: receipt.fill_count,
+        journal_sha256: receipt.journal_sha256.clone(),
+    };
+    if !actual.valid_rows() || &actual != final_member.execution {
+        return Err(CheckpointStoreError::JournalChanged);
+    }
+    lock_batch(tx).await?;
+    require_absent(tx).await?;
+    let total = members
+        .iter()
+        .map(|m| m.attachment.len() as i64)
+        .sum::<i64>();
+    sqlx::query("INSERT INTO strategy_checkpoint_batch VALUES (TRUE,$1,$2,$3,$4,$5)")
+        .bind(owner)
+        .bind(&expected)
+        .bind(batch_sha256)
+        .bind(members.len() as i32)
+        .bind(total)
+        .execute(&mut **tx)
+        .await?;
+    for (i, (member, json)) in members.iter().zip(member_json).enumerate() {
+        sqlx::query("INSERT INTO strategy_checkpoint_batch_members VALUES ($1,$2,$3,$4)")
+            .bind(i as i32)
+            .bind(batch_sha256)
+            .bind(json)
+            .bind(member.attachment)
+            .execute(&mut **tx)
+            .await?;
+    }
+    receipt.capture_sha256 = Some(hash_bytes(final_member.capture));
+    let head_json = serde_json::to_string(final_member.checkpoint)
+        .map_err(|_| CheckpointStoreError::Corrupt)?;
+    write_head(
+        tx,
+        owner,
+        Some(previous),
+        final_member.checkpoint,
+        &head_json,
+        final_member.envelope,
+    )
+    .await?;
+    let receipt_json =
+        serde_json::to_string(&receipt).map_err(|_| CheckpointStoreError::Corrupt)?;
+    sqlx::query("INSERT INTO strategy_checkpoint_boundary (singleton,owner,receipt,capture) VALUES (TRUE,$1,$2,$3)")
+                .bind(owner).bind(receipt_json).bind(final_member.capture).execute(&mut **tx).await?;
+    // Force deferred checks before readback or possible commit.
+    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+        .execute(&mut **tx)
+        .await?;
+    let (envelope, capture) = verify_boundary(tx, owner, &receipt).await?;
+    if envelope != final_member.envelope || capture.as_deref() != Some(final_member.capture) {
+        return Err(CheckpointStoreError::Corrupt);
+    }
+    verify_batch_rows(tx, owner, previous, members, member_json, batch_sha256).await?;
+    let unchanged: Option<(String, String)> = sqlx::query_as(
+        "SELECT owner,receipt FROM strategy_checkpoint_startup_claim WHERE singleton",
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    if unchanged != Some((owner.to_owned(), expected)) {
+        return Err(CheckpointStoreError::Corrupt);
+    }
+    Ok(receipt)
+}
+
 impl OrderStore {
     pub(crate) async fn publish_coherent_boundary(
         &mut self,
@@ -601,65 +716,56 @@ impl OrderStore {
         prefix: CompletedPrefix,
     ) -> Result<()> {
         let member_json = validate_staging_batch(previous, members, batch_sha256)?;
-        let final_member = members.last().ok_or(CheckpointStoreError::Boundary)?;
         let (owner, connection) = self.checkpoint_connection()?;
         let mut tx = connection.begin().await?;
-        let result = async {
-            sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
-            sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
-            require_absent(&mut tx).await?;
-            let claim: Option<(String,String)> = sqlx::query_as(
-                "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE NOWAIT",
-            ).fetch_optional(&mut *tx).await?;
-            let expected = serde_json::to_string(previous).map_err(|_| CheckpointStoreError::Corrupt)?;
-            if claim != Some((owner.to_owned(),expected.clone())) {
-                return Err(CheckpointStoreError::Boundary);
-            }
-            select_head(&mut tx,owner,Some(previous)).await?.ok_or(CheckpointStoreError::Missing)?;
-            let mut receipt = witness(&mut tx,prefix,final_member.checkpoint.clone()).await?;
-            let actual = apexes_strategy::PeriodicExecutionPrefix {
-                owner_sha256: hash_bytes(owner.as_bytes()),
-                rows: periodic_rows(&mut tx,&receipt).await?,
-                run_scope:receipt.run_scope,last_intent:receipt.last_intent,
-                fill_sequence:receipt.fill_sequence,terminal_sequence:receipt.terminal_sequence,
-                order_count:receipt.order_count,fill_count:receipt.fill_count,journal_sha256:receipt.journal_sha256.clone(),
-            };
-            if !actual.valid_rows() || &actual != final_member.execution {
-                return Err(CheckpointStoreError::JournalChanged);
-            }
-            lock_batch(&mut tx).await?;
-            require_absent(&mut tx).await?;
-            let total = members.iter().map(|m| m.attachment.len() as i64).sum::<i64>();
-            sqlx::query("INSERT INTO strategy_checkpoint_batch VALUES (TRUE,$1,$2,$3,$4,$5)")
-                .bind(owner).bind(&expected).bind(batch_sha256).bind(members.len() as i32).bind(total)
-                .execute(&mut *tx).await?;
-            for (i,(member,json)) in members.iter().zip(&member_json).enumerate() {
-                sqlx::query("INSERT INTO strategy_checkpoint_batch_members VALUES ($1,$2,$3,$4)")
-                    .bind(i as i32).bind(batch_sha256).bind(json).bind(member.attachment).execute(&mut *tx).await?;
-            }
-            receipt.capture_sha256 = Some(hash_bytes(final_member.capture));
-            let head_json = serde_json::to_string(final_member.checkpoint).map_err(|_| CheckpointStoreError::Corrupt)?;
-            write_head(&mut tx,owner,Some(previous),final_member.checkpoint,&head_json,final_member.envelope).await?;
-            let receipt_json = serde_json::to_string(&receipt).map_err(|_| CheckpointStoreError::Corrupt)?;
-            sqlx::query("INSERT INTO strategy_checkpoint_boundary (singleton,owner,receipt,capture) VALUES (TRUE,$1,$2,$3)")
-                .bind(owner).bind(receipt_json).bind(final_member.capture).execute(&mut *tx).await?;
-            // Force deferred checks without ever committing.
-            sqlx::query("SET CONSTRAINTS ALL IMMEDIATE").execute(&mut *tx).await?;
-            let (envelope,capture) = verify_boundary(&mut tx,owner,&receipt).await?;
-            if envelope != final_member.envelope || capture.as_deref() != Some(final_member.capture) {
-                return Err(CheckpointStoreError::Corrupt);
-            }
-            verify_batch_rows(&mut tx,owner,previous,members,&member_json,batch_sha256).await?;
-            let unchanged: Option<(String,String)> = sqlx::query_as("SELECT owner,receipt FROM strategy_checkpoint_startup_claim WHERE singleton")
-                .fetch_optional(&mut *tx).await?;
-            if unchanged != Some((owner.to_owned(),expected)) {
-                return Err(CheckpointStoreError::Corrupt);
-            }
-            Ok(())
-        }.await;
-        // No finish() or commit path. Flush rollback on both outcomes.
+        let result = stage_locked_batch(
+            &mut tx,
+            owner,
+            previous,
+            members,
+            batch_sha256,
+            &member_json,
+            prefix,
+        )
+        .await;
         tx.rollback().await?;
-        result
+        result.map(|_| ())
+    }
+
+    pub(crate) async fn publish_periodic_batch(
+        &mut self,
+        previous: &CheckpointReceipt,
+        members: &[RollbackBatchMember<'_>],
+        batch_sha256: &str,
+        prefix: CompletedPrefix,
+    ) -> std::result::Result<CoherentCheckpointReceipt, BatchPublicationError> {
+        use BatchPublicationError as E;
+        let json =
+            validate_staging_batch(previous, members, batch_sha256).map_err(|_| E::NotAttempted)?;
+        let (owner, connection) = self.checkpoint_connection().map_err(|_| E::NotAttempted)?;
+        let mut tx = connection.begin().await.map_err(|_| E::NotAttempted)?;
+        match stage_locked_batch(
+            &mut tx,
+            owner,
+            previous,
+            members,
+            batch_sha256,
+            &json,
+            prefix,
+        )
+        .await
+        {
+            Ok(receipt) => {
+                // A COMMIT error is conservatively unknown, even if the
+                // server may have rolled back. Never retry this writer.
+                tx.commit().await.map_err(|_| E::Unknown)?;
+                Ok(receipt)
+            }
+            Err(_) => {
+                tx.rollback().await.map_err(|_| E::Unknown)?;
+                Err(E::RolledBack)
+            }
+        }
     }
 
     /// Exact restart-safe inspection, not a startup selection. The
@@ -672,6 +778,22 @@ impl OrderStore {
         batch_sha256: &str,
         expected: &CoherentCheckpointReceipt,
     ) -> Result<()> {
+        match self
+            .resolve_periodic_batch_commit(previous, members, batch_sha256, expected)
+            .await?
+        {
+            BatchCommitState::Acknowledged => Ok(()),
+            BatchCommitState::OriginalUnchanged => Err(CheckpointStoreError::Missing),
+        }
+    }
+
+    pub async fn resolve_periodic_batch_commit(
+        &mut self,
+        previous: &CheckpointReceipt,
+        members: &[RollbackBatchMember<'_>],
+        batch_sha256: &str,
+        expected: &CoherentCheckpointReceipt,
+    ) -> Result<BatchCommitState> {
         let member_json = validate_staging_batch(previous, members, batch_sha256)?;
         let final_member = members.last().ok_or(CheckpointStoreError::Boundary)?;
         if terminal_receipt(final_member) != *expected {
@@ -689,12 +811,32 @@ impl OrderStore {
                 .fetch_optional(&mut *tx).await?;
             let original = serde_json::to_string(previous).map_err(|_| CheckpointStoreError::Corrupt)?;
             if claim != Some((owner.to_owned(),original)) {return Err(CheckpointStoreError::Conflict);}
+            // Absence is a positive, locked assertion, never inferred
+            // from failed acknowledged inspection. The original head and
+            // exact final journal must still match the selected attempt.
+            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM strategy_checkpoint_boundary)")
+                .fetch_one(&mut *tx).await?;
+            if !exists {
+                select_head(&mut tx,owner,Some(previous)).await?.ok_or(CheckpointStoreError::Missing)?;
+                let actual = witness(&mut tx,CompletedPrefix {
+                    run_scope:expected.run_scope,last_intent:expected.last_intent,
+                    fill_sequence:expected.fill_sequence,terminal_sequence:expected.terminal_sequence,
+                }, expected.checkpoint.clone()).await?;
+                if actual.journal_sha256 != expected.journal_sha256
+                    || periodic_rows(&mut tx,&actual).await? != final_member.execution.rows {
+                    return Err(CheckpointStoreError::JournalChanged);
+                }
+                lock_batch(&mut tx).await?;
+                require_absent(&mut tx).await?;
+                return Ok(BatchCommitState::OriginalUnchanged);
+            }
             let (envelope,capture) = verify_boundary(&mut tx,owner,expected).await?;
             if envelope != final_member.envelope || capture.as_deref() != Some(final_member.capture)
                 || periodic_rows(&mut tx,expected).await? != final_member.execution.rows
             { return Err(CheckpointStoreError::JournalChanged); }
             lock_batch(&mut tx).await?;
-            verify_batch_rows(&mut tx,owner,previous,members,&member_json,batch_sha256).await
+            verify_batch_rows(&mut tx,owner,previous,members,&member_json,batch_sha256).await?;
+            Ok(BatchCommitState::Acknowledged)
         }.await;
         tx.rollback().await?;
         result

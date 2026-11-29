@@ -2053,17 +2053,23 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
     use apexes_backtest::observation_receipt::CapturedObservations;
     use apexes_backtest::periodic_capture::{PeriodicCapture, PeriodicRefusal};
     use apexes_live_trading::final_stop_staging::{FinalStopRefusal, FinalStopStaging};
-    for (fail_commit, collision, terminal_only) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (true, false, true),
+    for (fail_commit, collision, terminal_only, atomic, disconnect) in [
+        (false, false, false, false, false),
+        (false, false, false, true, false),
+        (true, false, false, true, false),
+        (true, false, false, true, true),
+        (false, true, false, true, false),
+        (true, false, false, false, false),
+        (false, true, false, false, false),
+        (true, false, true, false, false),
     ] {
         let fixture = Fixture::new().await;
         let selection = fixture.seed().await;
         let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
         if fail_commit {
-            let function = if terminal_only {
+            let function = if disconnect {
+                "CREATE FUNCTION refuse_periodic_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NEW; END; $$"
+            } else if terminal_only {
                 "CREATE FUNCTION refuse_periodic_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NOT EXISTS(SELECT 1 FROM strategy_checkpoint_batch) THEN RAISE EXCEPTION 'injected periodic commit failure'; END IF; RETURN NEW; END; $$"
             } else {
                 "CREATE FUNCTION refuse_periodic_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected periodic commit failure'; END; $$"
@@ -2210,7 +2216,12 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
         if collision {
             std::fs::write(staging_dir.join("periodic-12.receipt"), b"untouched").unwrap();
         }
-        let mut staging = FinalStopStaging::new(staging_dir.clone());
+        let selection_path = staging_dir.join("selected-intent.sha256");
+        let mut staging = if atomic {
+            FinalStopStaging::new_atomic_publication(staging_dir.clone(), selection_path.clone())
+        } else {
+            FinalStopStaging::new(staging_dir.clone())
+        };
         let mut periodic = PeriodicCapture::new(1, 4).unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(25),
@@ -2601,7 +2612,16 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
             };
             let proposed =
                 apexes_live_trading::periodic_batch::inspect_periodic_batch(&[a], b).unwrap();
-            if fail_commit && !terminal_only {
+            if atomic && fail_commit {
+                assert_eq!(
+                    staging.outcome(),
+                    Some(&Err(FinalStopRefusal::Publication(if disconnect {
+                        apexes_oms::BatchPublicationError::Unknown
+                    } else {
+                        apexes_oms::BatchPublicationError::RolledBack
+                    })))
+                );
+            } else if fail_commit && !terminal_only {
                 assert!(matches!(
                     staging.outcome(),
                     Some(Err(FinalStopRefusal::Batch(_)))
@@ -2619,14 +2639,25 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
             "SELECT count(*) FROM strategy_checkpoint_batch_members",
         ] {
             let count: i64 = sqlx::query_scalar(query).fetch_one(&pool).await.unwrap();
-            assert_eq!(count, 0);
+            let expected_count = if atomic && !fail_commit && !collision {
+                if query.contains("members") { 2 } else { 1 }
+            } else {
+                0
+            };
+            assert_eq!(count, expected_count);
         }
         pool.close().await;
         assert_eq!(fixture.claim_count().await, 1);
-        if fail_commit {
-            assert!(
-                matches!(result, Err(ApexesError::InvalidBacktestConfig { ref reason }) if reason.contains("checkpoint database operation failed"))
-            );
+        if fail_commit || (atomic && collision) {
+            if atomic {
+                assert!(
+                    matches!(result, Err(ApexesError::InvalidBacktestConfig { ref reason }) if reason.contains("atomic periodic batch publication refused"))
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(ApexesError::InvalidBacktestConfig { ref reason }) if reason.contains("checkpoint database operation failed"))
+                );
+            }
             assert!(health.is_engaged());
             assert_old_head(&fixture, &selection).await;
         } else {
@@ -2678,7 +2709,7 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
                 .unwrap();
             assert_eq!(retained, later.envelope);
             drop(store);
-            if !collision {
+            if !collision && !atomic {
                 let proposal = staging.outcome().unwrap().as_ref().unwrap();
                 super::persistent_batch_fixture::exercise(
                     &fixture,
@@ -2688,6 +2719,108 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
                 )
                 .await;
             }
+        }
+        if atomic && !collision {
+            use apexes_live_trading::final_stop_staging::BatchPublicationIntent;
+            let intent_digest = std::fs::read_to_string(&selection_path).unwrap();
+            assert_eq!(Some(intent_digest.as_str()), staging.intent_sha256());
+            let intent = BatchPublicationIntent::read(
+                &staging_dir.join("batch-intent.json"),
+                &intent_digest,
+            )
+            .unwrap();
+            assert_eq!(Some(&intent), staging.attempt());
+            assert!(
+                BatchPublicationIntent::read(
+                    &staging_dir.join("batch-intent.json"),
+                    &"0".repeat(64)
+                )
+                .is_err()
+            );
+            let retained = staging.retained();
+            let receipts = retained
+                .iter()
+                .map(|r| {
+                    apexes_live_trading::periodic_candidate_receipt::PeriodicCandidateReceipt::read(
+                        &r.path, &r.sha256,
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let selected = receipts
+                .iter()
+                .zip(&intent.candidate_sha256)
+                .map(|(r, d)| PeriodicCandidateReceiptSelection {
+                    receipt: r,
+                    sha256: d,
+                })
+                .collect::<Vec<_>>();
+            let (last, earlier) = selected.split_last().unwrap();
+            let mut store = fixture.store().await;
+            let state = if fail_commit {
+                apexes_oms::BatchCommitState::OriginalUnchanged
+            } else {
+                apexes_oms::BatchCommitState::Acknowledged
+            };
+            for _ in 0..2 {
+                assert_eq!(
+                    apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                        &mut store,
+                        earlier,
+                        *last,
+                        &intent.batch_sha256,
+                        &intent.terminal
+                    )
+                    .await
+                    .unwrap(),
+                    state
+                );
+            }
+            assert!(
+                apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                    &mut store,
+                    earlier,
+                    *last,
+                    &"0".repeat(64),
+                    &intent.terminal
+                )
+                .await
+                .is_err()
+            );
+            // A conflict is neither a confirmed commit nor a confirmed
+            // unchanged predecessor. In particular, a partial batch
+            // cannot be interpreted as rollback.
+            let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+            if fail_commit {
+                sqlx::query("INSERT INTO strategy_checkpoint_batch VALUES(TRUE,$1,$2,$3,2,1)")
+                    .bind(OWNER)
+                    .bind(serde_json::to_string(selection.receipt()).unwrap())
+                    .bind(&intent.batch_sha256)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query("DELETE FROM strategy_checkpoint_batch_members WHERE ordinal=0")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                    &mut store,
+                    earlier,
+                    *last,
+                    &intent.batch_sha256,
+                    &intent.terminal
+                )
+                .await
+                .is_err()
+            );
+            pool.close().await;
+            drop(store);
+        } else if atomic {
+            assert!(staging.attempt().is_none());
+            assert!(!selection_path.exists());
         }
         let reopened_early =
             apexes_live_trading::periodic_candidate_receipt::PeriodicCandidateReceipt::read(

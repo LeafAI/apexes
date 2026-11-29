@@ -253,3 +253,120 @@ pub async fn inspect_acknowledged_periodic_batch(
         .map_err(|_| PeriodicCommitmentError::FreshInspection)?;
     Ok(proposal)
 }
+
+/// Construct the independently selected expected terminal receipt from
+/// exact final candidate bytes, not from a database result.
+pub fn expected_batch_terminal(
+    proposal: &PeriodicBatchProposal,
+) -> apexes_oms::CoherentCheckpointReceipt {
+    let m = &proposal.members()[proposal.members().len() - 1];
+    apexes_oms::CoherentCheckpointReceipt {
+        version: 1,
+        checkpoint: m.checkpoint.clone(),
+        run_scope: proposal.run_scope(),
+        last_intent: m.last_intent,
+        fill_sequence: m.fill_sequence,
+        terminal_sequence: m.terminal_sequence,
+        order_count: m.order_count,
+        fill_count: m.fill_count,
+        journal_sha256: m.journal_sha256.clone(),
+        capture_sha256: Some(m.capture_sha256.clone()),
+    }
+}
+
+pub(crate) async fn publish_periodic_batch(
+    manager: &mut OrderManager,
+    periodic: &[PeriodicCandidateReceiptSelection<'_>],
+    terminal: PeriodicCandidateReceiptSelection<'_>,
+    selected_batch_sha256: &str,
+) -> Result<apexes_oms::CoherentCheckpointReceipt, apexes_oms::BatchPublicationError> {
+    use apexes_oms::BatchPublicationError as E;
+    let proposal = inspect_periodic_batch(periodic, terminal).map_err(|_| E::NotAttempted)?;
+    if proposal.sha256() != selected_batch_sha256 {
+        return Err(E::NotAttempted);
+    }
+    let selected = periodic
+        .iter()
+        .copied()
+        .chain(std::iter::once(terminal))
+        .collect::<Vec<_>>();
+    let attachments = selected
+        .iter()
+        .map(|s| s.receipt.encode().map_err(|_| E::NotAttempted))
+        .collect::<Result<Vec<_>, _>>()?;
+    let members = selected
+        .iter()
+        .zip(&attachments)
+        .zip(proposal.members())
+        .map(|((s, attachment), m)| {
+            let c = s.receipt.candidate();
+            apexes_oms::RollbackBatchMember {
+                checkpoint: &m.checkpoint,
+                execution: &c.execution,
+                envelope: &c.envelope,
+                capture: &c.observation_bytes,
+                attachment,
+                candidate_sha256: s.sha256,
+                attachment_sha256: &m.attachment_sha256,
+            }
+        })
+        .collect::<Vec<_>>();
+    manager
+        .publish_periodic_batch(proposal.predecessor(), &members, selected_batch_sha256)
+        .await
+}
+
+/// Resolve a previously selected attempt without writing or retrying.
+/// Only exact acknowledged state or exact original unchanged state
+/// qualifies; any other observation remains unresolved.
+pub async fn resolve_periodic_batch_commit(
+    store: &mut apexes_oms::OrderStore,
+    periodic: &[PeriodicCandidateReceiptSelection<'_>],
+    terminal: PeriodicCandidateReceiptSelection<'_>,
+    selected_batch_sha256: &str,
+    expected: &apexes_oms::CoherentCheckpointReceipt,
+) -> Result<apexes_oms::BatchCommitState, PeriodicBatchError> {
+    let proposal = inspect_periodic_batch(periodic, terminal)?;
+    if proposal.sha256() != selected_batch_sha256 {
+        return Err(PeriodicCommitmentError::Digest.into());
+    }
+    let selected = periodic
+        .iter()
+        .copied()
+        .chain(std::iter::once(terminal))
+        .collect::<Vec<_>>();
+    let attachments = selected
+        .iter()
+        .map(|s| {
+            s.receipt
+                .encode()
+                .map_err(|_| PeriodicCommitmentError::Invalid)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let members = selected
+        .iter()
+        .zip(&attachments)
+        .zip(proposal.members())
+        .map(|((s, attachment), m)| {
+            let c = s.receipt.candidate();
+            apexes_oms::RollbackBatchMember {
+                checkpoint: &m.checkpoint,
+                execution: &c.execution,
+                envelope: &c.envelope,
+                capture: &c.observation_bytes,
+                attachment,
+                candidate_sha256: s.sha256,
+                attachment_sha256: &m.attachment_sha256,
+            }
+        })
+        .collect::<Vec<_>>();
+    store
+        .resolve_periodic_batch_commit(
+            proposal.predecessor(),
+            &members,
+            selected_batch_sha256,
+            expected,
+        )
+        .await
+        .map_err(|_| PeriodicCommitmentError::FreshInspection.into())
+}

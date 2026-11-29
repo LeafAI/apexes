@@ -332,7 +332,8 @@ pub async fn run_live_trading_with_periodic_candidates_on_stop<S: Strategy>(
 }
 
 /// Controlled-database opt-in diagnostic at the real stop boundary.
-/// Staging refusal is separate from the ordinary terminal result.
+/// Rollback mode keeps ordinary publication. Explicit atomic mode
+/// replaces it with a single batch attempt and never falls back.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_live_trading_with_final_stop_staging<S: Strategy>(
     config: LiveTradingConfig,
@@ -748,7 +749,7 @@ async fn run_live_trading_inner<S: Strategy>(
 
     let live_executor =
         OrderManagerExecutor::with_submission_gate(Arc::clone(&order_manager), submission_gate)
-            .with_stop_checkpoint(stop_checkpoint);
+            .with_stop_checkpoint(stop_checkpoint.clone());
     tracing::info!(intent_scope = %live_executor.intent_scope(), "live strategy intent correlation scope");
     let executor: Arc<dyn OrderExecutor> = Arc::new(live_executor);
     let liquidation_policy = Arc::new(LiveLiquidationPolicy::new(config.auto_derisk_live));
@@ -799,6 +800,7 @@ async fn run_live_trading_inner<S: Strategy>(
                 output,
                 manager: order_manager.clone(),
                 explicit_stop,
+                request: stop_checkpoint.expect("validated restored stop request"),
             },
         );
     let report = run_unified_event_loop_with_final_stop_diagnostic(

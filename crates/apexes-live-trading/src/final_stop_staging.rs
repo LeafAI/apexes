@@ -1,6 +1,7 @@
 //! Explicit controlled-database diagnostic before ordinary terminal publication.
 use crate::periodic_batch::{
-    PeriodicBatchError, PeriodicBatchProposal, stage_periodic_batch_rollback,
+    PeriodicBatchError, PeriodicBatchProposal, expected_batch_terminal, inspect_periodic_batch,
+    publish_periodic_batch, stage_periodic_batch_rollback,
 };
 use crate::periodic_candidate_receipt::{
     PeriodicCandidateReceipt, PeriodicCandidateReceiptSelection,
@@ -26,6 +27,7 @@ pub enum FinalStopRefusal {
     Persistence,
     Batch(PeriodicBatchError),
     ManagerBusy,
+    Publication(apexes_oms::BatchPublicationError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +45,9 @@ pub struct FinalStopStaging {
     retained: Vec<RetainedStopReceipt>,
     retained_bytes: usize,
     outcome: Option<Result<PeriodicBatchProposal, FinalStopRefusal>>,
+    atomic_selection: Option<PathBuf>,
+    attempt: Option<BatchPublicationIntent>,
+    intent_sha256: Option<String>,
 }
 
 impl FinalStopStaging {
@@ -52,7 +57,24 @@ impl FinalStopStaging {
             retained: vec![],
             retained_bytes: 0,
             outcome: None,
+            atomic_selection: None,
+            attempt: None,
+            intent_sha256: None,
         }
+    }
+    /// Explicit opt-in: a batch refusal aborts the stop without ordinary
+    /// single-boundary fallback. Intended for controlled qualification.
+    pub fn new_atomic_publication(directory: PathBuf, independent_selection_path: PathBuf) -> Self {
+        Self {
+            atomic_selection: Some(independent_selection_path),
+            ..Self::new(directory)
+        }
+    }
+    pub fn attempt(&self) -> Option<&BatchPublicationIntent> {
+        self.attempt.as_ref()
+    }
+    pub fn intent_sha256(&self) -> Option<&str> {
+        self.intent_sha256.as_deref()
     }
     pub fn retained(&self) -> &[RetainedStopReceipt] {
         &self.retained
@@ -61,7 +83,7 @@ impl FinalStopStaging {
         self.outcome.as_ref()
     }
     pub(crate) fn fresh(&self) -> bool {
-        self.retained.is_empty() && self.outcome.is_none()
+        self.retained.is_empty() && self.outcome.is_none() && self.attempt.is_none()
     }
 
     fn persist(
@@ -95,10 +117,41 @@ impl FinalStopStaging {
     }
 }
 
+/// Selection intent is persisted before the write attempt. Its digest
+/// must be retained separately if it is to be used after process loss.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchPublicationIntent {
+    version: u32,
+    pub batch_sha256: String,
+    pub terminal: apexes_oms::CoherentCheckpointReceipt,
+    pub candidate_sha256: Vec<String>,
+}
+
+impl BatchPublicationIntent {
+    pub fn read(path: &Path, selected_sha256: &str) -> Result<Self, crate::StrategyRecoveryError> {
+        use crate::StrategyRecoveryError::InvalidReceipt;
+        use sha2::{Digest, Sha256};
+        let bytes = crate::strategy_recovery::read_bounded_receipt_file(path, 32 * 1024)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != selected_sha256 {
+            return Err(InvalidReceipt);
+        }
+        let value: Self = serde_json::from_slice(&bytes).map_err(|_| InvalidReceipt)?;
+        if value.version != 1
+            || !(2..=17).contains(&value.candidate_sha256.len())
+            || serde_json::to_vec(&value).map_err(|_| InvalidReceipt)? != bytes
+        {
+            return Err(InvalidReceipt);
+        }
+        Ok(value)
+    }
+}
+
 pub(crate) struct ManagedFinalStopDiagnostic<'a> {
     pub output: &'a mut FinalStopStaging,
     pub manager: Arc<tokio::sync::Mutex<OrderManager>>,
     pub explicit_stop: Arc<AtomicBool>,
+    pub request: Arc<crate::order_executor_adapter::StopCheckpoint>,
 }
 
 impl ManagedFinalStopDiagnostic<'_> {
@@ -129,7 +182,7 @@ impl ManagedFinalStopDiagnostic<'_> {
         let final_receipt = self.output.persist(&terminal, "final.receipt")?;
         let selected = receipts
             .iter()
-            .zip(self.output.retained())
+            .zip(&self.output.retained)
             .map(|(r, s)| PeriodicCandidateReceiptSelection {
                 receipt: r,
                 sha256: &s.sha256,
@@ -144,13 +197,61 @@ impl ManagedFinalStopDiagnostic<'_> {
                 .expect("persisted terminal")
                 .sha256,
         };
-        let mut manager = self
-            .manager
-            .try_lock()
-            .map_err(|_| FinalStopRefusal::ManagerBusy)?;
-        stage_periodic_batch_rollback(&mut manager, &selected, final_selected)
-            .await
-            .map_err(FinalStopRefusal::Batch)
+        let proposal =
+            inspect_periodic_batch(&selected, final_selected).map_err(FinalStopRefusal::Batch)?;
+        if let Some(selection_path) = &self.output.atomic_selection {
+            use sha2::{Digest, Sha256};
+            let intent = BatchPublicationIntent {
+                version: 1,
+                batch_sha256: proposal.sha256().to_owned(),
+                terminal: expected_batch_terminal(&proposal),
+                candidate_sha256: self
+                    .output
+                    .retained
+                    .iter()
+                    .map(|r| r.sha256.clone())
+                    .collect(),
+            };
+            let bytes = serde_json::to_vec(&intent).map_err(|_| FinalStopRefusal::Persistence)?;
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            let path = self.output.directory.join("batch-intent.json");
+            crate::strategy_recovery::write_receipt_file(&path, &bytes)
+                .map_err(|_| FinalStopRefusal::Persistence)?;
+            // Persist the separately selected intent digest before any
+            // database write. Caller controls the independent destination.
+            crate::strategy_recovery::write_receipt_file(selection_path, digest.as_bytes())
+                .map_err(|_| FinalStopRefusal::Persistence)?;
+            self.output.intent_sha256 = Some(digest.clone());
+            self.output.attempt = Some(
+                BatchPublicationIntent::read(&path, &digest)
+                    .map_err(|_| FinalStopRefusal::Persistence)?,
+            );
+            let mut manager = self
+                .manager
+                .try_lock()
+                .map_err(|_| FinalStopRefusal::ManagerBusy)?;
+            let receipt =
+                publish_periodic_batch(&mut manager, &selected, final_selected, proposal.sha256())
+                    .await
+                    .map_err(FinalStopRefusal::Publication)?;
+            if receipt != expected_batch_terminal(&proposal) {
+                return Err(FinalStopRefusal::Publication(
+                    apexes_oms::BatchPublicationError::Unknown,
+                ));
+            }
+            *self.request.published.lock().map_err(|_| {
+                FinalStopRefusal::Publication(apexes_oms::BatchPublicationError::Unknown)
+            })? = Some(receipt);
+            Ok(proposal)
+        } else {
+            let mut manager = self
+                .manager
+                .try_lock()
+                .map_err(|_| FinalStopRefusal::ManagerBusy)?;
+            stage_periodic_batch_rollback(&mut manager, &selected, final_selected)
+                .await
+                .map_err(FinalStopRefusal::Batch)
+        }
     }
 }
 
@@ -160,7 +261,19 @@ impl FinalStopDiagnostic for ManagedFinalStopDiagnostic<'_> {
         &mut self,
         attempts: &[PeriodicAttempt],
         final_candidate: Result<PeriodicCandidate, PeriodicRefusal>,
-    ) {
-        self.output.outcome = Some(self.stage(attempts, final_candidate).await);
+    ) -> Result<bool, apexes_core::ApexesError> {
+        let result = self.stage(attempts, final_candidate).await;
+        let refusal = result.as_ref().err().map(|e| format!("{e:?}"));
+        self.output.outcome = Some(result);
+        if self.output.atomic_selection.is_some() {
+            if let Some(reason) = refusal {
+                return Err(apexes_core::ApexesError::InvalidBacktestConfig {
+                    reason: format!("atomic periodic batch publication refused: {reason}"),
+                });
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 }
