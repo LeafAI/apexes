@@ -259,3 +259,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Durable seeded market-risk witness](2026-11-29-apexes-sealed-market-risk-design.md) seals the independently qualified historical registered and local market snapshots with the selected execution and risk handoff digests. Reading establishes integrity only; fresh full qualification remains mandatory before comparison.
 
 [Seeded circuit-risk projection](2026-11-29-apexes-seeded-circuit-risk-design.md) independently reconstructs retained fill callback prefixes, preserving actual unpriced-balance floor semantics and isolating hypothetical marked-equity floor progression. No callback wall-clock valuation or runnable risk state is claimed.
+
+[Durable seeded circuit-risk witness](2026-11-29-apexes-sealed-circuit-risk-design.md) seals exact callback fill prefixes, retained positions/balances, logical marked equity and actual unpriced balance inputs, and separately qualified closing circuit slots. Reopening is integrity checking, not restoration authority.

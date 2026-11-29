@@ -5509,6 +5509,179 @@ async fn run_execution_progression(
             .await
             .is_err()
         );
+        {
+            let receipt = Box::pin(selection.inspect_seeded_circuit_risk_receipt(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                risk_evidence(),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(receipt.projection(), &circuit);
+            assert_eq!(receipt.fill_prefixes(), witness.fill_prefixes());
+            let path = dir.join("seeded-circuit-risk.json");
+            receipt.write_new(&path).unwrap();
+            assert!(receipt.write_new(&path).is_err());
+            assert!(live::SeededCircuitRiskReceipt::read(&path, &"0".repeat(64)).is_err());
+            let reopened = live::SeededCircuitRiskReceipt::read(&path, receipt.sha256()).unwrap();
+            assert_eq!(reopened, receipt);
+            let selected = live::SeededCircuitRiskReceiptSelection {
+                receipt: &reopened,
+                sha256: receipt.sha256(),
+            };
+            Box::pin(selection.requalify_seeded_circuit_risk_receipt(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                risk_evidence(),
+                selected,
+            ))
+            .await
+            .unwrap();
+            assert!(
+                Box::pin(selection.requalify_seeded_circuit_risk_receipt(
+                    &mut store,
+                    &fixture.url,
+                    (Probe::new(0), Probe::new(0)),
+                    risk_evidence(),
+                    live::SeededCircuitRiskReceiptSelection {
+                        sha256: &"0".repeat(64),
+                        ..selected
+                    },
+                ))
+                .await
+                .is_err()
+            );
+            let bytes = std::fs::read_to_string(&path).unwrap();
+            let body = bytes
+                .strip_prefix("{\"body\":")
+                .unwrap()
+                .rsplit_once(",\"sha256\":")
+                .unwrap()
+                .0;
+            let reseal = |body: &str, name: &str| {
+                use sha2::{Digest, Sha256};
+                let mut hash = Sha256::new();
+                hash.update(b"apexes-seeded-circuit-risk-receipt-v1:");
+                hash.update(body.as_bytes());
+                let digest = format!("{:x}", hash.finalize());
+                let path = dir.join(format!("{name}.json"));
+                std::fs::write(
+                    &path,
+                    format!("{{\"body\":{body},\"sha256\":\"{digest}\"}}"),
+                )
+                .unwrap();
+                (path, digest)
+            };
+            let callbacks = serde_json::to_string(&circuit.callbacks).unwrap();
+            let change_callbacks = |changed: &[live::SeededCircuitCallback]| {
+                let result = body.replace(
+                    &format!("\"callbacks\":{callbacks}"),
+                    &format!("\"callbacks\":{}", serde_json::to_string(changed).unwrap()),
+                );
+                assert_ne!(body, result);
+                result
+            };
+            // Self-consistent, freshly resealed false mark provenance.
+            let mut changed = circuit.callbacks.clone();
+            changed[0].mark_sources[0].1 += chrono::TimeDelta::seconds(1);
+            let (path, digest) = reseal(&change_callbacks(&changed), "circuit-false-provenance");
+            assert!(live::SeededCircuitRiskReceipt::read(&path, receipt.sha256()).is_err());
+            let forged = live::SeededCircuitRiskReceipt::read(&path, &digest).unwrap();
+            assert!(
+                Box::pin(selection.requalify_seeded_circuit_risk_receipt(
+                    &mut store,
+                    &fixture.url,
+                    (Probe::new(0), Probe::new(0)),
+                    risk_evidence(),
+                    live::SeededCircuitRiskReceiptSelection {
+                        receipt: &forged,
+                        sha256: &digest
+                    },
+                ))
+                .await
+                .is_err()
+            );
+            let mut changed = circuit.callbacks.clone();
+            changed[0].seeded_equity += dec!(1);
+            let (path, digest) = reseal(&change_callbacks(&changed), "circuit-wrong-equity");
+            assert!(live::SeededCircuitRiskReceipt::read(&path, &digest).is_err());
+            let mut changed = circuit.callbacks.clone();
+            changed[0].actual_unpriced_balance += dec!(1);
+            let (path, digest) = reseal(&change_callbacks(&changed), "circuit-wrong-floor");
+            assert!(live::SeededCircuitRiskReceipt::read(&path, &digest).is_err());
+            let mut changed = circuit.callbacks.clone();
+            changed[0].quantity += dec!(1);
+            let (path, digest) = reseal(&change_callbacks(&changed), "circuit-wrong-position");
+            assert!(live::SeededCircuitRiskReceipt::read(&path, &digest).is_err());
+            let mut changed = circuit.callbacks.clone();
+            changed[0].retained.applied_fills = 2;
+            let (path, digest) = reseal(&change_callbacks(&changed), "circuit-wrong-prefix");
+            assert!(live::SeededCircuitRiskReceipt::read(&path, &digest).is_err());
+            let mut changed = circuit.callbacks.clone();
+            changed.reverse();
+            let (path, digest) = reseal(&change_callbacks(&changed), "circuit-reversed");
+            assert!(live::SeededCircuitRiskReceipt::read(&path, &digest).is_err());
+            let mut changed = circuit.callbacks.clone();
+            changed.pop();
+            let (path, digest) = reseal(&change_callbacks(&changed), "circuit-missing");
+            assert!(live::SeededCircuitRiskReceipt::read(&path, &digest).is_err());
+            let projected_json = serde_json::to_string(&circuit.projected).unwrap();
+            let mut changed = circuit.projected.clone();
+            changed[0].state.account_tripped = !changed[0].state.account_tripped;
+            let malformed = body.replace(
+                &format!("\"projected\":{projected_json}"),
+                &format!("\"projected\":{}", serde_json::to_string(&changed).unwrap()),
+            );
+            assert_ne!(body, malformed);
+            let (path, digest) = reseal(&malformed, "circuit-alias-conflict");
+            assert!(live::SeededCircuitRiskReceipt::read(&path, &digest).is_err());
+            // An internally consistent alternative closing state is still
+            // not proof of actual replay.
+            changed[1].state.account_tripped = changed[0].state.account_tripped;
+            let forged = body.replace(
+                &format!("\"projected\":{projected_json}"),
+                &format!("\"projected\":{}", serde_json::to_string(&changed).unwrap()),
+            );
+            assert_ne!(body, forged);
+            let (path, digest) = reseal(&forged, "circuit-forged-closing");
+            let forged = live::SeededCircuitRiskReceipt::read(&path, &digest).unwrap();
+            assert!(
+                Box::pin(selection.requalify_seeded_circuit_risk_receipt(
+                    &mut store,
+                    &fixture.url,
+                    (Probe::new(0), Probe::new(0)),
+                    risk_evidence(),
+                    live::SeededCircuitRiskReceiptSelection {
+                        receipt: &forged,
+                        sha256: &digest
+                    },
+                ))
+                .await
+                .is_err()
+            );
+            let path = dir.join("circuit-noncanonical.json");
+            std::fs::write(&path, format!("{bytes}\n")).unwrap();
+            assert!(live::SeededCircuitRiskReceipt::read(&path, receipt.sha256()).is_err());
+            let path = dir.join("circuit-oversized.json");
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_len(16 * 1024 * 1024 + 1)
+                .unwrap();
+            assert!(live::SeededCircuitRiskReceipt::read(&path, receipt.sha256()).is_err());
+            assert_eq!(
+                receipt,
+                Box::pin(selection.inspect_seeded_circuit_risk_receipt(
+                    &mut store,
+                    &fixture.url,
+                    (Probe::new(0), Probe::new(0)),
+                    risk_evidence(),
+                ))
+                .await
+                .unwrap()
+            );
+        }
         let risk = Box::pin(selection.inspect_seeded_market_risk(
             &mut store,
             &fixture.url,

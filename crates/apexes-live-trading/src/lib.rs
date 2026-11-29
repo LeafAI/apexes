@@ -94,6 +94,10 @@ mod recovery_seeded_market_risk_receipt;
 pub use recovery_seeded_market_risk_receipt::{
     SeededMarketRiskReceipt, SeededMarketRiskReceiptSelection,
 };
+mod recovery_seeded_circuit_risk_receipt;
+pub use recovery_seeded_circuit_risk_receipt::{
+    SeededCircuitRiskReceipt, SeededCircuitRiskReceiptSelection,
+};
 mod recovery_seeded_circuit_risk;
 pub use recovery_seeded_circuit_risk::{SeededCircuitCallback, SeededCircuitRiskProjection};
 mod recovery_seeded_market_risk;
