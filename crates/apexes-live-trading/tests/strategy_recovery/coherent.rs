@@ -3119,6 +3119,126 @@ async fn managed_multi_asset_opening_preview_qualifies_but_cold_progression_refu
     assert_eq!(preview.retained_first.dispatched, dec!(1441));
     assert_eq!(preview.retained_first.inputs[0].mark, None);
     assert!(!preview.matches_retained());
+    let seed = live::SeededFirstEquitySelection {
+        receipt: &sealed,
+        receipt_sha256: mark_receipt.sha256(),
+        history: &reopened,
+        records: &records,
+    };
+    let seeded = Box::pin(run.selection.inspect_seeded_first_equity(
+        &mut store,
+        &fixture.url,
+        (Probe::new(0), Probe::new(0)),
+        &inputs,
+        seed,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(seeded.opening_mark_sha256, mark_receipt.sha256());
+    assert_eq!(seeded.transition_sha256, transition.sha256());
+    assert_eq!(
+        seeded.first_cursor,
+        StateCursor {
+            ordinal: checkpoint_cursor.ordinal + 1,
+            observed_at: at,
+        }
+    );
+    assert_eq!(seeded.equity, preview);
+    assert_eq!(
+        seeded.first_marks,
+        vec![
+            live::OpeningMarkSource {
+                asset: "BNB".into(),
+                venue: Venue::Binance,
+                symbol: "BNBUSDT".into(),
+                price: dec!(300),
+                source_at: checkpoint_cursor.observed_at
+            },
+            live::OpeningMarkSource {
+                asset: "BTC".into(),
+                venue: Venue::Binance,
+                symbol: "BTCUSDT".into(),
+                price: dec!(110),
+                source_at: at
+            },
+        ]
+    );
+    let alternate_receipt = prior_selection
+        .inspect_opening_mark_receipt(alternate)
+        .unwrap();
+    for invalid in [
+        live::SeededFirstEquitySelection {
+            receipt_sha256: &"0".repeat(64),
+            ..seed
+        },
+        live::SeededFirstEquitySelection {
+            history: &alternate_history,
+            records: &altered_marks,
+            ..seed
+        },
+        live::SeededFirstEquitySelection {
+            receipt: &alternate_receipt,
+            ..seed
+        },
+        live::SeededFirstEquitySelection {
+            receipt: &alternate_receipt,
+            receipt_sha256: alternate_receipt.sha256(),
+            ..seed
+        },
+        live::SeededFirstEquitySelection {
+            records: &altered_marks,
+            ..seed
+        },
+        live::SeededFirstEquitySelection {
+            history: &missing,
+            records: &missing_records,
+            ..seed
+        },
+        live::SeededFirstEquitySelection {
+            history: &stale,
+            records: &stale_records,
+            ..seed
+        },
+    ] {
+        assert!(
+            Box::pin(run.selection.inspect_seeded_first_equity(
+                &mut store,
+                &fixture.url,
+                (Probe::new(0), Probe::new(0)),
+                &inputs,
+                invalid,
+            ))
+            .await
+            .is_err()
+        );
+    }
+    // A different independently selected valid receipt is a different
+    // counterfactual, not a match for the original selected result.
+    let alternate_seeded = Box::pin(run.selection.inspect_seeded_first_equity(
+        &mut store,
+        &fixture.url,
+        (Probe::new(0), Probe::new(0)),
+        &inputs,
+        live::SeededFirstEquitySelection {
+            receipt: &alternate_receipt,
+            receipt_sha256: alternate_receipt.sha256(),
+            history: &alternate_history,
+            records: &altered_marks,
+        },
+    ))
+    .await
+    .unwrap();
+    assert_eq!(alternate_seeded.equity.first_equity, dec!(1741));
+    assert_eq!(alternate_seeded.transition_sha256, seeded.transition_sha256);
+    assert_ne!(
+        alternate_seeded.opening_mark_sha256,
+        seeded.opening_mark_sha256
+    );
+    assert_eq!(
+        alternate_seeded.equity.retained_first,
+        seeded.equity.retained_first
+    );
+
     for (selected, rows) in [
         (&missing, missing_records.as_slice()),
         (&stale, stale_records.as_slice()),
@@ -3205,6 +3325,23 @@ async fn managed_multi_asset_opening_preview_qualifies_but_cold_progression_refu
     sealed
         .requalify(&prior_selection, mark_evidence, mark_receipt.sha256())
         .unwrap();
+    let reopened_seed = live::OpeningMarkReceipt::read(&mark_path, mark_receipt.sha256()).unwrap();
+    assert_eq!(
+        seeded,
+        Box::pin(run.selection.inspect_seeded_first_equity(
+            &mut store,
+            &fixture.url,
+            (Probe::new(0), Probe::new(0)),
+            &inputs,
+            live::SeededFirstEquitySelection {
+                receipt: &reopened_seed,
+                history: &reopened_again,
+                ..seed
+            },
+        ))
+        .await
+        .unwrap()
+    );
     assert_eq!(fixture.claim_count().await, 1);
     store
         .verify_coherent_boundary(run.selection.receipt())

@@ -87,7 +87,8 @@ mod recovery_ledger_application;
 pub use recovery_ledger_application::OpeningEquityPreview;
 mod recovery_opening_marks;
 pub use recovery_opening_marks::{
-    OpeningMarkEvidenceSelection, OpeningMarkReceipt, OpeningMarkSource,
+    OpeningMarkEvidenceSelection, OpeningMarkReceipt, OpeningMarkSource, SeededFirstEquityPreview,
+    SeededFirstEquitySelection,
 };
 mod recovery_limit_replay;
 

@@ -4,12 +4,14 @@ use crate::{
     CoherentInspectionError, OpeningCollectionReceipt, OpeningObservationEvidence,
     RecoverySelection, StrategyRecoveryError,
     recovery_collection_receipt::digest,
-    recovery_ledger_application::reconstruct_opening_marks,
+    recovery_ledger_application::{
+        OpeningMarkProjection, project_first_equity, reconstruct_opening_marks,
+    },
     strategy_recovery::{digest_valid, read_bounded_receipt_file, write_receipt_file},
 };
 use apexes_backtest::observation_receipt::{CompletedObservation, EquityBalanceInput};
 use apexes_core::{Instrument, Venue};
-use apexes_strategy::checkpoint::CheckpointReceipt;
+use apexes_strategy::checkpoint::{CheckpointReceipt, StateCursor};
 use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -180,6 +182,13 @@ impl RecoverySelection {
         &self,
         evidence: OpeningMarkEvidenceSelection<'_>,
     ) -> Result<OpeningMarkReceipt, CoherentInspectionError> {
+        Ok(self.qualify_opening_mark_projection(evidence)?.0)
+    }
+
+    fn qualify_opening_mark_projection(
+        &self,
+        evidence: OpeningMarkEvidenceSelection<'_>,
+    ) -> Result<(OpeningMarkReceipt, OpeningMarkProjection), CoherentInspectionError> {
         let opening = evidence.opening.select(
             self,
             evidence.instruments,
@@ -193,29 +202,11 @@ impl RecoverySelection {
             (evidence.history, evidence.records),
         )?;
         let (inputs, equity) = projection.inputs_at(opening.inspected_at)?;
-        let marks = projection
-            .mark_sources(&inputs)
-            .into_iter()
-            .map(|(asset, source_at)| {
-                let instrument = evidence
-                    .instruments
-                    .iter()
-                    .find(|i| i.base_currency.as_deref() == Some(asset.as_str()))
-                    .ok_or(crate::LedgerContinuityError::EquityMismatch)?;
-                let price = inputs
-                    .iter()
-                    .find(|r| r.asset == asset)
-                    .and_then(|r| r.mark)
-                    .ok_or(crate::LedgerContinuityError::EquityMismatch)?;
-                Ok(OpeningMarkSource {
-                    asset,
-                    venue: instrument.venue,
-                    symbol: instrument.symbol.clone(),
-                    price,
-                    source_at,
-                })
-            })
-            .collect::<Result<Vec<_>, crate::LedgerContinuityError>>()?;
+        let marks = mark_rows(
+            evidence.instruments,
+            &inputs,
+            projection.mark_sources(&inputs),
+        )?;
         let body = Body {
             version: 1,
             predecessor: self.receipt().clone(),
@@ -235,6 +226,117 @@ impl RecoverySelection {
         let sha256 = digest(DOMAIN, &body)?;
         let receipt = OpeningMarkReceipt { body, sha256 };
         receipt.encode()?;
-        Ok(receipt)
+        Ok((receipt, projection))
+    }
+}
+
+fn mark_rows(
+    instruments: &[Instrument],
+    inputs: &[EquityBalanceInput],
+    sources: Vec<(String, DateTime<Utc>)>,
+) -> Result<Vec<OpeningMarkSource>, crate::LedgerContinuityError> {
+    use crate::LedgerContinuityError as E;
+    sources
+        .into_iter()
+        .map(|(asset, source_at)| {
+            let instrument = instruments
+                .iter()
+                .find(|i| i.base_currency.as_deref() == Some(asset.as_str()))
+                .ok_or(E::EquityMismatch)?;
+            let price = inputs
+                .iter()
+                .find(|r| r.asset == asset)
+                .and_then(|r| r.mark)
+                .ok_or(E::EquityMismatch)?;
+            Ok(OpeningMarkSource {
+                asset,
+                venue: instrument.venue,
+                symbol: instrument.symbol.clone(),
+                price,
+                source_at,
+            })
+        })
+        .collect()
+}
+
+/// The independently selected receipt digest and original pre-start history.
+/// Wallet, allocation and instrument selection come from the actual transition.
+#[derive(Clone, Copy)]
+pub struct SeededFirstEquitySelection<'a> {
+    pub receipt: &'a OpeningMarkReceipt,
+    pub receipt_sha256: &'a str,
+    pub history: &'a OpeningObservationEvidence,
+    pub records: &'a [CompletedObservation],
+}
+
+/// Historical counterfactual first-sample qualification. Not a risk progression
+/// witness or evidence of actual runtime mark consumption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeededFirstEquityPreview {
+    pub opening_mark_sha256: String,
+    pub transition_sha256: String,
+    pub first_cursor: StateCursor,
+    pub first_marks: Vec<OpeningMarkSource>,
+    pub equity: crate::OpeningEquityPreview,
+}
+
+impl crate::CoherentRecoverySelection {
+    /// Independently requalify the actual transition and the selected opening
+    /// mark receipt. Apply the retained first event to the same isolated
+    /// reconstructed projection that matched the receipt, never to live state.
+    pub async fn inspect_seeded_first_equity<S: apexes_strategy::Strategy>(
+        &self,
+        store: &mut apexes_oms::OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::ReceiptTransitionEvidence<'_>,
+        seed: SeededFirstEquitySelection<'_>,
+    ) -> Result<SeededFirstEquityPreview, CoherentInspectionError> {
+        use crate::LedgerContinuityError as E;
+        let (transition, opening, _) = self
+            .qualify_receipt_bound_transition(store, ems_postgres_url, strategies, evidence)
+            .await?;
+        seed.receipt.encode()?;
+        if seed.receipt.sha256() != seed.receipt_sha256 {
+            return Err(StrategyRecoveryError::InvalidReceipt.into());
+        }
+        let (qualified, projection) =
+            self.predecessor
+                .qualify_opening_mark_projection(OpeningMarkEvidenceSelection {
+                    opening: evidence.collections.opening,
+                    opening_sha256: evidence.collections.opening_sha256,
+                    tracked_balances: evidence.collections.tracked_balances,
+                    instruments: evidence.instruments,
+                    history: seed.history,
+                    records: seed.records,
+                })?;
+        if qualified != *seed.receipt {
+            return Err(StrategyRecoveryError::InvalidReceipt.into());
+        }
+        let capture = self
+            .inspect_durable_capture(store, ems_postgres_url)
+            .await?;
+        let first = capture.records.first().ok_or(E::EquityMismatch)?;
+        let sample = capture
+            .equity_observations
+            .as_deref()
+            .and_then(|s| s.first())
+            .ok_or(E::EquityMismatch)?;
+        if first.cursor.observed_at <= qualified.collected_at() {
+            return Err(E::EquityMismatch.into());
+        }
+        let equity = project_first_equity(projection, &opening.opening, first, sample)?;
+        let first_marks = mark_rows(
+            evidence.instruments,
+            &equity.first_inputs,
+            equity.first_mark_sources.clone(),
+        )?;
+        Ok(SeededFirstEquityPreview {
+            opening_mark_sha256: qualified.sha256().into(),
+            transition_sha256: transition.sha256().into(),
+            first_cursor: first.cursor,
+            first_marks,
+            equity,
+        })
     }
 }
