@@ -473,3 +473,5 @@ async fn runner_refuses_durable_parent_history_without_orders_or_fills() {
 mod coherent;
 
 mod periodic_batch_model;
+
+mod persistent_batch_fixture;

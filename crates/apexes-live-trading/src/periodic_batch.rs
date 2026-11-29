@@ -197,3 +197,59 @@ pub async fn stage_periodic_batch_rollback(
         .map_err(|_| PeriodicCommitmentError::FreshInspection)?;
     Ok(proposal)
 }
+
+/// Reopen and compare the exact independently selected acknowledged batch.
+/// This is inspection only; the caller must retain the expected manifest
+/// and terminal receipt independently. No startup or fallback authority.
+pub async fn inspect_acknowledged_periodic_batch(
+    store: &mut apexes_oms::OrderStore,
+    periodic: &[PeriodicCandidateReceiptSelection<'_>],
+    terminal: PeriodicCandidateReceiptSelection<'_>,
+    selected_batch_sha256: &str,
+    expected: &apexes_oms::CoherentCheckpointReceipt,
+) -> Result<PeriodicBatchProposal, PeriodicBatchError> {
+    let proposal = inspect_periodic_batch(periodic, terminal)?;
+    if proposal.sha256() != selected_batch_sha256 {
+        return Err(PeriodicCommitmentError::Digest.into());
+    }
+    let selected = periodic
+        .iter()
+        .copied()
+        .chain(std::iter::once(terminal))
+        .collect::<Vec<_>>();
+    let attachments = selected
+        .iter()
+        .map(|s| {
+            s.receipt
+                .encode()
+                .map_err(|_| PeriodicCommitmentError::Invalid)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let members = selected
+        .iter()
+        .zip(&attachments)
+        .zip(proposal.members())
+        .map(|((s, attachment), m)| {
+            let c = s.receipt.candidate();
+            apexes_oms::RollbackBatchMember {
+                checkpoint: &m.checkpoint,
+                execution: &c.execution,
+                envelope: &c.envelope,
+                capture: &c.observation_bytes,
+                attachment,
+                candidate_sha256: s.sha256,
+                attachment_sha256: &m.attachment_sha256,
+            }
+        })
+        .collect::<Vec<_>>();
+    store
+        .inspect_acknowledged_periodic_batch(
+            proposal.predecessor(),
+            &members,
+            selected_batch_sha256,
+            expected,
+        )
+        .await
+        .map_err(|_| PeriodicCommitmentError::FreshInspection)?;
+    Ok(proposal)
+}
