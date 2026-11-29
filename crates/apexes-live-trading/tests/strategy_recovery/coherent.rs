@@ -3243,6 +3243,23 @@ async fn managed_multi_asset_opening_preview_qualifies_but_cold_progression_refu
             },
         ]
     );
+    let execution_on_no_order = Box::pin(run.selection.inspect_seeded_execution_equity(
+        &mut store,
+        &fixture.url,
+        (Probe::new(0), Probe::new(0)),
+        &inputs,
+        seed,
+    ))
+    .await;
+    assert!(
+        matches!(
+            execution_on_no_order,
+            Err(live::CoherentInspectionError::Ledger(
+                live::LedgerContinuityError::Execution
+            ))
+        ),
+        "{execution_on_no_order:?}"
+    );
     let seeded_history = Box::pin(run.selection.inspect_seeded_equity_history(
         &mut store,
         &fixture.url,

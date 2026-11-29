@@ -1327,6 +1327,115 @@ mod tests {
             projected[2].first_inputs,
             projected[2].retained_first.inputs
         );
+        // Replay an independently applied quote-fee buy followed by a
+        // native-fee partial sale, preserving the pre-start BNB mark.
+        use crate::recovery_ledger_application::project_executed_equity;
+        use apexes_backtest::observation_receipt::FillObservationPrefix;
+        let (_, _, _, _, _, mut executed_fills) = fixture();
+        executed_fills.truncate(2);
+        executed_fills[0].fee = dec!(0.10);
+        executed_fills[0].fee_currency = Some("USDT".into());
+        executed_fills[1].quantity = dec!(0.5);
+        executed_fills[1].price = dec!(110);
+        executed_fills[1].fee = dec!(0.0005);
+        executed_fills[1].fee_currency = Some("BTC".into());
+        let mut executed = candidate(
+            record(5, 3, "BTCUSDT", dec!(120)),
+            record(6, 4, "BNBUSDT", dec!(310)),
+        );
+        let mut executed_ledger = PortfolioLedger::new(
+            instruments
+                .iter()
+                .map(|i| (i.symbol.clone(), i.clone()))
+                .collect(),
+            allocation.balances.iter().cloned().collect(),
+        );
+        let samples = executed.equity_observations.as_mut().unwrap();
+        for (i, sample) in samples.iter_mut().enumerate().skip(1) {
+            executed_ledger.apply_fill(&executed_fills[i - 1]).unwrap();
+            sample.applied_fills = i;
+            for input in &mut sample.inputs {
+                input.balance = executed_ledger.balances()[&input.asset];
+            }
+            sample.valuation = Some(
+                sample
+                    .inputs
+                    .iter()
+                    .map(|r| r.balance * r.mark.unwrap_or(dec!(1)))
+                    .sum(),
+            );
+            sample.dispatched = sample.valuation.unwrap();
+        }
+        executed.ledger = Some(executed_ledger.inspect_evidence().unwrap());
+        executed.fill_observation_prefixes = Some(vec![
+            FillObservationPrefix {
+                fill_id: executed_fills[0].id,
+                observations: 1,
+            },
+            FillObservationPrefix {
+                fill_id: executed_fills[1].id,
+                observations: 2,
+            },
+        ]);
+        assert!(executed.encode_durable().is_ok());
+        compare_applied_ledger(
+            &executed,
+            &instruments,
+            &opening,
+            &allocation,
+            &executed_fills,
+        )
+        .unwrap();
+        let run_execution = |candidate: &CapturedObservations, fills: &[Fill], counts| {
+            let projection = reconstruct_opening_marks(
+                &instruments,
+                &opening,
+                &allocation,
+                (&selected, &records),
+            )
+            .unwrap();
+            project_executed_equity(
+                projection,
+                opening.wallet.window.finished_at,
+                candidate,
+                fills,
+                counts,
+            )
+        };
+        let replay = run_execution(&executed, &executed_fills, (2, 2)).unwrap();
+        assert_eq!(replay[0].first_equity, dec!(1740));
+        assert_eq!(replay[1].first_equity, dec!(1799.90));
+        assert_eq!(replay[2].first_equity, dec!(1804.84));
+        assert_eq!(replay[1].first_inputs[1].balance, dec!(5));
+        assert_eq!(replay[1].first_inputs[2].balance, dec!(899.90));
+        assert_eq!(replay[2].first_inputs[1].balance, dec!(4.4995));
+        assert_eq!(replay[2].first_inputs[2].balance, dec!(954.90));
+        assert_eq!(
+            replay[1].first_mark_sources,
+            vec![("BNB".into(), at(0)), ("BTC".into(), at(3))]
+        );
+        assert_eq!(
+            replay[2].first_mark_sources,
+            vec![("BNB".into(), at(4)), ("BTC".into(), at(3))]
+        );
+        assert_eq!(replay[1].retained_first.valuation, Some(dec!(1500.90)));
+        assert_eq!(replay[2].retained_first.valuation, Some(dec!(1804.84)));
+        let mut shuffled = executed_fills.clone();
+        shuffled.reverse();
+        assert_eq!(replay, run_execution(&executed, &shuffled, (2, 2)).unwrap());
+        let mut invalid = executed.clone();
+        invalid.equity_observations.as_mut().unwrap()[1].inputs[1].balance += dec!(1);
+        assert!(run_execution(&invalid, &executed_fills, (2, 2)).is_err());
+        invalid = executed.clone();
+        invalid.fill_observation_prefixes.as_mut().unwrap()[1].fill_id = executed_fills[0].id;
+        assert!(run_execution(&invalid, &executed_fills, (2, 2)).is_err());
+        invalid = executed.clone();
+        invalid.fill_observation_prefixes = None;
+        assert!(run_execution(&invalid, &executed_fills, (2, 2)).is_err());
+        assert!(run_execution(&executed, &executed_fills, (2, 1)).is_err());
+        let mut external = executed_fills.clone();
+        external[0].fee_currency = Some("BNB".into());
+        assert!(run_execution(&executed, &external, (2, 2)).is_err());
         // A later update to another asset cannot rescue a stale BNB mark.
         let expired = candidate(
             record(5, 300, "BTCUSDT", dec!(120)),

@@ -5,8 +5,8 @@ use crate::{
     RecoverySelection, StrategyRecoveryError,
     recovery_collection_receipt::digest,
     recovery_ledger_application::{
-        OpeningMarkProjection, project_first_equity, project_no_order_equity,
-        reconstruct_opening_marks,
+        OpeningMarkProjection, project_executed_equity, project_first_equity,
+        project_no_order_equity, reconstruct_opening_marks,
     },
     strategy_recovery::{digest_valid, read_bounded_receipt_file, write_receipt_file},
 };
@@ -350,30 +350,67 @@ impl crate::CoherentRecoverySelection {
             &capture,
             (boundary.order_count, boundary.fill_count),
         )?;
-        let samples = capture
-            .records
-            .iter()
-            .zip(previews)
-            .map(|(record, preview)| {
-                let marks = mark_rows(
-                    evidence.instruments,
-                    &preview.first_inputs,
-                    preview.first_mark_sources,
-                )?;
-                Ok(SeededEquitySample {
-                    cursor: record.cursor,
-                    inputs: preview.first_inputs,
-                    marks,
-                    equity: preview.first_equity,
-                    retained: preview.retained_first,
-                })
-            })
-            .collect::<Result<Vec<_>, crate::LedgerContinuityError>>()?;
-        Ok(SeededEquityHistory {
-            opening_mark_sha256: qualified.sha256().into(),
-            transition_sha256: transition.sha256().into(),
-            samples,
-        })
+        seeded_history_result(
+            evidence.instruments,
+            &qualified,
+            &transition,
+            &capture,
+            previews,
+        )
+    }
+
+    /// Requalify the exact actual transition, then independently reconstruct
+    /// supported Spot execution prefixes with counterfactual opening marks.
+    /// Nonzero third-asset commissions remain outside this narrow contract.
+    pub async fn inspect_seeded_execution_equity<S: apexes_strategy::Strategy>(
+        &self,
+        store: &mut apexes_oms::OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::ReceiptTransitionEvidence<'_>,
+        seed: SeededFirstEquitySelection<'_>,
+    ) -> Result<SeededEquityHistory, CoherentInspectionError> {
+        let (transition, _, _) = self
+            .qualify_receipt_bound_transition(store, ems_postgres_url, strategies, evidence)
+            .await?;
+        let (qualified, projection) = self.qualify_selected_seed(evidence, seed)?;
+        let boundary = self.receipt();
+        let snapshot = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        let fills = snapshot
+            .fills
+            .into_iter()
+            .map(apexes_core::Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        let capture = apexes_backtest::observation_receipt::CapturedObservations::decode_durable(
+            &snapshot
+                .capture
+                .ok_or(crate::ObservationEvidenceError::Encoding)?,
+            self.predecessor.receipt().cursor,
+            boundary.checkpoint.cursor,
+        )
+        .map_err(crate::ObservationEvidenceError::History)?;
+        let previews = project_executed_equity(
+            projection,
+            qualified.collected_at(),
+            &capture,
+            &fills,
+            (boundary.order_count, boundary.fill_count),
+        )?;
+        seeded_history_result(
+            evidence.instruments,
+            &qualified,
+            &transition,
+            &capture,
+            previews,
+        )
     }
 
     /// Independently requalify the actual transition and the selected opening
@@ -418,4 +455,40 @@ impl crate::CoherentRecoverySelection {
             equity,
         })
     }
+}
+
+fn seeded_history_result(
+    instruments: &[Instrument],
+    qualified: &OpeningMarkReceipt,
+    transition: &crate::ReceiptBoundTransitionWitness,
+    capture: &apexes_backtest::observation_receipt::CapturedObservations,
+    previews: Vec<crate::OpeningEquityPreview>,
+) -> Result<SeededEquityHistory, CoherentInspectionError> {
+    if previews.len() != capture.records.len() {
+        return Err(crate::LedgerContinuityError::EquityMismatch.into());
+    }
+    let samples = capture
+        .records
+        .iter()
+        .zip(previews)
+        .map(|(record, preview)| {
+            let marks = mark_rows(
+                instruments,
+                &preview.first_inputs,
+                preview.first_mark_sources,
+            )?;
+            Ok(SeededEquitySample {
+                cursor: record.cursor,
+                inputs: preview.first_inputs,
+                marks,
+                equity: preview.first_equity,
+                retained: preview.retained_first,
+            })
+        })
+        .collect::<Result<Vec<_>, crate::LedgerContinuityError>>()?;
+    Ok(SeededEquityHistory {
+        opening_mark_sha256: qualified.sha256().into(),
+        transition_sha256: transition.sha256().into(),
+        samples,
+    })
 }
