@@ -271,3 +271,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Durable remaining actual risk witness](2026-11-29-apexes-sealed-remaining-risk-design.md) seals the actual acceptance/tick chronology and remaining registered opening/closing snapshots alongside the selected complete aggregate, with independent fresh requalification required after reopening.
 
 [Seeded-risk successor continuity](2026-11-29-apexes-seeded-risk-successor-design.md) independently requalifies two complete seeded-risk witnesses and links only the actual risk handoffs, exact flat inventory and ordered wallet evidence with disjoint executions. Counterfactual projections stay separate. No startup authority follows.
+
+[Durable seeded-risk successor continuity witness](2026-11-29-apexes-sealed-seeded-successor-design.md) retains a compact canonical reference to both independently qualified complete risk witnesses, linked boundaries, actual handoffs and configuration. Fresh qualification with all original selections remains mandatory; no runtime restoration follows.
