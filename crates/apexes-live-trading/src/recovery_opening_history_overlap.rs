@@ -26,7 +26,8 @@ pub struct OpeningHistoryOverlap {
 
 /// Agreement between two supplied opening histories, not equality with
 /// an acknowledged execution capture or independently authenticated data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpeningHistoryAgreement {
     pub earlier_history_sha256: String,
     pub later_history_sha256: String,
