@@ -400,22 +400,60 @@ pub struct CircuitFillInput {
     pub total_balance: rust_decimal::Decimal,
 }
 
+/// Read-only circuit slot with its original role and optional shared alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredCircuitSlot {
+    pub pre_trade: bool,
+    pub index: usize,
+    pub alias: Option<u16>,
+    pub state: crate::CircuitStateSnapshot,
+}
+
 impl RegisteredRiskSnapshot {
-    /// Compare circuit slots only; preserve shared aliases and standalone
-    /// pre-trade slots which never receive fill callbacks.
-    pub fn qualify_circuit_replay(
+    pub fn inspect_circuit_slots(&self) -> Result<Vec<RegisteredCircuitSlot>, E> {
+        self.validate()?;
+        if self.has_unsupported_slots() {
+            return Err(E::Invalid);
+        }
+        let aliases = self.aliases.as_ref().ok_or(E::Invalid)?;
+        let mut rows = Vec::new();
+        for (pre_trade, slots, ids) in [
+            (
+                true,
+                self.pre_trade.as_slice(),
+                aliases.pre_trade.as_slice(),
+            ),
+            (false, self.in_trade.as_slice(), aliases.in_trade.as_slice()),
+        ] {
+            for (index, (slot, alias)) in slots.iter().zip(ids).enumerate() {
+                if let RegisteredRiskState::Circuit(state) = slot {
+                    rows.push(RegisteredCircuitSlot {
+                        pre_trade,
+                        index,
+                        alias: *alias,
+                        state: state.clone(),
+                    });
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Isolated circuit projection with explicitly supplied floor inputs.
+    /// Actual callers supply unpriced balances; hypothetical callers may
+    /// supply marked equity. Neither can mutate a live trip.
+    pub fn project_circuit_replay(
         &self,
-        closing: &Self,
         pristine: &Self,
         fills: &[CircuitFillInput],
-    ) -> Result<(), E> {
+    ) -> Result<Vec<RegisteredCircuitSlot>, E> {
         use rust_decimal::Decimal;
         self.qualify_offline_candidate(pristine)?;
-        closing.qualify_offline_candidate(pristine)?;
         if fills.len() > 8192
             || fills.iter().any(|f| {
                 f.symbol.is_empty()
                     || f.symbol.len() > 128
+                    || f.symbol.chars().any(char::is_control)
                     || f.quantity.abs() > Decimal::from(1_000_000_000_u64)
                     || f.total_balance.abs() > Decimal::from(128_000_000_000_u64)
             })
@@ -423,8 +461,12 @@ impl RegisteredRiskSnapshot {
             return Err(E::Invalid);
         }
         let aliases = self.aliases.as_ref().ok_or(E::Invalid)?;
-        let advance = |state: &crate::CircuitStateSnapshot| {
-            let mut result = state.clone();
+        let mut slots = self.inspect_circuit_slots()?;
+        for slot in &mut slots {
+            if slot.pre_trade && !(slot.alias.is_some() && aliases.in_trade.contains(&slot.alias)) {
+                continue;
+            }
+            let result = &mut slot.state;
             for fill in fills {
                 if let Some(max) = result.limits.max_position_per_symbol {
                     let found = result.tripped_symbols.binary_search(&fill.symbol);
@@ -440,28 +482,22 @@ impl RegisteredRiskSnapshot {
                     result.account_tripped = fill.total_balance < floor;
                 }
             }
-            result
-        };
-        for (a, b) in self.in_trade.iter().zip(&closing.in_trade) {
-            if let RegisteredRiskState::Circuit(a) = a
-                && *b != RegisteredRiskState::Circuit(advance(a))
-            {
-                return Err(E::Mismatch);
-            }
+            result.validate()?;
         }
-        for ((a, b), id) in self
-            .pre_trade
-            .iter()
-            .zip(&closing.pre_trade)
-            .zip(&aliases.pre_trade)
-        {
-            if let RegisteredRiskState::Circuit(a) = a {
-                let active = id.is_some() && aliases.in_trade.contains(id);
-                let expected = if active { advance(a) } else { a.clone() };
-                if *b != RegisteredRiskState::Circuit(expected) {
-                    return Err(E::Mismatch);
-                }
-            }
+        Ok(slots)
+    }
+
+    /// Compare actual circuit slots only; preserve shared aliases and
+    /// standalone pre-trade slots which never receive fill callbacks.
+    pub fn qualify_circuit_replay(
+        &self,
+        closing: &Self,
+        pristine: &Self,
+        fills: &[CircuitFillInput],
+    ) -> Result<(), E> {
+        closing.qualify_offline_candidate(pristine)?;
+        if self.project_circuit_replay(pristine, fills)? != closing.inspect_circuit_slots()? {
+            return Err(E::Mismatch);
         }
         Ok(())
     }
@@ -891,6 +927,41 @@ mod tests {
             matches!(&tripped.pre_trade[1], RegisteredRiskState::Circuit(s) if !s.account_tripped)
         );
         assert_eq!(tripped.pre_trade[0], tripped.in_trade[0]);
+        let actual = pristine
+            .project_circuit_replay(&pristine, std::slice::from_ref(&input))
+            .unwrap();
+        assert_eq!(actual, tripped.inspect_circuit_slots().unwrap());
+        assert_eq!(
+            (actual[0].pre_trade, actual[0].index, actual[0].alias),
+            (true, 0, Some(0))
+        );
+        assert_eq!(actual[1].alias, None);
+        assert_eq!(actual[2].alias, Some(0));
+        let hypothetical = pristine
+            .project_circuit_replay(
+                &pristine,
+                &[CircuitFillInput {
+                    total_balance: dec!(150),
+                    quantity: input.quantity,
+                    ..input.clone()
+                }],
+            )
+            .unwrap();
+        assert!(!hypothetical[0].state.account_tripped);
+        assert_eq!(
+            hypothetical[0].state.tripped_symbols,
+            actual[0].state.tripped_symbols
+        );
+        assert_eq!(hypothetical[0].state, hypothetical[2].state);
+        assert_eq!(hypothetical[1], actual[1]);
+        assert_ne!(hypothetical, actual);
+        assert_eq!(checker.inspect_registered_state().unwrap(), tripped);
+        let mut unsupported = pristine.clone();
+        unsupported.in_trade[0] = RegisteredRiskState::Unsupported;
+        assert!(unsupported.project_circuit_replay(&pristine, &[]).is_err());
+        let mut legacy = pristine.clone();
+        legacy.aliases = None;
+        assert!(legacy.project_circuit_replay(&pristine, &[]).is_err());
         let _ = checker.on_fill(
             &fill,
             &HashMap::new(),

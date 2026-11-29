@@ -257,3 +257,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Seeded loop-local market-risk projection](2026-11-29-apexes-seeded-local-market-risk-design.md) extends the receipt-bound market inspection to the separately configured loop-local monitor, verifying actual callback state independently and keeping registered and local projected/actual snapshots separate.
 
 [Durable seeded market-risk witness](2026-11-29-apexes-sealed-market-risk-design.md) seals the independently qualified historical registered and local market snapshots with the selected execution and risk handoff digests. Reading establishes integrity only; fresh full qualification remains mandatory before comparison.
+
+[Seeded circuit-risk projection](2026-11-29-apexes-seeded-circuit-risk-design.md) independently reconstructs retained fill callback prefixes, preserving actual unpriced-balance floor semantics and isolating hypothetical marked-equity floor progression. No callback wall-clock valuation or runnable risk state is claimed.

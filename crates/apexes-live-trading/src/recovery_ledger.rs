@@ -1403,6 +1403,102 @@ mod tests {
             )
         };
         let replay = run_execution(&executed, &executed_fills, (2, 2)).unwrap();
+        // Independently preserve actual callback rows from the ledger, not
+        // from the counterfactual equity replay.
+        use apexes_backtest::observation_receipt::RiskFillObservation;
+        let mut callback_capture = executed.clone();
+        let mut callback_ledger = PortfolioLedger::new(
+            instruments
+                .iter()
+                .map(|i| (i.symbol.clone(), i.clone()))
+                .collect(),
+            allocation.balances.iter().cloned().collect(),
+        );
+        let callbacks = executed_fills
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                callback_ledger.apply_fill(f).unwrap();
+                let mut positions = callback_ledger
+                    .positions()
+                    .iter()
+                    .map(|(s, p)| (s.clone(), p.quantity))
+                    .collect::<Vec<_>>();
+                let mut balances = callback_ledger
+                    .balances()
+                    .iter()
+                    .map(|(s, v)| (s.clone(), *v))
+                    .collect::<Vec<_>>();
+                positions.sort_by(|a, b| a.0.cmp(&b.0));
+                balances.sort_by(|a, b| a.0.cmp(&b.0));
+                RiskFillObservation {
+                    fill_id: f.id,
+                    observations: i + 1,
+                    applied_fills: i + 1,
+                    positions,
+                    balances,
+                }
+            })
+            .collect::<Vec<_>>();
+        callback_capture.risk_fill_observations = Some(callbacks.clone());
+        assert!(callback_capture.encode_durable().is_ok());
+        let run_callbacks = |candidate: &CapturedObservations| {
+            let projection = reconstruct_opening_marks(
+                &instruments,
+                &opening,
+                &allocation,
+                (&selected, &records),
+            )
+            .unwrap();
+            crate::recovery_ledger_application::project_execution(
+                projection,
+                opening.wallet.window.finished_at,
+                candidate,
+                &executed_fills,
+                (2, 2),
+                true,
+            )
+        };
+        let (sample_replay, callback_replay) = run_callbacks(&callback_capture).unwrap();
+        assert_eq!(sample_replay, replay);
+        assert_eq!(callback_replay.len(), 2);
+        assert_eq!(callback_replay[0].retained, callbacks[0]);
+        assert_eq!(callback_replay[1].retained, callbacks[1]);
+        assert_eq!(callback_replay[0].equity, dec!(1749.90));
+        assert_eq!(callback_replay[1].equity, dec!(1794.84));
+        assert_eq!(
+            callback_replay[0].cursor,
+            callback_capture.records[0].cursor
+        );
+        assert_eq!(
+            callback_replay[1].cursor,
+            callback_capture.records[1].cursor
+        );
+        assert_eq!(
+            callback_replay[0].sources,
+            vec![("BNB".into(), at(0)), ("BTC".into(), at(2))]
+        );
+        assert_eq!(
+            callback_replay[1].sources,
+            vec![("BNB".into(), at(0)), ("BTC".into(), at(3))]
+        );
+        let mut wrong = callback_capture.clone();
+        wrong.risk_fill_observations.as_mut().unwrap()[0].balances[0].1 += dec!(1);
+        assert!(wrong.encode_durable().is_ok());
+        assert!(run_callbacks(&wrong).is_err());
+        let mut wrong = callback_capture.clone();
+        wrong.risk_fill_observations.as_mut().unwrap()[0].positions[0].1 += dec!(1);
+        assert!(wrong.encode_durable().is_ok());
+        assert!(run_callbacks(&wrong).is_err());
+        let mut missing = callback_capture.clone();
+        missing.risk_fill_observations.as_mut().unwrap().pop();
+        assert!(missing.encode_durable().is_ok());
+        assert!(run_callbacks(&missing).is_err());
+        let mut wrong = callback_capture.clone();
+        wrong.risk_fill_observations.as_mut().unwrap().reverse();
+        assert!(run_callbacks(&wrong).is_err());
+        assert!(run_callbacks(&executed).is_err());
+
         assert_eq!(replay[0].first_equity, dec!(1740));
         assert_eq!(replay[1].first_equity, dec!(1799.90));
         assert_eq!(replay[2].first_equity, dec!(1804.84));

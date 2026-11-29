@@ -5,12 +5,34 @@ use super::*;
 /// starts from the same allocation as the independently verified cold run;
 /// historical trade prints must not seed fee conversion or execution state.
 pub(crate) fn project_executed_equity(
-    mut projection: OpeningMarkProjection,
+    projection: OpeningMarkProjection,
     collected_at: DateTime<Utc>,
     capture: &CapturedObservations,
     fills: &[Fill],
     counts: (i64, i64),
 ) -> Result<Vec<OpeningEquityPreview>, crate::CoherentInspectionError> {
+    Ok(project_execution(projection, collected_at, capture, fills, counts, false)?.0)
+}
+
+/// Exact logical fill-prefix valuation, not wall-clock callback valuation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeededCallbackEquity {
+    pub retained: apexes_backtest::observation_receipt::RiskFillObservation,
+    pub cursor: apexes_strategy::checkpoint::StateCursor,
+    pub inputs: Vec<apexes_backtest::observation_receipt::EquityBalanceInput>,
+    pub sources: Vec<(String, DateTime<Utc>)>,
+    pub equity: Decimal,
+}
+
+pub(crate) fn project_execution(
+    mut projection: OpeningMarkProjection,
+    collected_at: DateTime<Utc>,
+    capture: &CapturedObservations,
+    fills: &[Fill],
+    counts: (i64, i64),
+    qualify_callbacks: bool,
+) -> Result<(Vec<OpeningEquityPreview>, Vec<SeededCallbackEquity>), crate::CoherentInspectionError>
+{
     let samples = capture
         .equity_observations
         .as_deref()
@@ -45,6 +67,27 @@ pub(crate) fn project_executed_equity(
     capture
         .qualify_equity_observations(samples)
         .map_err(|_| E::EquityMismatch)?;
+    let callbacks = if qualify_callbacks {
+        let rows = capture
+            .risk_fill_observations
+            .as_deref()
+            .ok_or(E::RiskFillMismatch)?;
+        capture
+            .qualify_risk_fills(rows)
+            .map_err(|_| E::RiskFillMismatch)?;
+        if rows.len() != prefixes.len()
+            || rows
+                .iter()
+                .zip(prefixes)
+                .any(|(c, p)| c.fill_id != p.fill_id || c.observations == 0)
+        {
+            return Err(E::RiskFillMismatch.into());
+        }
+        rows
+    } else {
+        &[]
+    };
+    let mut callback_results = Vec::with_capacity(callbacks.len());
     projection.ledger = PortfolioLedger::new(
         projection.instruments.clone(),
         projection.ledger.balances().clone(),
@@ -84,6 +127,47 @@ pub(crate) fn project_executed_equity(
                 .apply_fill(fill)
                 .map_err(|_| E::ApplicationMismatch)?;
             applied += 1;
+            while let Some(callback) = callbacks.get(callback_results.len())
+                && callback.applied_fills == applied
+            {
+                if callback.observations != consumed {
+                    return Err(E::RiskFillMismatch.into());
+                }
+                let cursor = capture
+                    .records
+                    .get(consumed.checked_sub(1).ok_or(E::RiskFillMismatch)?)
+                    .ok_or(E::RiskFillMismatch)?
+                    .cursor;
+                let mut balances = projection
+                    .ledger
+                    .balances()
+                    .iter()
+                    .map(|(s, v)| (s.clone(), *v))
+                    .collect::<Vec<_>>();
+                let mut positions = projection
+                    .ledger
+                    .positions()
+                    .iter()
+                    .map(|(s, p)| (s.clone(), p.quantity))
+                    .collect::<Vec<_>>();
+                balances.sort_by(|a, b| a.0.cmp(&b.0));
+                positions.sort_by(|a, b| a.0.cmp(&b.0));
+                if balances != callback.balances
+                    || positions != callback.positions
+                    || balances.iter().chain(&positions).any(|(_, v)| !bounded(*v))
+                {
+                    return Err(E::RiskFillMismatch.into());
+                }
+                let (inputs, equity) = projection.inputs_at(cursor.observed_at)?;
+                let sources = projection.mark_sources(&inputs);
+                callback_results.push(SeededCallbackEquity {
+                    retained: callback.clone(),
+                    cursor,
+                    inputs,
+                    sources,
+                    equity,
+                });
+            }
         }
         advance_projection(&mut projection, &capture.records[consumed..through])?;
         consumed = through;
@@ -104,7 +188,10 @@ pub(crate) fn project_executed_equity(
     {
         return Err(E::ApplicationMismatch.into());
     }
-    Ok(previews)
+    if callback_results.len() != callbacks.len() {
+        return Err(E::RiskFillMismatch.into());
+    }
+    Ok((previews, callback_results))
 }
 
 fn advance_projection(
