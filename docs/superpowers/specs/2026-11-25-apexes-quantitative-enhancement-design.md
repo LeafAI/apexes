@@ -295,3 +295,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Durable reference-depth source witness](2026-11-29-apexes-sealed-depth-source-design.md) seals the original selected coverage and exact collector identity mappings and classifications, requiring fresh original evidence without granting provenance or runtime authority.
 
 [Opt-in periodic coherent candidates](2026-11-29-apexes-periodic-candidate-capture-design.md) inspect completed callback boundaries without publishing an authoritative intermediate checkpoint or consuming the existing one-time claim.
+
+[Managed continued periodic execution qualification](2026-11-29-apexes-periodic-execution-design.md) exercises detached executed prefixes and terminal failure isolation with real PostgreSQL; exact whole-row commitments are required to qualify historical prefix extension before multi-boundary publication.

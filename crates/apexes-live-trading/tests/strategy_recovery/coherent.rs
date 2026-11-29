@@ -1898,6 +1898,404 @@ async fn periodic_candidates_are_detached_and_failed_attempts_do_not_change_term
     }
 }
 
+// Independently read the tiny fixture's complete canonical rows. This
+// deliberately does not call the production witness/qualification path.
+async fn periodic_fixture_journal(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    through: i64,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let orders: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+        "SELECT id, to_jsonb(o)::text FROM orders o WHERE intent_ordinal <= $1 ORDER BY id",
+    )
+    .bind(through)
+    .fetch_all(&mut **tx)
+    .await
+    .unwrap();
+    let fills: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+        "SELECT f.id, to_jsonb(f)::text FROM fills f JOIN orders o ON f.order_id=o.id WHERE o.intent_ordinal <= $1 ORDER BY f.id",
+    ).bind(through).fetch_all(&mut **tx).await.unwrap();
+    assert_eq!(orders.len(), through as usize);
+    assert_eq!(fills.len(), through as usize);
+    let mut hash = Sha256::new();
+    hash.update(b"apexes-coherent-journal-v1\0orders\0");
+    hash.update((orders.len() as i64).to_be_bytes());
+    for (id, row) in orders {
+        hash.update(id.as_bytes());
+        hash.update(Sha256::digest(row.as_bytes()));
+    }
+    hash.update(b"\0fills\0");
+    hash.update((fills.len() as i64).to_be_bytes());
+    for (id, row) in fills {
+        hash.update(id.as_bytes());
+        hash.update(Sha256::digest(row.as_bytes()));
+    }
+    format!("{:x}", hash.finalize())
+}
+
+// Drive real fill and terminal callbacks between observations.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
+    use apexes_backtest::observation_receipt::CapturedObservations;
+    use apexes_backtest::periodic_capture::{PeriodicCapture, PeriodicRefusal};
+    for fail_commit in [false, true] {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        if fail_commit {
+            sqlx::query("CREATE FUNCTION refuse_periodic_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected periodic commit failure'; END; $$")
+                .execute(&pool).await.unwrap();
+            sqlx::query("CREATE CONSTRAINT TRIGGER periodic_commit_failure AFTER INSERT ON strategy_checkpoint_boundary DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_periodic_commit()")
+                .execute(&pool).await.unwrap();
+        }
+        let gateway = Arc::new(MockExecutionGateway::new());
+        gateway.set_spot_free_quote(dec!(100000));
+        let (market_tx, market_rx) = futures::channel::mpsc::unbounded();
+        let reg = registry_with(
+            gateway.clone(),
+            Arc::new(ProgressionFeed(std::sync::Mutex::new(Some(market_rx)))),
+        );
+        reg.register::<Arc<apexes_risk::CompositeRiskChecker>, ()>(
+            (),
+            Arc::new(registered_progression_checker(true, 2)),
+        )
+        .unwrap();
+        let (manager, mut config, health) = fixture.manager(&reg).await;
+        config.market_condition_config = Some(progression_market_config(true));
+        config.initial_balances.insert("BTC".into(), dec!(0));
+        let (updates, stream) = futures::channel::mpsc::unbounded();
+        let (terminal_tx, mut terminal_rx) = futures::channel::mpsc::unbounded();
+        let (stop, receiver) = oneshot::channel();
+        let probe = |stop| ProgressionProbe {
+            state: Probe::new(0),
+            roundtrip: true,
+            accumulated: false,
+            interleaved: false,
+            native_sell: false,
+            rounded_open: false,
+            buy_quantity: dec!(1),
+            sell_quantity: dec!(1),
+            submitted: 0,
+            completed: 0,
+            terminal: terminal_tx.clone(),
+            stop,
+        };
+        let startup = StrategyStartup::Restore {
+            active: probe(None),
+            candidate: probe(Some(stop)),
+            selection: Box::new(selection.clone()),
+        };
+        let mut first = sample_events().pop().unwrap();
+        if let MarketEvent::Trade(t) = &mut first {
+            t.timestamp = Utc::now();
+        }
+        market_tx.unbounded_send(first.clone()).unwrap();
+        let original_receipt = serde_json::to_string(selection.receipt()).unwrap();
+        let driver = tokio::spawn(async move {
+            let mut sent = vec![first];
+            let mut ids = vec![];
+            let mut journal_digests = vec![];
+            for ordinal in 1..=2i64 {
+                let (id, exchange_id) = tokio::time::timeout(Duration::from_secs(15), async {
+                    loop {
+                        let row: Option<(uuid::Uuid, String)> = sqlx::query_as(
+                            "SELECT id, exchange_order_id FROM orders WHERE submission_state='Accepted' AND intent_ordinal=$1 AND exchange_order_id IS NOT NULL"
+                        ).bind(ordinal).fetch_optional(&pool).await.unwrap();
+                        if let Some((id, exchange_id)) = row { break (OrderId(id), exchange_id); }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+                // The first candidate has already completed when the
+                // second accepted order exists. The original head and
+                // claim must still be byte-for-byte unchanged.
+                let head: String = sqlx::query_scalar(
+                    "SELECT receipt FROM strategy_checkpoint_head WHERE singleton",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let claim: String = sqlx::query_scalar(
+                    "SELECT receipt FROM strategy_checkpoint_startup_claim WHERE singleton",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let boundaries: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM strategy_checkpoint_boundary")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(head, original_receipt);
+                assert_eq!(claim, original_receipt);
+                assert_eq!(boundaries, 0);
+                let price = if ordinal == 1 { dec!(100) } else { dec!(110) };
+                gateway
+                    .set_spot_sell_inventory("BTC", if ordinal == 1 { dec!(1) } else { dec!(0) });
+                gateway.set_spot_free_quote(if ordinal == 1 {
+                    dec!(99900)
+                } else {
+                    dec!(100010)
+                });
+                gateway.set_fills_for_order(
+                    id,
+                    vec![ExchangeFill {
+                        exchange_trade_id: format!("periodic-execution-{ordinal}"),
+                        price,
+                        quantity: dec!(1),
+                        fee: dec!(0),
+                        fee_currency: None,
+                        filled_at: Utc::now(),
+                    }],
+                );
+                gateway.set_exchange_state(id, OrderStatus::Filled);
+                updates
+                    .unbounded_send(ExchangeUpdate {
+                        client_order_id: id,
+                        exchange_order_id: Some(exchange_id),
+                        status: OrderStatus::Filled,
+                    })
+                    .unwrap();
+                assert_eq!(terminal_rx.next().await, Some(ordinal as u64));
+                let mut journal = pool.begin().await.unwrap();
+                journal_digests.push(periodic_fixture_journal(&mut journal, ordinal).await);
+                journal.rollback().await.unwrap();
+                ids.push(id);
+                let mark = MarketEvent::MarkPrice(apexes_core::MarkPriceUpdate {
+                    symbol: "BTCUSDT".into(),
+                    venue: Venue::Binance,
+                    mark_price: dec!(110),
+                    timestamp: Utc::now(),
+                });
+                market_tx.unbounded_send(mark.clone()).unwrap();
+                sent.push(mark);
+                if ordinal == 1 {
+                    let mut trade = sample_events().pop().unwrap();
+                    if let MarketEvent::Trade(t) = &mut trade {
+                        t.timestamp = Utc::now();
+                        t.price = dec!(110);
+                    }
+                    market_tx.unbounded_send(trade.clone()).unwrap();
+                    sent.push(trade);
+                }
+            }
+            (sent, ids, journal_digests, market_tx)
+        });
+        let mut periodic = PeriodicCapture::new(1, 4).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(25),
+            apexes_live_trading::run_live_trading_with_periodic_candidates_on_stop(
+                config,
+                &reg,
+                startup,
+                manager,
+                stream,
+                receiver,
+                &mut periodic,
+            ),
+        )
+        .await
+        .unwrap();
+        let (sent, ids, journal_digests, _feed) = driver.await.unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(periodic.attempts().len(), 4);
+        let mut successes = vec![];
+        for (i, attempt) in periodic.attempts().iter().enumerate() {
+            assert_eq!(attempt.cursor.ordinal, 11 + i as u64);
+            if i % 2 == 0 {
+                assert!(matches!(
+                    attempt.result,
+                    Err(PeriodicRefusal::ExecutionPrefixUnavailable)
+                ));
+                continue;
+            }
+            let c = attempt.result.as_ref().unwrap();
+            let count = i.div_ceil(2);
+            assert_eq!(&c.predecessor, selection.receipt());
+            assert_eq!(c.cursor, attempt.cursor);
+            assert_eq!(c.execution.last_intent, count as u64);
+            assert_eq!(c.execution.order_count, count as i64);
+            assert_eq!(c.execution.fill_count, count as i64);
+            assert_eq!(c.execution.journal_sha256, journal_digests[count - 1]);
+            let captured = CapturedObservations::decode_durable(
+                &c.observation_bytes,
+                selection.receipt().cursor,
+                c.cursor,
+            )
+            .unwrap();
+            assert_eq!(
+                captured
+                    .records
+                    .iter()
+                    .map(|r| &r.event)
+                    .collect::<Vec<_>>(),
+                sent[..=i].iter().collect::<Vec<_>>()
+            );
+            let prefixes = captured.fill_observation_prefixes.as_ref().unwrap();
+            assert_eq!(prefixes.len(), count);
+            for (index, p) in prefixes.iter().enumerate() {
+                assert_eq!(p.observations, 1 + index * 2);
+            }
+            assert_eq!(
+                c.envelope,
+                capture(
+                    &Probe::new(42 + (i + 1) as u64 + 1110 * count as u64),
+                    identity(),
+                    c.cursor
+                )
+                .unwrap()
+            );
+            successes.push((c, captured));
+        }
+        let (earlier, early) = &successes[0];
+        let (later, late) = &successes[1];
+        assert_eq!(earlier.execution.run_scope, later.execution.run_scope);
+        assert!(earlier.execution.fill_sequence < later.execution.fill_sequence);
+        assert!(earlier.execution.terminal_sequence < later.execution.terminal_sequence);
+        assert_ne!(
+            earlier.execution.journal_sha256,
+            later.execution.journal_sha256
+        );
+        assert_eq!(early.records, late.records[..2]);
+        assert_eq!(
+            early.fill_observation_prefixes.as_ref().unwrap(),
+            &late.fill_observation_prefixes.as_ref().unwrap()[..1]
+        );
+        assert_eq!(early.opening_risk, late.opening_risk);
+        assert!(
+            early
+                .opening_risk
+                .as_ref()
+                .unwrap()
+                .registered_risk
+                .is_some()
+        );
+        assert!(early.registered_risk.is_some());
+        assert_ne!(early.registered_risk, late.registered_risk);
+        assert!(early.market_monitor.is_some());
+        assert_ne!(early.market_monitor, late.market_monitor);
+        let early_equity = early.equity_observations.as_ref().unwrap();
+        let late_equity = late.equity_observations.as_ref().unwrap();
+        assert_eq!(early_equity, &late_equity[..2]);
+        assert_eq!(late_equity.len(), 4);
+        assert_eq!(
+            late_equity
+                .iter()
+                .map(|s| s.applied_fills)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 1, 2]
+        );
+        let early_acceptances = early.order_acceptances.as_ref().unwrap();
+        let late_acceptances = late.order_acceptances.as_ref().unwrap();
+        assert_eq!(early_acceptances, &late_acceptances[..1]);
+        assert_eq!(late_acceptances.len(), 2);
+        let early_risk_fills = early.risk_fill_observations.as_ref().unwrap();
+        let late_risk_fills = late.risk_fill_observations.as_ref().unwrap();
+        assert_eq!(early_risk_fills, &late_risk_fills[..1]);
+        assert_eq!(late_risk_fills.len(), 2);
+        for (risk_fill, prefix) in late_risk_fills
+            .iter()
+            .zip(late.fill_observation_prefixes.as_ref().unwrap())
+        {
+            assert_eq!(risk_fill.fill_id, prefix.fill_id);
+            assert_eq!(risk_fill.observations, prefix.observations);
+        }
+        assert_eq!(
+            early.margin_ticks.as_ref().unwrap(),
+            &late.margin_ticks.as_ref().unwrap()[..2]
+        );
+        let early_ledger = early.ledger.as_ref().unwrap();
+        let late_ledger = late.ledger.as_ref().unwrap();
+        assert_eq!(
+            early_ledger.balances,
+            vec![("BTC".into(), dec!(1)), ("USDT".into(), dec!(99900))]
+        );
+        assert_eq!(
+            late_ledger.balances,
+            vec![("BTC".into(), dec!(0)), ("USDT".into(), dec!(100010))]
+        );
+        assert_eq!(early_ledger.positions.len(), 1);
+        assert_eq!(early_ledger.positions[0].quantity, dec!(1));
+        assert!(late_ledger.positions.iter().all(|p| p.quantity.is_zero()));
+        assert_eq!(late_ledger.realized_pnl, vec![("BTCUSDT".into(), dec!(10))]);
+        assert_ne!(early.ledger, late.ledger);
+        // After both executions the selected older rows happen to be
+        // unchanged in this fixture. A legitimate mutable row field
+        // would invalidate that digest: demonstrate within a rolled-back
+        // fixture transaction, never change the committed journal.
+        let journal_pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        let mut journal = journal_pool.begin().await.unwrap();
+        assert_eq!(
+            periodic_fixture_journal(&mut journal, 1).await,
+            earlier.execution.journal_sha256
+        );
+        assert_eq!(
+            periodic_fixture_journal(&mut journal, 2).await,
+            later.execution.journal_sha256
+        );
+        sqlx::query("UPDATE orders SET updated_at=updated_at + interval '1 second' WHERE id=$1")
+            .bind(ids[0].0)
+            .execute(&mut *journal)
+            .await
+            .unwrap();
+        assert_ne!(
+            periodic_fixture_journal(&mut journal, 1).await,
+            earlier.execution.journal_sha256
+        );
+        assert_ne!(
+            periodic_fixture_journal(&mut journal, 2).await,
+            later.execution.journal_sha256
+        );
+        journal.rollback().await.unwrap();
+        journal_pool.close().await;
+        assert_eq!(fixture.claim_count().await, 1);
+        if fail_commit {
+            assert!(
+                matches!(result, Err(ApexesError::InvalidBacktestConfig { ref reason }) if reason.contains("checkpoint database operation failed"))
+            );
+            assert!(health.is_engaged());
+            assert_old_head(&fixture, &selection).await;
+        } else {
+            let (_, terminal, captured) = result.unwrap();
+            assert_eq!(terminal.checkpoint.cursor, later.cursor);
+            assert_eq!(terminal.run_scope, later.execution.run_scope);
+            assert_eq!(terminal.last_intent, later.execution.last_intent);
+            assert_eq!(terminal.order_count, later.execution.order_count);
+            assert_eq!(terminal.fill_count, later.execution.fill_count);
+            assert_eq!(terminal.fill_sequence, later.execution.fill_sequence);
+            assert_eq!(
+                terminal.terminal_sequence,
+                later.execution.terminal_sequence
+            );
+            assert_eq!(terminal.journal_sha256, later.execution.journal_sha256);
+            assert_eq!(captured.records, late.records);
+            assert_eq!(
+                captured.fill_observation_prefixes,
+                late.fill_observation_prefixes
+            );
+            assert_eq!(captured.opening_risk, late.opening_risk);
+            assert_eq!(captured.registered_risk, late.registered_risk);
+            assert_eq!(captured.market_monitor, late.market_monitor);
+            assert_eq!(captured.equity_observations, late.equity_observations);
+            assert_eq!(captured.order_acceptances, late.order_acceptances);
+            assert_eq!(captured.risk_fill_observations, late.risk_fill_observations);
+            assert_eq!(captured.margin_ticks, late.margin_ticks);
+            assert_eq!(captured.ledger, late.ledger);
+            assert!(!health.is_engaged());
+            let mut store = fixture.store().await;
+            store.verify_coherent_boundary(&terminal).await.unwrap();
+            let retained = store
+                .load_strategy_checkpoint(Some(&terminal.checkpoint))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(retained, later.envelope);
+        }
+        fixture.cleanup().await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn no_completed_market_observation_does_not_publish_a_checkpoint() {
@@ -1971,6 +2369,19 @@ async fn incomplete_fill_and_terminal_callback_prefixes_never_publish() {
             )
             .await
             .unwrap();
+        let next = StateCursor {
+            ordinal: cursor().ordinal + 1,
+            observed_at: cursor().observed_at + chrono::TimeDelta::seconds(1),
+        };
+        let envelope = capture(&Probe::new(43), identity(), next).unwrap();
+        assert!(manager.open_orders().contains_key(&id));
+        assert!(
+            manager
+                .inspect_periodic_candidate_prefix(selection.receipt(), next, scope, 1, &envelope)
+                .await
+                .is_err()
+        );
+        assert!(!health.is_engaged());
         let exchange_id = manager.open_orders()[&id].exchange_order_id.clone();
         let (updates, _stream) = futures::channel::mpsc::unbounded();
         publish_mock_fill(
@@ -1985,11 +2396,6 @@ async fn incomplete_fill_and_terminal_callback_prefixes_never_publish() {
             .await
             .unwrap();
         assert!(manager.open_orders().is_empty());
-        let next = StateCursor {
-            ordinal: cursor().ordinal + 1,
-            observed_at: cursor().observed_at + chrono::TimeDelta::seconds(1),
-        };
-        let envelope = capture(&Probe::new(43), identity(), next).unwrap();
         assert!(
             manager
                 .inspect_periodic_candidate_prefix(selection.receipt(), next, scope, 1, &envelope)
@@ -2019,6 +2425,38 @@ async fn incomplete_fill_and_terminal_callback_prefixes_never_publish() {
             assert_eq!(candidate.order_count, 1);
             assert_eq!(candidate.fill_count, 1);
             assert_eq!(candidate.last_intent, 1);
+            assert_eq!(
+                candidate,
+                manager
+                    .inspect_periodic_candidate_prefix(
+                        selection.receipt(),
+                        next,
+                        scope,
+                        1,
+                        &envelope
+                    )
+                    .await
+                    .unwrap()
+            );
+            let lease_pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+            let mut lease = lease_pool.begin().await.unwrap();
+            sqlx::query("SELECT singleton FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE")
+                .fetch_one(&mut *lease).await.unwrap();
+            assert!(
+                manager
+                    .inspect_periodic_candidate_prefix(
+                        selection.receipt(),
+                        next,
+                        scope,
+                        1,
+                        &envelope
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(!health.is_engaged());
+            lease.rollback().await.unwrap();
+            lease_pool.close().await;
             assert_eq!(
                 candidate,
                 manager
