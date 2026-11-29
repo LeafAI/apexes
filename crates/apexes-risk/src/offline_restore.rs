@@ -267,6 +267,65 @@ impl crate::MarketConditionSnapshot {
     }
 }
 
+impl RegisteredRiskSnapshot {
+    /// Independently advance daily limit counters using only the actual
+    /// accepted quantity and logical UTC callback time. No other risk
+    /// slot is progression-qualified and no runnable checker is returned.
+    pub fn qualify_limit_counter_replay(
+        &self,
+        closing: &Self,
+        pristine: &Self,
+        accepted: &[(chrono::DateTime<chrono::Utc>, rust_decimal::Decimal)],
+    ) -> Result<(), E> {
+        use rust_decimal::Decimal;
+        self.qualify_offline_candidate(pristine)?;
+        closing.qualify_offline_candidate(pristine)?;
+        if accepted.len() > 8192
+            || accepted.windows(2).any(|w| w[0].0 > w[1].0)
+            || accepted.iter().any(|(_, q)| {
+                *q <= Decimal::ZERO
+                    || *q > Decimal::from(1_000_000_000_u64)
+                    || q.normalize().scale() > 12
+            })
+        {
+            return Err(E::Invalid);
+        }
+        for (opening, expected) in self.pre_trade.iter().zip(&closing.pre_trade) {
+            if let RegisteredRiskState::Limits(opening) = opening {
+                let RegisteredRiskState::Limits(expected) = expected else {
+                    return Err(E::Mismatch);
+                };
+                let mut state = opening.clone();
+                if state.traded_volume > Decimal::from(1_000_000_000_000_u64)
+                    || state.traded_volume.normalize().scale() > 12
+                {
+                    return Err(E::Invalid);
+                }
+                for (at, quantity) in accepted {
+                    let day = at.date_naive();
+                    if state.day.is_some_and(|previous| previous > day) {
+                        return Err(E::Invalid);
+                    }
+                    if state.day != Some(day) {
+                        state.day = Some(day);
+                        state.trade_count = 0;
+                        state.traded_volume = Decimal::ZERO;
+                    }
+                    state.trade_count = state.trade_count.saturating_add(1);
+                    state.traded_volume = state
+                        .traded_volume
+                        .checked_add(*quantity)
+                        .ok_or(E::Invalid)?;
+                }
+                if &state != expected {
+                    return Err(E::Mismatch);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +525,66 @@ mod tests {
             ),
             Err(E::Invalid)
         );
+    }
+    #[test]
+    fn limit_replay_matches_actual_callbacks_across_utc_rollover() {
+        use apexes_core::{AssetClass, OrderType, Side};
+        use apexes_strategy::{OrderIntent, OrderRouting};
+        let checker = CompositeRiskChecker::new()
+            .with_pre_trade_check(Box::new(LimitChecker::new(RiskLimits::default())));
+        let pristine = checker.inspect_registered_state().unwrap();
+        let day1 = DateTime::parse_from_rfc3339("2026-11-28T23:59:58Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let day2 = day1 + chrono::TimeDelta::seconds(2);
+        let mut intent = OrderIntent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            asset_class: AssetClass::Spot,
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            quantity: dec!(2),
+            price: None,
+            stop_price: None,
+            execution_algo: None,
+            routing: OrderRouting::Fixed,
+            leverage: None,
+            margin_mode: None,
+        };
+        checker.on_order_accepted(&intent, day1);
+        let opening = checker.inspect_registered_state().unwrap();
+        intent.quantity = dec!(3);
+        checker.on_order_accepted(&intent, day1);
+        intent.quantity = dec!(4);
+        checker.on_order_accepted(&intent, day2);
+        intent.quantity = dec!(5);
+        checker.on_order_accepted(&intent, day2);
+        let closing = checker.inspect_registered_state().unwrap();
+        let inputs = [(day1, dec!(3)), (day2, dec!(4)), (day2, dec!(5))];
+        opening
+            .qualify_limit_counter_replay(&closing, &pristine, &inputs)
+            .unwrap();
+        assert!(
+            matches!(&closing.pre_trade[0], RegisteredRiskState::Limits(s)
+            if s.day == Some(day2.date_naive()) && s.trade_count == 2 && s.traded_volume == dec!(9))
+        );
+        assert_eq!(
+            opening.qualify_limit_counter_replay(&closing, &pristine, &inputs[..2]),
+            Err(E::Mismatch)
+        );
+        let wrong = [(day1, dec!(3)), (day2, dec!(4)), (day2, dec!(6))];
+        assert_eq!(
+            opening.qualify_limit_counter_replay(&closing, &pristine, &wrong),
+            Err(E::Mismatch)
+        );
+        let reversed = [inputs[1], inputs[0]];
+        assert_eq!(
+            opening.qualify_limit_counter_replay(&closing, &pristine, &reversed),
+            Err(E::Invalid)
+        );
+        opening
+            .qualify_limit_counter_replay(&opening, &pristine, &[])
+            .unwrap();
+        assert_eq!(checker.inspect_registered_state().unwrap(), closing);
     }
 }

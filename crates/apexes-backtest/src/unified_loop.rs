@@ -1113,6 +1113,12 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                                 // orders are the executor's business.
                                 if let Some(checker) = &risk_checker {
                                     checker.on_order_accepted(&intent, timestamp);
+                                    if let Some(capture) = &mut observation_capture {
+                                        capture.record_order_acceptance(&intent, intent_id, crate::observation_receipt::AcceptedRiskOrder::Parent(parent_id.0), timestamp, all_fills.len())
+                                             .map_err(|error| ApexesError::InvalidBacktestConfig {
+                                                reason: format!("order acceptance capture refused: {error}"),
+                                            })?;
+                                    }
                                 }
                                 correlation.bind_parent(parent_id,intent_id);
                                 strategy.on_parent_outcome(&ParentOutcome { intent_id, at: timestamp, kind: ParentOutcomeKind::Submitted { id: parent_id, intent: &intent } });
@@ -1166,6 +1172,12 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                             // `OrderManager`), so it is the single owner of this signal.
                             if let Some(checker) = &risk_checker {
                                 checker.on_order_accepted(&intent, timestamp);
+                                if let Some(capture) = &mut observation_capture {
+                                    capture.record_order_acceptance(&intent, intent_id, crate::observation_receipt::AcceptedRiskOrder::Direct(order.id), timestamp, all_fills.len())
+                                        .map_err(|error| ApexesError::InvalidBacktestConfig {
+                                            reason: format!("order acceptance capture refused: {error}"),
+                                        })?;
+                                }
                             }
                             if !fills.is_empty() {
                                 apply_fills(

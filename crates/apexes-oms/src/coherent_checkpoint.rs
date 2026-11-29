@@ -323,9 +323,14 @@ impl OrderStore {
             if orders.len() as i64 != expected.order_count || fills.len() as i64 != expected.fill_count {
                 return Err(CheckpointStoreError::Corrupt);
             }
+            // Read the original accepted-submission identities under the
+            // same verified journal lock, not inferred from final status.
+            let accepted_intents: Vec<(Uuid, Decimal)> = sqlx::query_as(
+                "SELECT id, intent_ordinal FROM orders WHERE submission_state='Accepted' ORDER BY id",
+            ).fetch_all(&mut *tx).await?;
             let orders = orders.into_iter().map(apexes_core::Order::try_from)
                 .collect::<std::result::Result<Vec<_>,_>>().map_err(|_| CheckpointStoreError::Corrupt)?;
-            Ok(CoherentRecoverySnapshot { envelope, orders, fills, capture })
+            Ok(CoherentRecoverySnapshot { envelope, orders, fills, capture, accepted_intents })
         }.await;
         finish(tx, result).await
     }
@@ -338,6 +343,9 @@ pub struct CoherentRecoverySnapshot {
     pub orders: Vec<apexes_core::Order>,
     pub fills: Vec<crate::schema::FillRow>,
     pub capture: Option<Vec<u8>>,
+    /// Exact accepted direct order identities and original intent ordinals
+    /// from the selected journal; rejected submissions are excluded.
+    pub accepted_intents: Vec<(Uuid, Decimal)>,
 }
 
 async fn verify_boundary(

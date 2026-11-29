@@ -547,6 +547,7 @@ mod tests {
             close,
             evidence,
             CoherentRecoverySnapshot {
+                accepted_intents: vec![],
                 capture: None,
                 envelope: vec![],
                 orders: vec![],
@@ -631,6 +632,7 @@ mod tests {
             fill_observation_prefixes: Some(prefixes),
             opening_risk: None,
             closing_risk_captured_at: None,
+            order_acceptances: None,
             equity_observations: None,
         };
         let compare = |capture: &apexes_backtest::observation_receipt::CapturedObservations| {
@@ -755,6 +757,7 @@ mod tests {
             }]),
             opening_risk: None,
             closing_risk_captured_at: None,
+            order_acceptances: None,
             equity_observations: Some(vec![
                 sample(1, 0, dec!(4), dec!(1000), dec!(100), dec!(1400)),
                 sample(2, 1, dec!(5), dec!(900), dec!(120), dec!(1500)),

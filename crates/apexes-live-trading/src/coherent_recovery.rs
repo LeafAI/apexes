@@ -1149,6 +1149,59 @@ impl CoherentRecoverySelection {
         Ok(())
     }
 
+    /// Qualify actual registered acceptance callbacks against exact
+    /// accepted OMS identities and independently replay the daily limit
+    /// counters. Requires the full historical equity inspection and a
+    /// selected actual opening risk handoff; no live authority.
+    pub async fn inspect_independent_limit_replay<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::TransitionEvidence<'_>,
+        opening_risk: crate::OpeningRiskReceiptSelection<'_>,
+    ) -> Result<(), CoherentInspectionError> {
+        self.inspect_independent_equity_replay(store, ems_postgres_url, strategies, evidence)
+            .await?;
+        let opening = self
+            .inspect_opening_risk_receipt(
+                store,
+                ems_postgres_url,
+                opening_risk.receipt,
+                opening_risk.sha256,
+            )
+            .await?;
+        let journal = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::{
+            CapturedObservations, ObservationError::Mismatch,
+        };
+        let capture = CapturedObservations::decode_durable(
+            journal.capture.as_deref().ok_or(History(Mismatch))?,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(History)?;
+        if capture.opening_risk.as_ref() != Some(&opening) {
+            return Err(History(Mismatch).into());
+        }
+        crate::recovery_limit_replay::compare_limit_callbacks(
+            &capture,
+            &journal,
+            opening.registered_risk.as_ref().ok_or(History(Mismatch))?,
+            evidence.registered_risk.ok_or(History(Mismatch))?,
+        )
+        .map_err(History)?;
+        Ok(())
+    }
+
     /// Compare independently retained conversion-only scope to the exact
     /// selected journal and capture. Never filters a recovery allowlist
     /// or establishes ownership, market provenance, or startup authority.
