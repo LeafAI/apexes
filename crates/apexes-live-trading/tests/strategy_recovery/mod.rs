@@ -15,6 +15,7 @@ const OWNER_SHA256: &str = "36683112f9f1a6b031c09636c206edda34a57d3c6ac8534ea7b0
 struct Probe {
     value: u64,
     observed: Arc<std::sync::Mutex<Vec<u64>>>,
+    observed_at: Arc<std::sync::Mutex<Vec<chrono::DateTime<Utc>>>>,
     fail_restore: bool,
 }
 
@@ -23,14 +24,16 @@ impl Probe {
         Self {
             value,
             observed: Default::default(),
+            observed_at: Default::default(),
             fail_restore: false,
         }
     }
 }
 
 impl Strategy for Probe {
-    fn on_market_event(&mut self, _: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
+    fn on_market_event(&mut self, _: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
         self.value += 1;
+        self.observed_at.lock().unwrap().push(ctx.now);
         self.observed.lock().unwrap().push(self.value);
         vec![]
     }
@@ -110,8 +113,18 @@ impl Fixture {
         &self,
         registry: &Registry,
     ) -> (OrderManager, LiveTradingConfig, Arc<apexes_oms::KillSwitch>) {
+        self.manager_with_instruments(registry, base_config().instruments)
+            .await
+    }
+
+    async fn manager_with_instruments(
+        &self,
+        registry: &Registry,
+        instruments: Vec<Instrument>,
+    ) -> (OrderManager, LiveTradingConfig, Arc<apexes_oms::KillSwitch>) {
         let health = Arc::new(apexes_oms::KillSwitch::managed());
         let mut config = base_config();
+        config.instruments = instruments;
         config.ems_postgres_url = self.url.clone();
         config.kill_switch = Some(health.clone());
         let mut manager = OrderManager::new(self.store().await, registry)
@@ -166,13 +179,25 @@ async fn run_startup(
     startup: StrategyStartup<Probe>,
     manager: OrderManager,
 ) -> Result<apexes_live_trading::LiveTradingReport, ApexesError> {
+    let observed = match &startup {
+        StrategyStartup::Legacy(probe) => probe.observed.clone(),
+        StrategyStartup::Restore { candidate, .. } => candidate.observed.clone(),
+    };
     let (stop, receiver) = oneshot::channel();
+    // Stop only after the expected fresh callback is actually reached.
+    // A fixed delay races restored startup on contended CI runners.
+    // Refused startups return independently; the driver is then aborted.
     let driver = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let _ = stop.send(());
+        loop {
+            if !observed.lock().unwrap().is_empty() {
+                let _ = stop.send(());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     });
     let result = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         run_live_trading_with_startup(
             config,
             registry,
@@ -182,10 +207,9 @@ async fn run_startup(
             receiver,
         ),
     )
-    .await
-    .unwrap();
+    .await;
     driver.abort();
-    result
+    result.expect("startup fixture must finish within its bounded deadline")
 }
 
 fn restore_startup(selection: RecoverySelection, candidate: Probe) -> StrategyStartup<Probe> {

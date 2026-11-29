@@ -37,6 +37,16 @@ pub enum LedgerContinuityError {
     RealizedPnlMismatch,
     #[error("captured fee attribution differs from independently reconstructed evidence")]
     FeeMismatch,
+    #[error("isolated ledger fill application failed or exact closing state differed")]
+    ApplicationMismatch,
+    #[error(
+        "retained equity sample differs from independently replayed local ledger inputs or is unqualified"
+    )]
+    EquityMismatch,
+    #[error("retained risk fill callback coverage or independently replayed inputs differ")]
+    RiskFillMismatch,
+    #[error("retained margin tick coverage or independently replayed status differs")]
+    MarginTickMismatch,
 }
 
 /// Independently retained closing position evidence. Only a read-only
@@ -541,6 +551,7 @@ mod tests {
             close,
             evidence,
             CoherentRecoverySnapshot {
+                accepted_intents: vec![],
                 capture: None,
                 envelope: vec![],
                 orders: vec![],
@@ -549,6 +560,1274 @@ mod tests {
             vec![instrument],
             fills,
         )
+    }
+
+    #[test]
+    fn isolated_application_reproduces_full_ledger_and_refuses_changed_application_order() {
+        use apexes_backtest::{
+            ledger::PortfolioLedger,
+            observation_receipt::{
+                CapturedObservations, CompletedObservation, FillObservationPrefix,
+                ObservationClock, ObservationReceipt, RiskFillObservation,
+            },
+        };
+        use apexes_core::{MarketEvent, TradeEvent};
+        let (opening, _, _, _, instruments, fills) = fixture();
+        let allocation = crate::OpeningTrackedAssetEvidence {
+            version: 1,
+            predecessor: opening.predecessor.clone(),
+            owner_fingerprint: "owner".into(),
+            captured_at: opening.wallet.window.finished_at,
+            balances: vec![("BTC".into(), dec!(4)), ("USDT".into(), dec!(1000))],
+        };
+        let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+        let mut records = Vec::new();
+        let mut ledger = PortfolioLedger::new(
+            instruments
+                .iter()
+                .map(|i| (i.symbol.clone(), i.clone()))
+                .collect(),
+            allocation.balances.iter().cloned().collect(),
+        );
+        let mut prefixes = Vec::new();
+        let mut callbacks = Vec::new();
+        for (i, fill) in fills.iter().enumerate() {
+            let event = MarketEvent::Trade(TradeEvent {
+                symbol: fill.symbol.clone(),
+                venue: fill.venue,
+                price: fill.price,
+                quantity: fill.quantity,
+                side: None,
+                trade_id: None,
+                timestamp: fill.filled_at,
+            });
+            let cursor = StateCursor {
+                ordinal: 2 + i as u64,
+                observed_at: fill.filled_at,
+            };
+            records.push(CompletedObservation { cursor, event });
+            ledger.observe_spot_price(&fill.symbol, fill.filled_at, fill.price);
+            ledger.apply_fill(fill).unwrap();
+            prefixes.push(FillObservationPrefix {
+                fill_id: fill.id,
+                observations: i + 1,
+            });
+            let mut positions = ledger
+                .positions()
+                .iter()
+                .map(|(s, p)| (s.clone(), p.quantity))
+                .collect::<Vec<_>>();
+            let mut balances = ledger
+                .balances()
+                .iter()
+                .map(|(s, b)| (s.clone(), *b))
+                .collect::<Vec<_>>();
+            positions.sort_by(|a, b| a.0.cmp(&b.0));
+            balances.sort_by(|a, b| a.0.cmp(&b.0));
+            callbacks.push(RiskFillObservation {
+                fill_id: fill.id,
+                observations: i + 1,
+                applied_fills: i + 1,
+                positions,
+                balances,
+            });
+        }
+        let receipt = ObservationReceipt::build(
+            opening.predecessor.cursor,
+            StateCursor {
+                ordinal: 4,
+                observed_at: fills[2].filled_at,
+            },
+            ObservationClock::SourceAvailability,
+            &scope,
+            &records,
+        )
+        .unwrap();
+        let capture = CapturedObservations {
+            receipt,
+            scope,
+            records,
+            registered_risk: None,
+            market_monitor_unqualified: false,
+            margin_monitor_unqualified: false,
+            market_monitor: None,
+            margin_tiers: None,
+            ledger: Some(ledger.inspect_evidence().unwrap()),
+            fill_observation_prefixes: Some(prefixes),
+            opening_risk: None,
+            closing_risk_captured_at: None,
+            order_acceptances: None,
+            risk_fill_observations: None,
+            margin_ticks: None,
+            equity_observations: None,
+        };
+        let compare = |capture: &apexes_backtest::observation_receipt::CapturedObservations| {
+            crate::recovery_ledger_application::compare_applied_ledger(
+                capture,
+                &instruments,
+                &opening,
+                &allocation,
+                &fills,
+            )
+        };
+        compare(&capture).unwrap();
+        let replay = |capture: &CapturedObservations| {
+            crate::recovery_ledger_application::compare_replayed_risk_fills(
+                capture,
+                &instruments,
+                &opening,
+                &allocation,
+                &fills,
+            )
+        };
+        let mut qualified = capture.clone();
+        qualified.registered_risk = Some(
+            apexes_risk::CompositeRiskChecker::new()
+                .inspect_registered_state()
+                .unwrap(),
+        );
+        qualified.risk_fill_observations = Some(callbacks);
+        replay(&qualified).unwrap();
+        let mut changed = qualified.clone();
+        changed.risk_fill_observations.as_mut().unwrap()[0].balances[0].1 += dec!(1);
+        assert_eq!(
+            replay(&changed),
+            Err(LedgerContinuityError::RiskFillMismatch)
+        );
+        let mut changed = qualified.clone();
+        changed.risk_fill_observations.as_mut().unwrap().remove(0);
+        assert_eq!(
+            replay(&changed),
+            Err(LedgerContinuityError::RiskFillMismatch)
+        );
+        let replay_margin = |capture: &CapturedObservations| {
+            crate::recovery_ledger_application::compare_replayed_margin_ticks(
+                capture,
+                &instruments,
+                &opening,
+                &allocation,
+                &fills,
+            )
+        };
+        let mut margin = qualified.clone();
+        margin.margin_ticks = Some(
+            margin
+                .records
+                .iter()
+                .enumerate()
+                .map(
+                    |(i, r)| apexes_backtest::observation_receipt::MarginTickObservation {
+                        observation: i + 1,
+                        applied_fills: i + 1,
+                        funding_boundary: DateTime::from_timestamp(
+                            (r.cursor.observed_at.timestamp() / 28800) * 28800,
+                            0,
+                        )
+                        .unwrap(),
+                        statuses: vec![],
+                    },
+                )
+                .collect(),
+        );
+        replay_margin(&margin).unwrap();
+        let mut wrong = margin.clone();
+        wrong.margin_ticks.as_mut().unwrap()[0].statuses.push((
+            "BTCUSDT".into(),
+            apexes_strategy::PositionMarginStatus {
+                margin_ratio: Some(dec!(1)),
+                liquidation_price: None,
+            },
+        ));
+        assert!(wrong.encode_durable().is_ok());
+        assert_eq!(
+            replay_margin(&wrong),
+            Err(LedgerContinuityError::MarginTickMismatch)
+        );
+        let mut wrong = margin.clone();
+        wrong.margin_ticks.as_mut().unwrap().remove(0);
+        assert_eq!(
+            replay_margin(&wrong),
+            Err(LedgerContinuityError::MarginTickMismatch)
+        );
+        margin.margin_ticks = None;
+        assert_eq!(
+            replay_margin(&margin),
+            Err(LedgerContinuityError::MarginTickMismatch)
+        );
+        let mut changed = qualified;
+        changed.risk_fill_observations = None;
+        assert_eq!(
+            replay(&changed),
+            Err(LedgerContinuityError::RiskFillMismatch)
+        );
+        let mut altered = capture.clone();
+        altered.ledger.as_mut().unwrap().balances[0].1 += dec!(1);
+        assert_eq!(
+            compare(&altered),
+            Err(LedgerContinuityError::ApplicationMismatch)
+        );
+        let mut altered = capture.clone();
+        altered.fill_observation_prefixes.as_mut().unwrap()[1].fill_id = fills[0].id;
+        assert_eq!(compare(&altered), Err(LedgerContinuityError::FeeMismatch));
+        let mut altered = capture;
+        altered.fill_observation_prefixes = None;
+        assert_eq!(compare(&altered), Err(LedgerContinuityError::FeeMismatch));
+    }
+
+    #[test]
+    fn independent_equity_replay_checks_prefix_balances_and_causal_marks() {
+        use apexes_backtest::{
+            ledger::PortfolioLedger,
+            observation_receipt::{
+                CapturedObservations, CompletedObservation, EquityBalanceInput, EquityObservation,
+                FillObservationPrefix, ObservationClock, ObservationReceipt,
+            },
+        };
+        use apexes_core::{MarkPriceUpdate, MarketEvent};
+        let (opening, _, _, _, instruments, mut fills) = fixture();
+        fills.truncate(1);
+        fills[0].fee = dec!(0);
+        fills[0].fee_currency = None;
+        let allocation = crate::OpeningTrackedAssetEvidence {
+            version: 1,
+            predecessor: opening.predecessor.clone(),
+            owner_fingerprint: "owner".into(),
+            captured_at: opening.wallet.window.finished_at,
+            balances: vec![("BTC".into(), dec!(4)), ("USDT".into(), dec!(1000))],
+        };
+        let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+        let records = [dec!(100), dec!(120)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, price)| {
+                let timestamp = at(2 + i as i64);
+                CompletedObservation {
+                    cursor: StateCursor {
+                        ordinal: 2 + i as u64,
+                        observed_at: timestamp,
+                    },
+                    event: MarketEvent::MarkPrice(MarkPriceUpdate {
+                        symbol: "BTCUSDT".into(),
+                        venue: Venue::Binance,
+                        mark_price: price,
+                        timestamp,
+                    }),
+                }
+            })
+            .collect::<Vec<_>>();
+        let through = records[1].cursor;
+        let receipt = ObservationReceipt::build(
+            opening.predecessor.cursor,
+            through,
+            ObservationClock::SourceAvailability,
+            &scope,
+            &records,
+        )
+        .unwrap();
+        let mut ledger = PortfolioLedger::new(
+            instruments
+                .iter()
+                .map(|i| (i.symbol.clone(), i.clone()))
+                .collect(),
+            allocation.balances.iter().cloned().collect(),
+        );
+        ledger.apply_fill(&fills[0]).unwrap();
+        let sample = |observation, applied_fills, btc, usdt, price, valuation| EquityObservation {
+            observation,
+            applied_fills,
+            funding_boundary: DateTime::from_timestamp((at(2).timestamp() / 28800) * 28800, 0)
+                .unwrap(),
+            inputs: vec![
+                EquityBalanceInput {
+                    asset: "BTC".into(),
+                    balance: btc,
+                    mark: Some(price),
+                },
+                EquityBalanceInput {
+                    asset: "USDT".into(),
+                    balance: usdt,
+                    mark: None,
+                },
+            ],
+            valuation: Some(valuation),
+            dispatched: valuation,
+        };
+        let capture = CapturedObservations {
+            receipt,
+            scope,
+            records,
+            registered_risk: Some(
+                apexes_risk::CompositeRiskChecker::new()
+                    .inspect_registered_state()
+                    .unwrap(),
+            ),
+            market_monitor_unqualified: false,
+            margin_monitor_unqualified: false,
+            market_monitor: None,
+            margin_tiers: None,
+            ledger: Some(ledger.inspect_evidence().unwrap()),
+            fill_observation_prefixes: Some(vec![FillObservationPrefix {
+                fill_id: fills[0].id,
+                observations: 1,
+            }]),
+            opening_risk: None,
+            closing_risk_captured_at: None,
+            order_acceptances: None,
+            risk_fill_observations: None,
+            margin_ticks: None,
+            equity_observations: Some(vec![
+                sample(1, 0, dec!(4), dec!(1000), dec!(100), dec!(1400)),
+                sample(2, 1, dec!(5), dec!(900), dec!(120), dec!(1500)),
+            ]),
+        };
+        let compare = |c: &CapturedObservations| {
+            crate::recovery_ledger_application::compare_replayed_equity(
+                c,
+                &instruments,
+                &opening,
+                &allocation,
+                &fills,
+            )
+        };
+        compare(&capture).unwrap();
+        let mut changed = capture.clone();
+        // Self-consistent arithmetic, but the mark belongs to the next event.
+        changed.equity_observations.as_mut().unwrap()[0] =
+            sample(1, 0, dec!(4), dec!(1000), dec!(120), dec!(1480));
+        assert!(changed.encode_durable().is_ok());
+        assert_eq!(
+            compare(&changed),
+            Err(LedgerContinuityError::EquityMismatch)
+        );
+        let mut changed = capture.clone();
+        changed.equity_observations.as_mut().unwrap()[0] =
+            sample(1, 0, dec!(5), dec!(900), dec!(100), dec!(1400));
+        assert!(changed.encode_durable().is_ok());
+        assert_eq!(
+            compare(&changed),
+            Err(LedgerContinuityError::EquityMismatch)
+        );
+        let mut changed = capture.clone();
+        let first = &mut changed.equity_observations.as_mut().unwrap()[0];
+        first.inputs[0].mark = None;
+        first.valuation = Some(dec!(1004));
+        first.dispatched = dec!(1004);
+        assert!(changed.encode_durable().is_ok());
+        assert_eq!(
+            compare(&changed),
+            Err(LedgerContinuityError::EquityMismatch)
+        );
+        // A fully self-consistent, independently rehashed consumer-time
+        // history may still contain an old opening mark. Keep the source
+        // times unchanged; only consumer availability advances.
+        for (age, expected) in [
+            (300, Ok(())),
+            (301, Err(LedgerContinuityError::EquityMismatch)),
+        ] {
+            let mut delayed = capture.clone();
+            for record in &mut delayed.records {
+                record.cursor.observed_at += chrono::TimeDelta::seconds(age);
+            }
+            let through = delayed.records.last().unwrap().cursor;
+            delayed.receipt = ObservationReceipt::build(
+                capture.receipt.predecessor,
+                through,
+                ObservationClock::ConsumerUtc,
+                &delayed.scope,
+                &delayed.records,
+            )
+            .unwrap();
+            for (sample, record) in delayed
+                .equity_observations
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .zip(&delayed.records)
+            {
+                sample.funding_boundary = DateTime::from_timestamp(
+                    (record.cursor.observed_at.timestamp() / 28800) * 28800,
+                    0,
+                )
+                .unwrap();
+            }
+            assert!(delayed.encode_durable().is_ok());
+            assert_eq!(compare(&delayed), expected);
+        }
+        let tick = |timestamp| {
+            MarketEvent::Tick(apexes_core::Tick {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                bid_price: dec!(119),
+                bid_size: dec!(1),
+                ask_price: dec!(121),
+                ask_size: dec!(1),
+                timestamp,
+            })
+        };
+        // Rehash every candidate from its independently selected event
+        // history. The captured equity is arithmetically consistent even
+        // when its causal source is expired or regressed.
+        let candidate = |event: MarketEvent, available, price: Decimal| {
+            let mut c = capture.clone();
+            c.records[1].event = event;
+            c.records[1].cursor.observed_at = available;
+            c.receipt = ObservationReceipt::build(
+                capture.receipt.predecessor,
+                c.records[1].cursor,
+                ObservationClock::ConsumerUtc,
+                &c.scope,
+                &c.records,
+            )
+            .unwrap();
+            let mut second = sample(2, 1, dec!(5), dec!(900), price, dec!(900) + dec!(5) * price);
+            second.funding_boundary =
+                DateTime::from_timestamp((available.timestamp() / 28800) * 28800, 0).unwrap();
+            c.equity_observations.as_mut().unwrap()[1] = second;
+            assert!(c.encode_durable().is_ok());
+            c
+        };
+        let mark = |timestamp, mark_price| {
+            MarketEvent::MarkPrice(MarkPriceUpdate {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                mark_price,
+                timestamp,
+            })
+        };
+        for (event, available, price, expected) in [
+            // No intervening mark: the first source remains usable exactly
+            // through the five-minute limit, not a second longer.
+            (tick(at(302)), at(302), dec!(100), Ok(())),
+            (
+                tick(at(303)),
+                at(303),
+                dec!(100),
+                Err(LedgerContinuityError::EquityMismatch),
+            ),
+            // A newer mark arriving after the old one expires is valid at
+            // this sample, provided no earlier sample used an expired mark.
+            (mark(at(303), dec!(120)), at(303), dec!(120), Ok(())),
+            // An unchanged source time never refreshes a mark.
+            (mark(at(2), dec!(100)), at(302), dec!(100), Ok(())),
+            (
+                mark(at(2), dec!(100)),
+                at(303),
+                dec!(100),
+                Err(LedgerContinuityError::EquityMismatch),
+            ),
+            // Arrival ordering cannot legitimize older or conflicting sources.
+            (
+                mark(at(1), dec!(120)),
+                at(3),
+                dec!(120),
+                Err(LedgerContinuityError::EquityMismatch),
+            ),
+            (
+                mark(at(2), dec!(120)),
+                at(3),
+                dec!(120),
+                Err(LedgerContinuityError::EquityMismatch),
+            ),
+            // A replacement can itself be too old.
+            (
+                mark(at(3), dec!(120)),
+                at(304),
+                dec!(120),
+                Err(LedgerContinuityError::EquityMismatch),
+            ),
+        ] {
+            assert_eq!(compare(&candidate(event, available, price)), expected);
+        }
+
+        // A quote-only opening does not need a mark, but the first
+        // subsequent nonquote balance must have one. No trade or tick
+        // may substitute for a missing risk mark.
+        let mut opening_quote = opening.clone();
+        opening_quote.wallet.balances.get_mut("BTC").unwrap().free = dec!(0);
+        let mut allocation_quote = allocation.clone();
+        allocation_quote.balances[0].1 = dec!(0);
+        let mut quote_ledger = PortfolioLedger::new(
+            instruments
+                .iter()
+                .map(|i| (i.symbol.clone(), i.clone()))
+                .collect(),
+            allocation_quote.balances.iter().cloned().collect(),
+        );
+        quote_ledger.apply_fill(&fills[0]).unwrap();
+        let mut missing = capture.clone();
+        missing.ledger = Some(quote_ledger.inspect_evidence().unwrap());
+        missing.records[0].event = tick(at(2));
+        missing.records[1].event = tick(at(3));
+        missing.receipt = ObservationReceipt::build(
+            capture.receipt.predecessor,
+            missing.records[1].cursor,
+            ObservationClock::SourceAvailability,
+            &missing.scope,
+            &missing.records,
+        )
+        .unwrap();
+        let mut first = sample(1, 0, dec!(0), dec!(1000), dec!(100), dec!(1000));
+        first.inputs.remove(0);
+        let mut second = sample(2, 1, dec!(1), dec!(900), dec!(1), dec!(901));
+        second.inputs[0].mark = None;
+        missing.equity_observations = Some(vec![first, second]);
+        assert!(missing.encode_durable().is_ok());
+        assert_eq!(
+            crate::recovery_ledger_application::compare_replayed_equity(
+                &missing,
+                &instruments,
+                &opening_quote,
+                &allocation_quote,
+                &fills,
+            ),
+            Err(LedgerContinuityError::EquityMismatch)
+        );
+        let mut legacy = capture;
+        legacy.equity_observations = None;
+        assert_eq!(compare(&legacy), Err(LedgerContinuityError::EquityMismatch));
+    }
+
+    #[test]
+    fn multi_asset_opening_equity_preview_requires_complete_causal_marks_without_cold_authority() {
+        use crate::recovery_ledger_application::{
+            compare_applied_ledger, compare_replayed_equity, preview_opening_equity,
+        };
+        use crate::{CoherentInspectionError, OpeningObservationEvidence};
+        use apexes_backtest::{
+            ledger::PortfolioLedger,
+            observation_receipt::{
+                CapturedObservations, CompletedObservation, EquityBalanceInput, EquityObservation,
+                ObservationClock, ObservationReceipt,
+            },
+        };
+        use apexes_core::{MarkPriceUpdate, MarketEvent};
+
+        let (mut opening, _, _, _, mut instruments, _) = fixture();
+        opening.wallet.owner_fingerprint = "a".repeat(64);
+        opening.predecessor.cursor.ordinal = 3;
+        instruments.push(
+            Instrument::new(
+                "BNBUSDT",
+                MarketType::Crypto,
+                Venue::Binance,
+                AssetClass::Spot,
+                Some("BNB".into()),
+                Some("USDT".into()),
+                dec!(0.01),
+                dec!(0.001),
+                dec!(1),
+            )
+            .unwrap(),
+        );
+        let allocation = crate::OpeningTrackedAssetEvidence {
+            version: 1,
+            predecessor: opening.predecessor.clone(),
+            owner_fingerprint: opening.wallet.owner_fingerprint.clone(),
+            captured_at: opening.wallet.window.finished_at,
+            balances: vec![
+                ("BNB".into(), dec!(1)),
+                ("BTC".into(), dec!(4)),
+                ("USDT".into(), dec!(1000)),
+            ],
+        };
+        let scope = instruments
+            .iter()
+            .map(|i| (i.venue, i.symbol.clone()))
+            .collect::<Vec<_>>();
+        let record = |ordinal, time, symbol: &str, price| CompletedObservation {
+            cursor: StateCursor {
+                ordinal,
+                observed_at: at(time),
+            },
+            event: MarketEvent::MarkPrice(MarkPriceUpdate {
+                symbol: symbol.into(),
+                venue: Venue::Binance,
+                mark_price: price,
+                timestamp: at(time),
+            }),
+        };
+        let history = |records: &[CompletedObservation]| {
+            let receipt = ObservationReceipt::build(
+                StateCursor {
+                    ordinal: opening.predecessor.cursor.ordinal - records.len() as u64,
+                    observed_at: at(-400),
+                },
+                opening.predecessor.cursor,
+                ObservationClock::SourceAvailability,
+                &scope,
+                records,
+            )
+            .unwrap();
+            OpeningObservationEvidence::new(
+                opening.wallet.owner_fingerprint.clone(),
+                opening.predecessor.clone(),
+                receipt,
+            )
+            .unwrap()
+        };
+        let first = record(4, 2, "BTCUSDT", dec!(110));
+        let ledger = PortfolioLedger::new(
+            instruments
+                .iter()
+                .map(|i| (i.symbol.clone(), i.clone()))
+                .collect(),
+            allocation.balances.iter().cloned().collect(),
+        );
+        let cold_marks = HashMap::from([("BTC".into(), dec!(110))]);
+        let retained_equity = ledger.equity(&cold_marks).unwrap();
+        assert_eq!(retained_equity, dec!(1441));
+        let retained = EquityObservation {
+            observation: 1,
+            applied_fills: 0,
+            funding_boundary: DateTime::from_timestamp((at(2).timestamp() / 28800) * 28800, 0)
+                .unwrap(),
+            inputs: vec![
+                EquityBalanceInput {
+                    asset: "BNB".into(),
+                    balance: dec!(1),
+                    mark: None,
+                },
+                EquityBalanceInput {
+                    asset: "BTC".into(),
+                    balance: dec!(4),
+                    mark: Some(dec!(110)),
+                },
+                EquityBalanceInput {
+                    asset: "USDT".into(),
+                    balance: dec!(1000),
+                    mark: None,
+                },
+            ],
+            valuation: Some(retained_equity),
+            dispatched: retained_equity,
+        };
+        let capture = CapturedObservations {
+            receipt: ObservationReceipt::build(
+                opening.predecessor.cursor,
+                first.cursor,
+                ObservationClock::SourceAvailability,
+                &scope,
+                std::slice::from_ref(&first),
+            )
+            .unwrap(),
+            scope: scope.clone(),
+            records: vec![first.clone()],
+            registered_risk: Some(
+                apexes_risk::CompositeRiskChecker::new()
+                    .inspect_registered_state()
+                    .unwrap(),
+            ),
+            market_monitor_unqualified: false,
+            margin_monitor_unqualified: false,
+            market_monitor: None,
+            margin_tiers: None,
+            ledger: Some(ledger.inspect_evidence().unwrap()),
+            fill_observation_prefixes: Some(vec![]),
+            opening_risk: None,
+            closing_risk_captured_at: None,
+            order_acceptances: None,
+            risk_fill_observations: None,
+            margin_ticks: None,
+            equity_observations: Some(vec![retained.clone()]),
+        };
+        assert!(capture.encode_durable().is_ok());
+        compare_applied_ledger(&capture, &instruments, &opening, &allocation, &[]).unwrap();
+        assert_eq!(
+            compare_replayed_equity(&capture, &instruments, &opening, &allocation, &[]),
+            Err(LedgerContinuityError::EquityMismatch)
+        );
+        let records = vec![
+            record(2, -10, "BTCUSDT", dec!(100)),
+            record(3, 0, "BNBUSDT", dec!(300)),
+        ];
+        let selected = history(&records);
+        // Reconstruct every sample from the independently selected marks.
+        // The original cold inputs are independently scripted below.
+        use crate::recovery_ledger_application::{
+            project_no_order_equity, reconstruct_opening_marks,
+        };
+        let run_history = |candidate: &CapturedObservations, counts| {
+            let projection = reconstruct_opening_marks(
+                &instruments,
+                &opening,
+                &allocation,
+                (&selected, &records),
+            )
+            .unwrap();
+            project_no_order_equity(
+                projection,
+                opening.predecessor.cursor,
+                opening.wallet.window.finished_at,
+                candidate,
+                counts,
+            )
+        };
+        let candidate = |next: CompletedObservation, last: CompletedObservation| {
+            let mut candidate = capture.clone();
+            candidate.records.extend([next, last]);
+            candidate.receipt = ObservationReceipt::build(
+                opening.predecessor.cursor,
+                candidate.records.last().unwrap().cursor,
+                ObservationClock::ConsumerUtc,
+                &scope,
+                &candidate.records,
+            )
+            .unwrap();
+            let mut cold_marks = HashMap::new();
+            candidate.equity_observations = Some(
+                candidate
+                    .records
+                    .iter()
+                    .enumerate()
+                    .map(|(i, record)| {
+                        let MarketEvent::MarkPrice(m) = &record.event else {
+                            unreachable!()
+                        };
+                        let asset = if m.symbol == "BTCUSDT" { "BTC" } else { "BNB" };
+                        cold_marks.insert(asset.to_string(), m.mark_price);
+                        let mut sample = retained.clone();
+                        sample.observation = i + 1;
+                        sample.funding_boundary = DateTime::from_timestamp(
+                            (record.cursor.observed_at.timestamp() / 28800) * 28800,
+                            0,
+                        )
+                        .unwrap();
+                        for input in &mut sample.inputs {
+                            input.mark = cold_marks.get(&input.asset).copied();
+                        }
+                        sample.dispatched = ledger.equity(&cold_marks).unwrap();
+                        sample.valuation = Some(sample.dispatched);
+                        sample
+                    })
+                    .collect(),
+            );
+            assert!(candidate.encode_durable().is_ok());
+            candidate
+        };
+        // At age exactly 300 the BNB mark still qualifies. Replace it
+        // at the next sample, preserving the BTC source.
+        let good = candidate(
+            record(5, 300, "BTCUSDT", dec!(120)),
+            record(6, 301, "BNBUSDT", dec!(310)),
+        );
+        let projected = run_history(&good, (0, 0)).unwrap();
+        assert_eq!(
+            projected.iter().map(|s| s.first_equity).collect::<Vec<_>>(),
+            vec![dec!(1740), dec!(1780), dec!(1790)]
+        );
+        assert_eq!(
+            projected[1].first_mark_sources,
+            vec![("BNB".into(), at(0)), ("BTC".into(), at(300))]
+        );
+        assert_eq!(
+            projected[2].first_mark_sources,
+            vec![("BNB".into(), at(301)), ("BTC".into(), at(300))]
+        );
+        assert_eq!(
+            projected[2].first_inputs,
+            projected[2].retained_first.inputs
+        );
+        // Replay an independently applied quote-fee buy followed by a
+        // native-fee partial sale, preserving the pre-start BNB mark.
+        use crate::recovery_ledger_application::project_executed_equity;
+        use apexes_backtest::observation_receipt::FillObservationPrefix;
+        let (_, _, _, _, _, mut executed_fills) = fixture();
+        executed_fills.truncate(2);
+        executed_fills[0].fee = dec!(0.10);
+        executed_fills[0].fee_currency = Some("USDT".into());
+        executed_fills[1].quantity = dec!(0.5);
+        executed_fills[1].price = dec!(110);
+        executed_fills[1].fee = dec!(0.0005);
+        executed_fills[1].fee_currency = Some("BTC".into());
+        let mut executed = candidate(
+            record(5, 3, "BTCUSDT", dec!(120)),
+            record(6, 4, "BNBUSDT", dec!(310)),
+        );
+        let mut executed_ledger = PortfolioLedger::new(
+            instruments
+                .iter()
+                .map(|i| (i.symbol.clone(), i.clone()))
+                .collect(),
+            allocation.balances.iter().cloned().collect(),
+        );
+        let samples = executed.equity_observations.as_mut().unwrap();
+        for (i, sample) in samples.iter_mut().enumerate().skip(1) {
+            executed_ledger.apply_fill(&executed_fills[i - 1]).unwrap();
+            sample.applied_fills = i;
+            for input in &mut sample.inputs {
+                input.balance = executed_ledger.balances()[&input.asset];
+            }
+            sample.valuation = Some(
+                sample
+                    .inputs
+                    .iter()
+                    .map(|r| r.balance * r.mark.unwrap_or(dec!(1)))
+                    .sum(),
+            );
+            sample.dispatched = sample.valuation.unwrap();
+        }
+        executed.ledger = Some(executed_ledger.inspect_evidence().unwrap());
+        executed.fill_observation_prefixes = Some(vec![
+            FillObservationPrefix {
+                fill_id: executed_fills[0].id,
+                observations: 1,
+            },
+            FillObservationPrefix {
+                fill_id: executed_fills[1].id,
+                observations: 2,
+            },
+        ]);
+        assert!(executed.encode_durable().is_ok());
+        compare_applied_ledger(
+            &executed,
+            &instruments,
+            &opening,
+            &allocation,
+            &executed_fills,
+        )
+        .unwrap();
+        let run_execution = |candidate: &CapturedObservations, fills: &[Fill], counts| {
+            let projection = reconstruct_opening_marks(
+                &instruments,
+                &opening,
+                &allocation,
+                (&selected, &records),
+            )
+            .unwrap();
+            project_executed_equity(
+                projection,
+                opening.wallet.window.finished_at,
+                candidate,
+                fills,
+                counts,
+            )
+        };
+        let replay = run_execution(&executed, &executed_fills, (2, 2)).unwrap();
+        // Independently preserve actual callback rows from the ledger, not
+        // from the counterfactual equity replay.
+        use apexes_backtest::observation_receipt::RiskFillObservation;
+        let mut callback_capture = executed.clone();
+        let mut callback_ledger = PortfolioLedger::new(
+            instruments
+                .iter()
+                .map(|i| (i.symbol.clone(), i.clone()))
+                .collect(),
+            allocation.balances.iter().cloned().collect(),
+        );
+        let callbacks = executed_fills
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                callback_ledger.apply_fill(f).unwrap();
+                let mut positions = callback_ledger
+                    .positions()
+                    .iter()
+                    .map(|(s, p)| (s.clone(), p.quantity))
+                    .collect::<Vec<_>>();
+                let mut balances = callback_ledger
+                    .balances()
+                    .iter()
+                    .map(|(s, v)| (s.clone(), *v))
+                    .collect::<Vec<_>>();
+                positions.sort_by(|a, b| a.0.cmp(&b.0));
+                balances.sort_by(|a, b| a.0.cmp(&b.0));
+                RiskFillObservation {
+                    fill_id: f.id,
+                    observations: i + 1,
+                    applied_fills: i + 1,
+                    positions,
+                    balances,
+                }
+            })
+            .collect::<Vec<_>>();
+        callback_capture.risk_fill_observations = Some(callbacks.clone());
+        assert!(callback_capture.encode_durable().is_ok());
+        let run_callbacks = |candidate: &CapturedObservations| {
+            let projection = reconstruct_opening_marks(
+                &instruments,
+                &opening,
+                &allocation,
+                (&selected, &records),
+            )
+            .unwrap();
+            crate::recovery_ledger_application::project_execution(
+                projection,
+                opening.wallet.window.finished_at,
+                candidate,
+                &executed_fills,
+                (2, 2),
+                true,
+            )
+        };
+        let (sample_replay, callback_replay) = run_callbacks(&callback_capture).unwrap();
+        assert_eq!(sample_replay, replay);
+        assert_eq!(callback_replay.len(), 2);
+        assert_eq!(callback_replay[0].retained, callbacks[0]);
+        assert_eq!(callback_replay[1].retained, callbacks[1]);
+        assert_eq!(callback_replay[0].equity, dec!(1749.90));
+        assert_eq!(callback_replay[1].equity, dec!(1794.84));
+        assert_eq!(
+            callback_replay[0].cursor,
+            callback_capture.records[0].cursor
+        );
+        assert_eq!(
+            callback_replay[1].cursor,
+            callback_capture.records[1].cursor
+        );
+        assert_eq!(
+            callback_replay[0].sources,
+            vec![("BNB".into(), at(0)), ("BTC".into(), at(2))]
+        );
+        assert_eq!(
+            callback_replay[1].sources,
+            vec![("BNB".into(), at(0)), ("BTC".into(), at(3))]
+        );
+        let mut wrong = callback_capture.clone();
+        wrong.risk_fill_observations.as_mut().unwrap()[0].balances[0].1 += dec!(1);
+        assert!(wrong.encode_durable().is_ok());
+        assert!(run_callbacks(&wrong).is_err());
+        let mut wrong = callback_capture.clone();
+        wrong.risk_fill_observations.as_mut().unwrap()[0].positions[0].1 += dec!(1);
+        assert!(wrong.encode_durable().is_ok());
+        assert!(run_callbacks(&wrong).is_err());
+        let mut missing = callback_capture.clone();
+        missing.risk_fill_observations.as_mut().unwrap().pop();
+        assert!(missing.encode_durable().is_ok());
+        assert!(run_callbacks(&missing).is_err());
+        let mut wrong = callback_capture.clone();
+        wrong.risk_fill_observations.as_mut().unwrap().reverse();
+        assert!(run_callbacks(&wrong).is_err());
+        assert!(run_callbacks(&executed).is_err());
+
+        assert_eq!(replay[0].first_equity, dec!(1740));
+        assert_eq!(replay[1].first_equity, dec!(1799.90));
+        assert_eq!(replay[2].first_equity, dec!(1804.84));
+        assert_eq!(replay[1].first_inputs[1].balance, dec!(5));
+        assert_eq!(replay[1].first_inputs[2].balance, dec!(899.90));
+        assert_eq!(replay[2].first_inputs[1].balance, dec!(4.4995));
+        assert_eq!(replay[2].first_inputs[2].balance, dec!(954.90));
+        assert_eq!(
+            replay[1].first_mark_sources,
+            vec![("BNB".into(), at(0)), ("BTC".into(), at(3))]
+        );
+        assert_eq!(
+            replay[2].first_mark_sources,
+            vec![("BNB".into(), at(4)), ("BTC".into(), at(3))]
+        );
+        assert_eq!(replay[1].retained_first.valuation, Some(dec!(1500.90)));
+        assert_eq!(replay[2].retained_first.valuation, Some(dec!(1804.84)));
+        let mut shuffled = executed_fills.clone();
+        shuffled.reverse();
+        assert_eq!(replay, run_execution(&executed, &shuffled, (2, 2)).unwrap());
+        let mut invalid = executed.clone();
+        invalid.equity_observations.as_mut().unwrap()[1].inputs[1].balance += dec!(1);
+        assert!(run_execution(&invalid, &executed_fills, (2, 2)).is_err());
+        invalid = executed.clone();
+        invalid.fill_observation_prefixes.as_mut().unwrap()[1].fill_id = executed_fills[0].id;
+        assert!(run_execution(&invalid, &executed_fills, (2, 2)).is_err());
+        invalid = executed.clone();
+        invalid.fill_observation_prefixes = None;
+        assert!(run_execution(&invalid, &executed_fills, (2, 2)).is_err());
+        assert!(run_execution(&executed, &executed_fills, (2, 1)).is_err());
+        let mut external = executed_fills.clone();
+        external[0].fee_currency = Some("BNB".into());
+        assert!(run_execution(&executed, &external, (2, 2)).is_err());
+        // A later update to another asset cannot rescue a stale BNB mark.
+        let expired = candidate(
+            record(5, 300, "BTCUSDT", dec!(120)),
+            record(6, 301, "BTCUSDT", dec!(125)),
+        );
+        assert!(matches!(
+            run_history(&expired, (0, 0)),
+            Err(CoherentInspectionError::Ledger(
+                LedgerContinuityError::EquityMismatch
+            ))
+        ));
+        let mut reordered = record(6, 301, "BTCUSDT", dec!(125));
+        let MarketEvent::MarkPrice(m) = &mut reordered.event else {
+            unreachable!()
+        };
+        m.timestamp = at(299);
+        let reordered = candidate(record(5, 300, "BTCUSDT", dec!(120)), reordered);
+        assert!(run_history(&reordered, (0, 0)).is_err());
+        let mut duplicate = record(5, 300, "BTCUSDT", dec!(110));
+        let MarketEvent::MarkPrice(m) = &mut duplicate.event else {
+            unreachable!()
+        };
+        m.timestamp = at(2);
+        let duplicate = candidate(duplicate, record(6, 303, "BNBUSDT", dec!(310)));
+        assert!(run_history(&duplicate, (0, 0)).is_err());
+        assert!(run_history(&good, (1, 0)).is_err());
+        assert!(run_history(&good, (1, 1)).is_err());
+        let mut bad = good.clone();
+        bad.fill_observation_prefixes = None;
+        assert!(run_history(&bad, (0, 0)).is_err());
+        bad = good.clone();
+        bad.fill_observation_prefixes = Some(vec![
+            apexes_backtest::observation_receipt::FillObservationPrefix {
+                fill_id: FillId(Uuid::new_v4()),
+                observations: 2,
+            },
+        ]);
+        assert!(run_history(&bad, (0, 0)).is_err());
+        bad = good.clone();
+        bad.equity_observations.as_mut().unwrap()[1].applied_fills = 1;
+        assert!(run_history(&bad, (0, 0)).is_err());
+        bad = good.clone();
+        bad.equity_observations.as_mut().unwrap().pop();
+        assert!(run_history(&bad, (0, 0)).is_err());
+        bad = good.clone();
+        bad.equity_observations.as_mut().unwrap()[1].inputs[0].balance = dec!(2);
+        assert!(run_history(&bad, (0, 0)).is_err());
+
+        let inspect = |evidence: &OpeningObservationEvidence,
+                       records: &[CompletedObservation],
+                       sample: &EquityObservation| {
+            preview_opening_equity(
+                &instruments,
+                &opening,
+                &allocation,
+                (evidence, records),
+                &first,
+                sample,
+            )
+        };
+        let preview = inspect(&selected, &records, &retained).unwrap();
+        assert_eq!(preview.first_equity, dec!(1740));
+        assert_eq!(preview.first_observed_at, at(2));
+        assert_eq!(
+            preview.first_mark_sources,
+            vec![("BNB".into(), at(0)), ("BTC".into(), at(2))]
+        );
+        let mut expected = retained.inputs.clone();
+        expected[0].mark = Some(dec!(300));
+        assert_eq!(preview.first_inputs, expected);
+        assert_eq!(preview.retained_first, retained);
+        assert!(!preview.matches_retained());
+
+        // Rehashed histories are still insufficient without complete,
+        // unambiguous fresh coverage, both at the checkpoint and first sample.
+        for invalid in [
+            vec![record(3, 0, "BTCUSDT", dec!(100))],
+            vec![record(3, 0, "BNBUSDT", dec!(300))], // first BTC update cannot repair incomplete pre-start history
+            vec![
+                record(2, -301, "BTCUSDT", dec!(100)),
+                record(3, 0, "BNBUSDT", dec!(300)),
+            ],
+            vec![
+                record(2, -299, "BNBUSDT", dec!(300)),
+                record(3, 0, "BTCUSDT", dec!(100)),
+            ],
+            vec![
+                record(2, -10, "BTCUSDT", dec!(100)),
+                record(3, 0, "BNBUSDT", dec!(0)),
+            ],
+        ] {
+            assert!(matches!(
+                inspect(&history(&invalid), &invalid, &retained),
+                Err(CoherentInspectionError::Ledger(
+                    LedgerContinuityError::EquityMismatch
+                ))
+            ));
+        }
+        let altered = vec![
+            record(2, -10, "BTCUSDT", dec!(100)),
+            record(3, 0, "BNBUSDT", dec!(301)),
+        ];
+        assert!(inspect(&selected, &altered, &retained).is_err());
+        let mut changed = retained.clone();
+        changed.inputs[0].balance = dec!(2);
+        changed.valuation = Some(dec!(1442));
+        changed.dispatched = dec!(1442);
+        assert!(matches!(
+            inspect(&selected, &records, &changed),
+            Err(CoherentInspectionError::Ledger(
+                LedgerContinuityError::EquityMismatch
+            ))
+        ));
+        changed = retained.clone();
+        changed.applied_fills = 1;
+        assert!(inspect(&selected, &records, &changed).is_err());
+        // Even a numerically matching hypothetical sample has no effect
+        // on the actual cold replay gate.
+        let mut hypothetical = retained.clone();
+        hypothetical.inputs = expected;
+        hypothetical.valuation = Some(dec!(1740));
+        hypothetical.dispatched = dec!(1740);
+        assert!(
+            inspect(&selected, &records, &hypothetical)
+                .unwrap()
+                .matches_retained()
+        );
+        let mut fabricated = capture;
+        fabricated.equity_observations = Some(vec![hypothetical]);
+        assert_eq!(
+            compare_replayed_equity(&fabricated, &instruments, &opening, &allocation, &[]),
+            Err(LedgerContinuityError::EquityMismatch)
+        );
+    }
+
+    #[test]
+    fn external_fee_classification_matches_independent_opening_asset_coverage() {
+        use crate::OpeningTrackedAssetEvidence;
+        use crate::recovery_fee_ownership::compare_external_fee_ownership;
+        use apexes_backtest::ledger::PortfolioLedger;
+        let (opening, closing, _, _, instruments, fills) = fixture();
+        let mut allocation = OpeningTrackedAssetEvidence {
+            version: 1,
+            predecessor: opening.predecessor.clone(),
+            owner_fingerprint: "owner".into(),
+            captured_at: opening.wallet.window.finished_at,
+            balances: vec![("BTC".into(), dec!(4)), ("USDT".into(), dec!(1000))],
+        };
+        let capture = |a: &OpeningTrackedAssetEvidence| {
+            let mut ledger = PortfolioLedger::new(
+                instruments
+                    .iter()
+                    .map(|i| (i.symbol.clone(), i.clone()))
+                    .collect(),
+                a.balances.iter().cloned().collect(),
+            );
+            for fill in &fills {
+                ledger.apply_fill(fill).unwrap();
+            }
+            ledger.inspect_evidence().unwrap()
+        };
+        let external = capture(&allocation);
+        assert_eq!(
+            external.balances,
+            vec![("BTC".into(), dec!(4.50)), ("USDT".into(), dec!(958))]
+        );
+        let fees = external.fee_valuation.as_ref().unwrap();
+        assert!(fees.decisions.as_ref().unwrap()[2].external_fee);
+        assert_eq!(
+            fees.accounts[0].external_fees,
+            vec![("BNB".into(), dec!(0.01))]
+        );
+        compare_external_fee_ownership(
+            &allocation,
+            &opening,
+            &closing,
+            &external,
+            &instruments,
+            &fills,
+        )
+        .unwrap();
+        // A syntactically self-consistent alteration still fails independent
+        // classification even when the underlying fee quantity is unchanged.
+        let mut altered = external.clone();
+        let fees = altered.fee_valuation.as_mut().unwrap();
+        fees.accounts[0].external_fees.clear();
+        fees.decisions.as_mut().unwrap()[2].external_fee = false;
+        assert_eq!(
+            compare_external_fee_ownership(
+                &allocation,
+                &opening,
+                &closing,
+                &altered,
+                &instruments,
+                &fills
+            ),
+            Err(LedgerContinuityError::FeeMismatch)
+        );
+        let mut altered = external.clone();
+        altered.fee_valuation.as_mut().unwrap().decisions = None;
+        assert_eq!(
+            compare_external_fee_ownership(
+                &allocation,
+                &opening,
+                &closing,
+                &altered,
+                &instruments,
+                &fills
+            ),
+            Err(LedgerContinuityError::FeeMismatch)
+        );
+        let mut wrong = allocation.clone();
+        wrong.owner_fingerprint = "wrong".into();
+        assert_eq!(
+            compare_external_fee_ownership(
+                &wrong,
+                &opening,
+                &closing,
+                &external,
+                &instruments,
+                &fills
+            ),
+            Err(LedgerContinuityError::Identity)
+        );
+        wrong = allocation.clone();
+        wrong.captured_at = at(2);
+        assert_eq!(
+            compare_external_fee_ownership(
+                &wrong,
+                &opening,
+                &closing,
+                &external,
+                &instruments,
+                &fills
+            ),
+            Err(LedgerContinuityError::Interval)
+        );
+        wrong = allocation.clone();
+        wrong.balances[1].1 = dec!(999);
+        assert_eq!(
+            compare_external_fee_ownership(
+                &wrong,
+                &opening,
+                &closing,
+                &external,
+                &instruments,
+                &fills
+            ),
+            Err(LedgerContinuityError::Balance)
+        );
+        let mut tied = fills.clone();
+        tied[2].filled_at = tied[1].filled_at;
+        assert_eq!(
+            compare_external_fee_ownership(
+                &allocation,
+                &opening,
+                &closing,
+                &external,
+                &instruments,
+                &tied
+            ),
+            Err(LedgerContinuityError::Execution)
+        );
+        allocation.balances.insert(0, ("BNB".into(), dec!(1)));
+        assert_eq!(
+            compare_external_fee_ownership(
+                &allocation,
+                &opening,
+                &closing,
+                &external,
+                &instruments,
+                &fills
+            ),
+            Err(LedgerContinuityError::FeeMismatch)
+        );
+        let internal = capture(&allocation);
+        assert_eq!(internal.balances[0], ("BNB".into(), dec!(0.99)));
+        assert!(
+            !internal
+                .fee_valuation
+                .as_ref()
+                .unwrap()
+                .decisions
+                .as_ref()
+                .unwrap()[2]
+                .external_fee
+        );
+        compare_external_fee_ownership(
+            &allocation,
+            &opening,
+            &closing,
+            &internal,
+            &instruments,
+            &fills,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -594,6 +1873,7 @@ mod tests {
                     missing_execution_valuations: 0,
                 }],
                 prices: vec![],
+                decisions: None,
             }),
         };
         let evidence = ThirdAssetFeeEvidence {
@@ -653,6 +1933,199 @@ mod tests {
     }
 
     #[test]
+    fn exact_fee_decisions_reject_offsetting_rate_errors_and_missing_zero_fill() {
+        use crate::{ThirdAssetFeeEvidence, ThirdAssetFeeRate};
+        use apexes_backtest::fee_evidence::{
+            FeeAccountEvidence, FeeDecisionEvidence, FeeDecisionSource as Source,
+            FeeValuationEvidence,
+        };
+        let (opening, _, _, _, instruments, mut fills) = fixture();
+        let mut extra = fills[2].clone();
+        extra.id = FillId(Uuid::new_v4());
+        extra.filled_at = at(5);
+        fills.push(extra);
+        let mut zero = fills[0].clone();
+        zero.id = FillId(Uuid::new_v4());
+        zero.filled_at = at(6);
+        zero.fee = Decimal::ZERO;
+        zero.fee_currency = None;
+        fills.push(zero);
+        let boundary = apexes_oms::CoherentCheckpointReceipt {
+            version: 1,
+            checkpoint: opening.predecessor,
+            run_scope: Uuid::new_v4(),
+            last_intent: 5,
+            fill_sequence: 5,
+            terminal_sequence: 5,
+            order_count: 5,
+            fill_count: 5,
+            journal_sha256: "c".repeat(64),
+            capture_sha256: Some("d".repeat(64)),
+        };
+        let row = |f: &Fill, source: Source, value: Decimal| FeeDecisionEvidence {
+            fill_id: f.id,
+            venue: f.venue,
+            symbol: f.symbol.clone(),
+            asset: f.fee_currency.clone().unwrap_or("USDT".into()),
+            filled_at: f.filled_at,
+            price: f.price,
+            fee: f.fee,
+            external_fee: false,
+            value: Some(value),
+            source,
+        };
+        let decisions = vec![
+            row(&fills[0], Source::Base, dec!(1)),
+            row(&fills[1], Source::Quote, dec!(1)),
+            row(
+                &fills[2],
+                Source::Observed {
+                    observed_at: at(3),
+                    rate: dec!(300),
+                },
+                dec!(3),
+            ),
+            row(
+                &fills[3],
+                Source::Observed {
+                    observed_at: at(4),
+                    rate: dec!(400),
+                },
+                dec!(4),
+            ),
+            row(&fills[4], Source::Zero, Decimal::ZERO),
+        ];
+        let mut rates = vec![
+            ThirdAssetFeeRate {
+                fill_id: fills[2].id,
+                venue: Venue::Binance,
+                symbol: "BTCUSDT".into(),
+                asset: "BNB".into(),
+                quote: "USDT".into(),
+                observed_at: at(3),
+                rate: dec!(300),
+            },
+            ThirdAssetFeeRate {
+                fill_id: fills[3].id,
+                venue: Venue::Binance,
+                symbol: "BTCUSDT".into(),
+                asset: "BNB".into(),
+                quote: "USDT".into(),
+                observed_at: at(4),
+                rate: dec!(400),
+            },
+        ];
+        rates.sort_by_key(|r| r.fill_id.0);
+        let evidence = ThirdAssetFeeEvidence {
+            version: 1,
+            boundary: boundary.clone(),
+            owner_fingerprint: "owner".into(),
+            rates,
+        };
+        let captured = apexes_backtest::ledger_evidence::LedgerEvidence {
+            version: 1,
+            scope: vec![(Venue::Binance, "BTCUSDT".into())],
+            balances: vec![],
+            positions: vec![],
+            realized_pnl: vec![],
+            fee_valuation: Some(FeeValuationEvidence {
+                version: 1,
+                accounts: vec![FeeAccountEvidence {
+                    symbol: "BTCUSDT".into(),
+                    venue: Venue::Binance,
+                    base: "BTC".into(),
+                    quote: "USDT".into(),
+                    gross_quantity: dec!(1.52),
+                    entry: dec!(100),
+                    gross_realized: dec!(10),
+                    fees: vec![
+                        ("BNB".into(), dec!(0.02)),
+                        ("BTC".into(), dec!(0.01)),
+                        ("USDT".into(), dec!(1)),
+                    ],
+                    external_fees: vec![],
+                    historical_fee: dec!(9),
+                    missing_execution_valuations: 0,
+                }],
+                prices: vec![],
+                decisions: Some(decisions),
+            }),
+        };
+        let check = |c: &apexes_backtest::ledger_evidence::LedgerEvidence| {
+            evidence.compare_decisions(&boundary, "owner", c, &instruments, &fills)
+        };
+        check(&captured).unwrap();
+        let mut altered = captured.clone();
+        let rows = altered
+            .fee_valuation
+            .as_mut()
+            .unwrap()
+            .decisions
+            .as_mut()
+            .unwrap();
+        rows[2].source = Source::Observed {
+            observed_at: at(3),
+            rate: dec!(400),
+        };
+        rows[2].value = Some(dec!(4));
+        rows[3].source = Source::Observed {
+            observed_at: at(4),
+            rate: dec!(300),
+        };
+        rows[3].value = Some(dec!(3));
+        evidence
+            .compare(&boundary, "owner", &altered, &instruments, &fills)
+            .unwrap();
+        assert_eq!(check(&altered), Err(LedgerContinuityError::FeeMismatch));
+        let mut altered = captured.clone();
+        altered
+            .fee_valuation
+            .as_mut()
+            .unwrap()
+            .decisions
+            .as_mut()
+            .unwrap()[2]
+            .source = Source::Observed {
+            observed_at: at(2),
+            rate: dec!(300),
+        };
+        assert_eq!(check(&altered), Err(LedgerContinuityError::FeeMismatch));
+        let mut altered = captured.clone();
+        altered
+            .fee_valuation
+            .as_mut()
+            .unwrap()
+            .decisions
+            .as_mut()
+            .unwrap()[2]
+            .source = Source::Provided;
+        assert_eq!(check(&altered), Err(LedgerContinuityError::FeeMismatch));
+        let mut altered = captured.clone();
+        altered
+            .fee_valuation
+            .as_mut()
+            .unwrap()
+            .decisions
+            .as_mut()
+            .unwrap()[4]
+            .fill_id = FillId(Uuid::new_v4());
+        assert_eq!(check(&altered), Err(LedgerContinuityError::FeeMismatch));
+        let mut altered = captured.clone();
+        altered
+            .fee_valuation
+            .as_mut()
+            .unwrap()
+            .decisions
+            .as_mut()
+            .unwrap()
+            .pop();
+        assert_eq!(check(&altered), Err(LedgerContinuityError::FeeMismatch));
+        let mut altered = captured.clone();
+        altered.fee_valuation.as_mut().unwrap().decisions = None;
+        assert_eq!(check(&altered), Err(LedgerContinuityError::FeeMismatch));
+    }
+
+    #[test]
     fn direct_fee_evidence_checks_exact_amounts_and_subtotal() {
         use crate::recovery_fee::compare_direct_fees;
         use apexes_backtest::fee_evidence::{FeeAccountEvidence, FeeValuationEvidence};
@@ -679,6 +2152,7 @@ mod tests {
                     missing_execution_valuations: 0,
                 }],
                 prices: vec![],
+                decisions: None,
             }),
         };
         compare_direct_fees(&captured, &instruments, &fills[..2]).unwrap();

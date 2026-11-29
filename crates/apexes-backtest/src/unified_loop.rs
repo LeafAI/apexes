@@ -374,6 +374,41 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
         None
     };
 
+    // Inspect the actual configured risk state before any market or
+    // supplemental event is consumed. Do not infer opening state from
+    // the closing snapshot or from a pristine configuration.
+    let opening_risk = if observation_capture.is_some() {
+        let registered_risk = risk_checker
+            .as_ref()
+            .map(|checker| checker.inspect_registered_state())
+            .transpose()
+            .map_err(|error| ApexesError::InvalidBacktestConfig {
+                reason: format!("opening registered risk capture refused: {error}"),
+            })?;
+        let market_monitor = market_condition_monitor
+            .as_ref()
+            .map(|(_, _, monitor)| monitor.inspect_checkpoint())
+            .transpose()
+            .map_err(|error| ApexesError::InvalidBacktestConfig {
+                reason: format!("opening market monitor capture refused: {error}"),
+            })?;
+        Some(crate::observation_receipt::OpeningRiskSnapshot {
+            captured_at: chrono::Utc::now(),
+            registered_risk,
+            market_monitor,
+        })
+    } else {
+        None
+    };
+
+    if let Some(snapshot) = &opening_risk {
+        let bytes =
+            serde_json::to_vec(snapshot).map_err(|_| ApexesError::InvalidBacktestConfig {
+                reason: "opening risk snapshot encoding refused".into(),
+            })?;
+        executor.retain_opening_risk_snapshot(&bytes)?;
+    }
+
     loop {
         // Polled at the top of each iteration -- NOT as a
         // `tokio::select!` arm. Both `run_paper_trading` and
@@ -393,6 +428,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
             event = market_events.next() => {
                 let Some(event) = event else { break };
 
+                let before = all_fills.len();
                 let timestamp=clock.logical_timestamp(&event, arrivals.is_some())?;
                 if arrivals.as_mut().is_some_and(|q|!q.observe(timestamp)){continue;}
                 if !recorded_initial_equity {
@@ -408,6 +444,16 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
 
                 diagnostics.next_event();
                 clock.wait_for_next_event(timestamp).await;
+
+                // Registered market monitors are distinct from the
+                // loop-local monitor constructed above. Dispatch before
+                // strategy evaluation; shared registered adapters are
+                // deduplicated by their actual monitor identity.
+                if let Some(checker) = &risk_checker
+                    && let Err(violations) = checker.on_market_event(&event)
+                {
+                    tracing::warn!(?violations, "registered market condition monitor flagged a violation");
+                }
 
                 // Feed every event to the local `MarketConditionMonitor` (a
                 // no-op for events that don't match its configured
@@ -461,9 +507,16 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     }
                     // Sample current marked equity once before matching.
                     // Execution-induced changes become visible next event.
-                    if let Some((_, _, monitor)) = &market_condition_monitor {
+                    if risk_checker.is_some() || market_condition_monitor.is_some() {
                         let equity = ledger.equity(&mark_prices).unwrap_or(Decimal::ZERO);
-                        if let Err(violations) = monitor.on_equity_update(equity) {
+                        if let Some(checker) = &risk_checker
+                            && let Err(violations) = checker.on_equity_update(equity)
+                        {
+                            tracing::warn!(?violations, "registered account-wide market condition violation");
+                        }
+                        if let Some((_, _, monitor)) = &market_condition_monitor
+                            && let Err(violations) = monitor.on_equity_update(equity)
+                        {
                             tracing::warn!(?violations, "account-wide market condition violation");
                         }
                     }
@@ -536,6 +589,12 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                                     symbol = %fill.symbol,
                                     "in-trade risk monitor flagged a violation"
                                 );
+                            }
+                            if let Some(capture) = &mut observation_capture {
+                                capture.record_risk_fill(fill.id, true, all_fills.len(), ledger.positions(), ledger.balances())
+                                    .map_err(|error| ApexesError::InvalidBacktestConfig {
+                                        reason: format!("risk fill capture refused: {error}"),
+                                    })?;
                             }
                         }
                     }
@@ -630,6 +689,12 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                                     "in-trade risk monitor flagged a violation"
                                 );
                             }
+                            if let Some(capture) = &mut observation_capture {
+                                capture.record_risk_fill(fill.id, true, all_fills.len(), ledger.positions(), ledger.balances())
+                                    .map_err(|error| ApexesError::InvalidBacktestConfig {
+                                        reason: format!("risk fill capture refused: {error}"),
+                                    })?;
+                            }
                         }
                     }
                     notifications.deliver(&mut strategy, timestamp, FillSource::Ems, &ems_fills, &correlation);
@@ -651,10 +716,16 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 }
 
                 let margin_status = ledger.margin_status(&mark_prices, &config.margin_tiers);
-                if let Some(checker) = &risk_checker
-                    && let Err(violations) = checker.on_tick(&margin_status)
-                {
-                    tracing::warn!(?violations, "position monitor flagged a margin violation");
+                if let Some(checker) = &risk_checker {
+                    if let Err(violations) = checker.on_tick(&margin_status) {
+                        tracing::warn!(?violations, "position monitor flagged a margin violation");
+                    }
+                    if let Some(capture) = &mut observation_capture {
+                        capture.record_margin_tick(all_fills.len(), current_funding_boundary, &margin_status)
+                            .map_err(|error| ApexesError::InvalidBacktestConfig {
+                                reason: format!("margin tick capture refused: {error}"),
+                            })?;
+                    }
                 }
 
                 // Auto-liquidation: every position whose margin ratio has
@@ -748,14 +819,27 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 // `liquidation_policy` allows it for this reason (live
                 // trading defaults to monitor-only, gated on its own
                 // `auto_derisk_live` flag).
-                if let Some((_, _, read_handle)) = &market_condition_monitor {
-                    if arrivals.is_none() {
-                        let equity_for_volatility = ledger.equity(&mark_prices).unwrap_or(Decimal::ZERO);
-                        if let Err(violations) = read_handle.on_equity_update(equity_for_volatility) {
-                            tracing::warn!(?violations, "account-wide market condition violation");
-                        }
+                if arrivals.is_none() && (risk_checker.is_some() || market_condition_monitor.is_some()) {
+                    let valuation = ledger.equity(&mark_prices).ok();
+                    let equity = valuation.unwrap_or(Decimal::ZERO);
+                    if let Some(capture) = &mut observation_capture {
+                        capture.record_equity(all_fills.len(), current_funding_boundary, ledger.balances(), &mark_prices, valuation)
+                            .map_err(|error| ApexesError::InvalidBacktestConfig {
+                                reason: format!("equity observation capture refused: {error}"),
+                            })?;
                     }
-
+                    if let Some(checker) = &risk_checker
+                        && let Err(violations) = checker.on_equity_update(equity)
+                    {
+                        tracing::warn!(?violations, "registered account-wide market condition violation");
+                    }
+                    if let Some((_, _, monitor)) = &market_condition_monitor
+                        && let Err(violations) = monitor.on_equity_update(equity)
+                    {
+                        tracing::warn!(?violations, "account-wide market condition violation");
+                    }
+                }
+                if let Some((_, _, read_handle)) = &market_condition_monitor {
                     let open_symbols: Vec<String> = ledger.positions().keys().cloned().collect();
                     let reduce_fractions = read_handle.reduce_fractions(&open_symbols);
                     let de_risking_orders =
@@ -1049,6 +1133,12 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                                 // orders are the executor's business.
                                 if let Some(checker) = &risk_checker {
                                     checker.on_order_accepted(&intent, timestamp);
+                                    if let Some(capture) = &mut observation_capture {
+                                        capture.record_order_acceptance(&intent, intent_id, crate::observation_receipt::AcceptedRiskOrder::Parent(parent_id.0), timestamp, all_fills.len())
+                                             .map_err(|error| ApexesError::InvalidBacktestConfig {
+                                                reason: format!("order acceptance capture refused: {error}"),
+                                            })?;
+                                    }
                                 }
                                 correlation.bind_parent(parent_id,intent_id);
                                 strategy.on_parent_outcome(&ParentOutcome { intent_id, at: timestamp, kind: ParentOutcomeKind::Submitted { id: parent_id, intent: &intent } });
@@ -1102,6 +1192,12 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                             // `OrderManager`), so it is the single owner of this signal.
                             if let Some(checker) = &risk_checker {
                                 checker.on_order_accepted(&intent, timestamp);
+                                if let Some(capture) = &mut observation_capture {
+                                    capture.record_order_acceptance(&intent, intent_id, crate::observation_receipt::AcceptedRiskOrder::Direct(order.id), timestamp, all_fills.len())
+                                        .map_err(|error| ApexesError::InvalidBacktestConfig {
+                                            reason: format!("order acceptance capture refused: {error}"),
+                                        })?;
+                                }
                             }
                             correlation.bind_order(order.id,intent_id);
                             if !fills.is_empty() {
@@ -1125,6 +1221,12 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                                                 symbol = %fill.symbol,
                                                 "in-trade risk monitor flagged a violation"
                                             );
+                                        }
+                                        if let Some(capture) = &mut observation_capture {
+                                            capture.record_risk_fill(fill.id, true, all_fills.len(), ledger.positions(), ledger.balances())
+                                                .map_err(|error| ApexesError::InvalidBacktestConfig {
+                                                    reason: format!("risk fill capture refused: {error}"),
+                                                })?;
                                         }
                                     }
                                 }
@@ -1189,6 +1291,11 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                         if let Some(capture) = &mut observation_capture {
                             capture.record(*cursor, &event).map_err(|error| ApexesError::InvalidBacktestConfig {
                                 reason: format!("completed observation capture refused: {error}"),
+                            })?;
+                            // Every applied market-arm fill saw this iteration's
+                            // price maintenance and no later market observation.
+                            capture.record_applied_fills(&all_fills[before..]).map_err(|error| ApexesError::InvalidBacktestConfig {
+                                reason: format!("fill observation prefix capture refused: {error}"),
                             })?;
                         }
                     } else {
@@ -1305,7 +1412,9 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     &mut supplemental_seen,
                     &fills,
                     config.risk_free_return,
+                    observation_capture.as_mut(),
                 );
+                let (applied, risk_capture_error) = applied;
                 // A managed executor closes the submission gate until
                 // this acknowledgement succeeds, or latches a fault.
                 executor.acknowledge_supplemental_fills(&fills, applied).await;
@@ -1325,6 +1434,17 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     if returned {
                         crate::live_terminal_notifications::deliver(&mut strategy, executor.as_ref(), ems.as_ref()).await;
                     }
+                }
+                if let Some(error) = risk_capture_error {
+                    return Err(ApexesError::InvalidBacktestConfig {
+                        reason: format!("supplemental risk fill capture refused: {error}"),
+                    });
+                }
+                if let Some(capture) = &mut observation_capture {
+                    // No market price maintenance occurs in this select arm.
+                    capture.record_applied_fills(newly_applied).map_err(|error| ApexesError::InvalidBacktestConfig {
+                        reason: format!("fill observation prefix capture refused: {error}"),
+                    })?;
                 }
                 overall_tracker.record_equity_point(now, equity);
                 if let Some(tracker) = &mut evaluation {
@@ -1372,6 +1492,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 reason: format!("completed observation receipt refused: {error}"),
             })?;
         if let Some(capture) = &mut captured {
+            capture.opening_risk = opening_risk;
             capture.ledger = Some(ledger.inspect_evidence().map_err(|error| {
                 ApexesError::InvalidBacktestConfig {
                     reason: format!("ledger evidence capture refused: {error}"),
@@ -1408,6 +1529,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 tiers.sort_by(|a, b| a.0.cmp(&b.0));
                 capture.margin_tiers = Some(tiers);
             }
+            capture.closing_risk_captured_at = Some(chrono::Utc::now());
         }
         if let Some(capture) = &captured {
             let bytes =
@@ -1749,8 +1871,10 @@ fn apply_supplemental_fills(
     seen: &mut HashSet<FillId>,
     new_fills: &[Fill],
     risk_free_return: Decimal,
-) -> bool {
+    mut capture: Option<&mut crate::observation_receipt::ObservationCapture>,
+) -> (bool, Option<crate::observation_receipt::ObservationError>) {
     let mut applied = true;
+    let mut capture_error = None;
     for fill in new_fills {
         if seen.contains(&fill.id) {
             continue;
@@ -1771,18 +1895,30 @@ fn apply_supplemental_fills(
             fill,
             risk_free_return,
         );
-        if let Some(checker) = risk_checker
-            && let Err(violations) = checker.on_fill(fill, ledger.positions(), ledger.balances())
-        {
-            tracing::warn!(?violations, symbol = %fill.symbol, "in-trade risk monitor flagged a violation");
+        if let Some(checker) = risk_checker {
+            if let Some(capture) = capture.as_deref_mut()
+                && capture_error.is_none()
+                && let Err(error) = capture.record_risk_fill(
+                    fill.id,
+                    false,
+                    all_fills.len(),
+                    ledger.positions(),
+                    ledger.balances(),
+                )
+            {
+                capture_error = Some(error);
+            }
+            if let Err(violations) = checker.on_fill(fill, ledger.positions(), ledger.balances()) {
+                tracing::warn!(?violations, symbol = %fill.symbol, "in-trade risk monitor flagged a violation");
+            }
         }
     }
-    applied
+    (applied, capture_error)
 }
 
 /// Returns the most recent Binance-aligned 8-hour UTC boundary
 /// (00:00/08:00/16:00) at or before `timestamp`.
-fn last_funding_boundary(
+pub(crate) fn last_funding_boundary(
     timestamp: chrono::DateTime<chrono::Utc>,
 ) -> chrono::DateTime<chrono::Utc> {
     use chrono::Timelike;
@@ -1997,6 +2133,7 @@ mod tests {
             &mut HashSet::new(),
             &fills,
             Decimal::ZERO,
+            None,
         );
         (ledger, all_fills)
     }

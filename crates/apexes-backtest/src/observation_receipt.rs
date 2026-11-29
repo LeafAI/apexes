@@ -1,6 +1,6 @@
 //! Offline ordered observation receipt. A digest proves equality with
 //! independently retained records, not source completeness or capture.
-use apexes_core::{MarketEvent, Venue};
+use apexes_core::{Fill, FillId, MarketEvent, Venue};
 use apexes_strategy::checkpoint::StateCursor;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -181,6 +181,137 @@ impl ObservationReceipt {
     }
 }
 
+/// Loop-local observation availability at successful ledger fill application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FillObservationPrefix {
+    pub fill_id: FillId,
+    /// Number of observations processed through price maintenance.
+    pub observations: usize,
+}
+
+/// Exact local valuation inputs used by the existing ledger equity
+/// calculation. A missing mark means the ledger used its unit-price
+/// fallback, not an independently sourced asset valuation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EquityBalanceInput {
+    pub asset: String,
+    pub balance: rust_decimal::Decimal,
+    pub mark: Option<rust_decimal::Decimal>,
+}
+
+/// Actual immediate-mode equity sample after funding and before de-risking.
+/// Fill count is the successful application prefix at this exact point,
+/// including earlier supplemental fills. No exchange provenance is implied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EquityObservation {
+    pub observation: usize,
+    pub applied_fills: usize,
+    pub funding_boundary: chrono::DateTime<chrono::Utc>,
+    pub inputs: Vec<EquityBalanceInput>,
+    /// None distinguishes an unavailable valuation from valid zero.
+    pub valuation: Option<rust_decimal::Decimal>,
+    pub dispatched: rust_decimal::Decimal,
+}
+
+impl EquityObservation {
+    fn validate(&self) -> Result<(), ObservationError> {
+        use rust_decimal::Decimal;
+        if self.inputs.len() > 128
+            || !self.inputs.windows(2).all(|w| w[0].asset < w[1].asset)
+            || self.inputs.iter().any(|i| {
+                i.asset.is_empty()
+                    || i.asset.len() > 128
+                    || i.asset.chars().any(char::is_control)
+                    || i.balance.is_zero()
+            })
+            || self.dispatched != self.valuation.unwrap_or(Decimal::ZERO)
+        {
+            return Err(ObservationError::Mismatch);
+        }
+        let computed = self.inputs.iter().try_fold(Decimal::ZERO, |sum, row| {
+            sum.checked_add(row.balance.checked_mul(row.mark.unwrap_or(Decimal::ONE))?)
+        });
+        // Unavailable results remain explicitly unqualified; a present
+        // result must match the exact local arithmetic.
+        if self.valuation.is_some() && computed != self.valuation {
+            return Err(ObservationError::Mismatch);
+        }
+        Ok(())
+    }
+}
+
+/// The returned identity at the actual registered acceptance callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptedRiskOrder {
+    Direct(apexes_core::OrderId),
+    Parent(uuid::Uuid),
+}
+
+/// The exact projection consumed by the built-in daily limit counters,
+/// plus local correlation and the successful fill prefix at dispatch.
+/// Not an inference from terminal order status or an execution permit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrderAcceptanceObservation {
+    pub observation: usize,
+    pub applied_fills: usize,
+    pub intent_ordinal: u64,
+    pub returned: AcceptedRiskOrder,
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub venue: Venue,
+    pub symbol: String,
+    pub asset_class: apexes_core::AssetClass,
+    pub side: apexes_core::Side,
+    pub quantity: rust_decimal::Decimal,
+}
+
+/// Actual circuit-breaker input projection at a registered fill callback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RiskFillObservation {
+    pub fill_id: apexes_core::FillId,
+    pub observations: usize,
+    pub applied_fills: usize,
+    pub positions: Vec<(String, rust_decimal::Decimal)>,
+    pub balances: Vec<(String, rust_decimal::Decimal)>,
+}
+
+/// Actual position-monitor input, before liquidation or de-risking.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarginTickObservation {
+    pub observation: usize,
+    pub applied_fills: usize,
+    pub funding_boundary: chrono::DateTime<chrono::Utc>,
+    pub statuses: Vec<(String, apexes_strategy::PositionMarginStatus)>,
+}
+
+/// Actual pre-event risk state, including explicit absence of configured
+/// checkers. Timestamp is consumer UTC, not the market source clock.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpeningRiskSnapshot {
+    pub captured_at: chrono::DateTime<chrono::Utc>,
+    pub registered_risk: Option<apexes_risk::RegisteredRiskSnapshot>,
+    pub market_monitor: Option<apexes_risk::MarketConditionSnapshot>,
+}
+
+impl OpeningRiskSnapshot {
+    fn validate(&self) -> Result<(), ObservationError> {
+        if let Some(risk) = &self.registered_risk {
+            risk.validate().map_err(|_| ObservationError::Encoding)?;
+        }
+        if let Some(market) = &self.market_monitor {
+            market.validate().map_err(|_| ObservationError::Encoding)?;
+        }
+        Ok(())
+    }
+}
+
 /// Actual loop-local observations returned only after the existing
 /// checkpoint publication has acknowledged success. Coverage remains
 /// partial; this cannot prove upstream completeness or risk restoration.
@@ -205,6 +336,27 @@ pub struct CapturedObservations {
     /// Actual basic loop-local ledger maps; absent on legacy receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger: Option<crate::ledger_evidence::LedgerEvidence>,
+    /// Actual applied-fill order and observation prefix, absent on legacy captures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_observation_prefixes: Option<Vec<FillObservationPrefix>>,
+    /// None on legacy captures; Some records actual pre-event inspection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_risk: Option<OpeningRiskSnapshot>,
+    /// Consumer UTC at the actual closing risk inspection; absent on legacy captures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing_risk_captured_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// None on legacy captures; empty when no risk dispatch was configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equity_observations: Option<Vec<EquityObservation>>,
+    /// Absent on legacy captures; empty means no registered callbacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_acceptances: Option<Vec<OrderAcceptanceObservation>>,
+    /// Legacy absence is distinct from an actual empty callback sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_fill_observations: Option<Vec<RiskFillObservation>>,
+    /// Absent on legacy captures; empty only when no registered checker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_ticks: Option<Vec<MarginTickObservation>>,
 }
 
 const MAX_CAPTURE_BYTES: usize = 68 * 1024 * 1024;
@@ -219,11 +371,56 @@ struct CaptureEnvelope {
 impl CapturedObservations {
     fn validate(&self) -> Result<(), ObservationError> {
         self.receipt.verify(&self.scope, &self.records)?;
+        if let Some(opening) = &self.opening_risk {
+            opening.validate()?;
+        }
+        if let (Some(opening), Some(closing)) = (&self.opening_risk, self.closing_risk_captured_at)
+            && closing < opening.captured_at
+        {
+            return Err(ObservationError::Time);
+        }
         if let Some(ledger) = &self.ledger {
             ledger.validate(&self.scope)?;
             if let Some(fees) = &ledger.fee_valuation {
                 fees.validate_through(self.receipt.through.observed_at)?;
             }
+        }
+
+        if let Some(prefixes) = &self.fill_observation_prefixes {
+            let decisions = self
+                .ledger
+                .as_ref()
+                .and_then(|l| l.fee_valuation.as_ref())
+                .and_then(|f| f.decisions.as_deref())
+                .ok_or(ObservationError::Mismatch)?;
+            if prefixes.len() > crate::fee_evidence::MAX_DECISIONS
+                || prefixes.len() != decisions.len()
+                || prefixes
+                    .windows(2)
+                    .any(|w| w[0].observations > w[1].observations)
+                || prefixes
+                    .iter()
+                    .zip(decisions)
+                    .any(|(p, d)| p.fill_id != d.fill_id || p.observations > self.records.len())
+            {
+                return Err(ObservationError::Mismatch);
+            }
+        }
+
+        if let Some(samples) = &self.equity_observations {
+            self.validate_equity_observations(samples)?;
+        }
+
+        if let Some(accepted) = &self.order_acceptances {
+            self.validate_order_acceptances(accepted)?;
+        }
+
+        if let Some(callbacks) = &self.risk_fill_observations {
+            self.validate_risk_fills(callbacks)?;
+        }
+
+        if let Some(ticks) = &self.margin_ticks {
+            self.validate_margin_ticks(ticks)?;
         }
 
         if let Some(market) = &self.market_monitor {
@@ -268,6 +465,228 @@ impl CapturedObservations {
         Ok(())
     }
 
+    fn validate_margin_ticks(
+        &self,
+        ticks: &[MarginTickObservation],
+    ) -> Result<(), ObservationError> {
+        if ticks.len()
+            != if self.registered_risk.is_some() {
+                self.records.len()
+            } else {
+                0
+            }
+        {
+            return Err(ObservationError::Mismatch);
+        }
+        let prefixes = self
+            .fill_observation_prefixes
+            .as_deref()
+            .unwrap_or_default();
+        let mut prior = 0;
+        for (i, tick) in ticks.iter().enumerate() {
+            let ordinal = i + 1;
+            let lower = prefixes.partition_point(|p| p.observations < ordinal);
+            let upper = prefixes.partition_point(|p| p.observations <= ordinal);
+            if tick.observation != ordinal
+                || tick.applied_fills < prior.max(lower)
+                || tick.applied_fills > upper
+                || tick.funding_boundary
+                    != crate::unified_loop::last_funding_boundary(
+                        self.records[i].cursor.observed_at,
+                    )
+                || tick.statuses.len() > 128
+                || !tick.statuses.windows(2).all(|w| w[0].0 < w[1].0)
+                || tick
+                    .statuses
+                    .iter()
+                    .any(|(s, _)| !self.scope.iter().any(|(_, symbol)| symbol == s))
+                || self
+                    .equity_observations
+                    .as_ref()
+                    .and_then(|samples| samples.get(i))
+                    .is_some_and(|sample| tick.applied_fills > sample.applied_fills)
+            {
+                return Err(ObservationError::Mismatch);
+            }
+            prior = tick.applied_fills;
+        }
+        Ok(())
+    }
+
+    /// Exact selected tick inputs; legacy absence cannot qualify.
+    pub fn qualify_margin_ticks(
+        &self,
+        independent: &[MarginTickObservation],
+    ) -> Result<(), ObservationError> {
+        self.validate()?;
+        if self.margin_ticks.as_deref() != Some(independent) {
+            return Err(ObservationError::Mismatch);
+        }
+        Ok(())
+    }
+
+    fn validate_risk_fills(
+        &self,
+        callbacks: &[RiskFillObservation],
+    ) -> Result<(), ObservationError> {
+        let prefixes = self
+            .fill_observation_prefixes
+            .as_deref()
+            .unwrap_or_default();
+        if callbacks.len() > MAX_RECORDS
+            || (!callbacks.is_empty() && self.registered_risk.is_none())
+        {
+            return Err(ObservationError::Mismatch);
+        }
+        let mut seen = HashSet::new();
+        let mut previous = (0, 0);
+        let indices: std::collections::HashMap<_, _> = prefixes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.fill_id, i))
+            .collect();
+        for c in callbacks {
+            let index = *indices.get(&c.fill_id).ok_or(ObservationError::Mismatch)?;
+            let lower = prefixes.partition_point(|p| p.observations < c.observations);
+            let upper = prefixes.partition_point(|p| p.observations <= c.observations);
+            if c.observations > self.records.len()
+                || c.observations < previous.0
+                || c.applied_fills < previous.1
+                || c.applied_fills <= index
+                || c.applied_fills < lower
+                || c.applied_fills > upper
+                || prefixes[index].observations != c.observations
+                || !seen.insert(c.fill_id)
+                || [&c.positions, &c.balances].iter().any(|rows| {
+                    rows.len() > 128
+                        || !rows.windows(2).all(|w| w[0].0 < w[1].0)
+                        || rows.iter().any(|(s, _)| {
+                            s.is_empty() || s.len() > 128 || s.chars().any(char::is_control)
+                        })
+                })
+            {
+                return Err(ObservationError::Mismatch);
+            }
+            previous = (c.observations, c.applied_fills);
+        }
+        Ok(())
+    }
+
+    pub fn qualify_risk_fills(
+        &self,
+        independent: &[RiskFillObservation],
+    ) -> Result<(), ObservationError> {
+        self.validate()?;
+        if self.risk_fill_observations.as_deref() != Some(independent) {
+            return Err(ObservationError::Mismatch);
+        }
+        Ok(())
+    }
+
+    fn validate_order_acceptances(
+        &self,
+        accepted: &[OrderAcceptanceObservation],
+    ) -> Result<(), ObservationError> {
+        if accepted.len() > MAX_RECORDS || (!accepted.is_empty() && self.registered_risk.is_none())
+        {
+            return Err(ObservationError::Mismatch);
+        }
+        let prefixes = self
+            .fill_observation_prefixes
+            .as_deref()
+            .unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut last = (0, 0, 0);
+        for a in accepted {
+            let index = a
+                .observation
+                .checked_sub(1)
+                .ok_or(ObservationError::Mismatch)?;
+            let record = self.records.get(index).ok_or(ObservationError::Mismatch)?;
+            let lower = prefixes.partition_point(|p| p.observations < a.observation);
+            let upper = prefixes.partition_point(|p| p.observations <= a.observation);
+            if a.observation < last.0
+                || a.applied_fills < last.1
+                || a.intent_ordinal <= last.2
+                || a.applied_fills < lower
+                || a.applied_fills > upper
+                || a.at != record.cursor.observed_at
+                || a.quantity <= rust_decimal::Decimal::ZERO
+                || !self.scope.contains(&(a.venue, a.symbol.clone()))
+                || !seen.insert(a.returned)
+                || match a.returned {
+                    AcceptedRiskOrder::Direct(id) => id.0.is_nil(),
+                    AcceptedRiskOrder::Parent(id) => id.is_nil(),
+                }
+            {
+                return Err(ObservationError::Mismatch);
+            }
+            last = (a.observation, a.applied_fills, a.intent_ordinal);
+        }
+        Ok(())
+    }
+
+    /// Independently selected exact callback projection; legacy absence refuses.
+    pub fn qualify_order_acceptances(
+        &self,
+        independent: &[OrderAcceptanceObservation],
+    ) -> Result<(), ObservationError> {
+        self.validate()?;
+        if self.order_acceptances.as_deref() != Some(independent) {
+            return Err(ObservationError::Mismatch);
+        }
+        Ok(())
+    }
+
+    fn validate_equity_observations(
+        &self,
+        samples: &[EquityObservation],
+    ) -> Result<(), ObservationError> {
+        let configured = self.registered_risk.is_some() || self.market_monitor.is_some();
+        if samples.len() != if configured { self.records.len() } else { 0 } {
+            return Err(ObservationError::Mismatch);
+        }
+        let prefixes = self
+            .fill_observation_prefixes
+            .as_deref()
+            .unwrap_or_default();
+        let mut previous_fills = 0;
+        for (i, sample) in samples.iter().enumerate() {
+            sample.validate()?;
+            let ordinal = i + 1;
+            let earliest = prefixes.partition_point(|p| p.observations < ordinal);
+            let latest = prefixes.partition_point(|p| p.observations <= ordinal);
+            if sample.observation != ordinal
+                || sample.applied_fills < earliest.max(previous_fills)
+                || sample.applied_fills > latest
+                || sample.funding_boundary
+                    != crate::unified_loop::last_funding_boundary(
+                        self.records[i].cursor.observed_at,
+                    )
+            {
+                return Err(ObservationError::Mismatch);
+            }
+            previous_fills = sample.applied_fills;
+        }
+        Ok(())
+    }
+
+    /// Compare independently retained samples to the exact durable inputs.
+    /// This is local evidence equality, not independently replayed ledger
+    /// state or proof of complete external valuation.
+    pub fn qualify_equity_observations(
+        &self,
+        independent: &[EquityObservation],
+    ) -> Result<(), ObservationError> {
+        self.validate()?;
+        if self.equity_observations.as_deref() != Some(independent)
+            || independent.iter().any(|s| s.valuation.is_none())
+        {
+            return Err(ObservationError::Mismatch);
+        }
+        Ok(())
+    }
+
     /// Compare an independently configured pristine offline candidate
     /// to the captured risk configuration and instrument scope. This is
     /// an evidence-only compatibility check, not a restore operation.
@@ -299,6 +718,28 @@ impl CapturedObservations {
         }
         if self.margin_tiers.as_deref() != margin_tiers {
             return Err(ObservationError::Mismatch);
+        }
+        Ok(())
+    }
+
+    /// Reconstruct isolated built-in risk state after exact candidate
+    /// qualification; all reconstructed instances are discarded.
+    /// Margin tiers are configuration evidence, not applied ledger state.
+    pub fn qualify_isolated_risk_restoration(
+        &self,
+        scope: &[(Venue, String)],
+        registered: Option<&apexes_risk::RegisteredRiskSnapshot>,
+        market: Option<&apexes_risk::MarketConditionSnapshot>,
+        margin_tiers: Option<&[(String, apexes_strategy::MarginTierTable)]>,
+    ) -> Result<(), ObservationError> {
+        self.qualify_offline_risk_candidate(scope, registered, market, margin_tiers)?;
+        if let (Some(a), Some(b)) = (&self.registered_risk, registered) {
+            a.qualify_isolated_restoration(b)
+                .map_err(|_| ObservationError::Mismatch)?;
+        }
+        if let (Some(a), Some(b)) = (&self.market_monitor, market) {
+            a.qualify_isolated_restoration(b)
+                .map_err(|_| ObservationError::Mismatch)?;
         }
         Ok(())
     }
@@ -352,6 +793,11 @@ pub(crate) struct ObservationCapture {
     scope: Vec<(Venue, String)>,
     records: Vec<CompletedObservation>,
     bytes: usize,
+    fill_observation_prefixes: Option<Vec<FillObservationPrefix>>,
+    equity_observations: Vec<EquityObservation>,
+    order_acceptances: Vec<OrderAcceptanceObservation>,
+    risk_fill_observations: Vec<RiskFillObservation>,
+    margin_ticks: Vec<MarginTickObservation>,
 }
 
 impl ObservationCapture {
@@ -366,6 +812,11 @@ impl ObservationCapture {
             scope,
             records: Vec::new(),
             bytes: 0,
+            fill_observation_prefixes: None,
+            equity_observations: Vec::new(),
+            order_acceptances: Vec::new(),
+            risk_fill_observations: Vec::new(),
+            margin_ticks: Vec::new(),
         }
     }
 
@@ -399,6 +850,171 @@ impl ObservationCapture {
         Ok(())
     }
 
+    /// Called after every market or supplemental application path, before
+    /// another market event can update the ledger's conversion prices.
+    pub(crate) fn record_applied_fills(&mut self, fills: &[Fill]) -> Result<(), ObservationError> {
+        let prefixes = self.fill_observation_prefixes.get_or_insert_with(Vec::new);
+        if fills.len() > crate::fee_evidence::MAX_DECISIONS.saturating_sub(prefixes.len()) {
+            return Err(ObservationError::Capacity);
+        }
+        prefixes.extend(fills.iter().map(|fill| FillObservationPrefix {
+            fill_id: fill.id,
+            observations: self.records.len(),
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn record_equity(
+        &mut self,
+        applied_fills: usize,
+        funding_boundary: chrono::DateTime<chrono::Utc>,
+        balances: &std::collections::HashMap<String, rust_decimal::Decimal>,
+        marks: &std::collections::HashMap<String, rust_decimal::Decimal>,
+        valuation: Option<rust_decimal::Decimal>,
+    ) -> Result<(), ObservationError> {
+        if self.equity_observations.len() >= MAX_RECORDS || balances.len() > 128 {
+            return Err(ObservationError::Capacity);
+        }
+        let inputs = crate::stable_order::entries(balances)
+            .into_iter()
+            .filter(|(_, balance)| !balance.is_zero())
+            .map(|(asset, balance)| EquityBalanceInput {
+                asset: asset.clone(),
+                balance: *balance,
+                mark: marks.get(asset).copied(),
+            })
+            .collect();
+        let sample = EquityObservation {
+            observation: self.records.len() + 1,
+            applied_fills,
+            funding_boundary,
+            inputs,
+            valuation,
+            dispatched: valuation.unwrap_or(rust_decimal::Decimal::ZERO),
+        };
+        sample.validate()?;
+        let size = serde_json::to_vec(&sample)
+            .map_err(|_| ObservationError::Encoding)?
+            .len();
+        self.bytes = self
+            .bytes
+            .checked_add(size)
+            .filter(|n| *n <= MAX_TOTAL_BYTES)
+            .ok_or(ObservationError::Capacity)?;
+        self.equity_observations.push(sample);
+        Ok(())
+    }
+
+    pub(crate) fn record_order_acceptance(
+        &mut self,
+        intent: &apexes_strategy::OrderIntent,
+        intent_id: Option<apexes_strategy::IntentId>,
+        returned: AcceptedRiskOrder,
+        at: chrono::DateTime<chrono::Utc>,
+        applied_fills: usize,
+    ) -> Result<(), ObservationError> {
+        if self.order_acceptances.len() >= MAX_RECORDS || intent.symbol.len() > 128 {
+            return Err(ObservationError::Capacity);
+        }
+        let sample = OrderAcceptanceObservation {
+            observation: self.records.len() + 1,
+            applied_fills,
+            intent_ordinal: intent_id.ok_or(ObservationError::Mismatch)?.0,
+            returned,
+            at,
+            venue: intent.venue,
+            symbol: intent.symbol.clone(),
+            asset_class: intent.asset_class,
+            side: intent.side,
+            quantity: intent.quantity,
+        };
+        let size = serde_json::to_vec(&sample)
+            .map_err(|_| ObservationError::Encoding)?
+            .len();
+        self.bytes = self
+            .bytes
+            .checked_add(size)
+            .filter(|n| *n <= MAX_TOTAL_BYTES)
+            .ok_or(ObservationError::Capacity)?;
+        self.order_acceptances.push(sample);
+        Ok(())
+    }
+
+    pub(crate) fn record_risk_fill(
+        &mut self,
+        fill_id: apexes_core::FillId,
+        market_event: bool,
+        applied_fills: usize,
+        positions: &std::collections::HashMap<String, apexes_strategy::Position>,
+        balances: &std::collections::HashMap<String, rust_decimal::Decimal>,
+    ) -> Result<(), ObservationError> {
+        if self.risk_fill_observations.len() >= MAX_RECORDS
+            || positions.len() > 128
+            || balances.len() > 128
+        {
+            return Err(ObservationError::Capacity);
+        }
+        let mut positions = positions
+            .iter()
+            .map(|(s, p)| (s.clone(), p.quantity))
+            .collect::<Vec<_>>();
+        let mut balances = balances
+            .iter()
+            .map(|(s, b)| (s.clone(), *b))
+            .collect::<Vec<_>>();
+        positions.sort_by(|a, b| a.0.cmp(&b.0));
+        balances.sort_by(|a, b| a.0.cmp(&b.0));
+        let sample = RiskFillObservation {
+            fill_id,
+            observations: self.records.len() + usize::from(market_event),
+            applied_fills,
+            positions,
+            balances,
+        };
+        let size = serde_json::to_vec(&sample)
+            .map_err(|_| ObservationError::Encoding)?
+            .len();
+        self.bytes = self
+            .bytes
+            .checked_add(size)
+            .filter(|n| *n <= MAX_TOTAL_BYTES)
+            .ok_or(ObservationError::Capacity)?;
+        self.risk_fill_observations.push(sample);
+        Ok(())
+    }
+
+    pub(crate) fn record_margin_tick(
+        &mut self,
+        applied_fills: usize,
+        funding_boundary: chrono::DateTime<chrono::Utc>,
+        statuses: &std::collections::HashMap<String, apexes_strategy::PositionMarginStatus>,
+    ) -> Result<(), ObservationError> {
+        if self.margin_ticks.len() >= MAX_RECORDS || statuses.len() > 128 {
+            return Err(ObservationError::Capacity);
+        }
+        let mut statuses = statuses
+            .iter()
+            .map(|(s, v)| (s.clone(), *v))
+            .collect::<Vec<_>>();
+        statuses.sort_by(|a, b| a.0.cmp(&b.0));
+        let sample = MarginTickObservation {
+            observation: self.records.len() + 1,
+            applied_fills,
+            funding_boundary,
+            statuses,
+        };
+        let size = serde_json::to_vec(&sample)
+            .map_err(|_| ObservationError::Encoding)?
+            .len();
+        self.bytes = self
+            .bytes
+            .checked_add(size)
+            .filter(|n| *n <= MAX_TOTAL_BYTES)
+            .ok_or(ObservationError::Capacity)?;
+        self.margin_ticks.push(sample);
+        Ok(())
+    }
+
     pub(crate) fn finish(
         self,
         through: StateCursor,
@@ -420,6 +1036,13 @@ impl ObservationCapture {
             market_monitor: None,
             margin_tiers: None,
             ledger: None,
+            fill_observation_prefixes: self.fill_observation_prefixes,
+            opening_risk: None,
+            closing_risk_captured_at: None,
+            equity_observations: Some(self.equity_observations),
+            order_acceptances: Some(self.order_acceptances),
+            risk_fill_observations: Some(self.risk_fill_observations),
+            margin_ticks: Some(self.margin_ticks),
         })
     }
 }
@@ -456,6 +1079,60 @@ mod tests {
     }
     fn scope() -> Vec<(Venue, String)> {
         vec![(Venue::Binance, "BTCUSDT".into())]
+    }
+
+    #[test]
+    fn equity_samples_preserve_inputs_and_refuse_invalid_valuation_or_order() {
+        let mut capture =
+            ObservationCapture::new(cursor(10, 0), ObservationClock::SourceAvailability, scope());
+        let item = trade(11, 1, 1);
+        let boundary = crate::unified_loop::last_funding_boundary(item.cursor.observed_at);
+        let balances = [("BTC".into(), dec!(2)), ("USDT".into(), dec!(3))]
+            .into_iter()
+            .collect();
+        let marks = [("BTC".into(), dec!(5))].into_iter().collect();
+        capture
+            .record_equity(0, boundary, &balances, &marks, Some(dec!(13)))
+            .unwrap();
+        capture.record(item.cursor, &item.event).unwrap();
+        let mut captured = capture.finish(item.cursor).unwrap();
+        captured.margin_ticks = None;
+        captured.registered_risk = Some(
+            apexes_risk::CompositeRiskChecker::new()
+                .inspect_registered_state()
+                .unwrap(),
+        );
+        let expected = captured.equity_observations.clone().unwrap();
+        captured.qualify_equity_observations(&expected).unwrap();
+        assert_eq!(expected[0].inputs[0].mark, Some(dec!(5)));
+        assert_eq!(expected[0].inputs[1].mark, None);
+        let bytes = captured.encode_durable().unwrap();
+        assert_eq!(
+            CapturedObservations::decode_durable(&bytes, cursor(10, 0), item.cursor).unwrap(),
+            captured
+        );
+        for mutate in [
+            |s: &mut EquityObservation| s.applied_fills = 1,
+            |s: &mut EquityObservation| s.observation = 2,
+            |s: &mut EquityObservation| s.funding_boundary += chrono::TimeDelta::seconds(1),
+            |s: &mut EquityObservation| s.inputs[0].mark = Some(dec!(6)),
+            |s: &mut EquityObservation| s.dispatched = dec!(0),
+        ] {
+            let mut changed = captured.clone();
+            mutate(&mut changed.equity_observations.as_mut().unwrap()[0]);
+            assert!(changed.encode_durable().is_err());
+        }
+        let mut legacy = captured.clone();
+        legacy.equity_observations = None;
+        assert!(legacy.encode_durable().is_ok());
+        assert!(legacy.qualify_equity_observations(&expected).is_err());
+        let mut unavailable = captured;
+        let samples = unavailable.equity_observations.as_mut().unwrap();
+        samples[0].valuation = None;
+        samples[0].dispatched = dec!(0);
+        let samples = samples.clone();
+        assert!(unavailable.encode_durable().is_ok());
+        assert!(unavailable.qualify_equity_observations(&samples).is_err());
     }
 
     #[test]
@@ -508,6 +1185,7 @@ mod tests {
             CapturedObservations::decode_durable(&noncanonical, cursor(10, 0), item.cursor)
                 .is_err()
         );
+        captured.margin_ticks = None;
         captured.registered_risk = Some(apexes_risk::RegisteredRiskSnapshot {
             version: 2,
             pre_trade: vec![],
@@ -536,6 +1214,68 @@ mod tests {
             .verify(&captured.scope, &captured.records)
             .unwrap();
         assert_eq!(captured.receipt.clock, ObservationClock::ConsumerUtc);
+    }
+
+    #[test]
+    fn applied_fill_prefixes_track_completed_price_maintenance_not_fill_time() {
+        let mut capture =
+            ObservationCapture::new(cursor(10, 0), ObservationClock::SourceAvailability, scope());
+        let fill = |at_seconds| Fill {
+            id: FillId(uuid::Uuid::new_v4()),
+            order_id: apexes_core::OrderId(uuid::Uuid::new_v4()),
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            side: apexes_core::Side::Buy,
+            price: dec!(100),
+            quantity: dec!(1),
+            fee: dec!(0),
+            fee_currency: None,
+            filled_at: at(at_seconds),
+            leverage: None,
+            margin_mode: None,
+        };
+        let before = fill(3);
+        capture
+            .record_applied_fills(std::slice::from_ref(&before))
+            .unwrap();
+        let first = trade(11, 1, 1);
+        capture.record(first.cursor, &first.event).unwrap();
+        let during = fill(1);
+        let supplemental = fill(0);
+        capture
+            .record_applied_fills(std::slice::from_ref(&during))
+            .unwrap();
+        capture
+            .record_applied_fills(std::slice::from_ref(&supplemental))
+            .unwrap();
+        let second = trade(12, 2, 2);
+        capture.record(second.cursor, &second.event).unwrap();
+        let later = fill(1);
+        capture
+            .record_applied_fills(std::slice::from_ref(&later))
+            .unwrap();
+        let captured = capture.finish(second.cursor).unwrap();
+        assert_eq!(
+            captured.fill_observation_prefixes.unwrap(),
+            vec![
+                FillObservationPrefix {
+                    fill_id: before.id,
+                    observations: 0
+                },
+                FillObservationPrefix {
+                    fill_id: during.id,
+                    observations: 1
+                },
+                FillObservationPrefix {
+                    fill_id: supplemental.id,
+                    observations: 1
+                },
+                FillObservationPrefix {
+                    fill_id: later.id,
+                    observations: 2
+                },
+            ]
+        );
     }
 
     #[test]

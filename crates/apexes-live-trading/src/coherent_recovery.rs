@@ -14,11 +14,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+#[derive(Clone, Copy)]
+enum FeeComparison {
+    Aggregates,
+    Decisions,
+    RealizedPnl,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoherentRecoverySelection {
     version: u32,
-    predecessor: RecoverySelection,
+    pub(crate) predecessor: RecoverySelection,
     boundary: CoherentCheckpointReceipt,
 }
 
@@ -530,7 +537,100 @@ impl CoherentRecoverySelection {
             &crate::ThirdAssetFeeEvidence,
         ),
     ) -> Result<(), CoherentInspectionError> {
-        let (retained, rates) = evidence;
+        self.inspect_fee_comparison(
+            store,
+            ems_postgres_url,
+            strategies,
+            instruments,
+            observations,
+            (evidence, FeeComparison::Aggregates),
+        )
+        .await
+    }
+
+    /// Require exact actual retained decisions as well as fee aggregates.
+    /// Does not establish historical provenance or execution authorization.
+    pub async fn inspect_captured_fee_decisions<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        instruments: &[Instrument],
+        observations: (
+            &crate::OpeningWalletEvidence,
+            &crate::RecoveryEvidenceWindow,
+            &crate::WalletEvidence,
+            chrono::DateTime<chrono::Utc>,
+        ),
+        evidence: (
+            &crate::ClosingPositionEvidence,
+            &crate::ThirdAssetFeeEvidence,
+        ),
+    ) -> Result<(), CoherentInspectionError> {
+        self.inspect_fee_comparison(
+            store,
+            ems_postgres_url,
+            strategies,
+            instruments,
+            observations,
+            (evidence, FeeComparison::Decisions),
+        )
+        .await
+    }
+
+    /// Require independent fee-bearing realized P&L, remaining rounded book
+    /// cost and exact valuation decisions. Open inventory can qualify only
+    /// for inspection; successor admission separately requires flat positions.
+    /// Does not establish historical provenance or execution authorization.
+    pub async fn inspect_captured_fee_bearing_pnl<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        instruments: &[Instrument],
+        observations: (
+            &crate::OpeningWalletEvidence,
+            &crate::RecoveryEvidenceWindow,
+            &crate::WalletEvidence,
+            chrono::DateTime<chrono::Utc>,
+        ),
+        evidence: (
+            &crate::ClosingPositionEvidence,
+            &crate::ThirdAssetFeeEvidence,
+        ),
+    ) -> Result<(), CoherentInspectionError> {
+        self.inspect_fee_comparison(
+            store,
+            ems_postgres_url,
+            strategies,
+            instruments,
+            observations,
+            (evidence, FeeComparison::RealizedPnl),
+        )
+        .await
+    }
+
+    async fn inspect_fee_comparison<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        instruments: &[Instrument],
+        observations: (
+            &crate::OpeningWalletEvidence,
+            &crate::RecoveryEvidenceWindow,
+            &crate::WalletEvidence,
+            chrono::DateTime<chrono::Utc>,
+        ),
+        comparison: (
+            (
+                &crate::ClosingPositionEvidence,
+                &crate::ThirdAssetFeeEvidence,
+            ),
+            FeeComparison,
+        ),
+    ) -> Result<(), CoherentInspectionError> {
+        let ((retained, rates), mode) = comparison;
         self.inspect_captured_ledger_reconciliation(
             store,
             ems_postgres_url,
@@ -567,11 +667,1174 @@ impl CoherentRecoverySelection {
             .ledger
             .as_ref()
             .ok_or(crate::LedgerContinuityError::CapturedLedgerMismatch)?;
-        rates.compare(
+        if !matches!(mode, FeeComparison::Aggregates) {
+            rates.compare_decisions(
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ledger,
+                instruments,
+                &fills,
+            )?;
+        } else {
+            rates.compare(
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ledger,
+                instruments,
+                &fills,
+            )?;
+        }
+        if matches!(mode, FeeComparison::RealizedPnl) {
+            crate::recovery_pnl::compare_fee_bearing_pnl(ledger, instruments, &fills)?;
+        }
+        Ok(())
+    }
+
+    /// Compare local fee classification and tracked balances against a
+    /// separately retained opening allocation and the exact account journal.
+    /// No fee conversion or external funding provenance is authenticated.
+    pub async fn inspect_external_fee_ownership<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        instruments: &[Instrument],
+        observations: (
+            &crate::OpeningWalletEvidence,
+            &crate::RecoveryEvidenceWindow,
+            &crate::WalletEvidence,
+            chrono::DateTime<chrono::Utc>,
+        ),
+        retained: (
+            &crate::ClosingPositionEvidence,
+            &crate::OpeningTrackedAssetEvidence,
+        ),
+    ) -> Result<(), CoherentInspectionError> {
+        self.inspect_closing_position_evidence(
+            store,
+            ems_postgres_url,
+            strategies,
+            instruments,
+            observations,
+            retained.0,
+        )
+        .await?;
+        let snapshot = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        let fills = snapshot
+            .fills
+            .into_iter()
+            .map(Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        let bytes = snapshot
+            .capture
+            .ok_or(crate::ObservationEvidenceError::Encoding)?;
+        let capture = apexes_backtest::observation_receipt::CapturedObservations::decode_durable(
+            &bytes,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(crate::ObservationEvidenceError::History)?;
+        let ledger = capture
+            .ledger
+            .as_ref()
+            .ok_or(crate::LedgerContinuityError::CapturedLedgerMismatch)?;
+        crate::recovery_fee_ownership::compare_external_fee_ownership(
+            retained.1,
+            observations.0,
+            observations.2,
+            ledger,
+            instruments,
+            &fills,
+        )?;
+        Ok(())
+    }
+
+    /// Qualify independent closing fee marks after exact historical fee and
+    /// P&L reconciliation. Marks are bounded by the market cursor, not wall
+    /// clock time; no current price acquisition or state application.
+    pub async fn inspect_captured_fee_revaluation<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        instruments: &[Instrument],
+        observations: (
+            &crate::OpeningWalletEvidence,
+            &crate::RecoveryEvidenceWindow,
+            &crate::WalletEvidence,
+            chrono::DateTime<chrono::Utc>,
+        ),
+        evidence: (
+            &crate::ClosingPositionEvidence,
+            &crate::ThirdAssetFeeEvidence,
+            &crate::ClosingFeeMarkEvidence,
+        ),
+    ) -> Result<(), CoherentInspectionError> {
+        self.inspect_captured_fee_bearing_pnl(
+            store,
+            ems_postgres_url,
+            strategies,
+            instruments,
+            observations,
+            (evidence.0, evidence.1),
+        )
+        .await?;
+        let capture = self
+            .inspect_durable_capture(store, ems_postgres_url)
+            .await?;
+        let ledger = capture
+            .ledger
+            .as_ref()
+            .ok_or(crate::LedgerContinuityError::CapturedLedgerMismatch)?;
+        evidence.2.compare(
             &self.boundary,
             self.predecessor.owner_fingerprint(),
             ledger,
             instruments,
+        )?;
+        Ok(())
+    }
+
+    /// Combine the local fee classification, historical fee decisions,
+    /// realized attribution and closing fee marks. The existing account
+    /// and owned-position restrictions remain mandatory.
+    pub async fn inspect_combined_fee_evidence<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        instruments: &[Instrument],
+        observations: (
+            &crate::OpeningWalletEvidence,
+            &crate::RecoveryEvidenceWindow,
+            &crate::WalletEvidence,
+            chrono::DateTime<chrono::Utc>,
+        ),
+        evidence: (
+            &crate::ClosingPositionEvidence,
+            &crate::OpeningTrackedAssetEvidence,
+            &crate::ThirdAssetFeeEvidence,
+            &crate::ClosingFeeMarkEvidence,
+        ),
+    ) -> Result<(), CoherentInspectionError> {
+        self.inspect_closing_position_evidence(
+            store,
+            ems_postgres_url,
+            strategies,
+            instruments,
+            observations,
+            evidence.0,
+        )
+        .await?;
+        let snapshot = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        let fills = snapshot
+            .fills
+            .into_iter()
+            .map(Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        let bytes = snapshot
+            .capture
+            .ok_or(crate::ObservationEvidenceError::Encoding)?;
+        let capture = apexes_backtest::observation_receipt::CapturedObservations::decode_durable(
+            &bytes,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(crate::ObservationEvidenceError::History)?;
+        let ledger = capture
+            .ledger
+            .as_ref()
+            .ok_or(crate::LedgerContinuityError::CapturedLedgerMismatch)?;
+        evidence.2.compare_with_ownership(
+            &self.boundary,
+            self.predecessor.owner_fingerprint(),
+            ledger,
+            instruments,
+            &fills,
+            (evidence.1, observations.0, observations.2),
+        )?;
+        crate::recovery_pnl::compare_fee_bearing_pnl(ledger, instruments, &fills)?;
+        evidence.3.compare(
+            &self.boundary,
+            self.predecessor.owner_fingerprint(),
+            ledger,
+            instruments,
+        )?;
+        Ok(())
+    }
+
+    /// Apply the exact journal to a fresh offline ledger only after
+    /// independent wallet, position, fee and retained observation evidence
+    /// qualification. Compare every captured map and attribution record;
+    /// never return a runnable ledger or advance a startup claim.
+    pub async fn inspect_isolated_ledger_application<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        instruments: &[Instrument],
+        observations: (
+            &crate::OpeningWalletEvidence,
+            &crate::RecoveryEvidenceWindow,
+            &crate::WalletEvidence,
+            chrono::DateTime<chrono::Utc>,
+        ),
+        evidence: (
+            (
+                &crate::ClosingPositionEvidence,
+                &crate::OpeningTrackedAssetEvidence,
+                &crate::ThirdAssetFeeEvidence,
+                &crate::ClosingFeeMarkEvidence,
+            ),
+            (
+                &crate::ConversionScopeEvidence,
+                &crate::ObservationBoundaryEvidence,
+            ),
+        ),
+    ) -> Result<(), CoherentInspectionError> {
+        let (evidence, history) = evidence;
+        self.inspect_combined_fee_evidence(
+            store,
+            ems_postgres_url,
+            strategies,
+            instruments,
+            observations,
+            evidence,
+        )
+        .await?;
+        self.inspect_retained_fill_observation_availability(
+            store,
+            ems_postgres_url,
+            instruments,
+            history,
+        )
+        .await?;
+        let snapshot = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        let fills = snapshot
+            .fills
+            .into_iter()
+            .map(Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        let capture = apexes_backtest::observation_receipt::CapturedObservations::decode_durable(
+            &snapshot
+                .capture
+                .ok_or(crate::ObservationEvidenceError::Encoding)?,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(crate::ObservationEvidenceError::History)?;
+        crate::recovery_ledger_application::compare_applied_ledger(
+            &capture,
+            instruments,
+            observations.0,
+            evidence.1,
+            &fills,
+        )?;
+        Ok(())
+    }
+
+    /// Issue only after isolated ledger and risk checks pass against the
+    /// same exact durable boundary. Never transition the startup claim.
+    pub async fn inspect_offline_transition<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::TransitionEvidence<'_>,
+    ) -> Result<crate::OfflineTransitionWitness, CoherentInspectionError> {
+        self.inspect_isolated_ledger_application(
+            store,
+            ems_postgres_url,
+            strategies,
+            evidence.instruments,
+            (
+                evidence.opening,
+                evidence.window,
+                evidence.closing,
+                evidence.inspected_at,
+            ),
+            (
+                (
+                    evidence.positions,
+                    evidence.allocation,
+                    evidence.fees,
+                    evidence.marks,
+                ),
+                (evidence.conversion, evidence.observations),
+            ),
+        )
+        .await?;
+        let capture = self
+            .inspect_durable_capture(store, ems_postgres_url)
+            .await?;
+        let scope = evidence
+            .instruments
+            .iter()
+            .map(|i| (i.venue, i.symbol.clone()))
+            .collect::<Vec<_>>();
+        capture
+            .qualify_isolated_risk_restoration(
+                &scope,
+                evidence.registered_risk,
+                evidence.market_monitor,
+                evidence.margin_tiers,
+            )
+            .map_err(crate::ObservationEvidenceError::History)?;
+        Ok(crate::OfflineTransitionWitness::issue(
+            self.predecessor.owner_fingerprint(),
+            self.predecessor.receipt(),
+            &self.boundary,
+            self,
+            evidence,
+        )?)
+    }
+
+    /// Stronger read-only historical qualification: require exact
+    /// independently replayed local equity samples in addition to the
+    /// complete offline transition. No live authority is returned.
+    pub async fn inspect_independent_equity_replay<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::TransitionEvidence<'_>,
+    ) -> Result<(), CoherentInspectionError> {
+        self.inspect_offline_transition(store, ems_postgres_url, strategies, evidence)
+            .await?;
+        self.inspect_replayed_equity_capture(
+            store,
+            ems_postgres_url,
+            evidence.instruments,
+            evidence.opening,
+            evidence.allocation,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn inspect_replayed_equity_capture(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        instruments: &[Instrument],
+        opening: &crate::OpeningWalletEvidence,
+        allocation: &crate::OpeningTrackedAssetEvidence,
+    ) -> Result<apexes_backtest::observation_receipt::CapturedObservations, CoherentInspectionError>
+    {
+        let snapshot = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        let fills = snapshot
+            .fills
+            .into_iter()
+            .map(Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        let capture = apexes_backtest::observation_receipt::CapturedObservations::decode_durable(
+            &snapshot
+                .capture
+                .ok_or(crate::ObservationEvidenceError::Encoding)?,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(crate::ObservationEvidenceError::History)?;
+        crate::recovery_ledger_application::compare_replayed_equity(
+            &capture,
+            instruments,
+            opening,
+            allocation,
+            &fills,
+        )?;
+        Ok(capture)
+    }
+
+    /// Requalify both independent wallet collections, the full offline
+    /// transition and causal equity inputs. Use only the selected actual
+    /// opening risk handoff to replay the market-monitor slots.
+    pub async fn inspect_independent_market_replay<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::ReceiptTransitionEvidence<'_>,
+        opening_risk: crate::OpeningRiskReceiptSelection<'_>,
+    ) -> Result<(), CoherentInspectionError> {
+        let (_, opening, _) = self
+            .qualify_receipt_bound_transition(store, ems_postgres_url, strategies, evidence)
+            .await?;
+        let independent = self
+            .inspect_opening_risk_receipt(
+                store,
+                ems_postgres_url,
+                opening_risk.receipt,
+                opening_risk.sha256,
+            )
+            .await?;
+        let capture = self
+            .inspect_replayed_equity_capture(
+                store,
+                ems_postgres_url,
+                evidence.instruments,
+                &opening.opening,
+                &opening.allocation,
+            )
+            .await?;
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::ObservationError::Mismatch;
+        if capture.opening_risk.as_ref() != Some(&independent) {
+            return Err(History(Mismatch).into());
+        }
+        Self::compare_market_progression(
+            &capture,
+            &independent,
+            evidence.registered_risk,
+            evidence.market_monitor,
+        )
+    }
+
+    fn compare_market_progression(
+        capture: &apexes_backtest::observation_receipt::CapturedObservations,
+        independent: &apexes_backtest::observation_receipt::OpeningRiskSnapshot,
+        registered_risk: Option<&apexes_risk::RegisteredRiskSnapshot>,
+        market_monitor: Option<&apexes_risk::MarketConditionSnapshot>,
+    ) -> Result<(), CoherentInspectionError> {
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::ObservationError::Mismatch;
+        let samples = capture
+            .equity_observations
+            .as_deref()
+            .ok_or(History(Mismatch))?;
+        if samples.len() != capture.records.len() {
+            return Err(History(Mismatch).into());
+        }
+        let events = capture
+            .records
+            .iter()
+            .zip(samples)
+            .map(|(r, s)| (&r.event, s.dispatched))
+            .collect::<Vec<_>>();
+        match (
+            &independent.registered_risk,
+            &capture.registered_risk,
+            registered_risk,
+        ) {
+            (Some(a), Some(b), Some(p)) => a
+                .qualify_market_replay(b, p, &events)
+                .map_err(|_| History(Mismatch))?,
+            (None, None, None) => (),
+            _ => return Err(History(Mismatch).into()),
+        }
+        match (
+            &independent.market_monitor,
+            &capture.market_monitor,
+            market_monitor,
+        ) {
+            (Some(a), Some(b), Some(p)) => a
+                .qualify_market_replay(b, p, &events)
+                .map_err(|_| History(Mismatch))?,
+            (None, None, None) => (),
+            _ => return Err(History(Mismatch).into()),
+        }
+        Ok(())
+    }
+
+    /// Qualify actual registered acceptance callbacks against exact
+    /// accepted OMS identities and independently replay the daily limit
+    /// counters. Requires the full historical equity inspection and a
+    /// selected actual opening risk handoff; no live authority.
+    pub async fn inspect_independent_limit_replay<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::TransitionEvidence<'_>,
+        opening_risk: crate::OpeningRiskReceiptSelection<'_>,
+    ) -> Result<(), CoherentInspectionError> {
+        self.inspect_independent_equity_replay(store, ems_postgres_url, strategies, evidence)
+            .await?;
+        let opening = self
+            .inspect_opening_risk_receipt(
+                store,
+                ems_postgres_url,
+                opening_risk.receipt,
+                opening_risk.sha256,
+            )
+            .await?;
+        let journal = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::{
+            CapturedObservations, ObservationError::Mismatch,
+        };
+        let capture = CapturedObservations::decode_durable(
+            journal.capture.as_deref().ok_or(History(Mismatch))?,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(History)?;
+        if capture.opening_risk.as_ref() != Some(&opening) {
+            return Err(History(Mismatch).into());
+        }
+        crate::recovery_limit_replay::compare_limit_callbacks(
+            &capture,
+            &journal,
+            opening.registered_risk.as_ref().ok_or(History(Mismatch))?,
+            evidence.registered_risk.ok_or(History(Mismatch))?,
+        )
+        .map_err(History)?;
+        Ok(())
+    }
+
+    /// Independently qualify the actual registered risk fill callbacks,
+    /// then compare exact circuit-breaker progression from the selected
+    /// opening risk handoff. No live checker or submission authority.
+    pub async fn inspect_independent_circuit_replay<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::TransitionEvidence<'_>,
+        opening_risk: crate::OpeningRiskReceiptSelection<'_>,
+    ) -> Result<(), CoherentInspectionError> {
+        self.inspect_independent_limit_replay(
+            store,
+            ems_postgres_url,
+            strategies,
+            evidence,
+            crate::OpeningRiskReceiptSelection {
+                receipt: opening_risk.receipt,
+                sha256: opening_risk.sha256,
+            },
+        )
+        .await?;
+        let opening = self
+            .inspect_opening_risk_receipt(
+                store,
+                ems_postgres_url,
+                opening_risk.receipt,
+                opening_risk.sha256,
+            )
+            .await?;
+        let journal = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::{
+            CapturedObservations, ObservationError::Mismatch,
+        };
+        let capture = CapturedObservations::decode_durable(
+            journal.capture.as_deref().ok_or(History(Mismatch))?,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(History)?;
+        if capture.opening_risk.as_ref() != Some(&opening) {
+            return Err(History(Mismatch).into());
+        }
+        let fills = journal
+            .fills
+            .into_iter()
+            .map(Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        crate::recovery_ledger_application::compare_replayed_risk_fills(
+            &capture,
+            evidence.instruments,
+            evidence.opening,
+            evidence.allocation,
+            &fills,
+        )?;
+        Self::compare_circuit_progression(
+            &capture,
+            &opening,
+            evidence.registered_risk.ok_or(History(Mismatch))?,
+            &fills,
+        )
+    }
+
+    fn compare_circuit_progression(
+        capture: &apexes_backtest::observation_receipt::CapturedObservations,
+        opening: &apexes_backtest::observation_receipt::OpeningRiskSnapshot,
+        pristine: &apexes_risk::RegisteredRiskSnapshot,
+        fills: &[Fill],
+    ) -> Result<(), CoherentInspectionError> {
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::ObservationError::Mismatch;
+        let by_id: std::collections::HashMap<_, _> = fills.iter().map(|f| (f.id, f)).collect();
+        let inputs = capture
+            .risk_fill_observations
+            .as_deref()
+            .ok_or(History(Mismatch))?
+            .iter()
+            .map(|c| {
+                let fill = by_id.get(&c.fill_id).ok_or(History(Mismatch))?;
+                let quantity = c
+                    .positions
+                    .iter()
+                    .find(|(s, _)| s == &fill.symbol)
+                    .map_or(rust_decimal::Decimal::ZERO, |(_, q)| *q);
+                let total_balance = c
+                    .balances
+                    .iter()
+                    .try_fold(rust_decimal::Decimal::ZERO, |total, (_, v)| {
+                        total.checked_add(*v)
+                    })
+                    .ok_or(History(Mismatch))?;
+                Ok::<_, crate::ObservationEvidenceError>(apexes_risk::CircuitFillInput {
+                    symbol: fill.symbol.clone(),
+                    quantity,
+                    total_balance,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        opening
+            .registered_risk
+            .as_ref()
+            .ok_or(History(Mismatch))?
+            .qualify_circuit_replay(
+                capture.registered_risk.as_ref().ok_or(History(Mismatch))?,
+                pristine,
+                &inputs,
+            )
+            .map_err(|_| History(Mismatch))?;
+        Ok(())
+    }
+
+    /// Qualify actual registered position-monitor ticks against the
+    /// isolated Spot ledger and the exact selected opening risk state.
+    /// Leveraged recovery is outside the coherent boundary's scope.
+    pub async fn inspect_independent_margin_replay<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::TransitionEvidence<'_>,
+        opening_risk: crate::OpeningRiskReceiptSelection<'_>,
+    ) -> Result<(), CoherentInspectionError> {
+        self.inspect_independent_circuit_replay(
+            store,
+            ems_postgres_url,
+            strategies,
+            evidence,
+            crate::OpeningRiskReceiptSelection {
+                receipt: opening_risk.receipt,
+                sha256: opening_risk.sha256,
+            },
+        )
+        .await?;
+        let opening = self
+            .inspect_opening_risk_receipt(
+                store,
+                ems_postgres_url,
+                opening_risk.receipt,
+                opening_risk.sha256,
+            )
+            .await?;
+        let journal = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::{
+            CapturedObservations, ObservationError::Mismatch,
+        };
+        let capture = CapturedObservations::decode_durable(
+            journal.capture.as_deref().ok_or(History(Mismatch))?,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(History)?;
+        if capture.opening_risk.as_ref() != Some(&opening) {
+            return Err(History(Mismatch).into());
+        }
+        let fills = journal
+            .fills
+            .into_iter()
+            .map(Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        crate::recovery_ledger_application::compare_replayed_margin_ticks(
+            &capture,
+            evidence.instruments,
+            evidence.opening,
+            evidence.allocation,
+            &fills,
+        )?;
+        Self::compare_margin_progression(
+            &capture,
+            &opening,
+            evidence.registered_risk.ok_or(History(Mismatch))?,
+        )
+    }
+
+    fn compare_margin_progression(
+        capture: &apexes_backtest::observation_receipt::CapturedObservations,
+        opening: &apexes_backtest::observation_receipt::OpeningRiskSnapshot,
+        pristine: &apexes_risk::RegisteredRiskSnapshot,
+    ) -> Result<(), CoherentInspectionError> {
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::ObservationError::Mismatch;
+        let ticks = capture
+            .margin_ticks
+            .as_deref()
+            .ok_or(History(Mismatch))?
+            .iter()
+            .map(|t| t.statuses.clone())
+            .collect::<Vec<_>>();
+        opening
+            .registered_risk
+            .as_ref()
+            .ok_or(History(Mismatch))?
+            .qualify_margin_replay(
+                capture.registered_risk.as_ref().ok_or(History(Mismatch))?,
+                pristine,
+                &ticks,
+            )
+            .map_err(|_| History(Mismatch))?;
+        Ok(())
+    }
+
+    /// One historical qualification covering all supported registered
+    /// risk slot kinds, the separate market monitor, and both selected
+    /// wallet and risk handoff pairs. No live authority is returned.
+    pub async fn inspect_receipt_bound_risk_progression<S: Strategy>(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        strategies: (S, S),
+        evidence: &crate::ReceiptTransitionEvidence<'_>,
+        handoffs: crate::RiskProgressionHandoffSelection<'_>,
+    ) -> Result<crate::RiskProgressionWitness, CoherentInspectionError> {
+        use crate::ObservationEvidenceError::History;
+        use apexes_backtest::observation_receipt::{
+            CapturedObservations, ObservationError::Mismatch,
+        };
+        let (transition, opening_wallet, closing_wallet) = self
+            .qualify_receipt_bound_transition(store, ems_postgres_url, strategies, evidence)
+            .await?;
+        let opening = self
+            .inspect_opening_risk_receipt(
+                store,
+                ems_postgres_url,
+                handoffs.opening.receipt,
+                handoffs.opening.sha256,
+            )
+            .await?;
+        let closing = self
+            .inspect_closing_risk_receipt(
+                store,
+                ems_postgres_url,
+                handoffs.closing.receipt,
+                handoffs.closing.sha256,
+            )
+            .await?;
+        let retained_at = handoffs.closing.receipt.retained_at();
+        if closing.market_monitor_unqualified
+            || closing.margin_monitor_unqualified
+            || opening.captured_at < opening_wallet.inspected_at
+            || opening.captured_at > closing.captured_at
+            || closing.captured_at > retained_at
+            || retained_at > closing_wallet.window.terminal_window.started_at
+        {
+            return Err(History(Mismatch).into());
+        }
+        let journal = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        let capture = CapturedObservations::decode_durable(
+            journal.capture.as_deref().ok_or(History(Mismatch))?,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(History)?;
+        if capture.opening_risk.as_ref() != Some(&opening)
+            || capture.closing_risk_captured_at != Some(closing.captured_at)
+            || capture.registered_risk != closing.registered_risk
+            || capture.market_monitor != closing.market_monitor
+            || capture.margin_tiers != closing.margin_tiers
+            || capture.market_monitor_unqualified
+            || capture.margin_monitor_unqualified
+        {
+            return Err(History(Mismatch).into());
+        }
+        // Narrow scope: require an actual registered checker and complete
+        // independently configured supported slot topology.
+        let registered = opening.registered_risk.as_ref().ok_or(History(Mismatch))?;
+        let pristine = evidence.registered_risk.ok_or(History(Mismatch))?;
+        registered
+            .qualify_isolated_restoration(pristine)
+            .map_err(|_| History(Mismatch))?;
+        let fills = journal
+            .fills
+            .iter()
+            .cloned()
+            .map(Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        let allocation = &opening_wallet.allocation;
+        let wallet = &opening_wallet.opening;
+        let instruments = evidence.instruments;
+        crate::recovery_ledger_application::compare_replayed_equity(
+            &capture,
+            instruments,
+            wallet,
+            allocation,
+            &fills,
+        )?;
+        Self::compare_market_progression(
+            &capture,
+            &opening,
+            Some(pristine),
+            evidence.market_monitor,
+        )?;
+        crate::recovery_limit_replay::compare_limit_callbacks(
+            &capture, &journal, registered, pristine,
+        )
+        .map_err(History)?;
+        crate::recovery_ledger_application::compare_replayed_risk_fills(
+            &capture,
+            instruments,
+            wallet,
+            allocation,
+            &fills,
+        )?;
+        Self::compare_circuit_progression(&capture, &opening, pristine, &fills)?;
+        crate::recovery_ledger_application::compare_replayed_margin_ticks(
+            &capture,
+            instruments,
+            wallet,
+            allocation,
+            &fills,
+        )?;
+        Self::compare_margin_progression(&capture, &opening, pristine)?;
+        Ok(crate::RiskProgressionWitness::issue(
+            transition,
+            handoffs.opening.sha256,
+            handoffs.closing.sha256,
+            opening.captured_at,
+            closing.captured_at,
+            retained_at,
+        )?)
+    }
+
+    /// Compare independently retained conversion-only scope to the exact
+    /// selected journal and capture. Never filters a recovery allowlist
+    /// or establishes ownership, market provenance, or startup authority.
+    pub async fn inspect_conversion_scope_evidence(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        instruments: &[Instrument],
+        retained: &crate::ConversionScopeEvidence,
+    ) -> Result<(), CoherentInspectionError> {
+        self.encode()?;
+        let snapshot = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        let fills = snapshot
+            .fills
+            .into_iter()
+            .map(Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        let bytes = snapshot
+            .capture
+            .ok_or(crate::ObservationEvidenceError::Encoding)?;
+        let capture = apexes_backtest::observation_receipt::CapturedObservations::decode_durable(
+            &bytes,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(crate::ObservationEvidenceError::History)?;
+        let ledger = capture
+            .ledger
+            .as_ref()
+            .ok_or(crate::LedgerContinuityError::CapturedLedgerMismatch)?;
+        retained.compare(
+            &self.boundary,
+            self.predecessor.owner_fingerprint(),
+            ledger,
+            instruments,
+            (&snapshot.orders, &fills),
+        )?;
+        Ok(())
+    }
+
+    /// Compare final conversion price windows with independently receipt-
+    /// bound completed observations. No replay, fill-time provenance or
+    /// authoritative market-source completeness is established.
+    pub async fn inspect_conversion_price_provenance(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        instruments: &[Instrument],
+        evidence: (
+            &crate::ConversionScopeEvidence,
+            &crate::ObservationBoundaryEvidence,
+        ),
+    ) -> Result<(), CoherentInspectionError> {
+        self.inspect_conversion_scope_evidence(store, ems_postgres_url, instruments, evidence.0)
+            .await?;
+        let capture = self
+            .inspect_durable_capture(store, ems_postgres_url)
+            .await?;
+        evidence.1.compare(
+            self.predecessor.owner_fingerprint(),
+            self.predecessor.receipt(),
+            &self.boundary,
+            &capture.scope,
+            &capture.records,
+        )?;
+        let ledger = capture
+            .ledger
+            .as_ref()
+            .ok_or(crate::LedgerContinuityError::CapturedLedgerMismatch)?;
+        evidence.0.compare_prices(ledger, &capture.records)?;
+        Ok(())
+    }
+
+    /// Check independently supplied fill-time observation prefixes against
+    /// the exact selected journal and captured valuation decisions.
+    /// A successful comparison does not authenticate the interleaving.
+    pub async fn inspect_fill_observation_availability(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        instruments: &[Instrument],
+        evidence: (
+            &crate::ConversionScopeEvidence,
+            &crate::ObservationBoundaryEvidence,
+            &crate::FillObservationAvailability,
+        ),
+    ) -> Result<(), CoherentInspectionError> {
+        self.compare_fill_observation_availability(
+            store,
+            ems_postgres_url,
+            instruments,
+            (evidence.0, evidence.1),
+            Some(evidence.2),
+        )
+        .await
+    }
+
+    /// Qualify the actual retained loop-local prefix against the selected
+    /// journal and independently selected scope and observation receipt.
+    /// Legacy captures are unqualified. This is not a callback receipt.
+    pub async fn inspect_retained_fill_observation_availability(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        instruments: &[Instrument],
+        evidence: (
+            &crate::ConversionScopeEvidence,
+            &crate::ObservationBoundaryEvidence,
+        ),
+    ) -> Result<(), CoherentInspectionError> {
+        self.compare_fill_observation_availability(
+            store,
+            ems_postgres_url,
+            instruments,
+            evidence,
+            None,
+        )
+        .await
+    }
+
+    /// Compare the actual retained cold-start valuation decisions to a
+    /// counterfactual opening history, without invoking strategy or ledger
+    /// mutation. A matching result does not prove source completeness.
+    pub async fn inspect_opening_valuation_preview(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        instruments: &[Instrument],
+        evidence: (
+            &crate::ConversionScopeEvidence,
+            &crate::ObservationBoundaryEvidence,
+            &crate::OpeningObservationEvidence,
+            &[apexes_backtest::observation_receipt::CompletedObservation],
+        ),
+    ) -> Result<crate::OpeningValuationPreview, CoherentInspectionError> {
+        self.inspect_retained_fill_observation_availability(
+            store,
+            ems_postgres_url,
+            instruments,
+            (evidence.0, evidence.1),
+        )
+        .await?;
+        let snapshot = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        let fills = snapshot
+            .fills
+            .into_iter()
+            .map(Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        let bytes = snapshot
+            .capture
+            .ok_or(crate::ObservationEvidenceError::Encoding)?;
+        let capture = apexes_backtest::observation_receipt::CapturedObservations::decode_durable(
+            &bytes,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(crate::ObservationEvidenceError::History)?;
+        evidence.2.compare(
+            self.predecessor.owner_fingerprint(),
+            self.predecessor.receipt(),
+            &capture.scope,
+            evidence.3,
+            fills.iter().map(|f| f.filled_at).min(),
+        )?;
+        let ledger = capture
+            .ledger
+            .as_ref()
+            .ok_or(crate::LedgerContinuityError::CapturedLedgerMismatch)?;
+        let witness = crate::FillObservationAvailability {
+            version: 1,
+            boundary: self.boundary.clone(),
+            owner_fingerprint: self.predecessor.owner_fingerprint().into(),
+            prefixes: capture
+                .fill_observation_prefixes
+                .ok_or(crate::LedgerContinuityError::FeeMismatch)?,
+        };
+        Ok(witness.compare_with_opening(
+            &self.boundary,
+            self.predecessor.owner_fingerprint(),
+            evidence.0,
+            ledger,
+            &capture.records,
+            &fills,
+            evidence.3,
+        )?)
+    }
+
+    async fn compare_fill_observation_availability(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        instruments: &[Instrument],
+        evidence: (
+            &crate::ConversionScopeEvidence,
+            &crate::ObservationBoundaryEvidence,
+        ),
+        supplied: Option<&crate::FillObservationAvailability>,
+    ) -> Result<(), CoherentInspectionError> {
+        self.inspect_conversion_price_provenance(
+            store,
+            ems_postgres_url,
+            instruments,
+            (evidence.0, evidence.1),
+        )
+        .await?;
+        let snapshot = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        let fills = snapshot
+            .fills
+            .into_iter()
+            .map(Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        let bytes = snapshot
+            .capture
+            .ok_or(crate::ObservationEvidenceError::Encoding)?;
+        let capture = apexes_backtest::observation_receipt::CapturedObservations::decode_durable(
+            &bytes,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(crate::ObservationEvidenceError::History)?;
+        let ledger = capture
+            .ledger
+            .as_ref()
+            .ok_or(crate::LedgerContinuityError::CapturedLedgerMismatch)?;
+        let actual;
+        let witness = match supplied {
+            Some(witness) => witness,
+            None => {
+                actual = crate::FillObservationAvailability {
+                    version: 1,
+                    boundary: self.boundary.clone(),
+                    owner_fingerprint: self.predecessor.owner_fingerprint().into(),
+                    prefixes: capture
+                        .fill_observation_prefixes
+                        .ok_or(crate::LedgerContinuityError::FeeMismatch)?,
+                };
+                &actual
+            }
+        };
+        witness.compare(
+            &self.boundary,
+            self.predecessor.owner_fingerprint(),
+            evidence.0,
+            ledger,
+            &capture.records,
             &fills,
         )?;
         Ok(())

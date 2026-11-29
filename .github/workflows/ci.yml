@@ -86,9 +86,23 @@ jobs:
       # CPU Vulkan driver (lavapipe) rather than skipping those assertions.
       - name: Configure headless Vulkan renderer
         shell: bash
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools
+          # Hosted Ubuntu mirrors occasionally return 503 or time out.
+          # Refresh package indexes on retry; never skip the renderer gate.
+          apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
+          for attempt in 1 2 3; do
+            if sudo apt-get "${apt_options[@]}" update &&
+               sudo apt-get "${apt_options[@]}" install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Failed to provision the headless Vulkan renderer after $attempt attempts"
+              exit 1
+            fi
+            echo "::warning::Vulkan package provisioning failed (attempt $attempt/3); retrying"
+            sleep "$((attempt * 10))"
+          done
           icd="$(dpkg -L mesa-vulkan-drivers | grep -E '/lvp_icd[^/]*\.json$' | head -n 1)"
           test -f "$icd"
           runtime_dir="$(mktemp -d "$RUNNER_TEMP/apexes-xdg.XXXXXX")"

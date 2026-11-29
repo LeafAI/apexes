@@ -17,8 +17,23 @@ pub mod coherent_recovery;
 pub mod flatten;
 pub mod halt;
 pub mod order_executor_adapter;
+mod recovery_conversion_scope;
 pub mod recovery_evidence_window;
+pub use recovery_conversion_scope::{
+    ConversionScopeEvidence, EvidenceInstrumentRole, EvidenceInstrumentScope,
+};
+mod recovery_fill_availability;
+pub use recovery_fill_availability::{
+    FillObservationAvailability, FillObservationPrefix, OpeningValuationDifference,
+    OpeningValuationPreview,
+};
 mod recovery_fee;
+mod recovery_fee_mark;
+pub use recovery_fee_mark::{ClosingFeeMarkEvidence, ClosingFeeMarkRate, ClosingFeeRevaluation};
+mod recovery_fee_ownership;
+pub use recovery_fee_ownership::OpeningTrackedAssetEvidence;
+mod recovery_pnl;
+mod recovery_rounding;
 pub use recovery_fee::{ThirdAssetFeeEvidence, ThirdAssetFeeRate};
 pub mod recovery_ledger;
 pub mod recovery_observation;
@@ -36,7 +51,8 @@ pub use order_executor_adapter::{
 pub use runner::{
     LiveTradingConfig, LiveTradingReport, run_live_trading,
     run_live_trading_with_checkpoint_on_stop, run_live_trading_with_observation_capture_on_stop,
-    run_live_trading_with_startup,
+    run_live_trading_with_opening_risk_handoff_on_stop,
+    run_live_trading_with_risk_boundary_handoffs_on_stop, run_live_trading_with_startup,
 };
 pub use spot_recovery::{SpotRecoveryError, SpotWalletBalance, recover_spot_positions};
 pub use startup_recovery::{
@@ -60,4 +76,109 @@ pub use recovery_ledger::{
 
 pub use recovery_risk::{RiskBoundaryEvidence, RiskEvidenceError};
 
-pub use recovery_observation::{ObservationBoundaryEvidence, ObservationEvidenceError};
+pub use recovery_observation::{
+    ObservationBoundaryEvidence, ObservationEvidenceError, OpeningObservationEvidence,
+};
+
+mod recovery_warmup;
+pub use recovery_warmup::{WarmupInspectionError, inspect_no_order_warmup};
+
+mod recovery_ledger_application;
+pub use recovery_ledger_application::OpeningEquityPreview;
+mod recovery_opening_marks;
+pub use recovery_opening_marks::{
+    OpeningMarkEvidenceSelection, OpeningMarkReceipt, OpeningMarkSource, SeededEquityHistory,
+    SeededEquitySample, SeededFirstEquityPreview, SeededFirstEquitySelection,
+};
+mod recovery_seeded_market_risk_receipt;
+pub use recovery_seeded_market_risk_receipt::{
+    SeededMarketRiskReceipt, SeededMarketRiskReceiptSelection,
+};
+mod recovery_seeded_circuit_risk_receipt;
+pub use recovery_seeded_circuit_risk_receipt::{
+    SeededCircuitRiskReceipt, SeededCircuitRiskReceiptSelection,
+};
+mod recovery_combined_seeded_risk_receipt;
+pub use recovery_combined_seeded_risk_receipt::{
+    CombinedSeededRiskReceipt, CombinedSeededRiskReceiptSelection,
+};
+mod recovery_remaining_seeded_risk_receipt;
+pub use recovery_remaining_seeded_risk_receipt::{
+    RemainingSeededRiskReceipt, RemainingSeededRiskReceiptSelection,
+};
+mod recovery_remaining_seeded_risk;
+pub use recovery_remaining_seeded_risk::{
+    ActualRemainingRiskSlot, RemainingSeededRiskQualification, RemainingSeededRiskSelection,
+};
+mod recovery_combined_seeded_risk;
+pub use recovery_combined_seeded_risk::{
+    CombinedSeededRiskProjection, CombinedSeededRiskSelection, RiskSlotRole, UnprojectedRiskKind,
+    UnprojectedRiskSlot,
+};
+mod recovery_seeded_circuit_risk;
+pub use recovery_seeded_circuit_risk::{SeededCircuitCallback, SeededCircuitRiskProjection};
+mod recovery_seeded_market_risk;
+pub use recovery_seeded_market_risk::{SeededMarketRiskEvidence, SeededMarketRiskProjection};
+mod recovery_seeded_execution_receipt;
+pub use recovery_seeded_execution_receipt::{
+    SeededExecutionReceipt, SeededExecutionReceiptSelection,
+};
+mod recovery_limit_replay;
+
+mod recovery_transition;
+pub use recovery_transition::{
+    OfflineTransitionWitness, ReceiptBoundTransitionWitness, ReceiptTransitionEvidence,
+    RiskProgressionHandoffSelection, RiskProgressionWitness, TransitionEvidence,
+};
+
+mod recovery_seeded_risk_sequence;
+pub use recovery_seeded_risk_sequence::{
+    SeededRiskSequenceQualification, SeededRiskSequenceRun, SeededRunExecutionIdentity,
+    inspect_seeded_risk_sequence,
+};
+mod recovery_seeded_risk_sequence_receipt;
+pub use recovery_seeded_risk_sequence_receipt::{
+    SeededRiskSequenceReceipt, SeededRiskSequenceReceiptSelection,
+    inspect_seeded_risk_sequence_receipt, requalify_seeded_risk_sequence_receipt,
+};
+mod recovery_seeded_risk_successor_receipt;
+pub use recovery_seeded_risk_successor_receipt::{
+    SeededRiskSuccessorReceipt, SeededRiskSuccessorReceiptSelection,
+    inspect_seeded_risk_successor_receipt, requalify_seeded_risk_successor_receipt,
+};
+mod recovery_successor;
+pub use recovery_successor::{
+    ReceiptBoundSuccessorRun, SeededRiskSuccessorQualification, SeededRiskSuccessorRun,
+    SuccessorContinuityError, SuccessorInspectionError, SuccessorRun, inspect_offline_successor,
+    inspect_receipt_bound_risk_successor, inspect_receipt_bound_successor,
+    inspect_seeded_risk_successor,
+};
+
+mod recovery_collection;
+pub use recovery_collection::{CollectedSpotEvidence, SpotCollectionError};
+
+mod recovery_collection_receipt;
+pub use recovery_collection_receipt::SpotCollectionReceipt;
+
+mod recovery_opening_collection;
+pub use recovery_opening_collection::{CollectedOpeningEvidence, OpeningCollectionError};
+
+mod recovery_opening_receipt;
+pub use recovery_opening_receipt::{OpeningClosingEvidenceSelection, OpeningCollectionReceipt};
+
+mod recovery_risk_successor_receipt;
+pub use recovery_risk_successor_receipt::{
+    ClosingRiskReceiptSelection, DualRiskHandoffSelection, DualRiskHandoffSuccessorReceipt,
+    OpeningRiskReceiptSelection, ProgressionBoundSuccessorReceipt, ProgressionBoundSuccessorRun,
+    RiskBoundSuccessorReceipt, RiskHandoffSuccessorReceipt,
+    inspect_dual_risk_handoff_successor_receipt, inspect_progression_bound_successor_receipt,
+    inspect_risk_bound_successor_receipt, inspect_risk_handoff_successor_receipt,
+};
+
+mod recovery_opening_risk_receipt;
+pub use recovery_opening_risk_receipt::{OpeningRiskHandoff, OpeningRiskReceipt};
+
+mod recovery_closing_risk_receipt;
+pub use recovery_closing_risk_receipt::{
+    ClosingRiskHandoff, ClosingRiskReceipt, ClosingRiskSnapshot, RiskBoundaryHandoffs,
+};

@@ -264,7 +264,8 @@ impl CompositeRiskChecker {
         }
     }
 
-    /// Runs every registered `MarketConditionEventMonitor::on_market_event`,
+    /// Runs each distinct actual shared market monitor once and each
+    /// independently registered nonshared event monitor once,
     /// collecting every violation from every monitor into one combined
     /// result. Called once per event-loop event (not once per tick like
     /// `on_tick`, since market-condition detection needs the raw event
@@ -273,15 +274,37 @@ impl CompositeRiskChecker {
         &self,
         event: &apexes_core::MarketEvent,
     ) -> Result<(), Vec<RiskViolation>> {
+        self.dispatch_market_monitors(|monitor| monitor.on_market_event(event))
+    }
+
+    /// Feed the same ledger equity sample to each distinct registered
+    /// event monitor. No execution authority is inferred from violations.
+    pub fn on_equity_update(&self, equity: Decimal) -> Result<(), Vec<RiskViolation>> {
+        self.dispatch_market_monitors(|monitor| monitor.on_equity_update(equity))
+    }
+
+    fn dispatch_market_monitors(
+        &self,
+        mut dispatch: impl FnMut(&mut dyn MarketConditionEventMonitor) -> Result<(), Vec<RiskViolation>>,
+    ) -> Result<(), Vec<RiskViolation>> {
         let mut monitors = self
             .market_condition_monitors
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let violations: Vec<RiskViolation> = monitors
-            .iter_mut()
-            .filter_map(|monitor| monitor.on_market_event(event).err())
-            .flatten()
-            .collect();
+        // Use actual ephemeral handle identity, not matching configuration
+        // or serialized alias numbers. Custom nonshared slots each run.
+        let mut seen = std::collections::HashSet::new();
+        let mut violations = Vec::new();
+        for monitor in monitors.iter_mut() {
+            if let Some(shared) = monitor.shared_monitor()
+                && !seen.insert(shared.key())
+            {
+                continue;
+            }
+            if let Err(errors) = dispatch(monitor.as_mut()) {
+                violations.extend(errors);
+            }
+        }
 
         if violations.is_empty() {
             Ok(())
@@ -420,9 +443,11 @@ mod tests {
         let fresh = make(limits.clone(), true);
         let before = fresh.inspect_registered_state().unwrap();
         retained.qualify_offline_candidate(&before).unwrap();
+        retained.qualify_isolated_restoration(&before).unwrap();
         assert_eq!(before, fresh.inspect_registered_state().unwrap());
         assert_eq!(retained, active.inspect_registered_state().unwrap());
         assert!(retained.qualify_offline_candidate(&retained).is_err());
+        assert!(retained.qualify_isolated_restoration(&retained).is_err());
         assert!(
             retained
                 .qualify_offline_candidate(
@@ -442,9 +467,11 @@ mod tests {
         let mut legacy = retained.clone();
         legacy.aliases = None;
         assert!(legacy.qualify_offline_candidate(&before).is_err());
+        assert!(legacy.qualify_isolated_restoration(&before).is_err());
         let mut unsupported = retained;
         unsupported.pre_trade[0] = crate::RegisteredRiskState::Unsupported;
         assert!(unsupported.qualify_offline_candidate(&before).is_err());
+        assert!(unsupported.qualify_isolated_restoration(&before).is_err());
     }
 
     #[test]
@@ -804,5 +831,66 @@ mod tests {
 
         let result = composite.on_market_event(&event);
         assert_eq!(result.unwrap_err().len(), 2);
+    }
+    #[test]
+    fn market_dispatch_deduplicates_actual_shared_handle_not_configuration() {
+        use crate::market_condition_monitor::MarketConditionEventAdapter;
+        use crate::{
+            MarketConditionConfig, MarketConditionMonitor, PriceSource, RegisteredRiskState,
+        };
+        let config = MarketConditionConfig {
+            volatility_window: 3,
+            volatility_threshold: dec!(1),
+            jump_threshold_pct: dec!(0.05),
+            sensitivity: dec!(1),
+            price_source: PriceSource::Trade,
+            account_equity_volatility_threshold: Some(dec!(1)),
+            include_spot: true,
+        };
+        let (pre, event, _) = MarketConditionMonitor::new(config.clone()).split();
+        let duplicate = MarketConditionEventAdapter(event.0.clone());
+        let (other_pre, other_event, _) = MarketConditionMonitor::new(config).split();
+        let composite = CompositeRiskChecker::new()
+            .with_pre_trade_check(Box::new(pre))
+            .with_pre_trade_check(Box::new(other_pre))
+            .with_market_condition_monitor(Box::new(event))
+            .with_market_condition_monitor(Box::new(duplicate))
+            .with_market_condition_monitor(Box::new(other_event));
+        let event = apexes_core::MarketEvent::Trade(apexes_core::TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            price: dec!(100),
+            quantity: dec!(1),
+            side: None,
+            trade_id: None,
+            timestamp: Utc::now(),
+        });
+        composite.on_market_event(&event).unwrap();
+        composite.on_equity_update(dec!(100)).unwrap();
+        let snapshot = composite.inspect_registered_state().unwrap();
+        let aliases = snapshot.aliases.as_ref().unwrap();
+        assert_eq!(aliases.market_condition[0], aliases.market_condition[1]);
+        assert_ne!(aliases.market_condition[0], aliases.market_condition[2]);
+        let states = snapshot.market_condition.as_ref().unwrap();
+        assert_eq!(states[0], snapshot.pre_trade[0]);
+        assert_eq!(states[2], snapshot.pre_trade[1]);
+        for state in states {
+            assert!(matches!(state, RegisteredRiskState::MarketCondition(s)
+                if s.symbols.len() == 1 && s.symbols[0].volatility.sample_count() == 1
+                    && s.equity_volatility.as_ref().is_some_and(|w| w.sample_count() == 1 && w.last() == Some(dec!(100)))));
+        }
+        composite.on_equity_update(dec!(110)).unwrap();
+        let violations = composite.on_equity_update(dec!(120)).unwrap_err();
+        assert_eq!(violations.len(), 2);
+        let snapshot = composite.inspect_registered_state().unwrap();
+        let states = snapshot.market_condition.as_ref().unwrap();
+        assert_eq!(states[0], states[1]);
+        assert_eq!(states[0], snapshot.pre_trade[0]);
+        assert_eq!(states[2], snapshot.pre_trade[1]);
+        for state in states {
+            assert!(matches!(state, RegisteredRiskState::MarketCondition(s)
+                if s.account_wide_reduce_fraction.is_some()
+                    && s.equity_volatility.as_ref().is_some_and(|w| w.sample_count() == 3 && w.last() == Some(dec!(120)))));
+        }
     }
 }

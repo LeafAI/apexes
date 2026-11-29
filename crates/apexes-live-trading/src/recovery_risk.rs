@@ -239,6 +239,7 @@ mod tests {
         )
         .unwrap();
         let snapshot = CoherentRecoverySnapshot {
+            accepted_intents: vec![],
             envelope: vec![],
             orders: vec![],
             fills: vec![],
@@ -312,6 +313,7 @@ mod tests {
         )
         .unwrap();
         let snapshot = CoherentRecoverySnapshot {
+            accepted_intents: vec![],
             envelope: vec![],
             orders: vec![],
             fills: vec![],
