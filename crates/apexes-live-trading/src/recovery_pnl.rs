@@ -90,10 +90,7 @@ impl SymbolState {
             }
             Side::Sell => {
                 if let Some(rounded) = &mut self.rounded {
-                    if !base_fee.is_zero() {
-                        return Err(E::Arithmetic);
-                    }
-                    rounded.sell(fill.quantity, fill.price)?;
+                    rounded.sell(fill.quantity, fill.price, base_fee)?;
                     if rounded.quantity.is_zero() {
                         rounded.qualify_flat()?;
                         self.rounded_closed = true;
@@ -416,7 +413,7 @@ mod tests {
         base_sell[1].fee_currency = Some("BTC".into());
         assert_eq!(
             compare_fee_bearing_pnl(&evidence, &instruments, &base_sell),
-            Err(E::Arithmetic)
+            Err(E::Execution)
         );
     }
 
@@ -484,6 +481,124 @@ mod tests {
         assert_eq!(
             compare_fee_bearing_pnl(&altered, &instruments, &fills),
             Err(E::RealizedPnlMismatch)
+        );
+    }
+
+    #[test]
+    fn rounded_base_sell_fees_match_actual_ledger_including_fee_consumed_flat_close() {
+        use apexes_backtest::ledger::PortfolioLedger;
+        let (_, instruments, templates) = fixture();
+        let mut ledger = PortfolioLedger::new(
+            instruments
+                .iter()
+                .map(|i| (i.symbol.clone(), i.clone()))
+                .collect(),
+            HashMap::from([("BTC".into(), dec!(0)), ("USDT".into(), dec!(1000))]),
+        );
+        let mut fills = Vec::new();
+        let basis = dec!(100) / dec!(0.999);
+        let mut expected_realized = Decimal::ZERO;
+        for (i, (side, quantity, price, fee, owned, cash)) in [
+            (
+                Side::Buy,
+                dec!(1),
+                dec!(100),
+                dec!(0.001),
+                dec!(0.999),
+                dec!(900),
+            ),
+            (
+                Side::Sell,
+                dec!(0.5),
+                dec!(110),
+                dec!(0.0005),
+                dec!(0.4985),
+                dec!(955),
+            ),
+            (
+                Side::Sell,
+                dec!(0.498),
+                dec!(90),
+                dec!(0.0005),
+                dec!(0),
+                dec!(999.82),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut f = templates[0].clone();
+            f.id = FillId(Uuid::new_v4());
+            f.order_id = OrderId(Uuid::new_v4());
+            f.filled_at = DateTime::from_timestamp(1_800_000_001 + i as i64, 0).unwrap();
+            f.side = side;
+            f.quantity = quantity;
+            f.price = price;
+            f.fee = fee;
+            f.fee_currency = Some("BTC".into());
+            ledger.observe_spot_price(&f.symbol, f.filled_at, price);
+            ledger.apply_fill(&f).unwrap();
+            fills.push(f);
+            let retained = ledger.inspect_evidence().unwrap();
+            assert_eq!(retained.positions[0].quantity, owned);
+            assert_eq!(retained.positions[0].average_entry_price, basis);
+            assert_eq!(
+                retained.balances,
+                vec![("BTC".into(), owned), ("USDT".into(), cash)]
+            );
+            if side == Side::Sell {
+                expected_realized += (price - basis) * quantity;
+                expected_realized -= basis * fee;
+                assert_eq!(
+                    retained.realized_pnl,
+                    vec![("BTCUSDT".into(), expected_realized)]
+                );
+            }
+            if i < 2 {
+                assert_eq!(
+                    compare_fee_bearing_pnl(&retained, &instruments, &fills),
+                    Err(E::Arithmetic)
+                );
+            }
+        }
+        let captured = ledger.inspect_evidence().unwrap();
+        compare_fee_bearing_pnl(&captured, &instruments, &fills).unwrap();
+        let fees = captured.fee_valuation.as_ref().unwrap();
+        let account = &fees.accounts[0];
+        assert_eq!(account.gross_quantity, dec!(0.002));
+        assert_eq!(account.gross_realized, dec!(0.02));
+        assert_eq!(account.historical_fee, dec!(0.2));
+        assert_eq!(account.fees, vec![("BTC".into(), dec!(0.002))]);
+        assert_eq!(
+            account.gross_realized + account.gross_quantity * (dec!(90) - account.entry)
+                - dec!(0.18),
+            dec!(-0.18)
+        );
+        let decisions = fees.decisions.as_ref().unwrap();
+        assert_eq!(decisions.len(), 3);
+        for (decision, expected) in decisions.iter().zip([dec!(0.1), dec!(0.055), dec!(0.045)]) {
+            assert_eq!(decision.source, FeeDecisionSource::Base);
+            assert_eq!(decision.asset, "BTC");
+            assert_eq!(decision.value, Some(expected));
+            assert!(!decision.external_fee);
+        }
+        let mut altered = captured.clone();
+        altered.realized_pnl[0].1 += basis * fills[2].fee;
+        assert_eq!(
+            compare_fee_bearing_pnl(&altered, &instruments, &fills),
+            Err(E::RealizedPnlMismatch)
+        );
+        let mut altered = captured.clone();
+        altered.positions[0].quantity = dec!(0.0005);
+        assert_eq!(
+            compare_fee_bearing_pnl(&altered, &instruments, &fills),
+            Err(E::RealizedPnlMismatch)
+        );
+        let mut overdraw = fills.clone();
+        overdraw[2].fee = dec!(0.0006);
+        assert_eq!(
+            compare_fee_bearing_pnl(&captured, &instruments, &overdraw),
+            Err(E::Execution)
         );
     }
 

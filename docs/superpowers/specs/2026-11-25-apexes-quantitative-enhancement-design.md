@@ -219,3 +219,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Managed accumulated-rounding successor](2026-11-29-apexes-managed-accumulated-successor-design.md) exercises two independently preserved four-fill managed Spot histories with accumulated rounded cost basis, exact net wallet reconciliation, causal risk/equity progression and durable successor receipt requalification. No production startup authority is introduced.
 
 [Interleaved rounded reacquisition](2026-11-29-apexes-interleaved-rounding-design.md) qualifies a partial liquidation before reacquisition and final flat close in two separately preserved managed histories, including carried realized P&L, residual budget and causal risk/equity progression. No production arithmetic or admission changes.
+
+[Rounded base sell commissions](2026-11-29-apexes-rounded-base-sell-fees-design.md) qualifies the separate rounded sale gain and native fee-cost loss, exact inventory debit and accumulated residual at a flat boundary. Existing runtime ledger and startup authority are unchanged.

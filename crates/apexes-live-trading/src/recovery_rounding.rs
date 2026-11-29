@@ -148,25 +148,47 @@ impl RoundedInventory {
         Ok(())
     }
 
-    pub(crate) fn sell(&mut self, quantity: Decimal, price: Decimal) -> Result<(), E> {
-        if quantity <= Decimal::ZERO || price <= Decimal::ZERO || quantity > self.quantity {
+    pub(crate) fn sell(
+        &mut self,
+        quantity: Decimal,
+        price: Decimal,
+        base_fee: Decimal,
+    ) -> Result<(), E> {
+        if quantity <= Decimal::ZERO || price <= Decimal::ZERO || base_fee < Decimal::ZERO {
+            return Err(E::Execution);
+        }
+        let spent = exact_add(quantity, base_fee)?;
+        if spent > self.quantity {
             return Err(E::Execution);
         }
         let proceeds = exact_mul(price, quantity)?;
-        let ideal_gain = Wide::decimal(proceeds).sub(Wide::product(quantity, self.entry)?)?;
+        // Fee inventory leaves without proceeds; its book cost belongs
+        // in the same telescoping economic residual as the sold inventory.
+        let ideal_gain = Wide::decimal(proceeds).sub(Wide::product(spent, self.entry)?)?;
         let difference = Wide::decimal(price)
             .sub(Wide::decimal(self.entry))?
             .round()?;
         let gain = Wide::product(difference, quantity)?.round()?;
         let before = Wide::decimal(self.realized.unwrap_or_default());
-        let realized = before.add(Wide::decimal(gain))?.round()?;
+        let after_sale = before.add(Wide::decimal(gain))?.round()?;
+        // PortfolioLedger books the sale gain first, then separately
+        // subtracts the rounded cost of the native fee. Do not combine
+        // those operations: intermediate rounding may change the result.
+        let realized = if base_fee.is_zero() {
+            after_sale
+        } else {
+            let loss = Wide::product(self.entry, base_fee)?.round()?;
+            Wide::decimal(after_sale)
+                .sub(Wide::decimal(loss))?
+                .round()?
+        };
         let residual = Wide::decimal(realized)
             .sub(before)?
             .sub(ideal_gain)?
             .abs()?;
         self.error_budget = self.error_budget.add(residual)?;
         self.economic = exact_add(self.economic, proceeds)?;
-        self.quantity = exact_add(self.quantity, -quantity)?;
+        self.quantity = exact_add(self.quantity, -spent)?;
         self.realized = Some(realized);
         Ok(())
     }
@@ -197,7 +219,9 @@ mod tests {
         assert_eq!(basis, dec!(100.10010010010010010010010010));
         let mut inventory = RoundedInventory::default();
         inventory.buy(dec!(0.999), dec!(100)).unwrap();
-        inventory.sell(dec!(0.999), dec!(110)).unwrap();
+        inventory
+            .sell(dec!(0.999), dec!(110), Decimal::ZERO)
+            .unwrap();
         inventory.qualify_flat().unwrap();
         let pnl = inventory.realized.unwrap();
         assert_eq!(pnl, dec!(9.89));
@@ -211,9 +235,11 @@ mod tests {
         inventory.buy(dec!(0.999), dec!(100)).unwrap();
         assert!(inventory.error_budget.n > 0);
         inventory.buy(dec!(0.999), dec!(102)).unwrap();
-        inventory.sell(dec!(0.5), dec!(110)).unwrap();
+        inventory.sell(dec!(0.5), dec!(110), Decimal::ZERO).unwrap();
         assert_eq!(inventory.qualify_flat(), Err(E::Arithmetic));
-        inventory.sell(dec!(1.498), dec!(90)).unwrap();
+        inventory
+            .sell(dec!(1.498), dec!(90), Decimal::ZERO)
+            .unwrap();
         assert_eq!(inventory.economic, dec!(-12.18));
         inventory.qualify_flat().unwrap();
         // The independently tracked economic residual cannot be bypassed
@@ -227,7 +253,7 @@ mod tests {
         let mut inventory = RoundedInventory::default();
         inventory.buy(dec!(0.999), dec!(100)).unwrap();
         let first_entry = inventory.entry;
-        inventory.sell(dec!(0.5), dec!(110)).unwrap();
+        inventory.sell(dec!(0.5), dec!(110), Decimal::ZERO).unwrap();
         let partial = inventory.realized.unwrap();
         assert_eq!(partial, (dec!(110) - first_entry) * dec!(0.5));
         assert_eq!(inventory.quantity, dec!(0.499));
@@ -241,7 +267,9 @@ mod tests {
         );
         assert!(inventory.error_budget.sub(partial_budget).unwrap().n >= 0);
         assert_eq!(inventory.qualify_flat(), Err(E::Arithmetic));
-        inventory.sell(dec!(1.498), dec!(90)).unwrap();
+        inventory
+            .sell(dec!(1.498), dec!(90), Decimal::ZERO)
+            .unwrap();
         assert_eq!(inventory.economic, dec!(-13.18));
         assert_eq!(
             inventory.realized,
@@ -250,6 +278,44 @@ mod tests {
         inventory.qualify_flat().unwrap();
         assert!(inventory.error_budget.n > 0);
         inventory.realized = Some(dec!(-13.17));
+        assert_eq!(inventory.qualify_flat(), Err(E::Arithmetic));
+    }
+
+    #[test]
+    fn base_sell_commission_debits_inventory_and_books_separate_rounded_loss() {
+        let mut inventory = RoundedInventory::default();
+        inventory.buy(dec!(0.999), dec!(100)).unwrap();
+        let basis = inventory.entry;
+        let initial_budget = inventory.error_budget;
+        // Refuse a fee that cannot be paid from the owned position,
+        // even when the gross sale quantity itself fits.
+        assert_eq!(
+            inventory.sell(dec!(0.999), dec!(110), dec!(0.0001)),
+            Err(E::Execution)
+        );
+        assert_eq!(
+            inventory.sell(dec!(0.5), dec!(110), dec!(-0.0001)),
+            Err(E::Execution)
+        );
+        assert_eq!(inventory.quantity, dec!(0.999));
+        assert_eq!(inventory.realized, None);
+        assert_eq!(inventory.error_budget.sub(initial_budget).unwrap().n, 0);
+
+        inventory.sell(dec!(0.5), dec!(110), dec!(0.0005)).unwrap();
+        let partial = (dec!(110) - basis) * dec!(0.5) - basis * dec!(0.0005);
+        assert_eq!(inventory.realized, Some(partial));
+        assert_eq!(inventory.quantity, dec!(0.4985));
+        assert_eq!(inventory.qualify_flat(), Err(E::Arithmetic));
+        // The final commission removes the last 0.0005 BTC.
+        inventory.sell(dec!(0.498), dec!(90), dec!(0.0005)).unwrap();
+        let mut realized = partial;
+        realized += (dec!(90) - basis) * dec!(0.498);
+        realized -= basis * dec!(0.0005);
+        assert_eq!(inventory.realized, Some(realized));
+        assert_eq!(inventory.quantity, Decimal::ZERO);
+        assert_eq!(inventory.economic, dec!(-0.18));
+        inventory.qualify_flat().unwrap();
+        inventory.realized = Some(realized + dec!(0.0001));
         assert_eq!(inventory.qualify_flat(), Err(E::Arithmetic));
     }
 
