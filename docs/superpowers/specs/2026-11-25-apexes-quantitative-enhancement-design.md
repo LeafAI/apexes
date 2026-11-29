@@ -267,3 +267,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Durable combined seeded-risk witness](2026-11-29-apexes-sealed-combined-risk-design.md) seals the independently selected full component receipts, common boundary and explicit registration coverage. Reading validates integrity and structure; independent complete combined qualification remains mandatory.
 
 [Remaining actual risk qualification](2026-11-29-apexes-remaining-seeded-risk-design.md) independently qualifies limit-counter acceptance progression, Spot margin ticks and unchanged static checks alongside the selected aggregate. It preserves the distinction between actual callback progression and counterfactual risk and does not qualify cold causal equity or grant restoration authority.
+
+[Durable remaining actual risk witness](2026-11-29-apexes-sealed-remaining-risk-design.md) seals the actual acceptance/tick chronology and remaining registered opening/closing snapshots alongside the selected complete aggregate, with independent fresh requalification required after reopening.
