@@ -15,6 +15,7 @@ const OWNER_SHA256: &str = "36683112f9f1a6b031c09636c206edda34a57d3c6ac8534ea7b0
 struct Probe {
     value: u64,
     observed: Arc<std::sync::Mutex<Vec<u64>>>,
+    observed_at: Arc<std::sync::Mutex<Vec<chrono::DateTime<Utc>>>>,
     fail_restore: bool,
 }
 
@@ -23,14 +24,16 @@ impl Probe {
         Self {
             value,
             observed: Default::default(),
+            observed_at: Default::default(),
             fail_restore: false,
         }
     }
 }
 
 impl Strategy for Probe {
-    fn on_market_event(&mut self, _: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
+    fn on_market_event(&mut self, _: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
         self.value += 1;
+        self.observed_at.lock().unwrap().push(ctx.now);
         self.observed.lock().unwrap().push(self.value);
         vec![]
     }
