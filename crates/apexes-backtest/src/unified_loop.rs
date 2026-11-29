@@ -714,10 +714,16 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 }
 
                 let margin_status = ledger.margin_status(&mark_prices, &config.margin_tiers);
-                if let Some(checker) = &risk_checker
-                    && let Err(violations) = checker.on_tick(&margin_status)
-                {
-                    tracing::warn!(?violations, "position monitor flagged a margin violation");
+                if let Some(checker) = &risk_checker {
+                    if let Err(violations) = checker.on_tick(&margin_status) {
+                        tracing::warn!(?violations, "position monitor flagged a margin violation");
+                    }
+                    if let Some(capture) = &mut observation_capture {
+                        capture.record_margin_tick(all_fills.len(), current_funding_boundary, &margin_status)
+                            .map_err(|error| ApexesError::InvalidBacktestConfig {
+                                reason: format!("margin tick capture refused: {error}"),
+                            })?;
+                    }
                 }
 
                 // Auto-liquidation: every position whose margin ratio has

@@ -403,6 +403,56 @@ impl RegisteredRiskSnapshot {
     }
 }
 
+impl RegisteredRiskSnapshot {
+    /// Replay only the margin monitor slots on private reconstructed
+    /// built-ins, preserving actual aliases. No runnable state escapes.
+    pub fn qualify_margin_replay(
+        &self,
+        closing: &Self,
+        pristine: &Self,
+        ticks: &[Vec<(String, apexes_strategy::PositionMarginStatus)>],
+    ) -> Result<(), E> {
+        self.qualify_offline_candidate(pristine)?;
+        closing.qualify_offline_candidate(pristine)?;
+        if ticks.len() > 8192
+            || ticks.iter().any(|tick| {
+                tick.len() > 128
+                    || !tick.windows(2).all(|w| w[0].0 < w[1].0)
+                    || tick.iter().any(|(s, _)| {
+                        s.is_empty() || s.len() > 128 || s.chars().any(char::is_control)
+                    })
+            })
+        {
+            return Err(E::Invalid);
+        }
+        let reconstructed = reconstruct(self)?;
+        if reconstructed.inspect_registered_state()? != *self {
+            return Err(E::Mismatch);
+        }
+        for tick in ticks {
+            let statuses = tick.iter().cloned().collect();
+            let _ = reconstructed.on_tick(&statuses);
+        }
+        let actual = reconstructed.inspect_registered_state()?;
+        fn slots(
+            snapshot: &RegisteredRiskSnapshot,
+        ) -> impl Iterator<Item = &crate::MarginStateSnapshot> {
+            snapshot
+                .pre_trade
+                .iter()
+                .chain(snapshot.position.as_deref().unwrap_or_default())
+                .filter_map(|s| match s {
+                    RegisteredRiskState::Margin(m) => Some(m),
+                    _ => None,
+                })
+        }
+        if !slots(&actual).eq(slots(closing)) {
+            return Err(E::Mismatch);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,6 +779,58 @@ mod tests {
         );
         assert_eq!(
             tripped.qualify_circuit_replay(&cleared, &pristine, &[input]),
+            Err(E::Mismatch)
+        );
+    }
+    #[test]
+    fn margin_replay_preserves_trips_until_explicit_healthy_tick() {
+        use apexes_strategy::PositionMarginStatus;
+        let (pre, monitor) = MarginMonitor::new(dec!(1.5)).split();
+        let checker = CompositeRiskChecker::new()
+            .with_pre_trade_check(Box::new(pre))
+            .with_position_monitor(Box::new(monitor));
+        let pristine = checker.inspect_registered_state().unwrap();
+        let breached = vec![(
+            "BTCUSDT".into(),
+            PositionMarginStatus {
+                margin_ratio: Some(dec!(1.5)),
+                liquidation_price: Some(dec!(80)),
+            },
+        )];
+        let _ = checker.on_tick(&breached.iter().cloned().collect());
+        let opening = checker.inspect_registered_state().unwrap();
+        let missing = vec![(
+            "BTCUSDT".into(),
+            PositionMarginStatus {
+                margin_ratio: None,
+                liquidation_price: None,
+            },
+        )];
+        let _ = checker.on_tick(&missing.iter().cloned().collect());
+        let _ = checker.on_tick(&HashMap::new());
+        assert_eq!(checker.inspect_registered_state().unwrap(), opening);
+        opening
+            .qualify_margin_replay(&opening, &pristine, &[missing.clone(), vec![]])
+            .unwrap();
+        let healthy = vec![(
+            "BTCUSDT".into(),
+            PositionMarginStatus {
+                margin_ratio: Some(dec!(2)),
+                liquidation_price: Some(dec!(80)),
+            },
+        )];
+        let _ = checker.on_tick(&healthy.iter().cloned().collect());
+        let closing = checker.inspect_registered_state().unwrap();
+        assert_eq!(closing, pristine);
+        opening
+            .qualify_margin_replay(&closing, &pristine, &[missing, vec![], healthy.clone()])
+            .unwrap();
+        assert_eq!(
+            opening.qualify_margin_replay(&closing, &pristine, &[vec![]]),
+            Err(E::Mismatch)
+        );
+        assert_eq!(
+            opening.qualify_margin_replay(&closing, &pristine, &[healthy, breached]),
             Err(E::Mismatch)
         );
     }

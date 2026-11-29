@@ -600,6 +600,7 @@ mod tests {
             closing_risk_captured_at: None,
             order_acceptances: None,
             risk_fill_observations: None,
+            margin_ticks: None,
             equity_observations: None,
         };
         // Unit-only DTOs: complete receipt/journal qualification is exercised
