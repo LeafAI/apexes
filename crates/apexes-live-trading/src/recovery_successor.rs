@@ -94,10 +94,16 @@ fn compare_execution(
     prior: &[TerminalOrderEvidence],
     next: &[TerminalOrderEvidence],
 ) -> Result<(), SuccessorContinuityError> {
+    compare_execution_identities(prior.iter().chain(next))
+}
+
+pub(crate) fn compare_execution_identities<'a>(
+    evidence: impl IntoIterator<Item = &'a TerminalOrderEvidence>,
+) -> Result<(), SuccessorContinuityError> {
     let mut clients = HashSet::new();
     let mut orders = HashSet::new();
     let mut trades = HashSet::new();
-    for order in prior.iter().chain(next) {
+    for order in evidence {
         if !clients.insert(order.client_order_id) {
             return Err(SuccessorContinuityError::ExecutionOverlap);
         }
@@ -698,6 +704,25 @@ mod tests {
         for duplicate in [duplicate_client, terminal("1", "3"), terminal("3", "1")] {
             assert_eq!(
                 compare_execution(std::slice::from_ref(&a), &[duplicate]),
+                Err(SuccessorContinuityError::ExecutionOverlap)
+            );
+        }
+    }
+
+    #[test]
+    fn execution_union_refuses_nonadjacent_identity_reuse() {
+        let a = terminal("1", "1");
+        let b = terminal("2", "2");
+        let c = terminal("3", "3");
+        compare_execution_identities([&a, &b, &c]).unwrap();
+        let mut duplicate_client = c;
+        duplicate_client.client_order_id = a.client_order_id;
+        for duplicate in [duplicate_client, terminal("1", "3"), terminal("3", "1")] {
+            // Every adjacent pair can qualify despite the nonadjacent reuse.
+            compare_execution(std::slice::from_ref(&a), std::slice::from_ref(&b)).unwrap();
+            compare_execution(std::slice::from_ref(&b), std::slice::from_ref(&duplicate)).unwrap();
+            assert_eq!(
+                compare_execution_identities([&a, &b, &duplicate]),
                 Err(SuccessorContinuityError::ExecutionOverlap)
             );
         }

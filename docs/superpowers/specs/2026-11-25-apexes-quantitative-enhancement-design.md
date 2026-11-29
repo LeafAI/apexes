@@ -273,3 +273,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Seeded-risk successor continuity](2026-11-29-apexes-seeded-risk-successor-design.md) independently requalifies two complete seeded-risk witnesses and links only the actual risk handoffs, exact flat inventory and ordered wallet evidence with disjoint executions. Counterfactual projections stay separate. No startup authority follows.
 
 [Durable seeded-risk successor continuity witness](2026-11-29-apexes-sealed-seeded-successor-design.md) retains a compact canonical reference to both independently qualified complete risk witnesses, linked boundaries, actual handoffs and configuration. Fresh qualification with all original selections remains mandatory; no runtime restoration follows.
+
+[Bounded multi-run seeded-risk continuity](2026-11-29-apexes-seeded-risk-sequence-design.md) freshly requalifies independently selected adjacent successor links with one shared run selection per boundary and globally disjoint execution identities, including nonadjacent runs. No startup authority follows.

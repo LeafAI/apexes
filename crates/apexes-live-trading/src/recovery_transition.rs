@@ -284,6 +284,7 @@ impl ReceiptBoundTransitionWitness {
 }
 
 /// Both handoffs belong to the same independently selected transition.
+#[derive(Clone, Copy)]
 pub struct RiskProgressionHandoffSelection<'a> {
     pub opening: crate::OpeningRiskReceiptSelection<'a>,
     pub closing: crate::ClosingRiskReceiptSelection<'a>,

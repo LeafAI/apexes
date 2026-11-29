@@ -4805,6 +4805,7 @@ enum SeededChainCase {
     Actual,
     ProjectedOpening,
     ReusedTrade,
+    NonadjacentTrade,
 }
 
 fn reborrow_seeded_run<'a>(
@@ -4840,11 +4841,18 @@ fn reborrow_seeded_run<'a>(
     }
 }
 
+struct SeededSequenceAncestor<'a> {
+    run: apexes_live_trading::SeededRiskSuccessorRun<'a, Probe>,
+    captured: &'a apexes_backtest::observation_receipt::CapturedObservations,
+    link: apexes_live_trading::SeededRiskSuccessorReceiptSelection<'a>,
+}
+
 struct SeededChainPrior<'a> {
     run: apexes_live_trading::SeededRiskSuccessorRun<'a, Probe>,
     captured: &'a apexes_backtest::observation_receipt::CapturedObservations,
     history_start: StateCursor,
     case: SeededChainCase,
+    ancestor: Option<Box<SeededSequenceAncestor<'a>>>,
 }
 
 enum SeededChain<'a> {
@@ -5024,12 +5032,24 @@ async fn verify_seeded_chain<'a>(
                         captured: retained.0,
                         history_start: retained.1,
                         case,
+                        ancestor: None,
                     })),
                 )
                 .await;
             }
         }
         SeededChain::Next(mut prior) => {
+            if let Some(mut ancestor) = prior.ancestor.take() {
+                Box::pin(verify_seeded_sequence(
+                    &mut ancestor,
+                    &mut prior.run,
+                    &mut run,
+                    dir,
+                    prior.case,
+                ))
+                .await;
+                return;
+            }
             let prior_sha = prior.run.remaining.sha256.to_owned();
             let prior_risk = prior.run.selected.combined.receipt.projection();
             let next_risk = run.selected.combined.receipt.projection();
@@ -5074,6 +5094,7 @@ async fn verify_seeded_chain<'a>(
                     return;
                 }
                 SeededChainCase::Actual => (),
+                SeededChainCase::NonadjacentTrade => unreachable!(),
             }
             let linked = result.unwrap();
             // A different independently selected outer digest cannot qualify.
@@ -5135,9 +5156,232 @@ async fn verify_seeded_chain<'a>(
             assert_eq!(remaining.qualification().acceptances.len(), 2);
             assert!(matches!(&remaining.qualification().actual_slots[0].closing,
                 apexes_risk::RegisteredRiskState::Limits(s) if s.trade_count==4 && s.traded_volume==dec!(4.002)));
+            let link = Box::pin(live::inspect_seeded_risk_successor_receipt(
+                reborrow_seeded_run(&mut prior.run),
+                reborrow_seeded_run(&mut run),
+            ))
+            .await
+            .unwrap();
+            let path = dir.join("sequence-first-link.json");
+            link.write_new(&path).unwrap();
+            let reopened = live::SeededRiskSuccessorReceipt::read(&path, link.sha256()).unwrap();
+            for case in [SeededChainCase::Actual, SeededChainCase::NonadjacentTrade] {
+                run_execution_progression(
+                    true,
+                    Some(SuccessorCoverage::BaseFee),
+                    None,
+                    true,
+                    false,
+                    SeededChain::Next(Box::new(SeededChainPrior {
+                        run: reborrow_seeded_run(&mut run),
+                        captured: retained.0,
+                        history_start: retained.1,
+                        case,
+                        ancestor: Some(Box::new(SeededSequenceAncestor {
+                            run: reborrow_seeded_run(&mut prior.run),
+                            captured: prior.captured,
+                            link: live::SeededRiskSuccessorReceiptSelection {
+                                receipt: &reopened,
+                                sha256: link.sha256(),
+                            },
+                        })),
+                    })),
+                )
+                .await;
+            }
         }
         SeededChain::Single => unreachable!(),
     }
+}
+
+fn sequence_run<'a>(
+    run: &'a mut apexes_live_trading::SeededRiskSuccessorRun<'_, Probe>,
+) -> apexes_live_trading::SeededRiskSequenceRun<'a> {
+    apexes_live_trading::SeededRiskSequenceRun {
+        selection: run.selection,
+        store: &mut *run.store,
+        ems_postgres_url: run.ems_postgres_url,
+        evidence: run.evidence,
+        selected: run.selected,
+        remaining: run.remaining,
+    }
+}
+
+async fn verify_seeded_sequence(
+    ancestor: &mut SeededSequenceAncestor<'_>,
+    middle: &mut apexes_live_trading::SeededRiskSuccessorRun<'_, Probe>,
+    last: &mut apexes_live_trading::SeededRiskSuccessorRun<'_, Probe>,
+    dir: &std::path::Path,
+    case: SeededChainCase,
+) {
+    use apexes_live_trading as live;
+    let link = Box::pin(live::inspect_seeded_risk_successor_receipt(
+        reborrow_seeded_run(middle),
+        reborrow_seeded_run(last),
+    ))
+    .await
+    .unwrap();
+    let path = dir.join("sequence-second-link.json");
+    link.write_new(&path).unwrap();
+    let reopened = live::SeededRiskSuccessorReceipt::read(&path, link.sha256()).unwrap();
+    let links = [
+        ancestor.link,
+        live::SeededRiskSuccessorReceiptSelection {
+            receipt: &reopened,
+            sha256: link.sha256(),
+        },
+    ];
+    let expected = [
+        ancestor.run.selected.combined.receipt.projection(),
+        middle.selected.combined.receipt.projection(),
+        last.selected.combined.receipt.projection(),
+    ];
+    let remaining = [
+        ancestor.run.remaining.sha256.to_owned(),
+        middle.remaining.sha256.to_owned(),
+        last.remaining.sha256.to_owned(),
+    ];
+    let mut runs = [
+        sequence_run(&mut ancestor.run),
+        sequence_run(middle),
+        sequence_run(last),
+    ];
+    let instances = |_| {
+        (
+            (Probe::new(0), Probe::new(0)),
+            (Probe::new(0), Probe::new(0)),
+        )
+    };
+    let result = Box::pin(live::inspect_seeded_risk_sequence(
+        &mut runs, &links, instances,
+    ))
+    .await;
+    if case == SeededChainCase::NonadjacentTrade {
+        assert!(
+            matches!(
+                result,
+                Err(live::SuccessorInspectionError::Link(
+                    live::SuccessorContinuityError::ExecutionOverlap
+                ))
+            ),
+            "{result:?}"
+        );
+        return;
+    }
+    let qualified = result.unwrap();
+    assert_eq!(qualified.runs, expected);
+    assert_eq!(qualified.remaining_sha256s, remaining);
+    assert_eq!(
+        qualified.successor_sha256s,
+        [links[0].sha256, links[1].sha256]
+    );
+    assert_eq!(
+        qualified,
+        Box::pin(live::inspect_seeded_risk_sequence(
+            &mut runs, &links, instances
+        ))
+        .await
+        .unwrap()
+    );
+    let wrong = "0".repeat(64);
+    for bad in [
+        [links[1], links[0]],
+        [links[0], links[0]],
+        [
+            links[0],
+            live::SeededRiskSuccessorReceiptSelection {
+                sha256: &wrong,
+                ..links[1]
+            },
+        ],
+    ] {
+        assert!(
+            Box::pin(live::inspect_seeded_risk_sequence(
+                &mut runs, &bad, instances
+            ))
+            .await
+            .is_err()
+        );
+    }
+    assert!(
+        Box::pin(live::inspect_seeded_risk_sequence(
+            &mut runs,
+            &links[..1],
+            instances
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        Box::pin(live::inspect_seeded_risk_sequence(
+            &mut runs[..2],
+            &links[..1],
+            instances
+        ))
+        .await
+        .is_err()
+    );
+    // A canonical resealed link can be locally well-formed yet refer
+    // to a different middle witness. Refuse before replaying any run.
+    {
+        use sha2::{Digest, Sha256};
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        let body = bytes
+            .strip_prefix("{\"body\":")
+            .unwrap()
+            .rsplit_once(",\"sha256\":")
+            .unwrap()
+            .0;
+        let changed = body.replace(&remaining[1], &"f".repeat(64));
+        assert_ne!(changed, body);
+        let mut hash = Sha256::new();
+        hash.update(b"apexes-seeded-risk-successor-v1:");
+        hash.update(changed.as_bytes());
+        let digest = format!("{:x}", hash.finalize());
+        let path = dir.join("sequence-substituted-middle.json");
+        std::fs::write(
+            &path,
+            format!("{{\"body\":{changed},\"sha256\":\"{digest}\"}}"),
+        )
+        .unwrap();
+        let forged = live::SeededRiskSuccessorReceipt::read(&path, &digest).unwrap();
+        let bad = [
+            links[0],
+            live::SeededRiskSuccessorReceiptSelection {
+                receipt: &forged,
+                sha256: &digest,
+            },
+        ];
+        let mut calls = 0;
+        assert!(
+            Box::pin(live::inspect_seeded_risk_sequence(&mut runs, &bad, |i| {
+                calls += 1;
+                instances(i)
+            }))
+            .await
+            .is_err()
+        );
+        assert_eq!(calls, 0);
+    }
+    runs.swap(0, 1);
+    assert!(
+        Box::pin(live::inspect_seeded_risk_sequence(
+            &mut runs, &links, instances
+        ))
+        .await
+        .is_err()
+    );
+    runs.swap(0, 1);
+    assert!(
+        matches!(&runs[2].remaining.receipt.qualification().actual_slots[0].closing,
+        apexes_risk::RegisteredRiskState::Limits(s) if s.trade_count==6 && s.traded_volume==dec!(6.003))
+    );
+    assert!(
+        qualified
+            .runs
+            .iter()
+            .all(|r| r.market.projected != r.market.actual_closing)
+    );
 }
 
 async fn verify_seeded_successor_receipt(
@@ -5325,7 +5569,7 @@ fn seeded_risk_successor_qualifies_two_actual_flat_executions() {
     // Scoped to this recursively nested multi-store fixture, not the
     // production runtime or the test suite's default stack settings.
     std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
+        .stack_size(16 * 1024 * 1024)
         .spawn(|| {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -5458,6 +5702,8 @@ async fn run_execution_progression_inner(
     } else {
         1
     };
+    let third_run = matches!(&chain,SeededChain::Next(prior) if prior.ancestor.is_some());
+    let chain_run = !matches!(chain, SeededChain::Single);
     let mut predecessor = predecessor;
     let prior_checkpoint = match &mut chain {
         SeededChain::Next(prior) => Some((prior.run.selection, &mut *prior.run.store)),
@@ -5481,7 +5727,7 @@ async fn run_execution_progression_inner(
         assert_eq!(&receipt, checkpoint);
         (
             RecoverySelection::new(OWNER_SHA256.into(), receipt, HashMap::new()).unwrap(),
-            dec!(100000) + net,
+            dec!(100000) + net * if third_run { dec!(2) } else { dec!(1) },
         )
     } else if seeded_multi {
         let mut identity = identity();
@@ -5672,7 +5918,12 @@ async fn run_execution_progression_inner(
         gateway.set_spot_commission(dec!(0.001), None);
     }
     let reuse = match &chain {
-        SeededChain::Next(prior) if prior.case == SeededChainCase::ReusedTrade => {
+        SeededChain::Next(prior)
+            if matches!(
+                prior.case,
+                SeededChainCase::ReusedTrade | SeededChainCase::NonadjacentTrade
+            ) =>
+        {
             ExecutionReuse::Trade
         }
         _ => predecessor
@@ -5720,7 +5971,9 @@ async fn run_execution_progression_inner(
         } else {
             registered_progression_checker(
                 roundtrip,
-                if rounded_open {
+                if chain_run {
+                    6
+                } else if rounded_open {
                     2
                 } else if native_sell {
                     6
@@ -5739,36 +5992,34 @@ async fn run_execution_progression_inner(
         // Test-only independent callback reconstruction. The negative
         // fixture deliberately substitutes a hypothetical equity history.
         let checker = make_checker();
-        for (i, record) in prior.captured.records.iter().enumerate() {
-            checker.on_market_event(&record.event).unwrap();
-            let equity = if prior.case == SeededChainCase::ProjectedOpening {
-                [
-                    dec!(100300),
-                    dec!(100300),
-                    dec!(100309.9),
-                    dec!(100309.9),
-                    dec!(100309.79),
-                ][i]
-            } else {
-                [
-                    dec!(100001),
-                    dec!(100001),
-                    dec!(100010.9),
-                    dec!(100010.9),
-                    dec!(100010.79),
-                ][i]
-            };
-            checker.on_equity_update(equity).unwrap();
-        }
-        for (side, quantity, observation) in [(Side::Buy, dec!(1.001), 1), (Side::Sell, dec!(1), 3)]
+        for capture in prior
+            .ancestor
+            .as_ref()
+            .map(|a| a.captured)
+            .into_iter()
+            .chain(std::iter::once(prior.captured))
         {
-            let mut intent = callback_probe_intent(false);
-            intent.side = side;
-            intent.quantity = quantity;
-            checker.on_order_accepted(
-                &intent,
-                prior.captured.records[observation].cursor.observed_at,
-            );
+            for (i, record) in capture.records.iter().enumerate() {
+                checker.on_market_event(&record.event).unwrap();
+                let equity = if prior.case == SeededChainCase::ProjectedOpening {
+                    [
+                        dec!(100300),
+                        dec!(100300),
+                        dec!(100309.9),
+                        dec!(100309.9),
+                        dec!(100309.79),
+                    ][i]
+                } else {
+                    capture.equity_observations.as_ref().unwrap()[i].dispatched
+                };
+                checker.on_equity_update(equity).unwrap();
+            }
+            for accepted in capture.order_acceptances.as_ref().unwrap() {
+                let mut intent = callback_probe_intent(false);
+                intent.side = accepted.side;
+                intent.quantity = accepted.quantity;
+                checker.on_order_accepted(&intent, accepted.at);
+            }
         }
         let reconstructed = checker.inspect_registered_state().unwrap();
         if prior.case == SeededChainCase::ProjectedOpening {
@@ -5962,7 +6213,9 @@ async fn run_execution_progression_inner(
                 }
             }).await.expect("expected accepted direct order");
             let mut trade = ExchangeFill {
-                exchange_trade_id: if second_run && reuse != ExecutionReuse::Trade {
+                exchange_trade_id: if third_run && reuse != ExecutionReuse::Trade {
+                    format!("sequence-fill-{ordinal}")
+                } else if second_run && reuse != ExecutionReuse::Trade {
                     format!("successor-fill-{ordinal}")
                 } else {
                     format!("progression-fill-{ordinal}")

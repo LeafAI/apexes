@@ -189,6 +189,44 @@ impl SeededRiskSuccessorReceipt {
     }
 }
 
+/// Validate exact middle-run references before touching either store.
+pub(crate) fn validate_sequence_links(
+    links: &[SeededRiskSuccessorReceiptSelection<'_>],
+) -> Result<(), StrategyRecoveryError> {
+    use std::collections::HashSet;
+    let mut receipts = HashSet::new();
+    let mut scopes = HashSet::new();
+    let mut digests = HashSet::new();
+    let mut previous: Option<&Body> = None;
+    for link in links {
+        let receipt = link.receipt;
+        receipt.encode()?;
+        let b = &receipt.body;
+        if link.sha256 != receipt.sha256() || !receipts.insert(link.sha256) {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        if let Some(a) = previous {
+            if a.next != b.prior
+                || a.owner_fingerprint != b.owner_fingerprint
+                || a.configuration_sha256 != b.configuration_sha256
+                || a.next_opening_captured_at > b.prior_closing_captured_at
+            {
+                return Err(StrategyRecoveryError::InvalidReceipt);
+            }
+        } else {
+            scopes.insert(b.prior.boundary.run_scope);
+            digests.extend(b.prior.digests());
+        }
+        if !scopes.insert(b.next.boundary.run_scope)
+            || b.next.digests().into_iter().any(|d| !digests.insert(d))
+        {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        previous = Some(b);
+    }
+    Ok(())
+}
+
 /// Issue only after complete fresh qualification of both selected runs.
 /// Configuration is hashed canonically, with sorted initial parameters.
 pub async fn inspect_seeded_risk_successor_receipt<S: Strategy, T: Strategy>(
