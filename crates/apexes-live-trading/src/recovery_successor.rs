@@ -553,6 +553,59 @@ mod tests {
         );
     }
     #[test]
+    fn rounded_open_inventory_cannot_cross_flat_successor_gate() {
+        let a = selection(checkpoint(1), checkpoint(2), "a", 1, Uuid::new_v4());
+        let rounded = dec!(100.10010010010010010010010010);
+        let mut positions = crate::ClosingPositionEvidence {
+            version: 1,
+            owner_fingerprint: "a".repeat(64),
+            boundary: a.receipt().clone(),
+            captured_at: at(3),
+            symbols: vec!["BTCUSDT".into()],
+            positions: vec![crate::ClosingSpotPosition {
+                symbol: "BTCUSDT".into(),
+                quantity: dec!(0.999),
+                average_entry_price: rounded,
+            }],
+        };
+        let balances = vec![("BTC".into(), dec!(0.999)), ("USDT".into(), dec!(900))];
+        let ledger = apexes_backtest::ledger_evidence::LedgerEvidence {
+            version: 1,
+            scope: vec![(Venue::Binance, "BTCUSDT".into())],
+            balances: balances.clone(),
+            positions: vec![apexes_strategy::Position {
+                symbol: "BTCUSDT".into(),
+                quantity: dec!(0.999),
+                average_entry_price: rounded,
+                leverage: None,
+                margin_mode: None,
+                allocated_margin: dec!(0),
+            }],
+            realized_pnl: vec![],
+            fee_valuation: None,
+        };
+        let allocation = crate::OpeningTrackedAssetEvidence {
+            version: 1,
+            predecessor: a.receipt().checkpoint.clone(),
+            owner_fingerprint: "a".repeat(64),
+            captured_at: at(5),
+            balances,
+        };
+        // Equal cash allocation cannot make an owned open position flat.
+        assert_eq!(
+            compare_inventory(&ledger, &positions, &allocation),
+            Err(SuccessorContinuityError::Inventory)
+        );
+        positions.positions.clear();
+        // Omitting the independent position row cannot bypass the
+        // separate actual retained-ledger nonflat check.
+        assert_eq!(
+            compare_inventory(&ledger, &positions, &allocation),
+            Err(SuccessorContinuityError::Inventory)
+        );
+    }
+
+    #[test]
     fn risk_boundary_refuses_missing_snapshot_reset_and_clock_regression() {
         use apexes_backtest::observation_receipt::{
             CapturedObservations, ObservationClock, ObservationReceipt, OpeningRiskSnapshot,

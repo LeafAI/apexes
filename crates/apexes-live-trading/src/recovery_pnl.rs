@@ -50,7 +50,8 @@ struct SymbolState {
     last: Option<DateTime<Utc>>,
     historical_fee: Decimal,
     // The rounded reference starts only at the first base-fee acquisition.
-    // It must finish flat before the evidence can qualify.
+    // Open prefixes qualify for inspection only; successor admission
+    // independently requires flat inventory.
     rounded: Option<crate::recovery_rounding::RoundedInventory>,
     rounded_closed: bool,
 }
@@ -148,7 +149,7 @@ pub(crate) fn compare_fee_bearing_pnl(
     let mut realized = Vec::new();
     for (symbol, s) in states {
         if let Some(rounded) = &s.rounded {
-            rounded.qualify_flat()?;
+            rounded.qualify_boundary()?;
         }
         let (quantity, entry, owned_realized) = s
             .rounded
@@ -343,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn rounded_base_fee_path_is_flat_only_and_rejects_mutation() {
+    fn rounded_base_fee_path_rejects_stale_or_mutated_boundary() {
         let (mut evidence, instruments, mut fills) = fixture();
         fills.truncate(2);
         fills[0].fee = dec!(0.001);
@@ -394,14 +395,14 @@ mod tests {
             .truncate(1);
         assert_eq!(
             compare_fee_bearing_pnl(&open, &instruments, &fills[..1]),
-            Err(E::Arithmetic)
+            Err(E::RealizedPnlMismatch)
         );
 
         let mut partial = fills.clone();
         partial[1].quantity = dec!(0.5);
         assert_eq!(
             compare_fee_bearing_pnl(&evidence, &instruments, &partial),
-            Err(E::Arithmetic)
+            Err(E::RealizedPnlMismatch)
         );
         let mut added_buy = fills.clone();
         added_buy[1].side = Side::Buy;
@@ -453,13 +454,19 @@ mod tests {
             ledger.apply_fill(&f).unwrap();
             fills.push(f);
             if i < 3 {
+                let open = ledger.inspect_evidence().unwrap();
+                compare_fee_bearing_pnl(&open, &instruments, &fills).unwrap();
+                let mut changed = open.clone();
+                changed.positions[0].average_entry_price += dec!(0.00000000000000000000000001);
                 assert_eq!(
-                    compare_fee_bearing_pnl(
-                        &ledger.inspect_evidence().unwrap(),
-                        &instruments,
-                        &fills
-                    ),
-                    Err(E::Arithmetic)
+                    compare_fee_bearing_pnl(&changed, &instruments, &fills),
+                    Err(E::RealizedPnlMismatch)
+                );
+                let mut changed = open.clone();
+                changed.positions[0].quantity += dec!(0.0001);
+                assert_eq!(
+                    compare_fee_bearing_pnl(&changed, &instruments, &fills),
+                    Err(E::RealizedPnlMismatch)
                 );
             }
         }
@@ -555,10 +562,22 @@ mod tests {
                 );
             }
             if i < 2 {
-                assert_eq!(
-                    compare_fee_bearing_pnl(&retained, &instruments, &fills),
-                    Err(E::Arithmetic)
-                );
+                compare_fee_bearing_pnl(&retained, &instruments, &fills).unwrap();
+                if side == Side::Sell {
+                    let mut changed = retained.clone();
+                    changed.realized_pnl[0].1 += dec!(0.000000000000000000000001);
+                    assert_eq!(
+                        compare_fee_bearing_pnl(&changed, &instruments, &fills),
+                        Err(E::RealizedPnlMismatch)
+                    );
+                } else {
+                    let mut changed = retained.clone();
+                    changed.realized_pnl.push(("BTCUSDT".into(), Decimal::ZERO));
+                    assert_eq!(
+                        compare_fee_bearing_pnl(&changed, &instruments, &fills),
+                        Err(E::RealizedPnlMismatch)
+                    );
+                }
             }
         }
         let captured = ledger.inspect_evidence().unwrap();

@@ -578,7 +578,9 @@ impl CoherentRecoverySelection {
         .await
     }
 
-    /// Require independent fee-bearing realized P&L and exact valuation decisions.
+    /// Require independent fee-bearing realized P&L, remaining rounded book
+    /// cost and exact valuation decisions. Open inventory can qualify only
+    /// for inspection; successor admission separately requires flat positions.
     /// Does not establish historical provenance or execution authorization.
     pub async fn inspect_captured_fee_bearing_pnl<S: Strategy>(
         &self,

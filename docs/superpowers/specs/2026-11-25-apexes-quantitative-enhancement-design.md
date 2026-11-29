@@ -223,3 +223,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Rounded base sell commissions](2026-11-29-apexes-rounded-base-sell-fees-design.md) qualifies the separate rounded sale gain and native fee-cost loss, exact inventory debit and accumulated residual at a flat boundary. Existing runtime ledger and startup authority are unchanged.
 
 [Managed native sell-fee successor](2026-11-29-apexes-managed-native-sell-fees-design.md) qualifies two independent rounded three-fill Spot cycles with conservative native sell-fee reservation, exact fee evidence and causal risk progression. No production startup authority is introduced.
+
+[Rounded open inventory inspection](2026-11-29-apexes-rounded-open-inventory-design.md) reconciles remaining rounded book value and realized P&L against exact execution cash flows at open read-only boundaries. Flat-only successor admission is unchanged.
