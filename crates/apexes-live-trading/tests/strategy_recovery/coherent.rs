@@ -5266,9 +5266,23 @@ async fn verify_seeded_sequence(
             ),
             "{result:?}"
         );
+        assert!(matches!(
+            Box::pin(live::inspect_seeded_risk_sequence_receipt(
+                &mut runs, &links, instances
+            ))
+            .await,
+            Err(live::SuccessorInspectionError::Link(
+                live::SuccessorContinuityError::ExecutionOverlap
+            ))
+        ));
         return;
     }
     let qualified = result.unwrap();
+    Box::pin(verify_seeded_sequence_receipt(
+        &mut runs, &links, dir, &qualified,
+    ))
+    .await;
+
     assert_eq!(qualified.runs, expected);
     assert_eq!(qualified.remaining_sha256s, remaining);
     assert_eq!(
@@ -5381,6 +5395,187 @@ async fn verify_seeded_sequence(
             .runs
             .iter()
             .all(|r| r.market.projected != r.market.actual_closing)
+    );
+}
+
+async fn verify_seeded_sequence_receipt(
+    runs: &mut [apexes_live_trading::SeededRiskSequenceRun<'_>],
+    links: &[apexes_live_trading::SeededRiskSuccessorReceiptSelection<'_>],
+    dir: &std::path::Path,
+    qualified: &apexes_live_trading::SeededRiskSequenceQualification,
+) {
+    use apexes_live_trading as live;
+    use sha2::{Digest, Sha256};
+    let instances = |_| {
+        (
+            (Probe::new(0), Probe::new(0)),
+            (Probe::new(0), Probe::new(0)),
+        )
+    };
+    let receipt = Box::pin(live::inspect_seeded_risk_sequence_receipt(
+        runs, links, instances,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        receipt.boundaries().collect::<Vec<_>>(),
+        runs.iter()
+            .map(|r| r.selection.receipt())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        receipt.execution_identities(),
+        qualified.execution_identities
+    );
+    assert_eq!(
+        receipt
+            .successor_receipts()
+            .iter()
+            .map(|r| r.sha256())
+            .collect::<Vec<_>>(),
+        qualified.successor_sha256s
+    );
+    assert!(
+        receipt
+            .execution_identities()
+            .iter()
+            .all(|r| r.order_count == 2
+                && r.exchange_order_count == 2
+                && r.trade_count == 2
+                && r.fill_count == 2)
+    );
+    let path = dir.join("seeded-risk-sequence.json");
+    receipt.write_new(&path).unwrap();
+    assert!(receipt.write_new(&path).is_err());
+    assert!(live::SeededRiskSequenceReceipt::read(&path, &"0".repeat(64)).is_err());
+    let reopened = live::SeededRiskSequenceReceipt::read(&path, receipt.sha256()).unwrap();
+    assert_eq!(reopened, receipt);
+    let selected = live::SeededRiskSequenceReceiptSelection {
+        receipt: &reopened,
+        sha256: receipt.sha256(),
+    };
+    Box::pin(live::requalify_seeded_risk_sequence_receipt(
+        runs, links, instances, selected,
+    ))
+    .await
+    .unwrap();
+    assert!(
+        Box::pin(live::requalify_seeded_risk_sequence_receipt(
+            runs,
+            links,
+            instances,
+            live::SeededRiskSequenceReceiptSelection {
+                sha256: &"0".repeat(64),
+                ..selected
+            }
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        Box::pin(live::requalify_seeded_risk_sequence_receipt(
+            runs,
+            &links[..1],
+            instances,
+            selected
+        ))
+        .await
+        .is_err()
+    );
+    let bytes = std::fs::read_to_string(&path).unwrap();
+    let body = bytes
+        .strip_prefix("{\"body\":")
+        .unwrap()
+        .rsplit_once(",\"sha256\":")
+        .unwrap()
+        .0;
+    let reseal = |changed: &str, name: &str| {
+        assert_ne!(changed, body);
+        let mut hash = Sha256::new();
+        hash.update(b"apexes-seeded-risk-sequence-v1:");
+        hash.update(changed.as_bytes());
+        let digest = format!("{:x}", hash.finalize());
+        let path = dir.join(format!("{name}.json"));
+        std::fs::write(
+            &path,
+            format!("{{\"body\":{changed},\"sha256\":\"{digest}\"}}"),
+        )
+        .unwrap();
+        (path, digest)
+    };
+    let identities = receipt.execution_identities();
+    let original_ids = serde_json::to_string(identities).unwrap();
+    let original_links = serde_json::to_string(receipt.successor_receipts()).unwrap();
+    let change_ids = |rows: &[live::SeededRunExecutionIdentity]| {
+        body.replace(
+            &format!("\"execution_identities\":{original_ids}"),
+            &format!(
+                "\"execution_identities\":{}",
+                serde_json::to_string(rows).unwrap()
+            ),
+        )
+    };
+    let change_links = |rows: &[live::SeededRiskSuccessorReceipt]| {
+        body.replace(
+            &format!("\"links\":{original_links}"),
+            &format!("\"links\":{}", serde_json::to_string(rows).unwrap()),
+        )
+    };
+    let mut invalid = identities.to_vec();
+    invalid[1].fill_count += 1;
+    let (path, digest) = reseal(&change_ids(&invalid), "sequence-invalid-fill-count");
+    assert!(live::SeededRiskSequenceReceipt::read(&path, &digest).is_err());
+    let mut invalid = identities.to_vec();
+    invalid[2].sha256 = invalid[0].sha256.clone();
+    let (path, digest) = reseal(
+        &change_ids(&invalid),
+        "sequence-repeated-execution-commitment",
+    );
+    assert!(live::SeededRiskSequenceReceipt::read(&path, &digest).is_err());
+    let (path, digest) = reseal(&change_ids(&identities[..2]), "sequence-missing-identities");
+    assert!(live::SeededRiskSequenceReceipt::read(&path, &digest).is_err());
+    let mut invalid = receipt.successor_receipts().to_vec();
+    invalid.swap(0, 1);
+    let (path, digest) = reseal(&change_links(&invalid), "sequence-reordered-links");
+    assert!(live::SeededRiskSequenceReceipt::read(&path, &digest).is_err());
+    invalid[0] = invalid[1].clone();
+    let (path, digest) = reseal(&change_links(&invalid), "sequence-duplicated-links");
+    assert!(live::SeededRiskSequenceReceipt::read(&path, &digest).is_err());
+    // A syntactically valid commitment is not proof of the identity set.
+    let mut invalid = identities.to_vec();
+    invalid[1].sha256 = "f".repeat(64);
+    let (path, digest) = reseal(&change_ids(&invalid), "sequence-false-execution-commitment");
+    let forged = live::SeededRiskSequenceReceipt::read(&path, &digest).unwrap();
+    assert!(live::SeededRiskSequenceReceipt::read(&path, receipt.sha256()).is_err());
+    assert!(
+        Box::pin(live::requalify_seeded_risk_sequence_receipt(
+            runs,
+            links,
+            instances,
+            live::SeededRiskSequenceReceiptSelection {
+                receipt: &forged,
+                sha256: &digest
+            }
+        ))
+        .await
+        .is_err()
+    );
+    let path = dir.join("sequence-noncanonical.json");
+    std::fs::write(&path, format!("{bytes}\n")).unwrap();
+    assert!(live::SeededRiskSequenceReceipt::read(&path, receipt.sha256()).is_err());
+    let path = dir.join("sequence-oversized.json");
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(2 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(live::SeededRiskSequenceReceipt::read(&path, receipt.sha256()).is_err());
+    assert_eq!(
+        receipt,
+        Box::pin(live::inspect_seeded_risk_sequence_receipt(
+            runs, links, instances
+        ))
+        .await
+        .unwrap()
     );
 }
 
