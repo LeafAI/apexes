@@ -199,3 +199,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Progression-bound successor qualification](2026-11-29-apexes-progression-bound-successor-design.md) requalifies both independently selected progression witnesses and binds their exact digests to the complete dual-handoff successor result, without live restoration or startup authority.
 
 [Nonzero direct Spot progression](2026-11-29-apexes-nonzero-spot-progression-design.md) exercises the unified risk progression witness on actual managed local order and fill callbacks with independently selected mock exchange evidence, without granting startup authority.
+
+[Causal post-fill valuation and flat Spot round trip](2026-11-29-apexes-roundtrip-progression-design.md) exercises two managed direct fills and their causal equity samples and qualifies the flat closing ledger using independently selected mock exchange evidence. No startup authority changes.

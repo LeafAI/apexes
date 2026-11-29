@@ -2268,6 +2268,138 @@ async fn flat_boundary_with_checker(
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn nonzero_direct_execution_qualifies_complete_risk_progression() {
+    exercise_execution_progression(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn roundtrip_qualifies_post_fill_equity_and_flat_boundary() {
+    exercise_execution_progression(true).await;
+}
+
+struct ProgressionFeed(
+    std::sync::Mutex<Option<futures::channel::mpsc::UnboundedReceiver<MarketEvent>>>,
+);
+
+#[async_trait::async_trait]
+impl MarketDataProvider for ProgressionFeed {
+    async fn subscribe(
+        &self,
+        _: &[Instrument],
+    ) -> Result<BoxStream<'static, MarketEvent>, ApexesError> {
+        Ok(Box::pin(
+            self.0
+                .lock()
+                .unwrap()
+                .take()
+                .expect("single upstream subscription"),
+        ))
+    }
+}
+
+struct ProgressionProbe {
+    state: Probe,
+    roundtrip: bool,
+    submitted: u64,
+    completed: u64,
+    terminal: futures::channel::mpsc::UnboundedSender<u64>,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+impl Strategy for ProgressionProbe {
+    fn on_market_event(&mut self, event: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
+        self.state.on_market_event(event, ctx);
+        if self.roundtrip && self.completed == 2 && matches!(event, MarketEvent::MarkPrice(_)) {
+            assert!(ctx.positions.values().all(|p| p.quantity.is_zero()));
+            self.stop.take().unwrap().send(()).unwrap();
+        }
+        if matches!(event, MarketEvent::Trade(_))
+            && self.submitted < if self.roundtrip { 2 } else { 1 }
+        {
+            assert_eq!(self.submitted, self.completed);
+            let mut intent = callback_probe_intent(false);
+            if self.submitted == 1 {
+                assert_eq!(ctx.positions["BTCUSDT"].quantity, dec!(1));
+                intent.side = Side::Sell;
+            }
+            self.submitted += 1;
+            return vec![intent];
+        }
+        vec![]
+    }
+
+    fn on_order_outcome(&mut self, outcome: &OrderOutcome<'_>) {
+        assert_eq!(outcome.intent_id, Some(IntentId(self.submitted)));
+        assert!(
+            matches!(outcome.kind, OrderOutcomeKind::Returned { .. }),
+            "{:?}",
+            outcome.kind
+        );
+        self.state.value += 10;
+    }
+
+    fn on_fill(&mut self, outcome: &FillOutcome<'_>) {
+        assert_eq!(outcome.intent_id, Some(IntentId(self.submitted)));
+        self.state.value += 100;
+    }
+
+    fn on_order_terminal(&mut self, outcome: &TerminalOutcome<'_>) {
+        assert_eq!(outcome.intent_id, Some(IntentId(self.submitted)));
+        assert!(matches!(outcome.kind, TerminalKind::Live { .. }));
+        self.completed += 1;
+        self.state.value += 1000;
+        self.terminal.unbounded_send(self.completed).unwrap();
+        if !self.roundtrip {
+            self.stop.take().unwrap().send(()).unwrap();
+        }
+    }
+
+    fn checkpoint_schema_version(&self) -> Option<u32> {
+        self.state.checkpoint_schema_version()
+    }
+    fn checkpoint_payload(&self) -> Result<String, CheckpointError> {
+        self.state.checkpoint_payload()
+    }
+    fn restore_checkpoint(&mut self, state: &ValidatedState<'_>) -> Result<(), CheckpointError> {
+        self.state.restore_checkpoint(state)
+    }
+}
+
+struct ProgressionClosingSource {
+    source: CollectionSource,
+    terminals: Vec<apexes_oms::TerminalOrderEvidence>,
+}
+
+#[async_trait::async_trait]
+impl apexes_oms::SpotEvidenceSource for ProgressionClosingSource {
+    fn owner_fingerprint(
+        &self,
+        strategy: &serde_json::Value,
+        instruments: &[Instrument],
+    ) -> Result<String, String> {
+        self.source.owner_fingerprint(strategy, instruments)
+    }
+    async fn terminal_order(
+        &self,
+        order: &Order,
+    ) -> Result<apexes_oms::TerminalOrderEvidence, String> {
+        self.terminals
+            .iter()
+            .find(|t| t.client_order_id == order.id)
+            .cloned()
+            .ok_or("unexpected order".into())
+    }
+    async fn account_open_order_count(&self) -> Result<usize, String> {
+        self.source.account_open_order_count().await
+    }
+    async fn account_wallet(
+        &self,
+    ) -> Result<HashMap<String, apexes_oms::SpotEvidenceBalance>, String> {
+        self.source.account_wallet().await
+    }
+}
+
+async fn exercise_execution_progression(roundtrip: bool) {
     use apexes_backtest::observation_receipt::{
         CompletedObservation, ObservationClock, ObservationReceipt,
     };
@@ -2320,25 +2452,25 @@ async fn nonzero_direct_execution_qualifies_complete_risk_progression() {
     };
     trade.timestamp = at;
     let gateway = Arc::new(MockExecutionGateway::new());
+    let (market_tx, market_rx) = futures::channel::mpsc::unbounded();
+    market_tx.unbounded_send(event.clone()).unwrap();
     let registry = registry_with(
         gateway.clone(),
-        Arc::new(MockMarketDataProvider {
-            events: vec![event.clone()],
-            keep_open: true,
-        }),
+        Arc::new(ProgressionFeed(std::sync::Mutex::new(Some(market_rx)))),
     );
+    let (terminal_tx, mut terminal_rx) = futures::channel::mpsc::unbounded();
     let market = apexes_risk::MarketConditionConfig {
         volatility_window: 3,
-        volatility_threshold: dec!(1),
-        jump_threshold_pct: dec!(0.05),
+        volatility_threshold: if roundtrip { dec!(1000) } else { dec!(1) },
+        jump_threshold_pct: if roundtrip { dec!(0.5) } else { dec!(0.05) },
         sensitivity: dec!(1),
         price_source: apexes_risk::PriceSource::Trade,
-        account_equity_volatility_threshold: Some(dec!(1)),
+        account_equity_volatility_threshold: Some(if roundtrip { dec!(1000) } else { dec!(1) }),
         include_spot: true,
     };
     let make_checker = || {
         let (cpre, cin) = apexes_risk::CircuitBreaker::new(apexes_risk::RiskLimits {
-            min_account_equity: Some(dec!(99950)),
+            min_account_equity: Some(if roundtrip { dec!(99000) } else { dec!(99950) }),
             ..Default::default()
         })
         .split();
@@ -2369,40 +2501,85 @@ async fn nonzero_direct_execution_qualifies_complete_risk_progression() {
     let pristine_local = local.inspect_checkpoint().unwrap();
     let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
     let (updates, stream) = futures::channel::mpsc::unbounded();
+    let mut sent = vec![event.clone()];
     let driver = tokio::spawn(async move {
-        let (id, exchange_id, _) = wait_for_callback_order(&pool, uuid::Uuid::nil(), false).await;
-        let trade = ExchangeFill {
-            exchange_trade_id: "progression-fill".into(),
-            price: dec!(100),
-            quantity: dec!(1),
-            fee: dec!(0),
-            fee_currency: None,
-            filled_at: Utc::now(),
-        };
-        gateway.set_fills_for_order(id, vec![trade.clone()]);
-        gateway.set_exchange_state(id, OrderStatus::Filled);
-        updates
-            .unbounded_send(ExchangeUpdate {
-                client_order_id: id,
-                exchange_order_id: exchange_id.clone(),
-                status: OrderStatus::Filled,
-            })
-            .unwrap();
-        apexes_oms::TerminalOrderEvidence {
-            client_order_id: id,
-            venue: Venue::Binance,
-            asset_class: AssetClass::Spot,
-            symbol: "BTCUSDT".into(),
-            side: Side::Buy,
-            remote: apexes_oms::RemoteTerminalEvidence::Found {
-                exchange_order_id: exchange_id.unwrap(),
-                execution: apexes_oms::OrderExecutionSnapshot {
+        let mut terminals = Vec::new();
+        for ordinal in 1..=if roundtrip { 2_i64 } else { 1 } {
+            let (id, exchange_id) = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let row: Option<(uuid::Uuid, String)> = sqlx::query_as(
+                        "SELECT id, exchange_order_id FROM orders WHERE submission_state='Accepted' AND intent_ordinal=$1 AND exchange_order_id IS NOT NULL",
+                    ).bind(ordinal).fetch_optional(&pool).await.unwrap();
+                    if let Some((id, exchange_id)) = row { break (OrderId(id), exchange_id); }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("expected accepted direct order");
+            let trade = ExchangeFill {
+                exchange_trade_id: format!("progression-fill-{ordinal}"),
+                price: if ordinal == 1 { dec!(100) } else { dec!(110) },
+                quantity: dec!(1),
+                fee: dec!(0),
+                fee_currency: None,
+                filled_at: Utc::now(),
+            };
+            // Reflect the exchange-side settled wallet independently of
+            // the local durable position; managed sell preflight checks both.
+            gateway.set_spot_sell_inventory("BTC", if ordinal == 1 { dec!(1) } else { dec!(0) });
+            gateway.set_spot_free_quote(if ordinal == 1 {
+                dec!(99900)
+            } else {
+                dec!(100010)
+            });
+            gateway.set_fills_for_order(id, vec![trade.clone()]);
+            gateway.set_exchange_state(id, OrderStatus::Filled);
+            updates
+                .unbounded_send(ExchangeUpdate {
+                    client_order_id: id,
+                    exchange_order_id: Some(exchange_id.clone()),
                     status: OrderStatus::Filled,
-                    executed_quantity: dec!(1),
+                })
+                .unwrap();
+            terminals.push(apexes_oms::TerminalOrderEvidence {
+                client_order_id: id,
+                venue: Venue::Binance,
+                asset_class: AssetClass::Spot,
+                symbol: "BTCUSDT".into(),
+                side: if ordinal == 1 { Side::Buy } else { Side::Sell },
+                remote: apexes_oms::RemoteTerminalEvidence::Found {
+                    exchange_order_id: exchange_id,
+                    execution: apexes_oms::OrderExecutionSnapshot {
+                        status: OrderStatus::Filled,
+                        executed_quantity: dec!(1),
+                    },
+                    trades: vec![trade],
                 },
-                trades: vec![trade],
-            },
+            });
+            assert_eq!(terminal_rx.next().await, Some(ordinal as u64));
+            if roundtrip {
+                // Only send a new observation after the actual strategy
+                // terminal callback (and hence applied fill callback).
+                let mark = MarketEvent::MarkPrice(apexes_core::MarkPriceUpdate {
+                    symbol: "BTCUSDT".into(),
+                    venue: Venue::Binance,
+                    mark_price: dec!(110),
+                    timestamp: Utc::now(),
+                });
+                market_tx.unbounded_send(mark.clone()).unwrap();
+                sent.push(mark);
+                if ordinal == 1 {
+                    let mut trade = sample_events().pop().unwrap();
+                    let MarketEvent::Trade(t) = &mut trade else {
+                        panic!("trade fixture");
+                    };
+                    t.timestamp = Utc::now();
+                    t.price = dec!(110);
+                    market_tx.unbounded_send(trade.clone()).unwrap();
+                    sent.push(trade);
+                }
+            }
         }
+        // Keep the market channel open through the final observation and stop.
+        (terminals, sent, market_tx)
     });
     let dir = std::env::temp_dir().join(format!(
         "apexes-nonzero-progression-{}",
@@ -2419,7 +2596,25 @@ async fn nonzero_direct_execution_qualifies_complete_risk_progression() {
         live::run_live_trading_with_risk_boundary_handoffs_on_stop(
             config,
             &registry,
-            execution_startup(previous.clone(), stop, false),
+            StrategyStartup::Restore {
+                active: ProgressionProbe {
+                    state: Probe::new(999),
+                    roundtrip,
+                    submitted: 0,
+                    completed: 0,
+                    terminal: terminal_tx.clone(),
+                    stop: None,
+                },
+                candidate: ProgressionProbe {
+                    state: Probe::new(0),
+                    roundtrip,
+                    submitted: 0,
+                    completed: 0,
+                    terminal: terminal_tx,
+                    stop: Some(stop),
+                },
+                selection: Box::new(previous.clone()),
+            },
             manager,
             stream,
             receiver,
@@ -2439,26 +2634,26 @@ async fn nonzero_direct_execution_qualifies_complete_risk_progression() {
     .unwrap()
     .unwrap();
     assert!(!health.is_engaged());
-    assert_eq!((boundary.order_count, boundary.fill_count), (1, 1));
-    assert_eq!(report.trades.len(), 1);
-    let terminal = driver.await.unwrap();
+    let count = if roundtrip { 2 } else { 1 };
+    assert_eq!((boundary.order_count, boundary.fill_count), (count, count));
+    assert_eq!(report.trades.len(), count as usize);
+    let (terminals, sent, _keep_open) = driver.await.unwrap();
     let od = or.await.unwrap();
     let cd = cr.await.unwrap();
     let opening_risk = live::OpeningRiskReceipt::read(&op, &od).unwrap();
     let closing_risk = live::ClosingRiskReceipt::read(&cp, &cd).unwrap();
-    source.terminal = Some(terminal);
     source.wallet = Some(HashMap::from([
         (
             "BTC".into(),
             SpotEvidenceBalance {
-                free: dec!(1),
+                free: if roundtrip { dec!(0) } else { dec!(1) },
                 locked: dec!(0),
             },
         ),
         (
             "USDT".into(),
             SpotEvidenceBalance {
-                free: dec!(99900),
+                free: if roundtrip { dec!(100010) } else { dec!(99900) },
                 locked: dec!(0),
             },
         ),
@@ -2466,6 +2661,7 @@ async fn nonzero_direct_execution_qualifies_complete_risk_progression() {
     let selection =
         live::CoherentRecoverySelection::new(previous.clone(), boundary.clone()).unwrap();
     let mut store = fixture.store().await;
+    let source = ProgressionClosingSource { source, terminals };
     let closing_wallet = selection
         .collect_spot_evidence_receipt(&mut store, &fixture.url, &source, &strategy, &instruments)
         .await
@@ -2486,11 +2682,15 @@ async fn nonzero_direct_execution_qualifies_complete_risk_progression() {
         boundary: boundary.clone(),
         captured_at: retained.wallet.window.finished_at,
         symbols: vec!["BTCUSDT".into()],
-        positions: vec![live::ClosingSpotPosition {
-            symbol: "BTCUSDT".into(),
-            quantity: dec!(1),
-            average_entry_price: dec!(100),
-        }],
+        positions: if roundtrip {
+            vec![]
+        } else {
+            vec![live::ClosingSpotPosition {
+                symbol: "BTCUSDT".into(),
+                quantity: dec!(1),
+                average_entry_price: dec!(100),
+            }]
+        },
     };
     let fees = live::ThirdAssetFeeEvidence {
         version: 1,
@@ -2522,20 +2722,32 @@ async fn nonzero_direct_execution_qualifies_complete_risk_progression() {
             role: live::EvidenceInstrumentRole::StrategyInventory,
         }],
     };
-    let expected_cursor = StateCursor {
-        ordinal: previous.receipt().cursor.ordinal + 1,
-        observed_at: at,
-    };
+    let records: Vec<_> = sent
+        .into_iter()
+        .enumerate()
+        .map(|(i, event)| {
+            let observed_at = match &event {
+                MarketEvent::Trade(t) => t.timestamp,
+                MarketEvent::MarkPrice(m) => m.timestamp,
+                _ => panic!("unexpected event"),
+            };
+            CompletedObservation {
+                cursor: StateCursor {
+                    ordinal: previous.receipt().cursor.ordinal + i as u64 + 1,
+                    observed_at,
+                },
+                event,
+            }
+        })
+        .collect();
+    let expected_cursor = records.last().unwrap().cursor;
     assert_eq!(boundary.checkpoint.cursor, expected_cursor);
     let history = ObservationReceipt::build(
         previous.receipt().cursor,
         expected_cursor,
         ObservationClock::SourceAvailability,
         &[(Venue::Binance, "BTCUSDT".into())],
-        &[CompletedObservation {
-            cursor: expected_cursor,
-            event,
-        }],
+        &records,
     )
     .unwrap();
     let observations = live::ObservationBoundaryEvidence::new(
@@ -2582,8 +2794,14 @@ async fn nonzero_direct_execution_qualifies_complete_risk_progression() {
     ))
     .await
     .unwrap();
-    assert_eq!(captured.order_acceptances.as_ref().unwrap().len(), 1);
-    assert_eq!(captured.risk_fill_observations.as_ref().unwrap().len(), 1);
+    assert_eq!(
+        captured.order_acceptances.as_ref().unwrap().len(),
+        count as usize
+    );
+    assert_eq!(
+        captured.risk_fill_observations.as_ref().unwrap().len(),
+        count as usize
+    );
     assert_eq!(
         captured.equity_observations.as_ref().unwrap()[0].valuation,
         Some(dec!(100000))
@@ -2595,14 +2813,56 @@ async fn nonzero_direct_execution_qualifies_complete_risk_progression() {
     );
     let risk = captured.registered_risk.as_ref().unwrap();
     assert!(
-        matches!(&risk.pre_trade[0], apexes_risk::RegisteredRiskState::Limits(s) if s.trade_count == 1 && s.traded_volume == dec!(1))
+        matches!(&risk.pre_trade[0], apexes_risk::RegisteredRiskState::Limits(s) if s.trade_count == count as u32 && s.traded_volume == rust_decimal::Decimal::from(count))
     );
     assert!(
-        matches!(&risk.pre_trade[1], apexes_risk::RegisteredRiskState::Circuit(s) if s.account_tripped)
+        matches!(&risk.pre_trade[1], apexes_risk::RegisteredRiskState::Circuit(s) if s.account_tripped != roundtrip)
     );
     assert!(
         matches!(&risk.pre_trade[2], apexes_risk::RegisteredRiskState::MarketCondition(s) if s.symbols.len()==1)
     );
+    if roundtrip {
+        let samples = captured.equity_observations.as_ref().unwrap();
+        assert_eq!(
+            samples.iter().map(|s| s.applied_fills).collect::<Vec<_>>(),
+            vec![0, 1, 1, 2]
+        );
+        assert_eq!(
+            samples
+                .iter()
+                .map(|s| s.valuation.unwrap())
+                .collect::<Vec<_>>(),
+            vec![dec!(100000), dec!(100010), dec!(100010), dec!(100010)]
+        );
+        assert_eq!(
+            samples[1].inputs,
+            vec![
+                apexes_backtest::observation_receipt::EquityBalanceInput {
+                    asset: "BTC".into(),
+                    balance: dec!(1),
+                    mark: Some(dec!(110))
+                },
+                apexes_backtest::observation_receipt::EquityBalanceInput {
+                    asset: "USDT".into(),
+                    balance: dec!(99900),
+                    mark: None
+                },
+            ]
+        );
+        let ledger = captured.ledger.as_ref().unwrap();
+        assert!(ledger.positions.iter().all(|p| p.quantity.is_zero()));
+        assert_eq!(ledger.realized_pnl, vec![("BTCUSDT".into(), dec!(10))]);
+        assert_eq!(
+            captured
+                .fill_observation_prefixes
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|p| p.observations)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+    }
     let path = dir.join("witness.json");
     witness.write_new(&path).unwrap();
     let reopened = live::RiskProgressionWitness::read(&path, witness.sha256()).unwrap();
