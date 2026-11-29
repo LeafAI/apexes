@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 
 /// Exact shared observations, bound to the previously acknowledged capture
 /// and the independently selected successor opening mark and execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpeningHistoryOverlap {
     pub prior_boundary: CoherentCheckpointReceipt,
     pub opening_history_sha256: String,

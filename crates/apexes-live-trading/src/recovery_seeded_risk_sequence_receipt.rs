@@ -41,7 +41,7 @@ pub struct SeededRiskSequenceReceiptSelection<'a> {
 }
 
 impl SeededRiskSequenceReceipt {
-    fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
         let b = &self.body;
         if b.version != 1
             || !(2..MAX_RUNS).contains(&b.links.len())
@@ -129,6 +129,19 @@ pub async fn inspect_seeded_risk_sequence_receipt<S: Strategy>(
     links: &[SeededRiskSuccessorReceiptSelection<'_>],
     strategies: impl FnMut(usize) -> ((S, S), (S, S)),
 ) -> Result<SeededRiskSequenceReceipt, SuccessorInspectionError> {
+    Ok(
+        Box::pin(qualify_sequence_with_overlaps(runs, links, strategies))
+            .await?
+            .0,
+    )
+}
+
+pub(crate) async fn qualify_sequence_with_overlaps<S: Strategy>(
+    runs: &mut [SeededRiskSequenceRun<'_>],
+    links: &[SeededRiskSuccessorReceiptSelection<'_>],
+    strategies: impl FnMut(usize) -> ((S, S), (S, S)),
+) -> Result<(SeededRiskSequenceReceipt, Vec<crate::OpeningHistoryOverlap>), SuccessorInspectionError>
+{
     let qualification = Box::pin(inspect_seeded_risk_sequence(runs, links, strategies)).await?;
     let body = Body {
         version: 1,
@@ -138,7 +151,7 @@ pub async fn inspect_seeded_risk_sequence_receipt<S: Strategy>(
     let sha256 = digest(DOMAIN, &body)?;
     let receipt = SeededRiskSequenceReceipt { body, sha256 };
     receipt.encode()?;
-    Ok(receipt)
+    Ok((receipt, qualification.opening_history_overlaps))
 }
 
 /// Original runs and independently selected links are mandatory, even
