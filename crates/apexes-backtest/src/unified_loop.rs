@@ -588,6 +588,12 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                                     "in-trade risk monitor flagged a violation"
                                 );
                             }
+                            if let Some(capture) = &mut observation_capture {
+                                capture.record_risk_fill(fill.id, true, all_fills.len(), ledger.positions(), ledger.balances())
+                                    .map_err(|error| ApexesError::InvalidBacktestConfig {
+                                        reason: format!("risk fill capture refused: {error}"),
+                                    })?;
+                            }
                         }
                     }
                     notifications.deliver(&mut strategy, timestamp, FillSource::Resting, &fills, &correlation);
@@ -680,6 +686,12 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                                     symbol = %fill.symbol,
                                     "in-trade risk monitor flagged a violation"
                                 );
+                            }
+                            if let Some(capture) = &mut observation_capture {
+                                capture.record_risk_fill(fill.id, true, all_fills.len(), ledger.positions(), ledger.balances())
+                                    .map_err(|error| ApexesError::InvalidBacktestConfig {
+                                        reason: format!("risk fill capture refused: {error}"),
+                                    })?;
                             }
                         }
                     }
@@ -1201,6 +1213,12 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                                                 "in-trade risk monitor flagged a violation"
                                             );
                                         }
+                                        if let Some(capture) = &mut observation_capture {
+                                            capture.record_risk_fill(fill.id, true, all_fills.len(), ledger.positions(), ledger.balances())
+                                                .map_err(|error| ApexesError::InvalidBacktestConfig {
+                                                    reason: format!("risk fill capture refused: {error}"),
+                                                })?;
+                                        }
                                     }
                                 }
                             }
@@ -1386,7 +1404,9 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     &mut supplemental_seen,
                     &fills,
                     config.risk_free_return,
+                    observation_capture.as_mut(),
                 );
+                let (applied, risk_capture_error) = applied;
                 // A managed executor closes the submission gate until
                 // this acknowledgement succeeds, or latches a fault.
                 executor.acknowledge_supplemental_fills(&fills, applied).await;
@@ -1406,6 +1426,11 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     if returned {
                         crate::live_terminal_notifications::deliver(&mut strategy, executor.as_ref(), ems.as_ref()).await;
                     }
+                }
+                if let Some(error) = risk_capture_error {
+                    return Err(ApexesError::InvalidBacktestConfig {
+                        reason: format!("supplemental risk fill capture refused: {error}"),
+                    });
                 }
                 if let Some(capture) = &mut observation_capture {
                     // No market price maintenance occurs in this select arm.
@@ -1875,8 +1900,10 @@ fn apply_supplemental_fills(
     seen: &mut HashSet<FillId>,
     new_fills: &[Fill],
     risk_free_return: Decimal,
-) -> bool {
+    mut capture: Option<&mut crate::observation_receipt::ObservationCapture>,
+) -> (bool, Option<crate::observation_receipt::ObservationError>) {
     let mut applied = true;
+    let mut capture_error = None;
     for fill in new_fills {
         if seen.contains(&fill.id) {
             continue;
@@ -1897,13 +1924,25 @@ fn apply_supplemental_fills(
             fill,
             risk_free_return,
         );
-        if let Some(checker) = risk_checker
-            && let Err(violations) = checker.on_fill(fill, ledger.positions(), ledger.balances())
-        {
-            tracing::warn!(?violations, symbol = %fill.symbol, "in-trade risk monitor flagged a violation");
+        if let Some(checker) = risk_checker {
+            if let Some(capture) = capture.as_deref_mut()
+                && capture_error.is_none()
+                && let Err(error) = capture.record_risk_fill(
+                    fill.id,
+                    false,
+                    all_fills.len(),
+                    ledger.positions(),
+                    ledger.balances(),
+                )
+            {
+                capture_error = Some(error);
+            }
+            if let Err(violations) = checker.on_fill(fill, ledger.positions(), ledger.balances()) {
+                tracing::warn!(?violations, symbol = %fill.symbol, "in-trade risk monitor flagged a violation");
+            }
         }
     }
-    applied
+    (applied, capture_error)
 }
 
 /// Records `fill` into its per-symbol and per-venue `PerformanceTracker`,
@@ -2142,6 +2181,7 @@ mod tests {
             &mut HashSet::new(),
             &fills,
             Decimal::ZERO,
+            None,
         );
         (ledger, all_fills)
     }

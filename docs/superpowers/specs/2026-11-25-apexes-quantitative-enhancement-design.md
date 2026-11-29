@@ -189,3 +189,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Independent market-monitor replay](2026-11-29-apexes-independent-market-replay-design.md) reconstructs private registered and separate market monitors from the selected actual opening handoff and independently qualified causal equity inputs, comparing exact closing market state without nonmarket replay or startup authority.
 
 [Causal order-acceptance and limit replay](2026-11-29-apexes-causal-order-acceptance-design.md) retains actual registered acceptance projections, binds direct accepted OMS identities, and compares daily limit progression from the selected opening handoff without live restoration or startup authority.
+
+[Causal risk fill observations and circuit replay](2026-11-29-apexes-causal-risk-fill-replay-design.md) retains actual registered callback projections and independently reconstructs their ledger prefixes and closing circuit state, without live restoration or startup authority.

@@ -326,6 +326,83 @@ impl RegisteredRiskSnapshot {
     }
 }
 
+/// The circuit breaker consumes only the fill symbol, its actual post-
+/// application position quantity, and the unpriced sum of ledger balances.
+/// This is not an account equity valuation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CircuitFillInput {
+    pub symbol: String,
+    pub quantity: rust_decimal::Decimal,
+    pub total_balance: rust_decimal::Decimal,
+}
+
+impl RegisteredRiskSnapshot {
+    /// Compare circuit slots only; preserve shared aliases and standalone
+    /// pre-trade slots which never receive fill callbacks.
+    pub fn qualify_circuit_replay(
+        &self,
+        closing: &Self,
+        pristine: &Self,
+        fills: &[CircuitFillInput],
+    ) -> Result<(), E> {
+        use rust_decimal::Decimal;
+        self.qualify_offline_candidate(pristine)?;
+        closing.qualify_offline_candidate(pristine)?;
+        if fills.len() > 8192
+            || fills.iter().any(|f| {
+                f.symbol.is_empty()
+                    || f.symbol.len() > 128
+                    || f.quantity.abs() > Decimal::from(1_000_000_000_u64)
+                    || f.total_balance.abs() > Decimal::from(128_000_000_000_u64)
+            })
+        {
+            return Err(E::Invalid);
+        }
+        let aliases = self.aliases.as_ref().ok_or(E::Invalid)?;
+        let advance = |state: &crate::CircuitStateSnapshot| {
+            let mut result = state.clone();
+            for fill in fills {
+                if let Some(max) = result.limits.max_position_per_symbol {
+                    let found = result.tripped_symbols.binary_search(&fill.symbol);
+                    match (fill.quantity.abs() > max, found) {
+                        (true, Err(i)) => result.tripped_symbols.insert(i, fill.symbol.clone()),
+                        (false, Ok(i)) => {
+                            result.tripped_symbols.remove(i);
+                        }
+                        _ => (),
+                    }
+                }
+                if let Some(floor) = result.limits.min_account_equity {
+                    result.account_tripped = fill.total_balance < floor;
+                }
+            }
+            result
+        };
+        for (a, b) in self.in_trade.iter().zip(&closing.in_trade) {
+            if let RegisteredRiskState::Circuit(a) = a
+                && *b != RegisteredRiskState::Circuit(advance(a))
+            {
+                return Err(E::Mismatch);
+            }
+        }
+        for ((a, b), id) in self
+            .pre_trade
+            .iter()
+            .zip(&closing.pre_trade)
+            .zip(&aliases.pre_trade)
+        {
+            if let RegisteredRiskState::Circuit(a) = a {
+                let active = id.is_some() && aliases.in_trade.contains(id);
+                let expected = if active { advance(a) } else { a.clone() };
+                if *b != RegisteredRiskState::Circuit(expected) {
+                    return Err(E::Mismatch);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,5 +663,73 @@ mod tests {
             .qualify_limit_counter_replay(&opening, &pristine, &[])
             .unwrap();
         assert_eq!(checker.inspect_registered_state().unwrap(), closing);
+    }
+    #[test]
+    fn circuit_replay_matches_shared_trip_and_reset_callbacks() {
+        use apexes_core::{Fill, FillId, OrderId, Side};
+        let limits = RiskLimits {
+            max_position_per_symbol: Some(dec!(2)),
+            min_account_equity: Some(dec!(100)),
+            ..Default::default()
+        };
+        let (pre, monitor) = CircuitBreaker::new(limits.clone()).split();
+        let checker = CompositeRiskChecker::new()
+            .with_pre_trade_check(Box::new(pre))
+            .with_pre_trade_check(Box::new(CircuitBreaker::new(limits)))
+            .with_in_trade_monitor(Box::new(monitor));
+        let pristine = checker.inspect_registered_state().unwrap();
+        let fill = Fill {
+            id: FillId("00000000-0000-0000-0000-000000000001".parse().unwrap()),
+            order_id: OrderId("00000000-0000-0000-0000-000000000002".parse().unwrap()),
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            side: Side::Buy,
+            quantity: dec!(1),
+            price: dec!(100),
+            fee: dec!(0),
+            fee_currency: None,
+            filled_at: Utc::now(),
+            leverage: None,
+            margin_mode: None,
+        };
+        let _ = checker.on_fill(&fill, &HashMap::new(), &HashMap::new());
+        let tripped = checker.inspect_registered_state().unwrap();
+        let input = CircuitFillInput {
+            symbol: fill.symbol.clone(),
+            quantity: dec!(0),
+            total_balance: dec!(0),
+        };
+        pristine
+            .qualify_circuit_replay(&tripped, &pristine, std::slice::from_ref(&input))
+            .unwrap();
+        assert!(
+            matches!(&tripped.pre_trade[0], RegisteredRiskState::Circuit(s) if s.account_tripped)
+        );
+        assert!(
+            matches!(&tripped.pre_trade[1], RegisteredRiskState::Circuit(s) if !s.account_tripped)
+        );
+        assert_eq!(tripped.pre_trade[0], tripped.in_trade[0]);
+        let _ = checker.on_fill(
+            &fill,
+            &HashMap::new(),
+            &HashMap::from([("USDT".into(), dec!(100))]),
+        );
+        let cleared = checker.inspect_registered_state().unwrap();
+        let reset = CircuitFillInput {
+            total_balance: dec!(100),
+            ..input.clone()
+        };
+        tripped
+            .qualify_circuit_replay(&cleared, &pristine, std::slice::from_ref(&reset))
+            .unwrap();
+        assert_eq!(cleared, pristine);
+        assert_eq!(
+            pristine.qualify_circuit_replay(&tripped, &pristine, &[]),
+            Err(E::Mismatch)
+        );
+        assert_eq!(
+            tripped.qualify_circuit_replay(&cleared, &pristine, &[input]),
+            Err(E::Mismatch)
+        );
     }
 }

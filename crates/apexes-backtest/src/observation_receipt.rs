@@ -269,6 +269,17 @@ pub struct OrderAcceptanceObservation {
     pub quantity: rust_decimal::Decimal,
 }
 
+/// Actual circuit-breaker input projection at a registered fill callback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RiskFillObservation {
+    pub fill_id: apexes_core::FillId,
+    pub observations: usize,
+    pub applied_fills: usize,
+    pub positions: Vec<(String, rust_decimal::Decimal)>,
+    pub balances: Vec<(String, rust_decimal::Decimal)>,
+}
+
 /// Actual pre-event risk state, including explicit absence of configured
 /// checkers. Timestamp is consumer UTC, not the market source clock.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -330,6 +341,9 @@ pub struct CapturedObservations {
     /// Absent on legacy captures; empty means no registered callbacks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_acceptances: Option<Vec<OrderAcceptanceObservation>>,
+    /// Legacy absence is distinct from an actual empty callback sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_fill_observations: Option<Vec<RiskFillObservation>>,
 }
 
 const MAX_CAPTURE_BYTES: usize = 68 * 1024 * 1024;
@@ -388,6 +402,10 @@ impl CapturedObservations {
             self.validate_order_acceptances(accepted)?;
         }
 
+        if let Some(callbacks) = &self.risk_fill_observations {
+            self.validate_risk_fills(callbacks)?;
+        }
+
         if let Some(market) = &self.market_monitor {
             if self.market_monitor_unqualified {
                 return Err(ObservationError::Encoding);
@@ -426,6 +444,64 @@ impl CapturedObservations {
             if risk.pre_trade.iter().any(|s| matches!(s,apexes_risk::RegisteredRiskState::Limits(l) if l.day.is_some_and(|d|d>self.receipt.through.observed_at.date_naive()))) {
                 return Err(ObservationError::Time);
             }
+        }
+        Ok(())
+    }
+
+    fn validate_risk_fills(
+        &self,
+        callbacks: &[RiskFillObservation],
+    ) -> Result<(), ObservationError> {
+        let prefixes = self
+            .fill_observation_prefixes
+            .as_deref()
+            .unwrap_or_default();
+        if callbacks.len() > MAX_RECORDS
+            || (!callbacks.is_empty() && self.registered_risk.is_none())
+        {
+            return Err(ObservationError::Mismatch);
+        }
+        let mut seen = HashSet::new();
+        let mut previous = (0, 0);
+        let indices: std::collections::HashMap<_, _> = prefixes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.fill_id, i))
+            .collect();
+        for c in callbacks {
+            let index = *indices.get(&c.fill_id).ok_or(ObservationError::Mismatch)?;
+            let lower = prefixes.partition_point(|p| p.observations < c.observations);
+            let upper = prefixes.partition_point(|p| p.observations <= c.observations);
+            if c.observations > self.records.len()
+                || c.observations < previous.0
+                || c.applied_fills < previous.1
+                || c.applied_fills <= index
+                || c.applied_fills < lower
+                || c.applied_fills > upper
+                || prefixes[index].observations != c.observations
+                || !seen.insert(c.fill_id)
+                || [&c.positions, &c.balances].iter().any(|rows| {
+                    rows.len() > 128
+                        || !rows.windows(2).all(|w| w[0].0 < w[1].0)
+                        || rows.iter().any(|(s, _)| {
+                            s.is_empty() || s.len() > 128 || s.chars().any(char::is_control)
+                        })
+                })
+            {
+                return Err(ObservationError::Mismatch);
+            }
+            previous = (c.observations, c.applied_fills);
+        }
+        Ok(())
+    }
+
+    pub fn qualify_risk_fills(
+        &self,
+        independent: &[RiskFillObservation],
+    ) -> Result<(), ObservationError> {
+        self.validate()?;
+        if self.risk_fill_observations.as_deref() != Some(independent) {
+            return Err(ObservationError::Mismatch);
         }
         Ok(())
     }
@@ -643,6 +719,7 @@ pub(crate) struct ObservationCapture {
     fill_observation_prefixes: Option<Vec<FillObservationPrefix>>,
     equity_observations: Vec<EquityObservation>,
     order_acceptances: Vec<OrderAcceptanceObservation>,
+    risk_fill_observations: Vec<RiskFillObservation>,
 }
 
 impl ObservationCapture {
@@ -660,6 +737,7 @@ impl ObservationCapture {
             fill_observation_prefixes: None,
             equity_observations: Vec::new(),
             order_acceptances: Vec::new(),
+            risk_fill_observations: Vec::new(),
         }
     }
 
@@ -783,6 +861,49 @@ impl ObservationCapture {
         Ok(())
     }
 
+    pub(crate) fn record_risk_fill(
+        &mut self,
+        fill_id: apexes_core::FillId,
+        market_event: bool,
+        applied_fills: usize,
+        positions: &std::collections::HashMap<String, apexes_strategy::Position>,
+        balances: &std::collections::HashMap<String, rust_decimal::Decimal>,
+    ) -> Result<(), ObservationError> {
+        if self.risk_fill_observations.len() >= MAX_RECORDS
+            || positions.len() > 128
+            || balances.len() > 128
+        {
+            return Err(ObservationError::Capacity);
+        }
+        let mut positions = positions
+            .iter()
+            .map(|(s, p)| (s.clone(), p.quantity))
+            .collect::<Vec<_>>();
+        let mut balances = balances
+            .iter()
+            .map(|(s, b)| (s.clone(), *b))
+            .collect::<Vec<_>>();
+        positions.sort_by(|a, b| a.0.cmp(&b.0));
+        balances.sort_by(|a, b| a.0.cmp(&b.0));
+        let sample = RiskFillObservation {
+            fill_id,
+            observations: self.records.len() + usize::from(market_event),
+            applied_fills,
+            positions,
+            balances,
+        };
+        let size = serde_json::to_vec(&sample)
+            .map_err(|_| ObservationError::Encoding)?
+            .len();
+        self.bytes = self
+            .bytes
+            .checked_add(size)
+            .filter(|n| *n <= MAX_TOTAL_BYTES)
+            .ok_or(ObservationError::Capacity)?;
+        self.risk_fill_observations.push(sample);
+        Ok(())
+    }
+
     pub(crate) fn finish(
         self,
         through: StateCursor,
@@ -809,6 +930,7 @@ impl ObservationCapture {
             closing_risk_captured_at: None,
             equity_observations: Some(self.equity_observations),
             order_acceptances: Some(self.order_acceptances),
+            risk_fill_observations: Some(self.risk_fill_observations),
         })
     }
 }
