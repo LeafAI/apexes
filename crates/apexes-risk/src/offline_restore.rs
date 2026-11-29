@@ -207,7 +207,8 @@ fn market_slots(
 
 /// A read-only market slot projection with its original role and alias.
 /// No non-market slot or runnable handle is returned.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RegisteredMarketSlot {
     pub pre_trade: bool,
     pub index: usize,

@@ -90,6 +90,10 @@ pub use recovery_opening_marks::{
     OpeningMarkEvidenceSelection, OpeningMarkReceipt, OpeningMarkSource, SeededEquityHistory,
     SeededEquitySample, SeededFirstEquityPreview, SeededFirstEquitySelection,
 };
+mod recovery_seeded_market_risk_receipt;
+pub use recovery_seeded_market_risk_receipt::{
+    SeededMarketRiskReceipt, SeededMarketRiskReceiptSelection,
+};
 mod recovery_seeded_market_risk;
 pub use recovery_seeded_market_risk::{SeededMarketRiskEvidence, SeededMarketRiskProjection};
 mod recovery_seeded_execution_receipt;
