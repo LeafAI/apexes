@@ -253,3 +253,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Durable seeded execution receipt](2026-11-29-apexes-sealed-execution-history-design.md) seals the qualified execution equity history and fill prefixes, independently selected digests and coherent boundary. Reopening is integrity checking; fresh historical qualification is mandatory before comparison. No runtime state or startup authority is issued.
 
 [Seeded registered market-risk projection](2026-11-29-apexes-seeded-market-risk-design.md) freshly qualifies the seeded execution receipt and independently selected actual opening/closing risk handoffs, replaying market slots privately with separate actual dispatched and counterfactual equity values. No non-market progression or runtime restoration authority is implied.
+
+[Seeded loop-local market-risk projection](2026-11-29-apexes-seeded-local-market-risk-design.md) extends the receipt-bound market inspection to the separately configured loop-local monitor, verifying actual callback state independently and keeping registered and local projected/actual snapshots separate.

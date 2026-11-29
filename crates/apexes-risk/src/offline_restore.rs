@@ -292,17 +292,15 @@ impl RegisteredRiskSnapshot {
 }
 
 impl crate::MarketConditionSnapshot {
-    /// Independently replay the separate loop-local monitor without
-    /// returning an executable monitor or granting de-risking authority.
-    pub fn qualify_market_replay(
+    /// Replay the separate loop-local monitor privately; return only
+    /// its inspected snapshot, never a monitor or de-risking handle.
+    pub fn project_market_replay(
         &self,
-        closing: &Self,
         pristine: &Self,
         events: &[(&apexes_core::MarketEvent, rust_decimal::Decimal)],
-    ) -> Result<(), E> {
+    ) -> Result<Self, E> {
         use crate::MarketConditionEventMonitor;
         self.qualify_offline_candidate(pristine)?;
-        closing.qualify_offline_candidate(pristine)?;
         validate_replay_inputs(events)?;
         replay_market_config(self)?;
         let (_, mut event_monitor, read) =
@@ -314,7 +312,18 @@ impl crate::MarketConditionSnapshot {
             let _ = event_monitor.on_market_event(event);
             let _ = read.on_equity_update(*equity);
         }
-        if read.inspect_checkpoint()? != *closing {
+        read.inspect_checkpoint()
+    }
+
+    /// Independently compare actual closing evidence against private replay.
+    pub fn qualify_market_replay(
+        &self,
+        closing: &Self,
+        pristine: &Self,
+        events: &[(&apexes_core::MarketEvent, rust_decimal::Decimal)],
+    ) -> Result<(), E> {
+        closing.qualify_offline_candidate(pristine)?;
+        if self.project_market_replay(pristine, events)? != *closing {
             return Err(E::Mismatch);
         }
         Ok(())
@@ -708,6 +717,33 @@ mod tests {
         assert_ne!(counterfactual, projection);
         assert_eq!(counterfactual[0].state.symbols, projection[0].state.symbols);
         assert_eq!(counterfactual[0].state, counterfactual[3].state);
+        let local_projection = local_opening
+            .project_market_replay(&local_pristine, &inputs)
+            .unwrap();
+        assert_eq!(local_projection, local_closing);
+        let local_seeded = local_opening
+            .project_market_replay(&local_pristine, &seeded)
+            .unwrap();
+        assert_eq!(local_seeded, counterfactual[0].state);
+        assert_ne!(local_seeded, local_closing);
+        assert!(
+            local_opening
+                .project_market_replay(&local_closing, &seeded)
+                .is_err()
+        );
+        let mut changed_pristine = local_pristine.clone();
+        changed_pristine.config.volatility_threshold = dec!(2);
+        assert!(
+            local_opening
+                .project_market_replay(&changed_pristine, &seeded)
+                .is_err()
+        );
+        assert!(
+            local_opening
+                .project_market_replay(&local_pristine, &[(&events[2], dec!(0))])
+                .is_err()
+        );
+        assert_eq!(local_read.inspect_checkpoint().unwrap(), local_closing);
         let mut unsupported = opening.clone();
         unsupported.market_condition.as_mut().unwrap()[0] = RegisteredRiskState::Unsupported;
         assert!(

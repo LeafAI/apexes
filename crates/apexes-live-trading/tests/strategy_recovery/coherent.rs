@@ -4201,7 +4201,10 @@ fn registered_progression_checker(
 }
 
 async fn exercise_execution_progression(roundtrip: bool, successor: Option<SuccessorCoverage>) {
-    Box::pin(run_execution_progression(roundtrip, successor, None, false)).await;
+    Box::pin(run_execution_progression(
+        roundtrip, successor, None, false, false,
+    ))
+    .await;
 }
 
 #[tokio::test]
@@ -4212,6 +4215,20 @@ async fn managed_multi_asset_seeded_execution_qualifies_native_and_quote_fees() 
         Some(SuccessorCoverage::BaseFee),
         None,
         true,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_seeded_execution_qualifies_separate_local_market_monitor() {
+    Box::pin(run_execution_progression(
+        true,
+        Some(SuccessorCoverage::BaseFee),
+        None,
+        true,
+        true,
     ))
     .await;
 }
@@ -4221,6 +4238,7 @@ async fn run_execution_progression(
     successor: Option<SuccessorCoverage>,
     predecessor: Option<ExecutedPredecessor<'_>>,
     seeded_multi: bool,
+    seeded_local: bool,
 ) {
     use apexes_backtest::observation_receipt::{
         CompletedObservation, ObservationClock, ObservationReceipt,
@@ -4586,9 +4604,21 @@ async fn run_execution_progression(
     }
     config.initial_balances.insert("BTC".into(), dec!(0));
     config.initial_balances.insert("USDT".into(), quote);
-    config.market_condition_config = successor.is_none().then_some(market.clone());
-    let pristine_local = successor.is_none().then(|| {
-        let (_, _, local) = apexes_risk::MarketConditionMonitor::new(market).split();
+    // Use a distinct local configuration to detect accidental reuse of
+    // registered monitor state or configuration.
+    let local_config = if seeded_local {
+        apexes_risk::MarketConditionConfig {
+            volatility_window: 4,
+            price_source: apexes_risk::PriceSource::MarkPrice,
+            ..market.clone()
+        }
+    } else {
+        market.clone()
+    };
+    config.market_condition_config =
+        (successor.is_none() || seeded_local).then_some(local_config.clone());
+    let pristine_local = config.market_condition_config.as_ref().map(|c| {
+        let (_, _, local) = apexes_risk::MarketConditionMonitor::new(c.clone()).split();
         local.inspect_checkpoint().unwrap()
     });
     let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
@@ -5401,29 +5431,35 @@ async fn run_execution_progression(
         // Independently script both market monitor histories using the
         // expected callback values, not the returned projected rows.
         use apexes_risk::MarketConditionEventMonitor;
-        let reference = |equities: [rust_decimal::Decimal; 5]| {
-            let (_, mut monitor, read) =
-                apexes_risk::MarketConditionMonitor::new(progression_market_config(true)).split();
+        let reference = |config: apexes_risk::MarketConditionConfig,
+                         equities: [rust_decimal::Decimal; 5]| {
+            let (_, mut monitor, read) = apexes_risk::MarketConditionMonitor::new(config).split();
             for (record, equity) in records.iter().zip(equities) {
                 let _ = monitor.on_market_event(&record.event);
                 let _ = read.on_equity_update(equity);
             }
             read.inspect_checkpoint().unwrap()
         };
-        let expected_seeded = reference([
-            dec!(100300),
-            dec!(100300),
-            dec!(100309.9),
-            dec!(100309.9),
-            dec!(100309.79),
-        ]);
-        let expected_actual = reference([
-            dec!(100001),
-            dec!(100001),
-            dec!(100010.9),
-            dec!(100010.9),
-            dec!(100010.79),
-        ]);
+        let expected_seeded = reference(
+            progression_market_config(true),
+            [
+                dec!(100300),
+                dec!(100300),
+                dec!(100309.9),
+                dec!(100309.9),
+                dec!(100309.79),
+            ],
+        );
+        let expected_actual = reference(
+            progression_market_config(true),
+            [
+                dec!(100001),
+                dec!(100001),
+                dec!(100010.9),
+                dec!(100010.9),
+                dec!(100010.79),
+            ],
+        );
         assert_eq!(risk.projected[0].state, expected_seeded);
         assert_eq!(risk.actual_closing[0].state, expected_actual);
         assert_eq!(
@@ -5441,6 +5477,93 @@ async fn run_execution_progression(
             .await
             .unwrap()
         );
+        if seeded_local {
+            let expected_local = reference(
+                local_config.clone(),
+                [
+                    dec!(100300),
+                    dec!(100300),
+                    dec!(100309.9),
+                    dec!(100309.9),
+                    dec!(100309.79),
+                ],
+            );
+            let expected_actual_local = reference(
+                local_config.clone(),
+                [
+                    dec!(100001),
+                    dec!(100001),
+                    dec!(100010.9),
+                    dec!(100010.9),
+                    dec!(100010.79),
+                ],
+            );
+            assert_eq!(risk.projected_local.as_ref(), Some(&expected_local));
+            assert_eq!(
+                risk.actual_closing_local.as_ref(),
+                Some(&expected_actual_local)
+            );
+            assert_eq!(
+                captured.market_monitor.as_ref(),
+                Some(&expected_actual_local)
+            );
+            assert_ne!(expected_local, expected_actual_local);
+            assert_ne!(expected_local.config, expected_seeded.config);
+            assert_ne!(expected_local.symbols, expected_seeded.symbols);
+            let absent = live::ReceiptTransitionEvidence {
+                market_monitor: None,
+                ..inputs
+            };
+            let wrong = live::ReceiptTransitionEvidence {
+                market_monitor: Some(&expected_local),
+                ..inputs
+            };
+            let (_, _, fresh_wrong) =
+                apexes_risk::MarketConditionMonitor::new(progression_market_config(true)).split();
+            let fresh_wrong = fresh_wrong.inspect_checkpoint().unwrap();
+            let substituted = live::ReceiptTransitionEvidence {
+                market_monitor: Some(&fresh_wrong),
+                ..inputs
+            };
+            for bad_inputs in [&absent, &wrong, &substituted] {
+                assert!(
+                    Box::pin(selection.inspect_seeded_market_risk(
+                        &mut store,
+                        &fixture.url,
+                        (Probe::new(0), Probe::new(0)),
+                        live::SeededMarketRiskEvidence {
+                            transition: bad_inputs,
+                            ..risk_evidence()
+                        },
+                    ))
+                    .await
+                    .is_err()
+                );
+            }
+        } else {
+            assert!(risk.projected_local.is_none());
+            assert!(risk.actual_closing_local.is_none());
+            let (_, _, extra) =
+                apexes_risk::MarketConditionMonitor::new(local_config.clone()).split();
+            let extra = extra.inspect_checkpoint().unwrap();
+            let unexpected = live::ReceiptTransitionEvidence {
+                market_monitor: Some(&extra),
+                ..inputs
+            };
+            assert!(
+                Box::pin(selection.inspect_seeded_market_risk(
+                    &mut store,
+                    &fixture.url,
+                    (Probe::new(0), Probe::new(0)),
+                    live::SeededMarketRiskEvidence {
+                        transition: &unexpected,
+                        ..risk_evidence()
+                    },
+                ))
+                .await
+                .is_err()
+            );
+        }
         for bad in [
             live::SeededMarketRiskEvidence {
                 execution: live::SeededExecutionReceiptSelection {
@@ -6205,6 +6328,7 @@ async fn run_execution_progression(
                     terminals: &source.terminals,
                     reuse,
                 }),
+                false,
                 false,
             ))
             .await;
