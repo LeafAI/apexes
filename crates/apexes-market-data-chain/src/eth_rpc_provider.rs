@@ -14,6 +14,10 @@ use serde_json::{Value, json};
 
 use crate::config::EthRpcConfig;
 
+#[path = "finalized_rpc.rs"]
+mod finalized_rpc;
+pub use finalized_rpc::{BlockBoundLog, FinalizedLogBatch};
+
 /// One decoded entry from an `eth_getLogs` response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EthLog {

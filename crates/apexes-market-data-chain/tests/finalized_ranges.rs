@@ -1,0 +1,357 @@
+use apexes_core::ChainBlockHeader;
+use apexes_market_data_chain::{EthRpcConfig, EthRpcProvider};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use wiremock::matchers::{body_json, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const ADDRESS: &str = "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640";
+const TOPIC: &str = "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67";
+
+fn hash(n: u64) -> String {
+    format!("0x{n:064x}")
+}
+
+fn header(n: u64) -> Value {
+    json!({
+        "number": format!("0x{n:x}"),
+        "hash": hash(n),
+        "parentHash": hash(n - 1),
+        "timestamp": format!("0x{:x}", 1000 + n)
+    })
+}
+
+fn anchor() -> ChainBlockHeader {
+    ChainBlockHeader {
+        block_number: 10,
+        block_hash: hash(10),
+        parent_hash: hash(9),
+        timestamp: DateTime::<Utc>::from_timestamp(1010, 0).unwrap(),
+    }
+}
+
+fn log(n: u64, index: u64) -> Value {
+    json!({
+        "address": ADDRESS,
+        "topics": [TOPIC],
+        "data": "0xabcd",
+        "blockNumber": format!("0x{n:x}"),
+        "blockHash": hash(n),
+        "transactionHash": hash(100 + index),
+        "logIndex": format!("0x{index:x}"),
+        "removed": false
+    })
+}
+
+async fn rpc(server: &MockServer, name: &str, params: Value, result: Value) {
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_json(
+            json!({"jsonrpc":"2.0","id":1,"method":name,"params":params}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0", "id": 1, "result": result
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+async fn common(server: &MockServer, tip: u64) {
+    rpc(server, "eth_chainId", json!([]), json!("0x1")).await;
+    rpc(
+        server,
+        "eth_getBlockByNumber",
+        json!(["finalized", false]),
+        header(tip),
+    )
+    .await;
+    rpc(
+        server,
+        "eth_getBlockByNumber",
+        json!(["0xa", false]),
+        header(10),
+    )
+    .await;
+}
+
+async fn block(server: &MockServer, n: u64, logs: Value) {
+    rpc(
+        server,
+        "eth_getBlockByNumber",
+        json!([format!("0x{n:x}"), false]),
+        header(n),
+    )
+    .await;
+    rpc(
+        server,
+        "eth_getLogs",
+        json!([{"blockHash":hash(n),"address":ADDRESS,"topics":[TOPIC]}]),
+        logs,
+    )
+    .await;
+}
+
+fn provider(server: &MockServer) -> EthRpcProvider {
+    EthRpcProvider::new(EthRpcConfig {
+        http_url: server.uri(),
+        ws_url: "ws://127.0.0.1:1".into(),
+    })
+}
+
+#[tokio::test]
+async fn bounded_range_keeps_empty_blocks_and_orders_log_indices() {
+    let server = MockServer::start().await;
+    common(&server, 14).await;
+    block(&server, 11, json!([log(11, 9), log(11, 2)])).await;
+    block(&server, 12, json!([])).await;
+    let batch = provider(&server)
+        .fetch_finalized_log_batch(&anchor(), ADDRESS, TOPIC, 2)
+        .await
+        .unwrap();
+    assert_eq!(batch.finalized_tip.block_number, 14);
+    assert_eq!(
+        batch
+            .headers
+            .iter()
+            .map(|h| h.block_number)
+            .collect::<Vec<_>>(),
+        [11, 12]
+    );
+    assert_eq!(
+        batch
+            .logs
+            .iter()
+            .map(|l| l.log.log_index)
+            .collect::<Vec<_>>(),
+        [2, 9]
+    );
+    assert_eq!(batch.logs[0].block_hash, hash(11));
+}
+
+#[tokio::test]
+async fn no_advance_returns_empty_and_no_log_requests() {
+    let server = MockServer::start().await;
+    common(&server, 10).await;
+    let batch = provider(&server)
+        .fetch_finalized_log_batch(&anchor(), ADDRESS, TOPIC, 8)
+        .await
+        .unwrap();
+    assert!(batch.headers.is_empty() && batch.logs.is_empty());
+    assert_eq!(batch.finalized_tip, anchor());
+}
+
+#[tokio::test]
+async fn malformed_log_refuses_entire_range_after_valid_first_block() {
+    let mut wrong_hash = log(12, 1);
+    wrong_hash["blockHash"] = json!(hash(13));
+    let mut removed = log(12, 1);
+    removed["removed"] = json!(true);
+    let mut missing = log(12, 1);
+    missing.as_object_mut().unwrap().remove("removed");
+    let mut wrong_topic = log(12, 1);
+    wrong_topic["topics"] = json!([hash(13)]);
+    let mut wrong_address = log(12, 1);
+    wrong_address["address"] = json!("0x0000000000000000000000000000000000000000");
+    let mut malformed = log(12, 1);
+    malformed["logIndex"] = json!("0x01");
+    for logs in [
+        json!([wrong_hash]),
+        json!([removed]),
+        json!([missing]),
+        json!([wrong_topic]),
+        json!([wrong_address]),
+        json!([malformed]),
+        json!([log(12, 1), log(12, 1)]),
+    ] {
+        let server = MockServer::start().await;
+        common(&server, 12).await;
+        block(&server, 11, json!([log(11, 0)])).await;
+        block(&server, 12, logs).await;
+        assert!(
+            provider(&server)
+                .fetch_finalized_log_batch(&anchor(), ADDRESS, TOPIC, 2)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn wrong_chain_anchor_parent_and_finalized_tip_are_refused() {
+    let server = MockServer::start().await;
+    rpc(&server, "eth_chainId", json!([]), json!("0x5")).await;
+    assert!(
+        provider(&server)
+            .fetch_finalized_log_batch(&anchor(), ADDRESS, TOPIC, 1)
+            .await
+            .is_err()
+    );
+
+    let server = MockServer::start().await;
+    common(&server, 10).await;
+    let mut wrong = anchor();
+    wrong.block_hash = hash(99);
+    assert!(
+        provider(&server)
+            .fetch_finalized_log_batch(&wrong, ADDRESS, TOPIC, 1)
+            .await
+            .is_err()
+    );
+
+    let server = MockServer::start().await;
+    common(&server, 9).await;
+    assert!(
+        provider(&server)
+            .fetch_finalized_log_batch(&anchor(), ADDRESS, TOPIC, 1)
+            .await
+            .is_err()
+    );
+
+    let server = MockServer::start().await;
+    common(&server, 12).await;
+    let mut bad = header(11);
+    bad["parentHash"] = json!(hash(9));
+    rpc(&server, "eth_getBlockByNumber", json!(["0xb", false]), bad).await;
+    assert!(
+        provider(&server)
+            .fetch_finalized_log_batch(&anchor(), ADDRESS, TOPIC, 1)
+            .await
+            .is_err()
+    );
+
+    let server = MockServer::start().await;
+    common(&server, 11).await;
+    let mut bad = header(11);
+    bad["hash"] = json!(hash(99));
+    rpc(&server, "eth_getBlockByNumber", json!(["0xb", false]), bad).await;
+    assert!(
+        provider(&server)
+            .fetch_finalized_log_batch(&anchor(), ADDRESS, TOPIC, 1)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn invalid_request_and_oversized_response_fail_closed() {
+    let server = MockServer::start().await;
+    let p = provider(&server);
+    assert!(
+        p.fetch_finalized_log_batch(&anchor(), ADDRESS, TOPIC, 0)
+            .await
+            .is_err()
+    );
+    assert!(
+        p.fetch_finalized_log_batch(&anchor(), ADDRESS, TOPIC, 9)
+            .await
+            .is_err()
+    );
+    assert!(
+        p.fetch_finalized_log_batch(&anchor(), "bad", TOPIC, 1)
+            .await
+            .is_err()
+    );
+    common(&server, 11).await;
+    rpc(
+        &server,
+        "eth_getBlockByNumber",
+        json!(["0xb", false]),
+        header(11),
+    )
+    .await;
+    let mut huge = log(11, 0);
+    huge["data"] = json!(format!("0x{}", "ab".repeat(1024 * 1024)));
+    rpc(
+        &server,
+        "eth_getLogs",
+        json!([{"blockHash":hash(11),"address":ADDRESS,"topics":[TOPIC]}]),
+        json!([huge]),
+    )
+    .await;
+    assert!(
+        p.fetch_finalized_log_batch(&anchor(), ADDRESS, TOPIC, 1)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn retained_public_block_hash_queries_replay_exactly() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/finalized-range-public.json")).unwrap();
+    fn number(value: &Value) -> u64 {
+        u64::from_str_radix(value.as_str().unwrap().strip_prefix("0x").unwrap(), 16).unwrap()
+    }
+    let source_anchor = &fixture["anchor"];
+    let anchor = ChainBlockHeader {
+        block_number: number(&source_anchor["number"]),
+        block_hash: source_anchor["hash"].as_str().unwrap().into(),
+        parent_hash: source_anchor["parentHash"].as_str().unwrap().into(),
+        timestamp: DateTime::<Utc>::from_timestamp(
+            i64::try_from(number(&source_anchor["timestamp"])).unwrap(),
+            0,
+        )
+        .unwrap(),
+    };
+    let server = MockServer::start().await;
+    rpc(
+        &server,
+        "eth_chainId",
+        json!([]),
+        fixture["chain_id"].clone(),
+    )
+    .await;
+    rpc(
+        &server,
+        "eth_getBlockByNumber",
+        json!(["finalized", false]),
+        fixture["finalized_tip"].clone(),
+    )
+    .await;
+    rpc(
+        &server,
+        "eth_getBlockByNumber",
+        json!([source_anchor["number"], false]),
+        source_anchor.clone(),
+    )
+    .await;
+    for block in fixture["blocks"].as_array().unwrap() {
+        let header = &block["header"];
+        rpc(
+            &server,
+            "eth_getBlockByNumber",
+            json!([header["number"], false]),
+            header.clone(),
+        )
+        .await;
+        rpc(
+            &server,
+            "eth_getLogs",
+            json!([{"blockHash":header["hash"],"address":ADDRESS,"topics":[TOPIC]}]),
+            block["logs"].clone(),
+        )
+        .await;
+    }
+    let batch = provider(&server)
+        .fetch_finalized_log_batch(&anchor, ADDRESS, TOPIC, 2)
+        .await
+        .unwrap();
+    assert_eq!(batch.headers.len(), 2);
+    assert_eq!(batch.logs.len(), 2);
+    for (index, block) in fixture["blocks"].as_array().unwrap().iter().enumerate() {
+        let raw = &block["logs"][0];
+        let log = &batch.logs[index];
+        assert_eq!(
+            batch.headers[index].block_hash,
+            block["header"]["hash"].as_str().unwrap()
+        );
+        assert_eq!(log.block_hash, raw["blockHash"].as_str().unwrap());
+        assert_eq!(
+            log.log.transaction_hash,
+            raw["transactionHash"].as_str().unwrap()
+        );
+        assert_eq!(log.log.log_index, number(&raw["logIndex"]));
+        assert_eq!(log.log.data, raw["data"].as_str().unwrap());
+    }
+}
