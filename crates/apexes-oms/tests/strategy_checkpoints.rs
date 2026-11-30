@@ -104,6 +104,47 @@ async fn connected_database_identity_refuses_wrong_schema_before_ddl() {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
+async fn connected_database_identity_refuses_unsafe_effective_search_path() {
+    let fixture = Fixture::new().await;
+    let expected = OrderStore::inspect_connected_database(&fixture.url)
+        .await
+        .unwrap();
+    let pool = fixture.pool().await;
+    let mut connection = pool.acquire().await.unwrap();
+    expected.verify_connection(&mut connection).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO {}, pg_catalog",
+        fixture.schema
+    )))
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    assert!(expected.verify_connection(&mut connection).await.is_err());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO {}",
+        fixture.schema
+    )))
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    expected.verify_connection(&mut connection).await.unwrap();
+    // An allocated temporary namespace is not part of current_schemas(false).
+    // Qualified recovery never needs temporary relations on its durable lease.
+    sqlx::query("CREATE TEMPORARY TABLE identity_fixture(value integer)")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    assert!(expected.verify_connection(&mut connection).await.is_err());
+    connection.close().await.unwrap();
+    let mut fresh = pool.acquire().await.unwrap();
+    expected.verify_connection(&mut fresh).await.unwrap();
+    drop(fresh);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
 async fn connected_database_identity_detects_changed_search_path_and_recreated_schema() {
     let original = Fixture::new().await;
     let other = Fixture::new().await;
