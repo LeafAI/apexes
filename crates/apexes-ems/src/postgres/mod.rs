@@ -162,6 +162,8 @@ impl PostgresEms {
             }
         }
         let connection_gate = kill_switch.clone();
+        let checkout_gate = kill_switch.clone();
+        let checkout_database = expected_database.clone();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(DB_TIMEOUT)
             .after_connect(move |connection, _| {
@@ -182,6 +184,21 @@ impl PostgresEms {
                         ));
                     }
                     Ok(())
+                })
+            })
+            .before_acquire(move |connection, _| {
+                let expected = checkout_database.clone();
+                let gate = checkout_gate.clone();
+                Box::pin(async move {
+                    if let Some(expected) = expected
+                        && expected.verify_connection(connection).await.is_err()
+                    {
+                        if let Some(gate) = gate {
+                            gate.fault("EMS connected database identity refused");
+                        }
+                        return Ok(false);
+                    }
+                    Ok(true)
                 })
             })
             .connect(url)
@@ -1058,6 +1075,72 @@ mod tests {
         }
         async fn order_status(&self, _: OrderId) -> Result<Option<apexes_core::Order>, EmsError> {
             Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn qualified_pool_refuses_recreated_schema_and_latches_runtime_health() {
+        let base_url = "postgres://apexes:apexes@localhost:5432/apexes";
+        let admin = PgPool::connect(base_url).await.unwrap();
+        let schema = format!("ems_identity_{}", Uuid::new_v4().simple());
+        let retired = format!("{schema}_old");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let url = format!("{base_url}?options[search_path]={schema}");
+        let expected = apexes_oms::OrderStore::inspect_connected_database(&url)
+            .await
+            .unwrap();
+        let gate = Arc::new(apexes_oms::KillSwitch::managed());
+        let ems = PostgresEms::new_with_database_identity(
+            &url,
+            Arc::new(NoDispatch),
+            Arc::new(PriceAndFeeScorer),
+            HashMap::new(),
+            None,
+            Some(gate.clone()),
+            Some(expected),
+        )
+        .await
+        .unwrap();
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        assert!(!gate.blocks_submissions());
+        // Hold all existing connections so the next acquisition must open
+        // a new one. Preserve the old schema and its tables for readback.
+        let mut held = Vec::new();
+        for _ in 0..ems.pool.size() {
+            held.push(ems.pool.acquire().await.unwrap());
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER SCHEMA {schema} RENAME TO {retired}"
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        for connection in held {
+            connection.close().await.unwrap();
+        }
+        assert!(ems.pool.acquire().await.is_err());
+        assert!(gate.is_engaged());
+        gate.startup_ready();
+        assert!(gate.blocks_submissions());
+        let replacement = PgPool::connect(&url).await.unwrap();
+        assert!(sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NULL AND to_regclass('parent_order_children') IS NULL").fetch_one(&replacement).await.unwrap());
+        replacement.close().await;
+        ems.pool.close().await;
+        drop(ems);
+        for name in [schema, retired] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {name} CASCADE")))
+                .execute(&admin)
+                .await
+                .unwrap();
         }
     }
 

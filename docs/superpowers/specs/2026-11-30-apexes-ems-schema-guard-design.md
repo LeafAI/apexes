@@ -547,3 +547,51 @@ still follows the durable startup claim, so a later EMS refusal does not
 refund that claim. Pool checks do not constitute physical server attestation
 or qualification of all post-connection mutations. Actual market-source
 identity and independent connection-change fault tests remain open.
+
+## Market subscription source qualification
+
+Each live runner bus receiver retains its registered venue and exact
+subscribed symbol set until the event is validated. Wrong venue or unknown
+symbol events engage the health gate and are discarded before the merged
+stream, restored boundary filter, activity clock or strategy callbacks.
+The real managed multi-venue legacy runner regression now covers correct
+coverage, closure, an event labeled as the other venue arriving on the
+Binance receiver, and an unsubscribed symbol. The expanded regression
+failed before the fix and passed afterward. All twelve startup and one
+retained-capture PostgreSQL test functions passed, with strict live
+all-target Clippy and format/diff checks. This verifies local subscription
+routing rather than exchange authentication or external source provenance.
+Restored single-venue mismatch and connection-change fault qualification
+remain separate follow-up work.
+
+## Restored source mismatch and changed database identity evidence
+
+The actual restored runner feed-fault matrix now includes a wrong venue,
+wrong symbol, and a wrong venue at the retained observation boundary.
+Each is rejected before callbacks and readiness, with health latched,
+one startup claim consumed and exact original checkpoint preserved.
+The connected database regression verifies identity on the same open
+connection before and after changing its search path, then restores
+the original path and confirms matching identity. Recreating an empty
+isolated fixture schema under the same name and URL changes its catalog
+identity; qualified initialization refuses before DDL. All eight OMS
+checkpoint and twelve managed startup tests passed, with strict OMS/live
+Clippy and fmt/diff checks. These tests do not establish continuous
+monitoring of every pooled connection or physical server attestation.
+Actual pool reconnection refusal and runtime health latching remain
+follow-up qualification items.
+
+## EMS pool reconnection and checkout qualification
+
+The qualified EMS pool checks selected identity on reused connection
+checkout as well as new connections. Identity refusal faults managed
+health and refuses the connection. A real PostgreSQL test holds existing
+connections, renames the isolated original schema, creates an empty
+replacement under the same name, closes the held connections, and
+requires the pool to refuse subsequent acquisition. Health remains
+latched after attempted readiness; the replacement schema has neither
+EMS table. One reconnect, twelve EMS integration, twelve startup and
+one retained-capture test passed, with strict EMS/live Clippy and
+format/diff checks. Reused-connection checkout fault injection and OMS
+runtime pool enforcement remain to qualify; this is not continuous
+attestation after acquisition or independent physical server evidence.

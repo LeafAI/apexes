@@ -102,6 +102,66 @@ async fn connected_database_identity_refuses_wrong_schema_before_ddl() {
     original.cleanup().await;
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn connected_database_identity_detects_changed_search_path_and_recreated_schema() {
+    let original = Fixture::new().await;
+    let other = Fixture::new().await;
+    let expected = OrderStore::inspect_connected_database(&original.url)
+        .await
+        .unwrap();
+    let pool = original.pool().await;
+    let mut connection = pool.acquire().await.unwrap();
+    expected.verify_connection(&mut connection).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO {}",
+        other.schema
+    )))
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    assert!(expected.verify_connection(&mut connection).await.is_err());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO {}",
+        original.schema
+    )))
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    expected.verify_connection(&mut connection).await.unwrap();
+    drop(connection);
+    pool.close().await;
+    // Same URL and schema name, but a different catalog identity.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {}",
+        original.schema
+    )))
+    .execute(&original.admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA {}",
+        original.schema
+    )))
+    .execute(&original.admin)
+    .await
+    .unwrap();
+    assert_ne!(
+        expected,
+        OrderStore::inspect_connected_database(&original.url)
+            .await
+            .unwrap()
+    );
+    assert!(
+        matches!(OrderStore::new_qualified(&original.url, &expected).await, Err(apexes_oms::OmsError::InvalidRow { reason }) if reason.contains("identity mismatch"))
+    );
+    let pool = original.pool().await;
+    assert!(sqlx::query_scalar::<_, bool>("SELECT to_regclass('orders') IS NULL AND to_regclass('strategy_checkpoint_head') IS NULL").fetch_one(&pool).await.unwrap());
+    pool.close().await;
+    other.cleanup().await;
+    original.cleanup().await;
+}
+
 #[derive(Default)]
 struct Counter(u64);
 
