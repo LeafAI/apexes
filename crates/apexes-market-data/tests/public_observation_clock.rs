@@ -143,21 +143,22 @@ async fn public_spot_trade_and_closed_bar_clock_consistency() {
     let mut trade_seconds = HashSet::new();
     let mut closed = HashSet::new();
     let mut trades = 0usize;
+    let mut ticks = 0usize;
     let mut received = 0usize;
-    while closed.len() < 3 {
+    while closed.len() < 3 || ticks < 3 {
         assert!(
             Instant::now() < deadline,
-            "public observations deadline: {received} events, {trades} trades, {} closed bars",
+            "public observations deadline: {received} events, {trades} trades, {ticks} ticks, {} closed bars",
             closed.len()
         );
         let event = match timeout_at(deadline, stream.next()).await {
             Ok(Some(event)) => event,
             Ok(None) => panic!(
-                "public stream ended: {received} events, {trades} trades, {} closed bars",
+                "public stream ended: {received} events, {trades} trades, {ticks} ticks, {} closed bars",
                 closed.len()
             ),
             Err(_) => panic!(
-                "public observations deadline: {received} events, {trades} trades, {} closed bars",
+                "public observations deadline: {received} events, {trades} trades, {ticks} ticks, {} closed bars",
                 closed.len()
             ),
         };
@@ -183,6 +184,14 @@ async fn public_spot_trade_and_closed_bar_clock_consistency() {
                 trade_seconds.insert(trade.timestamp.timestamp());
                 trades += 1;
             }
+            MarketEvent::Tick(tick) => {
+                assert_eq!(tick.venue, Venue::Binance);
+                assert_eq!(tick.symbol, "BTCUSDT");
+                assert!(tick.bid_price > Decimal::ZERO && tick.ask_price >= tick.bid_price);
+                assert!(tick.bid_size > Decimal::ZERO && tick.ask_size > Decimal::ZERO);
+                assert!(tick.timestamp <= observed_at, "tick is in consumer future");
+                ticks += 1;
+            }
             MarketEvent::Bar(bar) if bar.interval == BarInterval::OneSecond => {
                 assert_eq!(bar.venue, Venue::Binance);
                 assert_eq!(bar.symbol, "BTCUSDT");
@@ -202,7 +211,7 @@ async fn public_spot_trade_and_closed_bar_clock_consistency() {
     drop(stream);
     check_public_time(&client, network).await;
     eprintln!(
-        "qualified sample: {trades} public trades, {} populated one-second bars",
+        "qualified sample: {trades} public trades, {ticks} public ticks, {} populated one-second bars",
         closed.len()
     );
 }

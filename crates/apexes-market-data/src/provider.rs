@@ -79,6 +79,7 @@ impl BinanceMarketDataProvider {
     }
 
     /// Opt in to timer finalization of nonempty bars during quiet periods.
+    /// Mainnet Spot trades and ticks use the canonical public TLS endpoint.
     pub fn with_quiet_bars(mut self, enabled: bool) -> Self {
         self.quiet_bars = enabled;
         self
@@ -145,7 +146,15 @@ impl MarketDataProvider for BinanceMarketDataProvider {
             spawn_task_thread("ticker_task_spot", {
                 let symbols = symbols.clone();
                 let tx = tx.clone();
-                move || crate::ticker_task::run(symbols, BinanceExchangeKind::Spot, network, tx)
+                move || {
+                    crate::ticker_task::run_with_public_transport(
+                        symbols,
+                        BinanceExchangeKind::Spot,
+                        network,
+                        tx,
+                        quiet_bars,
+                    )
+                }
             });
             if network == BinanceNetwork::Mainnet {
                 spawn_task_thread("depth_task_spot", {

@@ -1,4 +1,5 @@
 use crate::provider::BinanceExchangeKind;
+use crate::public_spot::BinanceSpotPublic;
 use crate::supervised::{self, Flow, Timings};
 use crate::symbol::{split_symbol, symbol_of};
 use crate::testnet::BinanceSpotTestnet;
@@ -29,6 +30,16 @@ pub fn run(
     network: BinanceNetwork,
     tx: UnboundedSender<MarketEvent>,
 ) {
+    run_with_public_transport(symbols, exchange, network, tx, false);
+}
+
+pub(crate) fn run_with_public_transport(
+    symbols: Vec<String>,
+    exchange: BinanceExchangeKind,
+    network: BinanceNetwork,
+    tx: UnboundedSender<MarketEvent>,
+    public_transport: bool,
+) {
     if !symbols.iter().any(|s| split_symbol(s).is_some()) {
         tracing::warn!(
             ?symbols,
@@ -39,7 +50,7 @@ pub fn run(
     supervised::run_isolated(
         "ticker_task",
         Timings::default(),
-        move || connect(symbols.clone(), exchange, network),
+        move || connect(symbols.clone(), exchange, network, public_transport),
         move |tick: MarketEvent| {
             if tx.send(tick).is_err() {
                 tracing::warn!("ticker_task: output channel closed, stopping");
@@ -56,8 +67,24 @@ async fn connect(
     symbols: Vec<String>,
     exchange: BinanceExchangeKind,
     network: BinanceNetwork,
+    public_transport: bool,
 ) -> Option<LocalBoxStream<'static, MarketEvent>> {
     let streams = match (exchange, network) {
+        (BinanceExchangeKind::Spot, BinanceNetwork::Mainnet) if public_transport => {
+            let subs = build_subscriptions(&symbols, |base, quote| {
+                (
+                    BinanceSpotPublic::default(),
+                    base,
+                    quote,
+                    MarketDataInstrumentKind::Spot,
+                    OrderBooksL1,
+                )
+            });
+            Streams::<OrderBooksL1>::builder()
+                .subscribe(subs)
+                .init()
+                .await
+        }
         (BinanceExchangeKind::Spot, BinanceNetwork::Mainnet) => {
             let subs = build_subscriptions(&symbols, |base, quote| {
                 (
