@@ -2,6 +2,7 @@
 //! Acknowledgment commits events and their recovery anchor together.
 use crate::{FinalizedV3EventBatch, V3TradeConfig, finalized_trades::SwapProtocol};
 use apexes_core::{ChainBlockHeader, MarketEvent, Venue};
+use apexes_storage::FinalizedDexBatchRecord;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -213,6 +214,46 @@ impl FinalizedTradeJournal {
         &self.snapshot.batches
     }
 
+    /// Prepare exact records from the verified committed snapshot, at most
+    /// 16 per call. The offset is a caller-owned export hint, not a receipt.
+    pub fn archive_records(
+        &mut self,
+        start: usize,
+        max_batches: u8,
+    ) -> Result<Vec<FinalizedDexBatchRecord>, String> {
+        if !(1..=16).contains(&max_batches) {
+            return Err("invalid DEX archive batch budget".into());
+        }
+        self.recover()?;
+        if start > self.snapshot.batches.len() {
+            return Err("DEX archive offset exceeds committed journal".into());
+        }
+        // Include the initial anchor and exact source configuration, not a
+        // caller-chosen run name, so reopening preserves archive identity.
+        let source_id = serde_json::to_string(&(
+            "apexes-finalized-dex-v1",
+            self.snapshot.protocol,
+            &self.snapshot.config,
+            &self.snapshot.initial,
+        ))
+        .map_err(|_| "encode DEX archive identity")?;
+        self.snapshot
+            .batches
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(usize::from(max_batches))
+            .map(|(index, batch)| {
+                Ok(FinalizedDexBatchRecord {
+                    source_id: source_id.clone(),
+                    batch_index: u64::try_from(index).map_err(|_| "DEX archive index overflow")?,
+                    batch_json: serde_json::to_string(batch)
+                        .map_err(|_| "encode DEX archive batch")?,
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn check_source(
         &self,
         protocol: SwapProtocol,
@@ -341,6 +382,48 @@ mod tests {
 
     fn open(dir: &TestDirectory) -> FinalizedTradeJournal {
         FinalizedTradeJournal::open(&dir.0, SwapProtocol::V2, &config(), header(1)).unwrap()
+    }
+
+    #[test]
+    fn archive_records_bind_source_and_preserve_exact_payload_on_restart() {
+        let dir = TestDirectory::new();
+        let mut journal = open(&dir);
+        let mut first = batch(1);
+        let mut exact = trade(2);
+        if let MarketEvent::Trade(event) = &mut exact {
+            event.quantity = Decimal::new(123456789012345678, 18);
+        }
+        first.events.push(exact);
+        journal.accept(&first).unwrap();
+        journal.accept(&batch(2)).unwrap();
+        let records = journal.archive_records(0, 16).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].source_id, records[1].source_id);
+        assert_eq!(records[0].batch_index, 0);
+        assert_eq!(records[1].batch_index, 1);
+        assert_eq!(
+            serde_json::from_str::<FinalizedV3EventBatch>(&records[0].batch_json).unwrap(),
+            first
+        );
+        assert_eq!(
+            serde_json::from_str::<FinalizedV3EventBatch>(&records[1].batch_json).unwrap(),
+            batch(2)
+        );
+        assert!(journal.archive_records(0, 0).is_err());
+        assert!(journal.archive_records(3, 1).is_err());
+        assert!(journal.archive_records(2, 1).unwrap().is_empty());
+        drop(journal);
+        let mut reopened = open(&dir);
+        assert_eq!(reopened.archive_records(0, 16).unwrap(), records);
+        assert_eq!(reopened.archive_records(1, 1).unwrap(), records[1..]);
+        let other = TestDirectory::new();
+        let mut v3 =
+            FinalizedTradeJournal::open(&other.0, SwapProtocol::V3, &config(), header(1)).unwrap();
+        v3.accept(&first).unwrap();
+        assert_ne!(
+            v3.archive_records(0, 1).unwrap()[0].source_id,
+            records[0].source_id
+        );
     }
 
     #[test]
