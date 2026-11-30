@@ -379,3 +379,20 @@ functions and strict live all-target Clippy, fmt/diff passed. The caller
 must independently qualify original overrides, owner, boundary and actual
 publication acknowledgement; this is not atomic DB/file commit, proof of
 source authenticity, or permission to retry an uncertain publication.
+
+## Resolved inventory owner preflight
+
+The engine now derives the existing Binance Spot owner encoding from the
+resolved gateway, launch strategy reference and configured instruments
+before opening the user-data stream, binding the database or registering
+live execution components. Restored startup compares SHA-256 of that
+encoding against the independently selected owner; refusal faults managed
+health. The durable claim retains its separate bound-owner check. Engine
+fixtures qualify exact matching owner, wrong network, changed credential
+fingerprint, changed strategy reference and currency scope, and equivalent
+reordered instruments without live exchange I/O. Twelve engine, three
+receipt and one retained-capture PostgreSQL tests passed; strict engine/
+live all-target Clippy, fmt/diff checks passed. This checks local owner
+identity, not proof of remote account identity, whole launch/risk config
+or exchange reconciliation; actual preflight side-effect refusal and
+external evidence remain open.

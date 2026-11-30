@@ -867,6 +867,23 @@ struct LiveModeParams {
     stale_data_timeout: Option<std::time::Duration>,
 }
 
+fn resolve_live_inventory_owner<S: Strategy>(
+    gateway: &apexes_gateway_binance::BinanceExecutionGateway,
+    config: &LaunchConfig,
+    startup: &StrategyStartup<S>,
+) -> Result<String, EngineError> {
+    let owner = gateway
+        .spot_inventory_owner(
+            &serde_json::to_value(&config.strategy_ref)?,
+            &config.instruments,
+        )
+        .map_err(|reason| apexes_oms::OmsError::InvalidRow { reason })?;
+    if let StrategyStartup::Restore { selection, .. } = startup {
+        selection.verify_inventory_owner(&owner)?;
+    }
+    Ok(owner)
+}
+
 /// `SessionMode::Live`: `run_live_trading` takes no direct market-data
 /// parameter -- internally calls `subscribe_all_venues(registry,
 /// instruments)`, which looks up `Arc<MarketEventBus>` instances from
@@ -900,6 +917,18 @@ async fn run_live_mode(
 
     let binance_gateway =
         resolve_binance_credentials(&credentials_ref, network, |name| std::env::var(name))?;
+
+    // Resolve and compare the actual credential/network/strategy/instrument
+    // owner before opening a user-data stream, touching the database or
+    // registering any live execution components. The durable claim will
+    // independently verify the bound owner again.
+    let owner = match resolve_live_inventory_owner(&binance_gateway, launch_config, &strategy) {
+        Ok(owner) => owner,
+        Err(error) => {
+            kill_switch.fault("live inventory owner preflight refused");
+            return Err(error);
+        }
+    };
 
     // Pre-trade limits are mandatory in live: without a registered checker
     // the runner would apply no risk checking at all.
@@ -942,12 +971,6 @@ async fn run_live_mode(
     // Bind the dedicated database before reconciling any old client IDs
     // against the exchange. Session IDs are ephemeral; strategy reference,
     // credential fingerprint, network and instrument identity are stable.
-    let owner = binance_gateway
-        .spot_inventory_owner(
-            &serde_json::to_value(&launch_config.strategy_ref)?,
-            &launch_config.instruments,
-        )
-        .map_err(|reason| apexes_oms::OmsError::InvalidRow { reason })?;
     let mut order_store = OrderStore::new(&ems_postgres_url).await?;
     order_store.bind_spot_inventory(&owner).await?;
     let fee_journal =
@@ -1273,8 +1296,20 @@ mod tests {
         let bytes = capture(&strategy, identity.clone(), cursor).unwrap();
         let receipt = verify_checkpoint(&bytes, &identity, cursor).unwrap();
         let source_sha256 = strategy.scoped_source_sha256().unwrap().to_string();
+        use apexes_oms::SpotEvidenceSource;
+        let gateway = apexes_gateway_binance::BinanceExecutionGateway::for_network(
+            BinanceNetwork::Testnet,
+            "fixture-key".into(),
+            "fixture-secret".into(),
+        );
+        let owner_sha256 = gateway
+            .owner_fingerprint(
+                &serde_json::to_value(&config.strategy_ref).unwrap(),
+                &config.instruments,
+            )
+            .unwrap();
         let selection = RecoverySelection::new_source_pinned(
-            "b".repeat(64),
+            owner_sha256,
             receipt.clone(),
             params.clone(),
             source_sha256.clone(),
@@ -1357,11 +1392,66 @@ mod tests {
         ));
         config.strategy_ref = apexes_engine::StrategyRef::DriftScript { path: script };
 
+        let startup = load_startup_strategy(&config, Some(&path)).unwrap();
+        let owner = resolve_live_inventory_owner(&gateway, &config, &startup).unwrap();
+        assert_eq!(
+            owner,
+            gateway
+                .spot_inventory_owner(
+                    &serde_json::to_value(&config.strategy_ref).unwrap(),
+                    &config.instruments
+                )
+                .unwrap()
+        );
+        for other in [
+            apexes_gateway_binance::BinanceExecutionGateway::for_network(
+                BinanceNetwork::Mainnet,
+                "fixture-key".into(),
+                "fixture-secret".into(),
+            ),
+            apexes_gateway_binance::BinanceExecutionGateway::for_network(
+                BinanceNetwork::Testnet,
+                "different-key".into(),
+                "fixture-secret".into(),
+            ),
+        ] {
+            assert!(matches!(
+                resolve_live_inventory_owner(&other, &config, &startup),
+                Err(EngineError::StrategyRecovery(
+                    apexes_live_trading::StrategyRecoveryError::InventoryOwnerMismatch
+                ))
+            ));
+        }
+        config.instruments.reverse();
+        assert_eq!(
+            resolve_live_inventory_owner(&gateway, &config, &startup).unwrap(),
+            owner
+        );
+        config.instruments.reverse();
+        config.instruments[0].base_currency = Some("DIFFERENT".into());
+        assert!(matches!(
+            resolve_live_inventory_owner(&gateway, &config, &startup),
+            Err(EngineError::StrategyRecovery(
+                apexes_live_trading::StrategyRecoveryError::InventoryOwnerMismatch
+            ))
+        ));
+        config.instruments[0].base_currency = Some("BASE".into());
+        let old_ref = config.strategy_ref.clone();
+        config.strategy_ref = apexes_engine::StrategyRef::DriftScript {
+            path: dir.join("other.drift"),
+        };
+        assert!(matches!(
+            resolve_live_inventory_owner(&gateway, &config, &startup),
+            Err(EngineError::StrategyRecovery(
+                apexes_live_trading::StrategyRecoveryError::InventoryOwnerMismatch
+            ))
+        ));
+        config.strategy_ref = old_ref;
         let StrategyStartup::Restore {
             mut active,
             candidate,
             selection: loaded,
-        } = load_startup_strategy(&config, Some(&path)).unwrap()
+        } = startup
         else {
             panic!("explicit selection must not use a legacy strategy");
         };

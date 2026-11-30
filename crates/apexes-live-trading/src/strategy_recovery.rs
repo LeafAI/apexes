@@ -20,6 +20,8 @@ pub enum StrategyRecoveryError {
     InvalidReceipt,
     #[error("acknowledged publication does not match the prepared capture")]
     PublicationMismatch,
+    #[error("resolved inventory owner does not match the independently selected recovery receipt")]
+    InventoryOwnerMismatch,
     #[error("recovery receipt file I/O failed")]
     ReceiptIo,
     #[error(
@@ -151,6 +153,18 @@ impl RecoverySelection {
 
     pub fn initial_params(&self) -> HashMap<String, Decimal> {
         self.initial_params.iter().cloned().collect()
+    }
+
+    /// Verify the actual resolved inventory owner before external startup
+    /// effects. The bound store independently checks the same fingerprint.
+    /// This compares credential/network/scope identity, not remote account
+    /// ownership or exchange reconciliation evidence.
+    pub fn verify_inventory_owner(&self, owner: &str) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        if format!("{:x}", Sha256::digest(owner.as_bytes())) != self.inventory_owner_sha256 {
+            return Err(StrategyRecoveryError::InventoryOwnerMismatch);
+        }
+        Ok(())
     }
 
     pub(super) fn owner_fingerprint(&self) -> &str {
