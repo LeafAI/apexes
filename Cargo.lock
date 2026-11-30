@@ -584,6 +584,7 @@ version = "0.1.0"
 dependencies = [
  "apexes-core",
  "apexes-market-data",
+ "apexes-market-data-chain",
  "apexes-message-bus",
  "apexes-security",
  "apexes-storage",
@@ -603,6 +604,7 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "tracing",
  "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]

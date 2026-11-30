@@ -1,5 +1,6 @@
 [package]
 name = "apexes-market-data-gateway"
+default-run = "apexes-market-data-gateway"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -12,11 +13,16 @@ path = "src/lib.rs"
 name = "apexes-market-data-gateway"
 path = "src/main.rs"
 
+[[bin]]
+name = "apexes-dex-capture"
+path = "src/bin/apexes-dex-capture.rs"
+
 [dependencies]
 apexes-security = { path = "../apexes-security" }
 apexes-telemetry = { path = "../apexes-telemetry" }
 apexes-core = { path = "../apexes-core" }
 apexes-market-data = { path = "../apexes-market-data" }
+apexes-market-data-chain = { path = "../apexes-market-data-chain" }
 apexes-message-bus = { path = "../apexes-message-bus" }
 apexes-storage = { path = "../apexes-storage" }
 async-trait = { workspace = true }
@@ -25,6 +31,7 @@ chrono = { workspace = true }
 clap = { workspace = true }
 core_affinity = { workspace = true }
 futures = { workspace = true }
+reqwest = { workspace = true }
 rust_decimal = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -33,7 +40,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-reqwest = { workspace = true }
+wiremock = "0.6"
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread", "time"] }
 tokio-tungstenite = { workspace = true }
 rust_decimal_macros = "1.40"

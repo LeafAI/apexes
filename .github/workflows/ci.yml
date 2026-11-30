@@ -86,6 +86,7 @@ jobs:
         run: |
           cargo test -p apexes-storage --locked -- --ignored --test-threads=1
           cargo test -p apexes-market-data-chain --locked --test v2_polling -- --ignored --test-threads=1
+          cargo test -p apexes-market-data-gateway --locked --bin apexes-dex-capture -- --ignored --test-threads=1
           cargo test -p apexes-strategy-registry --locked -- --ignored --test-threads=1
           cargo test -p apexes-backtest --locked --test live_storage_backtest -- --ignored --test-threads=1
           cargo test -p apexes-market-data-gateway --locked --test live_clickhouse -- --ignored --test-threads=1
