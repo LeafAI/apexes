@@ -385,6 +385,28 @@ mod reconnect {
             panic!("expected trade")
         };
         assert_eq!(event.quantity, dec!(0.002949523577358361));
+        use apexes_market_data_chain::read_finalized_dex_prefix;
+        let history = read_finalized_dex_prefix(&store, &record.source_id, 1)
+            .await
+            .unwrap();
+        assert_eq!(history, vec![decoded]);
+        assert_eq!(history[0].next_anchor(), &anchor);
+        assert!(
+            read_finalized_dex_prefix(&store, &record.source_id, 2)
+                .await
+                .unwrap_err()
+                .contains("batch 1 missing")
+        );
+        assert!(
+            read_finalized_dex_prefix(&store, &record.source_id, 0)
+                .await
+                .is_err()
+        );
+        assert!(
+            read_finalized_dex_prefix(&store, "invalid", 1)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

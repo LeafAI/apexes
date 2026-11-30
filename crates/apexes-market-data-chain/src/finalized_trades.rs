@@ -67,7 +67,7 @@ pub enum V3DeliveryStop {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum SwapProtocol {
+pub enum SwapProtocol {
     V2,
     V3,
 }
@@ -142,6 +142,30 @@ impl V2TradePoller {
     }
 }
 
+pub(crate) fn validate_trade_config(
+    config: &V3TradeConfig,
+    protocol: SwapProtocol,
+) -> Result<(), String> {
+    if config.symbol.trim().is_empty()
+        || !valid_address(&config.pool_address)
+        || !valid_address(&config.base.address)
+        || !valid_address(&config.quote.address)
+        || config
+            .base
+            .address
+            .eq_ignore_ascii_case(&config.quote.address)
+        || config.base.decimals > 28
+        || config.quote.decimals > 28
+    {
+        return Err(match protocol {
+            SwapProtocol::V2 => "invalid V2 trade configuration",
+            SwapProtocol::V3 => "invalid V3 trade configuration",
+        }
+        .into());
+    }
+    Ok(())
+}
+
 fn valid_address(s: &str) -> bool {
     s.strip_prefix("0x").is_some_and(|v| {
         v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()) && v.bytes().any(|b| b != b'0')
@@ -166,23 +190,7 @@ impl V3TradePoller {
         config: V3TradeConfig,
         protocol: SwapProtocol,
     ) -> Result<Self, String> {
-        if config.symbol.trim().is_empty()
-            || !valid_address(&config.pool_address)
-            || !valid_address(&config.base.address)
-            || !valid_address(&config.quote.address)
-            || config
-                .base
-                .address
-                .eq_ignore_ascii_case(&config.quote.address)
-            || config.base.decimals > 28
-            || config.quote.decimals > 28
-        {
-            return Err(match protocol {
-                SwapProtocol::V2 => "invalid V2 trade configuration",
-                SwapProtocol::V3 => "invalid V3 trade configuration",
-            }
-            .into());
-        }
+        validate_trade_config(&config, protocol)?;
         Ok(Self {
             rpc,
             config,
