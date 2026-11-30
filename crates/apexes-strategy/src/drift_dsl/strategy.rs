@@ -56,6 +56,7 @@ pub struct DriftScriptStrategy {
     params: Arc<ParamStore>,
     symbol_state: super::symbol_state::ScriptState,
     checkpoint_config: Option<ScopedConfig>,
+    checkpoint_config_sha256: Option<String>,
 }
 
 impl DriftScriptStrategy {
@@ -94,15 +95,25 @@ impl DriftScriptStrategy {
         overrides: HashMap<String, Decimal>,
         instruments: &[apexes_core::Instrument],
     ) -> Result<Self, StrategyError> {
-        let scope = InstrumentKey::from_instruments(instruments)?;
-        Self::from_file_inner(path, overrides, Some(scope))
+        Self::from_file_inner(path, overrides, Some(instruments))
+    }
+
+    /// Versioned, domain-separated digest of the exact source hash, initial
+    /// parameter checkpoint and sorted full instrument specifications. Use
+    /// this at capture time in the independently retained StateIdentity.
+    /// It is not a fingerprint of the entire engine or exchange environment.
+    pub fn scoped_config_sha256(&self) -> Option<&str> {
+        self.checkpoint_config_sha256.as_deref()
     }
 
     fn from_file_inner(
         path: &Path,
         overrides: std::collections::HashMap<String, rust_decimal::Decimal>,
-        checkpoint_scope: Option<Vec<InstrumentKey>>,
+        checkpoint_instruments: Option<&[apexes_core::Instrument]>,
     ) -> Result<Self, StrategyError> {
+        let checkpoint_scope = checkpoint_instruments
+            .map(InstrumentKey::from_instruments)
+            .transpose()?;
         let source = std::fs::read_to_string(path).map_err(|source| StrategyError::Io {
             path: PathBuf::from(path),
             source,
@@ -173,6 +184,17 @@ impl DriftScriptStrategy {
             }),
             None => None,
         };
+        let checkpoint_config_sha256 = match (&checkpoint_config, checkpoint_instruments) {
+            (Some(config), Some(instruments)) => {
+                let mut instruments = instruments.iter().collect::<Vec<_>>();
+                instruments.sort_by_key(|i| (format!("{:?}", i.venue), i.symbol.as_str()));
+                let bytes =
+                    serde_json::to_vec(&("apexes.scoped-drift-config.v1", config, instruments))
+                        .map_err(|_| CheckpointError::Payload)?;
+                Some(format!("{:x}", Sha256::digest(bytes)))
+            }
+            _ => None,
+        };
         Ok(Self {
             interpreter,
             on_parent_outcome_fn,
@@ -183,6 +205,7 @@ impl DriftScriptStrategy {
             params,
             symbol_state: Default::default(),
             checkpoint_config,
+            checkpoint_config_sha256,
         })
     }
 }

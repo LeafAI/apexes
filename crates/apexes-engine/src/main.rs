@@ -91,6 +91,10 @@ enum EngineError {
     StrategyLoad(#[from] apexes_strategy_loader::StrategyLoadError),
     #[error("strategy recovery requires a qualified live scoped Drift script")]
     UnsupportedStrategyRecovery,
+    #[error(
+        "scoped Drift recovery configuration fingerprint does not match the independently selected receipt"
+    )]
+    StrategyRecoveryFingerprint,
     #[error("failed to select independent strategy recovery receipt: {0}")]
     StrategyRecovery(#[from] apexes_live_trading::StrategyRecoveryError),
     #[error("failed to construct scoped strategy for recovery: {0}")]
@@ -430,13 +434,18 @@ fn load_startup_strategy(
     };
     let selection = RecoverySelection::read(path)?;
     let build = || -> Result<Box<dyn Strategy>, EngineError> {
-        Ok(Box::new(
+        let strategy =
             apexes_strategy::drift_dsl::DriftScriptStrategy::from_file_with_scoped_checkpoints(
                 script,
                 selection.initial_params(),
                 &config.instruments,
-            )?,
-        ))
+            )?;
+        if strategy.scoped_config_sha256()
+            != Some(selection.receipt().identity.config_sha256.as_str())
+        {
+            return Err(EngineError::StrategyRecoveryFingerprint);
+        }
+        Ok(Box::new(strategy))
     };
     // Construct independent interpreters in the entered runtime, before
     // any live gateway or server startup. Scoped-only qualification is an
@@ -1246,7 +1255,7 @@ mod tests {
         let identity = StateIdentity {
             strategy: "scoped-drift".into(),
             revision: "1".into(),
-            config_sha256: "a".repeat(64),
+            config_sha256: strategy.scoped_config_sha256().unwrap().into(),
             scope: "testnet:owner:BTCUSDT,ETHUSDT".into(),
             payload_version: 1,
         };
@@ -1256,12 +1265,68 @@ mod tests {
         };
         let bytes = capture(&strategy, identity.clone(), cursor).unwrap();
         let receipt = verify_checkpoint(&bytes, &identity, cursor).unwrap();
-        let selection = RecoverySelection::new("b".repeat(64), receipt.clone(), params).unwrap();
+        let selection =
+            RecoverySelection::new("b".repeat(64), receipt.clone(), params.clone()).unwrap();
         let dir =
             std::env::temp_dir().join(format!("apexes-engine-restore-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("receipt.json");
         selection.write_new(&path).unwrap();
+        // A validly formed but unrelated digest must not authorize live startup.
+        let mut wrong_identity = identity.clone();
+        wrong_identity.config_sha256 = "a".repeat(64);
+        let wrong_bytes = capture(&strategy, wrong_identity.clone(), cursor).unwrap();
+        let wrong_receipt = verify_checkpoint(&wrong_bytes, &wrong_identity, cursor).unwrap();
+        let wrong_path = dir.join("wrong.json");
+        RecoverySelection::new("b".repeat(64), wrong_receipt, params.clone())
+            .unwrap()
+            .write_new(&wrong_path)
+            .unwrap();
+        assert!(matches!(
+            load_startup_strategy(&config, Some(&wrong_path)),
+            Err(EngineError::StrategyRecoveryFingerprint)
+        ));
+        let wrong_params_path = dir.join("wrong-params.json");
+        RecoverySelection::new(
+            "b".repeat(64),
+            receipt.clone(),
+            HashMap::from([("hot".into(), dec!(8))]),
+        )
+        .unwrap()
+        .write_new(&wrong_params_path)
+        .unwrap();
+        assert!(matches!(
+            load_startup_strategy(&config, Some(&wrong_params_path)),
+            Err(EngineError::StrategyRecoveryFingerprint)
+        ));
+        let original_instruments = config.instruments.clone();
+        config.instruments[0].tick_size = dec!(0.02);
+        assert!(matches!(
+            load_startup_strategy(&config, Some(&path)),
+            Err(EngineError::StrategyRecoveryFingerprint)
+        ));
+        config.instruments = original_instruments.clone();
+        config.instruments.pop();
+        assert!(matches!(
+            load_startup_strategy(&config, Some(&path)),
+            Err(EngineError::StrategyRecoveryFingerprint)
+        ));
+        config.instruments = original_instruments;
+        config.instruments.reverse();
+        assert!(load_startup_strategy(&config, Some(&path)).is_ok());
+        config.instruments.reverse();
+        let changed_script = dir.join("changed.drift");
+        let mut source = std::fs::read_to_string(&script).unwrap();
+        source.push('\n');
+        std::fs::write(&changed_script, source).unwrap();
+        config.strategy_ref = apexes_engine::StrategyRef::DriftScript {
+            path: changed_script,
+        };
+        assert!(matches!(
+            load_startup_strategy(&config, Some(&path)),
+            Err(EngineError::StrategyRecoveryFingerprint)
+        ));
+        config.strategy_ref = apexes_engine::StrategyRef::DriftScript { path: script };
 
         let StrategyStartup::Restore {
             mut active,
