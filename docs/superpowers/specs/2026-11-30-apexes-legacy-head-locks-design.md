@@ -126,3 +126,12 @@ no claim is created. This is fixture evidence, not a global proof of every
 snapshot schedule or new startup authority. Six atomic, five opening and six
 OMS checkpoint tests passed locally; strict all-target OMS/live Clippy and
 format/diff checks passed. Hosted CI and independent review remain required.
+
+The owner-wait regression now covers four independent fixtures: detached
+opening inspection and actual managed startup claim under each inherited
+REPEATABLE READ and SERIALIZABLE default. Each requires an independently
+observed wait and a committed parent row before the operation resumes;
+all refuse with ExecutionHistory, preserve the exact original head and
+zero claims, and fault the managed health gate for claim refusal. The
+expanded targeted test and strict all-target OMS/live Clippy passed locally.
+Post-execution snapshot schedules remain to be qualified separately.
