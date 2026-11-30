@@ -14,6 +14,7 @@ pub mod config;
 pub mod dex_provider;
 pub mod eth_rpc_provider;
 mod finalized_trades;
+mod v2_normalization;
 
 pub use config::EthRpcConfig;
 pub use dex_provider::{DexMarketDataProvider, V3BaseToken, normalize_v3_swap};
@@ -22,3 +23,5 @@ pub use finalized_trades::{
     FinalizedV3EventBatch, FinalizedV3TradeBatch, V3DeliveryStop, V3Token, V3TradeConfig,
     V3TradePoller,
 };
+
+pub use v2_normalization::{V2_SWAP_EVENT_TOPIC0, normalize_v2_swap};
