@@ -109,6 +109,59 @@ async fn publish(
 
 #[tokio::test]
 #[ignore]
+async fn plain_head_publication_refuses_unavailable_checkpoint_predicates() {
+    let fixture = Fixture::new().await;
+    let mut store = fixture.store().await;
+    let pool = fixture.pool().await;
+    let c1 = cursor(1, 100);
+    let c2 = cursor(2, 200);
+    for seeded in [false, true] {
+        let previous = if seeded {
+            Some(publish(&mut store, None, c1, 1).await)
+        } else {
+            None
+        };
+        for statement in [
+            "LOCK TABLE strategy_checkpoint_startup_claim IN ROW EXCLUSIVE MODE NOWAIT",
+            "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
+            "LOCK TABLE strategy_checkpoint_head IN ROW EXCLUSIVE MODE NOWAIT",
+            "LOCK TABLE strategy_checkpoint_batch IN ROW EXCLUSIVE MODE NOWAIT",
+            "LOCK TABLE strategy_checkpoint_batch_members IN ROW EXCLUSIVE MODE NOWAIT",
+        ] {
+            let mut blocker = pool.begin().await.unwrap();
+            sqlx::query(statement).execute(&mut *blocker).await.unwrap();
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    store.publish_strategy_checkpoint(
+                        previous.as_ref(),
+                        &identity(),
+                        c2,
+                        &bytes(2, c2)
+                    )
+                )
+                .await
+                .unwrap()
+                .is_err(),
+                "plain publication accepted {statement}"
+            );
+            blocker.rollback().await.unwrap();
+            assert_eq!(
+                store
+                    .load_strategy_checkpoint(previous.as_ref())
+                    .await
+                    .unwrap(),
+                previous.as_ref().map(|_| bytes(1, c1))
+            );
+        }
+    }
+    drop(store);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn acknowledged_head_survives_reopen_and_exact_retry() {
     let fixture = Fixture::new().await;
     let mut store = fixture.store().await;

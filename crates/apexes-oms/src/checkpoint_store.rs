@@ -165,6 +165,18 @@ async fn write_head(
         .execute(&mut **tx)
         .await?;
     let head = read_head(tx, owner).await?;
+    write_locked_head(tx, owner, previous, next, receipt, envelope, head).await
+}
+
+async fn write_locked_head(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &str,
+    previous: Option<&CheckpointReceipt>,
+    next: &CheckpointReceipt,
+    receipt: &str,
+    envelope: &[u8],
+    head: Option<StoredHead>,
+) -> Result<()> {
     if let Some(head) = &head {
         let current = head.verified(owner)?;
         if &current == next && head.envelope == envelope {
@@ -264,6 +276,15 @@ async fn lock_opening_admission(tx: &mut Transaction<'_, Postgres>) -> Result<()
         .execute(&mut **tx)
         .await?;
     coherent_checkpoint::lock_terminal_boundary(tx).await
+}
+
+// Legacy admission and plain CAS may see an empty head, so a row lock
+// alone cannot establish the absence of a concurrent head writer.
+async fn lock_head_table(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    sqlx::query("LOCK TABLE strategy_checkpoint_head IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 async fn qualify_opening(
@@ -372,9 +393,12 @@ impl OrderStore {
         let (owner, connection) = self.checkpoint_connection()?;
         let mut tx = connection.begin().await?;
         let result = async {
+            lock_opening_admission(&mut tx).await?;
+            lock_head_table(&mut tx).await?;
             require_unclaimed(&mut tx).await?;
-            coherent_checkpoint::require_absent(&mut tx).await?;
             select_head(&mut tx, owner, None).await?;
+            coherent_checkpoint::lock_batch(&mut tx).await?;
+            coherent_checkpoint::require_absent(&mut tx).await?;
             Ok(())
         }
         .await;
@@ -449,8 +473,15 @@ impl OrderStore {
         let written = async {
             // A plain publication must never detach a coherent execution
             // receipt from its state. No downgrade/replacement API yet.
+            lock_opening_admission(&mut tx).await?;
+            lock_head_table(&mut tx).await?;
+            let head = read_head(&mut tx, owner).await?;
+            coherent_checkpoint::lock_batch(&mut tx).await?;
             coherent_checkpoint::require_absent(&mut tx).await?;
-            write_head(&mut tx, owner, previous, &next, &receipt, envelope).await
+            sqlx::query("SET LOCAL synchronous_commit = on")
+                .execute(&mut *tx)
+                .await?;
+            write_locked_head(&mut tx, owner, previous, &next, &receipt, envelope, head).await
         }
         .await;
         finish(tx, written).await?;

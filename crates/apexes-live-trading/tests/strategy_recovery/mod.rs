@@ -222,6 +222,58 @@ fn restore_startup(selection: RecoverySelection, candidate: Probe) -> StrategySt
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
+async fn legacy_startup_refuses_unavailable_checkpoint_predicates() {
+    for statement in [
+        "LOCK TABLE strategy_checkpoint_startup_claim IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_head IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch_members IN ROW EXCLUSIVE MODE NOWAIT",
+    ] {
+        let fixture = Fixture::new().await;
+        let reg = registry();
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query(statement).execute(&mut *blocker).await.unwrap();
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        assert!(
+            run_startup(config, &reg, StrategyStartup::Legacy(probe), manager)
+                .await
+                .is_err(),
+            "legacy startup accepted {statement}"
+        );
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(health.is_engaged());
+        blocker.rollback().await.unwrap();
+        assert_eq!(fixture.claim_count().await, 0);
+        let mut store = fixture.store().await;
+        assert!(
+            store
+                .load_strategy_checkpoint(None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(store);
+        let (manager, config, health) = fixture.manager(&reg).await;
+        run_startup(
+            config,
+            &reg,
+            StrategyStartup::Legacy(Probe::new(0)),
+            manager,
+        )
+        .await
+        .unwrap();
+        assert!(!health.is_engaged());
+        pool.close().await;
+        fixture.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
 async fn runner_restores_independently_selected_state_before_first_fresh_event_only_once() {
     let fixture = Fixture::new().await;
     let selection = fixture.seed().await;
