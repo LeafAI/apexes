@@ -22,6 +22,17 @@ windows. Require an explicit train/holdout time boundary with no
 straddling observations and nonempty partitions. These are structural
 checks, not proof of source completeness or authenticity.
 
+For the isolated visible-queue model, reject passive limits deeper
+than the last retained same-side snapshot price. A truncated L2
+snapshot does not establish the at-or-better quantity there. A passive
+price improvement or a limit exactly at the deepest retained price
+remains admissible. Also reject observations whose actual maker-filled
+quantity exceeds the sum of eligible opposing-aggressor trade prints,
+including when a tape contains only ineligible prints. Such labels
+cannot be reconciled to this claimed complete observation window.
+These checks apply equally to training and holdout; they do not
+establish upstream tape completeness or validate actual L3 priority.
+
 The isolated-order prediction is
 `min(requested, max(eligible_trade_volume - factor * visible_ahead, 0))`.
 Visible ahead uses same-side depth at or better than the limit;
