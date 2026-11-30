@@ -642,3 +642,15 @@ strict OMS/live Clippy and format/diff passed. This qualifies entry and
 exit checks, not continuous identity throughout a transaction. Concurrent
 schema change during a lock wait and actual runner propagation remain
 open; no physical server attestation is claimed.
+
+## Restored runtime connection loss
+
+The actual version-4 restored runner uses qualified OMS and EMS
+connections through the isolated PostgreSQL test relay. After fresh
+market data establishes Running and a strategy callback, dropping
+the relay causes managed health to latch, prevents renewed readiness,
+and permits a bounded stop. Direct readback confirms the single claim
+and exact original checkpoint. One runtime loss, twelve startup and
+one retained-capture test passed, with strict OMS/live Clippy and
+fmt/diff checks. This qualifies connection loss propagation, not a
+concurrent catalog identity change during a transaction lock wait.

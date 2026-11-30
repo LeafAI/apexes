@@ -15026,6 +15026,107 @@ async fn managed_legacy_startup_requires_coverage_by_venue() {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn restored_runtime_connection_loss_latches_managed_health() {
+    use super::commit_transport::{Fault, Relay};
+    let fixture = Fixture::new().await;
+    let original = fixture.seed().await;
+    let relay = Relay::start(&fixture.url, Fault::Before).await;
+    let connected = OrderStore::inspect_connected_database(&relay.url)
+        .await
+        .unwrap();
+    let selection = RecoverySelection::new_database_pinned(
+        OWNER_SHA256.into(),
+        original.receipt().clone(),
+        HashMap::new(),
+        "d".repeat(64),
+        "e".repeat(64),
+        &connected,
+    )
+    .unwrap();
+    let (market_tx, market_rx) = futures::channel::mpsc::unbounded();
+    let reg = registry_with(
+        Arc::new(MockExecutionGateway::new()),
+        Arc::new(ProgressionFeed(std::sync::Mutex::new(Some(market_rx)))),
+    );
+    reg.register::<apexes_live_trading::IndependentLaunchPolicy, ()>(
+        (),
+        apexes_live_trading::IndependentLaunchPolicy::new("e".repeat(64)).unwrap(),
+    )
+    .unwrap();
+    let health = Arc::new(apexes_oms::KillSwitch::managed());
+    let mut config = base_config();
+    config.ems_postgres_url = relay.url.clone();
+    config.kill_switch = Some(health.clone());
+    config.reconcile_interval = Duration::from_millis(100);
+    let mut store =
+        OrderStore::new_qualified_with_health(&relay.url, &connected, Some(health.clone()))
+            .await
+            .unwrap();
+    store.bind_spot_inventory(OWNER).await.unwrap();
+    let mut manager = OrderManager::new(store, &reg)
+        .await
+        .unwrap()
+        .with_kill_switch(health.clone())
+        .with_spot_scope(&config.instruments);
+    health.begin_reconciliation();
+    recover_live_state(&mut manager, &[AssetClass::Spot], async {
+        Ok(ExchangeSnapshot::default())
+    })
+    .await
+    .unwrap();
+    assert!(manager.spot_inventory_fills().await.unwrap().is_empty());
+    let mut active = Probe::new(999);
+    let mut candidate = Probe::new(0);
+    for instance in [&mut active, &mut candidate] {
+        instance.config_digest = Some(identity().config_sha256);
+        instance.source_digest = Some("d".repeat(64));
+    }
+    let observed = candidate.observed.clone();
+    let (stop, receiver) = oneshot::channel();
+    let mut run = Box::pin(run_live_trading_with_startup(
+        config,
+        &reg,
+        StrategyStartup::Restore {
+            active,
+            candidate,
+            selection: Box::new(selection.clone()),
+        },
+        manager,
+        futures::stream::empty(),
+        receiver,
+    ));
+    let driver = async {
+        let mut event = sample_events().pop().unwrap();
+        if let MarketEvent::Trade(t) = &mut event {
+            t.timestamp = Utc::now();
+        }
+        market_tx.unbounded_send(event).unwrap();
+        while observed.lock().unwrap().is_empty() || health.blocks_submissions() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(health.phase(), Some(apexes_oms::SessionPhase::Running));
+        drop(relay);
+        health.wait_engaged().await;
+        assert!(health.blocks_submissions());
+        health.startup_ready();
+        assert!(health.blocks_submissions());
+        stop.send(()).unwrap();
+        market_tx
+    };
+    let feed = tokio::time::timeout(Duration::from_secs(15), async { tokio::select! { _ = &mut run => panic!("restored runner ended before controlled connection loss"), feed = driver => feed } }).await.unwrap();
+    let _result = tokio::time::timeout(Duration::from_secs(15), &mut run)
+        .await
+        .expect("runner stop bounded after connection loss");
+    drop(run);
+    drop(feed);
+    assert!(health.is_engaged());
+    assert_eq!(fixture.claim_count().await, 1);
+    assert_old_head(&fixture, &selection).await;
+    fixture.cleanup().await;
+}
+
 struct PendingStartupFeed {
     reached: Arc<tokio::sync::Notify>,
     during_subscribe: bool,
