@@ -373,7 +373,28 @@ fn load_metrics_token(
     Ok(Some(Arc::new(apexes_security::BearerToken::new(token))))
 }
 
+fn load_access_audit(
+    path: Option<&std::ffi::OsStr>,
+) -> Result<Option<Arc<apexes_security::AuditLog>>, String> {
+    path.map(|path| {
+        if path.is_empty() {
+            return Err("gateway audit path is empty".into());
+        }
+        apexes_security::AuditLog::open(std::path::Path::new(path))
+            .map(Arc::new)
+            .map_err(|_| "cannot open gateway audit log".into())
+    })
+    .transpose()
+}
+
 async fn run(cli: Cli, port: u16) {
+    let audit = match load_access_audit(std::env::var_os("APEXES_GATEWAY_AUDIT_LOG").as_deref()) {
+        Ok(audit) => audit,
+        Err(reason) => {
+            tracing::error!(reason, "gateway audit configuration refused");
+            std::process::exit(1);
+        }
+    };
     let metrics_token = match load_metrics_token(
         std::env::var_os("APEXES_GATEWAY_METRICS_TOKEN_FILE").as_deref(),
     ) {
@@ -433,13 +454,14 @@ async fn run(cli: Cli, port: u16) {
             "apexes-market-data-gateway: APEXES_GATEWAY_TOKEN not set; /market is UNAUTHENTICATED"
         );
     }
-    let app = apexes_market_data_gateway::build_app_with_metrics(
+    let app = apexes_market_data_gateway::build_app_with_access_audit(
         Arc::clone(&gateway),
         storage_reader,
         instruments,
         token,
         Some(cli.network.to_string()),
         metrics_token,
+        audit,
     );
 
     let listener = match TcpListener::bind((cli.host.as_str(), port)).await {

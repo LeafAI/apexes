@@ -39,5 +39,6 @@ pub use gateway::Gateway;
 pub use persistence::PersistenceBuffer;
 pub use replay::replay_since;
 pub use server::{
-    NETWORK_HEADER, build_app, build_app_for_network, build_app_secured, build_app_with_metrics,
+    NETWORK_HEADER, build_app, build_app_for_network, build_app_secured,
+    build_app_with_access_audit, build_app_with_metrics,
 };
