@@ -580,3 +580,18 @@ Clippy and fmt/diff checks. These tests do not establish continuous
 monitoring of every pooled connection or physical server attestation.
 Actual pool reconnection refusal and runtime health latching remain
 follow-up qualification items.
+
+## EMS pool reconnection and checkout qualification
+
+The qualified EMS pool checks selected identity on reused connection
+checkout as well as new connections. Identity refusal faults managed
+health and refuses the connection. A real PostgreSQL test holds existing
+connections, renames the isolated original schema, creates an empty
+replacement under the same name, closes the held connections, and
+requires the pool to refuse subsequent acquisition. Health remains
+latched after attempted readiness; the replacement schema has neither
+EMS table. One reconnect, twelve EMS integration, twelve startup and
+one retained-capture test passed, with strict EMS/live Clippy and
+format/diff checks. Reused-connection checkout fault injection and OMS
+runtime pool enforcement remain to qualify; this is not continuous
+attestation after acquisition or independent physical server evidence.
