@@ -144,6 +144,8 @@ pub struct OrderStore {
     inventory_lease: Option<sqlx::PgConnection>,
     inventory_owner: Option<String>,
     checkpoint_database_sha256: [u8; 32],
+    connected_identity: Option<ConnectedDatabaseIdentity>,
+    identity_gate: Option<std::sync::Arc<crate::KillSwitch>>,
 }
 
 impl OrderStore {
@@ -186,23 +188,37 @@ impl OrderStore {
         url: &str,
         expected: &ConnectedDatabaseIdentity,
     ) -> Result<Self, OmsError> {
-        if &Self::inspect_connected_database(url).await? != expected {
+        Self::new_qualified_with_health(url, expected, None).await
+    }
+
+    /// Qualified pool and detached lease checks share the managed health gate.
+    pub async fn new_qualified_with_health(
+        url: &str,
+        expected: &ConnectedDatabaseIdentity,
+        gate: Option<std::sync::Arc<crate::KillSwitch>>,
+    ) -> Result<Self, OmsError> {
+        if Self::inspect_connected_database(url).await.ok().as_ref() != Some(expected) {
+            if let Some(gate) = &gate {
+                gate.fault("OMS connected database identity refused");
+            }
             return Err(OmsError::InvalidRow {
                 reason: "connected database identity mismatch".into(),
             });
         }
-        let expected = expected.clone();
+        let connect_expected = expected.clone();
+        let checkout_expected = expected.clone();
+        let connect_gate = gate.clone();
+        let checkout_gate = gate.clone();
         let pool = PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_secs(5))
             .after_connect(move |connection, _| {
-                let expected = expected.clone();
+                let expected = connect_expected.clone();
+                let gate = connect_gate.clone();
                 Box::pin(async move {
-                    if ConnectedDatabaseIdentity::read(connection)
-                        .await
-                        .ok()
-                        .as_ref()
-                        != Some(&expected)
-                    {
+                    if expected.verify_connection(connection).await.is_err() {
+                        if let Some(gate) = gate {
+                            gate.fault("OMS connected database identity refused");
+                        }
                         return Err(sqlx::Error::Protocol(
                             "connected database identity mismatch".into(),
                         ));
@@ -210,12 +226,28 @@ impl OrderStore {
                     Ok(())
                 })
             })
+            .before_acquire(move |connection, _| {
+                let expected = checkout_expected.clone();
+                let gate = checkout_gate.clone();
+                Box::pin(async move {
+                    if expected.verify_connection(connection).await.is_err() {
+                        if let Some(gate) = gate {
+                            gate.fault("OMS connected database identity refused");
+                        }
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })
+            })
             .connect(url)
             .await
             .map_err(|_| OmsError::ConnectionFailed {
                 reason: "qualified database connection unavailable".into(),
             })?;
-        Self::initialize(url, pool).await
+        let mut store = Self::initialize(url, pool).await?;
+        store.connected_identity = Some(expected.clone());
+        store.identity_gate = gate;
+        Ok(store)
     }
 
     async fn initialize(url: &str, pool: PgPool) -> Result<Self, OmsError> {
@@ -289,6 +321,8 @@ impl OrderStore {
             inventory_lease: None,
             inventory_owner: None,
             checkpoint_database_sha256: sha2::Sha256::digest(url.as_bytes()).into(),
+            connected_identity: None,
+            identity_gate: None,
         })
     }
 
@@ -400,12 +434,19 @@ impl OrderStore {
     /// A lost lease latches the live session through the OMS caller.
     pub(crate) async fn verify_inventory_lease(&mut self) -> Result<(), OmsError> {
         if let Some(connection) = self.inventory_lease.as_mut() {
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                sqlx::query("SELECT 1").execute(connection),
-            )
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                if let Some(expected) = &self.connected_identity {
+                    expected.verify_connection(connection).await
+                } else {
+                    sqlx::query("SELECT 1").execute(connection).await?;
+                    Ok(())
+                }
+            })
             .await;
-            if !matches!(result, Ok(Ok(_))) {
+            if !matches!(result, Ok(Ok(()))) {
+                if let Some(gate) = &self.identity_gate {
+                    gate.fault("OMS connected database lease refused");
+                }
                 return Err(OmsError::QueryFailed {
                     reason: "live inventory lease unavailable".into(),
                 });
@@ -936,6 +977,183 @@ fn decode_intent_link(
         _ => Err(OmsError::InvalidRow {
             reason: "incomplete or invalid intent linkage".into(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod connected_identity_tests {
+    use super::*;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn qualified_checkpoint_transactions_refuse_same_owner_other_schema() {
+        use apexes_strategy::checkpoint::{CheckpointReceipt, StateCursor, StateIdentity};
+        let url = "postgres://apexes:apexes@localhost:5432/apexes";
+        let admin = PgPool::connect(url).await.unwrap();
+        let schema = format!("oms_checkpoint_identity_{}", Uuid::new_v4().simple());
+        let other = format!("{schema}_other");
+        for name in [&schema, &other] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {name}")))
+                .execute(&admin)
+                .await
+                .unwrap();
+        }
+        let original_url = format!("{url}?options[search_path]={schema}");
+        let other_url = format!("{url}?options[search_path]={other}");
+        let owner = "same-owner-fixture";
+        let expected = OrderStore::inspect_connected_database(&original_url)
+            .await
+            .unwrap();
+        let gate = Arc::new(crate::KillSwitch::managed());
+        let mut store =
+            OrderStore::new_qualified_with_health(&original_url, &expected, Some(gate.clone()))
+                .await
+                .unwrap();
+        store.bind_spot_inventory(owner).await.unwrap();
+        let mut other_store = OrderStore::new(&other_url).await.unwrap();
+        other_store.bind_spot_inventory(owner).await.unwrap();
+        assert!(
+            other_store
+                .load_strategy_checkpoint(None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(other_store);
+        assert!(
+            store
+                .load_strategy_checkpoint(None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {other}")))
+            .execute(store.inventory_lease.as_mut().unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.load_strategy_checkpoint(None).await,
+            Err(crate::CheckpointStoreError::DatabaseIdentity)
+        ));
+        assert!(matches!(
+            store.check_legacy_checkpoint_startup().await,
+            Err(crate::CheckpointStoreError::DatabaseIdentity)
+        ));
+        let receipt = crate::CoherentCheckpointReceipt {
+            version: 1,
+            checkpoint: CheckpointReceipt {
+                identity: StateIdentity {
+                    strategy: "fixture".into(),
+                    revision: "v1".into(),
+                    config_sha256: "a".repeat(64),
+                    scope: "fixture".into(),
+                    payload_version: 1,
+                },
+                cursor: StateCursor {
+                    ordinal: 1,
+                    observed_at: chrono::Utc::now(),
+                },
+                envelope_sha256: "b".repeat(64),
+            },
+            run_scope: Uuid::new_v4(),
+            last_intent: 0,
+            fill_sequence: 0,
+            terminal_sequence: 0,
+            order_count: 0,
+            fill_count: 0,
+            journal_sha256: "c".repeat(64),
+            capture_sha256: None,
+        };
+        assert!(matches!(
+            store.verify_coherent_boundary(&receipt).await,
+            Err(crate::CheckpointStoreError::DatabaseIdentity)
+        ));
+        assert!(gate.is_engaged());
+        gate.startup_ready();
+        assert!(gate.blocks_submissions());
+        for scoped in [&original_url, &other_url] {
+            let pool = PgPool::connect(scoped).await.unwrap();
+            assert!(sqlx::query_scalar::<_, bool>("SELECT NOT EXISTS(SELECT 1 FROM strategy_checkpoint_head) AND NOT EXISTS(SELECT 1 FROM strategy_checkpoint_startup_claim) AND NOT EXISTS(SELECT 1 FROM strategy_checkpoint_boundary)").fetch_one(&pool).await.unwrap());
+            pool.close().await;
+        }
+        drop(store);
+        for name in [schema, other] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {name} CASCADE")))
+                .execute(&admin)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn qualified_oms_checkout_and_lease_refuse_changed_identity() {
+        let url = "postgres://apexes:apexes@localhost:5432/apexes";
+        let admin = PgPool::connect(url).await.unwrap();
+        for lease in [false, true] {
+            let schema = format!("oms_identity_{}", Uuid::new_v4().simple());
+            let other = format!("{schema}_other");
+            for name in [&schema, &other] {
+                sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {name}")))
+                    .execute(&admin)
+                    .await
+                    .unwrap();
+            }
+            let scoped_url = format!("{url}?options[search_path]={schema}");
+            let expected = OrderStore::inspect_connected_database(&scoped_url)
+                .await
+                .unwrap();
+            let gate = Arc::new(crate::KillSwitch::managed());
+            let mut store =
+                OrderStore::new_qualified_with_health(&scoped_url, &expected, Some(gate.clone()))
+                    .await
+                    .unwrap();
+            store
+                .bind_spot_inventory("identity-test-owner")
+                .await
+                .unwrap();
+            gate.begin_reconciliation();
+            gate.startup_ready();
+            assert!(!gate.blocks_submissions());
+            let change = sqlx::AssertSqlSafe(format!("SET search_path TO {other}"));
+            if lease {
+                sqlx::query(change)
+                    .execute(store.inventory_lease.as_mut().unwrap())
+                    .await
+                    .unwrap();
+                assert!(store.verify_inventory_lease().await.is_err());
+            } else {
+                let mut held = Vec::new();
+                for _ in 0..store.pool.size() {
+                    held.push(store.pool.acquire().await.unwrap());
+                }
+                let mut connection = held.pop().expect("pool has an initialized connection");
+                sqlx::query(change).execute(&mut *connection).await.unwrap();
+                connection.return_to_pool().await;
+                let mut checked = store.pool.acquire().await.unwrap();
+                expected.verify_connection(&mut checked).await.unwrap();
+                drop(checked);
+                drop(held);
+            }
+            assert!(gate.is_engaged());
+            gate.startup_ready();
+            assert!(gate.blocks_submissions());
+            let other_url = format!("{url}?options[search_path]={other}");
+            let other_pool = PgPool::connect(&other_url).await.unwrap();
+            assert!(sqlx::query_scalar::<_, bool>("SELECT to_regclass('orders') IS NULL AND to_regclass('strategy_checkpoint_head') IS NULL").fetch_one(&other_pool).await.unwrap());
+            other_pool.close().await;
+            drop(store);
+            for name in [schema, other] {
+                sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {name} CASCADE")))
+                    .execute(&admin)
+                    .await
+                    .unwrap();
+            }
+        }
     }
 }
 
