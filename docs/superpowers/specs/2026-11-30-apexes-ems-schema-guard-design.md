@@ -104,3 +104,21 @@ PostgreSQL regressions passed; strict OMS/EMS/live all-target Clippy and
 format/diff checks passed. This is implementation-side review and targeted
 qualification, not independent sign-off. Arbitrary external DDL and
 post-COMMIT migration transport uncertainty remain outside the guarantee.
+
+## EMS migration COMMIT transport qualification
+
+The test-only loopback PostgreSQL relay now selects the real EMS migration
+transaction by its parent CREATE TABLE statement rather than unrelated
+pooled transactions. Four schedules cover before-COMMIT disconnect, lost
+successful COMMIT acknowledgement, and cancellation on either side of
+COMMIT. Relay counters independently distinguish server commit from client
+acknowledgement. After interruption, shared guard acquisition and exact
+relation/index inspection distinguish complete rollback from committed
+DDL; orders/fills remain empty and the original head/zero durable claims
+are preserved. Fresh explicitly initialized manager and EMS instances
+succeed for either outcome; no automatic retry or recovery authority is
+added. This is scoped to isolated empty-history fixtures and the observed
+wire schedules, not arbitrary DDL or live exchange qualification. The new
+four-case regression, all eight atomic tests and eleven EMS PostgreSQL tests
+passed (20 test functions); strict OMS/EMS/live all-target Clippy and
+format/diff checks passed. Hosted CI and independent review remain required.

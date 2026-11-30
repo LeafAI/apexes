@@ -1,5 +1,5 @@
 //! Test-only cleartext PostgreSQL wire relay for F04.05. Match the actual
-//! batch INSERT's transaction, not unrelated commits on pooled connections.
+//! selected transaction, not unrelated commits on pooled connections.
 use std::{
     io,
     sync::{
@@ -38,6 +38,7 @@ impl Fault {
 
 #[derive(Default)]
 struct Evidence {
+    marker: &'static [u8],
     attempts: AtomicUsize,
     stage_interruptions: AtomicUsize,
     server_commits: AtomicUsize,
@@ -54,6 +55,15 @@ pub(super) struct Relay {
 
 impl Relay {
     pub(super) async fn start(url: &str, fault: Fault) -> Self {
+        Self::start_matching(url, fault, b"INSERT INTO strategy_checkpoint_batch VALUES").await
+    }
+
+    pub(super) async fn start_ems_migration(url: &str, fault: Fault) -> Self {
+        assert_ne!(fault, Fault::CancelStaging);
+        Self::start_matching(url, fault, b"CREATE TABLE IF NOT EXISTS parent_orders").await
+    }
+
+    async fn start_matching(url: &str, fault: Fault, marker: &'static [u8]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         assert!(url.contains("localhost:5432"));
@@ -61,7 +71,10 @@ impl Relay {
             "{}&sslmode=disable",
             url.replace("localhost:5432", &address.to_string())
         );
-        let evidence = Arc::new(Evidence::default());
+        let evidence = Arc::new(Evidence {
+            marker,
+            ..Evidence::default()
+        });
         let shared = evidence.clone();
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
@@ -163,8 +176,8 @@ async fn forward_client<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let payload = &frame[5..];
         if matches!(frame[0], b'P' | b'Q')
             && payload
-                .windows(b"INSERT INTO strategy_checkpoint_batch VALUES".len())
-                .any(|w| w == b"INSERT INTO strategy_checkpoint_batch VALUES")
+                .windows(evidence.marker.len())
+                .any(|w| w == evidence.marker)
         {
             target.store(true, Ordering::SeqCst);
         }
