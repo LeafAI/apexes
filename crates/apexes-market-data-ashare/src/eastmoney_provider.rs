@@ -13,9 +13,11 @@
 
 use apexes_core::{ApexesError, Instrument, MarketDataProvider, MarketEvent, Venue};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use futures::stream::{self, BoxStream, StreamExt};
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use std::time::Duration;
 
 use crate::config::EastmoneyConfig;
 
@@ -30,6 +32,88 @@ pub struct EastmoneyQuote {
     pub high: Decimal,
     pub low: Decimal,
     pub previous_close: Decimal,
+}
+
+/// Provider-observed quote snapshot, not a trade, executable book or
+/// interval bar. The timestamp is the source's f86 value, not receipt time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EastmoneyObservedQuote {
+    pub symbol: String,
+    pub venue: Venue,
+    pub source_timestamp: DateTime<Utc>,
+    pub price_decimals: u32,
+    pub quote: EastmoneyQuote,
+}
+
+fn validate_scope(code: &str, venue: Venue) -> Result<(), String> {
+    if !matches!(venue, Venue::Sse | Venue::Szse)
+        || code.len() != 6
+        || !code.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("expected six-digit SSE/SZSE instrument code".into());
+    }
+    Ok(())
+}
+
+/// Parse an observed quote from the response to a request scoped by secid.
+/// f57 binds the returned code; the venue comes from the request, because
+/// this source response does not independently identify the exchange.
+/// Do not use the provider timestamp as proof of freshness or trade time.
+pub fn parse_observed_quote(
+    code: &str,
+    venue: Venue,
+    body: &str,
+) -> Result<EastmoneyObservedQuote, String> {
+    validate_scope(code, venue)?;
+    #[derive(Deserialize)]
+    struct Data {
+        f43: i64,
+        f44: i64,
+        f45: i64,
+        f46: i64,
+        f57: String,
+        f59: u32,
+        f60: i64,
+        f86: i64,
+    }
+    #[derive(Deserialize)]
+    struct Response {
+        rc: i64,
+        data: Option<Data>,
+    }
+    let response: Response =
+        serde_json::from_str(body).map_err(|e| format!("invalid observed quote response: {e}"))?;
+    if response.rc != 0 {
+        return Err(format!("Eastmoney returned rc={}", response.rc));
+    }
+    let d = response.data.ok_or("missing observed quote data")?;
+    if d.f57 != code || d.f59 > 28 || d.f86 <= 0 {
+        return Err("invalid observed quote identity, scale or timestamp".into());
+    }
+    let timestamp =
+        DateTime::<Utc>::from_timestamp(d.f86, 0).ok_or("invalid observed quote timestamp")?;
+    if [d.f43, d.f44, d.f45, d.f46, d.f60].iter().any(|v| *v <= 0)
+        || d.f45 > d.f43
+        || d.f43 > d.f44
+        || d.f45 > d.f46
+        || d.f46 > d.f44
+    {
+        return Err("nonpositive or inconsistent observed OHLC".into());
+    }
+    let scale = |raw| Decimal::new(raw, d.f59);
+    Ok(EastmoneyObservedQuote {
+        symbol: code.to_owned(),
+        venue,
+        source_timestamp: timestamp,
+        price_decimals: d.f59,
+        quote: EastmoneyQuote {
+            latest_price: scale(d.f43),
+            open: scale(d.f46),
+            high: scale(d.f44),
+            low: scale(d.f45),
+            previous_close: scale(d.f60),
+        },
+    })
 }
 
 pub struct EastmoneyMarketDataProvider {
@@ -54,6 +138,37 @@ impl EastmoneyMarketDataProvider {
             _ => "?",
         };
         format!("{market}.{code}")
+    }
+
+    /// Fetch a provider-timestamped quote with an explicit deadline.
+    /// The old fetch_quote contract and subscription behavior are unchanged.
+    pub async fn fetch_observed_quote(
+        &self,
+        code: &str,
+        venue: Venue,
+    ) -> Result<EastmoneyObservedQuote, String> {
+        validate_scope(code, venue)?;
+        let secid = Self::secid_for(code, venue);
+        let url = format!("{}/api/qt/stock/get", self.config.base_url);
+        let response = self
+            .http_client
+            .get(&url)
+            .query(&[
+                ("secid", secid.as_str()),
+                ("fields", "f43,f44,f45,f46,f57,f59,f60,f86"),
+            ])
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| format!("observed quote request failed: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("observed quote HTTP {}", response.status()));
+        }
+        let body = response
+            .text()
+            .await
+            .map_err(|e| format!("observed quote body failed: {e}"))?;
+        parse_observed_quote(code, venue, &body)
     }
 
     fn scale_field(raw: i64) -> Decimal {

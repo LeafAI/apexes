@@ -1,0 +1,31 @@
+{
+  "source": "https://push2.eastmoney.com/api/qt/stock/get",
+  "request": {
+    "secid": "1.600000",
+    "fields": "f43,f44,f45,f46,f60,f57,f58,f59,f86,f19,f20,f39,f40,f47,f48"
+  },
+  "retrieval_date_utc": "2026-11-30",
+  "retention": "JSON response values transcribed from runner probe output; not original response bytes",
+  "response": {
+    "rc": 0,
+    "rt": 4,
+    "svr": 177622162,
+    "lt": 2,
+    "full": 1,
+    "dlmkts": "8,10,128",
+    "dsc": "0",
+    "data": {
+      "f43": 1023,
+      "f44": 1055,
+      "f45": 1010,
+      "f46": 1048,
+      "f47": 1356664,
+      "f48": 1392568653.0,
+      "f57": "600000",
+      "f58": "浦发银行",
+      "f59": 2,
+      "f60": 1055,
+      "f86": 1796026317
+    }
+  }
+}
