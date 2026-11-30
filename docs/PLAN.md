@@ -34,6 +34,8 @@ Independent message-bus increment (issue #240): [JetStream transport qualificati
 
 Independent gateway monitoring increment (issue #244): [authenticated gateway metrics](RUNBOOK.md#optional-gateway-metrics), optional scrape overlay and synthetic alert rules. Per-process forwarding lifecycle/counters, monotonic idle age and client lag observations; no changes to order execution, healthz semantics or default routes. Local promtool validates all 15 rules and both scrape configs; hosted Rust and Compose checks pending.
 
+Independent DEX V2 increment (issue #230): [directional V2 normalization](superpowers/specs/2026-12-01-apexes-v2-normalization-design.md). Real finalized Ethereum USDC/WETH pair swap and canonical hash-pinned metadata retained; reject ambiguous multi-leg flows and invalid ABI/identity. Hosted CI pending; V2 polling remains open.
+
 Independent DEX delivery increment (issue #230): [bounded acknowledged event batches](superpowers/specs/2026-12-01-apexes-v3-ack-delivery-design.md). Finite batch budget, explicit sink acknowledgment, stable retry identities and empty-header progress; existing retained real RPC fixtures replayed by regression tests. Hosted CI pending. Durable sink, deduplication and continuous reconnect remain open.
 
 Independent DEX increment (issue #230): [finalized V3 trade polling](superpowers/specs/2026-11-30-apexes-finalized-v3-trades-design.md). Integrate the merged range and normalization APIs, verify block-hash-pinned token metadata and return complete trade batches with caller-owned candidate anchors. Real metadata calls retained; hosted tests pending. No continuous subscription or production cursor claim.
