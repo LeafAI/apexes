@@ -1,0 +1,91 @@
+# F04.05 cooperating EMS schema initialization guard
+
+The shared execution-journal qualifier previously checked optional EMS
+relations using to_regclass before locking existing tables. A cooperating
+initialization in flight could leave both relations invisible and therefore
+appear to be an empty history. An isolated PostgreSQL test reproduced
+opening inspection success while an independent schema installation
+transaction held the proposed advisory guard and created an uncommitted
+parent relation.
+
+Use a shared, schema-scoped advisory transaction guard in OMS before any
+optional EMS relation lookup. Actual PostgresEms initialization obtains the
+same guard exclusively before DDL and executes its complete migration in
+one transaction. Both directions refuse immediately when the guard is
+unavailable. Transaction completion releases the guard. Existing journal
+relation locks and unsupported-history predicates remain in force. EMS
+starts recovery/scheduling only after the migration commits. The guard is
+separate from the owner lease and does not authorize startup.
+
+The guarantee covers cooperating code using this lock namespace in the
+same current_schema, not arbitrary external DDL, schema/search-path
+reconfiguration or older programs that do not participate. Nor does it
+prevent future legitimate execution after an inspection finishes.
+
+## Verification
+
+- Opening inspection regression: refuses in-flight uncommitted EMS DDL;
+  succeeds after rollback, with zero durable claims.
+- Actual EMS constructor regression: held shared guard refuses initialization
+  before either table is created; release allows normal initialization.
+- All nine EMS PostgreSQL integration tests, seven atomic live-trading
+  tests and six opening tests passed locally (22 total).
+- Strict all-target OMS, EMS and live-trading Clippy, format/diff checks passed.
+- Further managed claim/publication schedules, migration failure rollback,
+  hosted CI and independent review remain outstanding.
+
+## Managed publication and migration rollback qualification
+
+The opening fixture additionally exercises actual managed claim refusal,
+zero durable claims and faulted health, then a fresh managed claim after
+release. Detached prefix inspection refuses the guard without faulting
+health and recovers its exact prior prefix after release. Ordinary terminal
+publication refuses and faults health, preserving the original head and sole
+claim. The independently selected executed periodic batch fixture verifies
+atomic writer confirmed rollback, consumed local claim, no retry and exact
+OriginalUnchanged reinspection after guard release.
+
+The production EMS constructor is challenged with a preexisting child view
+that fails the child ALTER after creating the parent table and index. The
+failed migration leaves no parent relation or parent index, releases its
+transaction guard, and permits normal initialization after removing the
+fixture view. No production recovery repair or schema authority is added.
+
+Local results: all ten EMS PostgreSQL tests, eight atomic tests and six
+opening tests passed (24 total). Strict OMS/EMS/live-trading all-target
+Clippy, formatting and diff checks passed. Detached outcome/verification
+and schema-scope isolation remain next; hosted CI and independent review
+are outstanding.
+
+## Detached outcomes and independent schemas
+
+The direct-callback boundary fixture now refuses both detached verification
+and recovery snapshot inspection while an exclusive schema guard is held.
+An independently bound schema qualifies its opening checkpoint concurrently;
+release restores the original exact boundary, order/fill counts and sole claim.
+The real transport-fault fixtures also refuse both acknowledged and original-
+unchanged outcome inspection while the guard is held and requalify the exact
+original outcome after release. The production EMS constructor successfully
+initializes an independent schema while a shared guard prevents initialization
+in the first schema. No collision-free guarantee for hashtext keys or arbitrary
+search-path changes is implied. All ten EMS tests, eight atomic tests and the
+direct-callback boundary regression passed locally, along with strict all-target
+OMS/EMS/live Clippy, formatting and diff checks. Migration cancellation and
+guard lifetime remain to be qualified; hosted CI and independent review remain
+outstanding.
+
+## Actual migration cancellation and guard lifetime
+
+An independent transaction holds ACCESS EXCLUSIVE on the child table. The
+production EMS constructor executes parent DDL and is observed through
+pg_blocking_pids waiting on the child relation. The parent relation remains
+invisible, and an independent shared advisory transaction guard refuses.
+Dropping the constructor before the wait completes and releasing the blocker
+permits the test to observe actual shared guard acquisition within a bounded
+interval. No parent table or parent index survives, no child dispatch occurs,
+and fresh initialization after removing the fixture child table succeeds.
+This proves the tested pre-commit cancellation schedule, not arbitrary
+post-COMMIT transport failures or external schema changes. All eleven EMS
+PostgreSQL tests, eight atomic tests and six opening tests passed locally
+(25 total); strict OMS/EMS/live all-target Clippy and format/diff checks
+passed. Hosted CI and independent review remain required.

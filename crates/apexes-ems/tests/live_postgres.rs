@@ -289,6 +289,216 @@ async fn managed_pov_parent_reserves_before_dispatch_and_recovers_budget() {
 
 #[tokio::test]
 #[ignore]
+async fn schema_initialization_refuses_shared_checkpoint_guard() {
+    let fixture = TestSchema::new().await;
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    let mut checkpoint = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext(current_schema()), $1)")
+        .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+        .execute(&mut *checkpoint)
+        .await
+        .unwrap();
+    let result = PostgresEms::new(
+        &fixture.url,
+        Arc::new(RecordingSink::new()),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(EmsError::QueryFailed { ref reason }) if reason == "EMS schema initialization is busy")
+    );
+    assert!(!sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL OR to_regclass('parent_order_children') IS NOT NULL").fetch_one(&pool).await.unwrap());
+    // A shared checkpoint guard in this schema cannot prevent the real
+    // EMS constructor from initializing another independent schema.
+    let independent = TestSchema::new().await;
+    let independent_ems = PostgresEms::new(
+        &independent.url,
+        Arc::new(RecordingSink::new()),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    let independent_pool = sqlx::PgPool::connect(&independent.url).await.unwrap();
+    assert!(sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL AND to_regclass('parent_order_children') IS NOT NULL").fetch_one(&independent_pool).await.unwrap());
+    drop(independent_ems);
+    independent_pool.close().await;
+    independent.cleanup().await;
+    checkpoint.rollback().await.unwrap();
+    let ems = PostgresEms::new(
+        &fixture.url,
+        Arc::new(RecordingSink::new()),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL AND to_regclass('parent_order_children') IS NOT NULL").fetch_one(&pool).await.unwrap());
+    drop(ems);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn schema_initialization_rolls_back_partial_migration_and_releases_guard() {
+    let fixture = TestSchema::new().await;
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    // A conflicting preexisting view makes the child ALTER fail after the
+    // parent table and index have been created inside the migration.
+    sqlx::query("CREATE VIEW parent_order_children AS SELECT 1 AS placeholder")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let result = PostgresEms::new(
+        &fixture.url,
+        Arc::new(RecordingSink::new()),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await;
+    assert!(matches!(result, Err(EmsError::QueryFailed { .. })));
+    assert!(!sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL OR to_regclass('idx_parent_scoped_intent') IS NOT NULL").fetch_one(&pool).await.unwrap());
+    let mut checkpoint = pool.begin().await.unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT pg_try_advisory_xact_lock_shared(hashtext(current_schema()), $1)"
+        )
+        .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+        .fetch_one(&mut *checkpoint)
+        .await
+        .unwrap()
+    );
+    checkpoint.rollback().await.unwrap();
+    sqlx::query("DROP VIEW parent_order_children")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ems = PostgresEms::new(
+        &fixture.url,
+        Arc::new(RecordingSink::new()),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL AND to_regclass('parent_order_children') IS NOT NULL").fetch_one(&pool).await.unwrap());
+    drop(ems);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn schema_initialization_cancellation_rolls_back_and_releases_guard() {
+    let fixture = TestSchema::new().await;
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    // Block the actual child migration after parent DDL has executed.
+    sqlx::query("CREATE TABLE parent_order_children (placeholder INTEGER)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE parent_order_children IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let sink = Arc::new(RecordingSink::new());
+    let mut initialization = Box::pin(PostgresEms::new(
+        &fixture.url,
+        sink.clone(),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    ));
+    let observe = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%parent_order_children%')").bind(blocker_pid).fetch_one(&pool).await.unwrap();
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        _ = &mut initialization => panic!("EMS initialization returned before the observed child DDL wait"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), observe) => result.expect("actual child migration wait must be observed"),
+    }
+    // The parent relation is still invisible, but its guard excludes
+    // checkpoint qualification for the full migration transaction.
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+    let mut checkpoint = pool.begin().await.unwrap();
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT pg_try_advisory_xact_lock_shared(hashtext(current_schema()), $1)"
+        )
+        .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+        .fetch_one(&mut *checkpoint)
+        .await
+        .unwrap()
+    );
+    checkpoint.rollback().await.unwrap();
+    drop(initialization);
+    blocker.rollback().await.unwrap();
+    // Dropping the constructor may enqueue asynchronous rollback. Observe
+    // the actual guard becoming available rather than assuming instant cleanup.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let mut checkpoint = pool.begin().await.unwrap();
+            let available: bool = sqlx::query_scalar(
+                "SELECT pg_try_advisory_xact_lock_shared(hashtext(current_schema()), $1)",
+            )
+            .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+            .fetch_one(&mut *checkpoint)
+            .await
+            .unwrap();
+            checkpoint.rollback().await.unwrap();
+            if available {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancelled migration must release its transaction guard");
+    assert!(!sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL OR to_regclass('idx_parent_scoped_intent') IS NOT NULL").fetch_one(&pool).await.unwrap());
+    assert!(sink.submitted.lock().await.is_empty());
+    sqlx::query("DROP TABLE parent_order_children")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ems = PostgresEms::new(
+        &fixture.url,
+        sink.clone(),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL AND to_regclass('parent_order_children') IS NOT NULL").fetch_one(&pool).await.unwrap());
+    drop(ems);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn twap_parent_order_persists_and_completes() {
     let fixture = TestSchema::new().await;
     let sink = Arc::new(RecordingSink::new());

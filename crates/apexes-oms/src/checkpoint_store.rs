@@ -229,6 +229,17 @@ async fn lock_execution_journal(
     tx: &mut Transaction<'_, Postgres>,
     unsupported: CheckpointStoreError,
 ) -> Result<()> {
+    // A missing EMS relation cannot be protected by a relation lock.
+    // Refuse concurrent cooperating schema initialization before lookup.
+    let schema_guard: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock_shared(hashtext(current_schema()), $1)",
+    )
+    .bind(super::EMS_SCHEMA_LOCK_KEY)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !schema_guard {
+        return Err(CheckpointStoreError::Database);
+    }
     sqlx::query("LOCK TABLE orders, fills, spot_parent_allocations IN SHARE MODE NOWAIT")
         .execute(&mut **tx)
         .await?;

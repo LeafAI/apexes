@@ -398,6 +398,40 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
     }
     let mut store = fixture.store().await;
     store.verify_coherent_boundary(&receipt).await.unwrap();
+    let migration = hold_ems_schema_guard(&pool).await;
+    assert!(matches!(
+        store.verify_coherent_boundary(&receipt).await,
+        Err(apexes_oms::CheckpointStoreError::Database)
+    ));
+    assert!(matches!(
+        store
+            .inspect_coherent_recovery(selection.receipt(), &receipt, OWNER_SHA256, &fixture.url)
+            .await,
+        Err(apexes_oms::CheckpointStoreError::Database)
+    ));
+    // This guard belongs to the bound schema, not the entire database.
+    let independent = Fixture::new().await;
+    let independent_selection = independent.seed().await;
+    let mut independent_store = independent.store().await;
+    independent_store
+        .inspect_opening_checkpoint(
+            independent_selection.receipt(),
+            OWNER_SHA256,
+            &independent.url,
+        )
+        .await
+        .unwrap();
+    drop(independent_store);
+    independent.cleanup().await;
+    migration.rollback().await.unwrap();
+    store.verify_coherent_boundary(&receipt).await.unwrap();
+    let snapshot = store
+        .inspect_coherent_recovery(selection.receipt(), &receipt, OWNER_SHA256, &fixture.url)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.orders.len() as i64, receipt.order_count);
+    assert_eq!(snapshot.fills.len() as i64, receipt.fill_count);
+    assert_eq!(fixture.claim_count().await, 1);
     for statement in [
         "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
         "LOCK TABLE strategy_checkpoint_head IN ACCESS EXCLUSIVE MODE NOWAIT",
@@ -3212,6 +3246,32 @@ async fn exercise_periodic_candidates(
                     .await;
                 exercise_cancelled_head_wait(&pool, &mut store, earlier, *last, &intent, state)
                     .await;
+                let migration = hold_ems_schema_guard(&pool).await;
+                assert!(
+                    apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                        &mut store,
+                        earlier,
+                        *last,
+                        &intent.batch_sha256,
+                        &intent.terminal
+                    )
+                    .await
+                    .is_err(),
+                    "atomic outcome inspection accepted unavailable EMS schema evidence"
+                );
+                migration.rollback().await.unwrap();
+                assert_eq!(
+                    apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                        &mut store,
+                        earlier,
+                        *last,
+                        &intent.batch_sha256,
+                        &intent.terminal
+                    )
+                    .await
+                    .unwrap(),
+                    state
+                );
                 let refused = commit_journal_mutation_during_head_wait(
                     &pool,
                     apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
@@ -3736,30 +3796,40 @@ async fn no_completed_market_observation_does_not_publish_a_checkpoint() {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn periodic_extension_requires_fresh_locked_execution() {
-    exercise_periodic_extension(None, None).await;
+    exercise_periodic_extension(None, None, false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn atomic_writer_refuses_observed_claim_head_cycle() {
-    exercise_periodic_extension(Some(false), None).await;
+    exercise_periodic_extension(Some(false), None, false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn atomic_writer_cancellation_consumes_claim_and_preserves_head() {
-    exercise_periodic_extension(Some(true), None).await;
+    exercise_periodic_extension(Some(true), None, false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn atomic_writer_refuses_journal_committed_during_head_wait() {
     for isolation in ["repeatable%20read", "serializable"] {
-        exercise_periodic_extension(None, Some(isolation)).await;
+        exercise_periodic_extension(None, Some(isolation), false).await;
     }
 }
 
-async fn exercise_periodic_extension(publication_cancel: Option<bool>, snapshot: Option<&str>) {
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn atomic_writer_refuses_inflight_ems_schema_initialization() {
+    exercise_periodic_extension(None, None, true).await;
+}
+
+async fn exercise_periodic_extension(
+    publication_cancel: Option<bool>,
+    snapshot: Option<&str>,
+    schema_guard: bool,
+) {
     use apexes_backtest::{
         PortfolioLedger,
         observation_receipt::{CapturedObservations, FillObservationPrefix},
@@ -4261,11 +4331,18 @@ async fn exercise_periodic_extension(publication_cancel: Option<bool>, snapshot:
             }
         })
         .collect::<Vec<_>>();
-    if publication_cancel.is_some() || snapshot.is_some() {
+    if publication_cancel.is_some() || snapshot.is_some() || schema_guard {
         let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
         let publication =
             manager.publish_periodic_batch(selection.receipt(), &members, proposal.sha256());
-        if snapshot.is_some() {
+        if schema_guard {
+            let migration = hold_ems_schema_guard(&pool).await;
+            assert_eq!(
+                publication.await,
+                Err(apexes_oms::BatchPublicationError::RolledBack)
+            );
+            migration.rollback().await.unwrap();
+        } else if snapshot.is_some() {
             let result = commit_journal_mutation_during_head_wait(&pool, publication).await;
             assert_eq!(result, Err(apexes_oms::BatchPublicationError::RolledBack));
         } else if publication_cancel == Some(true) {
@@ -14502,6 +14579,114 @@ async fn ordinary_terminal_and_periodic_prefix_refuse_ems_history_committed_duri
         pool.close().await;
         fixture.cleanup().await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn opening_admission_refuses_inflight_ems_schema_initialization() {
+    let fixture = Fixture::new().await;
+    let selection = fixture.seed().await;
+    let mut store = fixture.store().await;
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    let mut migration = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()), $1)")
+        .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+        .execute(&mut *migration)
+        .await
+        .unwrap();
+    sqlx::query(apexes_ems::postgres::PARENT_ORDERS_TABLE_DDL)
+        .execute(&mut *migration)
+        .await
+        .unwrap();
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .inspect_opening_checkpoint(selection.receipt(), OWNER_SHA256, &fixture.url)
+            .await
+            .is_err(),
+        "opening inspection accepted uncommitted EMS schema initialization"
+    );
+    migration.rollback().await.unwrap();
+    store
+        .inspect_opening_checkpoint(selection.receipt(), OWNER_SHA256, &fixture.url)
+        .await
+        .unwrap();
+    drop(store);
+    let reg = registry();
+    let (mut manager, config, health) = fixture.manager(&reg).await;
+    let migration = hold_ems_schema_guard(&pool).await;
+    assert!(matches!(
+        manager
+            .claim_strategy_startup(selection.receipt(), OWNER_SHA256, &config.ems_postgres_url)
+            .await,
+        Err(apexes_oms::CheckpointStoreError::Database)
+    ));
+    assert!(health.is_engaged());
+    migration.rollback().await.unwrap();
+    drop(manager);
+    assert_eq!(fixture.claim_count().await, 0);
+    assert_old_head(&fixture, &selection).await;
+    let (mut manager, config, health) = fixture.manager(&reg).await;
+    manager
+        .claim_strategy_startup(selection.receipt(), OWNER_SHA256, &config.ems_postgres_url)
+        .await
+        .unwrap();
+    health.startup_ready();
+    let scope = uuid::Uuid::new_v4();
+    let next = StateCursor {
+        ordinal: cursor().ordinal + 1,
+        observed_at: cursor().observed_at + chrono::TimeDelta::seconds(1),
+    };
+    let envelope = capture(&Probe::new(43), identity(), next).unwrap();
+    let before = manager
+        .inspect_periodic_candidate_prefix(selection.receipt(), next, scope, 0, &envelope)
+        .await
+        .unwrap();
+    let migration = hold_ems_schema_guard(&pool).await;
+    assert!(matches!(
+        manager
+            .inspect_periodic_candidate_prefix(selection.receipt(), next, scope, 0, &envelope)
+            .await,
+        Err(apexes_oms::CheckpointStoreError::Database)
+    ));
+    assert!(!health.is_engaged());
+    migration.rollback().await.unwrap();
+    assert_eq!(
+        manager
+            .inspect_periodic_candidate_prefix(selection.receipt(), next, scope, 0, &envelope)
+            .await
+            .unwrap(),
+        before
+    );
+    let migration = hold_ems_schema_guard(&pool).await;
+    assert!(matches!(
+        manager
+            .publish_coherent_strategy_checkpoint(selection.receipt(), next, scope, 0, &envelope)
+            .await,
+        Err(apexes_oms::CheckpointStoreError::Database)
+    ));
+    assert!(health.is_engaged());
+    migration.rollback().await.unwrap();
+    drop(manager);
+    assert_eq!(fixture.claim_count().await, 1);
+    assert_old_head(&fixture, &selection).await;
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+async fn hold_ems_schema_guard(pool: &sqlx::PgPool) -> sqlx::Transaction<'_, sqlx::Postgres> {
+    let mut migration = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()), $1)")
+        .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+        .execute(&mut *migration)
+        .await
+        .unwrap();
+    migration
 }
 
 #[tokio::test]
