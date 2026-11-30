@@ -54,7 +54,7 @@ impl BinanceNetwork {
         }
     }
 
-    /// Public raw depth capture and opt-in quiet-bar Spot trades use the
+    /// Public raw depth capture and opt-in quiet-bar Spot trades and ticks use the
     /// standard TLS port. Keep the legacy provider endpoint unchanged.
     pub fn spot_public_capture_ws(self) -> &'static str {
         match self {
