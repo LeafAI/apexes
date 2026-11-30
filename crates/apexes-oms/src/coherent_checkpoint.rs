@@ -470,9 +470,18 @@ fn validate_staging_batch(
         .collect()
 }
 
-// Use the same lock order for staging and restart inspection: original
-// claim, bound head, terminal boundary/journal, then batch tables.
-async fn lock_batch(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+// An empty boundary has no row to lock. Exclude independent boundary
+// writers before choosing the acknowledged/unchanged branch or staging.
+pub(super) async fn lock_terminal_boundary(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    sqlx::query("LOCK TABLE strategy_checkpoint_boundary IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+// Coherent publication, atomic staging and restart inspection lock the
+// claim, terminal boundary table, bound head, journal, then batch tables.
+pub(super) async fn lock_batch(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     sqlx::query("LOCK TABLE strategy_checkpoint_batch, strategy_checkpoint_batch_members IN SHARE ROW EXCLUSIVE MODE NOWAIT")
         .execute(&mut **tx).await?;
     Ok(())
@@ -588,6 +597,7 @@ async fn stage_locked_batch(
     if claim != Some((owner.to_owned(), expected.clone())) {
         return Err(CheckpointStoreError::Boundary);
     }
+    lock_terminal_boundary(tx).await?;
     select_head(tx, owner, Some(previous))
         .await?
         .ok_or(CheckpointStoreError::Missing)?;
@@ -682,18 +692,22 @@ impl OrderStore {
         let (owner, connection) = self.checkpoint_connection()?;
         let mut tx = connection.begin().await?;
         let result = async {
-            require_absent(&mut tx).await?;
+            sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
+            sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
             // The one-time claim is the only eligible predecessor. No
             // inferred history or checkpoint publication from legacy runs.
             let claim: Option<(String,String)> = sqlx::query_as(
-                "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE",
+                "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE NOWAIT",
             ).fetch_optional(&mut *tx).await?;
             let previous_json = serde_json::to_string(previous).map_err(|_| CheckpointStoreError::Corrupt)?;
             if claim != Some((owner.to_owned(), previous_json)) {
                 return Err(CheckpointStoreError::Boundary);
             }
+            lock_terminal_boundary(&mut tx).await?;
             select_head(&mut tx, owner, Some(previous)).await?;
             let mut receipt = witness(&mut tx, prefix, next.clone()).await?;
+            lock_batch(&mut tx).await?;
+            require_absent(&mut tx).await?;
             receipt.capture_sha256 = capture.map(|bytes| format!("{:x}",Sha256::digest(bytes)));
             let head_json = serde_json::to_string(&next).map_err(|_| CheckpointStoreError::Corrupt)?;
             write_head(&mut tx, owner, Some(previous), &next, &head_json, envelope).await?;
@@ -811,6 +825,7 @@ impl OrderStore {
                 .fetch_optional(&mut *tx).await?;
             let original = serde_json::to_string(previous).map_err(|_| CheckpointStoreError::Corrupt)?;
             if claim != Some((owner.to_owned(),original)) {return Err(CheckpointStoreError::Conflict);}
+            lock_terminal_boundary(&mut tx).await?;
             // Absence is a positive, locked assertion, never inferred
             // from failed acknowledged inspection. The original head and
             // exact final journal must still match the selected attempt.

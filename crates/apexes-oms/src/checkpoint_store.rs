@@ -208,6 +208,9 @@ async fn require_unclaimed(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
 }
 
 async fn require_empty_execution_history(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    sqlx::query("LOCK TABLE orders, fills, spot_parent_allocations IN SHARE MODE NOWAIT")
+        .execute(&mut **tx)
+        .await?;
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM orders) OR EXISTS(SELECT 1 FROM fills)
          OR EXISTS(SELECT 1 FROM spot_parent_allocations)",
@@ -219,27 +222,64 @@ async fn require_empty_execution_history(tx: &mut Transaction<'_, Postgres>) -> 
     }
     // EMS tables are installed lazily. Absence in the bound schema is
     // valid; any parent or child history requires a later recovery protocol.
-    for (exists_sql, rows_sql) in [
+    for (exists_sql, lock_sql, rows_sql) in [
         (
             "SELECT to_regclass('parent_orders') IS NOT NULL",
+            "LOCK TABLE parent_orders IN SHARE MODE NOWAIT",
             "SELECT EXISTS(SELECT 1 FROM parent_orders)",
         ),
         (
             "SELECT to_regclass('parent_order_children') IS NOT NULL",
+            "LOCK TABLE parent_order_children IN SHARE MODE NOWAIT",
             "SELECT EXISTS(SELECT 1 FROM parent_order_children)",
         ),
     ] {
         if sqlx::query_scalar::<_, bool>(exists_sql)
             .fetch_one(&mut **tx)
             .await?
-            && sqlx::query_scalar::<_, bool>(rows_sql)
+        {
+            sqlx::query(lock_sql).execute(&mut **tx).await?;
+            if sqlx::query_scalar::<_, bool>(rows_sql)
                 .fetch_one(&mut **tx)
                 .await?
-        {
-            return Err(CheckpointStoreError::ExecutionHistory);
+            {
+                return Err(CheckpointStoreError::ExecutionHistory);
+            }
         }
     }
     Ok(())
+}
+
+// Qualify the missing claim and terminal boundary as locked predicates,
+// not merely MVCC snapshots of potentially busy tables. Match the atomic
+// checkpoint order and bound the head/owner wait as well.
+async fn lock_opening_admission(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    sqlx::query("SET LOCAL lock_timeout = '250ms'")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("LOCK TABLE strategy_checkpoint_startup_claim IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+        .execute(&mut **tx)
+        .await?;
+    coherent_checkpoint::lock_terminal_boundary(tx).await
+}
+
+async fn qualify_opening(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &str,
+    expected: &CheckpointReceipt,
+) -> Result<Vec<u8>> {
+    lock_opening_admission(tx).await?;
+    let envelope = select_head(tx, owner, Some(expected))
+        .await?
+        .ok_or(CheckpointStoreError::Missing)?;
+    require_unclaimed(tx).await?;
+    require_empty_execution_history(tx).await?;
+    coherent_checkpoint::lock_batch(tx).await?;
+    coherent_checkpoint::require_absent(tx).await?;
+    Ok(envelope)
 }
 
 async fn claim_head(
@@ -250,12 +290,7 @@ async fn claim_head(
     sqlx::query("SET LOCAL synchronous_commit = on")
         .execute(&mut **tx)
         .await?;
-    let envelope = select_head(tx, owner, Some(expected))
-        .await?
-        .ok_or(CheckpointStoreError::Missing)?;
-    require_unclaimed(tx).await?;
-    coherent_checkpoint::require_absent(tx).await?;
-    require_empty_execution_history(tx).await?;
+    let envelope = qualify_opening(tx, owner, expected).await?;
     let receipt = serde_json::to_string(expected).map_err(|_| CheckpointStoreError::Corrupt)?;
     let result = sqlx::query(
         "INSERT INTO strategy_checkpoint_startup_claim (singleton, owner, receipt)
@@ -364,10 +399,7 @@ impl OrderStore {
         }
         let mut tx = connection.begin().await?;
         let result = async {
-            select_head(&mut tx, owner, Some(expected)).await?;
-            require_unclaimed(&mut tx).await?;
-            coherent_checkpoint::require_absent(&mut tx).await?;
-            require_empty_execution_history(&mut tx).await?;
+            qualify_opening(&mut tx, owner, expected).await?;
             Ok(())
         }
         .await;
