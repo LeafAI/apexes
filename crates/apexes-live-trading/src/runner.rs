@@ -220,7 +220,7 @@ pub async fn run_live_trading_with_startup<S: Strategy>(
     exchange_updates: impl Stream<Item = ExchangeUpdate> + Unpin + Send,
     stop_signal: oneshot::Receiver<()>,
 ) -> Result<LiveTradingReport, ApexesError> {
-    run_live_trading_inner(
+    Box::pin(run_live_trading_inner(
         config,
         registry,
         startup,
@@ -231,7 +231,7 @@ pub async fn run_live_trading_with_startup<S: Strategy>(
         None,
         None,
         None,
-    )
+    ))
     .await
 }
 
@@ -531,7 +531,8 @@ async fn run_checkpoint_on_stop<S: Strategy>(
         ),
     });
     let gate = config.kill_switch.clone();
-    let result = run_live_trading_inner(
+    // Keep the large runner future out of the nested checkpoint wrapper.
+    let result = Box::pin(run_live_trading_inner(
         config,
         registry,
         startup,
@@ -542,7 +543,7 @@ async fn run_checkpoint_on_stop<S: Strategy>(
         observations,
         periodic,
         staging,
-    )
+    ))
     .await;
     if result.is_err()
         && let Some(gate) = gate
@@ -856,7 +857,7 @@ async fn run_live_trading_inner<S: Strategy>(
                 request: stop_checkpoint.expect("validated restored stop request"),
             },
         );
-    let report = run_unified_event_loop_with_final_stop_diagnostic(
+    let report = Box::pin(run_unified_event_loop_with_final_stop_diagnostic(
         unified_loop_config,
         market_events,
         clock,
@@ -872,7 +873,7 @@ async fn run_live_trading_inner<S: Strategy>(
         diagnostic
             .as_mut()
             .map(|d| d as &mut dyn apexes_backtest::periodic_capture::FinalStopDiagnostic),
-    )
+    ))
     .await;
     halt_tasks.shutdown().await;
     let report = report?;
