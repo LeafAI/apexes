@@ -311,3 +311,5 @@ See also [authoritative managed live terminal callbacks](2026-11-28-apexes-live-
 [Persistent batch acknowledgement schema and inspection](2026-11-29-apexes-persistent-batch-inspection-design.md) reserves the actual bounded batch/member schema, qualifies rollback-only staging and restart-safe exact independently selected inspection; production batch commit and repeatable startup remain disabled.
 
 [Explicit atomic batch publication and outcome inspection](2026-11-30-apexes-atomic-batch-publication-design.md) adds the controlled library-only one-shot commit and independently selected read-only outcome resolution; no default engine wiring, fallback or repeatable startup authority.
+
+[Atomic batch transport ambiguity and cancellation](2026-11-30-apexes-atomic-transport-faults-design.md) qualifies the actual managed atomic path through a test-only PostgreSQL protocol relay with before/after-COMMIT disconnection and synchronized cancellation during staging and acknowledgement. No production transport or repeatable claim authority is introduced.
