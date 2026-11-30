@@ -16,3 +16,4 @@ curl -fsSL --retry 2 --connect-timeout 10 --max-time 60 \
 printf '%s  %s\n' fc7d01f68957462220d6bdce310cad1707eeb5fbd369903d84217b18ea341c0e "$tmp/client.whl" | sha256sum -c -
 python3 -m zipfile -e "$tmp/client.whl" "$tmp/site"
 PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream.py --nats-server "$tmp/nats-server"
+PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream_replicas.py --nats-server "$tmp/nats-server"
