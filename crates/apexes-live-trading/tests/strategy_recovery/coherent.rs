@@ -3792,8 +3792,17 @@ async fn atomic_final_stop_refusal_never_falls_back_to_terminal_publication() {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn consumer_timing_export_matches_independent_runtime_callbacks() {
+    for existing in [false, true] {
+        exercise_consumer_timing_retention(existing).await;
+    }
+}
+
+async fn exercise_consumer_timing_retention(existing: bool) {
     use apexes_backtest::clock::LiveObservationPolicy;
     use apexes_backtest::observation_receipt::{CapturedObservations, ObservationTimingExport};
+    use apexes_live_trading::timing_retention::{
+        retain_acknowledged_timing, run_live_trading_with_timing_retention_on_stop,
+    };
     let fixture = Fixture::new().await;
     let selection = fixture.seed().await;
     let predecessor = selection.receipt().cursor;
@@ -3843,20 +3852,30 @@ async fn consumer_timing_export_matches_independent_runtime_callbacks() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     });
+    let dir =
+        std::env::temp_dir().join(format!("apexes-timing-retention-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("timing.json");
+    if existing {
+        std::fs::write(&path, b"existing evidence").unwrap();
+    }
     let result = tokio::time::timeout(
         Duration::from_secs(20),
-        apexes_live_trading::run_live_trading_with_observation_capture_on_stop(
+        run_live_trading_with_timing_retention_on_stop(
             config,
             &reg,
             restore_startup(selection, probe),
             manager,
             futures::stream::empty(),
             receiver,
+            &path,
         ),
     )
     .await;
     driver.abort();
-    let (_, boundary, captured) = result.unwrap().unwrap();
+    let run = result.unwrap().unwrap();
+    let boundary = run.boundary;
+    let captured = run.capture;
     let times = times.lock().unwrap().clone();
     assert_eq!(times.len(), 2);
     assert!(times[0] > at && times[1] >= times[0]);
@@ -3889,6 +3908,28 @@ async fn consumer_timing_export_matches_independent_runtime_callbacks() {
     let restored = CapturedObservations::decode_durable(&bytes, predecessor, through).unwrap();
     let export = ObservationTimingExport::from_capture(&restored).unwrap();
     let bytes = export.encode(&scope).unwrap();
+    if existing {
+        assert_eq!(
+            run.retention.unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing evidence");
+        // Retrying the retained capture does not run trading again.
+        let retry = dir.join("retry.json");
+        assert_eq!(
+            retain_acknowledged_timing(&retry, &boundary, &captured, &scope).unwrap(),
+            expected
+        );
+        assert_eq!(std::fs::read(retry).unwrap(), bytes);
+    } else {
+        assert_eq!(run.retention.unwrap(), expected);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    let wrong_path = dir.join("wrong.json");
+    let mut wrong = boundary.clone();
+    wrong.capture_sha256 = Some("0".repeat(64));
+    assert!(retain_acknowledged_timing(&wrong_path, &wrong, &captured, &scope).is_err());
+    assert!(!wrong_path.exists());
     let verified = ObservationTimingExport::decode_verified(&bytes, &expected, &scope).unwrap();
     assert_eq!(verified.records, records);
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -3904,6 +3945,7 @@ async fn consumer_timing_export_matches_independent_runtime_callbacks() {
     assert!(!health.is_engaged());
     drop(store);
     fixture.cleanup().await;
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

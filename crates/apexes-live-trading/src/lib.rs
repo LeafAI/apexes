@@ -47,6 +47,7 @@ pub mod runner;
 pub mod spot_recovery;
 pub mod startup_recovery;
 pub mod strategy_recovery;
+pub mod timing_retention;
 
 pub use flatten::{FlattenConfig, FlattenReport, FlattenSetup, PositionSource, flatten_positions};
 pub use order_executor_adapter::{

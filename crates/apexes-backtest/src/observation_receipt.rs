@@ -217,6 +217,31 @@ impl ObservationTimingExport {
         Ok(bytes)
     }
 
+    /// Verify before creating a new file, then sync both file and directory.
+    /// A write/sync failure is not an acknowledgement; a partial file may remain.
+    pub fn retain_verified_new(
+        &self,
+        path: &std::path::Path,
+        expected: &ObservationReceipt,
+        scope: &[(Venue, String)],
+    ) -> std::io::Result<()> {
+        use std::io::{self, Write};
+        let bytes = self.encode(scope).map_err(io::Error::other)?;
+        Self::decode_verified(&bytes, expected, scope).map_err(io::Error::other)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let directory = std::fs::File::open(parent)?;
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        output.write_all(&bytes)?;
+        output.sync_all()?;
+        directory.sync_all()
+    }
+
     /// Verify against independently selected original receipt and scope,
     /// retaining the exact observed timestamps and order without sorting.
     pub fn decode_verified(
