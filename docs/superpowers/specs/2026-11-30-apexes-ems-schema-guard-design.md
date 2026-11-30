@@ -361,3 +361,137 @@ Clippy, fmt and diff checks passed. The trusted origin and retention of
 the receipt, dependencies/interpreter qualification, launch/account
 identity and source completeness remain operator/external prerequisites.
 No automatic receipt migration, signing or trust establishment is implied.
+
+## Prepared source-pinned capture and retention
+
+The bounded library workflow prepares the exact envelope and version-2
+selection before publication, requiring both locally declared digests.
+The expected receipt is not acknowledgement. Retention requires the exact
+returned acknowledgement and uses the existing create-new durable file
+writer. A real PostgreSQL test checks missing/mismatched identity refusal,
+wrong acknowledgement without a file, successful CAS publication, file
+retention failure with acknowledged database head intact, explicit retry
+of file retention with the same acknowledgement, overwrite refusal,
+reopen and managed restore (first callback value 43, sole durable claim).
+The real scoped Drift warm-up fixture also compares prepared envelope
+bytes and expected receipt to the existing capture. Fifteen focused test
+functions and strict live all-target Clippy, fmt/diff passed. The caller
+must independently qualify original overrides, owner, boundary and actual
+publication acknowledgement; this is not atomic DB/file commit, proof of
+source authenticity, or permission to retry an uncertain publication.
+
+## Resolved inventory owner preflight
+
+The engine now derives the existing Binance Spot owner encoding from the
+resolved gateway, launch strategy reference and configured instruments
+before opening the user-data stream, binding the database or registering
+live execution components. Restored startup compares SHA-256 of that
+encoding against the independently selected owner; refusal faults managed
+health. The durable claim retains its separate bound-owner check. Engine
+fixtures qualify exact matching owner, wrong network, changed credential
+fingerprint, changed strategy reference and currency scope, and equivalent
+reordered instruments without live exchange I/O. Twelve engine, three
+receipt and one retained-capture PostgreSQL tests passed; strict engine/
+live all-target Clippy, fmt/diff checks passed. This checks local owner
+identity, not proof of remote account identity, whole launch/risk config
+or exchange reconciliation; actual preflight side-effect refusal and
+external evidence remain open.
+
+## Actual engine preflight refusal
+
+The live-mode entry accepts a credential lookup function; production still
+uses the environment lookup. Missing credentials now fault managed health
+in the same preflight as owner refusal. The engine regression enters the
+actual live-mode function with injected fixture credentials, a deliberately
+unusable database URL and an independently selected source-pinned receipt.
+Both missing credentials and mismatched owner return the expected typed
+error within a bounded timeout, leave health latched after attempted
+readiness, leave risk/gateway/bus registrations empty and never write the
+readiness marker. This is a local refusal-path qualification, not an
+exchange packet trace or remote account proof. All 12 engine binary and
+48 engine library tests passed; strict engine/live all-target Clippy and
+format/diff checks passed. Remaining launch/risk identity, independent
+review and external evidence stay open.
+
+## Independent live launch policy pin
+
+Version-3 recovery selections retain a source hash and independently
+selected live policy digest. `LaunchConfig::live_recovery_policy_sha256`
+uses the versioned domain `apexes.live-recovery-policy.v1`, network,
+required risk limits, auto-derisk, exact reconciliation duration, effective
+stale timeout (default 30 seconds), sorted margin tiers, market-condition
+configuration, risk-free return and live observation policy. It excludes
+credentials, URLs, ephemeral session identifiers and account state. The
+explicit engine verifies the digest before interpreter construction and
+again at live preflight before execution registration. Older generic
+receipts retain their encoding but are refused by explicit engine recovery.
+Use the independently qualified original policy at capture with
+`PreparedSourcePinnedCapture::prepare_launch_pinned`; do not bless an old
+receipt by deriving a replacement pin at recovery. The PostgreSQL retention
+fixture preserves and verifies the version-3 digest through publish/reopen.
+Tests qualify changes in required limits, auto-derisk, reconciliation
+interval and stale timeout, equivalent explicit default, and changed
+policy in actual live-mode refusal. Twelve engine binary, 48 engine
+library, four receipt and one retained-capture PostgreSQL test passed;
+strict engine/live Clippy and format/diff checks passed. Programmatic
+callers must independently verify the policy against their own actual
+configuration; this does not bind arbitrary programmatic registrations,
+endpoint/database identity, remote account state or risk-state replay.
+
+## Programmatic launch policy admission
+
+Version-3 restored startup requires an independently computed
+`IndependentLaunchPolicy` digest registered in the runner registry. The
+engine registers its actual launch configuration digest after preflight;
+programmatic callers must compute their own policy evidence, not copy the
+selected receipt value. Missing, ambiguous or mismatching evidence refuses
+before the durable claim. The retained-capture PostgreSQL regression
+qualifies absent and conflicting evidence, latched health, zero claims,
+no callback, exact retained head and successful fresh matching recovery.
+Version-1/2 receipt admission remains unchanged. One retained-capture,
+twelve startup and twelve engine binary test functions passed, along
+with strict engine/live all-target Clippy and fmt/diff checks. This is
+explicit caller-supplied policy evidence, not attestation of arbitrary
+registered risk checkers, runtime policy projection or endpoint/database
+identity; those and independent external qualification remain open.
+
+## Live runtime projection and bound database refusal
+
+The engine no longer accepts duplicate live risk, timing, network,
+credential reference and database parameters alongside LaunchConfig.
+LiveModeParams holds only the runtime readiness marker and health gate;
+the actual live entry derives its settings from the same immutable
+LaunchConfig used for independent policy verification. The real engine
+preflight regression continues to qualify credential/owner/policy refusal.
+The retained-capture PostgreSQL fixture now also exercises the actual
+runner with matching independent policy and a deliberately mismatching
+EMS database URL. The existing bound-store database fingerprint refuses
+before claim, with latched health, no callbacks, exact unchanged head
+and successful fresh matching startup. Twelve engine binary tests and
+one retained-capture integration function passed; strict engine/live
+all-target Clippy and formatting/diff checks passed. This binds the EMS
+configuration to the current bound store, not independently to the original
+physical database or gateway. Independent non-secret endpoint evidence
+remains open; no database credential or URL digest is added to the receipt.
+
+## Non-secret configured routing identity
+
+The launch policy fingerprint domain advances to
+`apexes.live-recovery-policy.v2` before the version-3 receipt workflow
+is merged. The bounded route projection includes PostgreSQL host, port,
+user, database and sorted supported options (`sslmode`,
+`options[search_path]`); passwords are excluded. Ambiguous query overrides,
+unsupported options, duplicate keys, missing identifiers and socket-style
+encoded hosts refuse explicit recovery. The market gateway route includes
+WS/WSS scheme, host, effective port and `/market`; authentication-bearing,
+query-bearing and other unsupported URLs refuse. These constraints apply
+to explicit engine recovery, not legacy live loading. The real engine
+regression verifies equivalent reordered options and refusal of changed
+DB port, database, schema, gateway port and host query overrides, including
+actual live entry refusal with empty execution registry and latched health.
+Twelve engine binary, 48 engine library, four receipt and one retained
+PostgreSQL integration function passed; strict engine/live Clippy and
+fmt/diff passed. This binds configured routes only, not DNS, environment
+defaults, server certificate, physical cluster/schema identity or live
+source provenance. Existing v1 policy digests must not be rewritten to
+qualify old captures. Independent connected-server evidence remains open.

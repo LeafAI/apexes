@@ -647,13 +647,12 @@ async fn run_live_trading_inner<S: Strategy>(
             reason: format!("registry lookup for VolumeCurveProvider failed: {error}"),
         })?;
 
-    let (strategy, restored_through) =
-        startup
-            .prepare(&mut order_manager, &config)
-            .await
-            .map_err(|error| ApexesError::InvalidBacktestConfig {
-                reason: format!("strategy checkpoint startup: {error}"),
-            })?;
+    let (strategy, restored_through) = startup
+        .prepare(&mut order_manager, &config, registry)
+        .await
+        .map_err(|error| ApexesError::InvalidBacktestConfig {
+            reason: format!("strategy checkpoint startup: {error}"),
+        })?;
 
     // `tokio::sync::Mutex` (matching `OrderManagerChildOrderSink`'s
     // expected type): every critical section the executor/sink runs

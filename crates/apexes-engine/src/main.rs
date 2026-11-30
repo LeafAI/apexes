@@ -433,6 +433,7 @@ fn load_startup_strategy(
         return Err(EngineError::UnsupportedStrategyRecovery);
     };
     let selection = RecoverySelection::read(path)?;
+    selection.verify_launch_policy(&config.live_recovery_policy_sha256()?)?;
     let source_sha256 = selection
         .source_sha256()
         .ok_or(EngineError::StrategyRecoveryFingerprint)?;
@@ -630,27 +631,9 @@ async fn run_inner(
             )
             .await
         }
-        SessionMode::Live {
-            network,
-            risk_limits,
-            credentials_ref,
-            auto_derisk_live,
-            reconcile_interval,
-            ems_postgres_url,
-            stale_data_timeout_secs,
-        } => {
+        SessionMode::Live { network, .. } => {
             tracing::info!(%network, "apexes-engine: LIVE session network");
-            let live_params = LiveModeParams {
-                network,
-                risk_limits,
-                credentials_ref,
-                auto_derisk_live,
-                reconcile_interval,
-                ems_postgres_url,
-                kill_switch,
-                stale_data_timeout: stale_data_timeout_secs.map(std::time::Duration::from_secs),
-                ready,
-            };
+            let live_params = LiveModeParams { kill_switch, ready };
             run_live_mode(
                 &launch_config,
                 &registry,
@@ -658,6 +641,7 @@ async fn run_inner(
                 control_handle,
                 live_params,
                 stop_rx,
+                |name| std::env::var(name),
             )
             .await
         }
@@ -857,14 +841,25 @@ async fn run_paper_mode(
 /// `too_many_arguments` threshold -- no behavior beyond that.
 struct LiveModeParams {
     ready: ReadyMarker,
-    network: apexes_core::binance_network::BinanceNetwork,
-    risk_limits: apexes_engine::LiveRiskLimits,
-    credentials_ref: String,
-    auto_derisk_live: bool,
-    reconcile_interval: std::time::Duration,
-    ems_postgres_url: String,
     kill_switch: Arc<apexes_oms::KillSwitch>,
-    stale_data_timeout: Option<std::time::Duration>,
+}
+
+fn resolve_live_inventory_owner<S: Strategy>(
+    gateway: &apexes_gateway_binance::BinanceExecutionGateway,
+    config: &LaunchConfig,
+    startup: &StrategyStartup<S>,
+) -> Result<String, EngineError> {
+    let owner = gateway
+        .spot_inventory_owner(
+            &serde_json::to_value(&config.strategy_ref)?,
+            &config.instruments,
+        )
+        .map_err(|reason| apexes_oms::OmsError::InvalidRow { reason })?;
+    if let StrategyStartup::Restore { selection, .. } = startup {
+        selection.verify_launch_policy(&config.live_recovery_policy_sha256()?)?;
+        selection.verify_inventory_owner(&owner)?;
+    }
+    Ok(owner)
 }
 
 /// `SessionMode::Live`: `run_live_trading` takes no direct market-data
@@ -885,21 +880,55 @@ async fn run_live_mode(
     control_handle: apexes_backtest::ControlHandle,
     live_params: LiveModeParams,
     stop_signal: tokio::sync::oneshot::Receiver<()>,
+    credential_lookup: impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<(), EngineError> {
-    let LiveModeParams {
-        ready,
+    let LiveModeParams { ready, kill_switch } = live_params;
+    // One source of truth: the same immutable launch configuration used
+    // to verify the retained policy supplies all live-mode settings.
+    let SessionMode::Live {
         network,
         risk_limits,
         credentials_ref,
         auto_derisk_live,
         reconcile_interval,
         ems_postgres_url,
-        kill_switch,
-        stale_data_timeout,
-    } = live_params;
+        stale_data_timeout_secs,
+    } = launch_config.mode.clone()
+    else {
+        kill_switch.fault("live mode configuration refused");
+        return Err(EngineError::UnsupportedStrategyRecovery);
+    };
+    let stale_data_timeout = stale_data_timeout_secs.map(std::time::Duration::from_secs);
 
     let binance_gateway =
-        resolve_binance_credentials(&credentials_ref, network, |name| std::env::var(name))?;
+        match resolve_binance_credentials(&credentials_ref, network, credential_lookup) {
+            Ok(gateway) => gateway,
+            Err(error) => {
+                kill_switch.fault("live credential preflight refused");
+                return Err(error.into());
+            }
+        };
+
+    // Resolve and compare the actual credential/network/strategy/instrument
+    // owner before opening a user-data stream, touching the database or
+    // registering any live execution components. The durable claim will
+    // independently verify the bound owner again.
+    let owner = match resolve_live_inventory_owner(&binance_gateway, launch_config, &strategy) {
+        Ok(owner) => owner,
+        Err(error) => {
+            kill_switch.fault("live inventory owner preflight refused");
+            return Err(error);
+        }
+    };
+
+    if matches!(&strategy, StrategyStartup::Restore { .. }) {
+        registry.register::<apexes_live_trading::IndependentLaunchPolicy, ()>(
+            (),
+            apexes_live_trading::IndependentLaunchPolicy::new(
+                launch_config.live_recovery_policy_sha256()?,
+            )?,
+        )?;
+    }
 
     // Pre-trade limits are mandatory in live: without a registered checker
     // the runner would apply no risk checking at all.
@@ -942,12 +971,6 @@ async fn run_live_mode(
     // Bind the dedicated database before reconciling any old client IDs
     // against the exchange. Session IDs are ephemeral; strategy reference,
     // credential fingerprint, network and instrument identity are stable.
-    let owner = binance_gateway
-        .spot_inventory_owner(
-            &serde_json::to_value(&launch_config.strategy_ref)?,
-            &launch_config.instruments,
-        )
-        .map_err(|reason| apexes_oms::OmsError::InvalidRow { reason })?;
     let mut order_store = OrderStore::new(&ems_postgres_url).await?;
     order_store.bind_spot_inventory(&owner).await?;
     let fee_journal =
@@ -1243,7 +1266,9 @@ mod tests {
             credentials_ref: "unused-test".into(),
             auto_derisk_live: false,
             reconcile_interval: std::time::Duration::from_secs(1),
-            ems_postgres_url: "unused-test".into(),
+            ems_postgres_url:
+                "postgres://fixture@127.0.0.1:1/apexes?sslmode=disable&options[search_path]=fixture"
+                    .into(),
             stale_data_timeout_secs: None,
         });
         let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1273,11 +1298,25 @@ mod tests {
         let bytes = capture(&strategy, identity.clone(), cursor).unwrap();
         let receipt = verify_checkpoint(&bytes, &identity, cursor).unwrap();
         let source_sha256 = strategy.scoped_source_sha256().unwrap().to_string();
-        let selection = RecoverySelection::new_source_pinned(
-            "b".repeat(64),
+        use apexes_oms::SpotEvidenceSource;
+        let gateway = apexes_gateway_binance::BinanceExecutionGateway::for_network(
+            BinanceNetwork::Testnet,
+            "fixture-key".into(),
+            "fixture-secret".into(),
+        );
+        let owner_sha256 = gateway
+            .owner_fingerprint(
+                &serde_json::to_value(&config.strategy_ref).unwrap(),
+                &config.instruments,
+            )
+            .unwrap();
+        let policy_sha256 = config.live_recovery_policy_sha256().unwrap();
+        let selection = RecoverySelection::new_launch_pinned(
+            owner_sha256,
             receipt.clone(),
             params.clone(),
             source_sha256.clone(),
+            policy_sha256.clone(),
         )
         .unwrap();
         let dir =
@@ -1292,8 +1331,111 @@ mod tests {
             .unwrap();
         assert!(matches!(
             load_startup_strategy(&config, Some(&unpinned)),
-            Err(EngineError::StrategyRecoveryFingerprint)
+            Err(EngineError::StrategyRecovery(
+                apexes_live_trading::StrategyRecoveryError::LaunchPolicyMismatch
+            ))
         ));
+        let unbound_policy = dir.join("unbound-policy.json");
+        RecoverySelection::new_source_pinned(
+            "b".repeat(64),
+            receipt.clone(),
+            params.clone(),
+            source_sha256.clone(),
+        )
+        .unwrap()
+        .write_new(&unbound_policy)
+        .unwrap();
+        assert!(matches!(
+            load_startup_strategy(&config, Some(&unbound_policy)),
+            Err(EngineError::StrategyRecovery(
+                apexes_live_trading::StrategyRecoveryError::LaunchPolicyMismatch
+            ))
+        ));
+        let original_mode = config.mode.clone();
+        for case in 0..4 {
+            config.mode = original_mode.clone();
+            let SessionMode::Live {
+                risk_limits,
+                auto_derisk_live,
+                reconcile_interval,
+                stale_data_timeout_secs,
+                ..
+            } = &mut config.mode
+            else {
+                unreachable!()
+            };
+            match case {
+                0 => risk_limits.max_order_notional *= dec!(2),
+                1 => *auto_derisk_live = !*auto_derisk_live,
+                2 => *reconcile_interval = std::time::Duration::from_secs(5),
+                _ => *stale_data_timeout_secs = Some(120),
+            }
+            assert!(matches!(
+                load_startup_strategy(&config, Some(&path)),
+                Err(EngineError::StrategyRecovery(
+                    apexes_live_trading::StrategyRecoveryError::LaunchPolicyMismatch
+                ))
+            ));
+        }
+        config.mode = original_mode.clone();
+        if let SessionMode::Live {
+            stale_data_timeout_secs,
+            ..
+        } = &mut config.mode
+        {
+            *stale_data_timeout_secs = Some(30);
+        }
+        assert_eq!(config.live_recovery_policy_sha256().unwrap(), policy_sha256);
+        config.mode = original_mode;
+        let original_endpoint_config = config.clone();
+        for (route, expected) in [
+            (
+                "postgres://fixture@127.0.0.1:1/apexes?options[search_path]=fixture&sslmode=disable",
+                true,
+            ),
+            (
+                "postgres://fixture@127.0.0.1:2/apexes?sslmode=disable&options[search_path]=fixture",
+                false,
+            ),
+            (
+                "postgres://fixture@127.0.0.1:1/other?sslmode=disable&options[search_path]=fixture",
+                false,
+            ),
+            (
+                "postgres://fixture@127.0.0.1:1/apexes?sslmode=disable&options[search_path]=other",
+                false,
+            ),
+        ] {
+            let SessionMode::Live {
+                ems_postgres_url, ..
+            } = &mut config.mode
+            else {
+                unreachable!()
+            };
+            *ems_postgres_url = route.into();
+            assert_eq!(
+                load_startup_strategy(&config, Some(&path)).is_ok(),
+                expected
+            );
+        }
+        config = original_endpoint_config.clone();
+        let SessionMode::Live {
+            ems_postgres_url, ..
+        } = &mut config.mode
+        else {
+            unreachable!()
+        };
+        *ems_postgres_url = "postgres://fixture@127.0.0.1:1/apexes?host=other".into();
+        assert!(config.live_recovery_policy_sha256().is_err());
+        config = original_endpoint_config.clone();
+        config.gateway_url = "ws://localhost:9002/market".into();
+        assert!(matches!(
+            load_startup_strategy(&config, Some(&path)),
+            Err(EngineError::StrategyRecovery(
+                apexes_live_trading::StrategyRecoveryError::LaunchPolicyMismatch
+            ))
+        ));
+        config = original_endpoint_config;
         // A validly formed but unrelated digest must not authorize live startup.
         let mut wrong_identity = identity.clone();
         wrong_identity.config_sha256 = "a".repeat(64);
@@ -1301,11 +1443,12 @@ mod tests {
         let mut wrong_receipt = receipt.clone();
         wrong_receipt.identity = wrong_identity;
         let wrong_path = dir.join("wrong.json");
-        RecoverySelection::new_source_pinned(
+        RecoverySelection::new_launch_pinned(
             "b".repeat(64),
             wrong_receipt,
             params.clone(),
             source_sha256.clone(),
+            policy_sha256.clone(),
         )
         .unwrap()
         .write_new(&wrong_path)
@@ -1315,11 +1458,12 @@ mod tests {
             Err(EngineError::StrategyRecoveryFingerprint)
         ));
         let wrong_params_path = dir.join("wrong-params.json");
-        RecoverySelection::new_source_pinned(
+        RecoverySelection::new_launch_pinned(
             "b".repeat(64),
             receipt.clone(),
             HashMap::from([("hot".into(), dec!(8))]),
             source_sha256.clone(),
+            policy_sha256.clone(),
         )
         .unwrap()
         .write_new(&wrong_params_path)
@@ -1357,11 +1501,165 @@ mod tests {
         ));
         config.strategy_ref = apexes_engine::StrategyRef::DriftScript { path: script };
 
+        let startup = load_startup_strategy(&config, Some(&path)).unwrap();
+        let owner = resolve_live_inventory_owner(&gateway, &config, &startup).unwrap();
+        assert_eq!(
+            owner,
+            gateway
+                .spot_inventory_owner(
+                    &serde_json::to_value(&config.strategy_ref).unwrap(),
+                    &config.instruments
+                )
+                .unwrap()
+        );
+        for other in [
+            apexes_gateway_binance::BinanceExecutionGateway::for_network(
+                BinanceNetwork::Mainnet,
+                "fixture-key".into(),
+                "fixture-secret".into(),
+            ),
+            apexes_gateway_binance::BinanceExecutionGateway::for_network(
+                BinanceNetwork::Testnet,
+                "different-key".into(),
+                "fixture-secret".into(),
+            ),
+        ] {
+            assert!(matches!(
+                resolve_live_inventory_owner(&other, &config, &startup),
+                Err(EngineError::StrategyRecovery(
+                    apexes_live_trading::StrategyRecoveryError::InventoryOwnerMismatch
+                ))
+            ));
+        }
+        config.instruments.reverse();
+        assert_eq!(
+            resolve_live_inventory_owner(&gateway, &config, &startup).unwrap(),
+            owner
+        );
+        config.instruments.reverse();
+        let original_currency = config.instruments[0].base_currency.clone();
+        config.instruments[0].base_currency = Some("DIFFERENT".into());
+        assert!(matches!(
+            resolve_live_inventory_owner(&gateway, &config, &startup),
+            Err(EngineError::StrategyRecovery(
+                apexes_live_trading::StrategyRecoveryError::InventoryOwnerMismatch
+            ))
+        ));
+        config.instruments[0].base_currency = original_currency;
+        let old_ref = config.strategy_ref.clone();
+        config.strategy_ref = apexes_engine::StrategyRef::DriftScript {
+            path: dir.join("other.drift"),
+        };
+        assert!(matches!(
+            resolve_live_inventory_owner(&gateway, &config, &startup),
+            Err(EngineError::StrategyRecovery(
+                apexes_live_trading::StrategyRecoveryError::InventoryOwnerMismatch
+            ))
+        ));
+        config.strategy_ref = old_ref;
+        // Exercise the actual live entry, with injected test credentials and
+        // an unusable database URL. Refusal must precede any live registration,
+        // user stream request, DB access or readiness marker.
+        for case in 0..4 {
+            let missing = case == 1;
+            let policy_changed = case == 2;
+            let route_changed = case == 3;
+            let mut live_config = config.clone();
+            if policy_changed {
+                let SessionMode::Live { risk_limits, .. } = &mut live_config.mode else {
+                    unreachable!()
+                };
+                risk_limits.max_order_notional *= dec!(2);
+            }
+            let registry = Registry::new();
+            let gate = Arc::new(apexes_oms::KillSwitch::managed());
+            let ready = ReadyMarker::new("refused-recovery-test", 0);
+            let written = ready.written.clone();
+            let (control, _, _) = build_control_handle(std::time::Duration::from_secs(1));
+            let (_stop, stop_rx) = tokio::sync::oneshot::channel();
+            let SessionMode::Live {
+                ems_postgres_url, ..
+            } = &mut live_config.mode
+            else {
+                unreachable!()
+            };
+            if case == 3 {
+                *ems_postgres_url = "postgres://fixture@127.0.0.1:1/other?sslmode=disable&options[search_path]=fixture".into();
+            }
+            let refused = load_startup_strategy(&config, Some(&path)).unwrap();
+            let result = runtime
+                .block_on(tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    run_live_mode(
+                        &live_config,
+                        &registry,
+                        refused,
+                        control,
+                        LiveModeParams {
+                            ready,
+                            kill_switch: gate.clone(),
+                        },
+                        stop_rx,
+                        |name| {
+                            if missing {
+                                return Err(std::env::VarError::NotPresent);
+                            }
+                            if name.ends_with("_API_KEY") {
+                                Ok(if policy_changed || route_changed {
+                                    "fixture-key"
+                                } else {
+                                    "wrong-fixture-key"
+                                }
+                                .into())
+                            } else if name.ends_with("_API_SECRET") {
+                                Ok("fixture-secret".into())
+                            } else {
+                                Err(std::env::VarError::NotPresent)
+                            }
+                        },
+                    ),
+                ))
+                .expect("preflight must refuse without network waits");
+            if missing {
+                assert!(matches!(result, Err(EngineError::Credentials(_))));
+            } else if policy_changed || route_changed {
+                assert!(matches!(
+                    result,
+                    Err(EngineError::StrategyRecovery(
+                        apexes_live_trading::StrategyRecoveryError::LaunchPolicyMismatch
+                    ))
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(EngineError::StrategyRecovery(
+                        apexes_live_trading::StrategyRecoveryError::InventoryOwnerMismatch
+                    ))
+                ));
+            }
+            assert!(gate.is_engaged());
+            gate.startup_ready();
+            assert!(gate.blocks_submissions());
+            assert!(!written.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(
+                registry
+                    .try_one::<Arc<apexes_risk::CompositeRiskChecker>>()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                registry
+                    .try_one::<Arc<dyn ExecutionGateway>>()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(registry.get::<Arc<MarketEventBus>, Venue>().is_empty());
+        }
         let StrategyStartup::Restore {
             mut active,
             candidate,
             selection: loaded,
-        } = load_startup_strategy(&config, Some(&path)).unwrap()
+        } = startup
         else {
             panic!("explicit selection must not use a legacy strategy");
         };
