@@ -242,3 +242,44 @@ unit functions passed; strict market-data/bus/storage all-target Clippy
 and format/diff checks passed. This change neither guarantees recovery of
 unacknowledged buffers nor qualifies historical completeness or durable
 ClickHouse readback. UI lifecycle and independent review remain open.
+
+## UI feed lifecycle
+
+The WebSocket server now establishes the bus subscription before upgrading.
+A terminated bus returns HTTP 503 rather than a successful upgrade followed
+by immediate disconnect. Upstream closure drains the forwarded stream and
+sends a close frame; the server also observes idle peer closure. The client
+observes explicit close frames, and output-receiver shutdown interrupts
+connection attempts, idle reads and reconnect backoff, ending in Disconnected.
+Real loopback server/client tests qualify trade delivery, closure/refusal
+and idle-client cancellation; the message-bus suite remains compatible.
+This is transport lifecycle qualification, not proof of executable market
+freshness from a UI connection indicator. Actual ClickHouse readback and
+independent recovery review remain open.
+
+## Managed startup preflight refusal
+
+A real restored-runner regression reproduced an unlatched gate on zero
+reconciliation interval refusal before startup preparation. The existing
+managed startup drop guard is now installed before configuration and
+registry validation. Both shared and separate manager/config gates latch
+on the observed preflight refusal; no callback, claim or head mutation
+occurs, and readiness cannot subsequently be granted. Nine startup, eight
+atomic and one multi-instrument PostgreSQL regression passed; strict
+OMS/EMS/live all-target Clippy and formatting/diff checks passed. This
+does not independently qualify all registry failures or scope binding.
+
+## Restored OMS scope admission
+
+A real restored-runner fixture reproduced admission of a changed configured
+symbol against the manager's different bound scope. Before consuming the
+claim, the runner now requires exact nonempty Binance Spot symbol/currency
+coverage with no duplicates or unsupported instruments. Seven refusal cases
+cover symbol, currency, venue, asset class, duplicate, empty configuration
+and empty bound scope. No callbacks or claims occur, health latches and
+the exact original checkpoint survives. Ten startup, eight atomic, one
+multi-instrument and one successful restoration regression passed; strict
+OMS/EMS/live all-target Clippy and fmt/diff checks passed. The check binds
+the OMS execution projection to runner configuration, not the operator's
+opaque StateIdentity scope or config fingerprint. Independent strategy
+source and configuration evidence remains an explicit prerequisite.

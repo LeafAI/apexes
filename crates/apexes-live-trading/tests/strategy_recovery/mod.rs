@@ -222,6 +222,117 @@ fn restore_startup(selection: RecoverySelection, candidate: Probe) -> StrategySt
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
+async fn restored_startup_refuses_mismatched_oms_scope_before_claim() {
+    for case in [
+        "symbol",
+        "currency",
+        "venue",
+        "asset",
+        "duplicate",
+        "empty",
+        "unbound-scope",
+    ] {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let reg = registry();
+        let (mut manager, mut config, health) = fixture.manager(&reg).await;
+        match case {
+            "symbol" => config.instruments[0].symbol = "ETHUSDT".into(),
+            "currency" => config.instruments[0].base_currency = Some("ETH".into()),
+            "venue" => config.instruments[0].venue = Venue::Okx,
+            "asset" => config.instruments[0].asset_class = AssetClass::Perpetual,
+            "duplicate" => config.instruments.push(config.instruments[0].clone()),
+            "empty" => config.instruments.clear(),
+            "unbound-scope" => manager = manager.with_spot_scope(&[]),
+            _ => unreachable!(),
+        }
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        let result = run_startup(
+            config,
+            &reg,
+            restore_startup(selection.clone(), probe),
+            manager,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ApexesError::InvalidBacktestConfig { reason }) if reason.contains("instrument scope")),
+            "unexpected refusal for {case}"
+        );
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(health.is_engaged());
+        health.startup_ready();
+        assert!(health.blocks_submissions());
+        assert_eq!(fixture.claim_count().await, 0);
+        let mut store = fixture.store().await;
+        assert_eq!(
+            store
+                .load_strategy_checkpoint(Some(selection.receipt()))
+                .await
+                .unwrap()
+                .unwrap(),
+            capture(&Probe::new(42), identity(), cursor()).unwrap()
+        );
+        drop(store);
+        fixture.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_startup_preflight_refusal_faults_both_gates_without_claim() {
+    for separate in [false, true] {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let reg = registry();
+        let (manager, mut config, health) = fixture.manager(&reg).await;
+        let config_health = if separate {
+            let gate = Arc::new(apexes_oms::KillSwitch::managed());
+            gate.begin_reconciliation();
+            config.kill_switch = Some(gate.clone());
+            gate
+        } else {
+            health.clone()
+        };
+        config.reconcile_interval = Duration::ZERO;
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        let result = run_startup(
+            config,
+            &reg,
+            restore_startup(selection.clone(), probe),
+            manager,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ApexesError::InvalidBacktestConfig { reason }) if reason.contains("reconcile_interval"))
+        );
+        assert!(observed.lock().unwrap().is_empty());
+        for gate in [&health, &config_health] {
+            assert!(
+                gate.is_engaged(),
+                "preflight refusal must latch managed health"
+            );
+            gate.startup_ready();
+            assert!(gate.blocks_submissions());
+        }
+        assert_eq!(fixture.claim_count().await, 0);
+        let mut store = fixture.store().await;
+        assert_eq!(
+            store
+                .load_strategy_checkpoint(Some(selection.receipt()))
+                .await
+                .unwrap()
+                .unwrap(),
+            capture(&Probe::new(42), identity(), cursor()).unwrap()
+        );
+        drop(store);
+        fixture.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
 async fn legacy_startup_refuses_unavailable_checkpoint_predicates() {
     for statement in [
         "LOCK TABLE strategy_checkpoint_startup_claim IN ROW EXCLUSIVE MODE NOWAIT",
