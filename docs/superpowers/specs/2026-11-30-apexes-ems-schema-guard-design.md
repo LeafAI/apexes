@@ -595,3 +595,36 @@ one retained-capture test passed, with strict EMS/live Clippy and
 format/diff checks. Reused-connection checkout fault injection and OMS
 runtime pool enforcement remain to qualify; this is not continuous
 attestation after acquisition or independent physical server evidence.
+
+## OMS runtime identity and reused checkout qualification
+
+The qualified OMS constructor accepts an optional managed health gate.
+It checks independently selected identity on new and reused pool
+connections, discards mismatched connections, and latches health. The
+expected identity is retained for detached lease verification; the
+explicit engine supplies the actual managed gate. Legacy constructors
+remain unchanged. Real PostgreSQL regressions change an isolated
+connection's search path and force checkout of the altered session in
+EMS and OMS, confirming a matching replacement and latched health.
+The OMS detached lease refuses an altered search path, leaving the
+other schema untouched. Three pool/lease, eight OMS checkpoint and
+twelve engine tests passed; strict OMS/EMS/engine Clippy and fmt/diff
+passed. Checkout and lease verification do not continuously attest
+already acquired connections; coherent transaction identity and
+actual runner fault propagation remain follow-up qualification items.
+
+## Checkpoint transaction connected identity
+
+All ordinary and coherent checkpoint transactions use a common detached
+lease transaction entry. Qualified stores verify independently selected
+connected identity inside the transaction, before checkpoint or journal
+access. Mismatch faults managed health and rolls back; atomic batch
+entry refusal is not attempted publication. Unqualified stores retain
+the original transaction semantics. A real PostgreSQL test initializes
+two isolated schemas with the same owner, changes the qualified lease
+search path, and verifies typed refusal of checkpoint load, legacy
+admission and coherent boundary verification, with both schemas unchanged.
+One identity test, eight checkpoint, twelve startup and eight atomic
+integration tests passed, plus strict OMS/live Clippy and fmt/diff.
+Identity changes during later lock waits and actual restored runner
+fault propagation remain open; no continuous server attestation claimed.
