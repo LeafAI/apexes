@@ -164,3 +164,7 @@ Run the separate bounded Ethereum DEX capture companion with `cargo run --locked
 ### Finalized DEX historical gateway route (opt-in)
 
 Set `APEXES_DEX_CLICKHOUSE_URL`, `APEXES_GATEWAY_TOKEN`, and `APEXES_GATEWAY_AUDIT_LOG` and add `--dex-history-config /absolute/path/to/history.json` to the existing market-data gateway invocation. See the [history route contract](docs/superpowers/specs/2026-12-01-apexes-dex-history-route-design.md). Authenticated `GET /dex/finalized/0` returns the first immutable verified batch; the response includes the source identity, ordinal and configured prefix count. This is historical replay, not a live DEX feed.
+
+### Strategy timers (opt-in)
+
+Native Rust strategies can opt in to notification-only timers via Strategy::timer_capacity (1–1024), initialize_timers, on_timer and update_timers. TimerRegistration exposes only the current watermark, schedule and cancel. The unified loop accepts this capability only with the live ConsumerUtc observation clock and without checkpoint/capture, control or latency policies. Due callbacks precede a market event at the same observed time; the independent wake does not need a market event. Timer callbacks do not return order intents. Historical replay, managed checkpoint integration and durable timer evidence are not yet supported.
