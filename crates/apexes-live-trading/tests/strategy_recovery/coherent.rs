@@ -2081,7 +2081,7 @@ async fn atomic_batch_publication_refuses_competing_batch_writers() {
 
 async fn exercise_periodic_candidates(
     transport: Option<super::commit_transport::Fault>,
-    batch_lock: Option<&str>,
+    batch_lock: Option<&'static str>,
 ) {
     use apexes_backtest::observation_receipt::CapturedObservations;
     use apexes_backtest::periodic_capture::{PeriodicCapture, PeriodicRefusal};
