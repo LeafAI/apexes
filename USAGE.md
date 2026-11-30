@@ -140,3 +140,7 @@ cargo test -p apexes-engine --test public_gateway_observation --locked -- --igno
 ```
 
 This read-only probe uses the production public provider, authenticated local gateway router and network-checked guarded engine subscriber. After the first shared trade it compares every trade and one-second bar against an independent gateway broadcast receiver in exact order. It requires three distinct populated closed bars after the startup bucket with prior observed trades, bounded by 30 seconds and 100,000 events. No account, order execution, strategy or database is used; this is not a full live session or proof of upstream completeness.
+
+### Finalized DEX capture (opt-in)
+
+Run the separate bounded Ethereum DEX capture companion with `cargo run --locked -p apexes-market-data-gateway --bin apexes-dex-capture -- --config /absolute/path/to/capture.json`. Set `APEXES_DEX_RPC_URL` and `APEXES_DEX_CLICKHOUSE_URL` in the environment. See the [configuration and restart contract](docs/superpowers/specs/2026-12-01-apexes-dex-capture-design.md). This does not alter Binance `/market`, and does not provide a DEX WebSocket feed. Reconcile ambiguous storage failures before restarting.
