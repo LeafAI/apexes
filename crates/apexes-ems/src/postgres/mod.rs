@@ -1080,6 +1080,65 @@ mod tests {
 
     #[tokio::test]
     #[ignore]
+    async fn qualified_pool_discards_changed_reused_connection_and_latches_health() {
+        let base_url = "postgres://apexes:apexes@localhost:5432/apexes";
+        let admin = PgPool::connect(base_url).await.unwrap();
+        let schema = format!("ems_checkout_{}", Uuid::new_v4().simple());
+        let other = format!("{schema}_other");
+        for name in [&schema, &other] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {name}")))
+                .execute(&admin)
+                .await
+                .unwrap();
+        }
+        let url = format!("{base_url}?options[search_path]={schema}");
+        let expected = apexes_oms::OrderStore::inspect_connected_database(&url)
+            .await
+            .unwrap();
+        let gate = Arc::new(apexes_oms::KillSwitch::managed());
+        let ems = PostgresEms::new_with_database_identity(
+            &url,
+            Arc::new(NoDispatch),
+            Arc::new(PriceAndFeeScorer),
+            HashMap::new(),
+            None,
+            Some(gate.clone()),
+            Some(expected.clone()),
+        )
+        .await
+        .unwrap();
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        assert!(!gate.blocks_submissions());
+        let mut held = Vec::new();
+        for _ in 0..ems.pool.size() {
+            held.push(ems.pool.acquire().await.unwrap());
+        }
+        let mut connection = held.pop().expect("pool has an initialized connection");
+        sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {other}")))
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        connection.return_to_pool().await;
+        let mut checked = ems.pool.acquire().await.unwrap();
+        expected.verify_connection(&mut checked).await.unwrap();
+        assert!(gate.is_engaged());
+        gate.startup_ready();
+        assert!(gate.blocks_submissions());
+        drop(checked);
+        drop(held);
+        ems.pool.close().await;
+        drop(ems);
+        for name in [schema, other] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {name} CASCADE")))
+                .execute(&admin)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn qualified_pool_refuses_recreated_schema_and_latches_runtime_health() {
         let base_url = "postgres://apexes:apexes@localhost:5432/apexes";
         let admin = PgPool::connect(base_url).await.unwrap();
