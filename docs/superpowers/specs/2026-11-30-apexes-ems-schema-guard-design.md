@@ -73,3 +73,19 @@ direct-callback boundary regression passed locally, along with strict all-target
 OMS/EMS/live Clippy, formatting and diff checks. Migration cancellation and
 guard lifetime remain to be qualified; hosted CI and independent review remain
 outstanding.
+
+## Actual migration cancellation and guard lifetime
+
+An independent transaction holds ACCESS EXCLUSIVE on the child table. The
+production EMS constructor executes parent DDL and is observed through
+pg_blocking_pids waiting on the child relation. The parent relation remains
+invisible, and an independent shared advisory transaction guard refuses.
+Dropping the constructor before the wait completes and releasing the blocker
+permits the test to observe actual shared guard acquisition within a bounded
+interval. No parent table or parent index survives, no child dispatch occurs,
+and fresh initialization after removing the fixture child table succeeds.
+This proves the tested pre-commit cancellation schedule, not arbitrary
+post-COMMIT transport failures or external schema changes. All eleven EMS
+PostgreSQL tests, eight atomic tests and six opening tests passed locally
+(25 total); strict OMS/EMS/live all-target Clippy and format/diff checks
+passed. Hosted CI and independent review remain required.
