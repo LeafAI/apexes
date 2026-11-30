@@ -3791,6 +3791,123 @@ async fn atomic_final_stop_refusal_never_falls_back_to_terminal_publication() {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
+async fn consumer_timing_export_matches_independent_runtime_callbacks() {
+    use apexes_backtest::clock::LiveObservationPolicy;
+    use apexes_backtest::observation_receipt::{CapturedObservations, ObservationTimingExport};
+    let fixture = Fixture::new().await;
+    let selection = fixture.seed().await;
+    let predecessor = selection.receipt().cursor;
+    let at = Utc::now() - chrono::TimeDelta::seconds(10);
+    let mut events = sample_events();
+    let MarketEvent::Trade(trade) = &mut events[1] else {
+        unreachable!()
+    };
+    trade.timestamp = at;
+    events.push(MarketEvent::Bar(apexes_core::Bar {
+        symbol: "BTCUSDT".into(),
+        venue: Venue::Binance,
+        open: dec!(100),
+        high: dec!(100),
+        low: dec!(100),
+        close: dec!(100),
+        volume: dec!(1),
+        interval: apexes_core::BarInterval::OneSecond,
+        open_time: at,
+        close_time: at + chrono::TimeDelta::seconds(1),
+    }));
+    let reg = registry_with(
+        Arc::new(MockExecutionGateway::new()),
+        Arc::new(MockMarketDataProvider {
+            events: events.clone(),
+            keep_open: true,
+        }),
+    );
+    reg.register::<LiveObservationPolicy, ()>((), LiveObservationPolicy::ConsumerUtc)
+        .unwrap();
+    let (manager, config, health) = fixture.manager(&reg).await;
+    let scope = config
+        .instruments
+        .iter()
+        .map(|i| (i.venue, i.symbol.clone()))
+        .collect::<Vec<_>>();
+    let probe = Probe::new(0);
+    let times = probe.observed_at.clone();
+    let driver_times = times.clone();
+    let (stop, receiver) = oneshot::channel();
+    let driver = tokio::spawn(async move {
+        loop {
+            if driver_times.lock().unwrap().len() == 2 {
+                let _ = stop.send(());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        apexes_live_trading::run_live_trading_with_observation_capture_on_stop(
+            config,
+            &reg,
+            restore_startup(selection, probe),
+            manager,
+            futures::stream::empty(),
+            receiver,
+        ),
+    )
+    .await;
+    driver.abort();
+    let (_, boundary, captured) = result.unwrap().unwrap();
+    let times = times.lock().unwrap().clone();
+    assert_eq!(times.len(), 2);
+    assert!(times[0] > at && times[1] >= times[0]);
+    assert!(times[1] > at + chrono::TimeDelta::seconds(1));
+    let records = events
+        .into_iter()
+        .skip(1)
+        .zip(times)
+        .enumerate()
+        .map(|(i, (event, observed_at))| CompletedObservation {
+            cursor: StateCursor {
+                ordinal: predecessor.ordinal + i as u64 + 1,
+                observed_at,
+            },
+            event,
+        })
+        .collect::<Vec<_>>();
+    let through = records.last().unwrap().cursor;
+    assert_eq!(boundary.checkpoint.cursor, through);
+    let expected = ObservationReceipt::build(
+        predecessor,
+        through,
+        ObservationClock::ConsumerUtc,
+        &scope,
+        &records,
+    )
+    .unwrap();
+    assert_eq!(captured.receipt, expected);
+    let bytes = captured.encode_durable().unwrap();
+    let restored = CapturedObservations::decode_durable(&bytes, predecessor, through).unwrap();
+    let export = ObservationTimingExport::from_capture(&restored).unwrap();
+    let bytes = export.encode(&scope).unwrap();
+    let verified = ObservationTimingExport::decode_verified(&bytes, &expected, &scope).unwrap();
+    assert_eq!(verified.records, records);
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let keys = json.as_object().unwrap();
+    assert_eq!(keys.len(), 3);
+    assert!(
+        keys.contains_key("version")
+            && keys.contains_key("receipt")
+            && keys.contains_key("records")
+    );
+    let mut store = fixture.store().await;
+    store.verify_coherent_boundary(&boundary).await.unwrap();
+    assert!(!health.is_engaged());
+    drop(store);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
 async fn no_completed_market_observation_does_not_publish_a_checkpoint() {
     let fixture = Fixture::new().await;
     let selection = fixture.seed().await;
