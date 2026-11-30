@@ -1,0 +1,180 @@
+//! Feature 1.1.2: opt-in single-pool finalized V3 trade polling.
+//! Each call returns a whole batch or an error. The consumer owns its
+//! anchor and advances it only after durable consumption.
+
+use crate::{EthRpcProvider, V3BaseToken, dex_provider::SWAP_EVENT_TOPIC0, normalize_v3_swap};
+use apexes_core::{ChainBlockHeader, DexPool, TradeEvent};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V3Token {
+    pub address: String,
+    pub decimals: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V3TradeConfig {
+    pub symbol: String,
+    pub pool_address: String,
+    pub base: V3Token,
+    pub quote: V3Token,
+    pub base_token: V3BaseToken,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinalizedV3TradeBatch {
+    pub anchor: ChainBlockHeader,
+    pub finalized_tip: ChainBlockHeader,
+    /// Includes empty blocks so a consumer can advance without trades.
+    pub headers: Vec<ChainBlockHeader>,
+    pub trades: Vec<TradeEvent>,
+}
+
+impl FinalizedV3TradeBatch {
+    /// Candidate next anchor, not an acknowledgment or persistence operation.
+    pub fn next_anchor(&self) -> &ChainBlockHeader {
+        self.headers.last().unwrap_or(&self.anchor)
+    }
+}
+
+pub struct V3TradePoller {
+    rpc: EthRpcProvider,
+    config: V3TradeConfig,
+}
+
+fn valid_address(s: &str) -> bool {
+    s.strip_prefix("0x").is_some_and(|v| {
+        v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()) && v.bytes().any(|b| b != b'0')
+    })
+}
+
+fn word(value: &Value) -> Result<&str, String> {
+    value
+        .as_str()
+        .and_then(|s| s.strip_prefix("0x"))
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| "invalid ABI metadata word".into())
+}
+
+impl V3TradePoller {
+    pub fn new(rpc: EthRpcProvider, config: V3TradeConfig) -> Result<Self, String> {
+        if config.symbol.trim().is_empty()
+            || !valid_address(&config.pool_address)
+            || !valid_address(&config.base.address)
+            || !valid_address(&config.quote.address)
+            || config
+                .base
+                .address
+                .eq_ignore_ascii_case(&config.quote.address)
+            || config.base.decimals > 28
+            || config.quote.decimals > 28
+        {
+            return Err("invalid V3 trade configuration".into());
+        }
+        Ok(Self { rpc, config })
+    }
+
+    async fn call(
+        &self,
+        to: &str,
+        selector: &str,
+        block: &ChainBlockHeader,
+    ) -> Result<Value, String> {
+        self.rpc
+            .bounded_rpc(
+                "eth_call",
+                json!([
+                    {"to": to, "data": selector},
+                    {"blockHash": block.block_hash, "requireCanonical": true}
+                ]),
+            )
+            .await
+    }
+
+    async fn verify_metadata(&self, block: &ChainBlockHeader) -> Result<(), String> {
+        let (token0, token1) = match self.config.base_token {
+            V3BaseToken::Token0 => (&self.config.base, &self.config.quote),
+            V3BaseToken::Token1 => (&self.config.quote, &self.config.base),
+        };
+        for (selector, expected) in [("0x0dfe1681", token0), ("0xd21220a7", token1)] {
+            let value = self
+                .call(&self.config.pool_address, selector, block)
+                .await?;
+            let raw = word(&value)?;
+            if !raw[..24].bytes().all(|b| b == b'0')
+                || !raw[24..].eq_ignore_ascii_case(&expected.address[2..])
+            {
+                return Err("pool token identity or orientation mismatch".into());
+            }
+        }
+        for token in [&self.config.base, &self.config.quote] {
+            let value = self.call(&token.address, "0x313ce567", block).await?;
+            let raw = word(&value)?;
+            if !raw[..62].bytes().all(|b| b == b'0')
+                || u8::from_str_radix(&raw[62..], 16).ok() != Some(token.decimals)
+            {
+                return Err("token decimal scale mismatch".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Poll at most eight finalized blocks. No hidden cursor, automatic
+    /// retry, or partial delivery. Repeating the same anchor can return
+    /// the same trade identities; consumers own acknowledgment/dedup.
+    pub async fn poll(
+        &self,
+        anchor: &ChainBlockHeader,
+        max_blocks: u64,
+    ) -> Result<FinalizedV3TradeBatch, String> {
+        let batch = self
+            .rpc
+            .fetch_finalized_log_batch(
+                anchor,
+                &self.config.pool_address,
+                SWAP_EVENT_TOPIC0,
+                max_blocks,
+            )
+            .await?;
+        let pool = DexPool {
+            pool_address: self.config.pool_address.clone(),
+            base_decimals: self.config.base.decimals,
+            quote_decimals: self.config.quote.decimals,
+        };
+        let mut trades = Vec::with_capacity(batch.logs.len());
+        let mut logs = batch.logs.iter().peekable();
+        for header in &batch.headers {
+            if logs
+                .peek()
+                .is_some_and(|entry| entry.log.block_number == header.block_number)
+            {
+                self.verify_metadata(header).await?;
+            }
+            while let Some(entry) = logs
+                .peek()
+                .filter(|entry| entry.log.block_number == header.block_number)
+            {
+                if entry.block_hash != header.block_hash {
+                    return Err("log block hash mismatch".into());
+                }
+                trades.push(normalize_v3_swap(
+                    &self.config.symbol,
+                    &pool,
+                    self.config.base_token,
+                    &entry.log,
+                    header,
+                )?);
+                let _ = logs.next();
+            }
+        }
+        if logs.next().is_some() {
+            return Err("log outside finalized headers".into());
+        }
+        Ok(FinalizedV3TradeBatch {
+            anchor: anchor.clone(),
+            finalized_tip: batch.finalized_tip,
+            headers: batch.headers,
+            trades,
+        })
+    }
+}

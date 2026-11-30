@@ -136,7 +136,7 @@ fn parse_logs(
 }
 
 impl EthRpcProvider {
-    async fn bounded_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+    pub(crate) async fn bounded_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
         let mut response = self
             .http_client
             .post(&self.config.http_url)
