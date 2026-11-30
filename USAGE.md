@@ -156,3 +156,7 @@ cargo test -p apexes-market-data --test public_quiet_close --locked -- --ignored
 ```
 
 The read-only trade-task probe subscribes to LTCUSDC, LINKUSDC and BCHUSDC, requiring three distinct populated one-second bars for which every preceding observed trade for that symbol is earlier than the close. Since the trade-driven path sends the triggering trade first, these closures require the timer path. It checks the two-second grace, causal timestamps and duplicate closes, and bounds the sample to 45 seconds/100,000 events with bounded task shutdown. Sparse activity or unavailable connectivity may cause a failed qualification; the sample does not prove upstream exchange completeness or clock traceability.
+
+### Finalized DEX capture (opt-in)
+
+Run the separate bounded Ethereum DEX capture companion with `cargo run --locked -p apexes-market-data-gateway --bin apexes-dex-capture -- --config /absolute/path/to/capture.json`. Set `APEXES_DEX_RPC_URL` and `APEXES_DEX_CLICKHOUSE_URL` in the environment. See the [configuration and restart contract](docs/superpowers/specs/2026-12-01-apexes-dex-capture-design.md). This does not alter Binance `/market`, and does not provide a DEX WebSocket feed. Reconcile ambiguous storage failures before restarting.
