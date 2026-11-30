@@ -108,3 +108,77 @@ async fn request_scope_and_http_failure() {
             .is_err()
     );
 }
+
+#[test]
+fn recorded_szse_source_values() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/eastmoney-szse-observed.json")).unwrap();
+    let q = parse_observed_quote("000001", Venue::Szse, &fixture["response"].to_string()).unwrap();
+    assert_eq!(q.source_timestamp.timestamp(), 1796024043);
+    assert_eq!(q.price_decimals, 2);
+    assert_eq!(q.quote.latest_price, dec!(12.22));
+    assert_eq!(q.quote.open, dec!(12.17));
+    assert_eq!(q.quote.high, dec!(12.32));
+    assert_eq!(q.quote.low, dec!(12.12));
+    assert_eq!(q.quote.previous_close, dec!(12.23));
+}
+
+#[tokio::test]
+async fn polling_throttles_success_and_http_failure() {
+    use apexes_market_data_ashare::{EastmoneyQuotePoller, QuotePollOutcome};
+    use std::time::Duration;
+    for status in [200, 502] {
+        let server = MockServer::start().await;
+        let mut response = sse();
+        response["data"]["f86"] = json!(chrono::Utc::now().timestamp());
+        Mock::given(method("GET"))
+            .and(path("/api/qt/stock/get"))
+            .and(query_param("secid", "1.600000"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(response))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = EastmoneyMarketDataProvider::new(EastmoneyConfig {
+            base_url: server.uri(),
+        });
+        let mut poller = EastmoneyQuotePoller::new(
+            provider,
+            "600000".into(),
+            Venue::Sse,
+            Duration::from_secs(5),
+            60,
+        )
+        .unwrap();
+        let first = poller.poll().await;
+        if status == 200 {
+            assert!(matches!(first.unwrap(), QuotePollOutcome::Updated(_)));
+        } else {
+            assert!(first.is_err());
+        }
+        assert!(matches!(
+            poller.poll().await.unwrap(),
+            QuotePollOutcome::NotDue(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn oversized_observed_response_is_refused() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/qt/stock/get"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(64 * 1024 + 1)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = EastmoneyMarketDataProvider::new(EastmoneyConfig {
+        base_url: server.uri(),
+    });
+    assert!(
+        provider
+            .fetch_observed_quote("600000", Venue::Sse)
+            .await
+            .unwrap_err()
+            .contains("byte limit")
+    );
+}

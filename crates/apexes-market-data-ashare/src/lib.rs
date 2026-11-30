@@ -12,9 +12,12 @@
 pub mod config;
 pub mod eastmoney_provider;
 pub mod level2;
+mod observed_polling;
 
 pub use config::EastmoneyConfig;
 pub use eastmoney_provider::{
     EastmoneyMarketDataProvider, EastmoneyObservedQuote, EastmoneyQuote, parse_observed_quote,
 };
 pub use level2::Level2MarketDataProvider;
+
+pub use observed_polling::{EastmoneyQuotePoller, QuotePollOutcome};
