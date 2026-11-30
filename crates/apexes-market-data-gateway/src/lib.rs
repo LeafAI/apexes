@@ -28,6 +28,7 @@
 //! authoritative format.
 
 mod book_cache;
+pub mod dex_history;
 pub mod gateway;
 mod metrics;
 pub mod persistence;

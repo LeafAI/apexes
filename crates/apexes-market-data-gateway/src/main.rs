@@ -101,6 +101,11 @@ struct Cli {
     #[arg(long)]
     clickhouse_url: Option<String>,
 
+    /// Opt in to a fixed verified DEX archive prefix served on /dex/finalized/{ordinal}.
+    /// Requires APEXES_DEX_CLICKHOUSE_URL, APEXES_GATEWAY_TOKEN and audit log.
+    #[arg(long, value_name = "PATH")]
+    dex_history_config: Option<PathBuf>,
+
     /// Symbols to subscribe to on Binance Spot (this crate's current
     /// scope -- see the design spec §3.1). Comma-separated, e.g.
     /// `--instruments BTCUSDT,ETHUSDT`.
@@ -404,6 +409,37 @@ async fn run(cli: Cli, port: u16) {
             std::process::exit(1);
         }
     };
+    let token = apexes_security::BearerToken::from_env("APEXES_GATEWAY_TOKEN").map(Arc::new);
+    let dex_router = if let Some(path) = &cli.dex_history_config {
+        use apexes_market_data_gateway::dex_history::DexHistory;
+        let result = async {
+            let audit = audit
+                .clone()
+                .ok_or("DEX history requires an access audit log")?;
+            let raw = std::env::var("APEXES_GATEWAY_TOKEN")
+                .map_err(|_| "DEX history requires a bearer token")?;
+            if raw.len() < apexes_security::MIN_TOKEN_LEN
+                || !raw.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err("invalid DEX history bearer token".into());
+            }
+            let token = token.clone().ok_or("DEX history requires a bearer token")?;
+            let url = std::env::var("APEXES_DEX_CLICKHOUSE_URL")
+                .map_err(|_| "DEX history requires a ClickHouse endpoint")?;
+            let history = DexHistory::load_config(path, &url).await?;
+            Ok::<_, String>(history.router(token, audit))
+        }
+        .await;
+        match result {
+            Ok(router) => Some(router),
+            Err(reason) => {
+                tracing::error!(reason, "DEX history configuration refused");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
     let instruments = instruments_from_symbols(&cli.instruments);
 
     tracing::info!(network = %cli.network, "apexes-market-data-gateway: upstream network");
@@ -448,7 +484,6 @@ async fn run(cli: Cli, port: u16) {
 
     write_pid_file(cli.network, port, cli.pid_file.as_deref());
 
-    let token = apexes_security::BearerToken::from_env("APEXES_GATEWAY_TOKEN").map(Arc::new);
     if token.is_none() {
         tracing::warn!(
             "apexes-market-data-gateway: APEXES_GATEWAY_TOKEN not set; /market is UNAUTHENTICATED"
@@ -463,6 +498,11 @@ async fn run(cli: Cli, port: u16) {
         metrics_token,
         audit,
     );
+
+    let app = match dex_router {
+        Some(router) => app.merge(router),
+        None => app,
+    };
 
     let listener = match TcpListener::bind((cli.host.as_str(), port)).await {
         Ok(listener) => listener,
@@ -498,7 +538,18 @@ mod quiet_bar_cli_tests {
             "--instruments",
             "BTCUSDT",
         ];
-        assert!(!Cli::try_parse_from(args).unwrap().quiet_bars);
+        let default = Cli::try_parse_from(args).unwrap();
+        assert!(!default.quiet_bars);
+        assert!(default.dex_history_config.is_none());
+        assert_eq!(
+            Cli::try_parse_from(
+                args.into_iter()
+                    .chain(["--dex-history-config", "history.json"])
+            )
+            .unwrap()
+            .dex_history_config,
+            Some(PathBuf::from("history.json"))
+        );
         assert!(
             Cli::try_parse_from(args.into_iter().chain(["--quiet-bars"]))
                 .unwrap()

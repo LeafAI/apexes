@@ -165,7 +165,7 @@ struct AccessState {
     route: &'static str,
 }
 
-fn access_layer(
+pub(crate) fn access_layer(
     router: Router,
     token: Option<Arc<apexes_security::BearerToken>>,
     audit: Option<Arc<apexes_security::AuditLog>>,
@@ -199,6 +199,7 @@ async fn audit_access(State(state): State<AccessState>, request: Request, next: 
         (false, _, _) => "denied",
         (true, false, _) => "anonymous",
         (true, true, "market") => "market-shared",
+        (true, true, "dex-history") => "dex-history-shared",
         (true, true, _) => "metrics-shared",
     };
     let response = if authorized {

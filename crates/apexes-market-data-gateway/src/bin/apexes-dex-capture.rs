@@ -334,6 +334,83 @@ mod tests {
             .await;
     }
 
+    async fn qualify_history_route(
+        store: &FinalizedDexStore,
+        source: &str,
+        batch: &FinalizedV2EventBatch,
+    ) {
+        use apexes_market_data_gateway::{Gateway, build_app_for_network, dex_history::DexHistory};
+        use apexes_message_bus::test_support::MockMarketDataProvider;
+        use apexes_security::{AuditLog, BearerToken};
+        use reqwest::{Client, StatusCode};
+        use std::sync::Arc;
+        const TOKEN: &str = "private-dex-history-test-token";
+        let dir = Directory::new();
+        let audit_path = dir.0.join("audit.jsonl");
+        let history = DexHistory::load(store, source, 1).await.unwrap();
+        assert!(DexHistory::load(store, source, 2).await.is_err());
+        let gateway = Arc::new(Gateway::new(Box::new(MockMarketDataProvider::new()), 8));
+        let token = Arc::new(BearerToken::new(TOKEN));
+        let app = build_app_for_network(
+            gateway,
+            None,
+            vec![],
+            Some(token.clone()),
+            Some("testnet".into()),
+        )
+        .merge(history.router(token, Arc::new(AuditLog::open(&audit_path).unwrap())));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::new();
+        let url = format!("{base}/dex/finalized/0");
+        for request in [
+            client.get(&url),
+            client.get(&url).bearer_auth("wrong-token"),
+        ] {
+            assert_eq!(
+                request.send().await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let reply = client.get(&url).bearer_auth(TOKEN).send().await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(reply.headers().get("x-apexes-network").is_none());
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        let body: Value = reply.json().await.unwrap();
+        assert_eq!(body["source_id"], source);
+        assert_eq!(body["batch_index"], 0);
+        assert_eq!(body["batch_count"], 1);
+        assert_eq!(
+            serde_json::from_value::<FinalizedV2EventBatch>(body["batch"].clone()).unwrap(),
+            *batch
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/dex/finalized/1"))
+                .bearer_auth(TOKEN)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let audit = fs::read_to_string(audit_path).unwrap();
+        assert!(!audit.contains(TOKEN));
+        assert_eq!(audit.lines().count(), 4);
+        assert!(audit.contains("dex-history-shared"));
+        task.abort();
+    }
+
     async fn one_batch(server: &MockServer, v: &Value) {
         let h = &v["block"];
         let pool = &v["log"]["address"];
@@ -450,6 +527,7 @@ mod tests {
         let batch: FinalizedV2EventBatch = serde_json::from_str(&saved.batch_json).unwrap();
         assert_eq!(batch.next_anchor(), &anchor);
         assert_eq!(batch.events.len(), 1);
+        qualify_history_route(&store, &record.source_id, &batch).await;
         server.verify().await;
         server.reset().await;
         let conflict_dir = Directory::new();
