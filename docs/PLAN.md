@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+F04.01 independent [scoped SMA example migration](superpowers/specs/2026-11-27-apexes-scoped-indicators-design.md) (issue #251): provide an opt-in variant and compare interleaved decisions with separate legacy instances, without changing deployed V1 or default scripts. Two real-interpreter integration regressions added; pinned Rust formatting and diff checks pass, hosted CI pending. Further migrations and production qualification remain open.
+
 F03.02 independent [offline queue calibration coverage checks](superpowers/specs/2026-11-27-apexes-queue-calibration-design.md) (issue #247): refuse unobserved deeper admission liquidity and maker labels larger than eligible tape volume; preserve price improvement, exact boundary prices, deterministic fitting and holdout isolation. Three added Rust regression functions and an adjusted holdout fixture qualify the intended cases after CI passes. Pinned Rust formatting and diff checks pass; genuine maker labels and source completeness remain unqualified. No runtime matching or recovery changes.
 
 F03.03 independent [retained public-depth acquisition workflow](superpowers/specs/2026-11-30-apexes-capture-acquisition-workflow-design.md) (issue #248): compose the existing capture and qualification binaries, preserve original journal and no-order replay with exact local digest selection, refuse partial or mismatched acquisition. Four Python regression tests including 15 failure cases pass; hosted CI, genuine isolated ClickHouse capture and independently selected production coverage remain separate gates. No F04.05 changes.
