@@ -342,8 +342,128 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
         .unwrap();
     assert_eq!(stored_fill, receipt.fill_sequence);
 
+    // Reopen the acknowledged boundary under each inherited isolation
+    // default, keeping the independently selected receipt unchanged.
+    for (option, expected) in [
+        ("repeatable%20read", "repeatable read"),
+        ("serializable", "serializable"),
+    ] {
+        let url = format!(
+            "{}&options[default_transaction_isolation]={option}",
+            fixture.url
+        );
+        let isolation_pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let actual: String = sqlx::query_scalar("SHOW default_transaction_isolation")
+            .fetch_one(&isolation_pool)
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+        isolation_pool.close().await;
+        let mut inspector = OrderStore::new(&url).await.unwrap();
+        inspector.bind_spot_inventory(OWNER).await.unwrap();
+        inspector.verify_coherent_boundary(&receipt).await.unwrap();
+        let refused = commit_journal_mutation_during_head_wait(
+            &pool,
+            inspector.verify_coherent_boundary(&receipt),
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(apexes_oms::CheckpointStoreError::JournalChanged)
+            ),
+            "boundary verifier accepted stale journal: {refused:?}"
+        );
+        inspector.verify_coherent_boundary(&receipt).await.unwrap();
+        let refused = commit_journal_mutation_during_head_wait(
+            &pool,
+            inspector.inspect_coherent_recovery(selection.receipt(), &receipt, OWNER_SHA256, &url),
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(apexes_oms::CheckpointStoreError::JournalChanged)
+            ),
+            "detached recovery inspector accepted stale journal"
+        );
+        let snapshot = inspector
+            .inspect_coherent_recovery(selection.receipt(), &receipt, OWNER_SHA256, &url)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.orders.len() as i64, receipt.order_count);
+        assert_eq!(snapshot.fills.len() as i64, receipt.fill_count);
+        assert_eq!(fixture.claim_count().await, 1);
+        drop(inspector);
+    }
     let mut store = fixture.store().await;
     store.verify_coherent_boundary(&receipt).await.unwrap();
+    for statement in [
+        "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_head IN ACCESS EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE orders IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE fills IN ROW EXCLUSIVE MODE NOWAIT",
+    ] {
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query(statement).execute(&mut *blocker).await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                store.verify_coherent_boundary(&receipt)
+            )
+            .await
+            .expect("boundary verification must refuse within the database bound")
+            .is_err(),
+            "boundary verification accepted {statement}"
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                store.inspect_coherent_recovery(
+                    selection.receipt(),
+                    &receipt,
+                    OWNER_SHA256,
+                    &fixture.url
+                )
+            )
+            .await
+            .expect("detached inspection must refuse within the database bound")
+            .is_err(),
+            "detached inspection accepted {statement}"
+        );
+        blocker.rollback().await.unwrap();
+        store.verify_coherent_boundary(&receipt).await.unwrap();
+        let snapshot = store
+            .inspect_coherent_recovery(selection.receipt(), &receipt, OWNER_SHA256, &fixture.url)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.orders.len() as i64, receipt.order_count);
+        assert_eq!(snapshot.fills.len() as i64, receipt.fill_count);
+    }
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT singleton FROM strategy_checkpoint_startup_claim FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            store.inspect_coherent_recovery(
+                selection.receipt(),
+                &receipt,
+                OWNER_SHA256,
+                &fixture.url
+            )
+        )
+        .await
+        .expect("locked claim must refuse within the database bound")
+        .is_err()
+    );
+    blocker.rollback().await.unwrap();
+    store
+        .inspect_coherent_recovery(selection.receipt(), &receipt, OWNER_SHA256, &fixture.url)
+        .await
+        .unwrap();
     let bytes = store
         .load_strategy_checkpoint(Some(&receipt.checkpoint))
         .await
@@ -2072,9 +2192,9 @@ async fn atomic_batch_transport_faults_resolve_without_retry() {
 #[ignore = "requires isolated PostgreSQL"]
 async fn atomic_batch_publication_refuses_competing_batch_writers() {
     for lock in [
-        "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
-        "LOCK TABLE strategy_checkpoint_batch IN SHARE ROW EXCLUSIVE MODE NOWAIT",
-        "LOCK TABLE strategy_checkpoint_batch_members IN SHARE ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_boundary IN SHARE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch IN SHARE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch_members IN SHARE MODE NOWAIT",
     ] {
         exercise_periodic_candidates(None, Some(lock), false, true).await;
     }
@@ -2090,9 +2210,9 @@ async fn atomic_final_stop_cancellation_during_database_wait() {
 #[ignore = "requires isolated PostgreSQL"]
 async fn ordinary_terminal_publication_refuses_competing_checkpoint_writers() {
     for lock in [
-        "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
-        "LOCK TABLE strategy_checkpoint_batch IN ROW EXCLUSIVE MODE NOWAIT",
-        "LOCK TABLE strategy_checkpoint_batch_members IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_boundary IN SHARE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch IN SHARE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch_members IN SHARE MODE NOWAIT",
     ] {
         exercise_periodic_candidates(None, Some(lock), false, false).await;
     }
@@ -2127,7 +2247,18 @@ async fn exercise_periodic_candidates(
         &ordinary_cases[..]
     };
     for &(fail_commit, collision, terminal_only, atomic, disconnect) in cases {
-        let fixture = Fixture::new().await;
+        let mut fixture = Fixture::new().await;
+        // The before/after transport cases also qualify post-commit reads
+        // against transaction-wide snapshot defaults.
+        match transport {
+            Some(super::commit_transport::Fault::Before) => fixture
+                .url
+                .push_str("&options[default_transaction_isolation]=repeatable%20read"),
+            Some(super::commit_transport::Fault::After) => fixture
+                .url
+                .push_str("&options[default_transaction_isolation]=serializable"),
+            _ => {}
+        }
         let relay = if let Some(fault) = transport {
             Some(super::commit_transport::Relay::start(&fixture.url, fault).await)
         } else {
@@ -3081,6 +3212,33 @@ async fn exercise_periodic_candidates(
                     .await;
                 exercise_cancelled_head_wait(&pool, &mut store, earlier, *last, &intent, state)
                     .await;
+                let refused = commit_journal_mutation_during_head_wait(
+                    &pool,
+                    apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                        &mut store,
+                        earlier,
+                        *last,
+                        &intent.batch_sha256,
+                        &intent.terminal,
+                    ),
+                )
+                .await;
+                assert!(
+                    refused.is_err(),
+                    "outcome inspection accepted stale journal: {refused:?}"
+                );
+                assert_eq!(
+                    apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                        &mut store,
+                        earlier,
+                        *last,
+                        &intent.batch_sha256,
+                        &intent.terminal
+                    )
+                    .await
+                    .unwrap(),
+                    state
+                );
             }
             // A conflict is neither a confirmed commit nor a confirmed
             // unchanged predecessor. In particular, a partial batch
@@ -3189,6 +3347,61 @@ async fn exercise_claim_head_wait_cycle(
     );
 }
 
+// Commit a journal mutation only after observing the real checkpoint head
+// wait. Restore the original journal exactly after the operation returns.
+async fn commit_journal_mutation_during_head_wait<T>(
+    pool: &sqlx::PgPool,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT singleton FROM strategy_checkpoint_head FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let mut observer = pool.acquire().await.unwrap();
+    let mutate = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&mut *observer)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let changed = sqlx::query("UPDATE orders SET updated_at=updated_at+interval '1 second'")
+            .execute(&mut *blocker)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert!(changed > 0);
+        blocker.commit().await.unwrap();
+        changed
+    };
+    let (result, changed) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(operation, mutate)
+    })
+    .await
+    .expect("actual head wait and journal commit must be observed");
+    assert_eq!(
+        sqlx::query("UPDATE orders SET updated_at=updated_at-interval '1 second'")
+            .execute(pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        changed
+    );
+    result
+}
+
 async fn observe_claim_head_cycle<T>(
     pool: &sqlx::PgPool,
     operation: impl std::future::Future<Output = T>,
@@ -3203,40 +3416,49 @@ async fn observe_claim_head_cycle<T>(
         .await
         .unwrap();
     let mut observer = pool.acquire().await.unwrap();
-    let contend =
-        async {
-            let inspector_pid = loop {
-                let pid: Option<i32> = sqlx::query_scalar(
-                    "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+    let contend = async {
+        let inspector_pid = loop {
+            let pid: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(blocker_pid)
+            .fetch_optional(&mut *observer)
+            .await
+            .unwrap();
+            if let Some(pid) = pid {
+                break pid;
+            }
+            tokio::task::yield_now().await;
+        };
+        // Inspect relation locks while the actual head wait is active.
+        // No batch-table access (even an MVCC read) may precede the head.
+        let premature: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid=$1 AND granted AND relation IN ('strategy_checkpoint_batch'::regclass, 'strategy_checkpoint_batch_members'::regclass))",
+            ).bind(inspector_pid).fetch_one(&mut *observer).await.unwrap();
+        assert!(!premature, "batch tables were touched before the head lock");
+        let reverse_wait =
+            sqlx::query("SELECT singleton FROM strategy_checkpoint_startup_claim FOR UPDATE")
+                .execute(&mut *blocker);
+        let observe_cycle = async {
+            loop {
+                let cycle: bool = sqlx::query_scalar(
+                    "SELECT $1 = ANY(pg_blocking_pids($2)) AND $2 = ANY(pg_blocking_pids($1))",
                 )
                 .bind(blocker_pid)
-                .fetch_optional(&mut *observer)
+                .bind(inspector_pid)
+                .fetch_one(&mut *observer)
                 .await
                 .unwrap();
-                if let Some(pid) = pid {
-                    break pid;
+                if cycle {
+                    break;
                 }
                 tokio::task::yield_now().await;
-            };
-            let reverse_wait =
-                sqlx::query("SELECT singleton FROM strategy_checkpoint_startup_claim FOR UPDATE")
-                    .execute(&mut *blocker);
-            let observe_cycle =
-                async {
-                    loop {
-                        let cycle: bool = sqlx::query_scalar(
-                    "SELECT $1 = ANY(pg_blocking_pids($2)) AND $2 = ANY(pg_blocking_pids($1))",
-                ).bind(blocker_pid).bind(inspector_pid).fetch_one(&mut *observer).await.unwrap();
-                        if cycle {
-                            break;
-                        }
-                        tokio::task::yield_now().await;
-                    }
-                };
-            let (claimed, ()) = tokio::join!(reverse_wait, observe_cycle);
-            claimed.unwrap();
-            blocker.rollback().await.unwrap();
+            }
         };
+        let (claimed, ()) = tokio::join!(reverse_wait, observe_cycle);
+        claimed.unwrap();
+        blocker.rollback().await.unwrap();
+    };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(operation, contend)
     })
@@ -3514,22 +3736,30 @@ async fn no_completed_market_observation_does_not_publish_a_checkpoint() {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn periodic_extension_requires_fresh_locked_execution() {
-    exercise_periodic_extension(None).await;
+    exercise_periodic_extension(None, None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn atomic_writer_refuses_observed_claim_head_cycle() {
-    exercise_periodic_extension(Some(false)).await;
+    exercise_periodic_extension(Some(false), None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn atomic_writer_cancellation_consumes_claim_and_preserves_head() {
-    exercise_periodic_extension(Some(true)).await;
+    exercise_periodic_extension(Some(true), None).await;
 }
 
-async fn exercise_periodic_extension(publication_cancel: Option<bool>) {
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn atomic_writer_refuses_journal_committed_during_head_wait() {
+    for isolation in ["repeatable%20read", "serializable"] {
+        exercise_periodic_extension(None, Some(isolation)).await;
+    }
+}
+
+async fn exercise_periodic_extension(publication_cancel: Option<bool>, snapshot: Option<&str>) {
     use apexes_backtest::{
         PortfolioLedger,
         observation_receipt::{CapturedObservations, FillObservationPrefix},
@@ -3539,7 +3769,12 @@ async fn exercise_periodic_extension(publication_cancel: Option<bool>) {
         },
     };
     use apexes_live_trading::periodic_extension::qualify_periodic_extension;
-    let fixture = Fixture::new().await;
+    let mut fixture = Fixture::new().await;
+    if let Some(isolation) = snapshot {
+        fixture.url.push_str(&format!(
+            "&options[default_transaction_isolation]={isolation}"
+        ));
+    }
     let selection = fixture.seed().await;
     let gateway = Arc::new(MockExecutionGateway::new());
     let registry = registry_with(
@@ -3631,6 +3866,52 @@ async fn exercise_periodic_extension(publication_cancel: Option<bool>) {
         .inspect_periodic_candidate_prefix(selection.receipt(), first, scope, 0, &first_envelope)
         .await
         .unwrap();
+    let prefix_pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    create_empty_ems_tables(&prefix_pool).await;
+    for statement in [
+        "LOCK TABLE parent_orders IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE parent_order_children IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch_members IN ROW EXCLUSIVE MODE NOWAIT",
+        "SELECT singleton FROM strategy_checkpoint_head FOR UPDATE",
+        "SELECT singleton FROM strategy_checkpoint_startup_claim FOR UPDATE",
+    ] {
+        let mut blocker = prefix_pool.begin().await.unwrap();
+        sqlx::query(statement).execute(&mut *blocker).await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                manager.inspect_periodic_candidate_prefix(
+                    selection.receipt(),
+                    first,
+                    scope,
+                    0,
+                    &first_envelope
+                )
+            )
+            .await
+            .expect("prefix inspection must refuse within the database bound")
+            .is_err(),
+            "prefix inspection accepted {statement}"
+        );
+        blocker.rollback().await.unwrap();
+        assert_eq!(
+            manager
+                .inspect_periodic_candidate_prefix(
+                    selection.receipt(),
+                    first,
+                    scope,
+                    0,
+                    &first_envelope
+                )
+                .await
+                .unwrap(),
+            empty
+        );
+        assert!(!health.is_engaged());
+    }
+    prefix_pool.close().await;
     let earlier = make_candidate(1, empty.clone(), &ledger, vec![]);
     let earlier_digest = earlier.commitment_sha256().unwrap();
     let earlier_selected = PeriodicCandidateSelection {
@@ -3980,11 +4261,14 @@ async fn exercise_periodic_extension(publication_cancel: Option<bool>) {
             }
         })
         .collect::<Vec<_>>();
-    if let Some(cancel) = publication_cancel {
+    if publication_cancel.is_some() || snapshot.is_some() {
         let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
         let publication =
             manager.publish_periodic_batch(selection.receipt(), &members, proposal.sha256());
-        if cancel {
+        if snapshot.is_some() {
+            let result = commit_journal_mutation_during_head_wait(&pool, publication).await;
+            assert_eq!(result, Err(apexes_oms::BatchPublicationError::RolledBack));
+        } else if publication_cancel == Some(true) {
             cancel_observed_head_wait(&pool, publication).await;
         } else {
             let result = observe_claim_head_cycle(&pool, publication).await;
@@ -14006,10 +14290,226 @@ async fn read_only_collection_refuses_owner_mismatch_open_orders_and_incomplete_
     fixture.cleanup().await;
 }
 
+// Match the EMS relation names and actual parent schema; only the child
+// existence predicate is used by these tests (no EMS scheduler is started).
+async fn create_empty_ems_tables(pool: &sqlx::PgPool) {
+    sqlx::query(apexes_ems::postgres::PARENT_ORDERS_TABLE_DDL)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE parent_order_children (parent_order_id UUID NOT NULL REFERENCES parent_orders(id), child_order_id UUID NOT NULL, sequence_number INT NOT NULL, created_at TIMESTAMPTZ NOT NULL, PRIMARY KEY(parent_order_id, child_order_id))").execute(pool).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn opening_admission_rechecks_history_committed_during_owner_wait() {
+    for (option, expected) in [
+        ("repeatable%20read", "repeatable read"),
+        ("serializable", "serializable"),
+    ] {
+        for claim in [false, true] {
+            let mut fixture = Fixture::new().await;
+            fixture
+                .url
+                .push_str(&format!("&options[default_transaction_isolation]={option}"));
+            let selection = fixture.seed().await;
+            let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+            let isolation: String = sqlx::query_scalar("SHOW default_transaction_isolation")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(isolation, expected);
+            create_empty_ems_tables(&pool).await;
+            if claim {
+                let reg = registry();
+                let (mut manager, config, health) = fixture.manager(&reg).await;
+                let result = commit_history_during_owner_wait(
+                    &pool,
+                    manager.claim_strategy_startup(
+                        selection.receipt(),
+                        OWNER_SHA256,
+                        &config.ems_postgres_url,
+                    ),
+                )
+                .await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(apexes_oms::CheckpointStoreError::ExecutionHistory)
+                    ),
+                    "startup claim used stale history: {result:?}"
+                );
+                assert!(health.is_engaged());
+                drop(manager);
+            } else {
+                let mut store = fixture.store().await;
+                let result = commit_history_during_owner_wait(
+                    &pool,
+                    store.inspect_opening_checkpoint(
+                        selection.receipt(),
+                        OWNER_SHA256,
+                        &fixture.url,
+                    ),
+                )
+                .await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(apexes_oms::CheckpointStoreError::ExecutionHistory)
+                    ),
+                    "opening inspection used stale history: {result:?}"
+                );
+                drop(store);
+            }
+            assert_eq!(fixture.claim_count().await, 0);
+            assert_old_head(&fixture, &selection).await;
+            pool.close().await;
+            fixture.cleanup().await;
+        }
+    }
+}
+
+async fn commit_history_during_owner_wait<T>(
+    pool: &sqlx::PgPool,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    commit_ems_history_during_wait(
+        pool,
+        "SELECT singleton FROM spot_inventory_owner FOR UPDATE",
+        operation,
+    )
+    .await
+}
+
+async fn commit_ems_history_during_wait<T>(
+    pool: &sqlx::PgPool,
+    lock: &'static str,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query(lock).execute(&mut *blocker).await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let mut observer = pool.acquire().await.unwrap();
+    let commit_history = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&mut *observer)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        sqlx::query("INSERT INTO parent_orders (id,symbol,venue,side,total_quantity,filled_quantity,algo_spec,routing,status,created_at,updated_at) VALUES ($1,'BTCUSDT','Binance','Buy',1,0,'{}','{}','Cancelled',now(),now())").bind(uuid::Uuid::new_v4()).execute(&mut *blocker).await.unwrap();
+        blocker.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(operation, commit_history)
+    })
+    .await
+    .expect("actual database wait and committed history must be observed");
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn ordinary_terminal_and_periodic_prefix_refuse_ems_history_committed_during_head_wait() {
+    for isolation in ["repeatable%20read", "serializable"] {
+        let mut fixture = Fixture::new().await;
+        fixture.url.push_str(&format!(
+            "&options[default_transaction_isolation]={isolation}"
+        ));
+        let selection = fixture.seed().await;
+        let reg = registry();
+        let (mut manager, config, health) = fixture.manager(&reg).await;
+        manager
+            .claim_strategy_startup(selection.receipt(), OWNER_SHA256, &config.ems_postgres_url)
+            .await
+            .unwrap();
+        health.startup_ready();
+        let scope = uuid::Uuid::new_v4();
+        let next = StateCursor {
+            ordinal: cursor().ordinal + 1,
+            observed_at: cursor().observed_at + chrono::TimeDelta::seconds(1),
+        };
+        let envelope = capture(&Probe::new(43), identity(), next).unwrap();
+        let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        create_empty_ems_tables(&pool).await;
+        let before = manager
+            .inspect_periodic_candidate_prefix(selection.receipt(), next, scope, 0, &envelope)
+            .await
+            .unwrap();
+        let lock = "SELECT singleton FROM strategy_checkpoint_head FOR UPDATE";
+        let refused = commit_ems_history_during_wait(
+            &pool,
+            lock,
+            manager.inspect_periodic_candidate_prefix(
+                selection.receipt(),
+                next,
+                scope,
+                0,
+                &envelope,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(apexes_oms::CheckpointStoreError::Boundary)),
+            "periodic prefix accepted stale EMS history: {refused:?}"
+        );
+        assert!(!health.is_engaged());
+        assert_eq!(
+            sqlx::query("DELETE FROM parent_orders")
+                .execute(&pool)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert_eq!(
+            manager
+                .inspect_periodic_candidate_prefix(selection.receipt(), next, scope, 0, &envelope)
+                .await
+                .unwrap(),
+            before
+        );
+        let refused = commit_ems_history_during_wait(
+            &pool,
+            lock,
+            manager.publish_coherent_strategy_checkpoint(
+                selection.receipt(),
+                next,
+                scope,
+                0,
+                &envelope,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(apexes_oms::CheckpointStoreError::Boundary)),
+            "ordinary terminal accepted stale EMS history: {refused:?}"
+        );
+        assert!(health.is_engaged());
+        drop(manager);
+        assert_old_head(&fixture, &selection).await;
+        assert_eq!(fixture.claim_count().await, 1);
+        pool.close().await;
+        fixture.cleanup().await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn opening_admission_refuses_unavailable_empty_evidence() {
     for statement in [
+        "LOCK TABLE parent_orders IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE parent_order_children IN ROW EXCLUSIVE MODE NOWAIT",
         "LOCK TABLE orders IN ROW EXCLUSIVE MODE NOWAIT",
         "LOCK TABLE fills IN ROW EXCLUSIVE MODE NOWAIT",
         "LOCK TABLE spot_parent_allocations IN ROW EXCLUSIVE MODE NOWAIT",
@@ -14021,6 +14521,7 @@ async fn opening_admission_refuses_unavailable_empty_evidence() {
         let fixture = Fixture::new().await;
         let selection = fixture.seed().await;
         let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        create_empty_ems_tables(&pool).await;
         let mut store = fixture.store().await;
         let mut blocker = pool.begin().await.unwrap();
         sqlx::query(statement).execute(&mut *blocker).await.unwrap();

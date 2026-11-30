@@ -93,40 +93,7 @@ async fn lock_journal(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     sqlx::query("SET LOCAL statement_timeout = '5s'")
         .execute(&mut **tx)
         .await?;
-    sqlx::query("LOCK TABLE orders, fills, spot_parent_allocations IN SHARE MODE NOWAIT")
-        .execute(&mut **tx)
-        .await?;
-    for (exists, lock, rows) in [
-        (
-            "SELECT to_regclass('parent_orders') IS NOT NULL",
-            "LOCK TABLE parent_orders IN SHARE MODE NOWAIT",
-            "SELECT EXISTS(SELECT 1 FROM parent_orders)",
-        ),
-        (
-            "SELECT to_regclass('parent_order_children') IS NOT NULL",
-            "LOCK TABLE parent_order_children IN SHARE MODE NOWAIT",
-            "SELECT EXISTS(SELECT 1 FROM parent_order_children)",
-        ),
-    ] {
-        if sqlx::query_scalar::<_, bool>(exists)
-            .fetch_one(&mut **tx)
-            .await?
-        {
-            sqlx::query(lock).execute(&mut **tx).await?;
-            if sqlx::query_scalar::<_, bool>(rows)
-                .fetch_one(&mut **tx)
-                .await?
-            {
-                return Err(CheckpointStoreError::Boundary);
-            }
-        }
-    }
-    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM spot_parent_allocations)")
-        .fetch_one(&mut **tx)
-        .await?
-    {
-        return Err(CheckpointStoreError::Boundary);
-    }
+    super::lock_execution_journal(tx, CheckpointStoreError::Boundary).await?;
     sqlx::query("SET LOCAL TIME ZONE 'UTC'")
         .execute(&mut **tx)
         .await?;
@@ -589,7 +556,7 @@ async fn stage_locked_batch(
     sqlx::query("SET LOCAL statement_timeout = '5s'")
         .execute(&mut **tx)
         .await?;
-    require_absent(tx).await?;
+    // Absence is qualified only after obtaining the ordered writer locks.
     let claim: Option<(String,String)> = sqlx::query_as(
                 "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE NOWAIT",
             ).fetch_optional(&mut **tx).await?;
@@ -690,7 +657,7 @@ impl OrderStore {
         let next = verify_checkpoint(envelope, &previous.identity, cursor)?;
         validate_transition(Some(previous), &next)?;
         let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = async {
             sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
             sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
@@ -731,7 +698,7 @@ impl OrderStore {
     ) -> Result<()> {
         let member_json = validate_staging_batch(previous, members, batch_sha256)?;
         let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = stage_locked_batch(
             &mut tx,
             owner,
@@ -757,7 +724,10 @@ impl OrderStore {
         let json =
             validate_staging_batch(previous, members, batch_sha256).map_err(|_| E::NotAttempted)?;
         let (owner, connection) = self.checkpoint_connection().map_err(|_| E::NotAttempted)?;
-        let mut tx = connection.begin().await.map_err(|_| E::NotAttempted)?;
+        let mut tx = connection
+            .begin_with(CHECKPOINT_TRANSACTION)
+            .await
+            .map_err(|_| E::NotAttempted)?;
         match stage_locked_batch(
             &mut tx,
             owner,
@@ -817,7 +787,7 @@ impl OrderStore {
         if hash_bytes(owner.as_bytes()) != final_member.execution.owner_sha256 {
             return Err(CheckpointStoreError::Owner);
         }
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = async {
             sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
             sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
@@ -869,17 +839,21 @@ impl OrderStore {
         let next = verify_checkpoint(envelope, &previous.identity, cursor)?;
         validate_transition(Some(previous), &next)?;
         let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = async {
-            require_absent(&mut tx).await?;
+            sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
+            sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
             let claim: Option<(String,String)> = sqlx::query_as(
                 "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE NOWAIT",
             ).fetch_optional(&mut *tx).await?;
             let expected=serde_json::to_string(previous).map_err(|_|CheckpointStoreError::Corrupt)?;
             if claim != Some((owner.to_owned(),expected)) {return Err(CheckpointStoreError::Boundary);}
+            sqlx::query("LOCK TABLE strategy_checkpoint_boundary IN SHARE MODE NOWAIT").execute(&mut *tx).await?;
             select_head(&mut tx,owner,Some(previous)).await?;
             let row=witness(&mut tx,prefix,next).await?;
             let rows = periodic_rows(&mut tx, &row).await?;
+            sqlx::query("LOCK TABLE strategy_checkpoint_batch, strategy_checkpoint_batch_members IN SHARE MODE NOWAIT").execute(&mut *tx).await?;
+            require_absent(&mut tx).await?;
             let result = apexes_strategy::PeriodicExecutionPrefix {
                 owner_sha256: format!("{:x}", Sha256::digest(owner.as_bytes())),
                 rows,
@@ -901,8 +875,18 @@ impl OrderStore {
         expected: &CoherentCheckpointReceipt,
     ) -> Result<()> {
         let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin().await?;
-        let result = verify_boundary(&mut tx, owner, expected).await.map(|_| ());
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
+        let result = async {
+            sqlx::query("SET LOCAL lock_timeout = '250ms'")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SET LOCAL statement_timeout = '5s'")
+                .execute(&mut *tx)
+                .await?;
+            lock_terminal_boundary(&mut tx).await?;
+            verify_boundary(&mut tx, owner, expected).await.map(|_| ())
+        }
+        .await;
         finish(tx, result).await
     }
 
@@ -922,20 +906,23 @@ impl OrderStore {
         if format!("{:x}", Sha256::digest(owner.as_bytes())) != owner_sha256 {
             return Err(CheckpointStoreError::Owner);
         }
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = async {
             if !(0..=2048).contains(&expected.order_count)
                 || !(0..=8192).contains(&expected.fill_count) {
                 return Err(CheckpointStoreError::Boundary);
             }
             validate_transition(Some(previous), &expected.checkpoint)?;
+            sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
+            sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
             let claim: Option<(String, String)> = sqlx::query_as(
-                "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR SHARE",
+                "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR SHARE NOWAIT",
             ).fetch_optional(&mut *tx).await?;
             let encoded = serde_json::to_string(previous).map_err(|_| CheckpointStoreError::Corrupt)?;
             if claim != Some((owner.to_owned(),encoded)) {
                 return Err(CheckpointStoreError::Conflict);
             }
+            lock_terminal_boundary(&mut tx).await?;
             let (envelope, capture) = verify_boundary(&mut tx, owner, expected).await?;
             let inconsistent: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM orders o WHERE

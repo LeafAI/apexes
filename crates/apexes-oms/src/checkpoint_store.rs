@@ -60,6 +60,10 @@ impl From<sqlx::Error> for CheckpointStoreError {
 
 type Result<T> = std::result::Result<T, CheckpointStoreError>;
 
+// Lock-based qualification must observe commits made before each evidence
+// read, not an inherited transaction-wide snapshot taken before a wait.
+const CHECKPOINT_TRANSACTION: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+
 #[derive(sqlx::FromRow)]
 struct StoredHead {
     owner: String,
@@ -165,6 +169,18 @@ async fn write_head(
         .execute(&mut **tx)
         .await?;
     let head = read_head(tx, owner).await?;
+    write_locked_head(tx, owner, previous, next, receipt, envelope, head).await
+}
+
+async fn write_locked_head(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &str,
+    previous: Option<&CheckpointReceipt>,
+    next: &CheckpointReceipt,
+    receipt: &str,
+    envelope: &[u8],
+    head: Option<StoredHead>,
+) -> Result<()> {
     if let Some(head) = &head {
         let current = head.verified(owner)?;
         if &current == next && head.envelope == envelope {
@@ -207,22 +223,16 @@ async fn require_unclaimed(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     Ok(())
 }
 
-async fn require_empty_execution_history(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+// Shared by opening qualification and coherent journal witnesses. Keep
+// optional EMS relation checks and lock order identical across both paths.
+async fn lock_execution_journal(
+    tx: &mut Transaction<'_, Postgres>,
+    unsupported: CheckpointStoreError,
+) -> Result<()> {
     sqlx::query("LOCK TABLE orders, fills, spot_parent_allocations IN SHARE MODE NOWAIT")
         .execute(&mut **tx)
         .await?;
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM orders) OR EXISTS(SELECT 1 FROM fills)
-         OR EXISTS(SELECT 1 FROM spot_parent_allocations)",
-    )
-    .fetch_one(&mut **tx)
-    .await?;
-    if exists {
-        return Err(CheckpointStoreError::ExecutionHistory);
-    }
-    // EMS tables are installed lazily. Absence in the bound schema is
-    // valid; any parent or child history requires a later recovery protocol.
-    for (exists_sql, lock_sql, rows_sql) in [
+    for (exists, lock, rows) in [
         (
             "SELECT to_regclass('parent_orders') IS NOT NULL",
             "LOCK TABLE parent_orders IN SHARE MODE NOWAIT",
@@ -234,18 +244,36 @@ async fn require_empty_execution_history(tx: &mut Transaction<'_, Postgres>) -> 
             "SELECT EXISTS(SELECT 1 FROM parent_order_children)",
         ),
     ] {
-        if sqlx::query_scalar::<_, bool>(exists_sql)
+        if sqlx::query_scalar::<_, bool>(exists)
             .fetch_one(&mut **tx)
             .await?
         {
-            sqlx::query(lock_sql).execute(&mut **tx).await?;
-            if sqlx::query_scalar::<_, bool>(rows_sql)
+            sqlx::query(lock).execute(&mut **tx).await?;
+            if sqlx::query_scalar::<_, bool>(rows)
                 .fetch_one(&mut **tx)
                 .await?
             {
-                return Err(CheckpointStoreError::ExecutionHistory);
+                return Err(unsupported);
             }
         }
+    }
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM spot_parent_allocations)")
+        .fetch_one(&mut **tx)
+        .await?
+    {
+        return Err(unsupported);
+    }
+    Ok(())
+}
+
+async fn require_empty_execution_history(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    lock_execution_journal(tx, CheckpointStoreError::ExecutionHistory).await?;
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM orders) OR EXISTS(SELECT 1 FROM fills)")
+            .fetch_one(&mut **tx)
+            .await?;
+    if exists {
+        return Err(CheckpointStoreError::ExecutionHistory);
     }
     Ok(())
 }
@@ -264,6 +292,15 @@ async fn lock_opening_admission(tx: &mut Transaction<'_, Postgres>) -> Result<()
         .execute(&mut **tx)
         .await?;
     coherent_checkpoint::lock_terminal_boundary(tx).await
+}
+
+// Legacy admission and plain CAS may see an empty head, so a row lock
+// alone cannot establish the absence of a concurrent head writer.
+async fn lock_head_table(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    sqlx::query("LOCK TABLE strategy_checkpoint_head IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 async fn qualify_opening(
@@ -358,9 +395,23 @@ impl OrderStore {
         expected: Option<&CheckpointReceipt>,
     ) -> Result<Option<Vec<u8>>> {
         let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin().await?;
-        let selected = select_head(&mut tx, owner, expected).await;
-        finish(tx, selected).await
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
+        let selected = async {
+            sqlx::query("SET LOCAL lock_timeout = '250ms'")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SET LOCAL statement_timeout = '5s'")
+                .execute(&mut *tx)
+                .await?;
+            // Protect the empty-head predicate as well as the selected row.
+            sqlx::query("LOCK TABLE strategy_checkpoint_head IN SHARE MODE NOWAIT")
+                .execute(&mut *tx)
+                .await?;
+            select_head(&mut tx, owner, expected).await
+        }
+        .await;
+        tx.rollback().await?;
+        selected
     }
 
     /// Startup must not silently ignore a durable head or a previous claim.
@@ -370,11 +421,14 @@ impl OrderStore {
             return Ok(());
         }
         let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = async {
+            lock_opening_admission(&mut tx).await?;
+            lock_head_table(&mut tx).await?;
             require_unclaimed(&mut tx).await?;
-            coherent_checkpoint::require_absent(&mut tx).await?;
             select_head(&mut tx, owner, None).await?;
+            coherent_checkpoint::lock_batch(&mut tx).await?;
+            coherent_checkpoint::require_absent(&mut tx).await?;
             Ok(())
         }
         .await;
@@ -397,7 +451,7 @@ impl OrderStore {
         if format!("{:x}", Sha256::digest(owner.as_bytes())) != owner_sha256 {
             return Err(CheckpointStoreError::Owner);
         }
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = async {
             qualify_opening(&mut tx, owner, expected).await?;
             Ok(())
@@ -424,7 +478,7 @@ impl OrderStore {
         if format!("{:x}", Sha256::digest(owner.as_bytes())) != owner_sha256 {
             return Err(CheckpointStoreError::Owner);
         }
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = claim_head(&mut tx, owner, expected).await;
         finish(tx, result).await
     }
@@ -445,12 +499,19 @@ impl OrderStore {
         validate_transition(previous, &next)?;
         let receipt = serde_json::to_string(&next).map_err(|_| CheckpointStoreError::Corrupt)?;
         let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let written = async {
             // A plain publication must never detach a coherent execution
             // receipt from its state. No downgrade/replacement API yet.
+            lock_opening_admission(&mut tx).await?;
+            lock_head_table(&mut tx).await?;
+            let head = read_head(&mut tx, owner).await?;
+            coherent_checkpoint::lock_batch(&mut tx).await?;
             coherent_checkpoint::require_absent(&mut tx).await?;
-            write_head(&mut tx, owner, previous, &next, &receipt, envelope).await
+            sqlx::query("SET LOCAL synchronous_commit = on")
+                .execute(&mut *tx)
+                .await?;
+            write_locked_head(&mut tx, owner, previous, &next, &receipt, envelope, head).await
         }
         .await;
         finish(tx, written).await?;
