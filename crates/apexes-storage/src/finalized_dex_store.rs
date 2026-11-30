@@ -65,14 +65,21 @@ pub struct FinalizedDexStore {
 
 impl FinalizedDexStore {
     pub async fn new(url: &str) -> Result<Self, StorageError> {
+        let store = Self::open_existing(url);
+        store.client.query(DDL).execute().await?;
+        Ok(store)
+    }
+
+    /// Open a pre-existing archive without issuing DDL. Callers requiring
+    /// read-only access must also use read-only ClickHouse credentials.
+    pub fn open_existing(url: &str) -> Self {
         let client = Client::default()
             .with_url(url)
             .with_setting("async_insert", "0")
             .with_setting("max_execution_time", "30")
             .with_setting("max_result_bytes", "33554432")
             .with_setting("result_overflow_mode", "throw");
-        client.query(DDL).execute().await?;
-        Ok(Self { client })
+        Self { client }
     }
 
     /// Return the sole logical record, rejecting conflicting payloads.

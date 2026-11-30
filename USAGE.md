@@ -160,3 +160,7 @@ The read-only trade-task probe subscribes to LTCUSDC, LINKUSDC and BCHUSDC, requ
 ### Finalized DEX capture (opt-in)
 
 Run the separate bounded Ethereum DEX capture companion with `cargo run --locked -p apexes-market-data-gateway --bin apexes-dex-capture -- --config /absolute/path/to/capture.json`. Set `APEXES_DEX_RPC_URL` and `APEXES_DEX_CLICKHOUSE_URL` in the environment. See the [configuration and restart contract](docs/superpowers/specs/2026-12-01-apexes-dex-capture-design.md). This does not alter Binance `/market`, and does not provide a DEX WebSocket feed. Reconcile ambiguous storage failures before restarting.
+
+### Finalized DEX historical gateway route (opt-in)
+
+Set `APEXES_DEX_CLICKHOUSE_URL`, `APEXES_GATEWAY_TOKEN`, and `APEXES_GATEWAY_AUDIT_LOG` and add `--dex-history-config /absolute/path/to/history.json` to the existing market-data gateway invocation. See the [history route contract](docs/superpowers/specs/2026-12-01-apexes-dex-history-route-design.md). Authenticated `GET /dex/finalized/0` returns the first immutable verified batch; the response includes the source identity, ordinal and configured prefix count. This is historical replay, not a live DEX feed.
