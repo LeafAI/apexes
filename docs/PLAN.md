@@ -699,3 +699,8 @@ Earlier sub-projects (#0–#12 partial and the plans under `docs/superpowers/pla
 ## How work is executed
 
 Each plan is run with subagent-driven development: one implementer subagent per task, then an independent reviewer subagent. The controller verifies claims against the real code before dispatch, and any gap found is fixed immediately rather than deferred. Commits are signed (`git commit -S -s`) and use conventional-commit messages. A per-task ledger is kept under `.superpowers/sdd/` (local working state, not part of the published docs).
+
+
+### F04.02 quiet-market coverage follow-up
+
+With F04.05 independent review and concurrent identity qualification still open, runner-macos proceeds with unassigned, dependency-clear F04.02 (#252). Opt-in quiet-bar aggregation now marks all symbols on a detected connection gap and suppresses intervals overlapping the unknown period through each symbol's first valid post-gap observation. Exact aligned boundaries can resume; raw trades remain intact and no empty bars are synthesized. All 69 market-data unit tests and strict market-data Clippy passed. Next: qualify the observation timing against actual live services and integrate causal timer evidence into storage/engine export. Arbitrary strategy timers remain open.
