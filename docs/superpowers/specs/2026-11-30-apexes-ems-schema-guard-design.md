@@ -437,3 +437,20 @@ strict engine/live Clippy and format/diff checks passed. Programmatic
 callers must independently verify the policy against their own actual
 configuration; this does not bind arbitrary programmatic registrations,
 endpoint/database identity, remote account state or risk-state replay.
+
+## Programmatic launch policy admission
+
+Version-3 restored startup requires an independently computed
+`IndependentLaunchPolicy` digest registered in the runner registry. The
+engine registers its actual launch configuration digest after preflight;
+programmatic callers must compute their own policy evidence, not copy the
+selected receipt value. Missing, ambiguous or mismatching evidence refuses
+before the durable claim. The retained-capture PostgreSQL regression
+qualifies absent and conflicting evidence, latched health, zero claims,
+no callback, exact retained head and successful fresh matching recovery.
+Version-1/2 receipt admission remains unchanged. One retained-capture,
+twelve startup and twelve engine binary test functions passed, along
+with strict engine/live all-target Clippy and fmt/diff checks. This is
+explicit caller-supplied policy evidence, not attestation of arbitrary
+registered risk checkers, runtime policy projection or endpoint/database
+identity; those and independent external qualification remain open.

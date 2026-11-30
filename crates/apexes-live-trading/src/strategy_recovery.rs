@@ -346,6 +346,22 @@ pub(super) fn read_bounded_receipt_file(path: &Path, limit: usize) -> Result<Vec
     Ok(bytes)
 }
 
+/// Explicit caller-supplied evidence of the actual launch policy. Register
+/// only a digest independently computed from the configuration that will
+/// run, never copy it from the selected receipt. This is not an attestation
+/// of arbitrary registered risk checkers or remote endpoints.
+#[derive(Clone)]
+pub struct IndependentLaunchPolicy(String);
+
+impl IndependentLaunchPolicy {
+    pub fn new(sha256: String) -> Result<Self> {
+        if !digest_valid(&sha256) {
+            return Err(StrategyRecoveryError::LaunchPolicyMismatch);
+        }
+        Ok(Self(sha256))
+    }
+}
+
 /// A caller constructs the candidate independently using the original
 /// qualified scoped strategy configuration, before starting the runner.
 /// No mutable state or external side effects may be shared with the active
@@ -364,8 +380,9 @@ impl<S: Strategy> StrategyStartup<S> {
         self,
         manager: &mut OrderManager,
         config: &crate::LiveTradingConfig,
+        registry: &apexes_core::registry::Registry,
     ) -> Result<(S, Option<DateTime<Utc>>)> {
-        let result = self.prepare_inner(manager, config).await;
+        let result = self.prepare_inner(manager, config, registry).await;
         if result.is_err() {
             manager.report_health_fault("live strategy checkpoint restoration refused");
             if let Some(gate) = &config.kill_switch {
@@ -379,6 +396,7 @@ impl<S: Strategy> StrategyStartup<S> {
         self,
         manager: &mut OrderManager,
         config: &crate::LiveTradingConfig,
+        registry: &apexes_core::registry::Registry,
     ) -> Result<(S, Option<DateTime<Utc>>)> {
         match self {
             Self::Legacy(strategy) => {
@@ -401,6 +419,13 @@ impl<S: Strategy> StrategyStartup<S> {
                     return Err(StrategyRecoveryError::StartupScope);
                 }
                 selection.validate()?;
+                if selection.launch_policy_sha256.is_some() {
+                    let evidence = registry
+                        .try_one::<IndependentLaunchPolicy>()
+                        .map_err(|_| StrategyRecoveryError::LaunchPolicyMismatch)?
+                        .ok_or(StrategyRecoveryError::LaunchPolicyMismatch)?;
+                    selection.verify_launch_policy(&evidence.0)?;
+                }
                 let receipt = selection.receipt();
                 if selection.source_sha256().is_some_and(|expected| {
                     active.checkpoint_source_sha256() != Some(expected)

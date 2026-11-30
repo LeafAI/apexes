@@ -65,7 +65,8 @@ pub use startup_recovery::{
     ExchangeSnapshot, RecoveredState, RecoveryError, RecoveryOrders, recover_live_state,
 };
 pub use strategy_recovery::{
-    PreparedSourcePinnedCapture, RecoverySelection, StrategyRecoveryError, StrategyStartup,
+    IndependentLaunchPolicy, PreparedSourcePinnedCapture, RecoverySelection, StrategyRecoveryError,
+    StrategyStartup,
 };
 
 pub use coherent_recovery::{

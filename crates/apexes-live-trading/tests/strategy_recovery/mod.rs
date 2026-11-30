@@ -323,7 +323,60 @@ async fn retained_source_pinned_capture_round_trips_acknowledged_publication() {
     assert_eq!(selection.source_sha256(), Some("d".repeat(64).as_str()));
     selection.verify_launch_policy(&"e".repeat(64)).unwrap();
     assert!(selection.verify_launch_policy(&"a".repeat(64)).is_err());
+    // Both absent and conflicting independently supplied policy evidence
+    // must refuse before claiming the acknowledged checkpoint.
+    for evidence in [None, Some("a".repeat(64))] {
+        let reg = registry();
+        if let Some(digest) = evidence {
+            reg.register::<apexes_live_trading::IndependentLaunchPolicy, ()>(
+                (),
+                apexes_live_trading::IndependentLaunchPolicy::new(digest).unwrap(),
+            )
+            .unwrap();
+        }
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let mut active = Probe::new(999);
+        let mut candidate = Probe::new(0);
+        for instance in [&mut active, &mut candidate] {
+            instance.config_digest = Some(identity().config_sha256);
+            instance.source_digest = Some("d".repeat(64));
+        }
+        let observed = candidate.observed.clone();
+        let result = run_startup(
+            config,
+            &reg,
+            StrategyStartup::Restore {
+                active,
+                candidate,
+                selection: Box::new(selection.clone()),
+            },
+            manager,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ApexesError::InvalidBacktestConfig { reason }) if reason.contains("live recovery policy"))
+        );
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(health.is_engaged());
+        health.startup_ready();
+        assert!(health.blocks_submissions());
+        assert_eq!(fixture.claim_count().await, 0);
+        let mut store = fixture.store().await;
+        assert_eq!(
+            store
+                .load_strategy_checkpoint(Some(&ack))
+                .await
+                .unwrap()
+                .unwrap(),
+            prepared.envelope()
+        );
+    }
     let reg = registry();
+    reg.register::<apexes_live_trading::IndependentLaunchPolicy, ()>(
+        (),
+        apexes_live_trading::IndependentLaunchPolicy::new("e".repeat(64)).unwrap(),
+    )
+    .unwrap();
     let (manager, config, health) = fixture.manager(&reg).await;
     let mut active = Probe::new(999);
     let mut candidate = Probe::new(0);

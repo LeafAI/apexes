@@ -940,6 +940,15 @@ async fn run_live_mode(
         }
     };
 
+    if matches!(&strategy, StrategyStartup::Restore { .. }) {
+        registry.register::<apexes_live_trading::IndependentLaunchPolicy, ()>(
+            (),
+            apexes_live_trading::IndependentLaunchPolicy::new(
+                launch_config.live_recovery_policy_sha256()?,
+            )?,
+        )?;
+    }
+
     // Pre-trade limits are mandatory in live: without a registered checker
     // the runner would apply no risk checking at all.
     registry.register::<Arc<apexes_risk::CompositeRiskChecker>, ()>(
