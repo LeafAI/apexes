@@ -16,4 +16,4 @@ pub mod eth_rpc_provider;
 
 pub use config::EthRpcConfig;
 pub use dex_provider::{DexMarketDataProvider, V3BaseToken, normalize_v3_swap};
-pub use eth_rpc_provider::{EthLog, EthRpcProvider};
+pub use eth_rpc_provider::{BlockBoundLog, EthLog, EthRpcProvider, FinalizedLogBatch};
