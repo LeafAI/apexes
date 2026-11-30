@@ -5,8 +5,8 @@ use apexes_backtest::observation_receipt::{
 };
 use apexes_core::Venue;
 use clap::Parser;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -49,23 +49,7 @@ fn retain(cli: Cli) -> io::Result<()> {
     )
     .map_err(io::Error::other)?;
     let export = ObservationTimingExport::from_capture(&capture).map_err(io::Error::other)?;
-    let bytes = export.encode(&scope).map_err(io::Error::other)?;
-    ObservationTimingExport::decode_verified(&bytes, &expected, &scope)
-        .map_err(io::Error::other)?;
-    let parent = cli
-        .output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let directory = File::open(parent)?;
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&cli.output)?;
-    output.write_all(&bytes)?;
-    output.sync_all()?;
-    directory.sync_all()?;
-    Ok(())
+    export.retain_verified_new(&cli.output, &expected, &scope)
 }
 
 fn main() -> io::Result<()> {
