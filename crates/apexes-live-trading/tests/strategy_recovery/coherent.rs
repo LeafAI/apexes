@@ -2938,6 +2938,68 @@ async fn exercise_periodic_candidates(
                     );
                 }
             }
+            // Challenge the inspection order with two independent transactions
+            // retaining locks in the reverse of its claim/head/journal/batch order.
+            if transport.is_some() || batch_lock.is_some() {
+                for (later_lock, earlier_lock) in [
+                    (
+                        "SELECT singleton FROM strategy_checkpoint_head FOR UPDATE",
+                        "SELECT singleton FROM strategy_checkpoint_startup_claim FOR UPDATE",
+                    ),
+                    (
+                        "LOCK TABLE strategy_checkpoint_batch_members IN SHARE ROW EXCLUSIVE MODE NOWAIT",
+                        "LOCK TABLE orders IN ROW EXCLUSIVE MODE NOWAIT",
+                    ),
+                ] {
+                    let mut later = pool.begin().await.unwrap();
+                    sqlx::query(later_lock).execute(&mut *later).await.unwrap();
+                    let mut first = pool.begin().await.unwrap();
+                    sqlx::query(earlier_lock)
+                        .execute(&mut *first)
+                        .await
+                        .unwrap();
+                    let refused = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                            &mut store,
+                            earlier,
+                            *last,
+                            &intent.batch_sha256,
+                            &intent.terminal,
+                        ),
+                    )
+                    .await
+                    .expect("opposing locks must refuse within the database timeout");
+                    assert!(refused.is_err());
+                    first.rollback().await.unwrap();
+                    let refused = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                            &mut store,
+                            earlier,
+                            *last,
+                            &intent.batch_sha256,
+                            &intent.terminal,
+                        ),
+                    )
+                    .await
+                    .expect("remaining later lock must refuse within the database timeout");
+                    assert!(refused.is_err());
+                    later.rollback().await.unwrap();
+                    assert_eq!(
+                        apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                            &mut store,
+                            earlier,
+                            *last,
+                            &intent.batch_sha256,
+                            &intent.terminal,
+                        )
+                        .await
+                        .unwrap(),
+                        state,
+                    );
+                }
+            }
             // A conflict is neither a confirmed commit nor a confirmed
             // unchanged predecessor. In particular, a partial batch
             // cannot be interpreted as rollback.
@@ -3064,6 +3126,80 @@ async fn final_stop_staging_refuses_missing_earlier_boundary_and_closed_sender()
         let mut store = fixture.store().await;
         store.verify_coherent_boundary(&terminal).await.unwrap();
         drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+        fixture.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn atomic_final_stop_refusal_never_falls_back_to_terminal_publication() {
+    use apexes_live_trading::final_stop_staging::{FinalStopRefusal, FinalStopStaging};
+    for explicit in [true, false] {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let reg = registry();
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        let (stop, receiver) = oneshot::channel();
+        let driver = tokio::spawn(async move {
+            loop {
+                if !observed.lock().unwrap().is_empty() {
+                    if explicit {
+                        stop.send(()).unwrap();
+                    } else {
+                        drop(stop);
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "apexes-refused-atomic-stop-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let selected = dir.join("selected-intent.sha256");
+        let mut staging = FinalStopStaging::new_atomic_publication(dir.clone(), selected.clone());
+        let mut periodic = apexes_backtest::periodic_capture::PeriodicCapture::new(1, 1).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            apexes_live_trading::run_live_trading_with_final_stop_staging(
+                config,
+                &reg,
+                restore_startup(selection.clone(), probe),
+                manager,
+                futures::stream::empty(),
+                receiver,
+                &mut periodic,
+                &mut staging,
+            ),
+        )
+        .await
+        .unwrap();
+        driver.await.unwrap();
+        assert!(
+            matches!(result, Err(ApexesError::InvalidBacktestConfig { ref reason }) if reason.contains("atomic periodic batch publication refused"))
+        );
+        let refusal = if explicit {
+            FinalStopRefusal::MissingEarlierCandidate
+        } else {
+            FinalStopRefusal::NotExplicitStop
+        };
+        assert_eq!(staging.outcome(), Some(&Err(refusal)));
+        assert!(staging.retained().is_empty());
+        assert!(staging.attempt().is_none());
+        assert!(!selected.exists());
+        assert!(health.is_engaged());
+        assert_old_head(&fixture, &selection).await;
+        assert_eq!(fixture.claim_count().await, 1);
+        let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        let absent: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM strategy_checkpoint_boundary) AND NOT EXISTS(SELECT 1 FROM strategy_checkpoint_batch) AND NOT EXISTS(SELECT 1 FROM strategy_checkpoint_batch_members)")
+            .fetch_one(&pool).await.unwrap();
+        assert!(absent);
+        pool.close().await;
         std::fs::remove_dir_all(dir).unwrap();
         fixture.cleanup().await;
     }
