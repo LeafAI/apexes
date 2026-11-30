@@ -2050,7 +2050,7 @@ fn refuse_malformed_periodic_files(
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
-    exercise_periodic_candidates(None, None, false).await;
+    exercise_periodic_candidates(None, None, false, true).await;
 }
 
 #[tokio::test]
@@ -2064,7 +2064,7 @@ async fn atomic_batch_transport_faults_resolve_without_retry() {
         Fault::CancelBefore,
         Fault::CancelAfter,
     ] {
-        exercise_periodic_candidates(Some(fault), None, false).await;
+        exercise_periodic_candidates(Some(fault), None, false, true).await;
     }
 }
 
@@ -2076,20 +2076,33 @@ async fn atomic_batch_publication_refuses_competing_batch_writers() {
         "LOCK TABLE strategy_checkpoint_batch IN SHARE ROW EXCLUSIVE MODE NOWAIT",
         "LOCK TABLE strategy_checkpoint_batch_members IN SHARE ROW EXCLUSIVE MODE NOWAIT",
     ] {
-        exercise_periodic_candidates(None, Some(lock), false).await;
+        exercise_periodic_candidates(None, Some(lock), false, true).await;
     }
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn atomic_final_stop_cancellation_during_database_wait() {
-    exercise_periodic_candidates(None, None, true).await;
+    exercise_periodic_candidates(None, None, true, true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn ordinary_terminal_publication_refuses_competing_checkpoint_writers() {
+    for lock in [
+        "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch_members IN ROW EXCLUSIVE MODE NOWAIT",
+    ] {
+        exercise_periodic_candidates(None, Some(lock), false, false).await;
+    }
 }
 
 async fn exercise_periodic_candidates(
     transport: Option<super::commit_transport::Fault>,
     batch_lock: Option<&'static str>,
     cancel_database_wait: bool,
+    atomic_contention: bool,
 ) {
     use apexes_backtest::observation_receipt::CapturedObservations;
     use apexes_backtest::periodic_capture::{PeriodicCapture, PeriodicRefusal};
@@ -2105,7 +2118,7 @@ async fn exercise_periodic_candidates(
         (true, false, true, false, false),
     ];
     let transport_case = [(false, false, false, true, false)];
-    let contention_case = [(true, false, false, true, false)];
+    let contention_case = [(true, false, false, atomic_contention, false)];
     let cases = if transport.is_some() {
         &transport_case[..]
     } else if batch_lock.is_some() || cancel_database_wait {

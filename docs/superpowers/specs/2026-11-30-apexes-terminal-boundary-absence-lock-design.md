@@ -47,3 +47,23 @@ refusal cannot masquerade as publication qualification. Four opening tests,
 one zero-fill/semantic-claim regression and all six atomic integration tests
 passed; strict OMS/live-trading all-target Clippy and format/diff checks pass.
 Hosted CI and independent review remain required.
+
+## Ordinary coherent terminal publication
+
+The ordinary terminal writer also checked batch/boundary absence without
+excluding concurrent inserts. It now acquires the same claim, terminal
+boundary, bound head, execution journal and batch locks as atomic staging,
+with a 250 ms lock timeout, 5 s statement timeout and NOWAIT claim lock.
+Absence is checked while those locks are held before head publication.
+The one-time claim and existing ordinary terminal semantics remain unchanged.
+
+The regression drives the managed rollback-only staging path, then the
+ordinary terminal publication with an independent ROW EXCLUSIVE lock on
+one of the boundary, batch or batch-member tables, acquired after startup.
+Before correction, ordinary publication succeeded despite the competing
+lock. After correction, refusal leaves the original head and single claim
+unchanged, with no persistent batch or terminal boundary and a faulted gate.
+The ordinary periodic/commit-failure regression, all six atomic integration
+tests, four opening tests, strict OMS/live-trading all-target Clippy and
+format/diff checks passed locally. Legacy startup and plain head publication
+remain separate review targets. Hosted CI and independent review required.

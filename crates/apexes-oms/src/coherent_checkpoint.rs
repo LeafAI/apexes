@@ -479,9 +479,8 @@ pub(super) async fn lock_terminal_boundary(tx: &mut Transaction<'_, Postgres>) -
     Ok(())
 }
 
-// Atomic staging and restart inspection lock the claim, terminal boundary
-// table, bound head, journal, then batch tables. Ordinary paths retain
-// their existing one-time semantics.
+// Coherent publication, atomic staging and restart inspection lock the
+// claim, terminal boundary table, bound head, journal, then batch tables.
 pub(super) async fn lock_batch(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     sqlx::query("LOCK TABLE strategy_checkpoint_batch, strategy_checkpoint_batch_members IN SHARE ROW EXCLUSIVE MODE NOWAIT")
         .execute(&mut **tx).await?;
@@ -693,18 +692,22 @@ impl OrderStore {
         let (owner, connection) = self.checkpoint_connection()?;
         let mut tx = connection.begin().await?;
         let result = async {
-            require_absent(&mut tx).await?;
+            sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
+            sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
             // The one-time claim is the only eligible predecessor. No
             // inferred history or checkpoint publication from legacy runs.
             let claim: Option<(String,String)> = sqlx::query_as(
-                "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE",
+                "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE NOWAIT",
             ).fetch_optional(&mut *tx).await?;
             let previous_json = serde_json::to_string(previous).map_err(|_| CheckpointStoreError::Corrupt)?;
             if claim != Some((owner.to_owned(), previous_json)) {
                 return Err(CheckpointStoreError::Boundary);
             }
+            lock_terminal_boundary(&mut tx).await?;
             select_head(&mut tx, owner, Some(previous)).await?;
             let mut receipt = witness(&mut tx, prefix, next.clone()).await?;
+            lock_batch(&mut tx).await?;
+            require_absent(&mut tx).await?;
             receipt.capture_sha256 = capture.map(|bytes| format!("{:x}",Sha256::digest(bytes)));
             let head_json = serde_json::to_string(&next).map_err(|_| CheckpointStoreError::Corrupt)?;
             write_head(&mut tx, owner, Some(previous), &next, &head_json, envelope).await?;
