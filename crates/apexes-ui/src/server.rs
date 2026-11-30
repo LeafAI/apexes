@@ -15,6 +15,7 @@ use apexes_message_bus::MarketEventBus;
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::any;
 use futures::{SinkExt, StreamExt};
@@ -43,10 +44,8 @@ pub fn build_app(bus: Arc<MarketEventBus>, instruments: Vec<Instrument>) -> Rout
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
-}
-
-async fn handle_socket(socket: WebSocket, state: AppState) {
+    // Establish upstream subscription before accepting the upgrade. A
+    // terminated bus must not look like a newly connected market feed.
     let receiver = match state.bus.subscribe(&state.instruments).await {
         Ok(receiver) => receiver,
         Err(error) => {
@@ -54,13 +53,33 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 ?error,
                 "apexes-ui server: bus.subscribe failed, closing socket"
             );
-            return;
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
-    let mut event_stream = apexes_message_bus::receiver_into_stream(receiver);
-    let (mut sender, _receiver_half) = socket.split();
+    ws.on_upgrade(move |socket| handle_socket(socket, receiver))
+        .into_response()
+}
 
-    while let Some(event) = event_stream.next().await {
+async fn handle_socket(socket: WebSocket, receiver: tokio::sync::broadcast::Receiver<MarketEvent>) {
+    let mut event_stream = apexes_message_bus::receiver_into_stream(receiver);
+    let (mut sender, mut incoming) = socket.split();
+
+    loop {
+        let event = tokio::select! {
+            message = incoming.next() => {
+                match message {
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                    _ => continue,
+                }
+            }
+            event = event_stream.next() => {
+                let Some(event) = event else {
+                    let _ = sender.send(Message::Close(None)).await;
+                    return;
+                };
+                event
+            }
+        };
         if !matches!(event, MarketEvent::Trade(_) | MarketEvent::Tick(_)) {
             continue;
         }

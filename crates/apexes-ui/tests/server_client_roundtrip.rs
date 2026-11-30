@@ -53,13 +53,8 @@ async fn a_trade_pushed_upstream_is_received_end_to_end_by_the_client() {
     let url = format!("ws://{addr}/ws");
     tokio::spawn(apexes_ui::client::run(url, tx, status_tx));
 
-    // Wait for the client to report Connected, then poll the mock's
-    // subscribe_call_count until the server's ws_handler has actually
-    // called bus.subscribe(). Connected alone is NOT sufficient: it
-    // fires the moment the WebSocket handshake completes, while axum
-    // runs the on_upgrade callback (which performs the subscribe) on
-    // a separately-scheduled task afterward -- pushing an event
-    // before that subscribe lands would panic the mock.
+    // A successful upgrade now requires the upstream subscription first.
+    // Also observe the provider call before injecting an event.
     loop {
         status_rx.changed().await.unwrap();
         if *status_rx.borrow() == ConnectionStatus::Connected {
@@ -96,4 +91,73 @@ async fn a_trade_pushed_upstream_is_received_end_to_end_by_the_client() {
         }
         other => panic!("expected a Trade event, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn upstream_end_closes_socket_and_refuses_new_upgrade() {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::{Error, Message};
+    let mock = MockMarketDataProvider::new();
+    let handle = mock.handle();
+    let bus = Arc::new(MarketEventBus::new(Box::new(mock)));
+    let app = apexes_ui::server::build_app(bus, vec![btc_usdt()]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while handle.subscribe_call_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    handle.close_stream();
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+        .await
+        .unwrap();
+    assert!(
+        matches!(message, Some(Ok(Message::Close(_)))),
+        "expected explicit close frame, got {message:?}"
+    );
+    let retry = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio_tungstenite::connect_async(&url),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(retry, Err(Error::Http(response)) if response.status().as_u16() == 503));
+    assert_eq!(handle.subscribe_call_count(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn client_exits_when_event_receiver_is_dropped_while_feed_idle() {
+    let mock = MockMarketDataProvider::new();
+    let bus = Arc::new(MarketEventBus::new(Box::new(mock)));
+    let app = apexes_ui::server::build_app(bus, vec![btc_usdt()]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (status_tx, mut status_rx) = watch::channel(ConnectionStatus::default());
+    let task = tokio::spawn(apexes_ui::client::run(url, tx, status_tx));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        status_rx.wait_for(|state| *state == ConnectionStatus::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(rx);
+    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("idle client must terminate without a market event")
+        .unwrap();
+    assert_eq!(*status_rx.borrow(), ConnectionStatus::Disconnected);
+    server.abort();
 }

@@ -242,3 +242,17 @@ unit functions passed; strict market-data/bus/storage all-target Clippy
 and format/diff checks passed. This change neither guarantees recovery of
 unacknowledged buffers nor qualifies historical completeness or durable
 ClickHouse readback. UI lifecycle and independent review remain open.
+
+## UI feed lifecycle
+
+The WebSocket server now establishes the bus subscription before upgrading.
+A terminated bus returns HTTP 503 rather than a successful upgrade followed
+by immediate disconnect. Upstream closure drains the forwarded stream and
+sends a close frame; the server also observes idle peer closure. The client
+observes explicit close frames, and output-receiver shutdown interrupts
+connection attempts, idle reads and reconnect backoff, ending in Disconnected.
+Real loopback server/client tests qualify trade delivery, closure/refusal
+and idle-client cancellation; the message-bus suite remains compatible.
+This is transport lifecycle qualification, not proof of executable market
+freshness from a UI connection indicator. Actual ClickHouse readback and
+independent recovery review remain open.
