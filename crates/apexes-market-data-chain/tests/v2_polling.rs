@@ -167,3 +167,38 @@ async fn metadata_mismatch_refuses_delivery_without_advancing() {
     assert!(error.contains("decimal scale mismatch"));
     assert_eq!(anchor, initial);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retained_real_v2_batch_is_durably_recovered_with_its_anchor() {
+    use std::fs;
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let directory = Cleanup(
+        std::env::temp_dir().join(format!("apexes-real-v2-journal-{}", std::process::id())),
+    );
+    fs::create_dir(&directory.0).unwrap();
+    let server = MockServer::start().await;
+    let (poller, initial) = fixture(&server, 1, false).await;
+    let mut journal = poller.open_journal(&directory.0, initial.clone()).unwrap();
+    assert_eq!(journal.anchor(), &initial);
+    assert_eq!(
+        poller.deliver_to_journal(&mut journal, 1, 1).await.unwrap(),
+        V2DeliveryStop::BatchLimit
+    );
+    assert_eq!(journal.anchor().block_number, 26529237);
+    let retained = journal.batches().to_vec();
+    drop(journal);
+    let journal = poller.open_journal(&directory.0, initial).unwrap();
+    assert_eq!(journal.batches(), retained);
+    assert_eq!(journal.anchor(), retained[0].next_anchor());
+    let MarketEvent::Trade(trade) = &journal.batches()[0].events[0] else {
+        panic!("expected trade")
+    };
+    assert_eq!(trade.quantity, dec!(0.002949523577358361));
+    assert_eq!(trade.price.round_dp(12), dec!(1641.782773724086));
+}
