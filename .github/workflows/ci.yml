@@ -25,6 +25,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Qualify isolated JetStream transport
+        run: bash scripts/check_jetstream.sh
       - name: Check monitoring overlay and alert rules
         run: bash scripts/check_monitoring.sh
       - name: Test public depth acquisition workflow

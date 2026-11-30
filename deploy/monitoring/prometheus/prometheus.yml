@@ -14,3 +14,7 @@ scrape_configs:
       credentials_file: /run/secrets/engine_metrics_token
     static_configs:
       - targets: ["engine:9100"]
+
+# Optional gateway scrape definition is mounted by the third Compose overlay.
+scrape_config_files:
+  - /etc/prometheus/scrape.d/*.yml

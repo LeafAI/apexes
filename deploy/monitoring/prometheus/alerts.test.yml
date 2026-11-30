@@ -37,3 +37,63 @@ tests:
       - eval_time: 1m30s
         alertname: ApexesMarketDataStale
         exp_alerts: []
+
+  - interval: 15s
+    input_series:
+      - series: 'up{job="apexes-gateway",instance="market-data-gateway:9001"}'
+        values: '1 1 1 1 1 1 1 0 0 0 0 0 1'
+      - series: 'apexes_gateway_stream_active{job="apexes-gateway",instance="market-data-gateway:9001"}'
+        values: '1 1 1 1 1 1 0 0 0 0 0 0 1'
+      - series: 'apexes_gateway_idle_seconds{job="apexes-gateway",instance="market-data-gateway:9001"}'
+        values: '0 16 31 46 61 76 91 106 121 136 151 166 0'
+      - series: 'apexes_gateway_lagged_clients_total{job="apexes-gateway",instance="market-data-gateway:9001"}'
+        values: '0 0 0 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ApexesGatewayIdle
+        exp_alerts: []
+      - eval_time: 1m15s
+        alertname: ApexesGatewayIdle
+        exp_alerts:
+          - exp_labels:
+              job: apexes-gateway
+              instance: market-data-gateway:9001
+              severity: warn
+            exp_annotations:
+              summary: "Apexes gateway accepted no market event for over 15 seconds"
+      - eval_time: 1m30s
+        alertname: ApexesGatewayIdle
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: ApexesGatewayStreamEnded
+        exp_alerts:
+          - exp_labels:
+              job: apexes-gateway
+              instance: market-data-gateway:9001
+              severity: page
+            exp_annotations:
+              summary: "Apexes gateway forwarding task is inactive"
+      - eval_time: 2m45s
+        alertname: ApexesGatewayDown
+        exp_alerts:
+          - exp_labels:
+              job: apexes-gateway
+              instance: market-data-gateway:9001
+              severity: page
+            exp_annotations:
+              summary: "Apexes market-data gateway scrape failed"
+      - eval_time: 3m
+        alertname: ApexesGatewayDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ApexesGatewayStreamEnded
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: ApexesGatewayClientLag
+        exp_alerts:
+          - exp_labels:
+              job: apexes-gateway
+              instance: market-data-gateway:9001
+              severity: warn
+            exp_annotations:
+              summary: "Apexes gateway closed a lagged market client"
