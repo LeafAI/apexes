@@ -45,7 +45,7 @@ pub struct EastmoneyObservedQuote {
     pub quote: EastmoneyQuote,
 }
 
-fn validate_scope(code: &str, venue: Venue) -> Result<(), String> {
+pub(crate) fn validate_scope(code: &str, venue: Venue) -> Result<(), String> {
     if !matches!(venue, Venue::Sse | Venue::Szse)
         || code.len() != 6
         || !code.bytes().all(|b| b.is_ascii_digit())
@@ -150,25 +150,39 @@ impl EastmoneyMarketDataProvider {
         validate_scope(code, venue)?;
         let secid = Self::secid_for(code, venue);
         let url = format!("{}/api/qt/stock/get", self.config.base_url);
-        let response = self
+        let mut response = self
             .http_client
             .get(&url)
             .query(&[
                 ("secid", secid.as_str()),
                 ("fields", "f43,f44,f45,f46,f57,f59,f60,f86"),
             ])
+            .header(
+                reqwest::header::USER_AGENT,
+                concat!("Apexes/", env!("CARGO_PKG_VERSION")),
+            )
+            .header(reqwest::header::REFERER, "https://quote.eastmoney.com/")
             .timeout(Duration::from_secs(10))
             .send()
             .await
-            .map_err(|e| format!("observed quote request failed: {e}"))?;
+            .map_err(|_| "observed quote request failed")?;
         if !response.status().is_success() {
             return Err(format!("observed quote HTTP {}", response.status()));
         }
-        let body = response
-            .text()
+        const MAX_BODY_BYTES: usize = 64 * 1024;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|e| format!("observed quote body failed: {e}"))?;
-        parse_observed_quote(code, venue, &body)
+            .map_err(|_| "observed quote body failed")?
+        {
+            if chunk.len() > MAX_BODY_BYTES - body.len() {
+                return Err("observed quote response exceeds byte limit".into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let text = std::str::from_utf8(&body).map_err(|_| "invalid observed quote encoding")?;
+        parse_observed_quote(code, venue, text)
     }
 
     fn scale_field(raw: i64) -> Decimal {
