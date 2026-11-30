@@ -54,8 +54,8 @@ impl BinanceNetwork {
         }
     }
 
-    /// Public raw depth capture uses the standard TLS port. Keep the
-    /// existing trading provider endpoint unchanged.
+    /// Public raw depth capture and opt-in quiet-bar Spot trades use the
+    /// standard TLS port. Keep the legacy provider endpoint unchanged.
     pub fn spot_public_capture_ws(self) -> &'static str {
         match self {
             Self::Mainnet => "wss://stream.binance.com:443/ws",

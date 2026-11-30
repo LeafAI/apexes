@@ -112,6 +112,10 @@ fn clock_sample_refuses_skew_wall_steps_and_slow_responses() {
 #[tokio::test]
 #[ignore = "requires public Binance Spot REST and WebSocket access; no trading"]
 async fn public_spot_trade_and_closed_bar_clock_consistency() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_test_writer()
+        .try_init();
     let network = BinanceNetwork::Mainnet;
     let client = reqwest::Client::builder().timeout(MAX_RTT).build().unwrap();
     check_public_time(&client, network).await;
