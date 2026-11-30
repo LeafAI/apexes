@@ -927,7 +927,12 @@ async fn run_live_mode(
     let qualified_store = if let StrategyStartup::Restore { selection, .. } = &strategy {
         let result = async {
             let expected = selection.connected_database_identity()?;
-            let mut store = OrderStore::new_qualified(&ems_postgres_url, &expected).await?;
+            let mut store = OrderStore::new_qualified_with_health(
+                &ems_postgres_url,
+                &expected,
+                Some(kill_switch.clone()),
+            )
+            .await?;
             store.bind_spot_inventory(&owner).await?;
             Ok::<_, EngineError>(store)
         }
