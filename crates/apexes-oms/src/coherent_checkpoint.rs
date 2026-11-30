@@ -657,7 +657,7 @@ impl OrderStore {
         let next = verify_checkpoint(envelope, &previous.identity, cursor)?;
         validate_transition(Some(previous), &next)?;
         let lease = self.checkpoint_connection()?;
-        let (owner, mut tx) = lease.begin().await?;
+        let (owner, mut tx, identity_guard) = lease.begin().await?;
         let result = async {
             sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
             sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
@@ -683,6 +683,7 @@ impl OrderStore {
                 .bind(owner).bind(receipt_json).bind(capture).execute(&mut *tx).await?;
             Ok(receipt)
         }.await;
+        let result = identity_guard.qualify(&mut tx, result).await;
         finish(tx, result).await
     }
 
@@ -698,7 +699,7 @@ impl OrderStore {
     ) -> Result<()> {
         let member_json = validate_staging_batch(previous, members, batch_sha256)?;
         let lease = self.checkpoint_connection()?;
-        let (owner, mut tx) = lease.begin().await?;
+        let (owner, mut tx, identity_guard) = lease.begin().await?;
         let result = stage_locked_batch(
             &mut tx,
             owner,
@@ -709,6 +710,7 @@ impl OrderStore {
             prefix,
         )
         .await;
+        let result = identity_guard.qualify(&mut tx, result).await;
         tx.rollback().await?;
         result.map(|_| ())
     }
@@ -724,7 +726,7 @@ impl OrderStore {
         let json =
             validate_staging_batch(previous, members, batch_sha256).map_err(|_| E::NotAttempted)?;
         let lease = self.checkpoint_connection().map_err(|_| E::NotAttempted)?;
-        let (owner, mut tx) = lease.begin().await.map_err(|_| E::NotAttempted)?;
+        let (owner, mut tx, identity_guard) = lease.begin().await.map_err(|_| E::NotAttempted)?;
         match stage_locked_batch(
             &mut tx,
             owner,
@@ -737,6 +739,10 @@ impl OrderStore {
         .await
         {
             Ok(receipt) => {
+                if identity_guard.verify(&mut tx).await.is_err() {
+                    tx.rollback().await.map_err(|_| E::Unknown)?;
+                    return Err(E::RolledBack);
+                }
                 // A COMMIT error is conservatively unknown, even if the
                 // server may have rolled back. Never retry this writer.
                 tx.commit().await.map_err(|_| E::Unknown)?;
@@ -784,7 +790,7 @@ impl OrderStore {
         if hash_bytes(lease.owner.as_bytes()) != final_member.execution.owner_sha256 {
             return Err(CheckpointStoreError::Owner);
         }
-        let (owner, mut tx) = lease.begin().await?;
+        let (owner, mut tx, identity_guard) = lease.begin().await?;
         let result = async {
             sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
             sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
@@ -820,6 +826,7 @@ impl OrderStore {
             verify_batch_rows(&mut tx,owner,previous,members,&member_json,batch_sha256).await?;
             Ok(BatchCommitState::Acknowledged)
         }.await;
+        let result = identity_guard.qualify(&mut tx, result).await;
         tx.rollback().await?;
         result
     }
@@ -836,7 +843,7 @@ impl OrderStore {
         let next = verify_checkpoint(envelope, &previous.identity, cursor)?;
         validate_transition(Some(previous), &next)?;
         let lease = self.checkpoint_connection()?;
-        let (owner, mut tx) = lease.begin().await?;
+        let (owner, mut tx, identity_guard) = lease.begin().await?;
         let result = async {
             sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
             sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
@@ -861,6 +868,7 @@ impl OrderStore {
             if !result.valid_rows() {return Err(CheckpointStoreError::Boundary);}
             Ok(result)
         }.await;
+        let result = identity_guard.qualify(&mut tx, result).await;
         tx.rollback().await?;
         result
     }
@@ -872,7 +880,7 @@ impl OrderStore {
         expected: &CoherentCheckpointReceipt,
     ) -> Result<()> {
         let lease = self.checkpoint_connection()?;
-        let (owner, mut tx) = lease.begin().await?;
+        let (owner, mut tx, identity_guard) = lease.begin().await?;
         let result = async {
             sqlx::query("SET LOCAL lock_timeout = '250ms'")
                 .execute(&mut *tx)
@@ -884,6 +892,7 @@ impl OrderStore {
             verify_boundary(&mut tx, owner, expected).await.map(|_| ())
         }
         .await;
+        let result = identity_guard.qualify(&mut tx, result).await;
         finish(tx, result).await
     }
 
@@ -903,7 +912,7 @@ impl OrderStore {
         if format!("{:x}", Sha256::digest(lease.owner.as_bytes())) != owner_sha256 {
             return Err(CheckpointStoreError::Owner);
         }
-        let (owner, mut tx) = lease.begin().await?;
+        let (owner, mut tx, identity_guard) = lease.begin().await?;
         let result = async {
             if !(0..=2048).contains(&expected.order_count)
                 || !(0..=8192).contains(&expected.fill_count) {
@@ -952,6 +961,7 @@ impl OrderStore {
                 .collect::<std::result::Result<Vec<_>,_>>().map_err(|_| CheckpointStoreError::Corrupt)?;
             Ok(CoherentRecoverySnapshot { envelope, orders, fills, capture, accepted_intents })
         }.await;
+        let result = identity_guard.qualify(&mut tx, result).await;
         finish(tx, result).await
     }
 }

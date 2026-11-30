@@ -628,3 +628,29 @@ One identity test, eight checkpoint, twelve startup and eight atomic
 integration tests passed, plus strict OMS/live Clippy and fmt/diff.
 Identity changes during later lock waits and actual restored runner
 fault propagation remain open; no continuous server attestation claimed.
+
+## Checkpoint transaction exit qualification
+
+Qualified ordinary and coherent transactions repeat connected identity
+verification before successful publication or readback. Atomic writer
+exit refusal rolls back, with unknown outcome if rollback fails. The
+actual isolated PostgreSQL transaction-local search path regression
+verifies successful entry, changed identity refusal at exit, rollback
+and latched managed health even after original settings return. One exit
+identity, eight OMS checkpoint and eight atomic integration tests passed;
+strict OMS/live Clippy and format/diff passed. This qualifies entry and
+exit checks, not continuous identity throughout a transaction. Concurrent
+schema change during a lock wait and actual runner propagation remain
+open; no physical server attestation is claimed.
+
+## Restored runtime connection loss
+
+The actual version-4 restored runner uses qualified OMS and EMS
+connections through the isolated PostgreSQL test relay. After fresh
+market data establishes Running and a strategy callback, dropping
+the relay causes managed health to latch, prevents renewed readiness,
+and permits a bounded stop. Direct readback confirms the single claim
+and exact original checkpoint. One runtime loss, twelve startup and
+one retained-capture test passed, with strict OMS/live Clippy and
+fmt/diff checks. This qualifies connection loss propagation, not a
+concurrent catalog identity change during a transaction lock wait.
