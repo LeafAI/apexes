@@ -1,6 +1,9 @@
 //! Feature 1.1.2: bounded, exclusively owned Unix-local batch journal.
 //! Acknowledgment commits events and their recovery anchor together.
-use crate::{FinalizedV3EventBatch, V3TradeConfig, finalized_trades::SwapProtocol};
+use crate::{
+    FinalizedV3EventBatch, V3TradeConfig,
+    finalized_trades::{SwapProtocol, validate_trade_config},
+};
 use apexes_core::{ChainBlockHeader, MarketEvent, Venue};
 use apexes_storage::FinalizedDexBatchRecord;
 use serde::{Deserialize, Serialize};
@@ -11,8 +14,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_BATCHES: usize = 1024;
+pub(crate) const MAX_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_BATCHES: usize = 1024;
 const COMMITTED: &str = "journal.json";
 const STAGING: &str = ".journal.tmp";
 
@@ -24,6 +27,76 @@ struct Snapshot {
     config: V3TradeConfig,
     initial: ChainBlockHeader,
     batches: Vec<FinalizedV3EventBatch>,
+}
+
+/// Exact archive identity: protocol, pool/token configuration, and initial anchor.
+/// The v1 key format is shared by the writer and reader and must not change.
+pub fn finalized_dex_source_id(
+    protocol: SwapProtocol,
+    config: &V3TradeConfig,
+    initial: &ChainBlockHeader,
+) -> Result<String, String> {
+    validate_trade_config(config, protocol)?;
+    encode_source_id(protocol, config, initial)
+}
+
+fn encode_source_id(
+    protocol: SwapProtocol,
+    config: &V3TradeConfig,
+    initial: &ChainBlockHeader,
+) -> Result<String, String> {
+    serde_json::to_string(&("apexes-finalized-dex-v1", protocol, config, initial))
+        .map_err(|_| "encode DEX archive identity".into())
+}
+
+pub(crate) fn decode_archive_prefix(
+    source_id: &str,
+    records: Vec<FinalizedDexBatchRecord>,
+) -> Result<Vec<FinalizedV3EventBatch>, String> {
+    let (version, protocol, config, initial): (
+        String,
+        SwapProtocol,
+        V3TradeConfig,
+        ChainBlockHeader,
+    ) = serde_json::from_str(source_id).map_err(|_| "invalid DEX archive source")?;
+    if version != "apexes-finalized-dex-v1"
+        || finalized_dex_source_id(protocol, &config, &initial)? != source_id
+    {
+        return Err("invalid DEX archive source identity".into());
+    }
+    if records.len() > MAX_BATCHES {
+        return Err("DEX archive prefix exceeds batch bound".into());
+    }
+    let mut bytes = 0usize;
+    let mut batches = Vec::with_capacity(records.len());
+    for (index, record) in records.into_iter().enumerate() {
+        bytes = bytes
+            .checked_add(record.batch_json.len())
+            .ok_or("DEX archive size overflow")?;
+        if record.source_id != source_id
+            || record.batch_index != index as u64
+            || bytes as u64 > MAX_BYTES
+        {
+            return Err("invalid DEX archive prefix identity or size".into());
+        }
+        let batch: FinalizedV3EventBatch = serde_json::from_str(&record.batch_json)
+            .map_err(|_| "invalid DEX archive batch JSON")?;
+        if serde_json::to_string(&batch).map_err(|_| "encode DEX archive batch")?
+            != record.batch_json
+        {
+            return Err("noncanonical DEX archive payload".into());
+        }
+        batches.push(batch);
+    }
+    let snapshot = Snapshot {
+        version: 1,
+        protocol,
+        config,
+        initial,
+        batches,
+    };
+    snapshot.validate()?;
+    Ok(snapshot.batches)
 }
 
 impl Snapshot {
@@ -230,13 +303,11 @@ impl FinalizedTradeJournal {
         }
         // Include the initial anchor and exact source configuration, not a
         // caller-chosen run name, so reopening preserves archive identity.
-        let source_id = serde_json::to_string(&(
-            "apexes-finalized-dex-v1",
+        let source_id = encode_source_id(
             self.snapshot.protocol,
             &self.snapshot.config,
             &self.snapshot.initial,
-        ))
-        .map_err(|_| "encode DEX archive identity")?;
+        )?;
         self.snapshot
             .batches
             .iter()
@@ -424,6 +495,45 @@ mod tests {
             v3.archive_records(0, 1).unwrap()[0].source_id,
             records[0].source_id
         );
+    }
+
+    #[test]
+    fn archived_prefix_rejects_gaps_conflicts_and_duplicate_ids() {
+        let dir = TestDirectory::new();
+        let mut journal = open(&dir);
+        let mut first = batch(1);
+        first.events.push(trade(2));
+        journal.accept(&first).unwrap();
+        let second = batch(2);
+        journal.accept(&second).unwrap();
+        let records = journal.archive_records(0, 16).unwrap();
+        let source = finalized_dex_source_id(SwapProtocol::V2, &config(), &header(1)).unwrap();
+        assert_eq!(source, records[0].source_id);
+        assert_ne!(
+            source,
+            finalized_dex_source_id(SwapProtocol::V3, &config(), &header(1)).unwrap()
+        );
+        assert_eq!(
+            decode_archive_prefix(&source, records.clone()).unwrap(),
+            vec![first, second.clone()]
+        );
+        assert!(decode_archive_prefix(&source, records[1..].to_vec()).is_err());
+        let mut changed = records.clone();
+        changed[1].source_id = "other".into();
+        assert!(decode_archive_prefix(&source, changed).is_err());
+        let mut changed = records.clone();
+        changed[1].batch_json = serde_json::to_string(&batch(3)).unwrap();
+        assert!(decode_archive_prefix(&source, changed).is_err());
+        let mut changed = records.clone();
+        let mut duplicate = second;
+        duplicate.events.push(trade(3));
+        changed[1].batch_json = serde_json::to_string(&duplicate).unwrap();
+        assert!(decode_archive_prefix(&source, changed).is_err());
+        let mut changed = records.clone();
+        changed[0].batch_json.push(' ');
+        assert!(decode_archive_prefix(&source, changed).is_err());
+        assert!(decode_archive_prefix("invalid", records.clone()).is_err());
+        assert!(decode_archive_prefix(&format!("{source} "), records).is_err());
     }
 
     #[test]
