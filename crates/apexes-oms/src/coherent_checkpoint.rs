@@ -871,15 +871,19 @@ impl OrderStore {
         let (owner, connection) = self.checkpoint_connection()?;
         let mut tx = connection.begin().await?;
         let result = async {
-            require_absent(&mut tx).await?;
+            sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
+            sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
             let claim: Option<(String,String)> = sqlx::query_as(
                 "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE NOWAIT",
             ).fetch_optional(&mut *tx).await?;
             let expected=serde_json::to_string(previous).map_err(|_|CheckpointStoreError::Corrupt)?;
             if claim != Some((owner.to_owned(),expected)) {return Err(CheckpointStoreError::Boundary);}
+            sqlx::query("LOCK TABLE strategy_checkpoint_boundary IN SHARE MODE NOWAIT").execute(&mut *tx).await?;
             select_head(&mut tx,owner,Some(previous)).await?;
             let row=witness(&mut tx,prefix,next).await?;
             let rows = periodic_rows(&mut tx, &row).await?;
+            sqlx::query("LOCK TABLE strategy_checkpoint_batch, strategy_checkpoint_batch_members IN SHARE MODE NOWAIT").execute(&mut *tx).await?;
+            require_absent(&mut tx).await?;
             let result = apexes_strategy::PeriodicExecutionPrefix {
                 owner_sha256: format!("{:x}", Sha256::digest(owner.as_bytes())),
                 rows,

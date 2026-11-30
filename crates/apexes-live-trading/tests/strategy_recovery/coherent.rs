@@ -2138,9 +2138,9 @@ async fn atomic_batch_transport_faults_resolve_without_retry() {
 #[ignore = "requires isolated PostgreSQL"]
 async fn atomic_batch_publication_refuses_competing_batch_writers() {
     for lock in [
-        "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
-        "LOCK TABLE strategy_checkpoint_batch IN SHARE ROW EXCLUSIVE MODE NOWAIT",
-        "LOCK TABLE strategy_checkpoint_batch_members IN SHARE ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_boundary IN SHARE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch IN SHARE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch_members IN SHARE MODE NOWAIT",
     ] {
         exercise_periodic_candidates(None, Some(lock), false, true).await;
     }
@@ -2156,9 +2156,9 @@ async fn atomic_final_stop_cancellation_during_database_wait() {
 #[ignore = "requires isolated PostgreSQL"]
 async fn ordinary_terminal_publication_refuses_competing_checkpoint_writers() {
     for lock in [
-        "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
-        "LOCK TABLE strategy_checkpoint_batch IN ROW EXCLUSIVE MODE NOWAIT",
-        "LOCK TABLE strategy_checkpoint_batch_members IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_boundary IN SHARE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch IN SHARE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch_members IN SHARE MODE NOWAIT",
     ] {
         exercise_periodic_candidates(None, Some(lock), false, false).await;
     }
@@ -3697,6 +3697,49 @@ async fn exercise_periodic_extension(publication_cancel: Option<bool>) {
         .inspect_periodic_candidate_prefix(selection.receipt(), first, scope, 0, &first_envelope)
         .await
         .unwrap();
+    let prefix_pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    for statement in [
+        "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch_members IN ROW EXCLUSIVE MODE NOWAIT",
+        "SELECT singleton FROM strategy_checkpoint_head FOR UPDATE",
+        "SELECT singleton FROM strategy_checkpoint_startup_claim FOR UPDATE",
+    ] {
+        let mut blocker = prefix_pool.begin().await.unwrap();
+        sqlx::query(statement).execute(&mut *blocker).await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                manager.inspect_periodic_candidate_prefix(
+                    selection.receipt(),
+                    first,
+                    scope,
+                    0,
+                    &first_envelope
+                )
+            )
+            .await
+            .expect("prefix inspection must refuse within the database bound")
+            .is_err(),
+            "prefix inspection accepted {statement}"
+        );
+        blocker.rollback().await.unwrap();
+        assert_eq!(
+            manager
+                .inspect_periodic_candidate_prefix(
+                    selection.receipt(),
+                    first,
+                    scope,
+                    0,
+                    &first_envelope
+                )
+                .await
+                .unwrap(),
+            empty
+        );
+        assert!(!health.is_engaged());
+    }
+    prefix_pool.close().await;
     let earlier = make_candidate(1, empty.clone(), &ledger, vec![]);
     let earlier_digest = earlier.commitment_sha256().unwrap();
     let earlier_selected = PeriodicCandidateSelection {

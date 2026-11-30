@@ -44,3 +44,25 @@ locked startup claim. Before correction boundary verification accepted the
 boundary writer lock; after correction the complete regression passes.
 All six atomic integration regressions also pass, with strict OMS/live
 all-target Clippy and formatting/diff checks. Hosted CI remains required.
+
+## Detached periodic prefix qualification
+
+The prefix inspector previously accepted unlocked empty boundary/batch
+predicates and could wait on a head before setting the journal timeout.
+It now sets the bounded lock and statement timeouts at transaction entry,
+locks the original claim, obtains a shared terminal-boundary table lock,
+selects the bound head, verifies the journal and obtains shared batch-table
+locks before testing absence. Shared locks exclude writers while allowing
+other compatible read-only table locks; the transaction always rolls back.
+
+The existing fresh-execution regression independently holds boundary,
+batch header, batch member writer locks and claim/head row locks; require
+bounded refusal, exact prefix equality after release, and no health fault
+for diagnostic refusal. The first boundary-lock case failed before the fix.
+Managed publication contention tests now hold SHARE locks, compatible with
+read-only capture but incompatible with the writer's SHARE ROW EXCLUSIVE
+locks. This preserves the intended publication-stage refusal rather than
+rejecting the earlier candidate. All six atomic tests, the fresh-execution
+regression and ordinary terminal contention test passed after the change.
+Strict OMS/live all-target Clippy, format and diff checks passed. Hosted CI
+and independent review remain required; recovery authority is unchanged.
