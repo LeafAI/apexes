@@ -33,6 +33,8 @@ pub enum CheckpointStoreError {
     ExecutionHistory,
     #[error("checkpoint startup requires the same database URL as the inventory")]
     DatabaseScope,
+    #[error("checkpoint connected database identity mismatch")]
+    DatabaseIdentity,
     #[error("checkpoint startup requires a fresh reconciled managed session")]
     StartupPhase,
     #[error("checkpoint boundary is not quiescent or has unverified lifecycle progress")]
@@ -63,6 +65,34 @@ type Result<T> = std::result::Result<T, CheckpointStoreError>;
 // Lock-based qualification must observe commits made before each evidence
 // read, not an inherited transaction-wide snapshot taken before a wait.
 const CHECKPOINT_TRANSACTION: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+
+struct CheckpointLease<'a> {
+    owner: &'a str,
+    connection: &'a mut PgConnection,
+    expected: Option<&'a super::ConnectedDatabaseIdentity>,
+    gate: Option<&'a crate::KillSwitch>,
+}
+
+impl<'a> CheckpointLease<'a> {
+    async fn begin(self) -> Result<(&'a str, Transaction<'a, Postgres>)> {
+        let mut tx = self.connection.begin_with(CHECKPOINT_TRANSACTION).await?;
+        if let Some(expected) = self.expected {
+            let check = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                expected.verify_connection(&mut tx),
+            )
+            .await;
+            if !matches!(check, Ok(Ok(()))) {
+                if let Some(gate) = self.gate {
+                    gate.fault("checkpoint connected database identity refused");
+                }
+                tx.rollback().await?;
+                return Err(CheckpointStoreError::DatabaseIdentity);
+            }
+        }
+        Ok((self.owner, tx))
+    }
+}
 
 #[derive(sqlx::FromRow)]
 struct StoredHead {
@@ -386,7 +416,7 @@ impl OrderStore {
         Ok(())
     }
 
-    fn checkpoint_connection(&mut self) -> Result<(&str, &mut PgConnection)> {
+    fn checkpoint_connection(&mut self) -> Result<CheckpointLease<'_>> {
         let owner = self
             .inventory_owner
             .as_deref()
@@ -395,7 +425,12 @@ impl OrderStore {
             .inventory_lease
             .as_mut()
             .ok_or(CheckpointStoreError::Unbound)?;
-        Ok((owner, connection))
+        Ok(CheckpointLease {
+            owner,
+            connection,
+            expected: self.connected_identity.as_ref(),
+            gate: self.identity_gate.as_deref(),
+        })
     }
 
     /// The recovery caller independently establishes the exact receipt.
@@ -405,8 +440,8 @@ impl OrderStore {
         &mut self,
         expected: Option<&CheckpointReceipt>,
     ) -> Result<Option<Vec<u8>>> {
-        let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
+        let lease = self.checkpoint_connection()?;
+        let (owner, mut tx) = lease.begin().await?;
         let selected = async {
             sqlx::query("SET LOCAL lock_timeout = '250ms'")
                 .execute(&mut *tx)
@@ -431,8 +466,8 @@ impl OrderStore {
         if !self.inventory_bound() {
             return Ok(());
         }
-        let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
+        let lease = self.checkpoint_connection()?;
+        let (owner, mut tx) = lease.begin().await?;
         let result = async {
             lock_opening_admission(&mut tx).await?;
             lock_head_table(&mut tx).await?;
@@ -458,11 +493,11 @@ impl OrderStore {
         if self.checkpoint_database_sha256 != url_hash {
             return Err(CheckpointStoreError::DatabaseScope);
         }
-        let (owner, connection) = self.checkpoint_connection()?;
-        if format!("{:x}", Sha256::digest(owner.as_bytes())) != owner_sha256 {
+        let lease = self.checkpoint_connection()?;
+        if format!("{:x}", Sha256::digest(lease.owner.as_bytes())) != owner_sha256 {
             return Err(CheckpointStoreError::Owner);
         }
-        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
+        let (owner, mut tx) = lease.begin().await?;
         let result = async {
             qualify_opening(&mut tx, owner, expected).await?;
             Ok(())
@@ -485,11 +520,11 @@ impl OrderStore {
         if self.checkpoint_database_sha256 != url_hash {
             return Err(CheckpointStoreError::DatabaseScope);
         }
-        let (owner, connection) = self.checkpoint_connection()?;
-        if format!("{:x}", Sha256::digest(owner.as_bytes())) != owner_sha256 {
+        let lease = self.checkpoint_connection()?;
+        if format!("{:x}", Sha256::digest(lease.owner.as_bytes())) != owner_sha256 {
             return Err(CheckpointStoreError::Owner);
         }
-        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
+        let (owner, mut tx) = lease.begin().await?;
         let result = claim_head(&mut tx, owner, expected).await;
         finish(tx, result).await
     }
@@ -509,8 +544,8 @@ impl OrderStore {
         let next = verify_checkpoint(envelope, identity, cursor)?;
         validate_transition(previous, &next)?;
         let receipt = serde_json::to_string(&next).map_err(|_| CheckpointStoreError::Corrupt)?;
-        let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
+        let lease = self.checkpoint_connection()?;
+        let (owner, mut tx) = lease.begin().await?;
         let written = async {
             // A plain publication must never detach a coherent execution
             // receipt from its state. No downgrade/replacement API yet.
