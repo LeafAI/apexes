@@ -45,6 +45,8 @@ pub struct RecoverySelection {
     inventory_owner_sha256: String,
     receipt: CheckpointReceipt,
     initial_params: Vec<(String, Decimal)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_sha256: Option<String>,
 }
 
 pub(super) fn digest_valid(s: &str) -> bool {
@@ -66,13 +68,39 @@ impl RecoverySelection {
             inventory_owner_sha256,
             receipt,
             initial_params,
+            source_sha256: None,
         };
         selection.encode()?;
         Ok(selection)
     }
 
+    /// Retain the original source hash independently alongside the acknowledged
+    /// receipt. Do not derive this from a replacement script during recovery.
+    pub fn new_source_pinned(
+        inventory_owner_sha256: String,
+        receipt: CheckpointReceipt,
+        initial_params: HashMap<String, Decimal>,
+        source_sha256: String,
+    ) -> Result<Self> {
+        let mut selection = Self::new(inventory_owner_sha256, receipt, initial_params)?;
+        selection.version = 2;
+        selection.source_sha256 = Some(source_sha256);
+        selection.encode()?;
+        Ok(selection)
+    }
+
+    pub fn source_sha256(&self) -> Option<&str> {
+        self.source_sha256.as_deref()
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
-        if self.version != 1
+        if !matches!(
+            (self.version, self.source_sha256.as_deref()),
+            (1, None) | (2, Some(_))
+        ) || self
+            .source_sha256
+            .as_deref()
+            .is_some_and(|digest| !digest_valid(digest))
             || !digest_valid(&self.inventory_owner_sha256)
             || !digest_valid(&self.receipt.envelope_sha256)
             || !digest_valid(&self.receipt.identity.config_sha256)
@@ -238,6 +266,14 @@ impl<S: Strategy> StrategyStartup<S> {
                 }
                 selection.validate()?;
                 let receipt = selection.receipt();
+                if selection.source_sha256().is_some_and(|expected| {
+                    active.checkpoint_source_sha256() != Some(expected)
+                        || candidate.checkpoint_source_sha256() != Some(expected)
+                }) {
+                    return Err(CheckpointError::Identity.into());
+                }
+                apexes_strategy::checkpoint::verify_strategy_config(&active, &receipt.identity)?;
+                apexes_strategy::checkpoint::verify_strategy_config(&candidate, &receipt.identity)?;
                 let bytes = manager
                     .claim_strategy_startup(
                         receipt,
@@ -337,6 +373,40 @@ mod tests {
         }
         assert!(RecoverySelection::read(&directory).is_err());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn source_pinned_receipt_version_requires_exact_canonical_digest() {
+        let old = selection();
+        assert!(old.source_sha256().is_none());
+        let old_bytes = old.encode().unwrap();
+        assert!(!String::from_utf8_lossy(&old_bytes).contains("source_sha256"));
+        let pinned = RecoverySelection::new_source_pinned(
+            old.inventory_owner_sha256.clone(),
+            old.receipt.clone(),
+            old.initial_params(),
+            "d".repeat(64),
+        )
+        .unwrap();
+        let bytes = pinned.encode().unwrap();
+        let read: RecoverySelection = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read.encode().unwrap(), bytes);
+        assert_eq!(read.source_sha256(), Some("d".repeat(64).as_str()));
+        let mut missing = pinned.clone();
+        missing.source_sha256 = None;
+        assert!(missing.encode().is_err());
+        let mut wrong_version = pinned.clone();
+        wrong_version.version = 1;
+        assert!(wrong_version.encode().is_err());
+        assert!(
+            RecoverySelection::new_source_pinned(
+                old.inventory_owner_sha256.clone(),
+                old.receipt.clone(),
+                old.initial_params(),
+                "D".repeat(64)
+            )
+            .is_err()
+        );
     }
 
     #[test]
