@@ -396,3 +396,19 @@ live all-target Clippy, fmt/diff checks passed. This checks local owner
 identity, not proof of remote account identity, whole launch/risk config
 or exchange reconciliation; actual preflight side-effect refusal and
 external evidence remain open.
+
+## Actual engine preflight refusal
+
+The live-mode entry accepts a credential lookup function; production still
+uses the environment lookup. Missing credentials now fault managed health
+in the same preflight as owner refusal. The engine regression enters the
+actual live-mode function with injected fixture credentials, a deliberately
+unusable database URL and an independently selected source-pinned receipt.
+Both missing credentials and mismatched owner return the expected typed
+error within a bounded timeout, leave health latched after attempted
+readiness, leave risk/gateway/bus registrations empty and never write the
+readiness marker. This is a local refusal-path qualification, not an
+exchange packet trace or remote account proof. All 12 engine binary and
+48 engine library tests passed; strict engine/live all-target Clippy and
+format/diff checks passed. Remaining launch/risk identity, independent
+review and external evidence stay open.

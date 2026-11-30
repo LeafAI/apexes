@@ -658,6 +658,7 @@ async fn run_inner(
                 control_handle,
                 live_params,
                 stop_rx,
+                |name| std::env::var(name),
             )
             .await
         }
@@ -902,6 +903,7 @@ async fn run_live_mode(
     control_handle: apexes_backtest::ControlHandle,
     live_params: LiveModeParams,
     stop_signal: tokio::sync::oneshot::Receiver<()>,
+    credential_lookup: impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<(), EngineError> {
     let LiveModeParams {
         ready,
@@ -916,7 +918,13 @@ async fn run_live_mode(
     } = live_params;
 
     let binance_gateway =
-        resolve_binance_credentials(&credentials_ref, network, |name| std::env::var(name))?;
+        match resolve_binance_credentials(&credentials_ref, network, credential_lookup) {
+            Ok(gateway) => gateway,
+            Err(error) => {
+                kill_switch.fault("live credential preflight refused");
+                return Err(error.into());
+            }
+        };
 
     // Resolve and compare the actual credential/network/strategy/instrument
     // owner before opening a user-data stream, touching the database or
@@ -1428,6 +1436,7 @@ mod tests {
             owner
         );
         config.instruments.reverse();
+        let original_currency = config.instruments[0].base_currency.clone();
         config.instruments[0].base_currency = Some("DIFFERENT".into());
         assert!(matches!(
             resolve_live_inventory_owner(&gateway, &config, &startup),
@@ -1435,7 +1444,7 @@ mod tests {
                 apexes_live_trading::StrategyRecoveryError::InventoryOwnerMismatch
             ))
         ));
-        config.instruments[0].base_currency = Some("BASE".into());
+        config.instruments[0].base_currency = original_currency;
         let old_ref = config.strategy_ref.clone();
         config.strategy_ref = apexes_engine::StrategyRef::DriftScript {
             path: dir.join("other.drift"),
@@ -1447,6 +1456,91 @@ mod tests {
             ))
         ));
         config.strategy_ref = old_ref;
+        // Exercise the actual live entry, with injected test credentials and
+        // an unusable database URL. Refusal must precede any live registration,
+        // user stream request, DB access or readiness marker.
+        for missing in [false, true] {
+            let registry = Registry::new();
+            let gate = Arc::new(apexes_oms::KillSwitch::managed());
+            let ready = ReadyMarker::new("refused-recovery-test", 0);
+            let written = ready.written.clone();
+            let (control, _, _) = build_control_handle(std::time::Duration::from_secs(1));
+            let (_stop, stop_rx) = tokio::sync::oneshot::channel();
+            let SessionMode::Live {
+                network,
+                risk_limits,
+                credentials_ref,
+                auto_derisk_live,
+                reconcile_interval,
+                ..
+            } = config.mode.clone()
+            else {
+                unreachable!()
+            };
+            let refused = load_startup_strategy(&config, Some(&path)).unwrap();
+            let result = runtime
+                .block_on(tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    run_live_mode(
+                        &config,
+                        &registry,
+                        refused,
+                        control,
+                        LiveModeParams {
+                            ready,
+                            network,
+                            risk_limits,
+                            credentials_ref,
+                            auto_derisk_live,
+                            reconcile_interval,
+                            ems_postgres_url: "intentionally-invalid-url".into(),
+                            kill_switch: gate.clone(),
+                            stale_data_timeout: None,
+                        },
+                        stop_rx,
+                        |name| {
+                            if missing {
+                                return Err(std::env::VarError::NotPresent);
+                            }
+                            if name.ends_with("_API_KEY") {
+                                Ok("wrong-fixture-key".into())
+                            } else if name.ends_with("_API_SECRET") {
+                                Ok("fixture-secret".into())
+                            } else {
+                                Err(std::env::VarError::NotPresent)
+                            }
+                        },
+                    ),
+                ))
+                .expect("preflight must refuse without network waits");
+            if missing {
+                assert!(matches!(result, Err(EngineError::Credentials(_))));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(EngineError::StrategyRecovery(
+                        apexes_live_trading::StrategyRecoveryError::InventoryOwnerMismatch
+                    ))
+                ));
+            }
+            assert!(gate.is_engaged());
+            gate.startup_ready();
+            assert!(gate.blocks_submissions());
+            assert!(!written.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(
+                registry
+                    .try_one::<Arc<apexes_risk::CompositeRiskChecker>>()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                registry
+                    .try_one::<Arc<dyn ExecutionGateway>>()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(registry.get::<Arc<MarketEventBus>, Venue>().is_empty());
+        }
         let StrategyStartup::Restore {
             mut active,
             candidate,
