@@ -88,7 +88,7 @@ built in yet).
 |---|---|---|
 | `APEXES_CONTROL_TOKENS` | engine | `name:role:token[,...]` bearer tokens for `/session/ws` and `/metrics`; `role` is `operator` (may send commands) or `viewer` (read-only). Tokens must contain at least 16 visible ASCII characters; names are unique and appear in the audit log. Every credential must be distinct, including the legacy shared token. |
 | `APEXES_CONTROL_TOKEN` | engine | Legacy single shared operator token (audited as `shared`). Combine with, or use instead of, the above. **Live sessions refuse to start with neither.** |
-| `APEXES_AUDIT_LOG` | engine | Append-only JSONL audit trail (default `~/.apexes/audit-<session>.jsonl`). **Live sessions refuse to start if it cannot be opened.** |
+| `APEXES_AUDIT_LOG` | engine | Append-only JSONL audit trail (default `~/.apexes/audit-<session>.jsonl`). **Live sessions refuse to start if it cannot be opened.** New Unix audit files are created with mode 0600 (subject to umask). Secure the existing file and its parent directory yourself; existing modes are not changed. Monitor `FAILED to write audit record` errors: a record may be incomplete, and control actions are not rolled back. |
 | `APEXES_ENGINE_BIND` | engine | Listen address (default `127.0.0.1:0`; the image sets `0.0.0.0:9100`). |
 | `APEXES_GATEWAY_TOKEN` | gateway, engine | Bearer token for the gateway's `/market`; the engine sends it. |
 | `APEXES_NETWORK` | compose | `testnet` or `mainnet`: passed to the gateway as `--network`. Must equal the launch config's `network`. Required (no default). |
