@@ -9,18 +9,9 @@
 //! against ClickHouse insert efficiency (one-row-at-a-time inserts are
 //! wasteful). Runs until `stop_signal` fires, or the underlying
 //! `MarketEventBus`-adapted stream ends (via `receiver_into_stream`) --
-//! note that because `MarketEventBus` holds its broadcast sender open
-//! for its whole connected lifetime, that stream only ends if the
-//! `MarketEventBus` itself is dropped, NOT merely because the real
-//! upstream provider's own connection dropped (a provider-level
-//! disconnect is currently only visible via a
-//! `tracing::info!`/`tracing::warn!` log from `MarketEventBus`'s
-//! internal forwarding task, not by this loop returning) -- this
-//! differs from this function's pre-`MarketEventBus` behavior, where a
-//! provider stream ending always ended the loop too. Callers relying
-//! on upstream-disconnect-terminates-the-loop semantics should track
-//! this as a known gap (see the message-bus integration plan's final
-//! review) rather than assume it still holds.
+//! buffered observations are flushed on either exit. A failed write is
+//! surfaced to the caller; it is not an acknowledged durable batch and is
+//! never automatically retried after an ambiguous storage outcome.
 
 use apexes_core::{ApexesError, Instrument, MarketEvent};
 use apexes_message_bus::{MarketEventBus, receiver_into_stream};
@@ -65,31 +56,63 @@ impl Buffers {
     }
 }
 
-async fn flush_if_nonempty(writer: &StorageWriter, buffer: &mut Vec<MarketEvent>) {
-    if buffer.is_empty() {
-        return;
-    }
-    if let Err(error) = writer.write_batch(buffer).await {
-        tracing::error!(
-            ?error,
-            count = buffer.len(),
-            "run_ingestion_loop: write_batch failed, dropping buffered batch"
-        );
-    }
-    buffer.clear();
+#[async_trait::async_trait]
+trait IngestionWriter: Sync {
+    async fn write(&self, events: &[MarketEvent]) -> Result<(), apexes_storage::StorageError>;
 }
 
-async fn flush_all(writer: &StorageWriter, buffers: &mut Buffers) {
-    flush_if_nonempty(writer, &mut buffers.tick).await;
-    flush_if_nonempty(writer, &mut buffers.depth).await;
-    flush_if_nonempty(writer, &mut buffers.bar).await;
-    flush_if_nonempty(writer, &mut buffers.trade).await;
-    flush_if_nonempty(writer, &mut buffers.mark_price).await;
+#[async_trait::async_trait]
+impl IngestionWriter for StorageWriter {
+    async fn write(&self, events: &[MarketEvent]) -> Result<(), apexes_storage::StorageError> {
+        self.write_batch(events).await
+    }
+}
+
+async fn flush_if_nonempty(
+    writer: &impl IngestionWriter,
+    buffer: &mut Vec<MarketEvent>,
+) -> Result<(), ApexesError> {
+    if buffer.is_empty() {
+        return Ok(());
+    }
+    writer
+        .write(buffer)
+        .await
+        .map_err(|error| ApexesError::ConnectionFailed {
+            reason: format!(
+                "ingestion batch of {} events was not acknowledged; reconciliation required",
+                buffer.len()
+            ),
+            source_detail: Some(error.to_string()),
+        })?;
+    buffer.clear();
+    Ok(())
+}
+
+async fn flush_all(
+    writer: &impl IngestionWriter,
+    buffers: &mut Buffers,
+) -> Result<(), ApexesError> {
+    flush_if_nonempty(writer, &mut buffers.tick).await?;
+    flush_if_nonempty(writer, &mut buffers.depth).await?;
+    flush_if_nonempty(writer, &mut buffers.bar).await?;
+    flush_if_nonempty(writer, &mut buffers.trade).await?;
+    flush_if_nonempty(writer, &mut buffers.mark_price).await?;
+    Ok(())
 }
 
 pub async fn run_ingestion_loop(
     bus: &MarketEventBus,
     writer: &StorageWriter,
+    instruments: &[Instrument],
+    stop_signal: oneshot::Receiver<()>,
+) -> Result<(), ApexesError> {
+    run_ingestion(bus, writer, instruments, stop_signal).await
+}
+
+async fn run_ingestion(
+    bus: &MarketEventBus,
+    writer: &impl IngestionWriter,
     instruments: &[Instrument],
     mut stop_signal: oneshot::Receiver<()>,
 ) -> Result<(), ApexesError> {
@@ -97,27 +120,29 @@ pub async fn run_ingestion_loop(
     let mut buffers = Buffers::default();
     let mut flush_timer = tokio::time::interval(FLUSH_INTERVAL);
     flush_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate initial tick before accumulating events.
+    flush_timer.tick().await;
 
     loop {
         tokio::select! {
             _ = &mut stop_signal => {
                 tracing::info!("run_ingestion_loop: stop signal received, flushing remaining buffers");
-                flush_all(writer, &mut buffers).await;
+                flush_all(writer, &mut buffers).await?;
                 return Ok(());
             }
             event = stream.next() => {
                 let Some(event) = event else {
                     tracing::warn!("run_ingestion_loop: provider stream ended, flushing remaining buffers");
-                    flush_all(writer, &mut buffers).await;
+                    flush_all(writer, &mut buffers).await?;
                     return Ok(());
                 };
                 buffers.push(event);
                 if buffers.any_over_size_threshold() {
-                    flush_all(writer, &mut buffers).await;
+                    flush_all(writer, &mut buffers).await?;
                 }
             }
             _ = flush_timer.tick() => {
-                flush_all(writer, &mut buffers).await;
+                flush_all(writer, &mut buffers).await?;
             }
         }
     }
@@ -164,6 +189,85 @@ mod tests {
         let mut buffers = Buffers::default();
         buffers.push(sample_trade());
         assert!(!buffers.any_over_size_threshold());
+    }
+
+    struct FiniteFeed(Vec<MarketEvent>);
+
+    #[async_trait::async_trait]
+    impl apexes_core::MarketDataProvider for FiniteFeed {
+        async fn subscribe(
+            &self,
+            _: &[Instrument],
+        ) -> Result<futures::stream::BoxStream<'static, MarketEvent>, ApexesError> {
+            Ok(Box::pin(futures::stream::iter(self.0.clone())))
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingWriter {
+        batches: std::sync::Mutex<Vec<Vec<MarketEvent>>>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl IngestionWriter for RecordingWriter {
+        async fn write(&self, events: &[MarketEvent]) -> Result<(), apexes_storage::StorageError> {
+            self.batches.lock().unwrap().push(events.to_vec());
+            if self.fail {
+                Err(apexes_storage::StorageError::QueryFailed {
+                    reason: "injected unacknowledged write".into(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn finite_feed_flushes_exactly_once_and_refuses_unacknowledged_write() {
+        for fail in [false, true] {
+            let events: Vec<_> = (0..2)
+                .map(|id| {
+                    let MarketEvent::Trade(mut trade) = sample_trade() else {
+                        unreachable!()
+                    };
+                    trade.trade_id = Some(id.to_string());
+                    MarketEvent::Trade(trade)
+                })
+                .collect();
+            let bus = MarketEventBus::new(Box::new(FiniteFeed(events.clone())));
+            let writer = RecordingWriter {
+                fail,
+                ..Default::default()
+            };
+            let (_stop, receiver) = oneshot::channel();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_ingestion(&bus, &writer, &[sample_instrument_for_bus_test()], receiver),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.is_err(), fail);
+            if let Err(error) = result {
+                assert!(error.to_string().contains("not acknowledged"));
+            }
+            let batches = writer.batches.lock().unwrap();
+            assert_eq!(
+                batches.len(),
+                1,
+                "final batch must be attempted once without retry"
+            );
+            let ids: Vec<_> = batches[0]
+                .iter()
+                .map(|event| {
+                    let MarketEvent::Trade(trade) = event else {
+                        panic!("unexpected variant")
+                    };
+                    trade.trade_id.as_deref().unwrap()
+                })
+                .collect();
+            assert_eq!(ids, ["0", "1"]);
+        }
     }
 
     use apexes_message_bus::test_support::MockMarketDataProvider;
