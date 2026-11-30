@@ -776,7 +776,11 @@ async fn run_backtest_mode(
             date_range.clone(),
         ));
     }
-    let market_data = CombinedMarketDataSource::new(sources);
+    let market_data = if launch_config.event_latency.is_some() {
+        CombinedMarketDataSource::new_observation_ordered(sources)
+    } else {
+        CombinedMarketDataSource::new(sources)
+    };
 
     let config = BacktestConfig {
         instruments: launch_config.instruments.clone(),

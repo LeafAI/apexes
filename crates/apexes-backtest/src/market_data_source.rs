@@ -123,6 +123,15 @@ pub(crate) fn event_timestamp(event: &MarketEvent) -> chrono::DateTime<chrono::U
     }
 }
 
+/// Normalize an unsealed storage export to earliest causal availability.
+/// Stable sorting preserves supplied tie order; never use this to repair a
+/// sealed receipt or infer actual live arrival order/source completeness.
+pub fn order_unsealed_observations(events: &mut [MarketEvent]) -> Result<(), ApexesError> {
+    events.sort_by_key(observation_timestamp);
+    crate::replay_identity::validate_observation_order(events, true)
+        .map_err(|reason| ApexesError::InvalidBacktestConfig { reason })
+}
+
 /// Earliest causal historical observation time. This is not an attested
 /// live arrival time; the historical bar model exposes OHLC at close.
 pub(crate) fn observation_timestamp(event: &MarketEvent) -> chrono::DateTime<chrono::Utc> {
