@@ -132,3 +132,11 @@ python3 scripts/qualify_public_observation_clock.py --server time.nist.gov
 ```
 
 This read-only wrapper uses the same resolved UDP endpoint before and after the public Spot probe. It rejects unmatched/unsynchronized replies, RTT over one second, wall/monotonic disagreement over 50 ms, and an offset interval outside ±500 ms after widening for advertised root distance and local sampling tolerance. The probe subprocess is bounded to 180 seconds; DNS resolution uses the system resolver. Retain the combined output and successful exit status together; a first sample alone is not qualification. Plain NTP is unauthenticated and samples do not prove continuous clock accuracy or metrological traceability. It does not change the host clock or authorize trading.
+
+For real public Spot gateway-to-engine subscriber qualification, run:
+
+```sh
+cargo test -p apexes-engine --test public_gateway_observation --locked -- --ignored --nocapture --test-threads=1
+```
+
+This read-only probe uses the production public provider, authenticated local gateway router and network-checked guarded engine subscriber. After the first shared trade it compares every trade and one-second bar against an independent gateway broadcast receiver in exact order. It requires three distinct populated closed bars after the startup bucket with prior observed trades, bounded by 30 seconds and 100,000 events. No account, order execution, strategy or database is used; this is not a full live session or proof of upstream completeness.
