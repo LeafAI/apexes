@@ -15,6 +15,7 @@ pub mod dex_provider;
 pub mod eth_rpc_provider;
 mod finalized_trades;
 mod journal;
+mod reconnect;
 mod v2_normalization;
 
 pub use config::EthRpcConfig;
@@ -28,3 +29,5 @@ pub use finalized_trades::{
 
 pub use journal::FinalizedTradeJournal;
 pub use v2_normalization::{V2_SWAP_EVENT_TOPIC0, normalize_v2_swap};
+
+pub use reconnect::JournalPollingConfig;
