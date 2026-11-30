@@ -580,6 +580,36 @@ impl Drop for EmsStartupGuard<'_> {
     }
 }
 
+// Protect cancellation before readiness, including an unacknowledged
+// durable claim and subscription setup. Normal completion and already
+// running sessions are not reclassified as startup failures.
+struct ManagedStartupGuard {
+    manager_gate: Option<Arc<apexes_oms::KillSwitch>>,
+    config_gate: Option<Arc<apexes_oms::KillSwitch>>,
+    completed: bool,
+}
+
+impl Drop for ManagedStartupGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        for gate in [&self.manager_gate, &self.config_gate]
+            .into_iter()
+            .flatten()
+        {
+            if matches!(
+                gate.phase(),
+                Some(
+                    apexes_oms::SessionPhase::Initializing | apexes_oms::SessionPhase::Reconciling
+                )
+            ) {
+                gate.fault("managed startup failed or was cancelled before readiness");
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_live_trading_inner<S: Strategy>(
     config: LiveTradingConfig,
@@ -616,6 +646,11 @@ async fn run_live_trading_inner<S: Strategy>(
             reason: format!("registry lookup for VolumeCurveProvider failed: {error}"),
         })?;
 
+    let mut managed_startup = ManagedStartupGuard {
+        manager_gate: order_manager.submission_gate(),
+        config_gate: config.kill_switch.clone(),
+        completed: false,
+    };
     let (strategy, restored_through) =
         startup
             .prepare(&mut order_manager, &config)
@@ -846,6 +881,7 @@ async fn run_live_trading_inner<S: Strategy>(
     .await;
     halt_tasks.shutdown().await;
     let report = report?;
+    managed_startup.completed = true;
 
     // `UnifiedLoopReport` (a `BacktestReport` alias) carries
     // `overall: SerializablePerformanceSummary` (a serde-derived

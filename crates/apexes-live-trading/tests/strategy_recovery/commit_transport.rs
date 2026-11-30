@@ -58,6 +58,10 @@ impl Relay {
         Self::start_matching(url, fault, b"INSERT INTO strategy_checkpoint_batch VALUES").await
     }
 
+    pub(super) async fn start_startup_claim(url: &str, fault: Fault) -> Self {
+        Self::start_matching(url, fault, b"INSERT INTO strategy_checkpoint_startup_claim").await
+    }
+
     pub(super) async fn start_ems_migration(url: &str, fault: Fault) -> Self {
         assert_ne!(fault, Fault::CancelStaging);
         Self::start_matching(url, fault, b"CREATE TABLE IF NOT EXISTS parent_orders").await
@@ -203,7 +207,7 @@ async fn forward_server<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> io::Result<()> {
     loop {
         let frame = packet(&mut reader, true).await?;
-        // Interrupt the first batch-header write after the server executes
+        // Interrupt the selected INSERT after the server executes
         // it but before SQLx can acknowledge the still-uncommitted INSERT.
         if fault == Fault::CancelStaging
             && target.load(Ordering::SeqCst)

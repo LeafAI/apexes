@@ -138,3 +138,38 @@ legacy startup regression and both migration transport regression functions
 passed (11 distinct test functions), strict OMS/EMS/live all-target Clippy,
 format and diff checks passed. Remaining cancellation windows outside EMS
 construction and independent review are not qualified by this change.
+
+## Remaining pre-readiness cancellation windows
+
+The real runner could be dropped while awaiting the durable claim without
+latching managed health. The observed PostgreSQL head-wait regression
+reproduced this gap. A pre-readiness drop guard now covers strategy
+preparation through subscription and the event loop, faulting initializing
+or reconciling manager/config gates if execution fails or is abandoned.
+The narrow EMS construction guard remains; successful runner completion
+and already-running sessions are not reclassified as startup failures.
+Three observed cancellation schedules cover the claim head-row wait,
+a pending provider subscription, and a subscribed stream that supplies
+no usable market event. All refuse readiness and callbacks, preserve the
+original head, and retain zero claims before admission or one claim after
+admission. Twelve focused integration tests, strict OMS/EMS/live all-target
+Clippy, formatting and diff checks passed. Claim COMMIT transport faults,
+subscription refusal, independent review and external evidence remain open.
+
+## Startup claim transport and subscription refusal
+
+The actual restored runner is challenged through the existing wire relay
+selecting the startup claim INSERT. Five schedules cover disconnect before
+COMMIT, lost successful acknowledgement, cancellation after INSERT, before
+COMMIT, and after server COMMIT. Independent reopened opening inspection
+and claim count distinguish rollback from a consumed claim; the original
+head remains unchanged. Managed health latches, no strategy callbacks run,
+and no readiness is granted. A fresh independently qualified startup
+succeeds only after confirmed rollback; a durable claim always refuses
+reuse. The actual provider subscription error after admission likewise
+faults health and preserves the consumed claim and original head. No new
+retry or recovery authority is introduced. All eight atomic, five startup
+and one restore regression passed (14 distinct functions); strict
+OMS/EMS/live all-target Clippy, formatting and diff checks passed.
+Multi-instrument readiness, pre-readiness stop boundaries and independent
+review remain to be qualified.

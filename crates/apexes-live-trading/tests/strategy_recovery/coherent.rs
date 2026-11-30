@@ -14617,6 +14617,243 @@ async fn ordinary_terminal_and_periodic_prefix_refuse_ems_history_committed_duri
     }
 }
 
+struct PendingStartupFeed {
+    reached: Arc<tokio::sync::Notify>,
+    during_subscribe: bool,
+}
+
+#[async_trait]
+impl MarketDataProvider for PendingStartupFeed {
+    async fn subscribe(
+        &self,
+        _: &[Instrument],
+    ) -> Result<BoxStream<'static, MarketEvent>, ApexesError> {
+        if self.during_subscribe {
+            self.reached.notify_one();
+            return futures::future::pending().await;
+        }
+        let reached = self.reached.clone();
+        Ok(Box::pin(futures::stream::poll_fn(move |_| {
+            reached.notify_one();
+            std::task::Poll::Pending
+        })))
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_startup_cancellation_faults_before_readiness() {
+    for stage in 0..3 {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let reg = registry_with(
+            Arc::new(MockExecutionGateway::new()),
+            Arc::new(PendingStartupFeed {
+                reached: reached.clone(),
+                during_subscribe: stage == 1,
+            }),
+        );
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        let (stop, receiver) = oneshot::channel();
+        let run = run_live_trading_with_startup(
+            config,
+            &reg,
+            restore_startup(selection.clone(), probe),
+            manager,
+            futures::stream::empty(),
+            receiver,
+        );
+        let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        if stage == 0 {
+            cancel_observed_head_wait(&pool, async { run.await.map(|_| ()) }).await;
+        } else {
+            let mut run = Box::pin(run);
+            tokio::select! {
+                _ = &mut run => panic!("runner returned before startup cancellation stage {stage}"),
+                hit = tokio::time::timeout(Duration::from_secs(10), reached.notified()) => hit.unwrap(),
+            }
+            drop(run);
+        }
+        drop(stop);
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(
+            health.is_engaged(),
+            "startup cancellation did not latch health at stage {stage}"
+        );
+        health.startup_ready();
+        assert!(health.blocks_submissions());
+        assert_eq!(fixture.claim_count().await, i64::from(stage != 0));
+        assert_old_head(&fixture, &selection).await;
+        pool.close().await;
+        fixture.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_startup_faults_on_claim_commit_interruption() {
+    use super::commit_transport::{Fault, Relay};
+    for fault in [
+        Fault::Before,
+        Fault::After,
+        Fault::CancelStaging,
+        Fault::CancelBefore,
+        Fault::CancelAfter,
+    ] {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let relay = Relay::start_startup_claim(&fixture.url, fault).await;
+        let proxied = Fixture {
+            admin: fixture.admin.clone(),
+            schema: fixture.schema.clone(),
+            url: relay.url.clone(),
+        };
+        let reg = registry();
+        let (manager, config, health) = proxied.manager(&reg).await;
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        let (stop, receiver) = oneshot::channel();
+        let mut run = Box::pin(run_live_trading_with_startup(
+            config,
+            &reg,
+            restore_startup(selection.clone(), probe),
+            manager,
+            futures::stream::empty(),
+            receiver,
+        ));
+        if fault.cancellation() {
+            tokio::select! {
+                _ = &mut run => panic!("runner returned before claim interruption"),
+                hit = tokio::time::timeout(Duration::from_secs(10), relay.hit()) => hit.unwrap(),
+            }
+            drop(run);
+            tokio::time::timeout(Duration::from_secs(5), relay.release())
+                .await
+                .unwrap();
+        } else {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(10), run)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        drop(stop);
+        relay.verify(fault);
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(
+            health.is_engaged(),
+            "claim interruption did not latch health: {fault:?}"
+        );
+        health.startup_ready();
+        assert!(health.blocks_submissions());
+        drop(relay);
+        // Reopen independently rather than reusing any uncertain connection.
+        let mut store = fixture.store().await;
+        let opening = store
+            .inspect_opening_checkpoint(selection.receipt(), OWNER_SHA256, &fixture.url)
+            .await;
+        assert_eq!(
+            opening.is_ok(),
+            !fault.committed(),
+            "unexpected opening qualification: {fault:?}"
+        );
+        drop(store);
+        assert_eq!(fixture.claim_count().await, i64::from(fault.committed()));
+        assert_old_head(&fixture, &selection).await;
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        let result = run_startup(
+            config,
+            &reg,
+            restore_startup(selection.clone(), probe),
+            manager,
+        )
+        .await;
+        if fault.committed() {
+            assert!(result.is_err());
+            assert!(health.is_engaged());
+            assert!(observed.lock().unwrap().is_empty());
+        } else {
+            assert!(
+                result.is_ok(),
+                "fresh independently qualified startup refused after exact rollback"
+            );
+            assert!(!health.is_engaged());
+            assert!(!observed.lock().unwrap().is_empty());
+        }
+        assert_eq!(fixture.claim_count().await, 1);
+        assert_old_head(&fixture, &selection).await;
+        fixture.cleanup().await;
+    }
+}
+
+struct RefusedStartupFeed;
+
+#[async_trait]
+impl MarketDataProvider for RefusedStartupFeed {
+    async fn subscribe(
+        &self,
+        _: &[Instrument],
+    ) -> Result<BoxStream<'static, MarketEvent>, ApexesError> {
+        Err(ApexesError::SubscriptionFailed {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            reason: "injected startup subscription refusal".into(),
+            source_detail: None,
+        })
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_startup_subscription_refusal_consumes_claim_and_latches_health() {
+    let fixture = Fixture::new().await;
+    let selection = fixture.seed().await;
+    let reg = registry_with(
+        Arc::new(MockExecutionGateway::new()),
+        Arc::new(RefusedStartupFeed),
+    );
+    let (manager, config, health) = fixture.manager(&reg).await;
+    let probe = Probe::new(0);
+    let observed = probe.observed.clone();
+    assert!(
+        run_startup(
+            config,
+            &reg,
+            restore_startup(selection.clone(), probe),
+            manager
+        )
+        .await
+        .is_err()
+    );
+    assert!(observed.lock().unwrap().is_empty());
+    assert!(health.is_engaged());
+    health.startup_ready();
+    assert!(health.blocks_submissions());
+    assert_eq!(fixture.claim_count().await, 1);
+    assert_old_head(&fixture, &selection).await;
+    let reg = registry();
+    let (manager, config, health) = fixture.manager(&reg).await;
+    assert!(
+        run_startup(
+            config,
+            &reg,
+            restore_startup(selection.clone(), Probe::new(0)),
+            manager
+        )
+        .await
+        .is_err()
+    );
+    assert!(health.is_engaged());
+    assert_eq!(fixture.claim_count().await, 1);
+    fixture.cleanup().await;
+}
+
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn managed_startup_faults_on_ems_migration_commit_interruption() {
