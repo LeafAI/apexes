@@ -434,6 +434,7 @@ fn load_startup_strategy(
     };
     let selection = RecoverySelection::read(path)?;
     selection.verify_launch_policy(&config.live_recovery_policy_sha256()?)?;
+    selection.connected_database_identity()?;
     let source_sha256 = selection
         .source_sha256()
         .ok_or(EngineError::StrategyRecoveryFingerprint)?;
@@ -921,6 +922,27 @@ async fn run_live_mode(
         }
     };
 
+    // For explicit recovery, refuse the connected database mismatch before
+    // initialization DDL, user-stream opening or execution registration.
+    let qualified_store = if let StrategyStartup::Restore { selection, .. } = &strategy {
+        let result = async {
+            let expected = selection.connected_database_identity()?;
+            let mut store = OrderStore::new_qualified(&ems_postgres_url, &expected).await?;
+            store.bind_spot_inventory(&owner).await?;
+            Ok::<_, EngineError>(store)
+        }
+        .await;
+        match result {
+            Ok(store) => Some(store),
+            Err(error) => {
+                kill_switch.fault("connected database preflight refused");
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+
     if matches!(&strategy, StrategyStartup::Restore { .. }) {
         registry.register::<apexes_live_trading::IndependentLaunchPolicy, ()>(
             (),
@@ -971,8 +993,14 @@ async fn run_live_mode(
     // Bind the dedicated database before reconciling any old client IDs
     // against the exchange. Session IDs are ephemeral; strategy reference,
     // credential fingerprint, network and instrument identity are stable.
-    let mut order_store = OrderStore::new(&ems_postgres_url).await?;
-    order_store.bind_spot_inventory(&owner).await?;
+    let order_store = match qualified_store {
+        Some(store) => store,
+        None => {
+            let mut store = OrderStore::new(&ems_postgres_url).await?;
+            store.bind_spot_inventory(&owner).await?;
+            store
+        }
+    };
     let fee_journal =
         order_store
             .fee_journal()
@@ -1311,12 +1339,14 @@ mod tests {
             )
             .unwrap();
         let policy_sha256 = config.live_recovery_policy_sha256().unwrap();
-        let selection = RecoverySelection::new_launch_pinned(
+        let database = apexes_oms::ConnectedDatabaseIdentity::from_sha256("d".repeat(64)).unwrap();
+        let selection = RecoverySelection::new_database_pinned(
             owner_sha256,
             receipt.clone(),
             params.clone(),
             source_sha256.clone(),
             policy_sha256.clone(),
+            &database,
         )
         .unwrap();
         let dir =
@@ -1349,6 +1379,23 @@ mod tests {
             load_startup_strategy(&config, Some(&unbound_policy)),
             Err(EngineError::StrategyRecovery(
                 apexes_live_trading::StrategyRecoveryError::LaunchPolicyMismatch
+            ))
+        ));
+        let unbound_database = dir.join("unbound-database.json");
+        RecoverySelection::new_launch_pinned(
+            "b".repeat(64),
+            receipt.clone(),
+            params.clone(),
+            source_sha256.clone(),
+            policy_sha256.clone(),
+        )
+        .unwrap()
+        .write_new(&unbound_database)
+        .unwrap();
+        assert!(matches!(
+            load_startup_strategy(&config, Some(&unbound_database)),
+            Err(EngineError::StrategyRecovery(
+                apexes_live_trading::StrategyRecoveryError::DatabaseIdentityMismatch
             ))
         ));
         let original_mode = config.mode.clone();
@@ -1443,12 +1490,13 @@ mod tests {
         let mut wrong_receipt = receipt.clone();
         wrong_receipt.identity = wrong_identity;
         let wrong_path = dir.join("wrong.json");
-        RecoverySelection::new_launch_pinned(
+        RecoverySelection::new_database_pinned(
             "b".repeat(64),
             wrong_receipt,
             params.clone(),
             source_sha256.clone(),
             policy_sha256.clone(),
+            &database,
         )
         .unwrap()
         .write_new(&wrong_path)
@@ -1458,12 +1506,13 @@ mod tests {
             Err(EngineError::StrategyRecoveryFingerprint)
         ));
         let wrong_params_path = dir.join("wrong-params.json");
-        RecoverySelection::new_launch_pinned(
+        RecoverySelection::new_database_pinned(
             "b".repeat(64),
             receipt.clone(),
             HashMap::from([("hot".into(), dec!(8))]),
             source_sha256.clone(),
             policy_sha256.clone(),
+            &database,
         )
         .unwrap()
         .write_new(&wrong_params_path)

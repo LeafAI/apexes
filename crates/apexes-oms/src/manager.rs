@@ -263,6 +263,17 @@ impl OrderManager {
     /// Only a fresh reconciled managed session with no execution history
     /// may claim an explicitly selected checkpoint. The store checks the
     /// durable journal (including zero-fill orders and EMS parents).
+    pub async fn verify_connected_database(
+        &mut self,
+        expected: &crate::ConnectedDatabaseIdentity,
+    ) -> Result<(), OmsError> {
+        let result = self.store.verify_connected_database(expected).await;
+        if result.is_err() {
+            self.report_health_fault("connected database identity refused");
+        }
+        result
+    }
+
     pub async fn claim_strategy_startup(
         &mut self,
         expected: &apexes_strategy::checkpoint::CheckpointReceipt,
