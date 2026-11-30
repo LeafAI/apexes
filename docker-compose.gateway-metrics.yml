@@ -1,0 +1,17 @@
+# Optional third Compose file, after docker-compose.monitoring.yml.
+# Apply the gateway changes only during an approved restart window.
+services:
+  market-data-gateway:
+    environment:
+      APEXES_GATEWAY_METRICS_TOKEN_FILE: /run/secrets/gateway_metrics_token
+    secrets:
+      - gateway_metrics_token
+  prometheus:
+    volumes:
+      - ./deploy/monitoring/prometheus/scrape.d/gateway.yml:/etc/prometheus/scrape.d/gateway.yml:ro
+    secrets:
+      - gateway_metrics_token
+
+secrets:
+  gateway_metrics_token:
+    file: ${APEXES_GATEWAY_METRICS_TOKEN_FILE:?set path to gateway metrics token file}

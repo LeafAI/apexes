@@ -33,12 +33,21 @@ export APEXES_NETWORK=testnet
 export APEXES_MONITORING_TOKEN_FILE="$tmp/token"
 export APEXES_GRAFANA_PASSWORD_FILE="$tmp/password"
 export APEXES_MONITORING_DASHBOARD_FILE="$tmp/apexes-engine.json"
+export APEXES_GATEWAY_METRICS_TOKEN_FILE="$tmp/token"
 docker compose -f docker-compose.yml -f docker-compose.monitoring.yml --profile monitoring config --quiet
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml -f docker-compose.gateway-metrics.yml --profile monitoring config --quiet
 image=prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
 docker run --rm --network none --entrypoint /bin/promtool \
     -v "$root/deploy/monitoring/prometheus/prometheus.yml:/etc/prometheus/apexes.yml:ro" \
     -v "$root/deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro" \
     -v "$tmp/token:/run/secrets/engine_metrics_token:ro" \
+    "$image" check config /etc/prometheus/apexes.yml
+docker run --rm --network none --entrypoint /bin/promtool \
+    -v "$root/deploy/monitoring/prometheus/prometheus.yml:/etc/prometheus/apexes.yml:ro" \
+    -v "$root/deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro" \
+    -v "$root/deploy/monitoring/prometheus/scrape.d/gateway.yml:/etc/prometheus/scrape.d/gateway.yml:ro" \
+    -v "$tmp/token:/run/secrets/engine_metrics_token:ro" \
+    -v "$tmp/token:/run/secrets/gateway_metrics_token:ro" \
     "$image" check config /etc/prometheus/apexes.yml
 docker run --rm --network none --entrypoint /bin/promtool \
     -v "$root:/repo:ro" "$image" test rules /repo/deploy/monitoring/prometheus/alerts.test.yml

@@ -590,6 +590,7 @@ dependencies = [
  "clap",
  "core_affinity",
  "futures",
+ "reqwest",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
