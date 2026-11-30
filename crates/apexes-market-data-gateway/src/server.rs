@@ -200,6 +200,7 @@ async fn audit_access(State(state): State<AccessState>, request: Request, next: 
         (true, false, _) => "anonymous",
         (true, true, "market") => "market-shared",
         (true, true, "dex-history") => "dex-history-shared",
+        (true, true, "dex-live") => "dex-live-shared",
         (true, true, _) => "metrics-shared",
     };
     let response = if authorized {

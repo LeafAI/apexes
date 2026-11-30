@@ -29,6 +29,7 @@
 
 mod book_cache;
 pub mod dex_history;
+pub mod dex_live;
 pub mod gateway;
 mod metrics;
 pub mod persistence;
