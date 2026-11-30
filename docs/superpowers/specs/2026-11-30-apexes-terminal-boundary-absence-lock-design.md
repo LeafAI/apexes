@@ -23,3 +23,27 @@ fix, refusal and exact reinspection after release qualify. All six atomic
 integration tests pass locally, including transport and managed cancellation.
 Strict all-target Clippy for OMS/live-trading, formatting and diff checks pass.
 Hosted CI and independent review remain required; no new recovery authority.
+
+## Opening admission predicate qualification
+
+The explicit opening inspector and one-time startup claim previously
+read empty execution/claim/batch predicates without excluding independent
+writers. Both now use the same opening qualification: bounded transaction
+lock and statement timeouts, startup-claim table and terminal-boundary
+table writer exclusion, exact bound head, journal SHARE locks (including
+existing EMS parent and child tables), batch locks, and absence checks.
+The original claim is still inserted exactly once, synchronously. No
+claim is made by opening inspection. Existing legacy startup and ordinary
+publication are unchanged; no protection against concurrent arbitrary DDL
+or post-transaction mutations is asserted.
+
+The new regression independently holds each of seven table writer locks
+and requires both read-only inspection and managed startup claim refusal,
+no durable claim or head change, and successful reinspection after release.
+Before the fix the orders-lock case incorrectly succeeded. The existing
+managed publication contention fixture now introduces its writer lock only
+after the second accepted order proves startup completed, so admission
+refusal cannot masquerade as publication qualification. Four opening tests,
+one zero-fill/semantic-claim regression and all six atomic integration tests
+passed; strict OMS/live-trading all-target Clippy and format/diff checks pass.
+Hosted CI and independent review remain required.

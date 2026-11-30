@@ -472,7 +472,7 @@ fn validate_staging_batch(
 
 // An empty boundary has no row to lock. Exclude independent boundary
 // writers before choosing the acknowledged/unchanged branch or staging.
-async fn lock_terminal_boundary(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+pub(super) async fn lock_terminal_boundary(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     sqlx::query("LOCK TABLE strategy_checkpoint_boundary IN SHARE ROW EXCLUSIVE MODE NOWAIT")
         .execute(&mut **tx)
         .await?;
@@ -482,7 +482,7 @@ async fn lock_terminal_boundary(tx: &mut Transaction<'_, Postgres>) -> Result<()
 // Atomic staging and restart inspection lock the claim, terminal boundary
 // table, bound head, journal, then batch tables. Ordinary paths retain
 // their existing one-time semantics.
-async fn lock_batch(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+pub(super) async fn lock_batch(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     sqlx::query("LOCK TABLE strategy_checkpoint_batch, strategy_checkpoint_batch_members IN SHARE ROW EXCLUSIVE MODE NOWAIT")
         .execute(&mut **tx).await?;
     Ok(())

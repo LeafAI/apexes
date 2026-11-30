@@ -2169,8 +2169,8 @@ async fn exercise_periodic_candidates(
         };
         config.market_condition_config = Some(progression_market_config(true));
         config.initial_balances.insert("BTC".into(), dec!(0));
-        // A separate transaction holds a writer-conflicting lock, compatible
-        // with the earlier detached candidate and startup reads.
+        // The advisory blocker affects only the test-only INSERT trigger.
+        // Table contention must be introduced after the startup claim.
         let mut wait_observer = None;
         let contender = if cancel_database_wait {
             let mut tx = pool.begin().await.unwrap();
@@ -2183,10 +2183,6 @@ async fn exercise_periodic_candidates(
                 .await
                 .unwrap();
             wait_observer = Some((pid, pool.acquire().await.unwrap()));
-            Some(tx)
-        } else if let Some(lock) = batch_lock {
-            let mut tx = pool.begin().await.unwrap();
-            sqlx::query(lock).execute(&mut *tx).await.unwrap();
             Some(tx)
         } else {
             None
@@ -2223,6 +2219,7 @@ async fn exercise_periodic_candidates(
             let mut sent = vec![first];
             let mut ids = vec![];
             let mut journal_digests = vec![];
+            let mut publication_blocker = None;
             for ordinal in 1..=2i64 {
                 let (id, exchange_id) = tokio::time::timeout(Duration::from_secs(15), async {
                     loop {
@@ -2233,6 +2230,13 @@ async fn exercise_periodic_candidates(
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 }).await.unwrap();
+                if ordinal == 2
+                    && let Some(lock) = batch_lock
+                {
+                    let mut tx = pool.begin().await.unwrap();
+                    sqlx::query(lock).execute(&mut *tx).await.unwrap();
+                    publication_blocker = Some(tx);
+                }
                 // The first candidate has already completed when the
                 // second accepted order exists. The original head and
                 // claim must still be byte-for-byte unchanged.
@@ -2306,7 +2310,7 @@ async fn exercise_periodic_candidates(
                     sent.push(trade);
                 }
             }
-            (sent, ids, journal_digests, market_tx)
+            (sent, ids, journal_digests, market_tx, publication_blocker)
         });
         let staging_dir =
             std::env::temp_dir().join(format!("apexes-actual-stop-{}", uuid::Uuid::new_v4()));
@@ -2382,7 +2386,10 @@ async fn exercise_periodic_candidates(
             }
             relay.verify(fault);
         }
-        let (sent, ids, journal_digests, _feed) = driver.await.unwrap();
+        let (sent, ids, journal_digests, _feed, publication_blocker) = driver.await.unwrap();
+        if let Some(tx) = publication_blocker {
+            tx.rollback().await.unwrap();
+        }
         assert_eq!(ids.len(), 2);
         assert_ne!(ids[0], ids[1]);
         assert_eq!(periodic.attempts().len(), 4);
@@ -13984,6 +13991,74 @@ async fn read_only_collection_refuses_owner_mismatch_open_orders_and_incomplete_
         .unwrap();
     drop(store);
     fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn opening_admission_refuses_unavailable_empty_evidence() {
+    for statement in [
+        "LOCK TABLE orders IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE fills IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE spot_parent_allocations IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_startup_claim IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch_members IN ROW EXCLUSIVE MODE NOWAIT",
+    ] {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        let mut store = fixture.store().await;
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query(statement).execute(&mut *blocker).await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                store.inspect_opening_checkpoint(selection.receipt(), OWNER_SHA256, &fixture.url)
+            )
+            .await
+            .unwrap()
+            .is_err(),
+            "opening inspection accepted {statement}"
+        );
+        blocker.rollback().await.unwrap();
+        store
+            .inspect_opening_checkpoint(selection.receipt(), OWNER_SHA256, &fixture.url)
+            .await
+            .unwrap();
+        drop(store);
+        let reg = registry();
+        let (mut manager, config, health) = fixture.manager(&reg).await;
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query(statement).execute(&mut *blocker).await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                manager.claim_strategy_startup(
+                    selection.receipt(),
+                    OWNER_SHA256,
+                    &config.ems_postgres_url
+                )
+            )
+            .await
+            .unwrap()
+            .is_err(),
+            "startup claim accepted {statement}"
+        );
+        blocker.rollback().await.unwrap();
+        assert!(health.is_engaged());
+        drop(manager);
+        assert_eq!(fixture.claim_count().await, 0);
+        assert_old_head(&fixture, &selection).await;
+        let mut store = fixture.store().await;
+        store
+            .inspect_opening_checkpoint(selection.receipt(), OWNER_SHA256, &fixture.url)
+            .await
+            .unwrap();
+        drop(store);
+        pool.close().await;
+        fixture.cleanup().await;
+    }
 }
 
 #[tokio::test]
