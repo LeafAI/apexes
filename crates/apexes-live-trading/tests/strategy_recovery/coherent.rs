@@ -14506,6 +14506,47 @@ async fn ordinary_terminal_and_periodic_prefix_refuse_ems_history_committed_duri
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
+async fn opening_admission_refuses_inflight_ems_schema_initialization() {
+    let fixture = Fixture::new().await;
+    let selection = fixture.seed().await;
+    let mut store = fixture.store().await;
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    let mut migration = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()), $1)")
+        .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+        .execute(&mut *migration)
+        .await
+        .unwrap();
+    sqlx::query(apexes_ems::postgres::PARENT_ORDERS_TABLE_DDL)
+        .execute(&mut *migration)
+        .await
+        .unwrap();
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .inspect_opening_checkpoint(selection.receipt(), OWNER_SHA256, &fixture.url)
+            .await
+            .is_err(),
+        "opening inspection accepted uncommitted EMS schema initialization"
+    );
+    migration.rollback().await.unwrap();
+    store
+        .inspect_opening_checkpoint(selection.receipt(), OWNER_SHA256, &fixture.url)
+        .await
+        .unwrap();
+    drop(store);
+    assert_eq!(fixture.claim_count().await, 0);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
 async fn opening_admission_refuses_unavailable_empty_evidence() {
     for statement in [
         "LOCK TABLE parent_orders IN ROW EXCLUSIVE MODE NOWAIT",

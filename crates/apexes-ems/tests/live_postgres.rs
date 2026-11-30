@@ -289,6 +289,45 @@ async fn managed_pov_parent_reserves_before_dispatch_and_recovers_budget() {
 
 #[tokio::test]
 #[ignore]
+async fn schema_initialization_refuses_shared_checkpoint_guard() {
+    let fixture = TestSchema::new().await;
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    let mut checkpoint = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext(current_schema()), $1)")
+        .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+        .execute(&mut *checkpoint)
+        .await
+        .unwrap();
+    let result = PostgresEms::new(
+        &fixture.url,
+        Arc::new(RecordingSink::new()),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(EmsError::QueryFailed { ref reason }) if reason == "EMS schema initialization is busy")
+    );
+    assert!(!sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL OR to_regclass('parent_order_children') IS NOT NULL").fetch_one(&pool).await.unwrap());
+    checkpoint.rollback().await.unwrap();
+    let ems = PostgresEms::new(
+        &fixture.url,
+        Arc::new(RecordingSink::new()),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL AND to_regclass('parent_order_children') IS NOT NULL").fetch_one(&pool).await.unwrap());
+    drop(ems);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn twap_parent_order_persists_and_completes() {
     let fixture = TestSchema::new().await;
     let sink = Arc::new(RecordingSink::new());

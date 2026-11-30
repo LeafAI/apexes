@@ -143,21 +143,38 @@ impl PostgresEms {
             .map_err(|error| EmsError::ConnectionFailed {
                 reason: error.to_string(),
             })?;
-        sqlx::query(PARENT_ORDERS_TABLE_DDL).execute(&pool).await?;
+        // Serialize cooperating EMS schema installation with checkpoint
+        // journal qualification, including when neither relation exists yet.
+        let mut migration = pool.begin().await?;
+        let schema_guard: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext(current_schema()), $1)")
+                .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+                .fetch_one(&mut *migration)
+                .await?;
+        if !schema_guard {
+            migration.rollback().await?;
+            return Err(EmsError::QueryFailed {
+                reason: "EMS schema initialization is busy".into(),
+            });
+        }
+        sqlx::query(PARENT_ORDERS_TABLE_DDL)
+            .execute(&mut *migration)
+            .await?;
         sqlx::query("ALTER TABLE parent_orders ADD COLUMN IF NOT EXISTS dispatch_pending BOOLEAN NOT NULL DEFAULT FALSE")
-            .execute(&pool).await?;
+            .execute(&mut *migration).await?;
         sqlx::query("ALTER TABLE parent_orders ADD COLUMN IF NOT EXISTS intent_scope UUID, ADD COLUMN IF NOT EXISTS intent_ordinal NUMERIC(20,0), ADD COLUMN IF NOT EXISTS pending_dispatch_id UUID")
-            .execute(&pool).await?;
+            .execute(&mut *migration).await?;
         sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_parent_scoped_intent ON parent_orders(intent_scope,intent_ordinal) WHERE intent_scope IS NOT NULL AND intent_ordinal IS NOT NULL")
-            .execute(&pool).await?;
+            .execute(&mut *migration).await?;
         sqlx::query(PARENT_ORDER_CHILDREN_TABLE_DDL)
-            .execute(&pool)
+            .execute(&mut *migration)
             .await?;
         sqlx::query("ALTER TABLE parent_order_children ADD COLUMN IF NOT EXISTS dispatch_id UUID")
-            .execute(&pool)
+            .execute(&mut *migration)
             .await?;
         sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_parent_children_dispatch ON parent_order_children(dispatch_id) WHERE dispatch_id IS NOT NULL")
-            .execute(&pool).await?;
+            .execute(&mut *migration).await?;
+        migration.commit().await?;
 
         let state = Arc::new(SchedulingState::new(kill_switch));
         let (pov_tx, pov_rx) = mpsc::channel(POV_QUEUE_CAPACITY);

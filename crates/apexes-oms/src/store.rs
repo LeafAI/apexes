@@ -74,6 +74,12 @@ impl SubmissionState {
     }
 }
 
+/// Schema-scoped advisory transaction lock namespace for cooperating EMS
+/// schema initialization and checkpoint journal qualification. EMS takes
+/// it exclusively; checkpoint readers take it shared before relation lookup.
+/// Unrelated external DDL is not covered by this protocol.
+pub const EMS_SCHEMA_LOCK_KEY: i32 = 2026113001;
+
 pub struct OrderStore {
     pool: PgPool,
     // A detached connection owns the schema-scoped advisory lock for the
