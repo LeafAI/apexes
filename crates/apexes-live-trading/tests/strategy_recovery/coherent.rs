@@ -344,6 +344,72 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
 
     let mut store = fixture.store().await;
     store.verify_coherent_boundary(&receipt).await.unwrap();
+    for statement in [
+        "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_head IN ACCESS EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE orders IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE fills IN ROW EXCLUSIVE MODE NOWAIT",
+    ] {
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query(statement).execute(&mut *blocker).await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                store.verify_coherent_boundary(&receipt)
+            )
+            .await
+            .expect("boundary verification must refuse within the database bound")
+            .is_err(),
+            "boundary verification accepted {statement}"
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                store.inspect_coherent_recovery(
+                    selection.receipt(),
+                    &receipt,
+                    OWNER_SHA256,
+                    &fixture.url
+                )
+            )
+            .await
+            .expect("detached inspection must refuse within the database bound")
+            .is_err(),
+            "detached inspection accepted {statement}"
+        );
+        blocker.rollback().await.unwrap();
+        store.verify_coherent_boundary(&receipt).await.unwrap();
+        let snapshot = store
+            .inspect_coherent_recovery(selection.receipt(), &receipt, OWNER_SHA256, &fixture.url)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.orders.len() as i64, receipt.order_count);
+        assert_eq!(snapshot.fills.len() as i64, receipt.fill_count);
+    }
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT singleton FROM strategy_checkpoint_startup_claim FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            store.inspect_coherent_recovery(
+                selection.receipt(),
+                &receipt,
+                OWNER_SHA256,
+                &fixture.url
+            )
+        )
+        .await
+        .expect("locked claim must refuse within the database bound")
+        .is_err()
+    );
+    blocker.rollback().await.unwrap();
+    store
+        .inspect_coherent_recovery(selection.receipt(), &receipt, OWNER_SHA256, &fixture.url)
+        .await
+        .unwrap();
     let bytes = store
         .load_strategy_checkpoint(Some(&receipt.checkpoint))
         .await

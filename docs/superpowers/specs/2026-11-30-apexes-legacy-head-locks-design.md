@@ -25,3 +25,22 @@ passed locally on Rust 1.99.0. Strict OMS/live-trading all-target Clippy,
 formatting and diff checks passed. Hosted CI and independent review remain
 required. Arbitrary concurrent DDL and changes after the transaction are not
 covered; detached inspection and other competing schedules remain review items.
+
+## Detached coherent inspection
+
+Both the detached boundary verifier and full coherent recovery snapshot
+inspector now acquire the terminal-boundary table lock before the bound head
+and journal. The latter first verifies the original claim using FOR SHARE
+NOWAIT. Both set bounded 250 ms lock and 5 s statement timeouts before reading
+checkpoint evidence. Neither API qualifies the complete atomic batch or
+confers startup authority. The periodic prefix inspector is a separate
+remaining review target.
+
+The actual completed-direct-callback fixture independently holds boundary
+writer, head exclusive, orders writer and fills writer locks. Both APIs
+must refuse within the database bound and successfully reinspect the exact
+selected state after release. Recovery snapshot inspection also refuses a
+locked startup claim. Before correction boundary verification accepted the
+boundary writer lock; after correction the complete regression passes.
+All six atomic integration regressions also pass, with strict OMS/live
+all-target Clippy and formatting/diff checks. Hosted CI remains required.

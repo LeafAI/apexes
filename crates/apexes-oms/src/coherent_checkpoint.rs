@@ -902,7 +902,17 @@ impl OrderStore {
     ) -> Result<()> {
         let (owner, connection) = self.checkpoint_connection()?;
         let mut tx = connection.begin().await?;
-        let result = verify_boundary(&mut tx, owner, expected).await.map(|_| ());
+        let result = async {
+            sqlx::query("SET LOCAL lock_timeout = '250ms'")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SET LOCAL statement_timeout = '5s'")
+                .execute(&mut *tx)
+                .await?;
+            lock_terminal_boundary(&mut tx).await?;
+            verify_boundary(&mut tx, owner, expected).await.map(|_| ())
+        }
+        .await;
         finish(tx, result).await
     }
 
@@ -929,13 +939,16 @@ impl OrderStore {
                 return Err(CheckpointStoreError::Boundary);
             }
             validate_transition(Some(previous), &expected.checkpoint)?;
+            sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
+            sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
             let claim: Option<(String, String)> = sqlx::query_as(
-                "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR SHARE",
+                "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR SHARE NOWAIT",
             ).fetch_optional(&mut *tx).await?;
             let encoded = serde_json::to_string(previous).map_err(|_| CheckpointStoreError::Corrupt)?;
             if claim != Some((owner.to_owned(),encoded)) {
                 return Err(CheckpointStoreError::Conflict);
             }
+            lock_terminal_boundary(&mut tx).await?;
             let (envelope, capture) = verify_boundary(&mut tx, owner, expected).await?;
             let inconsistent: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM orders o WHERE
