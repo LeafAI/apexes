@@ -19,7 +19,7 @@ enum BusState {
     NotConnected,
     Connected {
         instruments: Vec<Instrument>,
-        sender: broadcast::Sender<MarketEvent>,
+        sender: broadcast::WeakSender<MarketEvent>,
     },
 }
 
@@ -75,6 +75,12 @@ impl MarketEventBus {
                 sender,
             } => {
                 if Self::same_instrument_set(connected_instruments, instruments) {
+                    let sender = sender.upgrade().ok_or_else(|| ApexesError::SubscriptionFailed {
+                        symbol: instruments.first().map(|i| i.symbol.clone()).unwrap_or_default(),
+                        venue: instruments.first().map(|i| i.venue).unwrap_or(apexes_core::Venue::Binance),
+                        reason: "MarketEventBus upstream provider stream has ended; restart required".into(),
+                        source_detail: None,
+                    })?;
                     Ok(sender.subscribe())
                 } else {
                     Err(ApexesError::SubscriptionFailed {
@@ -97,7 +103,10 @@ impl MarketEventBus {
             BusState::NotConnected => {
                 let mut stream = self.provider.subscribe(instruments).await?;
                 let (sender, receiver) = broadcast::channel(self.capacity);
-                let forward_sender = sender.clone();
+                // Only the forwarding task owns a strong sender. When the
+                // provider ends, receivers must observe closure, not silence.
+                let weak_sender = sender.downgrade();
+                let forward_sender = sender;
                 tokio::spawn(async move {
                     while let Some(event) = stream.next().await {
                         // A `send` error here means every receiver has
@@ -111,7 +120,7 @@ impl MarketEventBus {
                 });
                 *state = BusState::Connected {
                     instruments: instruments.to_vec(),
-                    sender,
+                    sender: weak_sender,
                 };
                 Ok(receiver)
             }
@@ -314,6 +323,38 @@ mod tests {
             trade_id: None,
             timestamp: chrono::Utc::now(),
         })
+    }
+
+    struct EndedProvider;
+
+    #[async_trait::async_trait]
+    impl MarketDataProvider for EndedProvider {
+        async fn subscribe(
+            &self,
+            _: &[Instrument],
+        ) -> Result<futures::stream::BoxStream<'static, MarketEvent>, ApexesError> {
+            Ok(Box::pin(futures::stream::iter([sample_trade_event(
+                "BTCUSDT",
+            )])))
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_end_drains_buffer_and_refuses_reuse() {
+        let bus = MarketEventBus::new(Box::new(EndedProvider));
+        let instruments = [sample_instrument()];
+        let mut receiver = bus.subscribe(&instruments).await.unwrap();
+        assert!(receiver.recv().await.is_ok());
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap(),
+            Err(broadcast::error::RecvError::Closed)
+        ));
+        assert!(matches!(
+            bus.subscribe(&instruments).await,
+            Err(ApexesError::SubscriptionFailed { .. })
+        ));
     }
 
     #[tokio::test]

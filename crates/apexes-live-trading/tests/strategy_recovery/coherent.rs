@@ -14727,6 +14727,107 @@ async fn managed_multi_instrument_readiness_and_early_stop() {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_startup_feed_faults_and_mark_only_coverage() {
+    for case in [
+        "closure",
+        "mark",
+        "invalidation",
+        "pre-boundary-invalidation",
+    ] {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let (market_tx, market_rx) = futures::channel::mpsc::unbounded();
+        let reg = registry_with(
+            Arc::new(MockExecutionGateway::new()),
+            Arc::new(ProgressionFeed(std::sync::Mutex::new(Some(market_rx)))),
+        );
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        let (stop, receiver) = oneshot::channel();
+        let mut run = Box::pin(run_live_trading_with_startup(
+            config,
+            &reg,
+            restore_startup(selection.clone(), probe),
+            manager,
+            futures::stream::empty(),
+            receiver,
+        ));
+        if case == "closure" {
+            drop(market_tx);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), &mut run)
+                    .await
+                    .expect("upstream closure must terminate the runner")
+                    .is_ok()
+            );
+            assert!(observed.lock().unwrap().is_empty());
+        } else {
+            let driver = async {
+                let event = if case == "mark" {
+                    MarketEvent::MarkPrice(apexes_core::MarkPriceUpdate {
+                        symbol: "BTCUSDT".into(),
+                        venue: Venue::Binance,
+                        mark_price: dec!(100),
+                        timestamp: Utc::now(),
+                    })
+                } else {
+                    MarketEvent::Depth(DepthUpdate {
+                        symbol: "BTCUSDT".into(),
+                        venue: Venue::Binance,
+                        bids: vec![],
+                        asks: vec![],
+                        sequence: None,
+                        source_range: None,
+                        is_snapshot: true,
+                        timestamp: if case == "pre-boundary-invalidation" {
+                            cursor().observed_at
+                        } else {
+                            Utc::now()
+                        },
+                    })
+                };
+                market_tx.unbounded_send(event).unwrap();
+                if case == "mark" {
+                    while observed.lock().unwrap().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                    assert_eq!(health.phase(), Some(apexes_oms::SessionPhase::Reconciling));
+                    assert!(!health.is_engaged());
+                } else {
+                    while !health.is_engaged() {
+                        tokio::task::yield_now().await;
+                    }
+                    assert!(health.reason().unwrap().contains("invalidated"));
+                }
+                assert!(health.blocks_submissions());
+                stop.send(()).unwrap();
+                market_tx
+            };
+            let feed = tokio::time::timeout(Duration::from_secs(10), async { tokio::select! { _ = &mut run => panic!("runner ended before controlled stop for {case}"), feed = driver => feed } }).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(10), &mut run)
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+            drop(feed);
+        }
+        drop(run);
+        assert!(
+            health.is_engaged(),
+            "startup did not latch health for {case}"
+        );
+        health.startup_ready();
+        assert!(health.blocks_submissions());
+        assert_eq!(fixture.claim_count().await, 1);
+        assert_old_head(&fixture, &selection).await;
+        fixture.cleanup().await;
+    }
+}
+
 struct PendingStartupFeed {
     reached: Arc<tokio::sync::Notify>,
     during_subscribe: bool,

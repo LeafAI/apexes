@@ -190,3 +190,21 @@ are not prohibited by this change; the existing submission gate remains
 the authority. Fifteen focused integration functions and strict
 OMS/EMS/live all-target Clippy, fmt and diff checks passed. Feed invalidation,
 closure and mark-only readiness coverage remain to be qualified.
+
+## Feed closure and pre-readiness admission
+
+The actual managed runner previously hung on an ended provider because
+MarketEventBus retained a strong broadcast sender. The observed bounded
+closure regression reproduced this. The bus now retains only a weak sender;
+the forwarding task owns the strong sender, so buffered events drain and
+receivers observe closure when forwarding ends. Subsequent subscriptions
+to the ended bus refuse with restart required, without automatic reconnect.
+The managed restore fixture covers closure, fresh mark-only coverage, fresh
+book invalidation and pre-boundary book invalidation. Mark-only evidence
+does not qualify readiness; either invalidation latches health, and closure
+terminates the runner with health latched. Exact original head and one
+durable claim survive. The bus regression checks buffered event delivery,
+closure and refusal of reuse. Thirteen message-bus and fifteen focused
+live integration functions passed; strict bus/OMS/EMS/live all-target
+Clippy, fmt and diff checks passed. Downstream compatibility, multi-venue
+and lagged-feed qualification and independent review remain open.
