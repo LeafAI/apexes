@@ -411,6 +411,119 @@ mod tests {
         task.abort();
     }
 
+    async fn qualify_live_route(
+        store: &FinalizedDexStore,
+        url: &str,
+        source: &str,
+        batch: &FinalizedV2EventBatch,
+    ) {
+        use apexes_market_data_gateway::dex_live::DexLive;
+        use apexes_security::{AuditLog, BearerToken};
+        use apexes_storage::FinalizedDexBatchRecord;
+        use futures::StreamExt;
+        use std::sync::Arc;
+        use tokio_tungstenite::{
+            connect_async,
+            tungstenite::{Message, client::IntoClientRequest},
+        };
+        const TOKEN: &str = "private-dex-live-test-token";
+        let dir = Directory::new();
+        let (live, initial) =
+            DexLive::start(FinalizedDexStore::open_existing(url), source.into(), 1, 100)
+                .await
+                .unwrap();
+        assert_eq!(initial, vec![batch.clone()]);
+        let app = live.router(
+            Arc::new(BearerToken::new(TOKEN)),
+            Arc::new(AuditLog::open(&dir.0.join("audit.jsonl")).unwrap()),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("ws://{}/dex/live", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let request = |from: usize| {
+            let mut request = format!("{base}?from={from}").into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+            request
+        };
+        assert!(connect_async(format!("{base}?from=0")).await.is_err());
+        assert!(connect_async(request(2)).await.is_err());
+        let (mut first, handshake) = connect_async(request(0)).await.unwrap();
+        assert!(handshake.headers().get("x-apexes-network").is_none());
+        let first_frame = tokio::time::timeout(Duration::from_secs(5), first.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let value: Value = serde_json::from_str(first_frame.to_text().unwrap()).unwrap();
+        assert_eq!(value["source_id"], source);
+        assert_eq!(value["batch_index"], 0);
+        assert_eq!(
+            serde_json::from_value::<FinalizedV2EventBatch>(value["batch"].clone()).unwrap(),
+            *batch
+        );
+        let (mut resumed, _) = connect_async(request(1)).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), resumed.next())
+                .await
+                .is_err()
+        );
+        // Synthetic empty successor, after the retained public fixture. It
+        // exercises archive following, not a claim about the real next block.
+        let anchor = batch.next_anchor().clone();
+        let next = ChainBlockHeader {
+            block_number: anchor.block_number + 1,
+            parent_hash: anchor.block_hash.clone(),
+            block_hash: format!("0x{}", "a".repeat(64)),
+            timestamp: anchor.timestamp + chrono::Duration::seconds(12),
+        };
+        let successor = FinalizedV2EventBatch {
+            anchor,
+            finalized_tip: next.clone(),
+            headers: vec![next],
+            events: vec![],
+        };
+        let record = FinalizedDexBatchRecord {
+            source_id: source.into(),
+            batch_index: 1,
+            batch_json: serde_json::to_string(&successor).unwrap(),
+        };
+        store.publish(&record).await.unwrap();
+        for socket in [&mut first, &mut resumed] {
+            let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let value: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(value["batch_index"], 1);
+            assert_eq!(
+                serde_json::from_value::<FinalizedV2EventBatch>(value["batch"].clone()).unwrap(),
+                successor
+            );
+        }
+        // A malformed next record stops all readers before forwarding it.
+        store
+            .publish(&FinalizedDexBatchRecord {
+                source_id: source.into(),
+                batch_index: 2,
+                batch_json: "{}".into(),
+            })
+            .await
+            .unwrap();
+        for socket in [&mut first, &mut resumed] {
+            let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(frame, Message::Close(Some(_))));
+        }
+        assert!(connect_async(request(2)).await.is_err());
+        task.abort();
+    }
+
     async fn one_batch(server: &MockServer, v: &Value) {
         let h = &v["block"];
         let pool = &v["log"]["address"];
@@ -528,6 +641,7 @@ mod tests {
         assert_eq!(batch.next_anchor(), &anchor);
         assert_eq!(batch.events.len(), 1);
         qualify_history_route(&store, &record.source_id, &batch).await;
+        qualify_live_route(&store, url, &record.source_id, &batch).await;
         server.verify().await;
         server.reset().await;
         let conflict_dir = Directory::new();

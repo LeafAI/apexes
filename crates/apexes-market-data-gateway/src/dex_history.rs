@@ -1,5 +1,5 @@
 //! Feature 1.1.2: authenticated, immutable DEX archive replay pages.
-//! Separate from Binance /market; not a live subscription or mutable tail.
+//! Separate from Binance /market; optional live following has its own route.
 use apexes_core::ChainBlockHeader;
 use apexes_market_data_chain::{
     FinalizedV3EventBatch, SwapProtocol, V3TradeConfig, finalized_dex_source_id,
@@ -30,6 +30,7 @@ struct Config {
     trade: V3TradeConfig,
     initial_anchor: ChainBlockHeader,
     batch_count: u16,
+    live_poll_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -44,6 +45,7 @@ struct Page<'a> {
 /// are prepared once; requests do not query storage or serialize events.
 pub struct DexHistory {
     pages: Arc<Vec<Bytes>>,
+    live: Option<crate::dex_live::DexLive>,
 }
 
 impl DexHistory {
@@ -70,12 +72,25 @@ impl DexHistory {
         }
         let source =
             finalized_dex_source_id(config.protocol, &config.trade, &config.initial_anchor)?;
-        Self::load(
-            &FinalizedDexStore::open_existing(url),
-            &source,
-            config.batch_count,
-        )
-        .await
+        if let Some(poll_ms) = config.live_poll_ms {
+            let (live, batches) = crate::dex_live::DexLive::start(
+                FinalizedDexStore::open_existing(url),
+                source.clone(),
+                config.batch_count,
+                poll_ms,
+            )
+            .await?;
+            let mut history = Self::encode(&source, &batches)?;
+            history.live = Some(live);
+            Ok(history)
+        } else {
+            Self::load(
+                &FinalizedDexStore::open_existing(url),
+                &source,
+                config.batch_count,
+            )
+            .await
+        }
     }
 
     pub async fn load(
@@ -108,6 +123,7 @@ impl DexHistory {
         }
         Ok(Self {
             pages: Arc::new(pages),
+            live: None,
         })
     }
 
@@ -117,7 +133,16 @@ impl DexHistory {
         let router = Router::new()
             .route("/dex/finalized/{ordinal}", get(page))
             .with_state(self.pages);
-        crate::server::access_layer(router, Some(token), Some(audit), "dex-history")
+        let router = crate::server::access_layer(
+            router,
+            Some(token.clone()),
+            Some(audit.clone()),
+            "dex-history",
+        );
+        match self.live {
+            Some(live) => router.merge(live.router(token, audit)),
+            None => router,
+        }
     }
 }
 

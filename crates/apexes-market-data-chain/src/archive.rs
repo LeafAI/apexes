@@ -74,3 +74,59 @@ pub async fn read_finalized_dex_prefix(
     .await
     .map_err(|_| "DEX archive read timed out")?
 }
+
+/// A bounded append-only reader. Missing next ordinal means idle, not a
+/// proven archive tail. Already accepted rows are retained locally; the
+/// writer must preserve immutable single-source records. Each new row is
+/// validated against the complete accepted prefix before advancing.
+pub struct FinalizedDexTail {
+    source_id: String,
+    records: Vec<apexes_storage::FinalizedDexBatchRecord>,
+}
+
+impl FinalizedDexTail {
+    pub fn new(source_id: String) -> Result<Self, String> {
+        if source_id.len() > 16 * 1024 {
+            return Err("invalid DEX archive source size".into());
+        }
+        decode_archive_prefix(&source_id, Vec::new())?;
+        Ok(Self {
+            source_id,
+            records: Vec::new(),
+        })
+    }
+
+    pub fn source_id(&self) -> &str {
+        &self.source_id
+    }
+
+    /// A full prefix, conflicting row, timeout or invalid append is a
+    /// terminal error for the caller; stop following. Never skip a missing ordinal.
+    pub async fn poll_next(
+        &mut self,
+        store: &FinalizedDexStore,
+    ) -> Result<Option<FinalizedV3EventBatch>, String> {
+        if self.records.len() >= MAX_BATCHES {
+            return Err("DEX archive tail reached batch bound".into());
+        }
+        let index = self.records.len() as u64;
+        let record = tokio::time::timeout(
+            Duration::from_secs(10),
+            store.read_batch(&self.source_id, index),
+        )
+        .await
+        .map_err(|_| "DEX archive tail timed out")?
+        .map_err(|_| "DEX archive tail not verified")?;
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        self.records.push(record);
+        match decode_archive_prefix(&self.source_id, self.records.clone()) {
+            Ok(mut batches) => Ok(batches.pop()),
+            Err(error) => {
+                let _ = self.records.pop();
+                Err(error)
+            }
+        }
+    }
+}
