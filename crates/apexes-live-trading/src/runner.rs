@@ -951,13 +951,28 @@ async fn subscribe_all_venues(
                 source_detail: None,
             })?;
         let receiver = bus.subscribe(&venue_instruments).await?;
+        let symbols: std::collections::HashSet<String> = venue_instruments
+            .into_iter()
+            .map(|instrument| instrument.symbol)
+            .collect();
         let kill_switch = kill_switch.clone();
         let stream = futures::stream::unfold(
-            (receiver, kill_switch),
-            move |(mut receiver, kill_switch)| async move {
+            (receiver, kill_switch, symbols),
+            move |(mut receiver, kill_switch, symbols)| async move {
                 loop {
                     match receiver.recv().await {
-                        Ok(event) => return Some((event, (receiver, kill_switch))),
+                        Ok(event) => {
+                            // Keep subscription provenance until validation; a
+                            // mislabeled event cannot count as another feed's coverage.
+                            if event.venue() != venue || !symbols.contains(event.symbol()) {
+                                tracing::error!(?venue, event_venue = ?event.venue(), symbol = event.symbol(), "live market data source mismatch");
+                                if let Some(ks) = &kill_switch {
+                                    ks.engage(format!("market data source mismatch: {venue:?}"));
+                                }
+                                continue;
+                            }
+                            return Some((event, (receiver, kill_switch, symbols)));
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::error!(
                                 ?venue,
