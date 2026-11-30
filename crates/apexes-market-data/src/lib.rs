@@ -9,6 +9,7 @@ pub mod ingestion;
 pub mod mark_price_task;
 pub mod provider;
 mod public_spot;
+mod public_spot_depth;
 pub mod raw_depth;
 pub mod raw_depth_capture;
 pub mod raw_depth_collector;
