@@ -14735,6 +14735,9 @@ async fn managed_startup_feed_faults_and_mark_only_coverage() {
         "mark",
         "invalidation",
         "pre-boundary-invalidation",
+        "wrong-venue",
+        "wrong-symbol",
+        "pre-boundary-wrong-venue",
     ] {
         let fixture = Fixture::new().await;
         let selection = fixture.seed().await;
@@ -14773,6 +14776,23 @@ async fn managed_startup_feed_faults_and_mark_only_coverage() {
                         mark_price: dec!(100),
                         timestamp: Utc::now(),
                     })
+                } else if case.contains("wrong-") {
+                    let mut event = sample_events().pop().unwrap();
+                    if let MarketEvent::Trade(t) = &mut event {
+                        if case.contains("wrong-venue") {
+                            t.venue = Venue::Okx;
+                        } else {
+                            t.symbol = "UNSUBSCRIBED".into();
+                        }
+                        t.timestamp = if case.starts_with("pre-boundary") {
+                            cursor().observed_at
+                        } else {
+                            Utc::now()
+                        };
+                    } else {
+                        panic!("expected trade fixture");
+                    }
+                    event
                 } else {
                     MarketEvent::Depth(DepthUpdate {
                         symbol: "BTCUSDT".into(),
@@ -14800,7 +14820,19 @@ async fn managed_startup_feed_faults_and_mark_only_coverage() {
                     while !health.is_engaged() {
                         tokio::task::yield_now().await;
                     }
-                    assert!(health.reason().unwrap().contains("invalidated"));
+                    if case.contains("wrong-") {
+                        assert!(
+                            health
+                                .reason()
+                                .unwrap()
+                                .contains("market data source mismatch")
+                        );
+                        assert!(observed.lock().unwrap().is_empty());
+                        health.startup_ready();
+                        assert!(health.blocks_submissions());
+                    } else {
+                        assert!(health.reason().unwrap().contains("invalidated"));
+                    }
                 }
                 assert!(health.blocks_submissions());
                 stop.send(()).unwrap();
@@ -14889,7 +14921,9 @@ async fn managed_startup_lagged_feed_refuses_readiness() {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn managed_legacy_startup_requires_coverage_by_venue() {
-    for closed in [false, true] {
+    for case in 0..4 {
+        let closed = case == 1;
+        let misrouted = case >= 2;
         let fixture = Fixture::new().await;
         let (btc_tx, btc_rx) = futures::channel::mpsc::unbounded();
         let (other_tx, other_rx) = futures::channel::mpsc::unbounded();
@@ -14939,6 +14973,29 @@ async fn managed_legacy_startup_requires_coverage_by_venue() {
                 assert!(health.reason().unwrap().contains("stream closed"));
                 assert!(health.blocks_submissions());
                 None
+            } else if misrouted {
+                if let MarketEvent::Trade(t) = &mut trade {
+                    if case == 2 {
+                        t.venue = Venue::Okx;
+                    } else {
+                        t.symbol = "UNSUBSCRIBED".into();
+                    }
+                    t.timestamp = Utc::now();
+                }
+                btc_tx.unbounded_send(trade).unwrap();
+                while !health.is_engaged() && observed.lock().unwrap().len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(health.is_engaged(), "misrouted event must fault health");
+                assert!(
+                    health
+                        .reason()
+                        .unwrap()
+                        .contains("market data source mismatch")
+                );
+                assert!(health.blocks_submissions());
+                assert_eq!(observed.lock().unwrap().len(), 1);
+                Some(other_tx)
             } else {
                 if let MarketEvent::Trade(t) = &mut trade {
                     t.venue = Venue::Okx;
@@ -14963,7 +15020,7 @@ async fn managed_legacy_startup_requires_coverage_by_venue() {
                 .is_ok()
         );
         drop(feeds);
-        assert_eq!(health.is_engaged(), closed);
+        assert_eq!(health.is_engaged(), closed || misrouted);
         assert_eq!(fixture.claim_count().await, 0);
         fixture.cleanup().await;
     }
