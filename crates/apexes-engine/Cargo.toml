@@ -1,5 +1,6 @@
 [package]
 name = "apexes-engine"
+default-run = "apexes-engine"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

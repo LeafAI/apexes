@@ -98,3 +98,16 @@ Metrics and health are on the engine's port (shown in the launcher): `/healthz`,
 ## 7. What has and has not been verified
 
 Verified against the real testnet by automated tests: launch through the supervisor, authenticated console connection, TESTNET identity, sane equity, Halt acknowledged, clean stop, and real order updates. **Not yet verified, so these are what your testing is for:** clicking through the actual window, a strategy-driven trade, `SetParam` changing a running strategy's orders, the stale-feed halt, restart-and-reconcile, a testnet reset. Please report anything odd with the relevant log lines. Details: `docs/PLAN.md`.
+
+
+### Retain completed observation timing (offline)
+
+Given an existing canonical durable completed-observation capture, an independently retained `ObservationReceipt` JSON file, and a separately selected scope JSON array of `[venue, symbol]` pairs, run:
+
+```sh
+cargo run -p apexes-engine --bin apexes-observation-timing -- \
+  --capture capture.json --receipt receipt.json \
+  --scope scope.json --output timing.json
+```
+
+The command verifies bounded canonical capture bytes and the independently selected receipt/scope, preserves exact observation order and consumer-clock timestamps, and writes a new file without overwriting any existing output. It does not connect to an exchange or database, acquire observations, export account/risk state, or authorize recovery. A write or sync failure is not a successful retention acknowledgement; inspect any resulting file against the independent receipt before use.

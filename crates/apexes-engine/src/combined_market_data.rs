@@ -17,11 +17,24 @@ use apexes_core::{ApexesError, MarketEvent};
 /// imported since that function is not `pub` in that crate).
 pub struct CombinedMarketDataSource<S> {
     sources: Vec<S>,
+    observation_order: bool,
 }
 
 impl<S> CombinedMarketDataSource<S> {
     pub fn new(sources: Vec<S>) -> Self {
-        Self { sources }
+        Self {
+            sources,
+            observation_order: false,
+        }
+    }
+
+    /// Explicit event-time replay of unsealed storage results. Bars become
+    /// observable at close, not open. No live arrival attestation is implied.
+    pub fn new_observation_ordered(sources: Vec<S>) -> Self {
+        Self {
+            sources,
+            observation_order: true,
+        }
     }
 }
 
@@ -33,7 +46,11 @@ impl<S: HistoricalMarketDataSource + Send + Sync> HistoricalMarketDataSource
         for source in &self.sources {
             all_events.extend(source.events().await?);
         }
-        all_events.sort_by_key(event_timestamp);
+        if self.observation_order {
+            apexes_backtest::market_data_source::order_unsealed_observations(&mut all_events)?;
+        } else {
+            all_events.sort_by_key(event_timestamp);
+        }
         Ok(all_events)
     }
 }
@@ -87,6 +104,47 @@ mod tests {
         let mut sorted = timestamps.clone();
         sorted.sort();
         assert_eq!(timestamps, sorted);
+    }
+
+    #[tokio::test]
+    async fn observation_order_places_closed_bars_after_intervening_trades_and_keeps_ties() {
+        let open = event_timestamp(&trade_at("BTCUSDT", 1));
+        let close = event_timestamp(&trade_at("BTCUSDT", 3));
+        let bar = MarketEvent::Bar(apexes_core::Bar {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            open: dec!(100),
+            high: dec!(102),
+            low: dec!(99),
+            close: dec!(101),
+            volume: dec!(4),
+            interval: apexes_core::BarInterval::OneHour,
+            open_time: open,
+            close_time: close,
+        });
+        let inside = trade_at("ETHUSDT", 2);
+        let tied = trade_at("ETHUSDT", 3);
+        let source_a = InMemoryMarketDataSource::new(vec![bar.clone()]);
+        let source_b = InMemoryMarketDataSource::new(vec![inside.clone(), tied.clone()]);
+        let causal = CombinedMarketDataSource::new_observation_ordered(vec![source_a, source_b]);
+        assert_eq!(
+            causal.events().await.unwrap(),
+            vec![inside.clone(), bar.clone(), tied.clone()]
+        );
+        let legacy = CombinedMarketDataSource::new(vec![
+            InMemoryMarketDataSource::new(vec![bar.clone()]),
+            InMemoryMarketDataSource::new(vec![inside, tied]),
+        ]);
+        assert_eq!(legacy.events().await.unwrap()[0], bar);
+        let MarketEvent::Bar(mut malformed) = bar else {
+            unreachable!()
+        };
+        malformed.close_time = malformed.open_time;
+        let invalid =
+            CombinedMarketDataSource::new_observation_ordered(vec![InMemoryMarketDataSource::new(
+                vec![MarketEvent::Bar(malformed)],
+            )]);
+        assert!(invalid.events().await.is_err());
     }
 
     #[tokio::test]

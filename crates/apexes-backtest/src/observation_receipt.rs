@@ -181,6 +181,63 @@ impl ObservationReceipt {
     }
 }
 
+/// A bounded timing-only export of completed observations. No account,
+/// risk, execution or startup authority is included. The caller must retain
+/// the expected receipt independently; a self-consistent file is not proof
+/// of upstream completeness or authenticated exchange arrival times.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationTimingExport {
+    version: u32,
+    pub receipt: ObservationReceipt,
+    pub records: Vec<CompletedObservation>,
+}
+
+impl ObservationTimingExport {
+    const MAX_BYTES: usize = MAX_TOTAL_BYTES + 4096;
+
+    pub fn from_capture(capture: &CapturedObservations) -> Result<Self, ObservationError> {
+        capture.validate()?;
+        Ok(Self {
+            version: 1,
+            receipt: capture.receipt.clone(),
+            records: capture.records.clone(),
+        })
+    }
+
+    pub fn encode(&self, scope: &[(Venue, String)]) -> Result<Vec<u8>, ObservationError> {
+        if self.version != 1 {
+            return Err(ObservationError::Encoding);
+        }
+        self.receipt.verify(scope, &self.records)?;
+        let bytes = serde_json::to_vec(self).map_err(|_| ObservationError::Encoding)?;
+        if bytes.len() > Self::MAX_BYTES {
+            return Err(ObservationError::Capacity);
+        }
+        Ok(bytes)
+    }
+
+    /// Verify against independently selected original receipt and scope,
+    /// retaining the exact observed timestamps and order without sorting.
+    pub fn decode_verified(
+        bytes: &[u8],
+        expected: &ObservationReceipt,
+        scope: &[(Venue, String)],
+    ) -> Result<Self, ObservationError> {
+        if bytes.is_empty() || bytes.len() > Self::MAX_BYTES {
+            return Err(ObservationError::Capacity);
+        }
+        let export: Self = serde_json::from_slice(bytes).map_err(|_| ObservationError::Encoding)?;
+        if &export.receipt != expected {
+            return Err(ObservationError::Mismatch);
+        }
+        if export.encode(scope)? != bytes {
+            return Err(ObservationError::Encoding);
+        }
+        Ok(export)
+    }
+}
+
 /// Loop-local observation availability at successful ledger fill application.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1198,6 +1255,60 @@ mod tests {
             aliases: None,
         });
         assert!(captured.encode_durable().is_err());
+    }
+
+    #[test]
+    fn timing_export_preserves_consumer_clock_and_requires_independent_receipt() {
+        let scope = scope();
+        let records = vec![trade(11, 1, 3), trade(12, 2, 3)];
+        let receipt = ObservationReceipt::build(
+            cursor(10, 0),
+            records[1].cursor,
+            ObservationClock::ConsumerUtc,
+            &scope,
+            &records,
+        )
+        .unwrap();
+        let export = ObservationTimingExport {
+            version: 1,
+            receipt: receipt.clone(),
+            records: records.clone(),
+        };
+        let bytes = export.encode(&scope).unwrap();
+        assert_eq!(
+            ObservationTimingExport::decode_verified(&bytes, &receipt, &scope).unwrap(),
+            export
+        );
+        let mut changed = export.clone();
+        changed.records[0].cursor.observed_at = at(2);
+        assert!(changed.encode(&scope).is_err());
+        changed.receipt = ObservationReceipt::build(
+            cursor(10, 0),
+            records[1].cursor,
+            ObservationClock::ConsumerUtc,
+            &scope,
+            &changed.records,
+        )
+        .unwrap();
+        assert!(matches!(
+            ObservationTimingExport::decode_verified(
+                &changed.encode(&scope).unwrap(),
+                &receipt,
+                &scope
+            ),
+            Err(ObservationError::Mismatch)
+        ));
+        let mut noncanonical = bytes.clone();
+        noncanonical.push(b' ');
+        assert!(ObservationTimingExport::decode_verified(&noncanonical, &receipt, &scope).is_err());
+        assert!(
+            ObservationTimingExport::decode_verified(
+                &bytes,
+                &receipt,
+                &[(Venue::Binance, "ETHUSDT".into())]
+            )
+            .is_err()
+        );
     }
 
     #[test]
