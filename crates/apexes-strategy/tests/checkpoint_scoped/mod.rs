@@ -48,11 +48,11 @@ fn cursor(step: u64) -> StateCursor {
     }
 }
 
-fn identity() -> StateIdentity {
+fn identity(strategy: &DriftScriptStrategy) -> StateIdentity {
     StateIdentity {
         strategy: "scoped-drift".into(),
         revision: "v1".into(),
-        config_sha256: "f".repeat(64),
+        config_sha256: strategy.scoped_config_sha256().unwrap().into(),
         scope: "paper:owner-a:three-instruments".into(),
         payload_version: 1,
     }
@@ -95,8 +95,8 @@ fn run_step(
 fn scoped_drift_restart_preserves_intents_hot_params_and_committed_payload() {
     with_runtime(|| {
         let instruments = instruments();
-        let identity = identity();
         let mut reference = candidate();
+        let identity = identity(&reference);
         // Each instrument has its own indicator warm-up and elapsed gate.
         for step in 1..=8 {
             let instrument = &instruments[(step as usize - 1) % instruments.len()];
@@ -145,7 +145,13 @@ fn scoped_restore_refuses_wrong_script_configuration_or_instrument_universe() {
     with_runtime(|| {
         let mut original = candidate();
         run_step(&mut original, 1, dec!(10), &instruments()[0]);
-        let identity = identity();
+        let identity = identity(&original);
+        let mut wrong_identity = identity.clone();
+        wrong_identity.config_sha256 = "f".repeat(64);
+        assert_eq!(
+            checkpoint::capture(&original, wrong_identity, cursor(1)),
+            Err(CheckpointError::Identity)
+        );
         let bytes = checkpoint::capture(&original, identity.clone(), cursor(1)).unwrap();
         let mut target = candidate();
         let unchanged = target.checkpoint_payload().unwrap();

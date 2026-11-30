@@ -283,3 +283,81 @@ OMS/EMS/live all-target Clippy and fmt/diff checks passed. The check binds
 the OMS execution projection to runner configuration, not the operator's
 opaque StateIdentity scope or config fingerprint. Independent strategy
 source and configuration evidence remains an explicit prerequisite.
+
+## Explicit engine scoped Drift configuration binding
+
+The existing scoped payload verifies source hash, venue/symbol keys and
+initial parameters during restore, after the claim. An engine regression
+showed the explicit loader accepted an unrelated validly shaped envelope
+configuration digest before live startup. The scoped constructor now
+computes SHA-256 over the JSON tuple (`apexes.scoped-drift-config.v1`,
+existing ScopedConfig, full Instrument specifications sorted by venue and
+symbol). ScopedConfig includes the exact script byte hash, ordered scope
+and sorted initial parameter checkpoint. The fingerprint is frozen at
+construction; runtime hot parameter updates do not change it. Both
+independent engine instances must match the external receipt digest before
+any live gateway/server startup. The regression refuses unrelated digests,
+changed initial parameters, changed source bytes, changed instrument
+metadata and changed coverage, while accepting an equivalent reordered
+universe. Twelve engine binary tests and two scoped Drift integration
+functions passed; strict engine/strategy all-target Clippy and fmt/diff
+checks passed.
+
+For newly qualified captures, obtain `DriftScriptStrategy::scoped_config_sha256()`
+from the independently qualified original constructor and use that exact
+value in `StateIdentity.config_sha256` before publishing the envelope and
+retaining its acknowledged receipt. Explicit engine recovery rejects old
+opaque digests; do not edit a receipt or recalculate a digest to bless an
+old checkpoint. No automatic migration or fallback is provided. Legacy
+loading, generic checkpoint APIs and payload format remain unchanged.
+This is a scoped strategy fingerprint, not proof of interpreter dependency
+versions, whole-engine configuration, network/account identity, external
+source provenance or qualified warm-up. Generic programmatic admission
+and capture-side production qualification remain open.
+
+## Capture and programmatic admission fingerprint verification
+
+The optional `Strategy::checkpoint_config_sha256` hook (forwarded through
+boxed strategies) exposes an independently computed configuration identity.
+Scoped Drift implements it using the frozen versioned digest. Generic
+checkpoint capture and restore reject mismatches before payload operations;
+strategies without the hook retain their existing external identity contract.
+Both active and candidate fingerprints are checked before a live startup
+claim; offline no-order warm-up checks configuration before callbacks and
+retains its mismatch result. Real scoped Drift tests now use the constructor
+digest at capture and reject an unrelated digest, while preserving exact
+hot-parameter restart behavior. A PostgreSQL runner fixture checks each
+instance independently, with zero claims/no callbacks/exact unchanged head
+on refusal and successful fresh matching admission. Twelve engine binary,
+two scoped Drift, two offline warm-up, eleven startup and thirteen checkpoint
+test functions passed (40 distinct functions); strict strategy/engine/live
+all-target Clippy, formatting and diff checks passed. This is not proof
+of trusted source provenance, qualified historical completeness or full
+configuration identity for strategies without the optional hook. Existing
+scoped Drift checkpoints with unrelated digests must not be rewritten or
+automatically migrated. Independent review and external evidence remain open.
+
+## Independently retained source pin
+
+`RecoverySelection::new_source_pinned` creates a version-2 receipt with
+a lowercase SHA-256 source digest. Retain the original qualified
+constructor's `scoped_source_sha256()` and `scoped_config_sha256()`
+with the acknowledged checkpoint and original overrides. Do not compute
+a replacement source pin from a candidate during recovery. Version-1
+generic receipts retain canonical encoding and existing generic behavior;
+the explicit engine Drift loader now refuses them. The verified scoped
+constructor hashes the same bytes it parses before any parsing or
+interpreter evaluation, and the engine verifies the configuration digest
+of both independently constructed instances. Programmatic version-2
+startup checks both source identities before claim, including missing
+identity refusal; pinned offline warm-up verifies the source before
+construction. Tests cover unpinned and wrong-source loader refusal
+(including changed invalid syntax), canonical receipt version/digest
+validation, exact retained checkpoint and zero claims on programmatic
+refusal, fresh matching admission and pinned warm-up. Twelve engine,
+three receipt, twelve startup, two scoped Drift and two offline warm-up
+functions passed (31 total); strict strategy/engine/live all-target
+Clippy, fmt and diff checks passed. The trusted origin and retention of
+the receipt, dependencies/interpreter qualification, launch/account
+identity and source completeness remain operator/external prerequisites.
+No automatic receipt migration, signing or trust establishment is implied.
