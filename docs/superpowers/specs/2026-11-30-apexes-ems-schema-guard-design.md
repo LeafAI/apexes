@@ -33,3 +33,26 @@ prevent future legitimate execution after an inspection finishes.
 - Strict all-target OMS, EMS and live-trading Clippy, format/diff checks passed.
 - Further managed claim/publication schedules, migration failure rollback,
   hosted CI and independent review remain outstanding.
+
+## Managed publication and migration rollback qualification
+
+The opening fixture additionally exercises actual managed claim refusal,
+zero durable claims and faulted health, then a fresh managed claim after
+release. Detached prefix inspection refuses the guard without faulting
+health and recovers its exact prior prefix after release. Ordinary terminal
+publication refuses and faults health, preserving the original head and sole
+claim. The independently selected executed periodic batch fixture verifies
+atomic writer confirmed rollback, consumed local claim, no retry and exact
+OriginalUnchanged reinspection after guard release.
+
+The production EMS constructor is challenged with a preexisting child view
+that fails the child ALTER after creating the parent table and index. The
+failed migration leaves no parent relation or parent index, releases its
+transaction guard, and permits normal initialization after removing the
+fixture view. No production recovery repair or schema authority is added.
+
+Local results: all ten EMS PostgreSQL tests, eight atomic tests and six
+opening tests passed (24 total). Strict OMS/EMS/live-trading all-target
+Clippy, formatting and diff checks passed. Detached outcome/verification
+and schema-scope isolation remain next; hosted CI and independent review
+are outstanding.

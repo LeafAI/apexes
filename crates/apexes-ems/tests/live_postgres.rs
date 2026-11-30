@@ -328,6 +328,57 @@ async fn schema_initialization_refuses_shared_checkpoint_guard() {
 
 #[tokio::test]
 #[ignore]
+async fn schema_initialization_rolls_back_partial_migration_and_releases_guard() {
+    let fixture = TestSchema::new().await;
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    // A conflicting preexisting view makes the child ALTER fail after the
+    // parent table and index have been created inside the migration.
+    sqlx::query("CREATE VIEW parent_order_children AS SELECT 1 AS placeholder")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let result = PostgresEms::new(
+        &fixture.url,
+        Arc::new(RecordingSink::new()),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await;
+    assert!(matches!(result, Err(EmsError::QueryFailed { .. })));
+    assert!(!sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL OR to_regclass('idx_parent_scoped_intent') IS NOT NULL").fetch_one(&pool).await.unwrap());
+    let mut checkpoint = pool.begin().await.unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT pg_try_advisory_xact_lock_shared(hashtext(current_schema()), $1)"
+        )
+        .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+        .fetch_one(&mut *checkpoint)
+        .await
+        .unwrap()
+    );
+    checkpoint.rollback().await.unwrap();
+    sqlx::query("DROP VIEW parent_order_children")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ems = PostgresEms::new(
+        &fixture.url,
+        Arc::new(RecordingSink::new()),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL AND to_regclass('parent_order_children') IS NOT NULL").fetch_one(&pool).await.unwrap());
+    drop(ems);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn twap_parent_order_persists_and_completes() {
     let fixture = TestSchema::new().await;
     let sink = Arc::new(RecordingSink::new());
