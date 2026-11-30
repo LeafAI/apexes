@@ -1,0 +1,66 @@
+import struct
+import unittest
+from unittest.mock import patch
+
+import qualify_public_observation_clock as clock
+
+
+class ClockTest(unittest.TestCase):
+    start = 1_800_000_000_000_000_000
+    end = start + 100_000_000
+
+    def packet(self):
+        data = bytearray(48)
+        data[0:2] = bytes([0x24, 1])
+        data[16:24] = clock.encode(self.start - clock.NANO)
+        data[24:32] = clock.encode(self.start)
+        data[32:40] = clock.encode(self.start + 30_000_000)
+        data[40:48] = clock.encode(self.start + 40_000_000)
+        return data
+
+    def validate(self, data, end=None, elapsed=100_000_000):
+        return clock.validate(data, clock.encode(self.start), self.start,
+                              self.end if end is None else end, elapsed)
+
+    def test_offset_interval_and_era(self):
+        result = self.validate(self.packet())
+        self.assertLessEqual(result["offset_lower_ns"], -60_000_000)
+        self.assertGreaterEqual(result["offset_upper_ns"], 30_000_000)
+        for ns in (self.start, 2_200_000_000_123_456_789):
+            self.assertLessEqual(abs(clock.decode(clock.encode(ns), ns) - ns), 1)
+
+    def test_reject_invalid_evidence(self):
+        mutations = [
+            (0, bytes([0xe4])), (0, bytes([0x23])),
+            (1, bytes([0])), (1, bytes([16])),
+            (24, bytes(8)), (16, bytes(8)), (32, bytes(8)),
+            (40, clock.encode(self.start)),
+            (32, clock.encode(self.end + clock.NANO)),
+            (4, struct.pack("!i", -1)),
+            (8, struct.pack("!I", 65536)),
+        ]
+        for offset, replacement in mutations:
+            with self.subTest(offset=offset, replacement=replacement):
+                packet = self.packet()
+                packet[offset:offset + len(replacement)] = replacement
+                with self.assertRaises(ValueError):
+                    self.validate(packet)
+        for end, elapsed in ((self.start - 1, 100_000_000),
+                             (self.end + clock.NANO, 100_000_000),
+                             (self.start + 2 * clock.NANO, 2 * clock.NANO)):
+            with self.assertRaises(ValueError):
+                self.validate(self.packet(), end, elapsed)
+        with self.assertRaises(ValueError):
+            self.validate(self.packet()[:47])
+
+    @patch.object(clock.subprocess, "run", side_effect=clock.subprocess.CalledProcessError(1, []))
+    @patch.object(clock, "sample", return_value={})
+    @patch.object(clock.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("test", 123))])
+    def test_failed_probe_never_qualifies(self, _resolve, sample, _run):
+        with self.assertRaises(clock.subprocess.CalledProcessError):
+            clock.run("test")
+        sample.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

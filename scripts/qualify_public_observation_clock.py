@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Bracket the public Spot observation test with independent, unauthenticated NTP.
+
+This is sampled clock-consistency evidence, not authenticated UTC traceability,
+a continuous clock guarantee, or authority to start trading.
+"""
+import argparse
+import json
+import socket
+import struct
+import subprocess
+import time
+
+NANO = 1_000_000_000
+ERA = 1 << 32
+EPOCH = 2_208_988_800
+MAX_RTT_NS = NANO
+MAX_WALL_STEP_NS = 50_000_000
+MAX_ERROR_NS = 500_000_000
+PROBE = [
+    "cargo", "test", "-p", "apexes-market-data", "--test",
+    "public_observation_clock", "--locked",
+    "public_spot_trade_and_closed_bar_clock_consistency", "--",
+    "--ignored", "--nocapture", "--test-threads=1",
+]
+
+
+def encode(ns):
+    seconds, frac = divmod(ns, NANO)
+    return struct.pack("!II", (seconds + EPOCH) % ERA, frac * ERA // NANO)
+
+
+def decode(stamp, near_ns):
+    seconds, frac = struct.unpack("!II", stamp)
+    near = near_ns // NANO + EPOCH
+    full = seconds + ((near - seconds + ERA // 2) // ERA) * ERA
+    return (full - EPOCH) * NANO + frac * NANO // ERA
+
+
+def wall_check(start, end, elapsed):
+    if elapsed < 0 or end < start or abs(end - start - elapsed) > MAX_WALL_STEP_NS:
+        raise ValueError("local wall and monotonic clocks disagree")
+
+
+def validate(packet, request_stamp, start, end, elapsed):
+    wall_check(start, end, elapsed)
+    if elapsed > MAX_RTT_NS:
+        raise ValueError("NTP round trip too long")
+    if len(packet) < 48:
+        raise ValueError("short NTP reply")
+    header, stratum = packet[:2]
+    if header >> 6 == 3 or (header >> 3) & 7 not in (3, 4) or header & 7 != 4:
+        raise ValueError("unsynchronized or invalid NTP server reply")
+    if not 1 <= stratum <= 15 or packet[24:32] != request_stamp:
+        raise ValueError("invalid stratum or unmatched originate timestamp")
+    if any(packet[i:i + 8] == bytes(8) for i in (16, 32, 40)):
+        raise ValueError("missing NTP timestamp")
+    received = decode(packet[32:40], end)
+    sent = decode(packet[40:48], end)
+    if sent < received or decode(packet[16:24], end) > sent:
+        raise ValueError("invalid server timestamp ordering")
+    # Nonnegative path delay bounds the offset without assuming symmetry.
+    # Widen by advertised root distance and local clock sampling tolerance.
+    root_delay, dispersion = struct.unpack("!iI", packet[4:12])
+    if root_delay < 0:
+        raise ValueError("negative advertised root delay")
+    uncertainty = (root_delay * NANO + 131071) // 131072
+    uncertainty += (dispersion * NANO + 65535) // 65536 + MAX_WALL_STEP_NS
+    lower = sent - end
+    upper = received - start
+    if lower > upper + 2:  # timestamp conversion floors fractional nanoseconds
+        raise ValueError("negative network delay")
+    lower -= uncertainty + 2
+    upper += uncertainty + 2
+    if max(abs(lower), abs(upper)) > MAX_ERROR_NS:
+        raise ValueError(f"NTP offset interval exceeds budget: [{lower}, {upper}] ns")
+    return {"offset_lower_ns": lower, "offset_upper_ns": upper,
+            "rtt_ns": elapsed, "stratum": stratum, "local_start_ns": start,
+            "local_end_ns": end, "server_receive_ns": received,
+            "server_transmit_ns": sent, "root_delay_fixed": root_delay,
+            "root_dispersion_fixed": dispersion}
+
+
+def sample(address):
+    family, kind, proto, _, endpoint = address
+    with socket.socket(family, kind, proto) as sock:
+        sock.settimeout(MAX_RTT_NS / NANO)
+        sock.connect(endpoint)
+        start_mono = time.monotonic_ns()
+        start = time.time_ns()
+        stamp = encode(start)
+        sock.send(bytes([0x23]) + bytes(39) + stamp)
+        packet = sock.recv(512)
+        end = time.time_ns()
+        elapsed = time.monotonic_ns() - start_mono
+        return validate(packet, stamp, start, end, elapsed)
+
+
+def run(server):
+    addresses = socket.getaddrinfo(server, 123, type=socket.SOCK_DGRAM)
+    if not addresses:
+        raise ValueError("no NTP address")
+    # Do not silently select a different source after failure.
+    address = addresses[0]
+    initial_mono = time.monotonic_ns()
+    initial_wall = time.time_ns()
+    before = sample(address)
+    print(json.dumps({"phase": "before", "server": server,
+                      "address": address[4][0], **before}), flush=True)
+    subprocess.run(PROBE, check=True, timeout=180)
+    # Respect public NTP minimum spacing even if the probe finishes quickly.
+    time.sleep(max(0, 4 - (time.monotonic_ns() - initial_mono) / NANO))
+    after = sample(address)
+    wall_check(initial_wall, time.time_ns(), time.monotonic_ns() - initial_mono)
+    print(json.dumps({"phase": "after", "server": server,
+                      "address": address[4][0], **after}), flush=True)
+    print("PASS: sampled independent NTP consistency; not authenticated UTC traceability",
+          flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--server", required=True, help="independently selected NTP server")
+    args = parser.parse_args()
+    try:
+        run(args.server)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"qualification failed: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
