@@ -18,6 +18,8 @@ pub(super) const MAX_RECEIPT_FILE_BYTES: usize = 64 * 1024;
 pub enum StrategyRecoveryError {
     #[error("invalid recovery receipt file")]
     InvalidReceipt,
+    #[error("acknowledged publication does not match the prepared capture")]
+    PublicationMismatch,
     #[error("recovery receipt file I/O failed")]
     ReceiptIo,
     #[error(
@@ -157,6 +159,64 @@ impl RecoverySelection {
 
     pub fn receipt(&self) -> &CheckpointReceipt {
         &self.receipt
+    }
+}
+
+/// Prepared source-pinned capture, not publication or startup authority.
+/// The caller independently qualifies the strategy, observation boundary,
+/// inventory owner and original constructor overrides. In particular, the
+/// overrides are not inferred from runtime hot parameters.
+pub struct PreparedSourcePinnedCapture {
+    envelope: Vec<u8>,
+    selection: RecoverySelection,
+}
+
+impl PreparedSourcePinnedCapture {
+    pub fn prepare(
+        strategy: &dyn Strategy,
+        identity: apexes_strategy::checkpoint::StateIdentity,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        inventory_owner_sha256: String,
+        initial_params: HashMap<String, Decimal>,
+    ) -> Result<Self> {
+        let source_sha256 = strategy
+            .checkpoint_source_sha256()
+            .ok_or(CheckpointError::Identity)?;
+        if strategy.checkpoint_config_sha256() != Some(identity.config_sha256.as_str()) {
+            return Err(CheckpointError::Identity.into());
+        }
+        let envelope = apexes_strategy::checkpoint::capture(strategy, identity.clone(), cursor)?;
+        let receipt = apexes_strategy::checkpoint::verify_checkpoint(&envelope, &identity, cursor)?;
+        let selection = RecoverySelection::new_source_pinned(
+            inventory_owner_sha256,
+            receipt,
+            initial_params,
+            source_sha256.into(),
+        )?;
+        Ok(Self {
+            envelope,
+            selection,
+        })
+    }
+
+    pub fn envelope(&self) -> &[u8] {
+        &self.envelope
+    }
+
+    /// Expected exact receipt for publication; this is not acknowledgement.
+    pub fn expected_receipt(&self) -> &CheckpointReceipt {
+        self.selection.receipt()
+    }
+
+    /// Retain only after the publisher has actually acknowledged this exact
+    /// capture. Receipt equality cannot itself prove a database commit. A file
+    /// failure is not rollback of publication; do not blindly republish or
+    /// manufacture a new selection. Never overwrite independent evidence.
+    pub fn retain_acknowledged(&self, acknowledged: &CheckpointReceipt, path: &Path) -> Result<()> {
+        if acknowledged != self.expected_receipt() {
+            return Err(StrategyRecoveryError::PublicationMismatch);
+        }
+        self.selection.write_new(path)
     }
 }
 

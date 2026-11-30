@@ -64,7 +64,9 @@ pub use spot_recovery::{SpotRecoveryError, SpotWalletBalance, recover_spot_posit
 pub use startup_recovery::{
     ExchangeSnapshot, RecoveredState, RecoveryError, RecoveryOrders, recover_live_state,
 };
-pub use strategy_recovery::{RecoverySelection, StrategyRecoveryError, StrategyStartup};
+pub use strategy_recovery::{
+    PreparedSourcePinnedCapture, RecoverySelection, StrategyRecoveryError, StrategyStartup,
+};
 
 pub use coherent_recovery::{
     CoherentInspectionError, CoherentRecoveryPreview, CoherentRecoverySelection,

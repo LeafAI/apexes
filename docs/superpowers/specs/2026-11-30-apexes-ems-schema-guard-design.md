@@ -361,3 +361,21 @@ Clippy, fmt and diff checks passed. The trusted origin and retention of
 the receipt, dependencies/interpreter qualification, launch/account
 identity and source completeness remain operator/external prerequisites.
 No automatic receipt migration, signing or trust establishment is implied.
+
+## Prepared source-pinned capture and retention
+
+The bounded library workflow prepares the exact envelope and version-2
+selection before publication, requiring both locally declared digests.
+The expected receipt is not acknowledgement. Retention requires the exact
+returned acknowledgement and uses the existing create-new durable file
+writer. A real PostgreSQL test checks missing/mismatched identity refusal,
+wrong acknowledgement without a file, successful CAS publication, file
+retention failure with acknowledged database head intact, explicit retry
+of file retention with the same acknowledgement, overwrite refusal,
+reopen and managed restore (first callback value 43, sole durable claim).
+The real scoped Drift warm-up fixture also compares prepared envelope
+bytes and expected receipt to the existing capture. Fifteen focused test
+functions and strict live all-target Clippy, fmt/diff passed. The caller
+must independently qualify original overrides, owner, boundary and actual
+publication acknowledgement; this is not atomic DB/file commit, proof of
+source authenticity, or permission to retry an uncertain publication.

@@ -234,6 +234,134 @@ fn restore_startup(selection: RecoverySelection, candidate: Probe) -> StrategySt
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
+async fn retained_source_pinned_capture_round_trips_acknowledged_publication() {
+    use apexes_live_trading::{PreparedSourcePinnedCapture, StrategyRecoveryError};
+    let fixture = Fixture::new().await;
+    let mut probe = Probe::new(42);
+    assert!(
+        PreparedSourcePinnedCapture::prepare(
+            &probe,
+            identity(),
+            cursor(),
+            OWNER_SHA256.into(),
+            HashMap::new()
+        )
+        .is_err()
+    );
+    probe.source_digest = Some("d".repeat(64));
+    assert!(
+        PreparedSourcePinnedCapture::prepare(
+            &probe,
+            identity(),
+            cursor(),
+            OWNER_SHA256.into(),
+            HashMap::new()
+        )
+        .is_err()
+    );
+    probe.config_digest = Some("a".repeat(64));
+    assert!(
+        PreparedSourcePinnedCapture::prepare(
+            &probe,
+            identity(),
+            cursor(),
+            OWNER_SHA256.into(),
+            HashMap::new()
+        )
+        .is_err()
+    );
+    probe.config_digest = Some(identity().config_sha256);
+    let prepared = PreparedSourcePinnedCapture::prepare(
+        &probe,
+        identity(),
+        cursor(),
+        OWNER_SHA256.into(),
+        HashMap::new(),
+    )
+    .unwrap();
+    let directory =
+        std::env::temp_dir().join(format!("apexes-retained-capture-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("receipt.json");
+    let mut wrong = prepared.expected_receipt().clone();
+    wrong.envelope_sha256 = "a".repeat(64);
+    assert!(matches!(
+        prepared.retain_acknowledged(&wrong, &path),
+        Err(StrategyRecoveryError::PublicationMismatch)
+    ));
+    assert!(!path.exists());
+    let mut store = fixture.store().await;
+    let ack = store
+        .publish_strategy_checkpoint(None, &identity(), cursor(), prepared.envelope())
+        .await
+        .unwrap();
+    drop(store);
+    // File failure after publication cannot be confused with database rollback.
+    assert!(
+        prepared
+            .retain_acknowledged(&ack, &directory.join("missing").join("receipt.json"))
+            .is_err()
+    );
+    let mut store = fixture.store().await;
+    assert_eq!(
+        store
+            .load_strategy_checkpoint(Some(&ack))
+            .await
+            .unwrap()
+            .unwrap(),
+        prepared.envelope()
+    );
+    drop(store);
+    assert_eq!(fixture.claim_count().await, 0);
+    prepared.retain_acknowledged(&ack, &path).unwrap();
+    let retained = std::fs::read(&path).unwrap();
+    assert!(prepared.retain_acknowledged(&ack, &path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), retained);
+    let selection = RecoverySelection::read(&path).unwrap();
+    assert_eq!(selection.receipt(), &ack);
+    assert_eq!(selection.source_sha256(), Some("d".repeat(64).as_str()));
+    let reg = registry();
+    let (manager, config, health) = fixture.manager(&reg).await;
+    let mut active = Probe::new(999);
+    let mut candidate = Probe::new(0);
+    for instance in [&mut active, &mut candidate] {
+        instance.config_digest = Some(identity().config_sha256);
+        instance.source_digest = Some("d".repeat(64));
+    }
+    let observed = candidate.observed.clone();
+    assert!(
+        run_startup(
+            config,
+            &reg,
+            StrategyStartup::Restore {
+                active,
+                candidate,
+                selection: Box::new(selection)
+            },
+            manager
+        )
+        .await
+        .is_ok()
+    );
+    assert_eq!(observed.lock().unwrap().first(), Some(&43));
+    assert!(!health.is_engaged());
+    assert_eq!(fixture.claim_count().await, 1);
+    let mut store = fixture.store().await;
+    assert_eq!(
+        store
+            .load_strategy_checkpoint(Some(&ack))
+            .await
+            .unwrap()
+            .unwrap(),
+        prepared.envelope()
+    );
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
 async fn restored_startup_checks_pinned_source_before_claim() {
     for wrong_active in [true, false] {
         let fixture = Fixture::new().await;
