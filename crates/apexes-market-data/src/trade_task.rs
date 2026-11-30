@@ -6,7 +6,10 @@ use crate::testnet::BinanceSpotTestnet;
 use apexes_core::binance_network::BinanceNetwork;
 use apexes_core::{MarketEvent, Side as ApexesSide, TradeEvent, Venue};
 use barter_data::{
-    exchange::binance::{futures::BinanceFuturesUsd, spot::BinanceSpot},
+    exchange::{
+        ExchangeServer,
+        binance::{Binance, futures::BinanceFuturesUsd, spot::BinanceSpot},
+    },
     streams::Streams,
     subscription::trade::PublicTrades,
 };
@@ -185,6 +188,22 @@ fn forward(
     Flow::Continue
 }
 
+/// Opt-in quiet-bar public Spot trades use the same canonical standard TLS
+/// endpoint as public raw depth capture. Keep legacy subscriptions unchanged.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
+struct BinanceServerSpotPublic;
+
+impl ExchangeServer for BinanceServerSpotPublic {
+    const ID: barter_instrument::exchange::ExchangeId =
+        barter_instrument::exchange::ExchangeId::BinanceSpot;
+
+    fn websocket_url() -> &'static str {
+        BinanceNetwork::Mainnet.spot_public_capture_ws()
+    }
+}
+
+type BinanceSpotPublic = Binance<BinanceServerSpotPublic>;
+
 /// Opens the `barter-data` stream, yielding only real trades. Quiet-bar
 /// mode treats explicit upstream reconnect/error notices as a gap.
 async fn connect(
@@ -194,6 +213,21 @@ async fn connect(
     quiet_bars: bool,
 ) -> Option<LocalBoxStream<'static, MarketEvent>> {
     let streams = match (exchange, network) {
+        (BinanceExchangeKind::Spot, BinanceNetwork::Mainnet) if quiet_bars => {
+            let subs = build_subscriptions(&symbols, |base, quote| {
+                (
+                    BinanceSpotPublic::default(),
+                    base,
+                    quote,
+                    MarketDataInstrumentKind::Spot,
+                    PublicTrades,
+                )
+            });
+            Streams::<PublicTrades>::builder()
+                .subscribe(subs)
+                .init()
+                .await
+        }
         (BinanceExchangeKind::Spot, BinanceNetwork::Mainnet) => {
             let subs = build_subscriptions(&symbols, |base, quote| {
                 (
@@ -330,6 +364,22 @@ fn build_subscriptions<T>(symbols: &[String], make_tuple: impl Fn(String, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_spot_trades_use_canonical_public_endpoint() {
+        assert_eq!(
+            BinanceServerSpotPublic::websocket_url(),
+            BinanceNetwork::Mainnet.spot_public_capture_ws()
+        );
+        assert_ne!(
+            BinanceServerSpotPublic::websocket_url(),
+            BinanceNetwork::Mainnet.endpoints().spot_market_ws
+        );
+        assert_eq!(
+            BinanceServerSpotPublic::ID,
+            barter_instrument::exchange::ExchangeId::BinanceSpot
+        );
+    }
 
     #[test]
     fn f64_to_decimal_converts_normal_values() {
