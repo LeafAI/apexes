@@ -310,6 +310,23 @@ async fn schema_initialization_refuses_shared_checkpoint_guard() {
         matches!(result, Err(EmsError::QueryFailed { ref reason }) if reason == "EMS schema initialization is busy")
     );
     assert!(!sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL OR to_regclass('parent_order_children') IS NOT NULL").fetch_one(&pool).await.unwrap());
+    // A shared checkpoint guard in this schema cannot prevent the real
+    // EMS constructor from initializing another independent schema.
+    let independent = TestSchema::new().await;
+    let independent_ems = PostgresEms::new(
+        &independent.url,
+        Arc::new(RecordingSink::new()),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    let independent_pool = sqlx::PgPool::connect(&independent.url).await.unwrap();
+    assert!(sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NOT NULL AND to_regclass('parent_order_children') IS NOT NULL").fetch_one(&independent_pool).await.unwrap());
+    drop(independent_ems);
+    independent_pool.close().await;
+    independent.cleanup().await;
     checkpoint.rollback().await.unwrap();
     let ems = PostgresEms::new(
         &fixture.url,

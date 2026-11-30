@@ -398,6 +398,40 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
     }
     let mut store = fixture.store().await;
     store.verify_coherent_boundary(&receipt).await.unwrap();
+    let migration = hold_ems_schema_guard(&pool).await;
+    assert!(matches!(
+        store.verify_coherent_boundary(&receipt).await,
+        Err(apexes_oms::CheckpointStoreError::Database)
+    ));
+    assert!(matches!(
+        store
+            .inspect_coherent_recovery(selection.receipt(), &receipt, OWNER_SHA256, &fixture.url)
+            .await,
+        Err(apexes_oms::CheckpointStoreError::Database)
+    ));
+    // This guard belongs to the bound schema, not the entire database.
+    let independent = Fixture::new().await;
+    let independent_selection = independent.seed().await;
+    let mut independent_store = independent.store().await;
+    independent_store
+        .inspect_opening_checkpoint(
+            independent_selection.receipt(),
+            OWNER_SHA256,
+            &independent.url,
+        )
+        .await
+        .unwrap();
+    drop(independent_store);
+    independent.cleanup().await;
+    migration.rollback().await.unwrap();
+    store.verify_coherent_boundary(&receipt).await.unwrap();
+    let snapshot = store
+        .inspect_coherent_recovery(selection.receipt(), &receipt, OWNER_SHA256, &fixture.url)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.orders.len() as i64, receipt.order_count);
+    assert_eq!(snapshot.fills.len() as i64, receipt.fill_count);
+    assert_eq!(fixture.claim_count().await, 1);
     for statement in [
         "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
         "LOCK TABLE strategy_checkpoint_head IN ACCESS EXCLUSIVE MODE NOWAIT",
@@ -3212,6 +3246,32 @@ async fn exercise_periodic_candidates(
                     .await;
                 exercise_cancelled_head_wait(&pool, &mut store, earlier, *last, &intent, state)
                     .await;
+                let migration = hold_ems_schema_guard(&pool).await;
+                assert!(
+                    apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                        &mut store,
+                        earlier,
+                        *last,
+                        &intent.batch_sha256,
+                        &intent.terminal
+                    )
+                    .await
+                    .is_err(),
+                    "atomic outcome inspection accepted unavailable EMS schema evidence"
+                );
+                migration.rollback().await.unwrap();
+                assert_eq!(
+                    apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                        &mut store,
+                        earlier,
+                        *last,
+                        &intent.batch_sha256,
+                        &intent.terminal
+                    )
+                    .await
+                    .unwrap(),
+                    state
+                );
                 let refused = commit_journal_mutation_during_head_wait(
                     &pool,
                     apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(

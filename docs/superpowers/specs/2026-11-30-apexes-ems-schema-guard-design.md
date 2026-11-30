@@ -56,3 +56,20 @@ opening tests passed (24 total). Strict OMS/EMS/live-trading all-target
 Clippy, formatting and diff checks passed. Detached outcome/verification
 and schema-scope isolation remain next; hosted CI and independent review
 are outstanding.
+
+## Detached outcomes and independent schemas
+
+The direct-callback boundary fixture now refuses both detached verification
+and recovery snapshot inspection while an exclusive schema guard is held.
+An independently bound schema qualifies its opening checkpoint concurrently;
+release restores the original exact boundary, order/fill counts and sole claim.
+The real transport-fault fixtures also refuse both acknowledged and original-
+unchanged outcome inspection while the guard is held and requalify the exact
+original outcome after release. The production EMS constructor successfully
+initializes an independent schema while a shared guard prevents initialization
+in the first schema. No collision-free guarantee for hashtext keys or arbitrary
+search-path changes is implied. All ten EMS tests, eight atomic tests and the
+direct-callback boundary regression passed locally, along with strict all-target
+OMS/EMS/live Clippy, formatting and diff checks. Migration cancellation and
+guard lifetime remain to be qualified; hosted CI and independent review remain
+outstanding.
