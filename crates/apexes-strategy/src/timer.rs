@@ -45,7 +45,31 @@ pub struct TimerSchedule {
     by_id: HashMap<TimerId, DateTime<Utc>>,
 }
 
+/// Restricted callback capability: only the runner can advance logical time
+/// or consume due observations. A strategy may register and cancel timers.
+pub struct TimerRegistration<'a> {
+    schedule: &'a mut TimerSchedule,
+}
+
+impl TimerRegistration<'_> {
+    pub fn watermark(&self) -> DateTime<Utc> {
+        self.schedule.watermark()
+    }
+
+    pub fn schedule(&mut self, deadline: DateTime<Utc>) -> Result<TimerId, TimerError> {
+        self.schedule.schedule(deadline)
+    }
+
+    pub fn cancel(&mut self, id: TimerId) -> bool {
+        self.schedule.cancel(id)
+    }
+}
+
 impl TimerSchedule {
+    pub fn registration(&mut self) -> TimerRegistration<'_> {
+        TimerRegistration { schedule: self }
+    }
+
     pub fn new(watermark: DateTime<Utc>, capacity: usize) -> Result<Self, TimerError> {
         if capacity == 0 {
             return Err(TimerError::ZeroCapacity);
