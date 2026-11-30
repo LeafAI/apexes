@@ -1,0 +1,362 @@
+//! Versioned notification-only timer/market transcript. Each turn preserves
+//! the complete due batch, followed by an optional market observation.
+//! This is a caller-supplied evidence/replay contract, not live capture or
+//! proof of source completeness. Legacy market-only receipts are unchanged.
+
+use apexes_core::{ApexesError, MarketEvent, Venue};
+use apexes_strategy::{Strategy, timer::TimerObservation};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+
+const MAX_TURNS: usize = 8192;
+const MAX_TIMERS: usize = 1024;
+const MAX_TURN_BYTES: usize = 1024 * 1024;
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimerTurn {
+    pub ordinal: u64,
+    pub observed_at: DateTime<Utc>,
+    pub due: Vec<TimerObservation>,
+    pub market: Option<MarketEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimerReceipt {
+    pub version: u32,
+    pub started_at: DateTime<Utc>,
+    pub capacity: usize,
+    pub turns: usize,
+    pub sha256: String,
+}
+
+#[derive(Debug)]
+pub enum TimerReplayError {
+    Capacity,
+    Order,
+    Scope,
+    Encoding,
+    Receipt,
+    Schedule,
+    Callback(ApexesError),
+}
+
+impl std::fmt::Display for TimerReplayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Capacity => f.write_str("timer transcript exceeds capacity or is empty"),
+            Self::Order => f.write_str("invalid timer transcript order or time"),
+            Self::Scope => f.write_str("invalid market scope or shape"),
+            Self::Encoding => f.write_str("timer transcript encoding failed"),
+            Self::Receipt => f.write_str("timer transcript does not match the selected receipt"),
+            Self::Schedule => f.write_str("strategy timer capability or due batch differs"),
+            Self::Callback(error) => write!(f, "strategy callback refused: {error}"),
+        }
+    }
+}
+impl std::error::Error for TimerReplayError {}
+impl From<ApexesError> for TimerReplayError {
+    fn from(error: ApexesError) -> Self {
+        Self::Callback(error)
+    }
+}
+
+impl TimerReceipt {
+    /// Scope, start time and capacity are committed along with exact turn order.
+    pub fn build(
+        started_at: DateTime<Utc>,
+        capacity: usize,
+        scope: &[(Venue, String)],
+        turns: &[TimerTurn],
+    ) -> Result<Self, TimerReplayError> {
+        use TimerReplayError as E;
+        if capacity == 0 || capacity > MAX_TIMERS || turns.is_empty() || turns.len() > MAX_TURNS {
+            return Err(E::Capacity);
+        }
+        let allowed: HashSet<_> = scope.iter().map(|(v, s)| (*v, s.as_str())).collect();
+        if allowed.len() != scope.len()
+            || scope.is_empty()
+            || scope.len() > 128
+            || scope
+                .iter()
+                .any(|(_, s)| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
+        {
+            return Err(E::Scope);
+        }
+        let mut sorted = scope.to_vec();
+        sorted.sort_by_key(|(venue, symbol)| (format!("{venue:?}"), symbol.clone()));
+        let mut hash = Sha256::new();
+        hash.update(b"apexes-timer-market-turns-v1\0");
+        let header =
+            serde_json::to_vec(&(started_at, capacity, sorted)).map_err(|_| E::Encoding)?;
+        hash.update((header.len() as u64).to_be_bytes());
+        hash.update(header);
+        let mut previous = started_at;
+        let mut seen = HashSet::new();
+        let mut total = 0usize;
+        for (index, turn) in turns.iter().enumerate() {
+            if turn.ordinal != index as u64 + 1
+                || turn.observed_at < previous
+                || (turn.due.is_empty() && turn.market.is_none())
+                || (!turn.due.is_empty() && turn.observed_at == previous)
+            {
+                return Err(E::Order);
+            }
+            if turn.due.len() > capacity {
+                return Err(E::Capacity);
+            }
+            let mut prior = None;
+            for timer in &turn.due {
+                let key = (timer.scheduled_at, timer.id);
+                if timer.observed_at != turn.observed_at
+                    || timer.scheduled_at <= previous
+                    || timer.scheduled_at > turn.observed_at
+                    || prior.is_some_and(|p| key <= p)
+                    || !seen.insert(timer.id)
+                {
+                    return Err(E::Order);
+                }
+                prior = Some(key);
+            }
+            if let Some(event) = &turn.market {
+                if !allowed.contains(&(event.venue(), event.symbol()))
+                    || matches!(event, MarketEvent::Bar(b) if b.close_time <= b.open_time)
+                    || matches!(event, MarketEvent::Depth(d) if d.bids.len() > 4096 || d.asks.len() > 4096 || d.validate_source_range().is_err())
+                    || matches!(event, MarketEvent::Trade(t) if t.trade_id.as_ref().is_some_and(|id| id.len() > 256))
+                {
+                    return Err(E::Scope);
+                }
+                if crate::market_data_source::observation_timestamp(event) > turn.observed_at {
+                    return Err(E::Order);
+                }
+            }
+            let bytes = serde_json::to_vec(turn).map_err(|_| E::Encoding)?;
+            total = total.checked_add(bytes.len()).ok_or(E::Capacity)?;
+            if bytes.len() > MAX_TURN_BYTES || total > MAX_BYTES {
+                return Err(E::Capacity);
+            }
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+            previous = turn.observed_at;
+        }
+        Ok(Self {
+            version: 1,
+            started_at,
+            capacity,
+            turns: turns.len(),
+            sha256: format!("{:x}", hash.finalize()),
+        })
+    }
+
+    pub fn verify(
+        &self,
+        scope: &[(Venue, String)],
+        turns: &[TimerTurn],
+    ) -> Result<(), TimerReplayError> {
+        if self.version != 1 || &Self::build(self.started_at, self.capacity, scope, turns)? != self
+        {
+            return Err(TimerReplayError::Receipt);
+        }
+        Ok(())
+    }
+}
+
+/// Verify the complete transcript against an independently selected receipt
+/// before initializing a fresh isolated strategy. Replay uses recorded logical
+/// times, never the host clock. The caller supplies the market decision path
+/// and must discard the candidate on failure. A successful replay verifies
+/// due batches, not market decisions, orders, or checkpoint state.
+pub fn replay_timer_turns<S: Strategy>(
+    receipt: &TimerReceipt,
+    scope: &[(Venue, String)],
+    turns: &[TimerTurn],
+    strategy: &mut S,
+    mut market: impl FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> Result<(), ApexesError>,
+) -> Result<(), TimerReplayError> {
+    receipt.verify(scope, turns)?;
+    if strategy.timer_capacity() != Some(receipt.capacity) {
+        return Err(TimerReplayError::Schedule);
+    }
+    let mut schedule =
+        crate::timer_dispatch::initialize(strategy, receipt.capacity, receipt.started_at)?;
+    for turn in turns {
+        let due = schedule
+            .advance(turn.observed_at)
+            .map_err(crate::timer_dispatch::timer_error)?;
+        if due != turn.due {
+            return Err(TimerReplayError::Schedule);
+        }
+        for timer in due {
+            strategy
+                .on_timer(timer, &mut schedule.registration())
+                .map_err(crate::timer_dispatch::timer_error)?;
+        }
+        if let Some(event) = &turn.market {
+            market(strategy, event, turn.observed_at)?;
+            strategy
+                .update_timers(event, &mut schedule.registration())
+                .map_err(crate::timer_dispatch::timer_error)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apexes_core::{TradeEvent, Venue};
+    use apexes_strategy::{
+        OrderIntent, StrategyContext,
+        timer::{TimerError, TimerRegistration},
+    };
+    use rust_decimal::Decimal;
+
+    fn at(second: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(second, 0).unwrap()
+    }
+    fn trade(second: i64) -> MarketEvent {
+        MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            price: Decimal::ONE,
+            quantity: Decimal::ONE,
+            side: None,
+            trade_id: None,
+            timestamp: at(second),
+        })
+    }
+    fn scope() -> Vec<(Venue, String)> {
+        vec![(Venue::Binance, "BTCUSDT".into())]
+    }
+
+    #[derive(Default)]
+    struct Fixture {
+        trace: Vec<(&'static str, DateTime<Utc>)>,
+    }
+    impl Strategy for Fixture {
+        fn timer_capacity(&self) -> Option<usize> {
+            Some(3)
+        }
+        fn initialize_timers(&mut self, r: &mut TimerRegistration<'_>) -> Result<(), TimerError> {
+            r.schedule(at(2))?;
+            r.schedule(at(2))?;
+            Ok(())
+        }
+        fn on_timer(
+            &mut self,
+            t: TimerObservation,
+            r: &mut TimerRegistration<'_>,
+        ) -> Result<(), TimerError> {
+            self.trace.push(("timer", t.observed_at));
+            if self.trace.len() == 1 {
+                r.schedule(at(6))?;
+            }
+            Ok(())
+        }
+        fn on_market_event(&mut self, _: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
+            Vec::new()
+        }
+    }
+    fn sample() -> Vec<TimerTurn> {
+        let mut schedule = apexes_strategy::timer::TimerSchedule::new(at(0), 3).unwrap();
+        schedule.schedule(at(2)).unwrap();
+        schedule.schedule(at(2)).unwrap();
+        let first = schedule.advance(at(3)).unwrap();
+        schedule.schedule(at(6)).unwrap();
+        vec![
+            TimerTurn {
+                ordinal: 1,
+                observed_at: at(3),
+                due: first,
+                market: Some(trade(1)),
+            },
+            TimerTurn {
+                ordinal: 2,
+                observed_at: at(3),
+                due: vec![],
+                market: Some(trade(3)),
+            },
+            TimerTurn {
+                ordinal: 3,
+                observed_at: at(7),
+                due: schedule.advance(at(7)).unwrap(),
+                market: None,
+            },
+        ]
+    }
+    fn market(s: &mut Fixture, _: &MarketEvent, now: DateTime<Utc>) -> Result<(), ApexesError> {
+        s.trace.push(("market", now));
+        Ok(())
+    }
+
+    #[test]
+    fn timer_market_transcript_replays_late_batch_ties_and_quiet_wake() {
+        let turns = sample();
+        let receipt = TimerReceipt::build(at(0), 3, &scope(), &turns).unwrap();
+        let encoded = serde_json::to_vec(&turns).unwrap();
+        let decoded: Vec<TimerTurn> = serde_json::from_slice(&encoded).unwrap();
+        let mut strategy = Fixture::default();
+        replay_timer_turns(&receipt, &scope(), &decoded, &mut strategy, market).unwrap();
+        assert_eq!(
+            strategy.trace,
+            vec![
+                ("timer", at(3)),
+                ("timer", at(3)),
+                ("market", at(3)),
+                ("market", at(3)),
+                ("timer", at(7))
+            ]
+        );
+    }
+
+    #[test]
+    fn timer_market_transcript_rejects_tampering_before_callback() {
+        let mut turns = sample();
+        let receipt = TimerReceipt::build(at(0), 3, &scope(), &turns).unwrap();
+        turns[1].market = Some(trade(2));
+        let mut strategy = Fixture::default();
+        assert!(matches!(
+            replay_timer_turns(&receipt, &scope(), &turns, &mut strategy, market),
+            Err(TimerReplayError::Receipt)
+        ));
+        assert!(strategy.trace.is_empty());
+        turns[0].due.swap(0, 1);
+        assert!(matches!(
+            TimerReceipt::build(at(0), 3, &scope(), &turns),
+            Err(TimerReplayError::Order)
+        ));
+    }
+
+    #[test]
+    fn timer_market_transcript_rejects_missing_due_even_with_rebuilt_receipt() {
+        let mut turns = sample();
+        turns[0].due.pop();
+        let receipt = TimerReceipt::build(at(0), 3, &scope(), &turns).unwrap();
+        let mut strategy = Fixture::default();
+        assert!(matches!(
+            replay_timer_turns(&receipt, &scope(), &turns, &mut strategy, market),
+            Err(TimerReplayError::Schedule)
+        ));
+        assert!(strategy.trace.is_empty());
+    }
+
+    #[test]
+    fn timer_market_transcript_rejects_future_market_and_duplicate_turns() {
+        let mut turns = sample();
+        turns[0].market = Some(trade(4));
+        assert!(matches!(
+            TimerReceipt::build(at(0), 3, &scope(), &turns),
+            Err(TimerReplayError::Order)
+        ));
+        let mut turns = sample();
+        turns[1].ordinal = 1;
+        assert!(matches!(
+            TimerReceipt::build(at(0), 3, &scope(), &turns),
+            Err(TimerReplayError::Order)
+        ));
+    }
+}
