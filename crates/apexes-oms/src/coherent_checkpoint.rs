@@ -470,8 +470,18 @@ fn validate_staging_batch(
         .collect()
 }
 
-// Use the same lock order for staging and restart inspection: original
-// claim, bound head, terminal boundary/journal, then batch tables.
+// An empty boundary has no row to lock. Exclude independent boundary
+// writers before choosing the acknowledged/unchanged branch or staging.
+async fn lock_terminal_boundary(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    sqlx::query("LOCK TABLE strategy_checkpoint_boundary IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+// Atomic staging and restart inspection lock the claim, terminal boundary
+// table, bound head, journal, then batch tables. Ordinary paths retain
+// their existing one-time semantics.
 async fn lock_batch(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     sqlx::query("LOCK TABLE strategy_checkpoint_batch, strategy_checkpoint_batch_members IN SHARE ROW EXCLUSIVE MODE NOWAIT")
         .execute(&mut **tx).await?;
@@ -588,6 +598,7 @@ async fn stage_locked_batch(
     if claim != Some((owner.to_owned(), expected.clone())) {
         return Err(CheckpointStoreError::Boundary);
     }
+    lock_terminal_boundary(tx).await?;
     select_head(tx, owner, Some(previous))
         .await?
         .ok_or(CheckpointStoreError::Missing)?;
@@ -811,6 +822,7 @@ impl OrderStore {
                 .fetch_optional(&mut *tx).await?;
             let original = serde_json::to_string(previous).map_err(|_| CheckpointStoreError::Corrupt)?;
             if claim != Some((owner.to_owned(),original)) {return Err(CheckpointStoreError::Conflict);}
+            lock_terminal_boundary(&mut tx).await?;
             // Absence is a positive, locked assertion, never inferred
             // from failed acknowledged inspection. The original head and
             // exact final journal must still match the selected attempt.

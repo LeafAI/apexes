@@ -2072,6 +2072,7 @@ async fn atomic_batch_transport_faults_resolve_without_retry() {
 #[ignore = "requires isolated PostgreSQL"]
 async fn atomic_batch_publication_refuses_competing_batch_writers() {
     for lock in [
+        "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
         "LOCK TABLE strategy_checkpoint_batch IN SHARE ROW EXCLUSIVE MODE NOWAIT",
         "LOCK TABLE strategy_checkpoint_batch_members IN SHARE ROW EXCLUSIVE MODE NOWAIT",
     ] {
@@ -2953,6 +2954,7 @@ async fn exercise_periodic_candidates(
                     "LOCK TABLE fills IN ROW EXCLUSIVE MODE NOWAIT",
                     "LOCK TABLE spot_parent_allocations IN ROW EXCLUSIVE MODE NOWAIT",
                     "LOCK TABLE strategy_checkpoint_boundary IN ACCESS EXCLUSIVE MODE NOWAIT",
+                    "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
                     "LOCK TABLE strategy_checkpoint_batch IN SHARE ROW EXCLUSIVE MODE NOWAIT",
                     "LOCK TABLE strategy_checkpoint_batch_members IN SHARE ROW EXCLUSIVE MODE NOWAIT",
                 ] {
