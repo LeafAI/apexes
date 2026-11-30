@@ -1,0 +1,48 @@
+# Explicit overlay: docker compose -f docker-compose.yml -f docker-compose.monitoring.yml
+# --profile monitoring up -d prometheus grafana
+# No depends_on engine: monitoring must never start live trading implicitly.
+services:
+  prometheus:
+    profiles: ["monitoring"]
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    ports:
+      - "127.0.0.1:9090:9090"
+    command:
+      - "--config.file=/etc/prometheus/apexes.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+    volumes:
+      - ./deploy/monitoring/prometheus/prometheus.yml:/etc/prometheus/apexes.yml:ro
+      - ./deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - apexes-prometheus-data:/prometheus
+    secrets:
+      - engine_metrics_token
+    restart: unless-stopped
+
+  grafana:
+    profiles: ["monitoring"]
+    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - apexes-grafana-data:/var/lib/grafana
+      - ./deploy/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ${APEXES_MONITORING_DASHBOARD_FILE:?prepare a provisioned dashboard JSON}:/var/lib/apexes/dashboards/apexes-engine.json:ro
+    secrets:
+      - grafana_admin_password
+    restart: unless-stopped
+
+secrets:
+  engine_metrics_token:
+    file: ${APEXES_MONITORING_TOKEN_FILE:?set path to the viewer token file}
+  grafana_admin_password:
+    file: ${APEXES_GRAFANA_PASSWORD_FILE:?set path to the Grafana admin password file}
+
+volumes:
+  apexes-prometheus-data:
+  apexes-grafana-data:
