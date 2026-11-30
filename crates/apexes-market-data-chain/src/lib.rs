@@ -24,13 +24,13 @@ pub use dex_provider::{DexMarketDataProvider, V3BaseToken, normalize_v3_swap};
 pub use eth_rpc_provider::{BlockBoundLog, EthLog, EthRpcProvider, FinalizedLogBatch};
 pub use finalized_trades::{
     FinalizedV2EventBatch, FinalizedV2TradeBatch, FinalizedV3EventBatch, FinalizedV3TradeBatch,
-    V2DeliveryStop, V2TradeConfig, V2TradePoller, V3DeliveryStop, V3Token, V3TradeConfig,
-    V3TradePoller,
+    SwapProtocol, V2DeliveryStop, V2TradeConfig, V2TradePoller, V3DeliveryStop, V3Token,
+    V3TradeConfig, V3TradePoller,
 };
 
-pub use journal::FinalizedTradeJournal;
+pub use journal::{FinalizedTradeJournal, finalized_dex_source_id};
 pub use v2_normalization::{V2_SWAP_EVENT_TOPIC0, normalize_v2_swap};
 
 pub use reconnect::JournalPollingConfig;
 
-pub use archive::archive_finalized_dex;
+pub use archive::{archive_finalized_dex, read_finalized_dex_prefix};
