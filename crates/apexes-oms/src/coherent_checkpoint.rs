@@ -93,40 +93,7 @@ async fn lock_journal(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     sqlx::query("SET LOCAL statement_timeout = '5s'")
         .execute(&mut **tx)
         .await?;
-    sqlx::query("LOCK TABLE orders, fills, spot_parent_allocations IN SHARE MODE NOWAIT")
-        .execute(&mut **tx)
-        .await?;
-    for (exists, lock, rows) in [
-        (
-            "SELECT to_regclass('parent_orders') IS NOT NULL",
-            "LOCK TABLE parent_orders IN SHARE MODE NOWAIT",
-            "SELECT EXISTS(SELECT 1 FROM parent_orders)",
-        ),
-        (
-            "SELECT to_regclass('parent_order_children') IS NOT NULL",
-            "LOCK TABLE parent_order_children IN SHARE MODE NOWAIT",
-            "SELECT EXISTS(SELECT 1 FROM parent_order_children)",
-        ),
-    ] {
-        if sqlx::query_scalar::<_, bool>(exists)
-            .fetch_one(&mut **tx)
-            .await?
-        {
-            sqlx::query(lock).execute(&mut **tx).await?;
-            if sqlx::query_scalar::<_, bool>(rows)
-                .fetch_one(&mut **tx)
-                .await?
-            {
-                return Err(CheckpointStoreError::Boundary);
-            }
-        }
-    }
-    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM spot_parent_allocations)")
-        .fetch_one(&mut **tx)
-        .await?
-    {
-        return Err(CheckpointStoreError::Boundary);
-    }
+    super::lock_execution_journal(tx, CheckpointStoreError::Boundary).await?;
     sqlx::query("SET LOCAL TIME ZONE 'UTC'")
         .execute(&mut **tx)
         .await?;

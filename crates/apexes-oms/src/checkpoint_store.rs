@@ -219,22 +219,16 @@ async fn require_unclaimed(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     Ok(())
 }
 
-async fn require_empty_execution_history(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+// Shared by opening qualification and coherent journal witnesses. Keep
+// optional EMS relation checks and lock order identical across both paths.
+async fn lock_execution_journal(
+    tx: &mut Transaction<'_, Postgres>,
+    unsupported: CheckpointStoreError,
+) -> Result<()> {
     sqlx::query("LOCK TABLE orders, fills, spot_parent_allocations IN SHARE MODE NOWAIT")
         .execute(&mut **tx)
         .await?;
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM orders) OR EXISTS(SELECT 1 FROM fills)
-         OR EXISTS(SELECT 1 FROM spot_parent_allocations)",
-    )
-    .fetch_one(&mut **tx)
-    .await?;
-    if exists {
-        return Err(CheckpointStoreError::ExecutionHistory);
-    }
-    // EMS tables are installed lazily. Absence in the bound schema is
-    // valid; any parent or child history requires a later recovery protocol.
-    for (exists_sql, lock_sql, rows_sql) in [
+    for (exists, lock, rows) in [
         (
             "SELECT to_regclass('parent_orders') IS NOT NULL",
             "LOCK TABLE parent_orders IN SHARE MODE NOWAIT",
@@ -246,18 +240,36 @@ async fn require_empty_execution_history(tx: &mut Transaction<'_, Postgres>) -> 
             "SELECT EXISTS(SELECT 1 FROM parent_order_children)",
         ),
     ] {
-        if sqlx::query_scalar::<_, bool>(exists_sql)
+        if sqlx::query_scalar::<_, bool>(exists)
             .fetch_one(&mut **tx)
             .await?
         {
-            sqlx::query(lock_sql).execute(&mut **tx).await?;
-            if sqlx::query_scalar::<_, bool>(rows_sql)
+            sqlx::query(lock).execute(&mut **tx).await?;
+            if sqlx::query_scalar::<_, bool>(rows)
                 .fetch_one(&mut **tx)
                 .await?
             {
-                return Err(CheckpointStoreError::ExecutionHistory);
+                return Err(unsupported);
             }
         }
+    }
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM spot_parent_allocations)")
+        .fetch_one(&mut **tx)
+        .await?
+    {
+        return Err(unsupported);
+    }
+    Ok(())
+}
+
+async fn require_empty_execution_history(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    lock_execution_journal(tx, CheckpointStoreError::ExecutionHistory).await?;
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM orders) OR EXISTS(SELECT 1 FROM fills)")
+            .fetch_one(&mut **tx)
+            .await?;
+    if exists {
+        return Err(CheckpointStoreError::ExecutionHistory);
     }
     Ok(())
 }

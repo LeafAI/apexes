@@ -93,3 +93,20 @@ After correction all six atomic integration tests and the fresh periodic
 execution regression passed, with strict all-target OMS/live Clippy and
 format/diff checks. This is an observed ordering property for these paths,
 not a global deadlock-freedom proof or recovery admission authorization.
+
+## Shared execution-journal qualification
+
+Opening admission and coherent journal witnesses now use the same helper
+for the orders, fills, Spot parent allocation and optional EMS relation
+locks and unsupported-history predicates. The opening path additionally
+requires empty direct orders/fills; coherent witnesses retain their exact
+journal checks. Each path preserves its unsupported-history error type.
+The expanded PostgreSQL fixtures install empty EMS parent/child relations
+using the production parent DDL and equivalent child DDL, without starting
+an EMS scheduler. Both independent EMS writer-lock cases are refused by
+opening inspection, managed startup claim and detached periodic prefix
+qualification; release restores exact qualification. All six atomic tests,
+opening contention, periodic extension and zero-fill startup regressions
+passed locally; strict all-target OMS/live Clippy, formatting and diff
+checks passed. No concurrent schema creation or new recovery authority is
+qualified. Hosted CI and independent review remain required.

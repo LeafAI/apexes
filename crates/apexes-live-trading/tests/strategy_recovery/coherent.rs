@@ -3707,7 +3707,10 @@ async fn exercise_periodic_extension(publication_cancel: Option<bool>) {
         .await
         .unwrap();
     let prefix_pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    create_empty_ems_tables(&prefix_pool).await;
     for statement in [
+        "LOCK TABLE parent_orders IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE parent_order_children IN ROW EXCLUSIVE MODE NOWAIT",
         "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
         "LOCK TABLE strategy_checkpoint_batch IN ROW EXCLUSIVE MODE NOWAIT",
         "LOCK TABLE strategy_checkpoint_batch_members IN ROW EXCLUSIVE MODE NOWAIT",
@@ -14124,10 +14127,22 @@ async fn read_only_collection_refuses_owner_mismatch_open_orders_and_incomplete_
     fixture.cleanup().await;
 }
 
+// Match the EMS relation names and actual parent schema; only the child
+// existence predicate is used by these tests (no EMS scheduler is started).
+async fn create_empty_ems_tables(pool: &sqlx::PgPool) {
+    sqlx::query(apexes_ems::postgres::PARENT_ORDERS_TABLE_DDL)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE parent_order_children (parent_order_id UUID NOT NULL REFERENCES parent_orders(id), child_order_id UUID NOT NULL, sequence_number INT NOT NULL, created_at TIMESTAMPTZ NOT NULL, PRIMARY KEY(parent_order_id, child_order_id))").execute(pool).await.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn opening_admission_refuses_unavailable_empty_evidence() {
     for statement in [
+        "LOCK TABLE parent_orders IN ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE parent_order_children IN ROW EXCLUSIVE MODE NOWAIT",
         "LOCK TABLE orders IN ROW EXCLUSIVE MODE NOWAIT",
         "LOCK TABLE fills IN ROW EXCLUSIVE MODE NOWAIT",
         "LOCK TABLE spot_parent_allocations IN ROW EXCLUSIVE MODE NOWAIT",
@@ -14139,6 +14154,7 @@ async fn opening_admission_refuses_unavailable_empty_evidence() {
         let fixture = Fixture::new().await;
         let selection = fixture.seed().await;
         let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        create_empty_ems_tables(&pool).await;
         let mut store = fixture.store().await;
         let mut blocker = pool.begin().await.unwrap();
         sqlx::query(statement).execute(&mut *blocker).await.unwrap();
