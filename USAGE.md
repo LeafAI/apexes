@@ -22,7 +22,9 @@ scripts/run-testnet.sh --check   # verifies keys, Postgres, testnet reachability
 scripts/run-testnet.sh           # starts Postgres if needed, rebuilds the latest code, opens the app
 ```
 
-Two strategies ship, both for the testnet only and neither a profit machine: `deploy/strategy.example.drift` (a trend-following toy, trades rarely) and `deploy/strategy.mean_reversion.drift` (buys dips and sells the bounce, about 25 round trips a day on ETHUSDT, with a guard against the testnet's garbage prints; its header says what the replay did and did not show). Use the second to exercise orders, fills and the Recent orders panel.
+For introductory testnet exercises, two example strategies are available, neither a profit machine: `deploy/strategy.example.drift` (a trend-following toy, trades rarely) and `deploy/strategy.mean_reversion.drift` (buys dips and sells the bounce, about 25 round trips a day on ETHUSDT, with a guard against the testnet's garbage prints; its header says what the replay did and did not show). Use the second to exercise orders, fills and the Recent orders panel.
+
+For an opt-in multi-symbol SMA example, select `deploy/strategy.example.scoped.drift`. It uses independent 20-trade SMA windows per venue/symbol instead of the original example's shared window. Use distinct symbols in a single Binance Spot testnet session; position and working-order context remain symbol-keyed, and the engine's risk limits and available quote balance still apply. The existing default and Trend Guard V1 are unchanged. This is a migration demonstration, not a production-qualified strategy.
 
 To start with a different strategy, pass it: `scripts/run-testnet.sh --strategy ~/Downloads/strategy.trend_guard.drift` (any readable file; a relative path is taken from where you run the script). It only pre-fills the Launcher's **Strategy file** box. You still press Launch, and can change the file there. Typos are caught before anything starts.
 
