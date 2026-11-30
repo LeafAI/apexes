@@ -107,6 +107,32 @@ pub const SHARED_IDENTITY: &str = "shared";
 /// Shortest token accepted from configuration.
 pub const MIN_TOKEN_LEN: usize = 16;
 
+// Only visible ASCII can be represented unambiguously by the bearer header.
+// Error messages must not echo any supplied field, including malformed names.
+fn validate_config_token(token: &str) -> Result<(), String> {
+    if token.len() < MIN_TOKEN_LEN || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "control token must contain at least {MIN_TOKEN_LEN} visible ASCII characters"
+        ));
+    }
+    Ok(())
+}
+
+fn configured_env_value(
+    value: Result<String, std::env::VarError>,
+) -> Result<Option<String>, String> {
+    match value {
+        Ok(value) => {
+            let trimmed = value.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("control token configuration is not valid Unicode".into())
+        }
+    }
+}
+
 /// A set of named bearer tokens. Only SHA-256 digests are retained.
 #[derive(Clone)]
 pub struct TokenSet {
@@ -137,17 +163,22 @@ impl TokenSet {
 
     /// Parses `name:role:token[,name:role:token...]`, role being `operator`
     /// or `viewer`. Rejects empty/duplicate/oddly-named entries, unknown
-    /// roles and tokens shorter than [`MIN_TOKEN_LEN`] (a token may itself
-    /// contain `:`).
+    /// roles, duplicate credentials and tokens shorter than [`MIN_TOKEN_LEN`]
+    /// or not composed of visible ASCII (a token may itself contain `:`).
     pub fn from_spec(spec: &str) -> Result<Self, String> {
         let mut entries: Vec<(Identity, [u8; 32])> = Vec::new();
-        for item in spec.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        for (index, item) in spec
+            .split(',')
+            .map(str::trim)
+            .filter(|i| !i.is_empty())
+            .enumerate()
+        {
+            let entry = index + 1;
             let mut parts = item.splitn(3, ':');
             let (Some(name), Some(role), Some(token)) = (parts.next(), parts.next(), parts.next())
             else {
                 return Err(format!(
-                    "token entry {:?} must look like name:role:token",
-                    item.split(':').next().unwrap_or("")
+                    "token entry {entry} must look like name:role:token"
                 ));
             };
             if name.is_empty()
@@ -156,7 +187,7 @@ impl TokenSet {
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
             {
                 return Err(format!(
-                    "invalid token name {name:?}: use letters, digits, '.', '_' or '-'"
+                    "invalid name in token entry {entry}: use letters, digits, '.', '_' or '-'"
                 ));
             }
             if name == SHARED_IDENTITY {
@@ -165,26 +196,26 @@ impl TokenSet {
             let role = match role {
                 "operator" => Role::Operator,
                 "viewer" => Role::Viewer,
-                other => {
+                _ => {
                     return Err(format!(
-                        "unknown role {other:?} for {name:?}: use operator or viewer"
+                        "unknown role in token entry {entry}: use operator or viewer"
                     ));
                 }
             };
-            if token.len() < MIN_TOKEN_LEN {
-                return Err(format!(
-                    "token for {name:?} is shorter than {MIN_TOKEN_LEN} characters"
-                ));
-            }
+            validate_config_token(token)?;
             if entries.iter().any(|(i, _)| i.name == name) {
-                return Err(format!("duplicate token name {name:?}"));
+                return Err(format!("duplicate name in token entry {entry}"));
+            }
+            let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+            if entries.iter().any(|(_, previous)| previous == &digest) {
+                return Err(format!("duplicate credential in token entry {entry}"));
             }
             entries.push((
                 Identity {
                     name: name.to_string(),
                     role,
                 },
-                Sha256::digest(token.as_bytes()).into(),
+                digest,
             ));
         }
         if entries.is_empty() {
@@ -198,12 +229,12 @@ impl TokenSet {
     /// token is an error, never silently ignored.
     pub fn from_env(single_var: &str, multi_var: &str) -> Result<Option<Self>, String> {
         let get = |var: &str| {
-            std::env::var(var)
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
+            configured_env_value(std::env::var(var))
+                .map_err(|error| format!("{error} (from {var})"))
         };
-        Self::from_values(get(single_var).as_deref(), get(multi_var).as_deref())
+        let single = get(single_var)?;
+        let multi = get(multi_var)?;
+        Self::from_values(single.as_deref(), multi.as_deref())
             .map_err(|e| format!("{e} (from {single_var}/{multi_var})"))
     }
 
@@ -214,14 +245,21 @@ impl TokenSet {
             set = Some(Self::from_spec(spec)?);
         }
         if let Some(token) = single {
-            if token.len() < MIN_TOKEN_LEN {
-                return Err(format!(
-                    "the shared control token is shorter than {MIN_TOKEN_LEN} characters"
-                ));
-            }
+            validate_config_token(token)?;
             let single = Self::single(token);
             match &mut set {
-                Some(existing) => existing.entries.extend(single.entries),
+                Some(existing) => {
+                    if existing
+                        .entries
+                        .iter()
+                        .any(|(_, digest)| digest == &single.entries[0].1)
+                    {
+                        return Err(
+                            "duplicate credential between named and shared control tokens".into(),
+                        );
+                    }
+                    existing.entries.extend(single.entries);
+                }
                 None => set = Some(single),
             }
         }
@@ -233,6 +271,7 @@ impl TokenSet {
     pub fn identify(&self, presented: &str) -> Option<&Identity> {
         let other: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
         let mut found: Option<&Identity> = None;
+        let mut matches = 0usize;
         for (identity, digest) in &self.entries {
             let diff = digest
                 .iter()
@@ -240,9 +279,10 @@ impl TokenSet {
                 .fold(0u8, |acc, (a, b)| acc | (a ^ b));
             if diff == 0 {
                 found = Some(identity);
+                matches += 1;
             }
         }
-        found
+        if matches == 1 { found } else { None }
     }
 
     /// Identifies the caller from an `Authorization: Bearer <token>` header.
@@ -483,5 +523,100 @@ mod tests {
         assert!(set.identify_headers(&h).is_none());
         let shown = format!("{set:?}");
         assert!(shown.contains("dave") && !shown.contains(&"d".repeat(16)));
+    }
+}
+
+#[cfg(test)]
+mod credential_identity_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_credentials_are_refused_for_all_role_orders() {
+        let token = "credential-unique-123";
+        for (a, b) in [
+            ("viewer", "operator"),
+            ("operator", "viewer"),
+            ("operator", "operator"),
+            ("viewer", "viewer"),
+        ] {
+            let spec = format!("alice:{a}:{token},bob:{b}:{token}");
+            let error = TokenSet::from_spec(&spec).unwrap_err();
+            assert!(error.contains("duplicate credential"));
+            assert!(!error.contains(token));
+        }
+        let error =
+            TokenSet::from_values(Some(token), Some(&format!("alice:viewer:{token}"))).unwrap_err();
+        assert!(error.contains("duplicate credential"));
+        assert!(!error.contains(token));
+    }
+
+    #[test]
+    fn ambiguous_internal_identity_fails_closed() {
+        let token = "credential-unique-123";
+        let mut set = TokenSet::single(token);
+        set.entries.push((
+            Identity {
+                name: "viewer".into(),
+                role: Role::Viewer,
+            },
+            set.entries[0].1,
+        ));
+        assert!(set.identify(token).is_none());
+    }
+
+    #[test]
+    fn invalid_fields_never_echo_credential_material() {
+        let secret = "sensitive-token-material-123";
+        for spec in [
+            secret.to_string(),
+            format!("{secret}:not-a-role"),
+            format!("alice:{secret}:valid-looking-token"),
+            format!("{secret} invalid:viewer:valid-looking-token"),
+            format!("alice:viewer:{secret}\tmore"),
+            format!("alice:viewer:{secret}é"),
+        ] {
+            let error = TokenSet::from_spec(&spec).unwrap_err();
+            assert!(!error.contains(secret));
+        }
+        assert!(TokenSet::from_values(Some("secret with whitespace"), None).is_err());
+        assert!(TokenSet::from_values(Some("nonascii-credential-é"), None).is_err());
+    }
+
+    #[test]
+    fn environment_lookup_distinguishes_absent_empty_and_invalid_encoding() {
+        use std::env::VarError;
+        use std::ffi::OsString;
+        assert_eq!(
+            configured_env_value(Err(VarError::NotPresent)).unwrap(),
+            None
+        );
+        assert_eq!(configured_env_value(Ok("  ".into())).unwrap(), None);
+        assert_eq!(
+            configured_env_value(Ok(" token ".into()))
+                .unwrap()
+                .as_deref(),
+            Some("token")
+        );
+        let error =
+            configured_env_value(Err(VarError::NotUnicode(OsString::from("secret-material"))))
+                .unwrap_err();
+        assert!(!error.contains("secret-material"));
+    }
+
+    #[test]
+    fn distinct_credentials_preserve_exact_roles() {
+        let viewer = "viewer-token:unique";
+        let operator = "operator-token:unique";
+        let legacy = "legacy-token:unique";
+        let set = TokenSet::from_values(
+            Some(legacy),
+            Some(&format!("alice:viewer:{viewer},bob:operator:{operator}")),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(set.identify(viewer).unwrap().role, Role::Viewer);
+        assert_eq!(set.identify(operator).unwrap().role, Role::Operator);
+        assert_eq!(set.identify(legacy).unwrap().name, SHARED_IDENTITY);
+        assert!(set.identify("unrecognized").is_none());
     }
 }

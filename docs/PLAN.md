@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent RBAC increment (issue #245): refuse duplicate control credentials across named and legacy identities, malformed credential fields without echoing supplied values, and invalid Unicode environment configuration. Identity lookup refuses ambiguous matches even if a future constructor bypasses validation. Five regression tests; local formatting/diff checks pass, hosted CI pending. Token rotation and per-instrument policy remain open.
+
 Independent gateway monitoring increment (issue #244): [authenticated gateway metrics](RUNBOOK.md#optional-gateway-metrics), optional scrape overlay and synthetic alert rules. Per-process forwarding lifecycle/counters, monotonic idle age and client lag observations; no changes to order execution, healthz semantics or default routes. Local promtool validates all 15 rules and both scrape configs; hosted Rust and Compose checks pending.
 
 Independent production-gap increment: [Eastmoney observed quote validation](superpowers/specs/2026-11-30-apexes-eastmoney-observed-quote-design.md) (issue #231). Preserve source timestamp and dynamic decimal precision, refuse malformed/mismatched quote responses, bound request deadline. SSE sample values retained; repeated probes returned HTTP 502. No fabricated ticks or bars; polling and source qualification remain open. Hosted CI pending.
