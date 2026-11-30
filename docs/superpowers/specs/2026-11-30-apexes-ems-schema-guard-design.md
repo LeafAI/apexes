@@ -122,3 +122,19 @@ wire schedules, not arbitrary DDL or live exchange qualification. The new
 four-case regression, all eight atomic tests and eleven EMS PostgreSQL tests
 passed (20 test functions); strict OMS/EMS/live all-target Clippy and
 format/diff checks passed. Hosted CI and independent review remain required.
+
+## Managed startup health admission
+
+The real restored runner previously returned an EMS construction error after
+consuming its startup claim without latching managed health. A new actual
+wire-fault regression reproduced the missing fault. A scoped drop guard now
+faults managed health on failed or cancelled EMS construction, disarming only
+after successful construction. Unmanaged behavior is preserved through the
+existing opt-in fault semantics. Four before/after COMMIT disconnect and
+cancellation schedules verify no strategy callbacks, faulted submission gate
+that cannot advance to readiness, exact original head and one durable claim.
+Fresh managed startup refuses reuse of that claim. All eight atomic tests,
+legacy startup regression and both migration transport regression functions
+passed (11 distinct test functions), strict OMS/EMS/live all-target Clippy,
+format and diff checks passed. Remaining cancellation windows outside EMS
+construction and independent review are not qualified by this change.

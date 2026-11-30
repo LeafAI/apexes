@@ -14619,6 +14619,86 @@ async fn ordinary_terminal_and_periodic_prefix_refuse_ems_history_committed_duri
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
+async fn managed_startup_faults_on_ems_migration_commit_interruption() {
+    use super::commit_transport::{Fault, Relay};
+    for fault in [
+        Fault::Before,
+        Fault::After,
+        Fault::CancelBefore,
+        Fault::CancelAfter,
+    ] {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let relay = Relay::start_ems_migration(&fixture.url, fault).await;
+        let proxied = Fixture {
+            admin: fixture.admin.clone(),
+            schema: fixture.schema.clone(),
+            url: relay.url.clone(),
+        };
+        let reg = registry();
+        let (manager, config, health) = proxied.manager(&reg).await;
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        let (stop, receiver) = oneshot::channel();
+        let mut run = Box::pin(run_live_trading_with_startup(
+            config,
+            &reg,
+            restore_startup(selection.clone(), probe),
+            manager,
+            futures::stream::empty(),
+            receiver,
+        ));
+        if fault.cancellation() {
+            tokio::select! {
+                _ = &mut run => panic!("runner returned before migration commit interruption"),
+                hit = tokio::time::timeout(Duration::from_secs(10), relay.hit()) => hit.unwrap(),
+            }
+            drop(run);
+            tokio::time::timeout(Duration::from_secs(5), relay.release())
+                .await
+                .unwrap();
+        } else {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(10), run)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        drop(stop);
+        relay.verify(fault);
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(
+            health.is_engaged(),
+            "managed gate was not faulted for {fault:?}"
+        );
+        health.startup_ready();
+        assert!(health.blocks_submissions());
+        drop(relay);
+        assert_eq!(fixture.claim_count().await, 1);
+        assert_old_head(&fixture, &selection).await;
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        assert!(
+            run_startup(
+                config,
+                &reg,
+                restore_startup(selection.clone(), probe),
+                manager
+            )
+            .await
+            .is_err()
+        );
+        assert!(health.is_engaged());
+        assert!(observed.lock().unwrap().is_empty());
+        assert_eq!(fixture.claim_count().await, 1);
+        fixture.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
 async fn ems_migration_commit_transport_faults_preserve_exact_schema_outcomes() {
     use super::commit_transport::{Fault, Relay};
     for fault in [

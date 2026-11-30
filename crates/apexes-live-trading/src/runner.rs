@@ -563,6 +563,23 @@ async fn run_checkpoint_on_stop<S: Strategy>(
     Ok((report, receipt))
 }
 
+// Once startup has prepared its strategy (and possibly consumed a durable
+// claim), failed or cancelled EMS construction must latch managed readiness.
+struct EmsStartupGuard<'a> {
+    gate: Option<&'a apexes_oms::KillSwitch>,
+    acknowledged: bool,
+}
+
+impl Drop for EmsStartupGuard<'_> {
+    fn drop(&mut self) {
+        if !self.acknowledged
+            && let Some(gate) = self.gate
+        {
+            gate.fault("EMS initialization failed or was cancelled");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_live_trading_inner<S: Strategy>(
     config: LiveTradingConfig,
@@ -616,6 +633,10 @@ async fn run_live_trading_inner<S: Strategy>(
     let order_manager = Arc::new(tokio::sync::Mutex::new(order_manager));
     let child_order_sink: Arc<dyn apexes_ems::ChildOrderSink> =
         Arc::new(OrderManagerChildOrderSink::new(Arc::clone(&order_manager)));
+    let mut ems_startup = EmsStartupGuard {
+        gate: config.kill_switch.as_deref(),
+        acknowledged: false,
+    };
     let ems: Arc<dyn Ems> = PostgresEms::new_with_kill_switch(
         &config.ems_postgres_url,
         child_order_sink,
@@ -628,6 +649,8 @@ async fn run_live_trading_inner<S: Strategy>(
     .map_err(|error| ApexesError::InvalidBacktestConfig {
         reason: format!("failed to construct PostgresEms: {error}"),
     })?;
+    ems_startup.acknowledged = true;
+    drop(ems_startup);
 
     // `run_unified_event_loop` polls its own `stop_signal` parameter
     // only at the very top of each iteration -- BEFORE entering that
