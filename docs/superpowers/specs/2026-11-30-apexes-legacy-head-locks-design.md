@@ -156,3 +156,18 @@ The selected receipts are retained before mutation. No concurrent DDL or
 unrestricted external writer safety is claimed. All seven atomic integration
 tests passed locally, strict OMS/live all-target Clippy, formatting and diff
 checks passed. Hosted CI and independent review remain outstanding.
+
+## Ordinary terminal and prefix snapshot schedules
+
+An independent head-row owner observes the actual operation waiting, then
+commits an unsupported EMS parent history row before releasing the head.
+Under both inherited REPEATABLE READ and SERIALIZABLE defaults, the detached
+periodic prefix and ordinary coherent terminal writer refuse with Boundary.
+Prefix refusal does not fault health; removing the test-only parent row
+restores exact prefix qualification. Ordinary publication refusal engages
+health and preserves the original head, zero boundaries and sole durable
+claim. The same synchronized helper continues to qualify opening owner-wait
+schedules. The new regression, existing opening snapshot regression and all
+seven atomic integration tests passed locally, with strict OMS/live
+all-target Clippy, formatting and diff checks. No production changes or
+additional recovery authority are introduced by this test-only slice.

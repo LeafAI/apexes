@@ -14319,11 +14319,21 @@ async fn commit_history_during_owner_wait<T>(
     pool: &sqlx::PgPool,
     operation: impl std::future::Future<Output = T>,
 ) -> T {
+    commit_ems_history_during_wait(
+        pool,
+        "SELECT singleton FROM spot_inventory_owner FOR UPDATE",
+        operation,
+    )
+    .await
+}
+
+async fn commit_ems_history_during_wait<T>(
+    pool: &sqlx::PgPool,
+    lock: &'static str,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
     let mut blocker = pool.begin().await.unwrap();
-    sqlx::query("SELECT singleton FROM spot_inventory_owner FOR UPDATE")
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
+    sqlx::query(lock).execute(&mut *blocker).await.unwrap();
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
         .await
@@ -14350,8 +14360,94 @@ async fn commit_history_during_owner_wait<T>(
         tokio::join!(operation, commit_history)
     })
     .await
-    .expect("actual owner wait and committed history must be observed");
+    .expect("actual database wait and committed history must be observed");
     result
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn ordinary_terminal_and_periodic_prefix_refuse_ems_history_committed_during_head_wait() {
+    for isolation in ["repeatable%20read", "serializable"] {
+        let mut fixture = Fixture::new().await;
+        fixture.url.push_str(&format!(
+            "&options[default_transaction_isolation]={isolation}"
+        ));
+        let selection = fixture.seed().await;
+        let reg = registry();
+        let (mut manager, config, health) = fixture.manager(&reg).await;
+        manager
+            .claim_strategy_startup(selection.receipt(), OWNER_SHA256, &config.ems_postgres_url)
+            .await
+            .unwrap();
+        health.startup_ready();
+        let scope = uuid::Uuid::new_v4();
+        let next = StateCursor {
+            ordinal: cursor().ordinal + 1,
+            observed_at: cursor().observed_at + chrono::TimeDelta::seconds(1),
+        };
+        let envelope = capture(&Probe::new(43), identity(), next).unwrap();
+        let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        create_empty_ems_tables(&pool).await;
+        let before = manager
+            .inspect_periodic_candidate_prefix(selection.receipt(), next, scope, 0, &envelope)
+            .await
+            .unwrap();
+        let lock = "SELECT singleton FROM strategy_checkpoint_head FOR UPDATE";
+        let refused = commit_ems_history_during_wait(
+            &pool,
+            lock,
+            manager.inspect_periodic_candidate_prefix(
+                selection.receipt(),
+                next,
+                scope,
+                0,
+                &envelope,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(apexes_oms::CheckpointStoreError::Boundary)),
+            "periodic prefix accepted stale EMS history: {refused:?}"
+        );
+        assert!(!health.is_engaged());
+        assert_eq!(
+            sqlx::query("DELETE FROM parent_orders")
+                .execute(&pool)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert_eq!(
+            manager
+                .inspect_periodic_candidate_prefix(selection.receipt(), next, scope, 0, &envelope)
+                .await
+                .unwrap(),
+            before
+        );
+        let refused = commit_ems_history_during_wait(
+            &pool,
+            lock,
+            manager.publish_coherent_strategy_checkpoint(
+                selection.receipt(),
+                next,
+                scope,
+                0,
+                &envelope,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(apexes_oms::CheckpointStoreError::Boundary)),
+            "ordinary terminal accepted stale EMS history: {refused:?}"
+        );
+        assert!(health.is_engaged());
+        drop(manager);
+        assert_old_head(&fixture, &selection).await;
+        assert_eq!(fixture.claim_count().await, 1);
+        pool.close().await;
+        fixture.cleanup().await;
+    }
 }
 
 #[tokio::test]
