@@ -271,13 +271,17 @@ async fn retained_source_pinned_capture_round_trips_acknowledged_publication() {
         .is_err()
     );
     probe.config_digest = Some(identity().config_sha256);
-    let prepared = PreparedSourcePinnedCapture::prepare_launch_pinned(
+    let connected = OrderStore::inspect_connected_database(&fixture.url)
+        .await
+        .unwrap();
+    let prepared = PreparedSourcePinnedCapture::prepare_database_pinned(
         &probe,
         identity(),
         cursor(),
         OWNER_SHA256.into(),
         HashMap::new(),
         "e".repeat(64),
+        &connected,
     )
     .unwrap();
     let directory =
@@ -322,6 +326,7 @@ async fn retained_source_pinned_capture_round_trips_acknowledged_publication() {
     assert_eq!(selection.receipt(), &ack);
     assert_eq!(selection.source_sha256(), Some("d".repeat(64).as_str()));
     selection.verify_launch_policy(&"e".repeat(64)).unwrap();
+    assert_eq!(selection.connected_database_identity().unwrap(), connected);
     assert!(selection.verify_launch_policy(&"a".repeat(64)).is_err());
     // Both absent and conflicting independently supplied policy evidence
     // must refuse before claiming the acknowledged checkpoint.
@@ -377,6 +382,62 @@ async fn retained_source_pinned_capture_round_trips_acknowledged_publication() {
         apexes_live_trading::IndependentLaunchPolicy::new("e".repeat(64)).unwrap(),
     )
     .unwrap();
+    // A separately observed different schema cannot authorize a claim on
+    // this actual bound lease, even with matching policy and owner evidence.
+    {
+        let other = Fixture::new().await;
+        let wrong_connected = OrderStore::inspect_connected_database(&other.url)
+            .await
+            .unwrap();
+        assert_ne!(connected, wrong_connected);
+        let wrong_selection = RecoverySelection::new_database_pinned(
+            OWNER_SHA256.into(),
+            ack.clone(),
+            HashMap::new(),
+            "d".repeat(64),
+            "e".repeat(64),
+            &wrong_connected,
+        )
+        .unwrap();
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let mut active = Probe::new(999);
+        let mut candidate = Probe::new(0);
+        for instance in [&mut active, &mut candidate] {
+            instance.config_digest = Some(identity().config_sha256);
+            instance.source_digest = Some("d".repeat(64));
+        }
+        let observed = candidate.observed.clone();
+        let result = run_startup(
+            config,
+            &reg,
+            StrategyStartup::Restore {
+                active,
+                candidate,
+                selection: Box::new(wrong_selection),
+            },
+            manager,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ApexesError::InvalidBacktestConfig { reason }) if reason.contains("connected database identity"))
+        );
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(health.is_engaged());
+        health.startup_ready();
+        assert!(health.blocks_submissions());
+        assert_eq!(fixture.claim_count().await, 0);
+        let mut store = fixture.store().await;
+        assert_eq!(
+            store
+                .load_strategy_checkpoint(Some(&ack))
+                .await
+                .unwrap()
+                .unwrap(),
+            prepared.envelope()
+        );
+        drop(store);
+        other.cleanup().await;
+    }
     // Even matching policy evidence cannot redirect the EMS database away
     // from the manager's bound checkpoint store. The mismatched URL is
     // deliberately unusable; no attempt to connect to it is necessary.

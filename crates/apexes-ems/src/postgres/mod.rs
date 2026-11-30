@@ -128,13 +128,59 @@ impl PostgresEms {
         volume_curve_provider: Option<Arc<dyn VolumeCurveProvider>>,
         kill_switch: Option<Arc<apexes_oms::KillSwitch>>,
     ) -> Result<Arc<Self>, EmsError> {
+        Self::new_with_database_identity(
+            url,
+            sink,
+            scorer,
+            estimated_fee_bps,
+            volume_curve_provider,
+            kill_switch,
+            None,
+        )
+        .await
+    }
+
+    /// Connect using independently selected database identity evidence.
+    pub async fn new_with_database_identity(
+        url: &str,
+        sink: Arc<dyn ChildOrderSink>,
+        scorer: Arc<dyn VenueScorer>,
+        estimated_fee_bps: HashMap<AssetClass, Decimal>,
+        volume_curve_provider: Option<Arc<dyn VolumeCurveProvider>>,
+        kill_switch: Option<Arc<apexes_oms::KillSwitch>>,
+        expected_database: Option<apexes_oms::ConnectedDatabaseIdentity>,
+    ) -> Result<Arc<Self>, EmsError> {
+        if let Some(expected) = &expected_database {
+            let actual = apexes_oms::OrderStore::inspect_connected_database(url).await;
+            if actual.ok().as_ref() != Some(expected) {
+                if let Some(gate) = &kill_switch {
+                    gate.fault("EMS connected database identity refused");
+                }
+                return Err(EmsError::ConnectionFailed {
+                    reason: "EMS connected database identity mismatch".into(),
+                });
+            }
+        }
+        let connection_gate = kill_switch.clone();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(DB_TIMEOUT)
-            .after_connect(|connection, _| {
+            .after_connect(move |connection, _| {
+                let expected = expected_database.clone();
+                let gate = connection_gate.clone();
                 Box::pin(async move {
                     sqlx::query("SET statement_timeout = '2000ms'")
-                        .execute(connection)
+                        .execute(&mut *connection)
                         .await?;
+                    if let Some(expected) = expected
+                        && expected.verify_connection(connection).await.is_err()
+                    {
+                        if let Some(gate) = gate {
+                            gate.fault("EMS connected database identity refused");
+                        }
+                        return Err(sqlx::Error::Protocol(
+                            "EMS connected database identity mismatch".into(),
+                        ));
+                    }
                     Ok(())
                 })
             })

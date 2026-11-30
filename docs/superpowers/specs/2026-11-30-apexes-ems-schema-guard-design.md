@@ -495,3 +495,55 @@ fmt/diff passed. This binds configured routes only, not DNS, environment
 defaults, server certificate, physical cluster/schema identity or live
 source provenance. Existing v1 policy digests must not be rewritten to
 qualify old captures. Independent connected-server evidence remains open.
+
+## Connected database identity qualification
+
+`OrderStore::inspect_connected_database` uses a bounded read-only query
+to derive a domain-separated digest from actual database and schema names
+and catalog OIDs, current role, effective search path, and observed server
+address and port. No authentication secret or connection URL is retained.
+`OrderStore::new_qualified` compares independently selected original
+evidence before initialization, then verifies every newly opened pool
+connection before handing it out. The existing constructor remains
+unchanged for legacy callers. Actual isolated PostgreSQL schemas on the
+same server produce distinct digests; a refused constructor leaves both
+order and checkpoint tables absent in the other schema. Matching evidence
+permits initialization and inventory binding. All seven PostgreSQL
+checkpoint integration functions passed; strict OMS/live all-target
+Clippy and fmt/diff passed. This is observed catalog/routing identity, not
+cryptographic physical cluster attestation: clones, spoofed servers and
+changes after connection qualification are not excluded. The opt-in API
+is not yet wired into engine/EMS startup or retained recovery receipts.
+Independent capture/retention and actual source qualification remain open.
+
+## Connected database receipt and startup admission
+
+Version-4 selections retain the independently observed original connected
+database digest. The explicit engine requires version 4 and initializes
+the qualified OMS store before execution registration or user-stream
+opening, faulting managed health on refusal. Programmatic version-4
+recovery checks the actual bound inventory lease before the startup claim.
+The PostgreSQL retained-capture test refuses a separately observed other
+schema with zero claims and unchanged head, then restores using matching
+evidence. Five receipt, twelve engine binary, twelve startup and one
+retained-capture test passed, with strict Clippy and fmt/diff checks.
+Generic earlier receipt versions remain supported. EMS connection
+qualification, independent source evidence and physical cluster
+attestation remain outside this slice.
+
+## EMS connected database admission
+
+The restored runner forwards the original version-4 connected identity
+to the EMS constructor. The constructor performs a bounded read-only
+identity preflight before schema migration; every newly opened EMS pool
+connection checks the same identity after applying the statement timeout.
+Identity refusal faults managed health. Earlier receipt versions and legacy
+callers retain the existing unpinned EMS behavior. The PostgreSQL regression
+uses two independently created schemas and checks refusal before EMS DDL,
+no child submissions, and successful matching initialization. Twelve EMS
+integration, twelve startup and one retained-capture tests passed, with
+strict OMS/EMS/live Clippy and format/diff checks. The EMS qualification
+still follows the durable startup claim, so a later EMS refusal does not
+refund that claim. Pool checks do not constitute physical server attestation
+or qualification of all post-connection mutations. Actual market-source
+identity and independent connection-change fault tests remain open.
