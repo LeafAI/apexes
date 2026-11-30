@@ -15,6 +15,14 @@ original independently selected outcome. The ten-second outer test bound
 is a failure condition, not evidence of refusal. The existing production
 lock timeout breaks the exercised cycle; no production code is changed.
 
+Also cancel the actual read-only inspector only after an independent
+connection observes its head-lock wait. Release the blocker, reuse the
+same owner-bound store to re-establish the exact selected outcome, and
+independently acquire the original claim FOR UPDATE NOWAIT to confirm
+that no abandoned inspection transaction retains it. Exercise both
+acknowledged and original-unchanged outcomes. No write retry or replacement
+lease is introduced.
+
 Targeted PostgreSQL integration test (five transport scenarios including
 the two observed cycles), Rust 1.99.0 locked integration-target strict
 Clippy, formatting and diff checks passed locally. Hosted CI and independent

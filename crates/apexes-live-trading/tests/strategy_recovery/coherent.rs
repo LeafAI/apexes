@@ -3008,6 +3008,8 @@ async fn exercise_periodic_candidates(
             ) {
                 exercise_claim_head_wait_cycle(&pool, &mut store, earlier, *last, &intent, state)
                     .await;
+                exercise_cancelled_head_wait(&pool, &mut store, earlier, *last, &intent, state)
+                    .await;
             }
             // A conflict is neither a confirmed commit nor a confirmed
             // unchanged predecessor. In particular, a partial batch
@@ -3161,6 +3163,81 @@ async fn exercise_claim_head_wait_cycle(
         .unwrap(),
         state
     );
+}
+
+// Drop the actual inspection future while PostgreSQL confirms it is blocked.
+// The owner-bound connection must recover its transaction state, not retry a write.
+async fn exercise_cancelled_head_wait(
+    pool: &sqlx::PgPool,
+    store: &mut OrderStore,
+    earlier: &[apexes_live_trading::periodic_candidate_receipt::PeriodicCandidateReceiptSelection<'_>],
+    final_selected: apexes_live_trading::periodic_candidate_receipt::PeriodicCandidateReceiptSelection<'_>,
+    intent: &apexes_live_trading::final_stop_staging::BatchPublicationIntent,
+    state: apexes_oms::BatchCommitState,
+) {
+    use apexes_live_trading::periodic_batch::resolve_periodic_batch_commit;
+    let mut blocker = pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT singleton FROM strategy_checkpoint_head FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let mut observer = pool.acquire().await.unwrap();
+    {
+        let inspection = resolve_periodic_batch_commit(
+            store,
+            earlier,
+            final_selected,
+            &intent.batch_sha256,
+            &intent.terminal,
+        );
+        tokio::pin!(inspection);
+        let observe_wait = async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                ).bind(blocker_pid).fetch_one(&mut *observer).await.unwrap();
+                if blocked {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                result = &mut inspection => panic!("inspection completed before cancellation: {result:?}"),
+                () = observe_wait => (),
+            }
+        }).await.expect("must observe actual PostgreSQL wait before cancellation");
+    }
+    blocker.rollback().await.unwrap();
+    // Reuse the same store. Its connection must drain the dropped transaction
+    // before starting another inspection; no replacement lease is acquired.
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            resolve_periodic_batch_commit(
+                store,
+                earlier,
+                final_selected,
+                &intent.batch_sha256,
+                &intent.terminal,
+            )
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        state
+    );
+    let mut check = pool.begin().await.unwrap();
+    sqlx::query("SELECT singleton FROM strategy_checkpoint_startup_claim FOR UPDATE NOWAIT")
+        .execute(&mut *check)
+        .await
+        .unwrap();
+    check.rollback().await.unwrap();
 }
 
 #[tokio::test]
