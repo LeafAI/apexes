@@ -335,6 +335,59 @@ mod reconnect {
     }
 
     #[tokio::test]
+    #[ignore = "requires isolated ClickHouse at localhost:8123"]
+    async fn committed_v2_fixture_archives_and_replays_exactly_to_clickhouse() {
+        use apexes_market_data_chain::archive_finalized_dex;
+        use apexes_storage::FinalizedDexStore;
+        let directory = Directory::new();
+        let server = MockServer::start().await;
+        let (poller, initial) = fixture(&server, 1, false).await;
+        let mut journal = poller.open_journal(&directory.0, initial.clone()).unwrap();
+        poller.run_journal(&mut journal, budget()).await.unwrap();
+        let records = journal.archive_records(0, 1).unwrap();
+        let record = &records[0];
+        let anchor = journal.anchor().clone();
+        let store = FinalizedDexStore::new("http://localhost:8123")
+            .await
+            .unwrap();
+        assert_eq!(
+            archive_finalized_dex(&mut journal, &store, 0, 1)
+                .await
+                .unwrap(),
+            1
+        );
+        drop(journal);
+        let mut reopened = poller.open_journal(&directory.0, initial).unwrap();
+        assert_eq!(
+            archive_finalized_dex(&mut reopened, &store, 0, 1)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            archive_finalized_dex(&mut reopened, &store, 1, 1)
+                .await
+                .unwrap(),
+            1
+        );
+        let saved = store
+            .read_batch(&record.source_id, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&saved, record);
+        assert_eq!(reopened.anchor(), &anchor);
+        assert_eq!(reopened.batches().len(), 1);
+        let decoded: apexes_market_data_chain::FinalizedV2EventBatch =
+            serde_json::from_str(&saved.batch_json).unwrap();
+        assert_eq!(&decoded, &reopened.batches()[0]);
+        let MarketEvent::Trade(event) = &decoded.events[0] else {
+            panic!("expected trade")
+        };
+        assert_eq!(event.quantity, dec!(0.002949523577358361));
+    }
+
+    #[tokio::test]
     async fn late_transport_failure_restarts_whole_batch_without_duplicate_trade() {
         let directory = Directory::new();
         let server = MockServer::start().await;
