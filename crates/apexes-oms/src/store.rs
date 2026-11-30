@@ -126,7 +126,11 @@ impl ConnectedDatabaseIdentity {
             Option<String>,
             Option<i32>,
         );
-        let route: Route = sqlx::query_as("SELECT current_database()::text, current_user::text, n.nspname::text, d.oid::bigint, n.oid::bigint, current_schemas(false)::text[], host(inet_server_addr()), inet_server_port() FROM pg_catalog.pg_database d CROSS JOIN pg_catalog.pg_namespace n WHERE d.datname = current_database() AND n.nspname = current_schema()")
+        // Use catalog-qualified functions, types and equality operators.
+        // A temporary namespace or non-first pg_catalog can change the
+        // meaning of later unqualified journal SQL without changing the
+        // explicit search path. Refuse such sessions rather than bless them.
+        let route: Route = sqlx::query_as("SELECT pg_catalog.current_database()::pg_catalog.text, current_user::pg_catalog.text, n.nspname::pg_catalog.text, d.oid::pg_catalog.int8, n.oid::pg_catalog.int8, pg_catalog.current_schemas(false)::pg_catalog.text[], pg_catalog.host(pg_catalog.inet_server_addr()), pg_catalog.inet_server_port() FROM pg_catalog.pg_database d CROSS JOIN pg_catalog.pg_namespace n WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database() AND n.nspname OPERATOR(pg_catalog.=) pg_catalog.current_schema() AND pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.=) 0::pg_catalog.oid AND (pg_catalog.current_schemas(true))[1] OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.name")
             .fetch_one(connection).await.map_err(|_| OmsError::InvalidRow { reason: "connected database identity unavailable".into() })?;
         let bytes = serde_json::to_vec(&("apexes.connected-database.v1", route)).map_err(|_| {
             OmsError::InvalidRow {
