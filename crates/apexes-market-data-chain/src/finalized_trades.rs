@@ -1,8 +1,11 @@
-//! Feature 1.1.2: opt-in single-pool finalized V3 trade polling.
+//! Feature 1.1.2: opt-in single-pool finalized V2/V3 trade polling.
 //! Each call returns a whole batch or an error. The consumer owns its
 //! anchor and advances it only after durable consumption.
 
-use crate::{EthRpcProvider, V3BaseToken, dex_provider::SWAP_EVENT_TOPIC0, normalize_v3_swap};
+use crate::{
+    EthRpcProvider, V2_SWAP_EVENT_TOPIC0, V3BaseToken, dex_provider::SWAP_EVENT_TOPIC0,
+    normalize_v2_swap, normalize_v3_swap,
+};
 use apexes_core::{ChainBlockHeader, DexPool, MarketEvent, TradeEvent};
 use serde_json::{Value, json};
 
@@ -59,9 +62,52 @@ pub enum V3DeliveryStop {
     BatchLimit,
 }
 
+#[derive(Clone, Copy)]
+enum SwapProtocol {
+    V2,
+    V3,
+}
+
 pub struct V3TradePoller {
     rpc: EthRpcProvider,
     config: V3TradeConfig,
+    protocol: SwapProtocol,
+}
+
+/// V2 uses the same token metadata, explicit orientation and batch
+/// representation as V3; only the event topic and ABI differ.
+pub type V2TradeConfig = V3TradeConfig;
+pub type FinalizedV2TradeBatch = FinalizedV3TradeBatch;
+pub type FinalizedV2EventBatch = FinalizedV3EventBatch;
+pub type V2DeliveryStop = V3DeliveryStop;
+
+/// Explicit V2 entry point; never auto-detect or fall back to V3.
+pub struct V2TradePoller(V3TradePoller);
+
+impl V2TradePoller {
+    pub fn new(rpc: EthRpcProvider, config: V2TradeConfig) -> Result<Self, String> {
+        V3TradePoller::with_protocol(rpc, config, SwapProtocol::V2).map(Self)
+    }
+
+    /// Same bounded, all-or-nothing contract as V3 polling.
+    pub async fn poll(
+        &self,
+        anchor: &ChainBlockHeader,
+        max_blocks: u64,
+    ) -> Result<FinalizedV2TradeBatch, String> {
+        self.0.poll(anchor, max_blocks).await
+    }
+
+    /// Advance only after complete sink acknowledgment, including empty blocks.
+    pub async fn deliver(
+        &self,
+        anchor: &mut ChainBlockHeader,
+        max_blocks: u64,
+        max_batches: u8,
+        sink: impl FnMut(&FinalizedV2EventBatch) -> Result<(), String>,
+    ) -> Result<V2DeliveryStop, String> {
+        self.0.deliver(anchor, max_blocks, max_batches, sink).await
+    }
 }
 
 fn valid_address(s: &str) -> bool {
@@ -80,6 +126,14 @@ fn word(value: &Value) -> Result<&str, String> {
 
 impl V3TradePoller {
     pub fn new(rpc: EthRpcProvider, config: V3TradeConfig) -> Result<Self, String> {
+        Self::with_protocol(rpc, config, SwapProtocol::V3)
+    }
+
+    fn with_protocol(
+        rpc: EthRpcProvider,
+        config: V3TradeConfig,
+        protocol: SwapProtocol,
+    ) -> Result<Self, String> {
         if config.symbol.trim().is_empty()
             || !valid_address(&config.pool_address)
             || !valid_address(&config.base.address)
@@ -91,9 +145,17 @@ impl V3TradePoller {
             || config.base.decimals > 28
             || config.quote.decimals > 28
         {
-            return Err("invalid V3 trade configuration".into());
+            return Err(match protocol {
+                SwapProtocol::V2 => "invalid V2 trade configuration",
+                SwapProtocol::V3 => "invalid V3 trade configuration",
+            }
+            .into());
         }
-        Ok(Self { rpc, config })
+        Ok(Self {
+            rpc,
+            config,
+            protocol,
+        })
     }
 
     /// Deliver at most 16 batches of at most eight finalized blocks each.
@@ -110,7 +172,11 @@ impl V3TradePoller {
         mut sink: impl FnMut(&FinalizedV3EventBatch) -> Result<(), String>,
     ) -> Result<V3DeliveryStop, String> {
         if !(1..=8).contains(&max_blocks) || !(1..=16).contains(&max_batches) {
-            return Err("invalid V3 delivery budget".into());
+            return Err(match self.protocol {
+                SwapProtocol::V2 => "invalid V2 delivery budget",
+                SwapProtocol::V3 => "invalid V3 delivery budget",
+            }
+            .into());
         }
         for _ in 0..max_batches {
             let batch = self.poll(anchor, max_blocks).await?;
@@ -190,7 +256,10 @@ impl V3TradePoller {
             .fetch_finalized_log_batch(
                 anchor,
                 &self.config.pool_address,
-                SWAP_EVENT_TOPIC0,
+                match self.protocol {
+                    SwapProtocol::V2 => V2_SWAP_EVENT_TOPIC0,
+                    SwapProtocol::V3 => SWAP_EVENT_TOPIC0,
+                },
                 max_blocks,
             )
             .await?;
@@ -215,7 +284,11 @@ impl V3TradePoller {
                 if entry.block_hash != header.block_hash {
                     return Err("log block hash mismatch".into());
                 }
-                trades.push(normalize_v3_swap(
+                let normalize = match self.protocol {
+                    SwapProtocol::V2 => normalize_v2_swap,
+                    SwapProtocol::V3 => normalize_v3_swap,
+                };
+                trades.push(normalize(
                     &self.config.symbol,
                     &pool,
                     self.config.base_token,
