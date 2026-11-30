@@ -493,24 +493,21 @@ mod tests {
         };
         let bus = MarketEventBus::new(Box::new(provider));
         let registry = Registry::new();
-        // MarketEventBus's broadcast stream does not end on its own even after the
-        // mock provider's underlying events are exhausted, because the bus holds
-        // its sender open for its whole lifetime -- so the loop needs the stop
-        // signal to exit.
-        let (tx, rx) = oneshot::channel();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let _ = tx.send(());
-        });
-
-        let report = run_paper_trading(
-            base_config(),
-            &registry,
-            &bus,
-            BuyOnceStrategy { bought: false },
-            rx,
+        // Keep the stop sender alive: the finite provider itself must end
+        // the paper run after draining the buffered market observations.
+        let (_tx, rx) = oneshot::channel();
+        let report = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_paper_trading(
+                base_config(),
+                &registry,
+                &bus,
+                BuyOnceStrategy { bought: false },
+                rx,
+            ),
         )
         .await
+        .expect("finite provider must terminate paper runner")
         .unwrap();
 
         assert_eq!(report.trades.len(), 1);

@@ -208,3 +208,20 @@ closure and refusal of reuse. Thirteen message-bus and fifteen focused
 live integration functions passed; strict bus/OMS/EMS/live all-target
 Clippy, fmt and diff checks passed. Downstream compatibility, multi-venue
 and lagged-feed qualification and independent review remain open.
+
+## Lagged and multi-venue readiness; downstream compatibility
+
+A one-slot actual market broadcast with a ready burst forces the restored
+runner to observe a lag and latch the market-data-gap fault before readiness.
+The original checkpoint and sole claim survive. A managed legacy two-venue
+fixture uses the same symbol on Binance and OKX: one venue cannot satisfy
+the other, both fresh feeds qualify readiness, and closing the other feed
+before coverage faults the gate. This does not expand restored execution
+authority beyond the existing Binance spot scope. The paper runner now has
+a bounded finite-provider completion regression with the stop sender held
+open; it drains observations and retains its expected trade. All 15 paper,
+13 message-bus, four ingestion unit and eight startup integration tests
+passed (40 functions), with strict all-target Clippy across affected crates
+and fmt/diff checks. Actual durable ingestion flush and UI lifecycle
+qualification remain open; the ingestion unit group alone is not proof of
+storage durability.

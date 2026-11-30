@@ -14828,6 +14828,147 @@ async fn managed_startup_feed_faults_and_mark_only_coverage() {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_startup_lagged_feed_refuses_readiness() {
+    let fixture = Fixture::new().await;
+    let selection = fixture.seed().await;
+    let reg = Registry::new();
+    reg.register::<Arc<dyn ExecutionGateway>, ()>((), Arc::new(MockExecutionGateway::new()))
+        .unwrap();
+    let mut event = sample_events().pop().unwrap();
+    if let MarketEvent::Trade(t) = &mut event {
+        t.timestamp = Utc::now();
+    }
+    // An immediately ready burst runs in one forwarding-task poll on this
+    // current-thread runtime, overflowing the actual broadcast receiver.
+    let bus = Arc::new(MarketEventBus::new_with_capacity(
+        Box::new(MockMarketDataProvider {
+            events: vec![event; 16],
+            keep_open: true,
+        }),
+        1,
+    ));
+    reg.register::<Arc<MarketEventBus>, Venue>(Venue::Binance, bus)
+        .unwrap();
+    let (manager, config, health) = fixture.manager(&reg).await;
+    let probe = Probe::new(0);
+    let observed = probe.observed.clone();
+    let (stop, receiver) = oneshot::channel();
+    let mut run = Box::pin(run_live_trading_with_startup(
+        config,
+        &reg,
+        restore_startup(selection.clone(), probe),
+        manager,
+        futures::stream::empty(),
+        receiver,
+    ));
+    let driver = async {
+        while observed.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert!(health.is_engaged());
+        assert!(health.reason().unwrap().contains("market data gap"));
+        assert!(health.blocks_submissions());
+        stop.send(()).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async { tokio::select! { _ = &mut run => panic!("runner ended before lagged feed was observed"), () = driver => () } }).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    health.startup_ready();
+    assert!(health.blocks_submissions());
+    assert_eq!(fixture.claim_count().await, 1);
+    assert_old_head(&fixture, &selection).await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_legacy_startup_requires_coverage_by_venue() {
+    for closed in [false, true] {
+        let fixture = Fixture::new().await;
+        let (btc_tx, btc_rx) = futures::channel::mpsc::unbounded();
+        let (other_tx, other_rx) = futures::channel::mpsc::unbounded();
+        let reg = registry_with(
+            Arc::new(MockExecutionGateway::new()),
+            Arc::new(ProgressionFeed(std::sync::Mutex::new(Some(btc_rx)))),
+        );
+        reg.register::<Arc<MarketEventBus>, Venue>(
+            Venue::Okx,
+            Arc::new(MarketEventBus::new(Box::new(ArcProviderAdapter(Arc::new(
+                ProgressionFeed(std::sync::Mutex::new(Some(other_rx))),
+            ))))),
+        )
+        .unwrap();
+        let mut instruments = base_config().instruments;
+        let mut other = instruments[0].clone();
+        other.venue = Venue::Okx;
+        instruments.push(other);
+        let (manager, config, health) = fixture.manager_with_instruments(&reg, instruments).await;
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        let (stop, receiver) = oneshot::channel();
+        let mut run = Box::pin(run_live_trading_with_startup(
+            config,
+            &reg,
+            StrategyStartup::Legacy(probe),
+            manager,
+            futures::stream::empty(),
+            receiver,
+        ));
+        let driver = async {
+            let mut trade = sample_events().pop().unwrap();
+            if let MarketEvent::Trade(t) = &mut trade {
+                t.timestamp = Utc::now();
+            }
+            btc_tx.unbounded_send(trade.clone()).unwrap();
+            while observed.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(health.phase(), Some(apexes_oms::SessionPhase::Reconciling));
+            assert!(health.blocks_submissions());
+            let other = if closed {
+                drop(other_tx);
+                while !health.is_engaged() {
+                    tokio::task::yield_now().await;
+                }
+                assert!(health.reason().unwrap().contains("stream closed"));
+                assert!(health.blocks_submissions());
+                None
+            } else {
+                if let MarketEvent::Trade(t) = &mut trade {
+                    t.venue = Venue::Okx;
+                    t.timestamp = Utc::now();
+                }
+                other_tx.unbounded_send(trade).unwrap();
+                while observed.lock().unwrap().len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(health.phase(), Some(apexes_oms::SessionPhase::Running));
+                assert!(!health.blocks_submissions());
+                Some(other_tx)
+            };
+            stop.send(()).unwrap();
+            (btc_tx, other)
+        };
+        let feeds = tokio::time::timeout(Duration::from_secs(10), async { tokio::select! { _ = &mut run => panic!("runner ended before controlled multi-venue stop"), feeds = driver => feeds } }).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        drop(feeds);
+        assert_eq!(health.is_engaged(), closed);
+        assert_eq!(fixture.claim_count().await, 0);
+        fixture.cleanup().await;
+    }
+}
+
 struct PendingStartupFeed {
     reached: Arc<tokio::sync::Notify>,
     during_subscribe: bool,
