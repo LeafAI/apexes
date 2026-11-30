@@ -2050,7 +2050,7 @@ fn refuse_malformed_periodic_files(
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
-    exercise_periodic_candidates(None).await;
+    exercise_periodic_candidates(None, None).await;
 }
 
 #[tokio::test]
@@ -2064,11 +2064,25 @@ async fn atomic_batch_transport_faults_resolve_without_retry() {
         Fault::CancelBefore,
         Fault::CancelAfter,
     ] {
-        exercise_periodic_candidates(Some(fault)).await;
+        exercise_periodic_candidates(Some(fault), None).await;
     }
 }
 
-async fn exercise_periodic_candidates(transport: Option<super::commit_transport::Fault>) {
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn atomic_batch_publication_refuses_competing_batch_writers() {
+    for lock in [
+        "LOCK TABLE strategy_checkpoint_batch IN SHARE ROW EXCLUSIVE MODE NOWAIT",
+        "LOCK TABLE strategy_checkpoint_batch_members IN SHARE ROW EXCLUSIVE MODE NOWAIT",
+    ] {
+        exercise_periodic_candidates(None, Some(lock)).await;
+    }
+}
+
+async fn exercise_periodic_candidates(
+    transport: Option<super::commit_transport::Fault>,
+    batch_lock: Option<&'static str>,
+) {
     use apexes_backtest::observation_receipt::CapturedObservations;
     use apexes_backtest::periodic_capture::{PeriodicCapture, PeriodicRefusal};
     use apexes_live_trading::final_stop_staging::{FinalStopRefusal, FinalStopStaging};
@@ -2083,8 +2097,11 @@ async fn exercise_periodic_candidates(transport: Option<super::commit_transport:
         (true, false, true, false, false),
     ];
     let transport_case = [(false, false, false, true, false)];
+    let contention_case = [(true, false, false, true, false)];
     let cases = if transport.is_some() {
         &transport_case[..]
+    } else if batch_lock.is_some() {
+        &contention_case[..]
     } else {
         &ordinary_cases[..]
     };
@@ -2099,7 +2116,7 @@ async fn exercise_periodic_candidates(transport: Option<super::commit_transport:
         let cancelled = transport.is_some_and(|f| f.cancellation());
         let selection = fixture.seed().await;
         let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
-        if fail_commit {
+        if fail_commit && batch_lock.is_none() {
             let function = if disconnect {
                 "CREATE FUNCTION refuse_periodic_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NEW; END; $$"
             } else if terminal_only {
@@ -2135,6 +2152,15 @@ async fn exercise_periodic_candidates(transport: Option<super::commit_transport:
         };
         config.market_condition_config = Some(progression_market_config(true));
         config.initial_balances.insert("BTC".into(), dec!(0));
+        // A separate transaction holds a writer-conflicting lock, compatible
+        // with the earlier detached candidate and startup reads.
+        let contender = if let Some(lock) = batch_lock {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query(lock).execute(&mut *tx).await.unwrap();
+            Some(tx)
+        } else {
+            None
+        };
         let (updates, stream) = futures::channel::mpsc::unbounded();
         let (terminal_tx, mut terminal_rx) = futures::channel::mpsc::unbounded();
         let (stop, receiver) = oneshot::channel();
@@ -2295,6 +2321,9 @@ async fn exercise_periodic_candidates(transport: Option<super::commit_transport:
                 )
             }
         };
+        if let Some(tx) = contender {
+            tx.rollback().await.unwrap();
+        }
         if let (Some(relay), Some(fault)) = (&relay, transport) {
             if cancelled {
                 tokio::time::timeout(Duration::from_secs(5), relay.release())
@@ -2867,36 +2896,47 @@ async fn exercise_periodic_candidates(transport: Option<super::commit_transport:
             );
             // Unavailable locked evidence is not an unchanged state.
             let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
-            if transport.is_some() {
-                let mut lock = pool.begin().await.unwrap();
-                sqlx::query("SELECT singleton FROM strategy_checkpoint_startup_claim FOR UPDATE")
-                    .execute(&mut *lock)
-                    .await
-                    .unwrap();
-                assert!(
-                    apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
-                        &mut store,
-                        earlier,
-                        *last,
-                        &intent.batch_sha256,
-                        &intent.terminal,
+            if transport.is_some() || batch_lock.is_some() {
+                for statement in [
+                    "SELECT singleton FROM strategy_checkpoint_startup_claim FOR UPDATE",
+                    "SELECT singleton FROM strategy_checkpoint_head FOR UPDATE",
+                    "LOCK TABLE orders IN ROW EXCLUSIVE MODE NOWAIT",
+                    "LOCK TABLE fills IN ROW EXCLUSIVE MODE NOWAIT",
+                    "LOCK TABLE spot_parent_allocations IN ROW EXCLUSIVE MODE NOWAIT",
+                    "LOCK TABLE strategy_checkpoint_boundary IN ACCESS EXCLUSIVE MODE NOWAIT",
+                    "LOCK TABLE strategy_checkpoint_batch IN SHARE ROW EXCLUSIVE MODE NOWAIT",
+                    "LOCK TABLE strategy_checkpoint_batch_members IN SHARE ROW EXCLUSIVE MODE NOWAIT",
+                ] {
+                    let mut lock = pool.begin().await.unwrap();
+                    sqlx::query(statement).execute(&mut *lock).await.unwrap();
+                    let refused = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                            &mut store,
+                            earlier,
+                            *last,
+                            &intent.batch_sha256,
+                            &intent.terminal,
+                        ),
                     )
                     .await
-                    .is_err()
-                );
-                lock.rollback().await.unwrap();
-                assert_eq!(
-                    apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
-                        &mut store,
-                        earlier,
-                        *last,
-                        &intent.batch_sha256,
-                        &intent.terminal,
-                    )
-                    .await
-                    .unwrap(),
-                    state
-                );
+                    .expect("locked evidence must refuse within the database timeout");
+                    assert!(refused.is_err(), "accepted locked evidence: {statement}");
+                    lock.rollback().await.unwrap();
+                    assert_eq!(
+                        apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                            &mut store,
+                            earlier,
+                            *last,
+                            &intent.batch_sha256,
+                            &intent.terminal,
+                        )
+                        .await
+                        .unwrap(),
+                        state,
+                        "changed outcome after releasing {statement}"
+                    );
+                }
             }
             // A conflict is neither a confirmed commit nor a confirmed
             // unchanged predecessor. In particular, a partial batch
