@@ -41,6 +41,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+sqlx = { workspace = true }
 apexes-market-data = { path = "../apexes-market-data" }
 apexes-market-data-gateway = { path = "../apexes-market-data-gateway" }
 tokio = { workspace = true, features = ["test-util"] }

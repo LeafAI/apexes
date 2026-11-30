@@ -141,6 +141,14 @@ cargo test -p apexes-engine --test public_gateway_observation --locked -- --igno
 
 This read-only probe uses the production public provider, authenticated local gateway router and network-checked guarded engine subscriber. After the first shared trade it compares every trade and one-second bar against an independent gateway broadcast receiver in exact order. It requires three distinct populated closed bars after the startup bucket with prior observed trades, bounded by 30 seconds and 100,000 events. No account, order execution, strategy or database is used; this is not a full live session or proof of upstream completeness.
 
+To qualify managed runtime callback and timing retention using real public Spot observations, start the isolated local PostgreSQL test service (not a live trading database), then run:
+
+```sh
+cargo test -p apexes-engine --test public_runtime_observation --locked -- --ignored --nocapture --test-threads=1
+```
+
+The probe uses a unique PostgreSQL schema, mock execution gateway, zero-order checkpointable strategy, authenticated loopback market gateway and ConsumerUtc observation clock. It explicitly stops after three qualified populated one-second bars, independently reconstructs the receipt from strategy callbacks, verifies the durable checkpoint and timing-only export, and checks zero orders. The runtime is bounded to 35 seconds and 100,000 callbacks. A failed probe can leave its isolated schema or temporary files for inspection. No real account, private execution transport or production launch is qualified.
+
 ### Finalized DEX capture (opt-in)
 
 Run the separate bounded Ethereum DEX capture companion with `cargo run --locked -p apexes-market-data-gateway --bin apexes-dex-capture -- --config /absolute/path/to/capture.json`. Set `APEXES_DEX_RPC_URL` and `APEXES_DEX_CLICKHOUSE_URL` in the environment. See the [configuration and restart contract](docs/superpowers/specs/2026-12-01-apexes-dex-capture-design.md). This does not alter Binance `/market`, and does not provide a DEX WebSocket feed. Reconcile ambiguous storage failures before restarting.
