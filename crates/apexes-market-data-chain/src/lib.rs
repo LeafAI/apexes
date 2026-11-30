@@ -13,7 +13,9 @@
 pub mod config;
 pub mod dex_provider;
 pub mod eth_rpc_provider;
+mod finalized_trades;
 
 pub use config::EthRpcConfig;
 pub use dex_provider::{DexMarketDataProvider, V3BaseToken, normalize_v3_swap};
 pub use eth_rpc_provider::{BlockBoundLog, EthLog, EthRpcProvider, FinalizedLogBatch};
+pub use finalized_trades::{FinalizedV3TradeBatch, V3Token, V3TradeConfig, V3TradePoller};

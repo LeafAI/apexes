@@ -355,3 +355,101 @@ async fn retained_public_block_hash_queries_replay_exactly() {
         assert_eq!(log.log.data, raw["data"].as_str().unwrap());
     }
 }
+
+#[tokio::test]
+async fn finalized_v3_trade_poll_replays_real_metadata_and_refuses_mismatch() {
+    use apexes_core::Side;
+    use apexes_market_data_chain::{V3BaseToken, V3Token, V3TradeConfig, V3TradePoller};
+    use rust_decimal_macros::dec;
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/finalized-range-public.json")).unwrap();
+    let metadata: Value =
+        serde_json::from_str(include_str!("fixtures/v3-block-metadata.json")).unwrap();
+    let anchor = ChainBlockHeader {
+        block_number: 0x194c5cb,
+        block_hash: fixture["anchor"]["hash"].as_str().unwrap().into(),
+        parent_hash: fixture["anchor"]["parentHash"].as_str().unwrap().into(),
+        timestamp: DateTime::<Utc>::from_timestamp(0x6b0d40f7, 0).unwrap(),
+    };
+    for wrong_decimals in [false, true] {
+        let server = MockServer::start().await;
+        rpc(
+            &server,
+            "eth_chainId",
+            json!([]),
+            fixture["chain_id"].clone(),
+        )
+        .await;
+        rpc(
+            &server,
+            "eth_getBlockByNumber",
+            json!(["finalized", false]),
+            fixture["finalized_tip"].clone(),
+        )
+        .await;
+        rpc(
+            &server,
+            "eth_getBlockByNumber",
+            json!([fixture["anchor"]["number"], false]),
+            fixture["anchor"].clone(),
+        )
+        .await;
+        for block in fixture["blocks"].as_array().unwrap() {
+            let h = &block["header"];
+            rpc(
+                &server,
+                "eth_getBlockByNumber",
+                json!([h["number"], false]),
+                h.clone(),
+            )
+            .await;
+            rpc(
+                &server,
+                "eth_getLogs",
+                json!([{"blockHash":h["hash"],"address":ADDRESS,"topics":[TOPIC]}]),
+                block["logs"].clone(),
+            )
+            .await;
+        }
+        for (i, block) in metadata["blocks"].as_array().unwrap().iter().enumerate() {
+            for (j, call) in block["calls"].as_array().unwrap().iter().enumerate() {
+                let bad = wrong_decimals && i == 1 && j == 3;
+                let result = if bad {
+                    json!(format!("0x{:064x}", 7))
+                } else {
+                    call["result"].clone()
+                };
+                rpc(&server, "eth_call", call["params"].clone(), result).await;
+            }
+        }
+        let config = V3TradeConfig {
+            symbol: "WETH-USDC".into(),
+            pool_address: ADDRESS.into(),
+            base: V3Token {
+                address: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2".into(),
+                decimals: 18,
+            },
+            quote: V3Token {
+                address: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48".into(),
+                decimals: 6,
+            },
+            base_token: V3BaseToken::Token1,
+        };
+        let poller = V3TradePoller::new(provider(&server), config).unwrap();
+        let result = poller.poll(&anchor, 2).await;
+        if wrong_decimals {
+            assert!(result.unwrap_err().contains("decimal scale mismatch"));
+        } else {
+            let batch = result.unwrap();
+            assert_eq!(batch.anchor, anchor);
+            assert_eq!(batch.headers.len(), 2);
+            assert_eq!(batch.next_anchor().block_number, anchor.block_number + 2);
+            assert_eq!(batch.trades.len(), 2);
+            assert_eq!(batch.trades[0].quantity, dec!(0.639651874232580124));
+            assert_eq!(batch.trades[0].side, Some(Side::Sell));
+            assert_eq!(batch.trades[0].timestamp, batch.headers[0].timestamp);
+            assert_eq!(batch.trades[1].timestamp, batch.headers[1].timestamp);
+            assert_ne!(batch.trades[0].trade_id, batch.trades[1].trade_id);
+        }
+    }
+}
