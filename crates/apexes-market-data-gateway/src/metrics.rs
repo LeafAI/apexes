@@ -1,0 +1,224 @@
+//! Feature 10.2: bounded per-gateway metrics, independent of engine state.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+};
+use tokio::time::Instant;
+
+pub(crate) struct GatewayMetrics {
+    start: Instant,
+    last_forward_ms: AtomicU64,
+    active: AtomicBool,
+    received: AtomicU64,
+    forwarded: AtomicU64,
+    rejected_depth: AtomicU64,
+    no_receivers: AtomicU64,
+    clients: AtomicU64,
+    connections: AtomicU64,
+    lagged_clients: AtomicU64,
+    skipped: AtomicU64,
+}
+
+impl Default for GatewayMetrics {
+    fn default() -> Self {
+        Self {
+            start: Instant::now(),
+            last_forward_ms: AtomicU64::new(0),
+            active: AtomicBool::new(false),
+            received: AtomicU64::new(0),
+            forwarded: AtomicU64::new(0),
+            rejected_depth: AtomicU64::new(0),
+            no_receivers: AtomicU64::new(0),
+            clients: AtomicU64::new(0),
+            connections: AtomicU64::new(0),
+            lagged_clients: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+        }
+    }
+}
+
+impl GatewayMetrics {
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn stream_guard(self: &Arc<Self>) -> StreamGuard {
+        self.last_forward_ms.store(self.elapsed_ms(), Relaxed);
+        self.active.store(true, Relaxed);
+        StreamGuard(Arc::clone(self))
+    }
+
+    pub(crate) fn client_guard(self: &Arc<Self>) -> ClientGuard {
+        self.clients.fetch_add(1, Relaxed);
+        self.connections.fetch_add(1, Relaxed);
+        ClientGuard(Arc::clone(self))
+    }
+
+    pub(crate) fn received(&self) {
+        self.received.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn rejected_depth(&self) {
+        self.rejected_depth.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn forwarded(&self, has_receivers: bool) {
+        self.last_forward_ms.store(self.elapsed_ms(), Relaxed);
+        self.forwarded.fetch_add(1, Relaxed);
+        if !has_receivers {
+            self.no_receivers.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub(crate) fn lagged(&self, skipped: u64) {
+        self.lagged_clients.fetch_add(1, Relaxed);
+        self.skipped.fetch_add(skipped, Relaxed);
+    }
+
+    pub(crate) fn render(&self) -> String {
+        let idle = self
+            .elapsed_ms()
+            .saturating_sub(self.last_forward_ms.load(Relaxed)) as f64
+            / 1000.0;
+        let mut result = String::new();
+        // Fixed metric names and no user-controlled labels or secret values.
+        macro_rules! metric {
+            ($name:literal, $kind:literal, $help:literal, $value:expr) => {{
+                use std::fmt::Write;
+                let _ = writeln!(
+                    result,
+                    concat!(
+                        "# HELP apexes_gateway_",
+                        $name,
+                        " ",
+                        $help,
+                        "\n# TYPE apexes_gateway_",
+                        $name,
+                        " ",
+                        $kind,
+                        "\napexes_gateway_",
+                        $name,
+                        " {}"
+                    ),
+                    $value
+                );
+            }};
+        }
+        metric!(
+            "stream_active",
+            "gauge",
+            "Upstream forwarding task active (not exchange connectivity).",
+            u8::from(self.active.load(Relaxed))
+        );
+        metric!(
+            "idle_seconds",
+            "gauge",
+            "Monotonic seconds since last accepted event or stream start.",
+            idle
+        );
+        metric!(
+            "events_received_total",
+            "counter",
+            "Events received from provider.",
+            self.received.load(Relaxed)
+        );
+        metric!(
+            "events_forwarded_total",
+            "counter",
+            "Events accepted for broadcast.",
+            self.forwarded.load(Relaxed)
+        );
+        metric!(
+            "depth_rejected_total",
+            "counter",
+            "Depth events refused by book cache.",
+            self.rejected_depth.load(Relaxed)
+        );
+        metric!(
+            "no_receivers_total",
+            "counter",
+            "Accepted events with no broadcast receivers.",
+            self.no_receivers.load(Relaxed)
+        );
+        metric!(
+            "clients",
+            "gauge",
+            "Active market WebSocket handlers.",
+            self.clients.load(Relaxed)
+        );
+        metric!(
+            "client_connections_total",
+            "counter",
+            "Market WebSocket handlers started.",
+            self.connections.load(Relaxed)
+        );
+        metric!(
+            "lagged_clients_total",
+            "counter",
+            "Market clients closed after receiver lag.",
+            self.lagged_clients.load(Relaxed)
+        );
+        metric!(
+            "client_skipped_events_total",
+            "counter",
+            "Events skipped as reported by lagged receivers.",
+            self.skipped.load(Relaxed)
+        );
+        result
+    }
+}
+
+pub(crate) struct StreamGuard(Arc<GatewayMetrics>);
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.0.active.store(false, Relaxed);
+    }
+}
+
+pub(crate) struct ClientGuard(Arc<GatewayMetrics>);
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        self.0.clients.fetch_sub(1, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn monotonic_age_and_guard_cleanup() {
+        let metrics = Arc::new(GatewayMetrics::default());
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let stream = metrics.stream_guard();
+        assert!(metrics.render().contains("apexes_gateway_idle_seconds 0\n"));
+        tokio::time::advance(Duration::from_secs(17)).await;
+        metrics.received();
+        metrics.rejected_depth();
+        assert!(
+            metrics
+                .render()
+                .contains("apexes_gateway_idle_seconds 17\n")
+        );
+        metrics.received();
+        metrics.forwarded(false);
+        assert!(metrics.render().contains("apexes_gateway_idle_seconds 0\n"));
+        let client = metrics.client_guard();
+        metrics.lagged(7);
+        drop(client);
+        drop(stream);
+        let text = metrics.render();
+        for line in [
+            "stream_active 0",
+            "clients 0",
+            "client_connections_total 1",
+            "lagged_clients_total 1",
+            "client_skipped_events_total 7",
+            "no_receivers_total 1",
+        ] {
+            assert!(text.contains(&format!("apexes_gateway_{line}\n")));
+        }
+    }
+}

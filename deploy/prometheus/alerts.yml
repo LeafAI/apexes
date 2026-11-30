@@ -93,3 +93,33 @@ groups:
         labels: { severity: page }
         annotations:
           summary: "Apexes engine is not being scraped (down or auth failing)"
+
+  - name: apexes-gateway
+    rules:
+      - alert: ApexesGatewayDown
+        expr: up{job="apexes-gateway"} == 0
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: "Apexes market-data gateway scrape failed"
+
+      - alert: ApexesGatewayStreamEnded
+        expr: apexes_gateway_stream_active{job="apexes-gateway"} == 0
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: "Apexes gateway forwarding task is inactive"
+
+      - alert: ApexesGatewayIdle
+        expr: (apexes_gateway_idle_seconds{job="apexes-gateway"} > 15) and (apexes_gateway_stream_active{job="apexes-gateway"} == 1)
+        for: 1m
+        labels: { severity: warn }
+        annotations:
+          summary: "Apexes gateway accepted no market event for over 15 seconds"
+
+      - alert: ApexesGatewayClientLag
+        expr: increase(apexes_gateway_lagged_clients_total{job="apexes-gateway"}[5m]) > 0
+        for: 0m
+        labels: { severity: warn }
+        annotations:
+          summary: "Apexes gateway closed a lagged market client"

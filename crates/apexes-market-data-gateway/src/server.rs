@@ -34,6 +34,7 @@ use apexes_storage::StorageReader;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
+use axum::http::header;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use chrono::{DateTime, Utc};
@@ -100,6 +101,20 @@ pub fn build_app_for_network(
     token: Option<Arc<apexes_security::BearerToken>>,
     network: Option<String>,
 ) -> Router {
+    build_app_with_metrics(gateway, storage_reader, instruments, token, network, None)
+}
+
+/// Opt in to a separate bearer-protected metrics route. With no metrics
+/// token the route is absent, even when market access is unauthenticated.
+pub fn build_app_with_metrics(
+    gateway: Arc<Gateway>,
+    storage_reader: Option<Arc<StorageReader>>,
+    instruments: Vec<Instrument>,
+    token: Option<Arc<apexes_security::BearerToken>>,
+    network: Option<String>,
+    metrics_token: Option<Arc<apexes_security::BearerToken>>,
+) -> Router {
+    let metrics_gateway = Arc::clone(&gateway);
     let state = AppState {
         gateway,
         storage_reader,
@@ -116,8 +131,29 @@ pub fn build_app_for_network(
         )),
         None => market,
     };
-    // Unauthenticated liveness probe for supervisors (carries no data).
-    market.route("/healthz", get(|| async { "ok\n" }))
+    let app = market.route("/healthz", get(|| async { "ok\n" }));
+    if let Some(token) = metrics_token {
+        let metrics = Router::new()
+            .route("/metrics", get(metrics_handler))
+            .with_state(metrics_gateway)
+            .route_layer(axum::middleware::from_fn_with_state(
+                token,
+                apexes_security::require_bearer,
+            ));
+        app.merge(metrics)
+    } else {
+        app
+    }
+}
+
+async fn metrics_handler(State(gateway): State<Arc<Gateway>>) -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        gateway.metrics().render(),
+    )
 }
 
 async fn market_handler(
@@ -134,6 +170,7 @@ async fn market_handler(
 }
 
 async fn handle_socket(socket: WebSocket, query: MarketQuery, state: AppState) {
+    let _client_guard = state.gateway.metrics().client_guard();
     // Subscribe to the live broadcast BEFORE doing anything else (in
     // particular, before the potentially-slow `replay_since` query
     // below) -- see this module's doc comment for why this ordering
@@ -204,6 +241,7 @@ async fn handle_socket(socket: WebSocket, query: MarketQuery, state: AppState) {
                 }
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                state.gateway.metrics().lagged(skipped);
                 tracing::warn!(
                     skipped,
                     "market data client lagged; closing to force recovery"

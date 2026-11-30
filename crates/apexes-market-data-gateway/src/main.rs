@@ -359,7 +359,30 @@ fn main() {
     runtime.block_on(run(cli, port));
 }
 
+fn load_metrics_token(
+    path: Option<&std::ffi::OsStr>,
+) -> Result<Option<Arc<apexes_security::BearerToken>>, String> {
+    let Some(path) = path else { return Ok(None) };
+    let bytes = std::fs::read(path).map_err(|_| "cannot read gateway metrics token file")?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "invalid gateway metrics token encoding")?;
+    let token = text.trim_end_matches(['\r', '\n']);
+    if token.len() < apexes_security::MIN_TOKEN_LEN || !token.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err("gateway metrics token must be at least 16 visible ASCII characters".into());
+    }
+    Ok(Some(Arc::new(apexes_security::BearerToken::new(token))))
+}
+
 async fn run(cli: Cli, port: u16) {
+    let metrics_token = match load_metrics_token(
+        std::env::var_os("APEXES_GATEWAY_METRICS_TOKEN_FILE").as_deref(),
+    ) {
+        Ok(token) => token,
+        Err(reason) => {
+            tracing::error!(reason, "gateway metrics configuration refused");
+            std::process::exit(1);
+        }
+    };
     let instruments = instruments_from_symbols(&cli.instruments);
 
     tracing::info!(network = %cli.network, "apexes-market-data-gateway: upstream network");
@@ -410,12 +433,13 @@ async fn run(cli: Cli, port: u16) {
             "apexes-market-data-gateway: APEXES_GATEWAY_TOKEN not set; /market is UNAUTHENTICATED"
         );
     }
-    let app = apexes_market_data_gateway::build_app_for_network(
+    let app = apexes_market_data_gateway::build_app_with_metrics(
         Arc::clone(&gateway),
         storage_reader,
         instruments,
         token,
         Some(cli.network.to_string()),
+        metrics_token,
     );
 
     let listener = match TcpListener::bind((cli.host.as_str(), port)).await {
