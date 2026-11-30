@@ -29,7 +29,7 @@ completed execution prefix. Require confirmed rollback, engaged health gate,
 and NotAttempted on a second writer call after the process-local claim is
 consumed. Reopen the owner-bound store and resolve only the unchanged
 original state with the sole durable startup claim preserved. This is a
-controlled OMS fixture, not an additional end-to-end managed runner test.
+controlled OMS fixture, not an additional end-to-end managed runner test. The same fixture also drops the real writer future during an independently observed head-lock wait, checks the cancellation guard faults the gate, refuses a second write with NotAttempted, and verifies the exact original-unchanged outcome on a reopened store. This cancellation is distinct from the wire interruption tests at INSERT and COMMIT.
 
 Targeted PostgreSQL integration test (five transport scenarios including
 the two observed cycles), Rust 1.99.0 locked integration-target strict
@@ -40,3 +40,5 @@ Do not enable repeatable startup claims or runtime restoration.
 
 The new OMS writer cycle test, existing fresh-execution regression and
 transport regression all passed locally with the shared wait harness.
+
+Both OMS writer tests and the existing atomic batch transport/contention regressions passed locally after sharing the cancellation harness.

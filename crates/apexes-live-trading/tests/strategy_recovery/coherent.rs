@@ -3185,44 +3185,17 @@ async fn exercise_cancelled_head_wait(
     state: apexes_oms::BatchCommitState,
 ) {
     use apexes_live_trading::periodic_batch::resolve_periodic_batch_commit;
-    let mut blocker = pool.begin().await.unwrap();
-    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *blocker)
-        .await
-        .unwrap();
-    sqlx::query("SELECT singleton FROM strategy_checkpoint_head FOR UPDATE")
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
-    let mut observer = pool.acquire().await.unwrap();
-    {
-        let inspection = resolve_periodic_batch_commit(
+    cancel_observed_head_wait(
+        pool,
+        resolve_periodic_batch_commit(
             store,
             earlier,
             final_selected,
             &intent.batch_sha256,
             &intent.terminal,
-        );
-        tokio::pin!(inspection);
-        let observe_wait = async {
-            loop {
-                let blocked: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
-                ).bind(blocker_pid).fetch_one(&mut *observer).await.unwrap();
-                if blocked {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::select! {
-                result = &mut inspection => panic!("inspection completed before cancellation: {result:?}"),
-                () = observe_wait => (),
-            }
-        }).await.expect("must observe actual PostgreSQL wait before cancellation");
-    }
-    blocker.rollback().await.unwrap();
+        ),
+    )
+    .await;
     // Reuse the same store. Its connection must drain the dropped transaction
     // before starting another inspection; no replacement lease is acquired.
     assert_eq!(
@@ -3247,6 +3220,45 @@ async fn exercise_cancelled_head_wait(
         .await
         .unwrap();
     check.rollback().await.unwrap();
+}
+
+// Cancel only after the database independently confirms the actual wait.
+async fn cancel_observed_head_wait<T: std::fmt::Debug>(
+    pool: &sqlx::PgPool,
+    operation: impl std::future::Future<Output = T>,
+) {
+    let mut blocker = pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT singleton FROM strategy_checkpoint_head FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let mut observer = pool.acquire().await.unwrap();
+    {
+        let operation = operation;
+        tokio::pin!(operation);
+        let observe_wait = async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                ).bind(blocker_pid).fetch_one(&mut *observer).await.unwrap();
+                if blocked {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                result = &mut operation => panic!("operation completed before cancellation: {result:?}"),
+                () = observe_wait => (),
+            }
+        }).await.expect("must observe actual PostgreSQL wait before cancellation");
+    }
+    blocker.rollback().await.unwrap();
 }
 
 #[tokio::test]
@@ -3431,16 +3443,22 @@ async fn no_completed_market_observation_does_not_publish_a_checkpoint() {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn periodic_extension_requires_fresh_locked_execution() {
-    exercise_periodic_extension(false).await;
+    exercise_periodic_extension(None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn atomic_writer_refuses_observed_claim_head_cycle() {
-    exercise_periodic_extension(true).await;
+    exercise_periodic_extension(Some(false)).await;
 }
 
-async fn exercise_periodic_extension(publication_cycle: bool) {
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn atomic_writer_cancellation_consumes_claim_and_preserves_head() {
+    exercise_periodic_extension(Some(true)).await;
+}
+
+async fn exercise_periodic_extension(publication_cancel: Option<bool>) {
     use apexes_backtest::{
         PortfolioLedger,
         observation_receipt::{CapturedObservations, FillObservationPrefix},
@@ -3891,14 +3909,16 @@ async fn exercise_periodic_extension(publication_cycle: bool) {
             }
         })
         .collect::<Vec<_>>();
-    if publication_cycle {
+    if let Some(cancel) = publication_cancel {
         let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
-        let result = observe_claim_head_cycle(
-            &pool,
-            manager.publish_periodic_batch(selection.receipt(), &members, proposal.sha256()),
-        )
-        .await;
-        assert_eq!(result, Err(apexes_oms::BatchPublicationError::RolledBack));
+        let publication =
+            manager.publish_periodic_batch(selection.receipt(), &members, proposal.sha256());
+        if cancel {
+            cancel_observed_head_wait(&pool, publication).await;
+        } else {
+            let result = observe_claim_head_cycle(&pool, publication).await;
+            assert_eq!(result, Err(apexes_oms::BatchPublicationError::RolledBack));
+        }
         assert!(health.is_engaged());
         assert_eq!(
             manager
