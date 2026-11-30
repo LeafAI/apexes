@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+F03.03 independent [retained public-depth acquisition workflow](superpowers/specs/2026-11-30-apexes-capture-acquisition-workflow-design.md) (issue #248): compose the existing capture and qualification binaries, preserve original journal and no-order replay with exact local digest selection, refuse partial or mismatched acquisition. Four Python regression tests including 15 failure cases pass; hosted CI, genuine isolated ClickHouse capture and independently selected production coverage remain separate gates. No F04.05 changes.
+
 F03.05 remaining-scope increment (merged in PR #204 at 25ae8b9): extend the existing
 [benchmark methodology](superpowers/specs/2026-11-27-apexes-benchmark-drawdown-design.md),
 [funding attribution](superpowers/specs/2026-11-27-apexes-funding-attribution-design.md)
