@@ -515,3 +515,18 @@ cryptographic physical cluster attestation: clones, spoofed servers and
 changes after connection qualification are not excluded. The opt-in API
 is not yet wired into engine/EMS startup or retained recovery receipts.
 Independent capture/retention and actual source qualification remain open.
+
+## Connected database receipt and startup admission
+
+Version-4 selections retain the independently observed original connected
+database digest. The explicit engine requires version 4 and initializes
+the qualified OMS store before execution registration or user-stream
+opening, faulting managed health on refusal. Programmatic version-4
+recovery checks the actual bound inventory lease before the startup claim.
+The PostgreSQL retained-capture test refuses a separately observed other
+schema with zero claims and unchanged head, then restores using matching
+evidence. Five receipt, twelve engine binary, twelve startup and one
+retained-capture test passed, with strict Clippy and fmt/diff checks.
+Generic earlier receipt versions remain supported. EMS connection
+qualification, independent source evidence and physical cluster
+attestation remain outside this slice.

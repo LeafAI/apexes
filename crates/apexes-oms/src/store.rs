@@ -359,6 +359,33 @@ impl OrderStore {
         Ok(())
     }
 
+    /// Recheck the actual bound lease, not a separately opened connection.
+    pub(crate) async fn verify_connected_database(
+        &mut self,
+        expected: &ConnectedDatabaseIdentity,
+    ) -> Result<(), OmsError> {
+        let connection = self
+            .inventory_lease
+            .as_mut()
+            .ok_or_else(|| OmsError::InvalidRow {
+                reason: "connected database identity requires a bound lease".into(),
+            })?;
+        let actual = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            ConnectedDatabaseIdentity::read(connection),
+        )
+        .await
+        .map_err(|_| OmsError::ConnectionFailed {
+            reason: "bound database identity probe timed out".into(),
+        })??;
+        if &actual != expected {
+            return Err(OmsError::InvalidRow {
+                reason: "connected database identity mismatch".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// A bound store must never silently reconnect its lease connection.
     /// A lost lease latches the live session through the OMS caller.
     pub(crate) async fn verify_inventory_lease(&mut self) -> Result<(), OmsError> {

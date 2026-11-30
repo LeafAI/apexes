@@ -24,6 +24,8 @@ pub enum StrategyRecoveryError {
     InventoryOwnerMismatch,
     #[error("live recovery policy does not match the independently selected receipt")]
     LaunchPolicyMismatch,
+    #[error("connected database identity is missing or does not match the selected receipt")]
+    DatabaseIdentityMismatch,
     #[error("recovery receipt file I/O failed")]
     ReceiptIo,
     #[error(
@@ -55,6 +57,8 @@ pub struct RecoverySelection {
     source_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch_policy_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connected_database_sha256: Option<String>,
 }
 
 pub(super) fn digest_valid(s: &str) -> bool {
@@ -78,6 +82,7 @@ impl RecoverySelection {
             initial_params,
             source_sha256: None,
             launch_policy_sha256: None,
+            connected_database_sha256: None,
         };
         selection.encode()?;
         Ok(selection)
@@ -118,6 +123,37 @@ impl RecoverySelection {
         Ok(selection)
     }
 
+    /// Version 4 retains the original independently qualified connected database.
+    pub fn new_database_pinned(
+        inventory_owner_sha256: String,
+        receipt: CheckpointReceipt,
+        initial_params: HashMap<String, Decimal>,
+        source_sha256: String,
+        launch_policy_sha256: String,
+        database: &apexes_oms::ConnectedDatabaseIdentity,
+    ) -> Result<Self> {
+        let mut selection = Self::new_launch_pinned(
+            inventory_owner_sha256,
+            receipt,
+            initial_params,
+            source_sha256,
+            launch_policy_sha256,
+        )?;
+        selection.version = 4;
+        selection.connected_database_sha256 = Some(database.sha256().into());
+        selection.encode()?;
+        Ok(selection)
+    }
+
+    pub fn connected_database_identity(&self) -> Result<apexes_oms::ConnectedDatabaseIdentity> {
+        self.connected_database_sha256
+            .as_ref()
+            .and_then(|digest| {
+                apexes_oms::ConnectedDatabaseIdentity::from_sha256(digest.clone()).ok()
+            })
+            .ok_or(StrategyRecoveryError::DatabaseIdentityMismatch)
+    }
+
     pub fn verify_launch_policy(&self, expected: &str) -> Result<()> {
         if self.launch_policy_sha256.as_deref() != Some(expected) {
             return Err(StrategyRecoveryError::LaunchPolicyMismatch);
@@ -134,15 +170,23 @@ impl RecoverySelection {
             (
                 self.version,
                 self.source_sha256.as_deref(),
-                self.launch_policy_sha256.as_deref()
+                self.launch_policy_sha256.as_deref(),
+                self.connected_database_sha256.as_deref()
             ),
-            (1, None, None) | (2, Some(_), None) | (3, Some(_), Some(_))
+            (1, None, None, None)
+                | (2, Some(_), None, None)
+                | (3, Some(_), Some(_), None)
+                | (4, Some(_), Some(_), Some(_))
         ) || self
             .source_sha256
             .as_deref()
             .is_some_and(|digest| !digest_valid(digest))
             || self
                 .launch_policy_sha256
+                .as_deref()
+                .is_some_and(|digest| !digest_valid(digest))
+            || self
+                .connected_database_sha256
                 .as_deref()
                 .is_some_and(|digest| !digest_valid(digest))
             || !digest_valid(&self.inventory_owner_sha256)
@@ -271,6 +315,30 @@ impl PreparedSourcePinnedCapture {
         )?;
         prepared.selection.version = 3;
         prepared.selection.launch_policy_sha256 = Some(launch_policy_sha256);
+        prepared.selection.encode()?;
+        Ok(prepared)
+    }
+
+    /// Prepare the database-pinned variant using independently retained original evidence.
+    pub fn prepare_database_pinned(
+        strategy: &dyn Strategy,
+        identity: apexes_strategy::checkpoint::StateIdentity,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        inventory_owner_sha256: String,
+        initial_params: HashMap<String, Decimal>,
+        launch_policy_sha256: String,
+        database: &apexes_oms::ConnectedDatabaseIdentity,
+    ) -> Result<Self> {
+        let mut prepared = Self::prepare_launch_pinned(
+            strategy,
+            identity,
+            cursor,
+            inventory_owner_sha256,
+            initial_params,
+            launch_policy_sha256,
+        )?;
+        prepared.selection.version = 4;
+        prepared.selection.connected_database_sha256 = Some(database.sha256().into());
         prepared.selection.encode()?;
         Ok(prepared)
     }
@@ -425,6 +493,13 @@ impl<S: Strategy> StrategyStartup<S> {
                         .map_err(|_| StrategyRecoveryError::LaunchPolicyMismatch)?
                         .ok_or(StrategyRecoveryError::LaunchPolicyMismatch)?;
                     selection.verify_launch_policy(&evidence.0)?;
+                }
+                if selection.connected_database_sha256.is_some() {
+                    let expected = selection.connected_database_identity()?;
+                    manager
+                        .verify_connected_database(&expected)
+                        .await
+                        .map_err(|_| StrategyRecoveryError::DatabaseIdentityMismatch)?;
                 }
                 let receipt = selection.receipt();
                 if selection.source_sha256().is_some_and(|expected| {
@@ -609,6 +684,35 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn database_pinned_receipt_requires_all_three_digests() {
+        let old = selection();
+        let database = apexes_oms::ConnectedDatabaseIdentity::from_sha256("c".repeat(64)).unwrap();
+        let pinned = RecoverySelection::new_database_pinned(
+            old.inventory_owner_sha256.clone(),
+            old.receipt.clone(),
+            old.initial_params(),
+            "d".repeat(64),
+            "e".repeat(64),
+            &database,
+        )
+        .unwrap();
+        let bytes = pinned.encode().unwrap();
+        let read: RecoverySelection = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read.encode().unwrap(), bytes);
+        assert_eq!(read.connected_database_identity().unwrap(), database);
+        assert!(old.connected_database_identity().is_err());
+        let mut missing = pinned.clone();
+        missing.connected_database_sha256 = None;
+        assert!(missing.encode().is_err());
+        let mut malformed = pinned.clone();
+        malformed.connected_database_sha256 = Some("C".repeat(64));
+        assert!(malformed.encode().is_err());
+        let mut wrong_version = pinned;
+        wrong_version.version = 3;
+        assert!(wrong_version.encode().is_err());
     }
 
     #[test]
