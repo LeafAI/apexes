@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Offline CI: validate configuration and synthetic alerts; start no Apexes service.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root="$PWD"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+# Test values only; never use these as actual deployment credentials.
+printf 'ci-only-metrics-token\n' > "$tmp/token"
+printf 'ci-only-admin-password\n' > "$tmp/password"
+chmod 0444 "$tmp/token" "$tmp/password"
+python3 scripts/prepare_monitoring_dashboard.py "$tmp/apexes-engine.json"
+python3 - "$tmp/apexes-engine.json" <<'PY'
+import json
+import pathlib
+import sys
+
+source = json.loads(pathlib.Path("deploy/grafana/apexes-engine.json").read_text())
+target = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert target["uid"] == source["uid"]
+assert len(target["panels"]) == len(source["panels"])
+assert "__inputs" not in target
+assert "${DS_PROMETHEUS}" not in json.dumps(target)
+for panel in target["panels"]:
+    if panel.get("datasource", {}).get("type") == "prometheus":
+        assert panel["datasource"]["uid"] == "apexes-prometheus"
+PY
+if python3 scripts/prepare_monitoring_dashboard.py "$tmp/apexes-engine.json" 2>/dev/null; then
+    echo "dashboard generation unexpectedly overwrote existing file" >&2
+    exit 1
+fi
+export APEXES_NETWORK=testnet
+export APEXES_MONITORING_TOKEN_FILE="$tmp/token"
+export APEXES_GRAFANA_PASSWORD_FILE="$tmp/password"
+export APEXES_MONITORING_DASHBOARD_FILE="$tmp/apexes-engine.json"
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml --profile monitoring config --quiet
+image=prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+docker run --rm --network none --entrypoint /bin/promtool \
+    -v "$root/deploy/monitoring/prometheus/prometheus.yml:/etc/prometheus/apexes.yml:ro" \
+    -v "$root/deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro" \
+    -v "$tmp/token:/run/secrets/engine_metrics_token:ro" \
+    "$image" check config /etc/prometheus/apexes.yml
+docker run --rm --network none --entrypoint /bin/promtool \
+    -v "$root:/repo:ro" "$image" test rules /repo/deploy/monitoring/prometheus/alerts.test.yml
