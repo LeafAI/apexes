@@ -105,6 +105,16 @@ impl ConnectedDatabaseIdentity {
         &self.0
     }
 
+    /// Compare the selected identity on the actual connection.
+    pub async fn verify_connection(&self, connection: &mut PgConnection) -> Result<(), OmsError> {
+        if &Self::read(connection).await? != self {
+            return Err(OmsError::InvalidRow {
+                reason: "connected database identity mismatch".into(),
+            });
+        }
+        Ok(())
+    }
+
     async fn read(connection: &mut PgConnection) -> Result<Self, OmsError> {
         type Route = (
             String,

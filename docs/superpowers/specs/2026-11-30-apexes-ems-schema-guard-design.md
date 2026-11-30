@@ -530,3 +530,20 @@ retained-capture test passed, with strict Clippy and fmt/diff checks.
 Generic earlier receipt versions remain supported. EMS connection
 qualification, independent source evidence and physical cluster
 attestation remain outside this slice.
+
+## EMS connected database admission
+
+The restored runner forwards the original version-4 connected identity
+to the EMS constructor. The constructor performs a bounded read-only
+identity preflight before schema migration; every newly opened EMS pool
+connection checks the same identity after applying the statement timeout.
+Identity refusal faults managed health. Earlier receipt versions and legacy
+callers retain the existing unpinned EMS behavior. The PostgreSQL regression
+uses two independently created schemas and checks refusal before EMS DDL,
+no child submissions, and successful matching initialization. Twelve EMS
+integration, twelve startup and one retained-capture tests passed, with
+strict OMS/EMS/live Clippy and format/diff checks. The EMS qualification
+still follows the durable startup claim, so a later EMS refusal does not
+refund that claim. Pool checks do not constitute physical server attestation
+or qualification of all post-connection mutations. Actual market-source
+identity and independent connection-change fault tests remain open.

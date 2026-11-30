@@ -444,6 +444,17 @@ pub enum StrategyStartup<S> {
 }
 
 impl<S: Strategy> StrategyStartup<S> {
+    pub(crate) fn expected_database(
+        &self,
+    ) -> Result<Option<apexes_oms::ConnectedDatabaseIdentity>> {
+        match self {
+            Self::Restore { selection, .. } if selection.connected_database_sha256.is_some() => {
+                selection.connected_database_identity().map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) async fn prepare(
         self,
         manager: &mut OrderManager,
