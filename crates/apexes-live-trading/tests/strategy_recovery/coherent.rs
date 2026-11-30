@@ -2193,7 +2193,18 @@ async fn exercise_periodic_candidates(
         &ordinary_cases[..]
     };
     for &(fail_commit, collision, terminal_only, atomic, disconnect) in cases {
-        let fixture = Fixture::new().await;
+        let mut fixture = Fixture::new().await;
+        // The before/after transport cases also qualify post-commit reads
+        // against transaction-wide snapshot defaults.
+        match transport {
+            Some(super::commit_transport::Fault::Before) => fixture
+                .url
+                .push_str("&options[default_transaction_isolation]=repeatable%20read"),
+            Some(super::commit_transport::Fault::After) => fixture
+                .url
+                .push_str("&options[default_transaction_isolation]=serializable"),
+            _ => {}
+        }
         let relay = if let Some(fault) = transport {
             Some(super::commit_transport::Relay::start(&fixture.url, fault).await)
         } else {
@@ -3147,6 +3158,33 @@ async fn exercise_periodic_candidates(
                     .await;
                 exercise_cancelled_head_wait(&pool, &mut store, earlier, *last, &intent, state)
                     .await;
+                let refused = commit_journal_mutation_during_head_wait(
+                    &pool,
+                    apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                        &mut store,
+                        earlier,
+                        *last,
+                        &intent.batch_sha256,
+                        &intent.terminal,
+                    ),
+                )
+                .await;
+                assert!(
+                    refused.is_err(),
+                    "outcome inspection accepted stale journal: {refused:?}"
+                );
+                assert_eq!(
+                    apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                        &mut store,
+                        earlier,
+                        *last,
+                        &intent.batch_sha256,
+                        &intent.terminal
+                    )
+                    .await
+                    .unwrap(),
+                    state
+                );
             }
             // A conflict is neither a confirmed commit nor a confirmed
             // unchanged predecessor. In particular, a partial batch
@@ -3253,6 +3291,61 @@ async fn exercise_claim_head_wait_cycle(
         .unwrap(),
         state
     );
+}
+
+// Commit a journal mutation only after observing the real checkpoint head
+// wait. Restore the original journal exactly after the operation returns.
+async fn commit_journal_mutation_during_head_wait<T>(
+    pool: &sqlx::PgPool,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT singleton FROM strategy_checkpoint_head FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let mut observer = pool.acquire().await.unwrap();
+    let mutate = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&mut *observer)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let changed = sqlx::query("UPDATE orders SET updated_at=updated_at+interval '1 second'")
+            .execute(&mut *blocker)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert!(changed > 0);
+        blocker.commit().await.unwrap();
+        changed
+    };
+    let (result, changed) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(operation, mutate)
+    })
+    .await
+    .expect("actual head wait and journal commit must be observed");
+    assert_eq!(
+        sqlx::query("UPDATE orders SET updated_at=updated_at-interval '1 second'")
+            .execute(pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        changed
+    );
+    result
 }
 
 async fn observe_claim_head_cycle<T>(
@@ -3589,22 +3682,30 @@ async fn no_completed_market_observation_does_not_publish_a_checkpoint() {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn periodic_extension_requires_fresh_locked_execution() {
-    exercise_periodic_extension(None).await;
+    exercise_periodic_extension(None, None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn atomic_writer_refuses_observed_claim_head_cycle() {
-    exercise_periodic_extension(Some(false)).await;
+    exercise_periodic_extension(Some(false), None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn atomic_writer_cancellation_consumes_claim_and_preserves_head() {
-    exercise_periodic_extension(Some(true)).await;
+    exercise_periodic_extension(Some(true), None).await;
 }
 
-async fn exercise_periodic_extension(publication_cancel: Option<bool>) {
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn atomic_writer_refuses_journal_committed_during_head_wait() {
+    for isolation in ["repeatable%20read", "serializable"] {
+        exercise_periodic_extension(None, Some(isolation)).await;
+    }
+}
+
+async fn exercise_periodic_extension(publication_cancel: Option<bool>, snapshot: Option<&str>) {
     use apexes_backtest::{
         PortfolioLedger,
         observation_receipt::{CapturedObservations, FillObservationPrefix},
@@ -3614,7 +3715,12 @@ async fn exercise_periodic_extension(publication_cancel: Option<bool>) {
         },
     };
     use apexes_live_trading::periodic_extension::qualify_periodic_extension;
-    let fixture = Fixture::new().await;
+    let mut fixture = Fixture::new().await;
+    if let Some(isolation) = snapshot {
+        fixture.url.push_str(&format!(
+            "&options[default_transaction_isolation]={isolation}"
+        ));
+    }
     let selection = fixture.seed().await;
     let gateway = Arc::new(MockExecutionGateway::new());
     let registry = registry_with(
@@ -4101,11 +4207,14 @@ async fn exercise_periodic_extension(publication_cancel: Option<bool>) {
             }
         })
         .collect::<Vec<_>>();
-    if let Some(cancel) = publication_cancel {
+    if publication_cancel.is_some() || snapshot.is_some() {
         let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
         let publication =
             manager.publish_periodic_batch(selection.receipt(), &members, proposal.sha256());
-        if cancel {
+        if snapshot.is_some() {
+            let result = commit_journal_mutation_during_head_wait(&pool, publication).await;
+            assert_eq!(result, Err(apexes_oms::BatchPublicationError::RolledBack));
+        } else if publication_cancel == Some(true) {
             cancel_observed_head_wait(&pool, publication).await;
         } else {
             let result = observe_claim_head_cycle(&pool, publication).await;

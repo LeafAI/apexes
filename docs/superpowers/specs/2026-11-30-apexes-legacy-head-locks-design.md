@@ -135,3 +135,24 @@ all refuse with ExecutionHistory, preserve the exact original head and
 zero claims, and fault the managed health gate for claim refusal. The
 expanded targeted test and strict all-target OMS/live Clippy passed locally.
 Post-execution snapshot schedules remain to be qualified separately.
+
+## Post-execution snapshot qualification
+
+The atomic writer regression runs under both inherited REPEATABLE READ
+and SERIALIZABLE defaults. An independent transaction holds the head row,
+observes the actual publication wait through pg_blocking_pids, commits a
+change to the selected order journal and releases the head. The writer
+must return RolledBack, engage health, consume its process-local claim,
+and refuse another publication. A test-only exact inverse mutation then
+restores the original journal, allowing independent exact unchanged
+outcome inspection with the sole durable claim intact.
+
+The existing real COMMIT transport fault cases now use REPEATABLE READ
+for the pre-COMMIT disconnect and SERIALIZABLE for lost acknowledgement.
+For each outcome the same observed head-wait journal mutation must cause
+inspection refusal, never stale acknowledgement or stale unchanged state;
+restoring the exact journal allows the original outcome to be qualified.
+The selected receipts are retained before mutation. No concurrent DDL or
+unrestricted external writer safety is claimed. All seven atomic integration
+tests passed locally, strict OMS/live all-target Clippy, formatting and diff
+checks passed. Hosted CI and independent review remain outstanding.
