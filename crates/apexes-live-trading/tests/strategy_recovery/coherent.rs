@@ -3089,6 +3089,39 @@ async fn exercise_claim_head_wait_cycle(
     state: apexes_oms::BatchCommitState,
 ) {
     use apexes_live_trading::periodic_batch::resolve_periodic_batch_commit;
+    let refused = observe_claim_head_cycle(
+        pool,
+        resolve_periodic_batch_commit(
+            store,
+            earlier,
+            final_selected,
+            &intent.batch_sha256,
+            &intent.terminal,
+        ),
+    )
+    .await;
+    assert!(
+        refused.is_err(),
+        "cycle must not acknowledge unavailable evidence"
+    );
+    assert_eq!(
+        resolve_periodic_batch_commit(
+            store,
+            earlier,
+            final_selected,
+            &intent.batch_sha256,
+            &intent.terminal
+        )
+        .await
+        .unwrap(),
+        state
+    );
+}
+
+async fn observe_claim_head_cycle<T>(
+    pool: &sqlx::PgPool,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
     let mut blocker = pool.begin().await.unwrap();
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
@@ -3133,36 +3166,12 @@ async fn exercise_claim_head_wait_cycle(
             claimed.unwrap();
             blocker.rollback().await.unwrap();
         };
-    let (refused, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(
-            resolve_periodic_batch_commit(
-                store,
-                earlier,
-                final_selected,
-                &intent.batch_sha256,
-                &intent.terminal
-            ),
-            contend,
-        )
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(operation, contend)
     })
     .await
     .expect("both PostgreSQL wait edges must be observed and resolve within the bound");
-    assert!(
-        refused.is_err(),
-        "cycle must not acknowledge unavailable evidence"
-    );
-    assert_eq!(
-        resolve_periodic_batch_commit(
-            store,
-            earlier,
-            final_selected,
-            &intent.batch_sha256,
-            &intent.terminal
-        )
-        .await
-        .unwrap(),
-        state
-    );
+    result
 }
 
 // Drop the actual inspection future while PostgreSQL confirms it is blocked.
@@ -3422,6 +3431,16 @@ async fn no_completed_market_observation_does_not_publish_a_checkpoint() {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn periodic_extension_requires_fresh_locked_execution() {
+    exercise_periodic_extension(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn atomic_writer_refuses_observed_claim_head_cycle() {
+    exercise_periodic_extension(true).await;
+}
+
+async fn exercise_periodic_extension(publication_cycle: bool) {
     use apexes_backtest::{
         PortfolioLedger,
         observation_receipt::{CapturedObservations, FillObservationPrefix},
@@ -3872,6 +3891,44 @@ async fn periodic_extension_requires_fresh_locked_execution() {
             }
         })
         .collect::<Vec<_>>();
+    if publication_cycle {
+        let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        let result = observe_claim_head_cycle(
+            &pool,
+            manager.publish_periodic_batch(selection.receipt(), &members, proposal.sha256()),
+        )
+        .await;
+        assert_eq!(result, Err(apexes_oms::BatchPublicationError::RolledBack));
+        assert!(health.is_engaged());
+        assert_eq!(
+            manager
+                .publish_periodic_batch(selection.receipt(), &members, proposal.sha256())
+                .await,
+            Err(apexes_oms::BatchPublicationError::NotAttempted)
+        );
+        drop(manager);
+        let mut store = fixture.store().await;
+        let terminal = apexes_live_trading::periodic_batch::expected_batch_terminal(&proposal);
+        assert_eq!(
+            apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                &mut store,
+                &periodic,
+                final_selected,
+                proposal.sha256(),
+                &terminal
+            )
+            .await
+            .unwrap(),
+            apexes_oms::BatchCommitState::OriginalUnchanged
+        );
+        drop(store);
+        assert_old_head(&fixture, &selection).await;
+        assert_eq!(fixture.claim_count().await, 1);
+        pool.close().await;
+        std::fs::remove_dir_all(receipt_dir).unwrap();
+        fixture.cleanup().await;
+        return;
+    }
     assert!(
         manager
             .stage_periodic_batch_rollback(selection.receipt(), &members, &"0".repeat(64))

@@ -23,9 +23,20 @@ that no abandoned inspection transaction retains it. Exercise both
 acknowledged and original-unchanged outcomes. No write retry or replacement
 lease is introduced.
 
+The same observed wait-cycle harness also drives the actual OMS atomic
+publication API with valid independently retained members and a qualified
+completed execution prefix. Require confirmed rollback, engaged health gate,
+and NotAttempted on a second writer call after the process-local claim is
+consumed. Reopen the owner-bound store and resolve only the unchanged
+original state with the sole durable startup claim preserved. This is a
+controlled OMS fixture, not an additional end-to-end managed runner test.
+
 Targeted PostgreSQL integration test (five transport scenarios including
 the two observed cycles), Rust 1.99.0 locked integration-target strict
 Clippy, formatting and diff checks passed locally. Hosted CI and independent
-review remain required. This is not a global deadlock proof: competing
-publication-side waits and other cancellation interleavings remain open.
+review remain required. This is not a global deadlock proof: other
+publication-side wait schedules and managed cancellation interleavings remain open.
 Do not enable repeatable startup claims or runtime restoration.
+
+The new OMS writer cycle test, existing fresh-execution regression and
+transport regression all passed locally with the shared wait harness.
