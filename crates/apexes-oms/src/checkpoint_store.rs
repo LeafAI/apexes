@@ -60,6 +60,10 @@ impl From<sqlx::Error> for CheckpointStoreError {
 
 type Result<T> = std::result::Result<T, CheckpointStoreError>;
 
+// Lock-based qualification must observe commits made before each evidence
+// read, not an inherited transaction-wide snapshot taken before a wait.
+const CHECKPOINT_TRANSACTION: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+
 #[derive(sqlx::FromRow)]
 struct StoredHead {
     owner: String,
@@ -391,7 +395,7 @@ impl OrderStore {
         expected: Option<&CheckpointReceipt>,
     ) -> Result<Option<Vec<u8>>> {
         let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let selected = async {
             sqlx::query("SET LOCAL lock_timeout = '250ms'")
                 .execute(&mut *tx)
@@ -417,7 +421,7 @@ impl OrderStore {
             return Ok(());
         }
         let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = async {
             lock_opening_admission(&mut tx).await?;
             lock_head_table(&mut tx).await?;
@@ -447,7 +451,7 @@ impl OrderStore {
         if format!("{:x}", Sha256::digest(owner.as_bytes())) != owner_sha256 {
             return Err(CheckpointStoreError::Owner);
         }
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = async {
             qualify_opening(&mut tx, owner, expected).await?;
             Ok(())
@@ -474,7 +478,7 @@ impl OrderStore {
         if format!("{:x}", Sha256::digest(owner.as_bytes())) != owner_sha256 {
             return Err(CheckpointStoreError::Owner);
         }
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = claim_head(&mut tx, owner, expected).await;
         finish(tx, result).await
     }
@@ -495,7 +499,7 @@ impl OrderStore {
         validate_transition(previous, &next)?;
         let receipt = serde_json::to_string(&next).map_err(|_| CheckpointStoreError::Corrupt)?;
         let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let written = async {
             // A plain publication must never detach a coherent execution
             // receipt from its state. No downgrade/replacement API yet.

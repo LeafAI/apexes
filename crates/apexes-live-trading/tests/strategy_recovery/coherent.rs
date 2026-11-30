@@ -14139,6 +14139,71 @@ async fn create_empty_ems_tables(pool: &sqlx::PgPool) {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
+async fn opening_admission_rechecks_history_committed_during_owner_wait() {
+    let mut fixture = Fixture::new().await;
+    fixture
+        .url
+        .push_str("&options[default_transaction_isolation]=repeatable%20read");
+    let selection = fixture.seed().await;
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    let isolation: String = sqlx::query_scalar("SHOW default_transaction_isolation")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(isolation, "repeatable read");
+    create_empty_ems_tables(&pool).await;
+    let mut store = fixture.store().await;
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT singleton FROM spot_inventory_owner FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let mut observer = pool.acquire().await.unwrap();
+    let commit_history = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&mut *observer)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        sqlx::query("INSERT INTO parent_orders (id,symbol,venue,side,total_quantity,filled_quantity,algo_spec,routing,status,created_at,updated_at) VALUES ($1,'BTCUSDT','Binance','Buy',1,0,'{}','{}','Cancelled',now(),now())").bind(uuid::Uuid::new_v4()).execute(&mut *blocker).await.unwrap();
+        blocker.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            store.inspect_opening_checkpoint(selection.receipt(), OWNER_SHA256, &fixture.url),
+            commit_history
+        )
+    })
+    .await
+    .expect("actual owner wait and committed history must be observed");
+    assert!(
+        matches!(
+            result,
+            Err(apexes_oms::CheckpointStoreError::ExecutionHistory)
+        ),
+        "opening inspection used stale history: {result:?}"
+    );
+    assert_eq!(fixture.claim_count().await, 0);
+    drop(observer);
+    drop(store);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
 async fn opening_admission_refuses_unavailable_empty_evidence() {
     for statement in [
         "LOCK TABLE parent_orders IN ROW EXCLUSIVE MODE NOWAIT",

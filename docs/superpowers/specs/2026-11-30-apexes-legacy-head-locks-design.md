@@ -110,3 +110,19 @@ opening contention, periodic extension and zero-fill startup regressions
 passed locally; strict all-target OMS/live Clippy, formatting and diff
 checks passed. No concurrent schema creation or new recovery authority is
 qualified. Hosted CI and independent review remain required.
+
+## Explicit transaction snapshot isolation
+
+An inherited REPEATABLE READ snapshot established before a lock wait can
+hide journal rows committed before the journal lock is obtained. All owner-
+bound checkpoint transactions now explicitly begin at READ COMMITTED so
+post-lock reads see committed evidence, retaining existing lock ordering,
+rollback and synchronous publication semantics. The actual opening inspector
+regression connects with a REPEATABLE READ default, waits on an independent
+owner row lock (confirmed by pg_blocking_pids), and has that blocker commit
+an EMS parent history row before releasing the owner. Before correction the
+inspector returned success; after correction it refuses ExecutionHistory and
+no claim is created. This is fixture evidence, not a global proof of every
+snapshot schedule or new startup authority. Six atomic, five opening and six
+OMS checkpoint tests passed locally; strict all-target OMS/live Clippy and
+format/diff checks passed. Hosted CI and independent review remain required.

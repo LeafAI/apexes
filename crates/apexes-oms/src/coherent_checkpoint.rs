@@ -657,7 +657,7 @@ impl OrderStore {
         let next = verify_checkpoint(envelope, &previous.identity, cursor)?;
         validate_transition(Some(previous), &next)?;
         let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = async {
             sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
             sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
@@ -698,7 +698,7 @@ impl OrderStore {
     ) -> Result<()> {
         let member_json = validate_staging_batch(previous, members, batch_sha256)?;
         let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = stage_locked_batch(
             &mut tx,
             owner,
@@ -724,7 +724,10 @@ impl OrderStore {
         let json =
             validate_staging_batch(previous, members, batch_sha256).map_err(|_| E::NotAttempted)?;
         let (owner, connection) = self.checkpoint_connection().map_err(|_| E::NotAttempted)?;
-        let mut tx = connection.begin().await.map_err(|_| E::NotAttempted)?;
+        let mut tx = connection
+            .begin_with(CHECKPOINT_TRANSACTION)
+            .await
+            .map_err(|_| E::NotAttempted)?;
         match stage_locked_batch(
             &mut tx,
             owner,
@@ -784,7 +787,7 @@ impl OrderStore {
         if hash_bytes(owner.as_bytes()) != final_member.execution.owner_sha256 {
             return Err(CheckpointStoreError::Owner);
         }
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = async {
             sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
             sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
@@ -836,7 +839,7 @@ impl OrderStore {
         let next = verify_checkpoint(envelope, &previous.identity, cursor)?;
         validate_transition(Some(previous), &next)?;
         let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = async {
             sqlx::query("SET LOCAL lock_timeout = '250ms'").execute(&mut *tx).await?;
             sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
@@ -872,7 +875,7 @@ impl OrderStore {
         expected: &CoherentCheckpointReceipt,
     ) -> Result<()> {
         let (owner, connection) = self.checkpoint_connection()?;
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = async {
             sqlx::query("SET LOCAL lock_timeout = '250ms'")
                 .execute(&mut *tx)
@@ -903,7 +906,7 @@ impl OrderStore {
         if format!("{:x}", Sha256::digest(owner.as_bytes())) != owner_sha256 {
             return Err(CheckpointStoreError::Owner);
         }
-        let mut tx = connection.begin().await?;
+        let mut tx = connection.begin_with(CHECKPOINT_TRANSACTION).await?;
         let result = async {
             if !(0..=2048).contains(&expected.order_count)
                 || !(0..=8192).contains(&expected.fill_count) {
