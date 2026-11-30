@@ -22,6 +22,8 @@ pub enum StrategyRecoveryError {
     PublicationMismatch,
     #[error("resolved inventory owner does not match the independently selected recovery receipt")]
     InventoryOwnerMismatch,
+    #[error("live recovery policy does not match the independently selected receipt")]
+    LaunchPolicyMismatch,
     #[error("recovery receipt file I/O failed")]
     ReceiptIo,
     #[error(
@@ -51,6 +53,8 @@ pub struct RecoverySelection {
     initial_params: Vec<(String, Decimal)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_policy_sha256: Option<String>,
 }
 
 pub(super) fn digest_valid(s: &str) -> bool {
@@ -73,6 +77,7 @@ impl RecoverySelection {
             receipt,
             initial_params,
             source_sha256: None,
+            launch_policy_sha256: None,
         };
         selection.encode()?;
         Ok(selection)
@@ -93,18 +98,53 @@ impl RecoverySelection {
         Ok(selection)
     }
 
+    /// Version 3 adds an independent original live policy fingerprint.
+    pub fn new_launch_pinned(
+        inventory_owner_sha256: String,
+        receipt: CheckpointReceipt,
+        initial_params: HashMap<String, Decimal>,
+        source_sha256: String,
+        launch_policy_sha256: String,
+    ) -> Result<Self> {
+        let mut selection = Self::new_source_pinned(
+            inventory_owner_sha256,
+            receipt,
+            initial_params,
+            source_sha256,
+        )?;
+        selection.version = 3;
+        selection.launch_policy_sha256 = Some(launch_policy_sha256);
+        selection.encode()?;
+        Ok(selection)
+    }
+
+    pub fn verify_launch_policy(&self, expected: &str) -> Result<()> {
+        if self.launch_policy_sha256.as_deref() != Some(expected) {
+            return Err(StrategyRecoveryError::LaunchPolicyMismatch);
+        }
+        Ok(())
+    }
+
     pub fn source_sha256(&self) -> Option<&str> {
         self.source_sha256.as_deref()
     }
 
     pub(super) fn validate(&self) -> Result<()> {
         if !matches!(
-            (self.version, self.source_sha256.as_deref()),
-            (1, None) | (2, Some(_))
+            (
+                self.version,
+                self.source_sha256.as_deref(),
+                self.launch_policy_sha256.as_deref()
+            ),
+            (1, None, None) | (2, Some(_), None) | (3, Some(_), Some(_))
         ) || self
             .source_sha256
             .as_deref()
             .is_some_and(|digest| !digest_valid(digest))
+            || self
+                .launch_policy_sha256
+                .as_deref()
+                .is_some_and(|digest| !digest_valid(digest))
             || !digest_valid(&self.inventory_owner_sha256)
             || !digest_valid(&self.receipt.envelope_sha256)
             || !digest_valid(&self.receipt.identity.config_sha256)
@@ -211,6 +251,28 @@ impl PreparedSourcePinnedCapture {
             envelope,
             selection,
         })
+    }
+
+    /// Prepare the launch-pinned variant using the original qualified policy.
+    pub fn prepare_launch_pinned(
+        strategy: &dyn Strategy,
+        identity: apexes_strategy::checkpoint::StateIdentity,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        inventory_owner_sha256: String,
+        initial_params: HashMap<String, Decimal>,
+        launch_policy_sha256: String,
+    ) -> Result<Self> {
+        let mut prepared = Self::prepare(
+            strategy,
+            identity,
+            cursor,
+            inventory_owner_sha256,
+            initial_params,
+        )?;
+        prepared.selection.version = 3;
+        prepared.selection.launch_policy_sha256 = Some(launch_policy_sha256);
+        prepared.selection.encode()?;
+        Ok(prepared)
     }
 
     pub fn envelope(&self) -> &[u8] {
@@ -478,6 +540,47 @@ mod tests {
                 old.receipt.clone(),
                 old.initial_params(),
                 "D".repeat(64)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn launch_pinned_receipt_requires_both_digests() {
+        let old = selection();
+        let pinned = RecoverySelection::new_launch_pinned(
+            old.inventory_owner_sha256.clone(),
+            old.receipt.clone(),
+            old.initial_params(),
+            "d".repeat(64),
+            "e".repeat(64),
+        )
+        .unwrap();
+        let bytes = pinned.encode().unwrap();
+        let read: RecoverySelection = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read.encode().unwrap(), bytes);
+        assert!(read.verify_launch_policy(&"e".repeat(64)).is_ok());
+        assert!(matches!(
+            read.verify_launch_policy(&"a".repeat(64)),
+            Err(StrategyRecoveryError::LaunchPolicyMismatch)
+        ));
+        assert!(old.verify_launch_policy(&"e".repeat(64)).is_err());
+        let mut missing = pinned.clone();
+        missing.launch_policy_sha256 = None;
+        assert!(missing.encode().is_err());
+        let mut missing_source = pinned.clone();
+        missing_source.source_sha256 = None;
+        assert!(missing_source.encode().is_err());
+        let mut wrong_version = pinned.clone();
+        wrong_version.version = 2;
+        assert!(wrong_version.encode().is_err());
+        assert!(
+            RecoverySelection::new_launch_pinned(
+                old.inventory_owner_sha256,
+                old.receipt,
+                HashMap::new(),
+                "d".repeat(64),
+                "E".repeat(64)
             )
             .is_err()
         );

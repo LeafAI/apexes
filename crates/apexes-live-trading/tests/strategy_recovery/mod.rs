@@ -271,12 +271,13 @@ async fn retained_source_pinned_capture_round_trips_acknowledged_publication() {
         .is_err()
     );
     probe.config_digest = Some(identity().config_sha256);
-    let prepared = PreparedSourcePinnedCapture::prepare(
+    let prepared = PreparedSourcePinnedCapture::prepare_launch_pinned(
         &probe,
         identity(),
         cursor(),
         OWNER_SHA256.into(),
         HashMap::new(),
+        "e".repeat(64),
     )
     .unwrap();
     let directory =
@@ -320,6 +321,8 @@ async fn retained_source_pinned_capture_round_trips_acknowledged_publication() {
     let selection = RecoverySelection::read(&path).unwrap();
     assert_eq!(selection.receipt(), &ack);
     assert_eq!(selection.source_sha256(), Some("d".repeat(64).as_str()));
+    selection.verify_launch_policy(&"e".repeat(64)).unwrap();
+    assert!(selection.verify_launch_policy(&"a".repeat(64)).is_err());
     let reg = registry();
     let (manager, config, health) = fixture.manager(&reg).await;
     let mut active = Probe::new(999);

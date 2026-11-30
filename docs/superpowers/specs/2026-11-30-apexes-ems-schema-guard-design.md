@@ -412,3 +412,28 @@ exchange packet trace or remote account proof. All 12 engine binary and
 48 engine library tests passed; strict engine/live all-target Clippy and
 format/diff checks passed. Remaining launch/risk identity, independent
 review and external evidence stay open.
+
+## Independent live launch policy pin
+
+Version-3 recovery selections retain a source hash and independently
+selected live policy digest. `LaunchConfig::live_recovery_policy_sha256`
+uses the versioned domain `apexes.live-recovery-policy.v1`, network,
+required risk limits, auto-derisk, exact reconciliation duration, effective
+stale timeout (default 30 seconds), sorted margin tiers, market-condition
+configuration, risk-free return and live observation policy. It excludes
+credentials, URLs, ephemeral session identifiers and account state. The
+explicit engine verifies the digest before interpreter construction and
+again at live preflight before execution registration. Older generic
+receipts retain their encoding but are refused by explicit engine recovery.
+Use the independently qualified original policy at capture with
+`PreparedSourcePinnedCapture::prepare_launch_pinned`; do not bless an old
+receipt by deriving a replacement pin at recovery. The PostgreSQL retention
+fixture preserves and verifies the version-3 digest through publish/reopen.
+Tests qualify changes in required limits, auto-derisk, reconciliation
+interval and stale timeout, equivalent explicit default, and changed
+policy in actual live-mode refusal. Twelve engine binary, 48 engine
+library, four receipt and one retained-capture PostgreSQL test passed;
+strict engine/live Clippy and format/diff checks passed. Programmatic
+callers must independently verify the policy against their own actual
+configuration; this does not bind arbitrary programmatic registrations,
+endpoint/database identity, remote account state or risk-state replay.

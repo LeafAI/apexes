@@ -433,6 +433,7 @@ fn load_startup_strategy(
         return Err(EngineError::UnsupportedStrategyRecovery);
     };
     let selection = RecoverySelection::read(path)?;
+    selection.verify_launch_policy(&config.live_recovery_policy_sha256()?)?;
     let source_sha256 = selection
         .source_sha256()
         .ok_or(EngineError::StrategyRecoveryFingerprint)?;
@@ -880,6 +881,7 @@ fn resolve_live_inventory_owner<S: Strategy>(
         )
         .map_err(|reason| apexes_oms::OmsError::InvalidRow { reason })?;
     if let StrategyStartup::Restore { selection, .. } = startup {
+        selection.verify_launch_policy(&config.live_recovery_policy_sha256()?)?;
         selection.verify_inventory_owner(&owner)?;
     }
     Ok(owner)
@@ -1316,11 +1318,13 @@ mod tests {
                 &config.instruments,
             )
             .unwrap();
-        let selection = RecoverySelection::new_source_pinned(
+        let policy_sha256 = config.live_recovery_policy_sha256().unwrap();
+        let selection = RecoverySelection::new_launch_pinned(
             owner_sha256,
             receipt.clone(),
             params.clone(),
             source_sha256.clone(),
+            policy_sha256.clone(),
         )
         .unwrap();
         let dir =
@@ -1335,8 +1339,62 @@ mod tests {
             .unwrap();
         assert!(matches!(
             load_startup_strategy(&config, Some(&unpinned)),
-            Err(EngineError::StrategyRecoveryFingerprint)
+            Err(EngineError::StrategyRecovery(
+                apexes_live_trading::StrategyRecoveryError::LaunchPolicyMismatch
+            ))
         ));
+        let unbound_policy = dir.join("unbound-policy.json");
+        RecoverySelection::new_source_pinned(
+            "b".repeat(64),
+            receipt.clone(),
+            params.clone(),
+            source_sha256.clone(),
+        )
+        .unwrap()
+        .write_new(&unbound_policy)
+        .unwrap();
+        assert!(matches!(
+            load_startup_strategy(&config, Some(&unbound_policy)),
+            Err(EngineError::StrategyRecovery(
+                apexes_live_trading::StrategyRecoveryError::LaunchPolicyMismatch
+            ))
+        ));
+        let original_mode = config.mode.clone();
+        for case in 0..4 {
+            config.mode = original_mode.clone();
+            let SessionMode::Live {
+                risk_limits,
+                auto_derisk_live,
+                reconcile_interval,
+                stale_data_timeout_secs,
+                ..
+            } = &mut config.mode
+            else {
+                unreachable!()
+            };
+            match case {
+                0 => risk_limits.max_order_notional *= dec!(2),
+                1 => *auto_derisk_live = !*auto_derisk_live,
+                2 => *reconcile_interval = std::time::Duration::from_secs(5),
+                _ => *stale_data_timeout_secs = Some(120),
+            }
+            assert!(matches!(
+                load_startup_strategy(&config, Some(&path)),
+                Err(EngineError::StrategyRecovery(
+                    apexes_live_trading::StrategyRecoveryError::LaunchPolicyMismatch
+                ))
+            ));
+        }
+        config.mode = original_mode.clone();
+        if let SessionMode::Live {
+            stale_data_timeout_secs,
+            ..
+        } = &mut config.mode
+        {
+            *stale_data_timeout_secs = Some(30);
+        }
+        assert_eq!(config.live_recovery_policy_sha256().unwrap(), policy_sha256);
+        config.mode = original_mode;
         // A validly formed but unrelated digest must not authorize live startup.
         let mut wrong_identity = identity.clone();
         wrong_identity.config_sha256 = "a".repeat(64);
@@ -1344,11 +1402,12 @@ mod tests {
         let mut wrong_receipt = receipt.clone();
         wrong_receipt.identity = wrong_identity;
         let wrong_path = dir.join("wrong.json");
-        RecoverySelection::new_source_pinned(
+        RecoverySelection::new_launch_pinned(
             "b".repeat(64),
             wrong_receipt,
             params.clone(),
             source_sha256.clone(),
+            policy_sha256.clone(),
         )
         .unwrap()
         .write_new(&wrong_path)
@@ -1358,11 +1417,12 @@ mod tests {
             Err(EngineError::StrategyRecoveryFingerprint)
         ));
         let wrong_params_path = dir.join("wrong-params.json");
-        RecoverySelection::new_source_pinned(
+        RecoverySelection::new_launch_pinned(
             "b".repeat(64),
             receipt.clone(),
             HashMap::from([("hot".into(), dec!(8))]),
             source_sha256.clone(),
+            policy_sha256.clone(),
         )
         .unwrap()
         .write_new(&wrong_params_path)
@@ -1459,7 +1519,16 @@ mod tests {
         // Exercise the actual live entry, with injected test credentials and
         // an unusable database URL. Refusal must precede any live registration,
         // user stream request, DB access or readiness marker.
-        for missing in [false, true] {
+        for case in 0..3 {
+            let missing = case == 1;
+            let policy_changed = case == 2;
+            let mut live_config = config.clone();
+            if policy_changed {
+                let SessionMode::Live { risk_limits, .. } = &mut live_config.mode else {
+                    unreachable!()
+                };
+                risk_limits.max_order_notional *= dec!(2);
+            }
             let registry = Registry::new();
             let gate = Arc::new(apexes_oms::KillSwitch::managed());
             let ready = ReadyMarker::new("refused-recovery-test", 0);
@@ -1473,7 +1542,7 @@ mod tests {
                 auto_derisk_live,
                 reconcile_interval,
                 ..
-            } = config.mode.clone()
+            } = live_config.mode.clone()
             else {
                 unreachable!()
             };
@@ -1482,7 +1551,7 @@ mod tests {
                 .block_on(tokio::time::timeout(
                     std::time::Duration::from_secs(2),
                     run_live_mode(
-                        &config,
+                        &live_config,
                         &registry,
                         refused,
                         control,
@@ -1503,7 +1572,12 @@ mod tests {
                                 return Err(std::env::VarError::NotPresent);
                             }
                             if name.ends_with("_API_KEY") {
-                                Ok("wrong-fixture-key".into())
+                                Ok(if policy_changed {
+                                    "fixture-key"
+                                } else {
+                                    "wrong-fixture-key"
+                                }
+                                .into())
                             } else if name.ends_with("_API_SECRET") {
                                 Ok("fixture-secret".into())
                             } else {
@@ -1515,6 +1589,13 @@ mod tests {
                 .expect("preflight must refuse without network waits");
             if missing {
                 assert!(matches!(result, Err(EngineError::Credentials(_))));
+            } else if policy_changed {
+                assert!(matches!(
+                    result,
+                    Err(EngineError::StrategyRecovery(
+                        apexes_live_trading::StrategyRecoveryError::LaunchPolicyMismatch
+                    ))
+                ));
             } else {
                 assert!(matches!(
                     result,

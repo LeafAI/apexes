@@ -189,6 +189,8 @@ pub enum LaunchConfigError {
     EventLatency(String),
     #[error("live observation policy is only supported for live sessions")]
     LiveObservation,
+    #[error("cannot fingerprint a non-live or unencodable recovery policy")]
+    RecoveryPolicy,
     #[error("live sessions need at least one instrument")]
     NoInstruments,
     #[error(
@@ -202,6 +204,40 @@ pub enum LaunchConfigError {
 }
 
 impl LaunchConfig {
+    /// Stable fingerprint of the effective live risk and timing policy. This
+    /// excludes credentials, URLs, session IDs and account state; strategy
+    /// and inventory owner identity are verified independently.
+    pub fn live_recovery_policy_sha256(&self) -> Result<String, LaunchConfigError> {
+        use sha2::{Digest, Sha256};
+        self.validate()?;
+        let SessionMode::Live {
+            network,
+            risk_limits,
+            auto_derisk_live,
+            reconcile_interval,
+            stale_data_timeout_secs,
+            ..
+        } = &self.mode
+        else {
+            return Err(LaunchConfigError::RecoveryPolicy);
+        };
+        let margin_tiers: std::collections::BTreeMap<_, _> = self.margin_tiers.iter().collect();
+        let bytes = serde_json::to_vec(&(
+            "apexes.live-recovery-policy.v1",
+            network,
+            risk_limits,
+            auto_derisk_live,
+            reconcile_interval,
+            stale_data_timeout_secs.unwrap_or(30),
+            margin_tiers,
+            &self.market_condition_config,
+            self.risk_free_return,
+            &self.live_observation,
+        ))
+        .map_err(|_| LaunchConfigError::RecoveryPolicy)?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
     /// Checks the parts of a config that serde cannot: live risk limits are
     /// positive, and every live instrument is a Binance Spot instrument.
     /// Backtest and paper configs are not constrained here.
