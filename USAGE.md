@@ -148,3 +148,11 @@ cargo test -p apexes-engine --test public_runtime_observation --locked -- --igno
 ```
 
 The probe uses a unique PostgreSQL schema, mock execution gateway, zero-order checkpointable strategy, authenticated loopback market gateway and ConsumerUtc observation clock. It explicitly stops after three qualified populated one-second bars, independently reconstructs the receipt from strategy callbacks, verifies the durable checkpoint and timing-only export, and checks zero orders. The runtime is bounded to 35 seconds and 100,000 callbacks. A failed probe can leave its isolated schema or temporary files for inspection. No real account, private execution transport or production launch is qualified.
+
+To qualify timer-only bar closure against the actual public Spot trade transport:
+
+```sh
+cargo test -p apexes-market-data --test public_quiet_close --locked -- --ignored --nocapture --test-threads=1
+```
+
+The read-only trade-task probe subscribes to LTCUSDC, LINKUSDC and BCHUSDC, requiring three distinct populated one-second bars for which every preceding observed trade for that symbol is earlier than the close. Since the trade-driven path sends the triggering trade first, these closures require the timer path. It checks the two-second grace, causal timestamps and duplicate closes, and bounds the sample to 45 seconds/100,000 events with bounded task shutdown. Sparse activity or unavailable connectivity may cause a failed qualification; the sample does not prove upstream exchange completeness or clock traceability.
