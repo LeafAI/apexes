@@ -216,6 +216,55 @@ Prometheus scrapes `http://<engine>:9100/metrics` (send
 `deploy/grafana/apexes-engine.json` (Dashboards → Import; pick your Prometheus
 data source).
 
+### Opt-in local monitoring overlay
+
+Use the same Compose project as the engine. This overlay does not start the engine,
+gateway, or databases when explicitly starting just the two monitoring services.
+Prepare the following files **outside the repository**: a viewer-only engine bearer
+token (the exact token already configured for the engine, not its name or role),
+a strong unique Grafana admin password, and a new generated dashboard JSON.
+
+```sh
+# Set absolute paths to your existing private credential files.
+export APEXES_MONITORING_TOKEN_FILE=/absolute/path/metrics-viewer-token
+export APEXES_GRAFANA_PASSWORD_FILE=/absolute/path/grafana-admin-password
+export APEXES_MONITORING_DASHBOARD_FILE=/absolute/path/apexes-engine.json
+python3 scripts/prepare_monitoring_dashboard.py "$APEXES_MONITORING_DASHBOARD_FILE"
+
+# APEXES_NETWORK must match the separately configured engine.
+export APEXES_NETWORK=testnet
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml \
+  --profile monitoring up -d prometheus grafana
+```
+
+On native Linux, file-backed Compose secrets are bind mounts: permissions must
+allow the Prometheus image's non-root user (UID 65534) to read the viewer token
+and Grafana's user (UID 472) to read its initial admin password. Keep these files
+private (for example, a restricted directory and 0400 files owned by the respective
+container UIDs, or equivalent ACLs). Docker Desktop and rootless UID mappings
+may require different ownership; verify the actual container can read its file.
+The generated nonsecret dashboard must also be readable by Grafana. Never use
+operator or exchange credentials for scraping. Do not put tokens or passwords in
+the dashboard, environment values, Compose command line, or version control.
+Grafana's password file initializes a **new** database only; rotate existing
+Grafana credentials using its authenticated administration workflow.
+
+Open http://127.0.0.1:3000 (admin login, provisioned Apexes dashboard) and
+http://127.0.0.1:9090/targets (Prometheus). The ports bind to loopback only;
+use a trusted local host, as Prometheus has no UI authentication. Prometheus
+scrapes the same-project `engine:9100`; a missing engine, an invalid token or
+a disconnected engine yields a failing scrape rather than simulated data.
+Engine startup remains a separate explicit operation. Avoid exposing these ports
+to an untrusted network; remote access requires a separate secure deployment.
+
+Stop only monitoring with the same Compose files and profile, using
+`stop prometheus grafana`, not `down` (which can affect the rest of the project).
+Data is persisted in named volumes; retention is 15 days for Prometheus.
+Alert rules evaluate locally; this overlay does **not** deliver notifications
+to an external pager. Gateway metrics, alert routing and production degraded-service
+drills remain open. Run `bash scripts/check_monitoring.sh` for configuration,
+dashboard transformation and synthetic alert tests (no trading services are started).
+
 | Condition | Metric |
 |---|---|
 | Halted | `apexes_kill_switch_engaged == 1` |

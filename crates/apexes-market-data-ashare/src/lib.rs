@@ -14,5 +14,7 @@ pub mod eastmoney_provider;
 pub mod level2;
 
 pub use config::EastmoneyConfig;
-pub use eastmoney_provider::{EastmoneyMarketDataProvider, EastmoneyQuote};
+pub use eastmoney_provider::{
+    EastmoneyMarketDataProvider, EastmoneyObservedQuote, EastmoneyQuote, parse_observed_quote,
+};
 pub use level2::Level2MarketDataProvider;

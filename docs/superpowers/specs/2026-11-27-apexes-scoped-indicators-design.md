@@ -61,3 +61,26 @@ three external tests ignored. All-target Clippy with warnings
 denied for those five crates plus live-trading, formatting/diff
 checks passed. Workspace CI and independent review pending.
 No production orders, accounts or databases accessed.
+
+
+## Opt-in example migration (F04.01, issue #251)
+
+The shipped `deploy/strategy.example.scoped.drift` is a separate
+variant of the original example; its sole executable change is
+the named, callback-scoped SMA(20). Parameters, order sizing, Spot
+routing and decision rules remain unchanged. No launch default or
+legacy script changes. Indicator state is venue/symbol-scoped,
+but positions and working-order context still use symbol keys.
+Consequently the supported demonstration is distinct symbols within
+one Spot session, not identical symbols across venues or asset classes.
+
+The integration regression
+`cargo +1.99.0 test --locked -p apexes-strategy --test scoped_example_strategy`
+compares the real interpreter's intents with two independent legacy
+instances. It exercises asymmetric interleaving and warm-up, opposite
+directions, per-symbol positions, hot enable/notional changes and a
+fresh session. It compares all relevant intent fields and uses
+synthetic positions rather than making exchange orders.
+Pinned Rust formatting and diff checks passed locally; hosted CI
+must qualify the new regressions. No real-market profitability,
+production qualification or automatic restart/restore is implied.
