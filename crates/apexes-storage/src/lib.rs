@@ -5,6 +5,7 @@
 
 pub mod conversion;
 pub mod error;
+pub mod finalized_dex_store;
 pub mod raw_depth_store;
 pub mod reader;
 pub mod schema;
@@ -13,3 +14,5 @@ pub mod writer;
 pub use error::StorageError;
 pub use reader::{EventType, StorageReader, VolumeCurve};
 pub use writer::StorageWriter;
+
+pub use finalized_dex_store::{DexPublishOutcome, FinalizedDexBatchRecord, FinalizedDexStore};
