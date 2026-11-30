@@ -18,6 +18,14 @@ pub(super) const MAX_RECEIPT_FILE_BYTES: usize = 64 * 1024;
 pub enum StrategyRecoveryError {
     #[error("invalid recovery receipt file")]
     InvalidReceipt,
+    #[error("acknowledged publication does not match the prepared capture")]
+    PublicationMismatch,
+    #[error("resolved inventory owner does not match the independently selected recovery receipt")]
+    InventoryOwnerMismatch,
+    #[error("live recovery policy does not match the independently selected receipt")]
+    LaunchPolicyMismatch,
+    #[error("connected database identity is missing or does not match the selected receipt")]
+    DatabaseIdentityMismatch,
     #[error("recovery receipt file I/O failed")]
     ReceiptIo,
     #[error(
@@ -47,6 +55,10 @@ pub struct RecoverySelection {
     initial_params: Vec<(String, Decimal)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_policy_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connected_database_sha256: Option<String>,
 }
 
 pub(super) fn digest_valid(s: &str) -> bool {
@@ -69,6 +81,8 @@ impl RecoverySelection {
             receipt,
             initial_params,
             source_sha256: None,
+            launch_policy_sha256: None,
+            connected_database_sha256: None,
         };
         selection.encode()?;
         Ok(selection)
@@ -89,18 +103,92 @@ impl RecoverySelection {
         Ok(selection)
     }
 
+    /// Version 3 adds an independent original live policy fingerprint.
+    pub fn new_launch_pinned(
+        inventory_owner_sha256: String,
+        receipt: CheckpointReceipt,
+        initial_params: HashMap<String, Decimal>,
+        source_sha256: String,
+        launch_policy_sha256: String,
+    ) -> Result<Self> {
+        let mut selection = Self::new_source_pinned(
+            inventory_owner_sha256,
+            receipt,
+            initial_params,
+            source_sha256,
+        )?;
+        selection.version = 3;
+        selection.launch_policy_sha256 = Some(launch_policy_sha256);
+        selection.encode()?;
+        Ok(selection)
+    }
+
+    /// Version 4 retains the original independently qualified connected database.
+    pub fn new_database_pinned(
+        inventory_owner_sha256: String,
+        receipt: CheckpointReceipt,
+        initial_params: HashMap<String, Decimal>,
+        source_sha256: String,
+        launch_policy_sha256: String,
+        database: &apexes_oms::ConnectedDatabaseIdentity,
+    ) -> Result<Self> {
+        let mut selection = Self::new_launch_pinned(
+            inventory_owner_sha256,
+            receipt,
+            initial_params,
+            source_sha256,
+            launch_policy_sha256,
+        )?;
+        selection.version = 4;
+        selection.connected_database_sha256 = Some(database.sha256().into());
+        selection.encode()?;
+        Ok(selection)
+    }
+
+    pub fn connected_database_identity(&self) -> Result<apexes_oms::ConnectedDatabaseIdentity> {
+        self.connected_database_sha256
+            .as_ref()
+            .and_then(|digest| {
+                apexes_oms::ConnectedDatabaseIdentity::from_sha256(digest.clone()).ok()
+            })
+            .ok_or(StrategyRecoveryError::DatabaseIdentityMismatch)
+    }
+
+    pub fn verify_launch_policy(&self, expected: &str) -> Result<()> {
+        if self.launch_policy_sha256.as_deref() != Some(expected) {
+            return Err(StrategyRecoveryError::LaunchPolicyMismatch);
+        }
+        Ok(())
+    }
+
     pub fn source_sha256(&self) -> Option<&str> {
         self.source_sha256.as_deref()
     }
 
     pub(super) fn validate(&self) -> Result<()> {
         if !matches!(
-            (self.version, self.source_sha256.as_deref()),
-            (1, None) | (2, Some(_))
+            (
+                self.version,
+                self.source_sha256.as_deref(),
+                self.launch_policy_sha256.as_deref(),
+                self.connected_database_sha256.as_deref()
+            ),
+            (1, None, None, None)
+                | (2, Some(_), None, None)
+                | (3, Some(_), Some(_), None)
+                | (4, Some(_), Some(_), Some(_))
         ) || self
             .source_sha256
             .as_deref()
             .is_some_and(|digest| !digest_valid(digest))
+            || self
+                .launch_policy_sha256
+                .as_deref()
+                .is_some_and(|digest| !digest_valid(digest))
+            || self
+                .connected_database_sha256
+                .as_deref()
+                .is_some_and(|digest| !digest_valid(digest))
             || !digest_valid(&self.inventory_owner_sha256)
             || !digest_valid(&self.receipt.envelope_sha256)
             || !digest_valid(&self.receipt.identity.config_sha256)
@@ -151,12 +239,128 @@ impl RecoverySelection {
         self.initial_params.iter().cloned().collect()
     }
 
+    /// Verify the actual resolved inventory owner before external startup
+    /// effects. The bound store independently checks the same fingerprint.
+    /// This compares credential/network/scope identity, not remote account
+    /// ownership or exchange reconciliation evidence.
+    pub fn verify_inventory_owner(&self, owner: &str) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        if format!("{:x}", Sha256::digest(owner.as_bytes())) != self.inventory_owner_sha256 {
+            return Err(StrategyRecoveryError::InventoryOwnerMismatch);
+        }
+        Ok(())
+    }
+
     pub(super) fn owner_fingerprint(&self) -> &str {
         &self.inventory_owner_sha256
     }
 
     pub fn receipt(&self) -> &CheckpointReceipt {
         &self.receipt
+    }
+}
+
+/// Prepared source-pinned capture, not publication or startup authority.
+/// The caller independently qualifies the strategy, observation boundary,
+/// inventory owner and original constructor overrides. In particular, the
+/// overrides are not inferred from runtime hot parameters.
+pub struct PreparedSourcePinnedCapture {
+    envelope: Vec<u8>,
+    selection: RecoverySelection,
+}
+
+impl PreparedSourcePinnedCapture {
+    pub fn prepare(
+        strategy: &dyn Strategy,
+        identity: apexes_strategy::checkpoint::StateIdentity,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        inventory_owner_sha256: String,
+        initial_params: HashMap<String, Decimal>,
+    ) -> Result<Self> {
+        let source_sha256 = strategy
+            .checkpoint_source_sha256()
+            .ok_or(CheckpointError::Identity)?;
+        if strategy.checkpoint_config_sha256() != Some(identity.config_sha256.as_str()) {
+            return Err(CheckpointError::Identity.into());
+        }
+        let envelope = apexes_strategy::checkpoint::capture(strategy, identity.clone(), cursor)?;
+        let receipt = apexes_strategy::checkpoint::verify_checkpoint(&envelope, &identity, cursor)?;
+        let selection = RecoverySelection::new_source_pinned(
+            inventory_owner_sha256,
+            receipt,
+            initial_params,
+            source_sha256.into(),
+        )?;
+        Ok(Self {
+            envelope,
+            selection,
+        })
+    }
+
+    /// Prepare the launch-pinned variant using the original qualified policy.
+    pub fn prepare_launch_pinned(
+        strategy: &dyn Strategy,
+        identity: apexes_strategy::checkpoint::StateIdentity,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        inventory_owner_sha256: String,
+        initial_params: HashMap<String, Decimal>,
+        launch_policy_sha256: String,
+    ) -> Result<Self> {
+        let mut prepared = Self::prepare(
+            strategy,
+            identity,
+            cursor,
+            inventory_owner_sha256,
+            initial_params,
+        )?;
+        prepared.selection.version = 3;
+        prepared.selection.launch_policy_sha256 = Some(launch_policy_sha256);
+        prepared.selection.encode()?;
+        Ok(prepared)
+    }
+
+    /// Prepare the database-pinned variant using independently retained original evidence.
+    pub fn prepare_database_pinned(
+        strategy: &dyn Strategy,
+        identity: apexes_strategy::checkpoint::StateIdentity,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        inventory_owner_sha256: String,
+        initial_params: HashMap<String, Decimal>,
+        launch_policy_sha256: String,
+        database: &apexes_oms::ConnectedDatabaseIdentity,
+    ) -> Result<Self> {
+        let mut prepared = Self::prepare_launch_pinned(
+            strategy,
+            identity,
+            cursor,
+            inventory_owner_sha256,
+            initial_params,
+            launch_policy_sha256,
+        )?;
+        prepared.selection.version = 4;
+        prepared.selection.connected_database_sha256 = Some(database.sha256().into());
+        prepared.selection.encode()?;
+        Ok(prepared)
+    }
+
+    pub fn envelope(&self) -> &[u8] {
+        &self.envelope
+    }
+
+    /// Expected exact receipt for publication; this is not acknowledgement.
+    pub fn expected_receipt(&self) -> &CheckpointReceipt {
+        self.selection.receipt()
+    }
+
+    /// Retain only after the publisher has actually acknowledged this exact
+    /// capture. Receipt equality cannot itself prove a database commit. A file
+    /// failure is not rollback of publication; do not blindly republish or
+    /// manufacture a new selection. Never overwrite independent evidence.
+    pub fn retain_acknowledged(&self, acknowledged: &CheckpointReceipt, path: &Path) -> Result<()> {
+        if acknowledged != self.expected_receipt() {
+            return Err(StrategyRecoveryError::PublicationMismatch);
+        }
+        self.selection.write_new(path)
     }
 }
 
@@ -210,6 +414,22 @@ pub(super) fn read_bounded_receipt_file(path: &Path, limit: usize) -> Result<Vec
     Ok(bytes)
 }
 
+/// Explicit caller-supplied evidence of the actual launch policy. Register
+/// only a digest independently computed from the configuration that will
+/// run, never copy it from the selected receipt. This is not an attestation
+/// of arbitrary registered risk checkers or remote endpoints.
+#[derive(Clone)]
+pub struct IndependentLaunchPolicy(String);
+
+impl IndependentLaunchPolicy {
+    pub fn new(sha256: String) -> Result<Self> {
+        if !digest_valid(&sha256) {
+            return Err(StrategyRecoveryError::LaunchPolicyMismatch);
+        }
+        Ok(Self(sha256))
+    }
+}
+
 /// A caller constructs the candidate independently using the original
 /// qualified scoped strategy configuration, before starting the runner.
 /// No mutable state or external side effects may be shared with the active
@@ -224,12 +444,24 @@ pub enum StrategyStartup<S> {
 }
 
 impl<S: Strategy> StrategyStartup<S> {
+    pub(crate) fn expected_database(
+        &self,
+    ) -> Result<Option<apexes_oms::ConnectedDatabaseIdentity>> {
+        match self {
+            Self::Restore { selection, .. } if selection.connected_database_sha256.is_some() => {
+                selection.connected_database_identity().map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) async fn prepare(
         self,
         manager: &mut OrderManager,
         config: &crate::LiveTradingConfig,
+        registry: &apexes_core::registry::Registry,
     ) -> Result<(S, Option<DateTime<Utc>>)> {
-        let result = self.prepare_inner(manager, config).await;
+        let result = self.prepare_inner(manager, config, registry).await;
         if result.is_err() {
             manager.report_health_fault("live strategy checkpoint restoration refused");
             if let Some(gate) = &config.kill_switch {
@@ -243,6 +475,7 @@ impl<S: Strategy> StrategyStartup<S> {
         self,
         manager: &mut OrderManager,
         config: &crate::LiveTradingConfig,
+        registry: &apexes_core::registry::Registry,
     ) -> Result<(S, Option<DateTime<Utc>>)> {
         match self {
             Self::Legacy(strategy) => {
@@ -265,6 +498,20 @@ impl<S: Strategy> StrategyStartup<S> {
                     return Err(StrategyRecoveryError::StartupScope);
                 }
                 selection.validate()?;
+                if selection.launch_policy_sha256.is_some() {
+                    let evidence = registry
+                        .try_one::<IndependentLaunchPolicy>()
+                        .map_err(|_| StrategyRecoveryError::LaunchPolicyMismatch)?
+                        .ok_or(StrategyRecoveryError::LaunchPolicyMismatch)?;
+                    selection.verify_launch_policy(&evidence.0)?;
+                }
+                if selection.connected_database_sha256.is_some() {
+                    let expected = selection.connected_database_identity()?;
+                    manager
+                        .verify_connected_database(&expected)
+                        .await
+                        .map_err(|_| StrategyRecoveryError::DatabaseIdentityMismatch)?;
+                }
                 let receipt = selection.receipt();
                 if selection.source_sha256().is_some_and(|expected| {
                     active.checkpoint_source_sha256() != Some(expected)
@@ -407,6 +654,76 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn launch_pinned_receipt_requires_both_digests() {
+        let old = selection();
+        let pinned = RecoverySelection::new_launch_pinned(
+            old.inventory_owner_sha256.clone(),
+            old.receipt.clone(),
+            old.initial_params(),
+            "d".repeat(64),
+            "e".repeat(64),
+        )
+        .unwrap();
+        let bytes = pinned.encode().unwrap();
+        let read: RecoverySelection = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read.encode().unwrap(), bytes);
+        assert!(read.verify_launch_policy(&"e".repeat(64)).is_ok());
+        assert!(matches!(
+            read.verify_launch_policy(&"a".repeat(64)),
+            Err(StrategyRecoveryError::LaunchPolicyMismatch)
+        ));
+        assert!(old.verify_launch_policy(&"e".repeat(64)).is_err());
+        let mut missing = pinned.clone();
+        missing.launch_policy_sha256 = None;
+        assert!(missing.encode().is_err());
+        let mut missing_source = pinned.clone();
+        missing_source.source_sha256 = None;
+        assert!(missing_source.encode().is_err());
+        let mut wrong_version = pinned.clone();
+        wrong_version.version = 2;
+        assert!(wrong_version.encode().is_err());
+        assert!(
+            RecoverySelection::new_launch_pinned(
+                old.inventory_owner_sha256,
+                old.receipt,
+                HashMap::new(),
+                "d".repeat(64),
+                "E".repeat(64)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn database_pinned_receipt_requires_all_three_digests() {
+        let old = selection();
+        let database = apexes_oms::ConnectedDatabaseIdentity::from_sha256("c".repeat(64)).unwrap();
+        let pinned = RecoverySelection::new_database_pinned(
+            old.inventory_owner_sha256.clone(),
+            old.receipt.clone(),
+            old.initial_params(),
+            "d".repeat(64),
+            "e".repeat(64),
+            &database,
+        )
+        .unwrap();
+        let bytes = pinned.encode().unwrap();
+        let read: RecoverySelection = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read.encode().unwrap(), bytes);
+        assert_eq!(read.connected_database_identity().unwrap(), database);
+        assert!(old.connected_database_identity().is_err());
+        let mut missing = pinned.clone();
+        missing.connected_database_sha256 = None;
+        assert!(missing.encode().is_err());
+        let mut malformed = pinned.clone();
+        malformed.connected_database_sha256 = Some("C".repeat(64));
+        assert!(malformed.encode().is_err());
+        let mut wrong_version = pinned;
+        wrong_version.version = 3;
+        assert!(wrong_version.encode().is_err());
     }
 
     #[test]

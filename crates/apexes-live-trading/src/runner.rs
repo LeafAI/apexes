@@ -647,13 +647,18 @@ async fn run_live_trading_inner<S: Strategy>(
             reason: format!("registry lookup for VolumeCurveProvider failed: {error}"),
         })?;
 
-    let (strategy, restored_through) =
+    let expected_database =
         startup
-            .prepare(&mut order_manager, &config)
-            .await
+            .expected_database()
             .map_err(|error| ApexesError::InvalidBacktestConfig {
                 reason: format!("strategy checkpoint startup: {error}"),
             })?;
+    let (strategy, restored_through) = startup
+        .prepare(&mut order_manager, &config, registry)
+        .await
+        .map_err(|error| ApexesError::InvalidBacktestConfig {
+            reason: format!("strategy checkpoint startup: {error}"),
+        })?;
 
     // `tokio::sync::Mutex` (matching `OrderManagerChildOrderSink`'s
     // expected type): every critical section the executor/sink runs
@@ -668,13 +673,14 @@ async fn run_live_trading_inner<S: Strategy>(
         gate: config.kill_switch.as_deref(),
         acknowledged: false,
     };
-    let ems: Arc<dyn Ems> = PostgresEms::new_with_kill_switch(
+    let ems: Arc<dyn Ems> = PostgresEms::new_with_database_identity(
         &config.ems_postgres_url,
         child_order_sink,
         venue_scorer,
         HashMap::new(),
         volume_curve_provider,
         config.kill_switch.clone(),
+        expected_database,
     )
     .await
     .map_err(|error| ApexesError::InvalidBacktestConfig {

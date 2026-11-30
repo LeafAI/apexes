@@ -100,6 +100,16 @@ fn receipt(
     let through = records.last().unwrap().cursor;
     let bytes = checkpoint::capture(&strategy, identity.clone(), through).unwrap();
     let selected = checkpoint::verify_checkpoint(&bytes, &identity, through).unwrap();
+    let prepared = apexes_live_trading::PreparedSourcePinnedCapture::prepare(
+        &strategy,
+        identity,
+        through,
+        "b".repeat(64),
+        params.clone(),
+    )
+    .unwrap();
+    assert_eq!(prepared.envelope(), bytes);
+    assert_eq!(prepared.expected_receipt(), &selected);
     let opening = opening(&selected, records, instruments, "b");
     (
         RecoverySelection::new_source_pinned(

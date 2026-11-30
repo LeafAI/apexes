@@ -81,6 +81,57 @@ impl ChildOrderSink for RecordingSink {
     }
 }
 
+#[tokio::test]
+#[ignore]
+async fn qualified_ems_refuses_other_connected_schema_before_migration() {
+    let original = TestSchema::new().await;
+    let other = TestSchema::new().await;
+    let expected = apexes_oms::OrderStore::inspect_connected_database(&original.url)
+        .await
+        .unwrap();
+    let sink = Arc::new(RecordingSink::new());
+    let gate = Arc::new(apexes_oms::KillSwitch::managed());
+    let pool = sqlx::PgPool::connect(&other.url).await.unwrap();
+    let absent = || async {
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('parent_orders') IS NULL AND to_regclass('parent_order_children') IS NULL").fetch_one(&pool).await.unwrap()
+    };
+    assert!(absent().await);
+    let result = PostgresEms::new_with_database_identity(
+        &other.url,
+        sink.clone(),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+        Some(gate.clone()),
+        Some(expected.clone()),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(EmsError::ConnectionFailed { reason }) if reason.contains("connected database identity"))
+    );
+    assert!(absent().await);
+    assert!(gate.is_engaged());
+    assert!(sink.submitted.lock().await.is_empty());
+    let matching_gate = Arc::new(apexes_oms::KillSwitch::managed());
+    let ems = PostgresEms::new_with_database_identity(
+        &original.url,
+        sink.clone(),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+        Some(matching_gate.clone()),
+        Some(expected),
+    )
+    .await
+    .unwrap();
+    assert!(!matching_gate.is_engaged());
+    assert!(sink.submitted.lock().await.is_empty());
+    drop(ems);
+    drop(pool);
+    other.cleanup().await;
+    original.cleanup().await;
+}
+
 fn twap_request() -> AlgoOrderRequest {
     AlgoOrderRequest {
         symbol: "BTCUSDT".to_string(),

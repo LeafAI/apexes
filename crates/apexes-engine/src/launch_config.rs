@@ -189,6 +189,10 @@ pub enum LaunchConfigError {
     EventLatency(String),
     #[error("live observation policy is only supported for live sessions")]
     LiveObservation,
+    #[error("cannot fingerprint a non-live or unencodable recovery policy")]
+    RecoveryPolicy,
+    #[error("unsupported or ambiguous live recovery endpoint configuration")]
+    RecoveryEndpoint,
     #[error("live sessions need at least one instrument")]
     NoInstruments,
     #[error(
@@ -201,7 +205,117 @@ pub enum LaunchConfigError {
     },
 }
 
+// A bounded configured-route identity, not physical server attestation.
+// Reject query overrides rather than inadvertently fingerprinting a different
+// destination from the one the PostgreSQL driver will actually use.
+fn recovery_database_route(raw: &str) -> Result<impl Serialize, LaunchConfigError> {
+    let invalid = || LaunchConfigError::RecoveryEndpoint;
+    let parsed = url::Url::parse(raw).map_err(|_| invalid())?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty() && !h.contains('%'))
+        .ok_or_else(invalid)?;
+    let user = parsed.username();
+    let database = parsed.path().strip_prefix('/').ok_or_else(invalid)?;
+    let identifier = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+    };
+    if !matches!(parsed.scheme(), "postgres" | "postgresql")
+        || !identifier(user)
+        || !identifier(database)
+        || parsed.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    let mut options = std::collections::BTreeMap::new();
+    for (key, value) in parsed.query_pairs() {
+        let allowed = match key.as_ref() {
+            "sslmode" => matches!(
+                value.as_ref(),
+                "disable" | "allow" | "prefer" | "require" | "verify-ca" | "verify-full"
+            ),
+            "options[search_path]" => !value.is_empty() && value.split(',').all(identifier),
+            _ => false,
+        };
+        if !allowed
+            || options
+                .insert(key.into_owned(), value.into_owned())
+                .is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    Ok((
+        host.to_owned(),
+        parsed.port().unwrap_or(5432),
+        user.to_owned(),
+        database.to_owned(),
+        options,
+    ))
+}
+
+fn recovery_gateway_route(raw: &str) -> Result<impl Serialize, LaunchConfigError> {
+    let invalid = || LaunchConfigError::RecoveryEndpoint;
+    let parsed = url::Url::parse(raw).map_err(|_| invalid())?;
+    if !matches!(parsed.scheme(), "ws" | "wss")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.path() != "/market"
+    {
+        return Err(invalid());
+    }
+    let host = parsed.host_str().ok_or_else(invalid)?;
+    Ok((
+        parsed.scheme().to_owned(),
+        host.to_owned(),
+        parsed.port_or_known_default().ok_or_else(invalid)?,
+        parsed.path().to_owned(),
+    ))
+}
+
 impl LaunchConfig {
+    /// Fingerprint of the effective risk/timing policy and bounded configured
+    /// routes. Excludes database authentication secrets, session IDs and
+    /// account state. Does not attest DNS, server identity or environment defaults.
+    pub fn live_recovery_policy_sha256(&self) -> Result<String, LaunchConfigError> {
+        use sha2::{Digest, Sha256};
+        self.validate()?;
+        let SessionMode::Live {
+            network,
+            risk_limits,
+            auto_derisk_live,
+            reconcile_interval,
+            stale_data_timeout_secs,
+            ems_postgres_url,
+            ..
+        } = &self.mode
+        else {
+            return Err(LaunchConfigError::RecoveryPolicy);
+        };
+        let margin_tiers: std::collections::BTreeMap<_, _> = self.margin_tiers.iter().collect();
+        let bytes = serde_json::to_vec(&(
+            "apexes.live-recovery-policy.v2",
+            network,
+            risk_limits,
+            auto_derisk_live,
+            reconcile_interval,
+            stale_data_timeout_secs.unwrap_or(30),
+            margin_tiers,
+            &self.market_condition_config,
+            self.risk_free_return,
+            &self.live_observation,
+            recovery_database_route(ems_postgres_url)?,
+            recovery_gateway_route(&self.gateway_url)?,
+        ))
+        .map_err(|_| LaunchConfigError::RecoveryPolicy)?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
     /// Checks the parts of a config that serde cannot: live risk limits are
     /// positive, and every live instrument is a Binance Spot instrument.
     /// Backtest and paper configs are not constrained here.
