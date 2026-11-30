@@ -3,6 +3,7 @@
 //! anchor and advances it only after durable consumption.
 
 use crate::FinalizedTradeJournal;
+use crate::reconnect::{JournalPollingConfig, PollError, run_journal};
 use crate::{
     EthRpcProvider, V2_SWAP_EVENT_TOPIC0, V3BaseToken, dex_provider::SWAP_EVENT_TOPIC0,
     normalize_v2_swap, normalize_v3_swap,
@@ -111,6 +112,15 @@ impl V2TradePoller {
             .await
     }
 
+    /// Run a bounded journal polling session with transport recovery.
+    pub async fn run_journal(
+        &self,
+        journal: &mut FinalizedTradeJournal,
+        config: JournalPollingConfig,
+    ) -> Result<(), String> {
+        self.0.run_journal(journal, config).await
+    }
+
     /// Same bounded, all-or-nothing contract as V3 polling.
     pub async fn poll(
         &self,
@@ -205,6 +215,17 @@ impl V3TradePoller {
         .await
     }
 
+    /// Run a caller-owned polling session. Only transient RPC transport
+    /// failures are retried; invalid data and journal errors stop the session.
+    pub async fn run_journal(
+        &self,
+        journal: &mut FinalizedTradeJournal,
+        config: JournalPollingConfig,
+    ) -> Result<(), String> {
+        journal.check_source(self.protocol, &self.config)?;
+        run_journal(self, journal, config).await
+    }
+
     /// Deliver at most 16 batches of at most eight finalized blocks each.
     /// The sink must acknowledge durable, idempotent acceptance of the
     /// entire batch before the caller-owned anchor can advance. An error
@@ -250,7 +271,7 @@ impl V3TradePoller {
         to: &str,
         selector: &str,
         block: &ChainBlockHeader,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, PollError> {
         self.rpc
             .bounded_rpc(
                 "eth_call",
@@ -262,7 +283,7 @@ impl V3TradePoller {
             .await
     }
 
-    async fn verify_metadata(&self, block: &ChainBlockHeader) -> Result<(), String> {
+    async fn verify_metadata(&self, block: &ChainBlockHeader) -> Result<(), PollError> {
         let (token0, token1) = match self.config.base_token {
             V3BaseToken::Token0 => (&self.config.base, &self.config.quote),
             V3BaseToken::Token1 => (&self.config.quote, &self.config.base),
@@ -298,9 +319,19 @@ impl V3TradePoller {
         anchor: &ChainBlockHeader,
         max_blocks: u64,
     ) -> Result<FinalizedV3TradeBatch, String> {
+        self.poll_inner(anchor, max_blocks)
+            .await
+            .map_err(PollError::message)
+    }
+
+    pub(crate) async fn poll_inner(
+        &self,
+        anchor: &ChainBlockHeader,
+        max_blocks: u64,
+    ) -> Result<FinalizedV3TradeBatch, PollError> {
         let batch = self
             .rpc
-            .fetch_finalized_log_batch(
+            .fetch_finalized_log_batch_inner(
                 anchor,
                 &self.config.pool_address,
                 match self.protocol {

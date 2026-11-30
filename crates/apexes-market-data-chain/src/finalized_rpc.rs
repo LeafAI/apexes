@@ -2,6 +2,7 @@
 //! This is a finite read operation, not a completeness proof or a poller.
 
 use super::{EthLog, EthRpcProvider};
+use crate::reconnect::PollError;
 use apexes_core::ChainBlockHeader;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -136,7 +137,11 @@ fn parse_logs(
 }
 
 impl EthRpcProvider {
-    pub(crate) async fn bounded_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+    pub(crate) async fn bounded_rpc(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, PollError> {
         let mut response = self
             .http_client
             .post(&self.config.http_url)
@@ -144,12 +149,28 @@ impl EthRpcProvider {
             .timeout(Duration::from_secs(10))
             .send()
             .await
-            .map_err(|_| format!("{method}: request failed"))?;
+            .map_err(|error| {
+                let message = format!("{method}: request failed");
+                if error.is_connect() || error.is_timeout() || error.is_request() {
+                    PollError::Transient(message)
+                } else {
+                    PollError::Fatal(message)
+                }
+            })?;
         if !response.status().is_success() {
-            return Err(format!("{method}: HTTP {}", response.status()));
+            let status = response.status();
+            let message = format!("{method}: HTTP {status}");
+            return Err(match status.as_u16() {
+                408 | 429 | 500 | 502 | 503 | 504 => PollError::Transient(message),
+                _ => PollError::Fatal(message),
+            });
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| "RPC body failed")? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| PollError::Transient("RPC body failed".into()))?
+        {
             if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
                 return Err("RPC response exceeds byte bound".into());
             }
@@ -157,7 +178,7 @@ impl EthRpcProvider {
         }
         let value: Value = serde_json::from_slice(&body).map_err(|_| "invalid RPC JSON")?;
         if value["jsonrpc"] != "2.0" || value["id"] != 1 || value.get("error").is_some() {
-            return Err(format!("{method}: invalid or error RPC envelope"));
+            return Err(format!("{method}: invalid or error RPC envelope").into());
         }
         value
             .get("result")
@@ -165,11 +186,12 @@ impl EthRpcProvider {
             .ok_or_else(|| "missing RPC result".into())
     }
 
-    async fn bounded_header(&self, tag: &str) -> Result<ChainBlockHeader, String> {
+    async fn bounded_header(&self, tag: &str) -> Result<ChainBlockHeader, PollError> {
         parse_header(
             self.bounded_rpc("eth_getBlockByNumber", json!([tag, false]))
                 .await?,
         )
+        .map_err(Into::into)
     }
 
     /// Read the next 1..=8 finalized Ethereum mainnet blocks after a
@@ -182,6 +204,18 @@ impl EthRpcProvider {
         topic0: &str,
         max_blocks: u64,
     ) -> Result<FinalizedLogBatch, String> {
+        self.fetch_finalized_log_batch_inner(anchor, address, topic0, max_blocks)
+            .await
+            .map_err(PollError::message)
+    }
+
+    pub(crate) async fn fetch_finalized_log_batch_inner(
+        &self,
+        anchor: &ChainBlockHeader,
+        address: &str,
+        topic0: &str,
+        max_blocks: u64,
+    ) -> Result<FinalizedLogBatch, PollError> {
         if !(1..=MAX_BLOCKS).contains(&max_blocks)
             || !fixed_hex(address, 20)
             || !fixed_hex(topic0, 32)
