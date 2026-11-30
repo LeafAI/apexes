@@ -138,3 +138,20 @@ legacy startup regression and both migration transport regression functions
 passed (11 distinct test functions), strict OMS/EMS/live all-target Clippy,
 format and diff checks passed. Remaining cancellation windows outside EMS
 construction and independent review are not qualified by this change.
+
+## Remaining pre-readiness cancellation windows
+
+The real runner could be dropped while awaiting the durable claim without
+latching managed health. The observed PostgreSQL head-wait regression
+reproduced this gap. A pre-readiness drop guard now covers strategy
+preparation through subscription and the event loop, faulting initializing
+or reconciling manager/config gates if execution fails or is abandoned.
+The narrow EMS construction guard remains; successful runner completion
+and already-running sessions are not reclassified as startup failures.
+Three observed cancellation schedules cover the claim head-row wait,
+a pending provider subscription, and a subscribed stream that supplies
+no usable market event. All refuse readiness and callbacks, preserve the
+original head, and retain zero claims before admission or one claim after
+admission. Twelve focused integration tests, strict OMS/EMS/live all-target
+Clippy, formatting and diff checks passed. Claim COMMIT transport faults,
+subscription refusal, independent review and external evidence remain open.
