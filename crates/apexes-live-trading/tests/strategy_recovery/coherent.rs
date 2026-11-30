@@ -14617,6 +14617,116 @@ async fn ordinary_terminal_and_periodic_prefix_refuse_ems_history_committed_duri
     }
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_multi_instrument_readiness_and_early_stop() {
+    for complete in [false, true] {
+        let fixture = Fixture::new().await;
+        let mut store = fixture.store().await;
+        let mut state_identity = identity();
+        state_identity.scope = "live:strategy-restore-owner:BNBUSDT,BTCUSDT".into();
+        let envelope = capture(&Probe::new(42), state_identity.clone(), cursor()).unwrap();
+        let receipt = store
+            .publish_strategy_checkpoint(None, &state_identity, cursor(), &envelope)
+            .await
+            .unwrap();
+        let selection =
+            RecoverySelection::new(OWNER_SHA256.into(), receipt, HashMap::new()).unwrap();
+        drop(store);
+        let (market_tx, market_rx) = futures::channel::mpsc::unbounded();
+        let reg = registry_with(
+            Arc::new(MockExecutionGateway::new()),
+            Arc::new(ProgressionFeed(std::sync::Mutex::new(Some(market_rx)))),
+        );
+        let (manager, config, health) = fixture
+            .manager_with_instruments(&reg, multi_asset_instruments())
+            .await;
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        let (stop, receiver) = oneshot::channel();
+        let mut run = Box::pin(run_live_trading_with_startup(
+            config,
+            &reg,
+            restore_startup(selection.clone(), probe),
+            manager,
+            futures::stream::empty(),
+            receiver,
+        ));
+        let driver = async {
+            let mut btc = sample_events().pop().unwrap();
+            if let MarketEvent::Trade(t) = &mut btc {
+                t.timestamp = Utc::now();
+            }
+            let mut stale_bnb = btc.clone();
+            if let MarketEvent::Trade(t) = &mut stale_bnb {
+                t.symbol = "BNBUSDT".into();
+                t.timestamp = cursor().observed_at;
+            }
+            market_tx.unbounded_send(stale_bnb).unwrap();
+            market_tx.unbounded_send(btc.clone()).unwrap();
+            while observed.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(health.phase(), Some(apexes_oms::SessionPhase::Reconciling));
+            assert!(health.blocks_submissions());
+            let mut bnb = btc;
+            if let MarketEvent::Trade(t) = &mut bnb {
+                t.symbol = "BNBUSDT".into();
+                t.timestamp = Utc::now();
+            }
+            if complete {
+                market_tx.unbounded_send(bnb).unwrap();
+                while observed.lock().unwrap().len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(health.phase(), Some(apexes_oms::SessionPhase::Running));
+                assert!(!health.blocks_submissions());
+            }
+            stop.send(()).unwrap();
+            market_tx
+        };
+        let feed = tokio::time::timeout(Duration::from_secs(10), async { tokio::select! { _ = &mut run => panic!("runner exited before controlled stop"), feed = driver => feed } }).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        drop(feed);
+        if complete {
+            assert!(!health.is_engaged());
+        } else {
+            assert!(
+                health.is_engaged(),
+                "early stop left incomplete startup able to become ready"
+            );
+            health.startup_ready();
+            assert!(health.blocks_submissions());
+        }
+        assert_eq!(fixture.claim_count().await, 1);
+        let mut store = fixture.store().await;
+        assert_eq!(
+            store
+                .load_strategy_checkpoint(Some(selection.receipt()))
+                .await
+                .unwrap()
+                .unwrap(),
+            envelope
+        );
+        drop(store);
+        let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM strategy_checkpoint_boundary")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        pool.close().await;
+        fixture.cleanup().await;
+    }
+}
+
 struct PendingStartupFeed {
     reached: Arc<tokio::sync::Notify>,
     during_subscribe: bool,

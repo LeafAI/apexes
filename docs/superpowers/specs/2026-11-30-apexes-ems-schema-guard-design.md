@@ -173,3 +173,20 @@ and one restore regression passed (14 distinct functions); strict
 OMS/EMS/live all-target Clippy, formatting and diff checks passed.
 Multi-instrument readiness, pre-readiness stop boundaries and independent
 review remain to be qualified.
+
+## Multi-instrument readiness and explicit early stop
+
+The real restored runner uses a two-instrument checkpoint and controlled
+market stream. A BNB trade exactly at the checkpoint boundary does not
+qualify readiness; a fresh BTC trade leaves managed health Reconciling
+and submissions blocked. Fresh BNB coverage advances to Running. Stopping
+before the second fresh observation previously returned normally while
+leaving the gate eligible for later startup_ready. The startup drop guard
+now latches initializing/reconciling gates on every exit, including normal
+early stop, while leaving already-running sessions unchanged. The test
+checks both stop schedules, exact retained envelope, one durable claim
+and absence of a new coherent boundary. Pre-readiness strategy callbacks
+are not prohibited by this change; the existing submission gate remains
+the authority. Fifteen focused integration functions and strict
+OMS/EMS/live all-target Clippy, fmt and diff checks passed. Feed invalidation,
+closure and mark-only readiness coverage remain to be qualified.
