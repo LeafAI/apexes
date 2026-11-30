@@ -473,3 +473,25 @@ all-target Clippy and formatting/diff checks passed. This binds the EMS
 configuration to the current bound store, not independently to the original
 physical database or gateway. Independent non-secret endpoint evidence
 remains open; no database credential or URL digest is added to the receipt.
+
+## Non-secret configured routing identity
+
+The launch policy fingerprint domain advances to
+`apexes.live-recovery-policy.v2` before the version-3 receipt workflow
+is merged. The bounded route projection includes PostgreSQL host, port,
+user, database and sorted supported options (`sslmode`,
+`options[search_path]`); passwords are excluded. Ambiguous query overrides,
+unsupported options, duplicate keys, missing identifiers and socket-style
+encoded hosts refuse explicit recovery. The market gateway route includes
+WS/WSS scheme, host, effective port and `/market`; authentication-bearing,
+query-bearing and other unsupported URLs refuse. These constraints apply
+to explicit engine recovery, not legacy live loading. The real engine
+regression verifies equivalent reordered options and refusal of changed
+DB port, database, schema, gateway port and host query overrides, including
+actual live entry refusal with empty execution registry and latched health.
+Twelve engine binary, 48 engine library, four receipt and one retained
+PostgreSQL integration function passed; strict engine/live Clippy and
+fmt/diff passed. This binds configured routes only, not DNS, environment
+defaults, server certificate, physical cluster/schema identity or live
+source provenance. Existing v1 policy digests must not be rewritten to
+qualify old captures. Independent connected-server evidence remains open.

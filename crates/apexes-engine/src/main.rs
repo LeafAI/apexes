@@ -1266,7 +1266,9 @@ mod tests {
             credentials_ref: "unused-test".into(),
             auto_derisk_live: false,
             reconcile_interval: std::time::Duration::from_secs(1),
-            ems_postgres_url: "unused-test".into(),
+            ems_postgres_url:
+                "postgres://fixture@127.0.0.1:1/apexes?sslmode=disable&options[search_path]=fixture"
+                    .into(),
             stale_data_timeout_secs: None,
         });
         let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1385,6 +1387,55 @@ mod tests {
         }
         assert_eq!(config.live_recovery_policy_sha256().unwrap(), policy_sha256);
         config.mode = original_mode;
+        let original_endpoint_config = config.clone();
+        for (route, expected) in [
+            (
+                "postgres://fixture@127.0.0.1:1/apexes?options[search_path]=fixture&sslmode=disable",
+                true,
+            ),
+            (
+                "postgres://fixture@127.0.0.1:2/apexes?sslmode=disable&options[search_path]=fixture",
+                false,
+            ),
+            (
+                "postgres://fixture@127.0.0.1:1/other?sslmode=disable&options[search_path]=fixture",
+                false,
+            ),
+            (
+                "postgres://fixture@127.0.0.1:1/apexes?sslmode=disable&options[search_path]=other",
+                false,
+            ),
+        ] {
+            let SessionMode::Live {
+                ems_postgres_url, ..
+            } = &mut config.mode
+            else {
+                unreachable!()
+            };
+            *ems_postgres_url = route.into();
+            assert_eq!(
+                load_startup_strategy(&config, Some(&path)).is_ok(),
+                expected
+            );
+        }
+        config = original_endpoint_config.clone();
+        let SessionMode::Live {
+            ems_postgres_url, ..
+        } = &mut config.mode
+        else {
+            unreachable!()
+        };
+        *ems_postgres_url = "postgres://fixture@127.0.0.1:1/apexes?host=other".into();
+        assert!(config.live_recovery_policy_sha256().is_err());
+        config = original_endpoint_config.clone();
+        config.gateway_url = "ws://localhost:9002/market".into();
+        assert!(matches!(
+            load_startup_strategy(&config, Some(&path)),
+            Err(EngineError::StrategyRecovery(
+                apexes_live_trading::StrategyRecoveryError::LaunchPolicyMismatch
+            ))
+        ));
+        config = original_endpoint_config;
         // A validly formed but unrelated digest must not authorize live startup.
         let mut wrong_identity = identity.clone();
         wrong_identity.config_sha256 = "a".repeat(64);
@@ -1509,9 +1560,10 @@ mod tests {
         // Exercise the actual live entry, with injected test credentials and
         // an unusable database URL. Refusal must precede any live registration,
         // user stream request, DB access or readiness marker.
-        for case in 0..3 {
+        for case in 0..4 {
             let missing = case == 1;
             let policy_changed = case == 2;
+            let route_changed = case == 3;
             let mut live_config = config.clone();
             if policy_changed {
                 let SessionMode::Live { risk_limits, .. } = &mut live_config.mode else {
@@ -1531,7 +1583,9 @@ mod tests {
             else {
                 unreachable!()
             };
-            *ems_postgres_url = "intentionally-invalid-url".into();
+            if case == 3 {
+                *ems_postgres_url = "postgres://fixture@127.0.0.1:1/other?sslmode=disable&options[search_path]=fixture".into();
+            }
             let refused = load_startup_strategy(&config, Some(&path)).unwrap();
             let result = runtime
                 .block_on(tokio::time::timeout(
@@ -1551,7 +1605,7 @@ mod tests {
                                 return Err(std::env::VarError::NotPresent);
                             }
                             if name.ends_with("_API_KEY") {
-                                Ok(if policy_changed {
+                                Ok(if policy_changed || route_changed {
                                     "fixture-key"
                                 } else {
                                     "wrong-fixture-key"
@@ -1568,7 +1622,7 @@ mod tests {
                 .expect("preflight must refuse without network waits");
             if missing {
                 assert!(matches!(result, Err(EngineError::Credentials(_))));
-            } else if policy_changed {
+            } else if policy_changed || route_changed {
                 assert!(matches!(
                     result,
                     Err(EngineError::StrategyRecovery(
