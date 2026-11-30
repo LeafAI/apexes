@@ -79,7 +79,7 @@ pub fn run(
         supervised::run_isolated_with_pulses(
             "trade_task",
             Timings::trades(),
-            Some(Duration::from_millis(250)),
+            Some(QUIET_BAR_PERIOD),
             move || connect(symbols.clone(), exchange, network, true),
             move |pulse| handle_pulse(&tx, &mut aggregators, pulse, Utc::now()),
         );
@@ -92,6 +92,8 @@ pub fn run(
         );
     }
 }
+
+const QUIET_BAR_PERIOD: Duration = Duration::from_millis(250);
 
 // Allow two seconds of source lateness before closing a populated bucket.
 const QUIET_BAR_GRACE: chrono::TimeDelta = chrono::TimeDelta::seconds(2);
@@ -355,6 +357,76 @@ mod tests {
             trade_id: None,
             timestamp: at(seconds),
         })
+    }
+
+    // Exercise the production Tokio pump and trade handler together. The
+    // virtual monotonic clock drives an explicitly controlled UTC source.
+    #[tokio::test(start_paused = true)]
+    async fn supervised_quiet_timer_emits_populated_bars_before_idle_retry() {
+        let start = tokio::time::Instant::now();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut aggregators = HashMap::from([
+            (
+                "ETHUSDT".into(),
+                BarAggregator::new("ETHUSDT", Venue::Binance),
+            ),
+            (
+                "BTCUSDT".into(),
+                BarAggregator::new("BTCUSDT", Venue::Binance),
+            ),
+            (
+                "SOLUSDT".into(),
+                BarAggregator::new("SOLUSDT", Venue::Binance),
+            ),
+        ]);
+        let trades = [trade("ETHUSDT", 0, 200), trade("BTCUSDT", 0, 100)];
+        let stream = futures::stream::iter(trades.clone()).chain(futures::stream::pending());
+        let mut observed = Vec::new();
+        let outcome = supervised::pump_pulses(
+            "quiet-bar-driver",
+            Timings::trades().idle,
+            QUIET_BAR_PERIOD,
+            stream,
+            &mut |pulse| {
+                let elapsed = start.elapsed();
+                let now = at(0) + chrono::TimeDelta::from_std(elapsed).unwrap();
+                let flow = handle_pulse(&tx, &mut aggregators, pulse, now);
+                while let Ok(event) = rx.try_recv() {
+                    observed.push((elapsed, event));
+                }
+                flow
+            },
+        )
+        .await;
+        assert_eq!(outcome, supervised::Outcome::Retry { healthy: true });
+        assert_eq!(start.elapsed(), Timings::trades().idle);
+        assert_eq!(observed.len(), 6, "no empty, duplicate or unclosed bars");
+        for (actual, expected) in observed.iter().take(2).zip(trades) {
+            assert_eq!(actual, &(Duration::ZERO, expected));
+        }
+        for ((elapsed, event), (close, symbol, price)) in observed[2..].iter().zip([
+            (1, "BTCUSDT", 100),
+            (1, "ETHUSDT", 200),
+            (60, "BTCUSDT", 100),
+            (60, "ETHUSDT", 200),
+        ]) {
+            assert_eq!(*elapsed, Duration::from_secs(close + 2));
+            let MarketEvent::Bar(bar) = event else {
+                panic!("expected closed bar")
+            };
+            assert_eq!(bar.symbol, symbol);
+            assert_eq!((bar.open_time, bar.close_time), (at(0), at(close as i64)));
+            assert_eq!(
+                (bar.open, bar.high, bar.low, bar.close, bar.volume),
+                (
+                    Decimal::from(price),
+                    Decimal::from(price),
+                    Decimal::from(price),
+                    Decimal::from(price),
+                    Decimal::ONE
+                )
+            );
+        }
     }
 
     #[test]
