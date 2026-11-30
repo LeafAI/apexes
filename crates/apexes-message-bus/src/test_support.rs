@@ -111,6 +111,16 @@ pub struct MockMarketDataProviderHandle {
 }
 
 impl MockMarketDataProviderHandle {
+    /// End the currently subscribed upstream stream, allowing consumers to
+    /// observe terminal closure while the mock provider remains alive.
+    pub fn close_stream(&self) {
+        self.state
+            .event_sender
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+    }
+
     pub fn subscribe_call_count(&self) -> usize {
         self.state.subscribe_call_count.load(Ordering::SeqCst)
     }

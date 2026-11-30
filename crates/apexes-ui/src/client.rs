@@ -73,7 +73,11 @@ pub async fn run(
 ) {
     let mut backoff = BackoffState::new();
     loop {
-        match tokio_tungstenite::connect_async(&url).await {
+        let connection = tokio::select! {
+            _ = tx.closed() => break,
+            connection = tokio_tungstenite::connect_async(&url) => connection,
+        };
+        match connection {
             Ok((socket, _response)) => {
                 tracing::info!(%url, "apexes-ui client: connected");
                 // A watch::Sender::send error means the receiver (the
@@ -83,7 +87,14 @@ pub async fn run(
                 backoff.reset();
                 let (_write, mut read) = socket.split();
                 loop {
-                    match read.next().await {
+                    let message = tokio::select! {
+                        _ = tx.closed() => {
+                            let _ = status.send(ConnectionStatus::Disconnected);
+                            return;
+                        }
+                        message = read.next() => message,
+                    };
+                    match message {
                         Some(Ok(Message::Text(text))) => {
                             match serde_json::from_str::<MarketEvent>(&text) {
                                 Ok(event) => {
@@ -91,6 +102,7 @@ pub async fn run(
                                         tracing::info!(
                                             "apexes-ui client: output channel closed, stopping"
                                         );
+                                        let _ = status.send(ConnectionStatus::Disconnected);
                                         return;
                                     }
                                 }
@@ -102,6 +114,7 @@ pub async fn run(
                                 }
                             }
                         }
+                        Some(Ok(Message::Close(_))) => break,
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                         Some(Ok(_)) => {}
                         Some(Err(error)) => {
@@ -127,8 +140,12 @@ pub async fn run(
         // See the comment on the Connected send above: a failed send
         // just means the UI side is gone.
         let _ = status.send(ConnectionStatus::Reconnecting);
-        tokio::time::sleep(backoff.next_delay()).await;
+        tokio::select! {
+            _ = tx.closed() => break,
+            _ = tokio::time::sleep(backoff.next_delay()) => {}
+        }
     }
+    let _ = status.send(ConnectionStatus::Disconnected);
 }
 
 #[cfg(test)]

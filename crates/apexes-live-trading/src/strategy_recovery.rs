@@ -24,6 +24,8 @@ pub enum StrategyRecoveryError {
         "strategy restoration requires an empty initial position ledger and the same managed kill switch"
     )]
     StartupConfig,
+    #[error("strategy restoration requires the exact bound Binance Spot instrument scope")]
+    StartupScope,
     #[error("strategy checkpoint startup refused: {0}")]
     Store(#[from] CheckpointStoreError),
     #[error("strategy checkpoint restoration refused: {0}")]
@@ -230,6 +232,9 @@ impl<S: Strategy> StrategyStartup<S> {
                     .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(&a, b));
                 if !same_gate || !config.initial_positions.is_empty() {
                     return Err(StrategyRecoveryError::StartupConfig);
+                }
+                if !manager.matches_restored_spot_scope(&config.instruments) {
+                    return Err(StrategyRecoveryError::StartupScope);
                 }
                 selection.validate()?;
                 let receipt = selection.receipt();

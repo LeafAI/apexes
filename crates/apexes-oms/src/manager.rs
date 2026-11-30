@@ -189,6 +189,31 @@ impl OrderManager {
         self
     }
 
+    /// Verify the exact nonempty Binance Spot execution scope before a
+    /// restored runner consumes its one-time checkpoint claim. Reject
+    /// duplicates and unsupported instruments rather than filtering them.
+    pub fn matches_restored_spot_scope(&self, instruments: &[apexes_core::Instrument]) -> bool {
+        let Some(scope) = &self.spot_scope else {
+            return false;
+        };
+        if instruments.is_empty() || instruments.len() != scope.len() {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::new();
+        instruments.iter().all(|i| {
+            i.asset_class == AssetClass::Spot
+                && i.venue == apexes_core::Venue::Binance
+                && seen.insert(i.symbol.as_str())
+                && scope.get(&i.symbol).is_some_and(|(base, quote)| {
+                    !base.is_empty()
+                        && !quote.is_empty()
+                        && !i.symbol.is_empty()
+                        && i.base_currency.as_ref() == Some(base)
+                        && i.quote_currency.as_ref() == Some(quote)
+                })
+        })
+    }
+
     /// The bound store's persisted spot fills after startup reconciliation.
     pub async fn spot_inventory_fills(&mut self) -> Result<Vec<Fill>, OmsError> {
         // Resetting a running manager would silently skip unacknowledged
