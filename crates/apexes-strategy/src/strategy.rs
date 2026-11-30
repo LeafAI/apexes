@@ -21,6 +21,39 @@ pub trait Strategy: Send {
         ctx: &StrategyContext,
     ) -> Vec<OrderIntent>;
 
+    /// Explicit opt-in to session-local, notification-only timers.
+    /// Unsupported runner configurations must reject this capability.
+    fn timer_capacity(&self) -> Option<usize> {
+        None
+    }
+
+    /// Register initial timers against the supplied session watermark.
+    fn initialize_timers(
+        &mut self,
+        _schedule: &mut crate::timer::TimerRegistration<'_>,
+    ) -> Result<(), crate::timer::TimerError> {
+        Ok(())
+    }
+
+    /// Observe a due timer without producing order intents. All timers due
+    /// at the current watermark have already been removed from the queue.
+    fn on_timer(
+        &mut self,
+        _observation: crate::timer::TimerObservation,
+        _schedule: &mut crate::timer::TimerRegistration<'_>,
+    ) -> Result<(), crate::timer::TimerError> {
+        Ok(())
+    }
+
+    /// Optionally register or cancel timers after a market decision.
+    fn update_timers(
+        &mut self,
+        _event: &apexes_core::MarketEvent,
+        _schedule: &mut crate::timer::TimerRegistration<'_>,
+    ) -> Result<(), crate::timer::TimerError> {
+        Ok(())
+    }
+
     /// Optional explicit motive for an intent, captured once at decision time by
     /// historical attribution. Never inferred from order type, price or P&L.
     /// Existing strategies and order literals remain source-compatible.
@@ -113,6 +146,33 @@ impl Strategy for Box<dyn Strategy> {
         ctx: &StrategyContext,
     ) -> Vec<OrderIntent> {
         (**self).on_market_event(event, ctx)
+    }
+
+    fn timer_capacity(&self) -> Option<usize> {
+        (**self).timer_capacity()
+    }
+
+    fn initialize_timers(
+        &mut self,
+        schedule: &mut crate::timer::TimerRegistration<'_>,
+    ) -> Result<(), crate::timer::TimerError> {
+        (**self).initialize_timers(schedule)
+    }
+
+    fn on_timer(
+        &mut self,
+        observation: crate::timer::TimerObservation,
+        schedule: &mut crate::timer::TimerRegistration<'_>,
+    ) -> Result<(), crate::timer::TimerError> {
+        (**self).on_timer(observation, schedule)
+    }
+
+    fn update_timers(
+        &mut self,
+        event: &apexes_core::MarketEvent,
+        schedule: &mut crate::timer::TimerRegistration<'_>,
+    ) -> Result<(), crate::timer::TimerError> {
+        (**self).update_timers(event, schedule)
     }
 
     fn exit_motive(&self, intent: &OrderIntent) -> apexes_core::order::ExitMotive {

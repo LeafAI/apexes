@@ -70,6 +70,47 @@ impl BacktestClock {
         }
     }
 
+    pub(crate) fn live_timer_start(&mut self) -> Result<DateTime<Utc>, ApexesError> {
+        let source =
+            self.live_source
+                .as_mut()
+                .ok_or_else(|| ApexesError::InvalidBacktestConfig {
+                    reason: "strategy timers require the live consumer observation clock".into(),
+                })?;
+        let now = source();
+        self.accept_timer_time(now)?;
+        Ok(now)
+    }
+
+    fn accept_timer_time(&mut self, now: DateTime<Utc>) -> Result<(), ApexesError> {
+        if self.last_observation.is_some_and(|last| now < last) {
+            return Err(ApexesError::InvalidBacktestConfig {
+                reason: "regressing live strategy timer clock".into(),
+            });
+        }
+        self.last_observation = Some(now);
+        Ok(())
+    }
+
+    pub(crate) async fn wait_for_strategy_timer(
+        &mut self,
+        schedule: &apexes_strategy::timer::TimerSchedule,
+    ) -> Result<Option<DateTime<Utc>>, ApexesError> {
+        let source =
+            self.live_source
+                .as_mut()
+                .ok_or_else(|| ApexesError::InvalidBacktestConfig {
+                    reason: "strategy timers require the live consumer observation clock".into(),
+                })?;
+        let observed = crate::timer_wake::wait_for_timer(schedule, source)
+            .await
+            .map_err(crate::timer_dispatch::timer_error)?;
+        if let Some(now) = observed {
+            self.accept_timer_time(now)?;
+        }
+        Ok(observed)
+    }
+
     pub(crate) fn logical_timestamp(
         &mut self,
         event: &MarketEvent,

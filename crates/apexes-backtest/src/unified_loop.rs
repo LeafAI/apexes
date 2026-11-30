@@ -434,6 +434,29 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     // synchronous decision/attempt path returned. Supplemental callback
     // progress is independently checked by the managed executor.
     let checkpoint_predecessor = executor.checkpoint_predecessor();
+    // Market-only observation receipts cannot yet represent timer callbacks.
+    // Do not silently publish incomplete evidence, or run timers under
+    // unsupported replay/latency/control policies.
+    let mut timer_schedule = if let Some(capacity) = strategy.timer_capacity() {
+        if checkpoint_predecessor.is_some()
+            || observations.is_some()
+            || periodic.is_some()
+            || diagnostic.is_some()
+            || control.is_some()
+            || latency_model.is_some()
+        {
+            return Err(ApexesError::InvalidBacktestConfig {
+                reason: "strategy timers are not supported with checkpoint, capture, control or latency policies".into(),
+            });
+        }
+        Some(crate::timer_dispatch::initialize(
+            &mut strategy,
+            capacity,
+            clock.live_timer_start()?,
+        )?)
+    } else {
+        None
+    };
     let mut checkpoint_cursor = checkpoint_predecessor.as_ref().map(|p| p.cursor);
     let mut checkpoint_invalid = arrivals.is_some() || latency_model.is_some();
     if diagnostic.is_some() && periodic.is_none() {
@@ -521,12 +544,47 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
             }
         }
 
+        let timers_enabled = timer_schedule.is_some();
+        let has_deadline = timer_schedule
+            .as_ref()
+            .is_some_and(|s| s.next_deadline().is_some());
         tokio::select! {
+            // Only opt-in timers use this direct stop arm; legacy stop
+            // handling remains unchanged.
+            _ = async {
+                match stop_signal.as_mut() {
+                    Some(signal) => { let _ = signal.await; }
+                    None => std::future::pending::<()>().await,
+                }
+            }, if timers_enabled => break,
+            wake = async {
+                match timer_schedule.as_ref() {
+                    Some(schedule) => clock.wait_for_strategy_timer(schedule).await,
+                    None => Ok(None),
+                }
+            }, if has_deadline => {
+                if let Some(signal) = stop_signal.as_mut()
+                    && !matches!(signal.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty))
+                {
+                    break;
+                }
+                if let (Some(schedule), Some(now)) = (timer_schedule.as_mut(), wake?) {
+                    crate::timer_dispatch::dispatch_due(&mut strategy, schedule, now)?;
+                }
+            }
             event = market_events.next() => {
                 let Some(event) = event else { break };
+                if timers_enabled && let Some(signal) = stop_signal.as_mut()
+                    && !matches!(signal.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty))
+                {
+                    break;
+                }
 
                 let before = all_fills.len();
                 let timestamp=clock.logical_timestamp(&event, arrivals.is_some())?;
+                if let Some(schedule) = timer_schedule.as_mut() {
+                    crate::timer_dispatch::dispatch_due(&mut strategy, schedule, timestamp)?;
+                }
                 if arrivals.as_mut().is_some_and(|q|!q.observe(timestamp)){continue;}
                 if !recorded_initial_equity {
                     let initial_equity = ledger.equity(&last_prices)?;
@@ -1050,7 +1108,11 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     // state.
                     Vec::new()
                 } else {
-                    strategy.on_market_event(&event, &ctx)
+                    let intents = strategy.on_market_event(&event, &ctx);
+                    if let Some(schedule) = timer_schedule.as_mut() {
+                        strategy.update_timers(&event, &mut schedule.registration()).map_err(crate::timer_dispatch::timer_error)?;
+                    }
+                    intents
                 };
 
                 diagnostics.decision(&event, timestamp, paused, intents.len());
@@ -2801,6 +2863,184 @@ mod tests {
         )
         .await
         .expect("event loop must not error")
+    }
+
+    type TimerTrace = Arc<Mutex<Vec<(&'static str, chrono::DateTime<Utc>)>>>;
+    struct TimerStrategy {
+        trace: TimerTrace,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+    impl Strategy for TimerStrategy {
+        fn timer_capacity(&self) -> Option<usize> {
+            Some(4)
+        }
+        fn initialize_timers(
+            &mut self,
+            registration: &mut apexes_strategy::timer::TimerRegistration<'_>,
+        ) -> Result<(), apexes_strategy::timer::TimerError> {
+            registration.schedule(registration.watermark() + Duration::seconds(2))?;
+            Ok(())
+        }
+        fn on_timer(
+            &mut self,
+            observation: apexes_strategy::timer::TimerObservation,
+            registration: &mut apexes_strategy::timer::TimerRegistration<'_>,
+        ) -> Result<(), apexes_strategy::timer::TimerError> {
+            let mut trace = self.trace.lock().unwrap();
+            trace.push(("timer", observation.observed_at));
+            if self.stop.is_some() {
+                if trace.len() == 1 {
+                    registration.schedule(registration.watermark() + Duration::seconds(2))?;
+                } else if let Some(stop) = self.stop.take() {
+                    let _ = stop.send(());
+                }
+            }
+            Ok(())
+        }
+        fn on_market_event(&mut self, _: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
+            self.trace.lock().unwrap().push(("market", ctx.now));
+            Vec::new()
+        }
+    }
+
+    async fn run_timer_fixture(
+        clock: BacktestClock,
+        events: impl Stream<Item = MarketEvent> + Unpin,
+        strategy: impl Strategy,
+        stop: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<BacktestReport, ApexesError> {
+        let engine = Arc::new(Mutex::new(MatchingEngine::new(
+            zero_cost_model(None),
+            dec!(0.5),
+        )));
+        let executor = Arc::new(MatchingEngineOrderExecutor::new(engine.clone()));
+        let ems = Arc::new(apexes_ems::InMemoryEms::new(
+            Arc::new(crate::ems_adapter::MatchingEngineChildOrderSink::new(
+                engine,
+            )),
+            Arc::new(apexes_strategy::PriceAndFeeScorer),
+            HashMap::new(),
+            None,
+        ));
+        run_unified_event_loop(
+            unified_loop_config(dec!(10000), None, HashMap::new()),
+            events,
+            clock,
+            executor,
+            Arc::new(BacktestLiquidationPolicy),
+            NeverFillSupplementalFillSource,
+            ems,
+            strategy,
+            stop,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opt_in_strategy_timers_wake_without_market_and_reschedule_then_stop() {
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = tokio::time::Instant::now();
+        let clock = BacktestClock::with_observation_source(move || {
+            t0 + Duration::from_std(start.elapsed()).unwrap()
+        });
+        let trace = TimerTrace::default();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let strategy: Box<dyn Strategy> = Box::new(TimerStrategy {
+            trace: trace.clone(),
+            stop: Some(tx),
+        });
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_timer_fixture(clock, futures::stream::pending(), strategy, Some(rx)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            *trace.lock().unwrap(),
+            vec![
+                ("timer", t0 + Duration::seconds(2)),
+                ("timer", t0 + Duration::seconds(4))
+            ]
+        );
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(4));
+        assert!(report.trades.is_empty() && report.equity_curve.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opt_in_idle_stop_cancels_pending_timer() {
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = tokio::time::Instant::now();
+        let clock = BacktestClock::with_observation_source(move || {
+            t0 + Duration::from_std(start.elapsed()).unwrap()
+        });
+        let trace = TimerTrace::default();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let strategy = TimerStrategy {
+            trace: trace.clone(),
+            stop: None,
+        };
+        let stop = async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            tx.send(()).unwrap();
+        };
+        let (report, ()) = tokio::join!(
+            run_timer_fixture(clock, futures::stream::pending(), strategy, Some(rx)),
+            stop
+        );
+        assert!(report.unwrap().trades.is_empty());
+        assert!(trace.lock().unwrap().is_empty());
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn opt_in_due_timer_precedes_market_at_equal_observation_time() {
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let due = t0 + Duration::seconds(2);
+        let mut first = true;
+        let clock = BacktestClock::with_observation_source(move || {
+            if std::mem::take(&mut first) { t0 } else { due }
+        });
+        let trace = TimerTrace::default();
+        let strategy = TimerStrategy {
+            trace: trace.clone(),
+            stop: None,
+        };
+        let report = run_timer_fixture(
+            clock,
+            futures::stream::iter([trade_event(dec!(100), due)]),
+            strategy,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *trace.lock().unwrap(),
+            vec![("timer", due), ("market", due)]
+        );
+        assert!(report.trades.is_empty());
+    }
+
+    #[tokio::test]
+    async fn opt_in_timers_refuse_historical_clock_before_callbacks() {
+        let trace = TimerTrace::default();
+        let strategy = TimerStrategy {
+            trace: trace.clone(),
+            stop: None,
+        };
+        let result = run_timer_fixture(
+            BacktestClock::new(ReplaySpeed::AsFastAsPossible),
+            futures::stream::empty(),
+            strategy,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ApexesError::InvalidBacktestConfig { .. })
+        ));
+        assert!(trace.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
