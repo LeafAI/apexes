@@ -2,20 +2,23 @@
 //! Each call returns a whole batch or an error. The consumer owns its
 //! anchor and advances it only after durable consumption.
 
+use crate::FinalizedTradeJournal;
 use crate::{
     EthRpcProvider, V2_SWAP_EVENT_TOPIC0, V3BaseToken, dex_provider::SWAP_EVENT_TOPIC0,
     normalize_v2_swap, normalize_v3_swap,
 };
 use apexes_core::{ChainBlockHeader, DexPool, MarketEvent, TradeEvent};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::path::Path;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct V3Token {
     pub address: String,
     pub decimals: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct V3TradeConfig {
     pub symbol: String,
     pub pool_address: String,
@@ -41,7 +44,7 @@ impl FinalizedV3TradeBatch {
 }
 
 /// An ordered, complete batch offered to an acknowledging consumer.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FinalizedV3EventBatch {
     pub anchor: ChainBlockHeader,
     pub finalized_tip: ChainBlockHeader,
@@ -62,8 +65,8 @@ pub enum V3DeliveryStop {
     BatchLimit,
 }
 
-#[derive(Clone, Copy)]
-enum SwapProtocol {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum SwapProtocol {
     V2,
     V3,
 }
@@ -87,6 +90,25 @@ pub struct V2TradePoller(V3TradePoller);
 impl V2TradePoller {
     pub fn new(rpc: EthRpcProvider, config: V2TradeConfig) -> Result<Self, String> {
         V3TradePoller::with_protocol(rpc, config, SwapProtocol::V2).map(Self)
+    }
+
+    pub fn open_journal(
+        &self,
+        directory: &Path,
+        initial: ChainBlockHeader,
+    ) -> Result<FinalizedTradeJournal, String> {
+        self.0.open_journal(directory, initial)
+    }
+
+    pub async fn deliver_to_journal(
+        &self,
+        journal: &mut FinalizedTradeJournal,
+        max_blocks: u64,
+        max_batches: u8,
+    ) -> Result<V2DeliveryStop, String> {
+        self.0
+            .deliver_to_journal(journal, max_blocks, max_batches)
+            .await
     }
 
     /// Same bounded, all-or-nothing contract as V3 polling.
@@ -156,6 +178,31 @@ impl V3TradePoller {
             config,
             protocol,
         })
+    }
+
+    /// Open or recover an exclusively owned, source-bound journal.
+    pub fn open_journal(
+        &self,
+        directory: &Path,
+        initial: ChainBlockHeader,
+    ) -> Result<FinalizedTradeJournal, String> {
+        FinalizedTradeJournal::open(directory, self.protocol, &self.config, initial)
+    }
+
+    /// Deliver finite batches with the journal as the acknowledging sink.
+    pub async fn deliver_to_journal(
+        &self,
+        journal: &mut FinalizedTradeJournal,
+        max_blocks: u64,
+        max_batches: u8,
+    ) -> Result<V3DeliveryStop, String> {
+        journal.check_source(self.protocol, &self.config)?;
+        journal.recover()?;
+        let mut anchor = journal.anchor().clone();
+        self.deliver(&mut anchor, max_blocks, max_batches, |batch| {
+            journal.accept(batch)
+        })
+        .await
     }
 
     /// Deliver at most 16 batches of at most eight finalized blocks each.
