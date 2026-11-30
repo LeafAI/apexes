@@ -31,6 +31,7 @@
 //!   buses up by `Venue`.
 
 mod fee_pricing;
+mod stop_timing;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -72,6 +73,10 @@ struct Cli {
     /// checkpoint. This is a one-time recovery, not automatic restart.
     #[arg(long)]
     strategy_recovery_receipt: Option<PathBuf>,
+    /// Opt into a single-use coherent stop checkpoint and retain its boundary
+    /// and timing in a pre-existing local directory. Requires ConsumerUtc.
+    #[arg(long, requires = "strategy_recovery_receipt")]
+    retain_stop_timing_dir: Option<PathBuf>,
 }
 
 /// Errors specific to this binary's own startup sequence (CLI/config
@@ -126,6 +131,12 @@ enum EngineError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("stop timing preflight refused: {0}")]
+    StopTimingPreflight(std::io::Error),
+    #[error(
+        "coherent stop checkpoint acknowledged; local evidence retention incomplete (boundary: {boundary}; timing: {timing}); do not restart trading to retry retention"
+    )]
+    StopTimingRetention { boundary: String, timing: String },
     #[error("run_backtest/run_paper_trading/run_live_trading failed: {0}")]
     Run(#[from] ApexesError),
 }
@@ -363,6 +374,18 @@ fn main() {
         }
     };
 
+    let stop_timing = match stop_timing::StopTimingOutput::prepare(
+        &launch_config,
+        cli.strategy_recovery_receipt.is_some(),
+        cli.retain_stop_timing_dir.as_deref(),
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            eprintln!("apexes-engine: stop timing preflight refused: {error}");
+            std::process::exit(1);
+        }
+    };
+
     let resolved_cores = Arc::new(resolve_requested_core_ids(
         launch_config.cpu_cores.as_deref().unwrap_or(&[]),
     ));
@@ -412,7 +435,7 @@ fn main() {
             }
         };
 
-    let exit_code = futures::executor::block_on(run(launch_config, strategy));
+    let exit_code = futures::executor::block_on(run(launch_config, strategy, stop_timing));
     std::process::exit(exit_code);
 }
 
@@ -488,9 +511,17 @@ fn load_launch_config(path: &PathBuf) -> Result<LaunchConfig, EngineError> {
     Ok(launch_config)
 }
 
-async fn run(launch_config: LaunchConfig, strategy: StrategyStartup<Box<dyn Strategy>>) -> i32 {
-    match run_inner(launch_config, strategy).await {
+async fn run(
+    launch_config: LaunchConfig,
+    strategy: StrategyStartup<Box<dyn Strategy>>,
+    stop_timing: Option<stop_timing::StopTimingOutput>,
+) -> i32 {
+    match run_inner(launch_config, strategy, stop_timing).await {
         Ok(()) => 0,
+        Err(error @ EngineError::StopTimingRetention { .. }) => {
+            eprintln!("apexes-engine: {error}");
+            2
+        }
         Err(error) => {
             eprintln!("apexes-engine: session failed: {error}");
             1
@@ -516,6 +547,7 @@ async fn run(launch_config: LaunchConfig, strategy: StrategyStartup<Box<dyn Stra
 async fn run_inner(
     launch_config: LaunchConfig,
     strategy: StrategyStartup<Box<dyn Strategy>>,
+    stop_timing: Option<stop_timing::StopTimingOutput>,
 ) -> Result<(), EngineError> {
     let registry = Registry::new();
     if let Some(policy) = launch_config.simulated_execution.clone() {
@@ -634,7 +666,11 @@ async fn run_inner(
         }
         SessionMode::Live { network, .. } => {
             tracing::info!(%network, "apexes-engine: LIVE session network");
-            let live_params = LiveModeParams { kill_switch, ready };
+            let live_params = LiveModeParams {
+                kill_switch,
+                ready,
+                stop_timing,
+            };
             run_live_mode(
                 &launch_config,
                 &registry,
@@ -847,6 +883,7 @@ async fn run_paper_mode(
 struct LiveModeParams {
     ready: ReadyMarker,
     kill_switch: Arc<apexes_oms::KillSwitch>,
+    stop_timing: Option<stop_timing::StopTimingOutput>,
 }
 
 fn resolve_live_inventory_owner<S: Strategy>(
@@ -887,7 +924,17 @@ async fn run_live_mode(
     stop_signal: tokio::sync::oneshot::Receiver<()>,
     credential_lookup: impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<(), EngineError> {
-    let LiveModeParams { ready, kill_switch } = live_params;
+    let LiveModeParams {
+        ready,
+        kill_switch,
+        stop_timing,
+    } = live_params;
+    if stop_timing.is_some() && !matches!(&strategy, StrategyStartup::Restore { .. }) {
+        kill_switch.fault("stop timing requires restored startup");
+        return Err(EngineError::StopTimingPreflight(std::io::Error::other(
+            "stop timing requires restored startup",
+        )));
+    }
     // One source of truth: the same immutable launch configuration used
     // to verify the retained policy supplies all live-mode settings.
     let SessionMode::Live {
@@ -1132,21 +1179,43 @@ async fn run_live_mode(
             }
         }
     });
-    let result = run_live_trading_with_startup(
-        config,
-        registry,
-        strategy,
-        order_manager,
-        exchange_updates,
-        stop_signal,
-    )
-    .await;
+    let result = if let Some(output) = &stop_timing {
+        Box::pin(
+            apexes_live_trading::timing_retention::run_live_trading_with_timing_retention_on_stop(
+                config,
+                registry,
+                strategy,
+                order_manager,
+                exchange_updates,
+                stop_signal,
+                &output.timing_path(),
+            ),
+        )
+        .await
+        .map(Some)
+    } else {
+        run_live_trading_with_startup(
+            config,
+            registry,
+            strategy,
+            order_manager,
+            exchange_updates,
+            stop_signal,
+        )
+        .await
+        .map(|_| None)
+    };
     ready_task.abort();
     fee_task.abort();
     if result.is_err() {
         kill_switch.fault("live trading loop failed");
     }
-    result.map_err(EngineError::Run)?;
+    if let Some(run) = result.map_err(EngineError::Run)? {
+        let output = stop_timing.ok_or_else(|| {
+            EngineError::StopTimingPreflight(std::io::Error::other("missing stop timing selection"))
+        })?;
+        output.finish(&run.boundary, run.retention.map(|_| ()))?;
+    }
     Ok(())
 }
 
@@ -1282,6 +1351,65 @@ mod tests {
             live_observation: None,
             gateway_url: "ws://localhost:9001/market".to_string(),
         }
+    }
+
+    #[test]
+    fn stop_timing_preflight_requires_explicit_live_consumer_clock_and_new_paths() {
+        use apexes_backtest::clock::LiveObservationPolicy;
+        use apexes_core::binance_network::BinanceNetwork;
+        use stop_timing::StopTimingOutput;
+        let dir = std::env::temp_dir().join(format!("apexes-stop-timing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut config = sample_launch_config(SessionMode::Live {
+            network: BinanceNetwork::Testnet,
+            risk_limits: apexes_engine::LiveRiskLimits {
+                max_order_notional: dec!(100),
+                max_order_quantity: dec!(1),
+                max_position_per_symbol: dec!(2),
+                max_daily_trade_count: 10,
+                min_account_equity: None,
+                max_daily_volume: None,
+            },
+            credentials_ref: "unused-test".into(),
+            auto_derisk_live: false,
+            reconcile_interval: std::time::Duration::from_secs(1),
+            ems_postgres_url: "postgres://fixture@127.0.0.1:1/fixture".into(),
+            stale_data_timeout_secs: None,
+        });
+        assert!(
+            Cli::try_parse_from([
+                "engine",
+                "--launch-config",
+                "config.json",
+                "--retain-stop-timing-dir",
+                "out"
+            ])
+            .is_err()
+        );
+        assert!(
+            StopTimingOutput::prepare(&config, false, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(StopTimingOutput::prepare(&config, true, Some(&dir)).is_err());
+        config.live_observation = Some(LiveObservationPolicy::ConsumerUtc);
+        assert!(StopTimingOutput::prepare(&config, false, Some(&dir)).is_err());
+        assert!(StopTimingOutput::prepare(&config, true, Some(&dir.join("absent"))).is_err());
+        let selected = StopTimingOutput::prepare(&config, true, Some(&dir))
+            .unwrap()
+            .unwrap();
+        assert!(!selected.timing_path().exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        for name in ["timing.json", "boundary.json"] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"existing").unwrap();
+            assert!(StopTimingOutput::prepare(&config, true, Some(&dir)).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+            std::fs::remove_file(path).unwrap();
+        }
+        config.mode = SessionMode::Paper;
+        assert!(StopTimingOutput::prepare(&config, true, Some(&dir)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1656,6 +1784,7 @@ mod tests {
                         LiveModeParams {
                             ready,
                             kill_switch: gate.clone(),
+                            stop_timing: None,
                         },
                         stop_rx,
                         |name| {
