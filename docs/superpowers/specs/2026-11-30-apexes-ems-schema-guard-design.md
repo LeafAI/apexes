@@ -173,3 +173,55 @@ and one restore regression passed (14 distinct functions); strict
 OMS/EMS/live all-target Clippy, formatting and diff checks passed.
 Multi-instrument readiness, pre-readiness stop boundaries and independent
 review remain to be qualified.
+
+## Multi-instrument readiness and explicit early stop
+
+The real restored runner uses a two-instrument checkpoint and controlled
+market stream. A BNB trade exactly at the checkpoint boundary does not
+qualify readiness; a fresh BTC trade leaves managed health Reconciling
+and submissions blocked. Fresh BNB coverage advances to Running. Stopping
+before the second fresh observation previously returned normally while
+leaving the gate eligible for later startup_ready. The startup drop guard
+now latches initializing/reconciling gates on every exit, including normal
+early stop, while leaving already-running sessions unchanged. The test
+checks both stop schedules, exact retained envelope, one durable claim
+and absence of a new coherent boundary. Pre-readiness strategy callbacks
+are not prohibited by this change; the existing submission gate remains
+the authority. Fifteen focused integration functions and strict
+OMS/EMS/live all-target Clippy, fmt and diff checks passed. Feed invalidation,
+closure and mark-only readiness coverage remain to be qualified.
+
+## Feed closure and pre-readiness admission
+
+The actual managed runner previously hung on an ended provider because
+MarketEventBus retained a strong broadcast sender. The observed bounded
+closure regression reproduced this. The bus now retains only a weak sender;
+the forwarding task owns the strong sender, so buffered events drain and
+receivers observe closure when forwarding ends. Subsequent subscriptions
+to the ended bus refuse with restart required, without automatic reconnect.
+The managed restore fixture covers closure, fresh mark-only coverage, fresh
+book invalidation and pre-boundary book invalidation. Mark-only evidence
+does not qualify readiness; either invalidation latches health, and closure
+terminates the runner with health latched. Exact original head and one
+durable claim survive. The bus regression checks buffered event delivery,
+closure and refusal of reuse. Thirteen message-bus and fifteen focused
+live integration functions passed; strict bus/OMS/EMS/live all-target
+Clippy, fmt and diff checks passed. Downstream compatibility, multi-venue
+and lagged-feed qualification and independent review remain open.
+
+## Lagged and multi-venue readiness; downstream compatibility
+
+A one-slot actual market broadcast with a ready burst forces the restored
+runner to observe a lag and latch the market-data-gap fault before readiness.
+The original checkpoint and sole claim survive. A managed legacy two-venue
+fixture uses the same symbol on Binance and OKX: one venue cannot satisfy
+the other, both fresh feeds qualify readiness, and closing the other feed
+before coverage faults the gate. This does not expand restored execution
+authority beyond the existing Binance spot scope. The paper runner now has
+a bounded finite-provider completion regression with the stop sender held
+open; it drains observations and retains its expected trade. All 15 paper,
+13 message-bus, four ingestion unit and eight startup integration tests
+passed (40 functions), with strict all-target Clippy across affected crates
+and fmt/diff checks. Actual durable ingestion flush and UI lifecycle
+qualification remain open; the ingestion unit group alone is not proof of
+storage durability.
