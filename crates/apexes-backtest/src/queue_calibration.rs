@@ -161,6 +161,18 @@ fn validate_snapshot(
             "observation is not passive at the admission snapshot",
         ));
     }
+    // A finite L2 snapshot cannot account for at-or-better liquidity
+    // outside its retained price range. Do not fit against a partial queue.
+    let deepest = levels
+        .last()
+        .ok_or_else(|| invalid("empty same-side depth"))?;
+    let outside_depth = match o.side {
+        Side::Buy => o.limit_price < deepest.price,
+        Side::Sell => o.limit_price > deepest.price,
+    };
+    if outside_depth {
+        return Err(invalid("order limit is outside retained depth"));
+    }
     levels
         .iter()
         .filter(|l| match o.side {
@@ -259,10 +271,15 @@ fn validate(input: &QueueCalibrationInput) -> Result<CalibrationSplit<'_>, Strin
                 "invalid order label or overlapping/unordered observation windows",
             ));
         }
+        let visible = validate_snapshot(input, o)?;
+        let traded = eligible_volume(input, o, &mut trades_seen)?;
+        if o.observed_filled > traded {
+            return Err(invalid("observed maker fills exceed eligible trade volume"));
+        }
         let sample = Sample {
             observation: o,
-            visible: validate_snapshot(input, o)?,
-            traded: eligible_volume(input, o, &mut trades_seen)?,
+            visible,
+            traded,
         };
         if o.observed_until < input.holdout_start {
             training.push(sample);
