@@ -589,6 +589,9 @@ mod tests {
         (client.unwrap(), server)
     }
 
+    #[path = "gateway_observation_service.rs"]
+    mod observation_service;
+
     #[tokio::test]
     async fn malformed_frame_halts_live_session_before_reconnecting() {
         let (client, mut server) = socket_pair().await;
