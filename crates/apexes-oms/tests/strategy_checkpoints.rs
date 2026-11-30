@@ -162,6 +162,51 @@ async fn plain_head_publication_refuses_unavailable_checkpoint_predicates() {
 
 #[tokio::test]
 #[ignore]
+async fn exact_head_load_refuses_unavailable_head_and_owner() {
+    let fixture = Fixture::new().await;
+    let mut store = fixture.store().await;
+    let pool = fixture.pool().await;
+    let c = cursor(1, 100);
+    for seeded in [false, true] {
+        let expected = if seeded {
+            Some(publish(&mut store, None, c, 1).await)
+        } else {
+            None
+        };
+        for statement in [
+            "LOCK TABLE strategy_checkpoint_head IN ROW EXCLUSIVE MODE NOWAIT",
+            "SELECT singleton FROM spot_inventory_owner FOR UPDATE",
+            "LOCK TABLE strategy_checkpoint_head IN ACCESS EXCLUSIVE MODE NOWAIT",
+        ] {
+            let mut blocker = pool.begin().await.unwrap();
+            sqlx::query(statement).execute(&mut *blocker).await.unwrap();
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    store.load_strategy_checkpoint(expected.as_ref())
+                )
+                .await
+                .expect("head read must refuse within the database bound")
+                .is_err(),
+                "head read accepted {statement}"
+            );
+            blocker.rollback().await.unwrap();
+            assert_eq!(
+                store
+                    .load_strategy_checkpoint(expected.as_ref())
+                    .await
+                    .unwrap(),
+                expected.as_ref().map(|_| bytes(1, c))
+            );
+        }
+    }
+    drop(store);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn acknowledged_head_survives_reopen_and_exact_retry() {
     let fixture = Fixture::new().await;
     let mut store = fixture.store().await;

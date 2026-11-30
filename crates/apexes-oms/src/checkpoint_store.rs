@@ -380,8 +380,22 @@ impl OrderStore {
     ) -> Result<Option<Vec<u8>>> {
         let (owner, connection) = self.checkpoint_connection()?;
         let mut tx = connection.begin().await?;
-        let selected = select_head(&mut tx, owner, expected).await;
-        finish(tx, selected).await
+        let selected = async {
+            sqlx::query("SET LOCAL lock_timeout = '250ms'")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SET LOCAL statement_timeout = '5s'")
+                .execute(&mut *tx)
+                .await?;
+            // Protect the empty-head predicate as well as the selected row.
+            sqlx::query("LOCK TABLE strategy_checkpoint_head IN SHARE MODE NOWAIT")
+                .execute(&mut *tx)
+                .await?;
+            select_head(&mut tx, owner, expected).await
+        }
+        .await;
+        tx.rollback().await?;
+        selected
     }
 
     /// Startup must not silently ignore a durable head or a previous claim.

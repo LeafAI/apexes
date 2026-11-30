@@ -66,3 +66,17 @@ rejecting the earlier candidate. All six atomic tests, the fresh-execution
 regression and ordinary terminal contention test passed after the change.
 Strict OMS/live all-target Clippy, format and diff checks passed. Hosted CI
 and independent review remain required; recovery authority is unchanged.
+
+## Exact head load
+
+The standalone exact-head loader could accept an empty head while an
+independent writer held a compatible table lock, or wait indefinitely on
+an owner/head lock. It now sets the bounded 250 ms lock and 5 s statement
+timeouts, obtains a shared head-table lock before the existing owner and
+head reads, and explicitly rolls back even on success. It remains an exact
+head-only read, not a journal qualification or startup admission API.
+The new regression covers empty and populated heads under independent head
+writer/exclusive and owner-row locks. The first case reproduced the gap
+before correction. All six OMS checkpoint tests and six atomic integration
+tests passed, with strict OMS/live all-target Clippy and formatting/diff
+checks. Hosted CI and independent review remain required.
