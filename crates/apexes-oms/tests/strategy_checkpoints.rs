@@ -52,6 +52,56 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn connected_database_identity_refuses_wrong_schema_before_ddl() {
+    let original = Fixture::new().await;
+    let other = Fixture::new().await;
+    let expected = OrderStore::inspect_connected_database(&original.url)
+        .await
+        .unwrap();
+    assert_eq!(
+        expected,
+        OrderStore::inspect_connected_database(&original.url)
+            .await
+            .unwrap()
+    );
+    assert_ne!(
+        expected,
+        OrderStore::inspect_connected_database(&other.url)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        expected,
+        apexes_oms::ConnectedDatabaseIdentity::from_sha256(expected.sha256().into()).unwrap()
+    );
+    assert!(apexes_oms::ConnectedDatabaseIdentity::from_sha256("A".repeat(64)).is_err());
+    let pool = other.pool().await;
+    let absent = || async {
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('orders') IS NULL AND to_regclass('strategy_checkpoint_head') IS NULL").fetch_one(&pool).await.unwrap()
+    };
+    assert!(absent().await);
+    assert!(
+        matches!(OrderStore::new_qualified(&other.url, &expected).await, Err(apexes_oms::OmsError::InvalidRow { reason }) if reason.contains("identity mismatch"))
+    );
+    assert!(absent().await);
+    let mut store = OrderStore::new_qualified(&original.url, &expected)
+        .await
+        .unwrap();
+    store.bind_spot_inventory("checkpoint-owner").await.unwrap();
+    assert_eq!(
+        expected,
+        OrderStore::inspect_connected_database(&original.url)
+            .await
+            .unwrap()
+    );
+    drop(store);
+    drop(pool);
+    other.cleanup().await;
+    original.cleanup().await;
+}
+
 #[derive(Default)]
 struct Counter(u64);
 

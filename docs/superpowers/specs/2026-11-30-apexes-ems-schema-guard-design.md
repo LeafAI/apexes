@@ -495,3 +495,23 @@ fmt/diff passed. This binds configured routes only, not DNS, environment
 defaults, server certificate, physical cluster/schema identity or live
 source provenance. Existing v1 policy digests must not be rewritten to
 qualify old captures. Independent connected-server evidence remains open.
+
+## Connected database identity qualification
+
+`OrderStore::inspect_connected_database` uses a bounded read-only query
+to derive a domain-separated digest from actual database and schema names
+and catalog OIDs, current role, effective search path, and observed server
+address and port. No authentication secret or connection URL is retained.
+`OrderStore::new_qualified` compares independently selected original
+evidence before initialization, then verifies every newly opened pool
+connection before handing it out. The existing constructor remains
+unchanged for legacy callers. Actual isolated PostgreSQL schemas on the
+same server produce distinct digests; a refused constructor leaves both
+order and checkpoint tables absent in the other schema. Matching evidence
+permits initialization and inventory binding. All seven PostgreSQL
+checkpoint integration functions passed; strict OMS/live all-target
+Clippy and fmt/diff passed. This is observed catalog/routing identity, not
+cryptographic physical cluster attestation: clones, spoofed servers and
+changes after connection qualification are not excluded. The opt-in API
+is not yet wired into engine/EMS startup or retained recovery receipts.
+Independent capture/retention and actual source qualification remain open.

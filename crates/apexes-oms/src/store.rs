@@ -5,7 +5,7 @@
 
 use apexes_core::{Fill, Order, OrderId, OrderStatus};
 use sha2::Digest;
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
 
 use crate::error::OmsError;
 use crate::manager::SpotReservation;
@@ -80,6 +80,53 @@ impl SubmissionState {
 /// Unrelated external DDL is not covered by this protocol.
 pub const EMS_SCHEMA_LOCK_KEY: i32 = 2026113001;
 
+/// Non-secret connected database/schema evidence. This includes catalog
+/// identities, effective role and search path, and observed server address.
+/// It is not cryptographic attestation of a PostgreSQL physical cluster:
+/// cloned catalogs and deliberately impersonating servers remain possible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedDatabaseIdentity(String);
+
+impl ConnectedDatabaseIdentity {
+    pub fn from_sha256(sha256: String) -> Result<Self, OmsError> {
+        if sha256.len() != 64
+            || !sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(OmsError::InvalidRow {
+                reason: "invalid connected database identity".into(),
+            });
+        }
+        Ok(Self(sha256))
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.0
+    }
+
+    async fn read(connection: &mut PgConnection) -> Result<Self, OmsError> {
+        type Route = (
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            Vec<String>,
+            Option<String>,
+            Option<i32>,
+        );
+        let route: Route = sqlx::query_as("SELECT current_database()::text, current_user::text, n.nspname::text, d.oid::bigint, n.oid::bigint, current_schemas(false)::text[], host(inet_server_addr()), inet_server_port() FROM pg_catalog.pg_database d CROSS JOIN pg_catalog.pg_namespace n WHERE d.datname = current_database() AND n.nspname = current_schema()")
+            .fetch_one(connection).await.map_err(|_| OmsError::InvalidRow { reason: "connected database identity unavailable".into() })?;
+        let bytes = serde_json::to_vec(&("apexes.connected-database.v1", route)).map_err(|_| {
+            OmsError::InvalidRow {
+                reason: "connected database identity encoding failed".into(),
+            }
+        })?;
+        Ok(Self(format!("{:x}", sha2::Sha256::digest(bytes))))
+    }
+}
+
 pub struct OrderStore {
     pool: PgPool,
     // A detached connection owns the schema-scoped advisory lock for the
@@ -99,6 +146,69 @@ impl OrderStore {
                 reason: error.to_string(),
             })?;
 
+        Self::initialize(url, pool).await
+    }
+
+    /// Read connected identity without creating or migrating any tables.
+    /// Capture from an independently qualified original connection, never
+    /// derive a replacement expected identity from a recovery destination.
+    pub async fn inspect_connected_database(
+        url: &str,
+    ) -> Result<ConnectedDatabaseIdentity, OmsError> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut connection =
+                PgConnection::connect(url)
+                    .await
+                    .map_err(|_| OmsError::ConnectionFailed {
+                        reason: "connected database identity probe failed".into(),
+                    })?;
+            ConnectedDatabaseIdentity::read(&mut connection).await
+        })
+        .await
+        .map_err(|_| OmsError::ConnectionFailed {
+            reason: "connected database identity probe timed out".into(),
+        })?
+    }
+
+    /// Refuse an independently selected identity mismatch before any DDL.
+    /// The pool also qualifies each new connection before handing it out.
+    pub async fn new_qualified(
+        url: &str,
+        expected: &ConnectedDatabaseIdentity,
+    ) -> Result<Self, OmsError> {
+        if &Self::inspect_connected_database(url).await? != expected {
+            return Err(OmsError::InvalidRow {
+                reason: "connected database identity mismatch".into(),
+            });
+        }
+        let expected = expected.clone();
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .after_connect(move |connection, _| {
+                let expected = expected.clone();
+                Box::pin(async move {
+                    if ConnectedDatabaseIdentity::read(connection)
+                        .await
+                        .ok()
+                        .as_ref()
+                        != Some(&expected)
+                    {
+                        return Err(sqlx::Error::Protocol(
+                            "connected database identity mismatch".into(),
+                        ));
+                    }
+                    Ok(())
+                })
+            })
+            .connect(url)
+            .await
+            .map_err(|_| OmsError::ConnectionFailed {
+                reason: "qualified database connection unavailable".into(),
+            })?;
+        Self::initialize(url, pool).await
+    }
+
+    async fn initialize(url: &str, pool: PgPool) -> Result<Self, OmsError> {
         sqlx::query(ORDERS_TABLE_DDL).execute(&pool).await?;
         sqlx::query(ORDERS_ADD_LEVERAGE_COLUMNS_DDL)
             .execute(&pool)
