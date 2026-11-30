@@ -235,7 +235,7 @@ pub(crate) fn run_isolated_with_pulses<C, Fut, S, T, H>(
 
 /// Timer and upstream idle deadline are independent. Skip missed pulses
 /// rather than bursting after a stall. An expired watchdog wins over a tick.
-async fn pump_pulses<S, T, H>(
+pub(crate) async fn pump_pulses<S, T, H>(
     name: &str,
     idle: Duration,
     period: Duration,
