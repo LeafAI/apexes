@@ -102,6 +102,7 @@ fn recovers_known_factor_with_reproducible_holdout_report() {
 #[test]
 fn changing_holdout_labels_cannot_change_training_selection() {
     let mut input = fixture();
+    input.observations[3].trades[0].quantity = dec!(4);
     let original = calibrate_queue(&input).unwrap();
     input.observations[2].observed_filled = dec!(0);
     input.observations[3].observed_filled = dec!(4);
@@ -157,6 +158,69 @@ fn rejects_future_stale_crossed_and_nonpassive_snapshots() {
     let mut input = fixture();
     input.observations[0].limit_price = dec!(101);
     assert!(calibrate_queue(&input).unwrap_err().contains("not passive"));
+}
+
+#[test]
+fn rejects_limits_beyond_retained_depth_on_both_sides() {
+    let mut input = fixture();
+    input.observations[0].limit_price = dec!(99);
+    assert!(
+        calibrate_queue(&input)
+            .unwrap_err()
+            .contains("retained depth")
+    );
+
+    let mut input = fixture();
+    input.observations[1].limit_price = dec!(102);
+    assert!(
+        calibrate_queue(&input)
+            .unwrap_err()
+            .contains("retained depth")
+    );
+}
+
+#[test]
+fn accepts_passive_improvement_and_exact_deepest_level() {
+    let mut input = fixture();
+    input.observations[2].limit_price = dec!(100.5);
+    input.observations[2].trades[0].price = dec!(100.5);
+    let report = calibrate_queue(&input).unwrap();
+    assert_eq!(report.holdout_predictions[0].visible_ahead, Decimal::ZERO);
+
+    // The limit at the last retained price still has complete visible
+    // at-or-better depth within the supplied snapshot.
+    assert_eq!(report.holdout_predictions[1].visible_ahead, dec!(8));
+}
+
+#[test]
+fn rejects_observed_fills_exceeding_eligible_trade_volume() {
+    let mut input = fixture();
+    input.observations[0].trades[0].quantity = dec!(1);
+    assert!(
+        calibrate_queue(&input)
+            .unwrap_err()
+            .contains("eligible trade volume")
+    );
+
+    let mut input = fixture();
+    input.observations[2].trades[0].side = Some(Side::Sell);
+    assert!(
+        calibrate_queue(&input)
+            .unwrap_err()
+            .contains("eligible trade volume")
+    );
+
+    let mut input = fixture();
+    input.observations[2].trades[0].price = dec!(100);
+    assert!(
+        calibrate_queue(&input)
+            .unwrap_err()
+            .contains("eligible trade volume")
+    );
+
+    let mut input = fixture();
+    input.observations[0].trades[0].quantity = input.observations[0].observed_filled;
+    assert!(calibrate_queue(&input).is_ok());
 }
 
 #[test]
