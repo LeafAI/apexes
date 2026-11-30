@@ -80,3 +80,16 @@ writer/exclusive and owner-row locks. The first case reproduced the gap
 before correction. All six OMS checkpoint tests and six atomic integration
 tests passed, with strict OMS/live all-target Clippy and formatting/diff
 checks. Hosted CI and independent review remain required.
+
+## Atomic relation-lock ordering
+
+The initial unlocked absence query in atomic staging acquired batch-table
+ACCESS SHARE locks before the claim and head. Remove that redundant read;
+retain the authoritative absence check under the ordered writer locks.
+The synchronized claim/head cycle fixture independently queries pg_locks
+while the actual operation waits on the head and asserts no batch relation
+lock has been acquired. The writer failed this assertion before correction.
+After correction all six atomic integration tests and the fresh periodic
+execution regression passed, with strict all-target OMS/live Clippy and
+format/diff checks. This is an observed ordering property for these paths,
+not a global deadlock-freedom proof or recovery admission authorization.

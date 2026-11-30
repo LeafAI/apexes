@@ -589,7 +589,7 @@ async fn stage_locked_batch(
     sqlx::query("SET LOCAL statement_timeout = '5s'")
         .execute(&mut **tx)
         .await?;
-    require_absent(tx).await?;
+    // Absence is qualified only after obtaining the ordered writer locks.
     let claim: Option<(String,String)> = sqlx::query_as(
                 "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE NOWAIT",
             ).fetch_optional(&mut **tx).await?;

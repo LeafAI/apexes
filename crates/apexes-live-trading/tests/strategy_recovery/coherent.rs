@@ -3269,40 +3269,49 @@ async fn observe_claim_head_cycle<T>(
         .await
         .unwrap();
     let mut observer = pool.acquire().await.unwrap();
-    let contend =
-        async {
-            let inspector_pid = loop {
-                let pid: Option<i32> = sqlx::query_scalar(
-                    "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+    let contend = async {
+        let inspector_pid = loop {
+            let pid: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(blocker_pid)
+            .fetch_optional(&mut *observer)
+            .await
+            .unwrap();
+            if let Some(pid) = pid {
+                break pid;
+            }
+            tokio::task::yield_now().await;
+        };
+        // Inspect relation locks while the actual head wait is active.
+        // No batch-table access (even an MVCC read) may precede the head.
+        let premature: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid=$1 AND granted AND relation IN ('strategy_checkpoint_batch'::regclass, 'strategy_checkpoint_batch_members'::regclass))",
+            ).bind(inspector_pid).fetch_one(&mut *observer).await.unwrap();
+        assert!(!premature, "batch tables were touched before the head lock");
+        let reverse_wait =
+            sqlx::query("SELECT singleton FROM strategy_checkpoint_startup_claim FOR UPDATE")
+                .execute(&mut *blocker);
+        let observe_cycle = async {
+            loop {
+                let cycle: bool = sqlx::query_scalar(
+                    "SELECT $1 = ANY(pg_blocking_pids($2)) AND $2 = ANY(pg_blocking_pids($1))",
                 )
                 .bind(blocker_pid)
-                .fetch_optional(&mut *observer)
+                .bind(inspector_pid)
+                .fetch_one(&mut *observer)
                 .await
                 .unwrap();
-                if let Some(pid) = pid {
-                    break pid;
+                if cycle {
+                    break;
                 }
                 tokio::task::yield_now().await;
-            };
-            let reverse_wait =
-                sqlx::query("SELECT singleton FROM strategy_checkpoint_startup_claim FOR UPDATE")
-                    .execute(&mut *blocker);
-            let observe_cycle =
-                async {
-                    loop {
-                        let cycle: bool = sqlx::query_scalar(
-                    "SELECT $1 = ANY(pg_blocking_pids($2)) AND $2 = ANY(pg_blocking_pids($1))",
-                ).bind(blocker_pid).bind(inspector_pid).fetch_one(&mut *observer).await.unwrap();
-                        if cycle {
-                            break;
-                        }
-                        tokio::task::yield_now().await;
-                    }
-                };
-            let (claimed, ()) = tokio::join!(reverse_wait, observe_cycle);
-            claimed.unwrap();
-            blocker.rollback().await.unwrap();
+            }
         };
+        let (claimed, ()) = tokio::join!(reverse_wait, observe_cycle);
+        claimed.unwrap();
+        blocker.rollback().await.unwrap();
+    };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(operation, contend)
     })
