@@ -14889,7 +14889,9 @@ async fn managed_startup_lagged_feed_refuses_readiness() {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn managed_legacy_startup_requires_coverage_by_venue() {
-    for closed in [false, true] {
+    for case in 0..4 {
+        let closed = case == 1;
+        let misrouted = case >= 2;
         let fixture = Fixture::new().await;
         let (btc_tx, btc_rx) = futures::channel::mpsc::unbounded();
         let (other_tx, other_rx) = futures::channel::mpsc::unbounded();
@@ -14939,6 +14941,29 @@ async fn managed_legacy_startup_requires_coverage_by_venue() {
                 assert!(health.reason().unwrap().contains("stream closed"));
                 assert!(health.blocks_submissions());
                 None
+            } else if misrouted {
+                if let MarketEvent::Trade(t) = &mut trade {
+                    if case == 2 {
+                        t.venue = Venue::Okx;
+                    } else {
+                        t.symbol = "UNSUBSCRIBED".into();
+                    }
+                    t.timestamp = Utc::now();
+                }
+                btc_tx.unbounded_send(trade).unwrap();
+                while !health.is_engaged() && observed.lock().unwrap().len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(health.is_engaged(), "misrouted event must fault health");
+                assert!(
+                    health
+                        .reason()
+                        .unwrap()
+                        .contains("market data source mismatch")
+                );
+                assert!(health.blocks_submissions());
+                assert_eq!(observed.lock().unwrap().len(), 1);
+                Some(other_tx)
             } else {
                 if let MarketEvent::Trade(t) = &mut trade {
                     t.venue = Venue::Okx;
@@ -14963,7 +14988,7 @@ async fn managed_legacy_startup_requires_coverage_by_venue() {
                 .is_ok()
         );
         drop(feeds);
-        assert_eq!(health.is_engaged(), closed);
+        assert_eq!(health.is_engaged(), closed || misrouted);
         assert_eq!(fixture.claim_count().await, 0);
         fixture.cleanup().await;
     }

@@ -547,3 +547,19 @@ still follows the durable startup claim, so a later EMS refusal does not
 refund that claim. Pool checks do not constitute physical server attestation
 or qualification of all post-connection mutations. Actual market-source
 identity and independent connection-change fault tests remain open.
+
+## Market subscription source qualification
+
+Each live runner bus receiver retains its registered venue and exact
+subscribed symbol set until the event is validated. Wrong venue or unknown
+symbol events engage the health gate and are discarded before the merged
+stream, restored boundary filter, activity clock or strategy callbacks.
+The real managed multi-venue legacy runner regression now covers correct
+coverage, closure, an event labeled as the other venue arriving on the
+Binance receiver, and an unsubscribed symbol. The expanded regression
+failed before the fix and passed afterward. All twelve startup and one
+retained-capture PostgreSQL test functions passed, with strict live
+all-target Clippy and format/diff checks. This verifies local subscription
+routing rather than exchange authentication or external source provenance.
+Restored single-venue mismatch and connection-change fault qualification
+remain separate follow-up work.
