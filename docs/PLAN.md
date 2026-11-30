@@ -30,6 +30,8 @@ Independent message-bus increment (issue #240): [JetStream transport qualificati
 
 Independent gateway monitoring increment (issue #244): [authenticated gateway metrics](RUNBOOK.md#optional-gateway-metrics), optional scrape overlay and synthetic alert rules. Per-process forwarding lifecycle/counters, monotonic idle age and client lag observations; no changes to order execution, healthz semantics or default routes. Local promtool validates all 15 rules and both scrape configs; hosted Rust and Compose checks pending.
 
+Independent DEX delivery increment (issue #230): [bounded acknowledged event batches](superpowers/specs/2026-12-01-apexes-v3-ack-delivery-design.md). Finite batch budget, explicit sink acknowledgment, stable retry identities and empty-header progress; existing retained real RPC fixtures replayed by regression tests. Hosted CI pending. Durable sink, deduplication and continuous reconnect remain open.
+
 Independent DEX increment (issue #230): [finalized V3 trade polling](superpowers/specs/2026-11-30-apexes-finalized-v3-trades-design.md). Integrate the merged range and normalization APIs, verify block-hash-pinned token metadata and return complete trade batches with caller-owned candidate anchors. Real metadata calls retained; hosted tests pending. No continuous subscription or production cursor claim.
 
 Independent A-share increment (issue #231): [bounded quote observation polling](superpowers/specs/2026-11-30-apexes-eastmoney-polling-design.md). Retain real SZSE quote values from the exact requested field set, throttle requests and refuse stale/future/conflicting observations, without inventing bid/ask or trades. Hosted CI pending; continuous live reconnect and event emission remain open.

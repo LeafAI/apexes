@@ -3,7 +3,7 @@
 //! anchor and advances it only after durable consumption.
 
 use crate::{EthRpcProvider, V3BaseToken, dex_provider::SWAP_EVENT_TOPIC0, normalize_v3_swap};
-use apexes_core::{ChainBlockHeader, DexPool, TradeEvent};
+use apexes_core::{ChainBlockHeader, DexPool, MarketEvent, TradeEvent};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +35,28 @@ impl FinalizedV3TradeBatch {
     pub fn next_anchor(&self) -> &ChainBlockHeader {
         self.headers.last().unwrap_or(&self.anchor)
     }
+}
+
+/// An ordered, complete batch offered to an acknowledging consumer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinalizedV3EventBatch {
+    pub anchor: ChainBlockHeader,
+    pub finalized_tip: ChainBlockHeader,
+    pub headers: Vec<ChainBlockHeader>,
+    pub events: Vec<MarketEvent>,
+}
+
+impl FinalizedV3EventBatch {
+    pub fn next_anchor(&self) -> &ChainBlockHeader {
+        self.headers.last().unwrap_or(&self.anchor)
+    }
+}
+
+/// Why a finite delivery operation stopped successfully.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V3DeliveryStop {
+    CaughtUp,
+    BatchLimit,
 }
 
 pub struct V3TradePoller {
@@ -72,6 +94,42 @@ impl V3TradePoller {
             return Err("invalid V3 trade configuration".into());
         }
         Ok(Self { rpc, config })
+    }
+
+    /// Deliver at most 16 batches of at most eight finalized blocks each.
+    /// The sink must acknowledge durable, idempotent acceptance of the
+    /// entire batch before the caller-owned anchor can advance. An error
+    /// leaves that anchor at the last acknowledged batch, even if an
+    /// earlier batch succeeded. Ambiguous sink failures may replay IDs.
+    /// This finite operation never sleeps, retries or starts a task.
+    pub async fn deliver(
+        &self,
+        anchor: &mut ChainBlockHeader,
+        max_blocks: u64,
+        max_batches: u8,
+        mut sink: impl FnMut(&FinalizedV3EventBatch) -> Result<(), String>,
+    ) -> Result<V3DeliveryStop, String> {
+        if !(1..=8).contains(&max_blocks) || !(1..=16).contains(&max_batches) {
+            return Err("invalid V3 delivery budget".into());
+        }
+        for _ in 0..max_batches {
+            let batch = self.poll(anchor, max_blocks).await?;
+            if batch.headers.is_empty() {
+                return Ok(V3DeliveryStop::CaughtUp);
+            }
+            let delivery = FinalizedV3EventBatch {
+                anchor: batch.anchor,
+                finalized_tip: batch.finalized_tip,
+                headers: batch.headers,
+                events: batch.trades.into_iter().map(MarketEvent::Trade).collect(),
+            };
+            sink(&delivery)?;
+            *anchor = delivery.next_anchor().clone();
+            if anchor.block_number == delivery.finalized_tip.block_number {
+                return Ok(V3DeliveryStop::CaughtUp);
+            }
+        }
+        Ok(V3DeliveryStop::BatchLimit)
     }
 
     async fn call(
