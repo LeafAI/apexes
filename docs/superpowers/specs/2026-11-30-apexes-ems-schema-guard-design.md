@@ -89,3 +89,18 @@ post-COMMIT transport failures or external schema changes. All eleven EMS
 PostgreSQL tests, eight atomic tests and six opening tests passed locally
 (25 total); strict OMS/EMS/live all-target Clippy and format/diff checks
 passed. Hosted CI and independent review remain required.
+
+## Checkpoint-side guard lifetime review
+
+The real managed atomic final-stop cancellation fixture now probes the
+exclusive EMS migration guard from an independent transaction while the
+actual batch INSERT is blocked on the test-only advisory lock. Exclusive
+acquisition refuses, proving that the checkpoint transaction retains its
+shared guard after journal qualification and through staging. Dropping the
+runner and releasing the INSERT blocker permits bounded observation of
+exclusive guard acquisition. The existing test then proves exact unchanged
+head, retained intent, faulted health and no fallback. All eight atomic
+PostgreSQL regressions passed; strict OMS/EMS/live all-target Clippy and
+format/diff checks passed. This is implementation-side review and targeted
+qualification, not independent sign-off. Arbitrary external DDL and
+post-COMMIT migration transport uncertainty remain outside the guarantee.

@@ -2393,6 +2393,7 @@ async fn exercise_periodic_candidates(
         }
         market_tx.unbounded_send(first.clone()).unwrap();
         let original_receipt = serde_json::to_string(selection.receipt()).unwrap();
+        let guard_pool = pool.clone();
         let driver = tokio::spawn(async move {
             let mut sent = vec![first];
             let mut ids = vec![];
@@ -2532,6 +2533,18 @@ async fn exercise_periodic_candidates(
                         () = observed => (),
                     }
                 }).await.expect("actual batch INSERT must wait on the independent transaction");
+                // The writer must retain the shared schema guard through
+                // staging, not merely through its optional relation lookup.
+                let mut migration = guard_pool.begin().await.unwrap();
+                let acquired: bool = sqlx::query_scalar(
+                    "SELECT pg_try_advisory_xact_lock(hashtext(current_schema()), $1)",
+                )
+                .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+                .fetch_one(&mut *migration)
+                .await
+                .unwrap();
+                assert!(!acquired, "batch INSERT wait lost the EMS schema guard");
+                migration.rollback().await.unwrap();
                 None
             } else if cancelled {
                 let relay = relay.as_ref().unwrap();
@@ -2556,6 +2569,29 @@ async fn exercise_periodic_candidates(
             tx.rollback().await.unwrap();
         }
         drop(wait_observer);
+        if cancel_database_wait {
+            // Cancellation drops the actual managed writer and its lease.
+            // Observe the guard becoming available rather than sleeping.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let mut migration = guard_pool.begin().await.unwrap();
+                    let acquired: bool = sqlx::query_scalar(
+                        "SELECT pg_try_advisory_xact_lock(hashtext(current_schema()), $1)",
+                    )
+                    .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+                    .fetch_one(&mut *migration)
+                    .await
+                    .unwrap();
+                    migration.rollback().await.unwrap();
+                    if acquired {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cancelled batch writer must release the EMS schema guard");
+        }
         if let (Some(relay), Some(fault)) = (&relay, transport) {
             if cancelled {
                 tokio::time::timeout(Duration::from_secs(5), relay.release())
