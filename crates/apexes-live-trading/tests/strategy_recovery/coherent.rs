@@ -2393,6 +2393,7 @@ async fn exercise_periodic_candidates(
         }
         market_tx.unbounded_send(first.clone()).unwrap();
         let original_receipt = serde_json::to_string(selection.receipt()).unwrap();
+        let guard_pool = pool.clone();
         let driver = tokio::spawn(async move {
             let mut sent = vec![first];
             let mut ids = vec![];
@@ -2532,6 +2533,18 @@ async fn exercise_periodic_candidates(
                         () = observed => (),
                     }
                 }).await.expect("actual batch INSERT must wait on the independent transaction");
+                // The writer must retain the shared schema guard through
+                // staging, not merely through its optional relation lookup.
+                let mut migration = guard_pool.begin().await.unwrap();
+                let acquired: bool = sqlx::query_scalar(
+                    "SELECT pg_try_advisory_xact_lock(hashtext(current_schema()), $1)",
+                )
+                .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+                .fetch_one(&mut *migration)
+                .await
+                .unwrap();
+                assert!(!acquired, "batch INSERT wait lost the EMS schema guard");
+                migration.rollback().await.unwrap();
                 None
             } else if cancelled {
                 let relay = relay.as_ref().unwrap();
@@ -2556,6 +2569,29 @@ async fn exercise_periodic_candidates(
             tx.rollback().await.unwrap();
         }
         drop(wait_observer);
+        if cancel_database_wait {
+            // Cancellation drops the actual managed writer and its lease.
+            // Observe the guard becoming available rather than sleeping.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let mut migration = guard_pool.begin().await.unwrap();
+                    let acquired: bool = sqlx::query_scalar(
+                        "SELECT pg_try_advisory_xact_lock(hashtext(current_schema()), $1)",
+                    )
+                    .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+                    .fetch_one(&mut *migration)
+                    .await
+                    .unwrap();
+                    migration.rollback().await.unwrap();
+                    if acquired {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cancelled batch writer must release the EMS schema guard");
+        }
         if let (Some(relay), Some(fault)) = (&relay, transport) {
             if cancelled {
                 tokio::time::timeout(Duration::from_secs(5), relay.release())
@@ -14576,6 +14612,222 @@ async fn ordinary_terminal_and_periodic_prefix_refuse_ems_history_committed_duri
         drop(manager);
         assert_old_head(&fixture, &selection).await;
         assert_eq!(fixture.claim_count().await, 1);
+        pool.close().await;
+        fixture.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_startup_faults_on_ems_migration_commit_interruption() {
+    use super::commit_transport::{Fault, Relay};
+    for fault in [
+        Fault::Before,
+        Fault::After,
+        Fault::CancelBefore,
+        Fault::CancelAfter,
+    ] {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let relay = Relay::start_ems_migration(&fixture.url, fault).await;
+        let proxied = Fixture {
+            admin: fixture.admin.clone(),
+            schema: fixture.schema.clone(),
+            url: relay.url.clone(),
+        };
+        let reg = registry();
+        let (manager, config, health) = proxied.manager(&reg).await;
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        let (stop, receiver) = oneshot::channel();
+        let mut run = Box::pin(run_live_trading_with_startup(
+            config,
+            &reg,
+            restore_startup(selection.clone(), probe),
+            manager,
+            futures::stream::empty(),
+            receiver,
+        ));
+        if fault.cancellation() {
+            tokio::select! {
+                _ = &mut run => panic!("runner returned before migration commit interruption"),
+                hit = tokio::time::timeout(Duration::from_secs(10), relay.hit()) => hit.unwrap(),
+            }
+            drop(run);
+            tokio::time::timeout(Duration::from_secs(5), relay.release())
+                .await
+                .unwrap();
+        } else {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(10), run)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        drop(stop);
+        relay.verify(fault);
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(
+            health.is_engaged(),
+            "managed gate was not faulted for {fault:?}"
+        );
+        health.startup_ready();
+        assert!(health.blocks_submissions());
+        drop(relay);
+        assert_eq!(fixture.claim_count().await, 1);
+        assert_old_head(&fixture, &selection).await;
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        assert!(
+            run_startup(
+                config,
+                &reg,
+                restore_startup(selection.clone(), probe),
+                manager
+            )
+            .await
+            .is_err()
+        );
+        assert!(health.is_engaged());
+        assert!(observed.lock().unwrap().is_empty());
+        assert_eq!(fixture.claim_count().await, 1);
+        fixture.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn ems_migration_commit_transport_faults_preserve_exact_schema_outcomes() {
+    use super::commit_transport::{Fault, Relay};
+    for fault in [
+        Fault::Before,
+        Fault::After,
+        Fault::CancelBefore,
+        Fault::CancelAfter,
+    ] {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let reg = registry();
+        let (manager, _, health) = fixture.manager(&reg).await;
+        let manager = Arc::new(tokio::sync::Mutex::new(manager));
+        let sink = Arc::new(apexes_ems::OrderManagerChildOrderSink::new(manager.clone()));
+        let relay = Relay::start_ems_migration(&fixture.url, fault).await;
+        let mut init = Box::pin(apexes_ems::PostgresEms::new_with_kill_switch(
+            &relay.url,
+            sink.clone(),
+            Arc::new(apexes_strategy::PriceAndFeeScorer),
+            Default::default(),
+            None,
+            Some(health.clone()),
+        ));
+        if fault.cancellation() {
+            tokio::select! {
+                _ = &mut init => panic!("EMS constructor returned before withheld commit acknowledgement"),
+                hit = tokio::time::timeout(Duration::from_secs(10), relay.hit()) => hit.unwrap(),
+            }
+            drop(init);
+            tokio::time::timeout(Duration::from_secs(5), relay.release())
+                .await
+                .unwrap();
+        } else {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(10), init)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        relay.verify(fault);
+        let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        // The guard's release makes the observed schema outcome stable
+        // against the abandoned constructor transaction.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let mut inspection = pool.begin().await.unwrap();
+                let acquired: bool = sqlx::query_scalar(
+                    "SELECT pg_try_advisory_xact_lock_shared(hashtext(current_schema()), $1)",
+                )
+                .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+                .fetch_one(&mut *inspection)
+                .await
+                .unwrap();
+                if acquired {
+                    for relation in [
+                        "parent_orders",
+                        "parent_order_children",
+                        "idx_parent_scoped_intent",
+                        "idx_parent_children_dispatch",
+                    ] {
+                        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                            .bind(relation)
+                            .fetch_one(&mut *inspection)
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            exists,
+                            fault.committed(),
+                            "unexpected {relation} outcome for {fault:?}"
+                        );
+                    }
+                    inspection.rollback().await.unwrap();
+                    break;
+                }
+                inspection.rollback().await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(fixture.claim_count().await, 0);
+        for relation in ["orders", "fills"] {
+            let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM {relation}"
+            )))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(count, 0);
+        }
+        drop(sink);
+        drop(manager);
+        drop(relay);
+        assert_old_head(&fixture, &selection).await;
+        let (manager, _, health) = fixture.manager(&reg).await;
+        let manager = Arc::new(tokio::sync::Mutex::new(manager));
+        let sink = Arc::new(apexes_ems::OrderManagerChildOrderSink::new(manager.clone()));
+        // A fresh explicit initialization (not an implicit retry) must
+        // succeed for either exact schema outcome.
+        let ems = apexes_ems::PostgresEms::new_with_kill_switch(
+            &fixture.url,
+            sink.clone(),
+            Arc::new(apexes_strategy::PriceAndFeeScorer),
+            Default::default(),
+            None,
+            Some(health),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM parent_orders")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM parent_order_children")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        drop(ems);
+        drop(sink);
+        drop(manager);
+        assert_old_head(&fixture, &selection).await;
+        assert_eq!(fixture.claim_count().await, 0);
         pool.close().await;
         fixture.cleanup().await;
     }

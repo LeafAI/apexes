@@ -89,3 +89,52 @@ post-COMMIT transport failures or external schema changes. All eleven EMS
 PostgreSQL tests, eight atomic tests and six opening tests passed locally
 (25 total); strict OMS/EMS/live all-target Clippy and format/diff checks
 passed. Hosted CI and independent review remain required.
+
+## Checkpoint-side guard lifetime review
+
+The real managed atomic final-stop cancellation fixture now probes the
+exclusive EMS migration guard from an independent transaction while the
+actual batch INSERT is blocked on the test-only advisory lock. Exclusive
+acquisition refuses, proving that the checkpoint transaction retains its
+shared guard after journal qualification and through staging. Dropping the
+runner and releasing the INSERT blocker permits bounded observation of
+exclusive guard acquisition. The existing test then proves exact unchanged
+head, retained intent, faulted health and no fallback. All eight atomic
+PostgreSQL regressions passed; strict OMS/EMS/live all-target Clippy and
+format/diff checks passed. This is implementation-side review and targeted
+qualification, not independent sign-off. Arbitrary external DDL and
+post-COMMIT migration transport uncertainty remain outside the guarantee.
+
+## EMS migration COMMIT transport qualification
+
+The test-only loopback PostgreSQL relay now selects the real EMS migration
+transaction by its parent CREATE TABLE statement rather than unrelated
+pooled transactions. Four schedules cover before-COMMIT disconnect, lost
+successful COMMIT acknowledgement, and cancellation on either side of
+COMMIT. Relay counters independently distinguish server commit from client
+acknowledgement. After interruption, shared guard acquisition and exact
+relation/index inspection distinguish complete rollback from committed
+DDL; orders/fills remain empty and the original head/zero durable claims
+are preserved. Fresh explicitly initialized manager and EMS instances
+succeed for either outcome; no automatic retry or recovery authority is
+added. This is scoped to isolated empty-history fixtures and the observed
+wire schedules, not arbitrary DDL or live exchange qualification. The new
+four-case regression, all eight atomic tests and eleven EMS PostgreSQL tests
+passed (20 test functions); strict OMS/EMS/live all-target Clippy and
+format/diff checks passed. Hosted CI and independent review remain required.
+
+## Managed startup health admission
+
+The real restored runner previously returned an EMS construction error after
+consuming its startup claim without latching managed health. A new actual
+wire-fault regression reproduced the missing fault. A scoped drop guard now
+faults managed health on failed or cancelled EMS construction, disarming only
+after successful construction. Unmanaged behavior is preserved through the
+existing opt-in fault semantics. Four before/after COMMIT disconnect and
+cancellation schedules verify no strategy callbacks, faulted submission gate
+that cannot advance to readiness, exact original head and one durable claim.
+Fresh managed startup refuses reuse of that claim. All eight atomic tests,
+legacy startup regression and both migration transport regression functions
+passed (11 distinct test functions), strict OMS/EMS/live all-target Clippy,
+format and diff checks passed. Remaining cancellation windows outside EMS
+construction and independent review are not qualified by this change.
