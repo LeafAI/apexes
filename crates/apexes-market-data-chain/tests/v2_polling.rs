@@ -50,6 +50,15 @@ async fn fixture(
     count: u64,
     bad_decimals: bool,
 ) -> (V2TradePoller, ChainBlockHeader) {
+    fixture_with_late_retry(server, count, bad_decimals, false).await
+}
+
+async fn fixture_with_late_retry(
+    server: &MockServer,
+    count: u64,
+    bad_decimals: bool,
+    late_retry: bool,
+) -> (V2TradePoller, ChainBlockHeader) {
     let v: Value =
         serde_json::from_str(include_str!("fixtures/uniswap-v2-finalized-swap.json")).unwrap();
     let h = &v["block"];
@@ -98,7 +107,24 @@ async fn fixture(
         } else {
             token["decimals_word"].clone()
         };
-        rpc_times(server, "eth_call", json!([{"to":token["address"],"data":"0x313ce567"},{"blockHash":h["hash"],"requireCanonical":true}]), result, count).await;
+        let params = json!([{"to":token["address"],"data":"0x313ce567"},{"blockHash":h["hash"],"requireCanonical":true}]);
+        let expected = if late_retry && i == 1 {
+            Mock::given(method("POST"))
+                .and(path("/"))
+                .and(body_json(
+                    json!({"jsonrpc":"2.0","id":1,"method":"eth_call","params":params}),
+                ))
+                .respond_with(ResponseTemplate::new(503))
+                .with_priority(1)
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(server)
+                .await;
+            count - 1
+        } else {
+            count
+        };
+        rpc_times(server, "eth_call", params, result, expected).await;
     }
     let token = |t: &Value| V3Token {
         address: t["address"].as_str().unwrap().into(),
@@ -201,4 +227,194 @@ async fn retained_real_v2_batch_is_durably_recovered_with_its_anchor() {
     };
     assert_eq!(trade.quantity, dec!(0.002949523577358361));
     assert_eq!(trade.price.round_dp(12), dec!(1641.782773724086));
+}
+
+#[cfg(unix)]
+mod reconnect {
+    use super::*;
+    use apexes_market_data_chain::JournalPollingConfig;
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    struct Directory(PathBuf);
+    impl Directory {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "apexes-v2-reconnect-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn budget() -> JournalPollingConfig {
+        JournalPollingConfig {
+            max_blocks: 1,
+            max_cycles: 1,
+            max_consecutive_retries: 2,
+            idle_delay: Duration::from_millis(1),
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+        }
+    }
+
+    async fn unavailable(server: &MockServer, times: u64, code: u16) {
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_json(
+                json!({"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}),
+            ))
+            .respond_with(ResponseTemplate::new(code))
+            .with_priority(1)
+            .up_to_n_times(times)
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_retries_real_fixture_then_reopens_at_committed_anchor() {
+        let directory = Directory::new();
+        let server = MockServer::start().await;
+        unavailable(&server, 2, 503).await;
+        let (poller, initial) = fixture(&server, 1, false).await;
+        let mut journal = poller.open_journal(&directory.0, initial.clone()).unwrap();
+        poller.run_journal(&mut journal, budget()).await.unwrap();
+        let retained = journal.batches().to_vec();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].events.len(), 1);
+        assert_eq!(journal.anchor(), retained[0].next_anchor());
+        drop(journal);
+        server.verify().await;
+        server.reset().await;
+        let v: Value =
+            serde_json::from_str(include_str!("fixtures/uniswap-v2-finalized-swap.json")).unwrap();
+        unavailable(&server, 1, 429).await;
+        rpc_times(&server, "eth_chainId", json!([]), json!("0x1"), 2).await;
+        rpc_times(
+            &server,
+            "eth_getBlockByNumber",
+            json!(["finalized", false]),
+            v["block"].clone(),
+            2,
+        )
+        .await;
+        rpc_times(
+            &server,
+            "eth_getBlockByNumber",
+            json!([v["block"]["number"], false]),
+            v["block"].clone(),
+            2,
+        )
+        .await;
+        let mut journal = poller.open_journal(&directory.0, initial).unwrap();
+        poller
+            .run_journal(
+                &mut journal,
+                JournalPollingConfig {
+                    max_cycles: 2,
+                    ..budget()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(journal.batches(), retained);
+        assert_eq!(journal.anchor(), retained[0].next_anchor());
+    }
+
+    #[tokio::test]
+    async fn late_transport_failure_restarts_whole_batch_without_duplicate_trade() {
+        let directory = Directory::new();
+        let server = MockServer::start().await;
+        let (poller, initial) = fixture_with_late_retry(&server, 2, false, true).await;
+        let mut journal = poller.open_journal(&directory.0, initial.clone()).unwrap();
+        poller.run_journal(&mut journal, budget()).await.unwrap();
+        assert_eq!(journal.batches().len(), 1);
+        assert_eq!(journal.batches()[0].anchor, initial);
+        assert_eq!(journal.batches()[0].events.len(), 1);
+        assert_eq!(journal.anchor().block_number, 26529237);
+        assert_eq!(journal.anchor(), journal.batches()[0].next_anchor());
+    }
+
+    #[tokio::test]
+    async fn retry_budget_and_permanent_http_failure_preserve_anchor() {
+        let directory = Directory::new();
+        let server = MockServer::start().await;
+        let (poller, initial) = fixture(&server, 0, false).await;
+        unavailable(&server, 3, 503).await;
+        let mut journal = poller.open_journal(&directory.0, initial.clone()).unwrap();
+        let error = poller
+            .run_journal(&mut journal, budget())
+            .await
+            .unwrap_err();
+        assert!(error.contains("retry budget exhausted"));
+        assert_eq!(journal.anchor(), &initial);
+        assert!(journal.batches().is_empty());
+        server.verify().await;
+        server.reset().await;
+        unavailable(&server, 1, 401).await;
+        let error = poller
+            .run_journal(&mut journal, budget())
+            .await
+            .unwrap_err();
+        assert!(error.contains("401"));
+        assert_eq!(journal.anchor(), &initial);
+        assert!(journal.batches().is_empty());
+    }
+
+    #[tokio::test]
+    async fn metadata_refusal_is_not_retried_or_committed() {
+        let directory = Directory::new();
+        let server = MockServer::start().await;
+        let (poller, initial) = fixture(&server, 1, true).await;
+        let mut journal = poller.open_journal(&directory.0, initial.clone()).unwrap();
+        let error = poller
+            .run_journal(&mut journal, budget())
+            .await
+            .unwrap_err();
+        assert!(error.contains("decimal scale mismatch"));
+        assert_eq!(journal.anchor(), &initial);
+        assert!(journal.batches().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_budget_and_missing_committed_state_stop_before_rpc() {
+        let directory = Directory::new();
+        let server = MockServer::start().await;
+        let (poller, initial) = fixture(&server, 0, false).await;
+        let mut journal = poller.open_journal(&directory.0, initial.clone()).unwrap();
+        let invalid = JournalPollingConfig {
+            max_cycles: 0,
+            ..budget()
+        };
+        assert!(
+            poller
+                .run_journal(&mut journal, invalid)
+                .await
+                .unwrap_err()
+                .contains("invalid journal polling budget")
+        );
+        fs::remove_file(directory.0.join("journal.json")).unwrap();
+        assert!(
+            poller
+                .run_journal(&mut journal, budget())
+                .await
+                .unwrap_err()
+                .contains("committed journal missing")
+        );
+        assert_eq!(journal.anchor(), &initial);
+        assert!(journal.batches().is_empty());
+    }
 }

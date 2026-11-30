@@ -8,7 +8,7 @@ license.workspace = true
 apexes-core = { path = "../apexes-core" }
 reqwest = { workspace = true }
 tokio-tungstenite = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
