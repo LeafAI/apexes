@@ -225,3 +225,20 @@ passed (40 functions), with strict all-target Clippy across affected crates
 and fmt/diff checks. Actual durable ingestion flush and UI lifecycle
 qualification remain open; the ingestion unit group alone is not proof of
 storage durability.
+
+## Downstream ingestion acknowledgement
+
+The ordinary ingestion loop previously discarded a failed storage batch
+and could report success on upstream closure or stop. The same production
+loop now propagates any unacknowledged write as an error, clears each buffer
+only on acknowledgement, and does not automatically retry an uncertain
+write. A deterministic finite-provider fixture exercises the real loop
+with a controlled writer and verifies both exact trade IDs are attempted
+once, success on acknowledgement and refusal on injected failure. A real
+ClickHouse regression uses a unique symbol and verifies exact independent
+readback of the two trade IDs after upstream termination. It compiles but
+was not executed because local ClickHouse was unavailable. Five ingestion
+unit functions passed; strict market-data/bus/storage all-target Clippy
+and format/diff checks passed. This change neither guarantees recovery of
+unacknowledged buffers nor qualifies historical completeness or durable
+ClickHouse readback. UI lifecycle and independent review remain open.
