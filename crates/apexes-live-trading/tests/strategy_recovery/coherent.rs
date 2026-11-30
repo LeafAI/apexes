@@ -342,6 +342,60 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
         .unwrap();
     assert_eq!(stored_fill, receipt.fill_sequence);
 
+    // Reopen the acknowledged boundary under each inherited isolation
+    // default, keeping the independently selected receipt unchanged.
+    for (option, expected) in [
+        ("repeatable%20read", "repeatable read"),
+        ("serializable", "serializable"),
+    ] {
+        let url = format!(
+            "{}&options[default_transaction_isolation]={option}",
+            fixture.url
+        );
+        let isolation_pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let actual: String = sqlx::query_scalar("SHOW default_transaction_isolation")
+            .fetch_one(&isolation_pool)
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+        isolation_pool.close().await;
+        let mut inspector = OrderStore::new(&url).await.unwrap();
+        inspector.bind_spot_inventory(OWNER).await.unwrap();
+        inspector.verify_coherent_boundary(&receipt).await.unwrap();
+        let refused = commit_journal_mutation_during_head_wait(
+            &pool,
+            inspector.verify_coherent_boundary(&receipt),
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(apexes_oms::CheckpointStoreError::JournalChanged)
+            ),
+            "boundary verifier accepted stale journal: {refused:?}"
+        );
+        inspector.verify_coherent_boundary(&receipt).await.unwrap();
+        let refused = commit_journal_mutation_during_head_wait(
+            &pool,
+            inspector.inspect_coherent_recovery(selection.receipt(), &receipt, OWNER_SHA256, &url),
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(apexes_oms::CheckpointStoreError::JournalChanged)
+            ),
+            "detached recovery inspector accepted stale journal"
+        );
+        let snapshot = inspector
+            .inspect_coherent_recovery(selection.receipt(), &receipt, OWNER_SHA256, &url)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.orders.len() as i64, receipt.order_count);
+        assert_eq!(snapshot.fills.len() as i64, receipt.fill_count);
+        assert_eq!(fixture.claim_count().await, 1);
+        drop(inspector);
+    }
     let mut store = fixture.store().await;
     store.verify_coherent_boundary(&receipt).await.unwrap();
     for statement in [

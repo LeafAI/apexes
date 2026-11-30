@@ -171,3 +171,19 @@ schedules. The new regression, existing opening snapshot regression and all
 seven atomic integration tests passed locally, with strict OMS/live
 all-target Clippy, formatting and diff checks. No production changes or
 additional recovery authority are introduced by this test-only slice.
+
+## Detached coherent recovery snapshot schedules
+
+The acknowledged direct-callback fixture reopens the owner-bound store
+with each inherited REPEATABLE READ and SERIALIZABLE isolation default,
+verified through SHOW default_transaction_isolation. The retained terminal
+receipt is unchanged. For each default, independently committed journal
+mutation during the observed head-row wait must make both boundary
+verification and full recovery snapshot inspection refuse JournalChanged.
+Exact test-only inverse mutation restores the journal; the same inspector
+then verifies the exact boundary and obtains a matching order/fill snapshot
+without advancing or creating a claim. Existing contention, recovery
+preview and corruption checks remain in place. The extended direct-callback
+regression and all seven atomic tests passed locally, with strict OMS/live
+all-target Clippy, formatting and diff checks. This is test-only evidence,
+not a new startup authorization or proof of arbitrary external mutations.
