@@ -595,3 +595,20 @@ one retained-capture test passed, with strict EMS/live Clippy and
 format/diff checks. Reused-connection checkout fault injection and OMS
 runtime pool enforcement remain to qualify; this is not continuous
 attestation after acquisition or independent physical server evidence.
+
+## OMS runtime identity and reused checkout qualification
+
+The qualified OMS constructor accepts an optional managed health gate.
+It checks independently selected identity on new and reused pool
+connections, discards mismatched connections, and latches health. The
+expected identity is retained for detached lease verification; the
+explicit engine supplies the actual managed gate. Legacy constructors
+remain unchanged. Real PostgreSQL regressions change an isolated
+connection's search path and force checkout of the altered session in
+EMS and OMS, confirming a matching replacement and latched health.
+The OMS detached lease refuses an altered search path, leaving the
+other schema untouched. Three pool/lease, eight OMS checkpoint and
+twelve engine tests passed; strict OMS/EMS/engine Clippy and fmt/diff
+passed. Checkout and lease verification do not continuously attest
+already acquired connections; coherent transaction identity and
+actual runner fault propagation remain follow-up qualification items.
