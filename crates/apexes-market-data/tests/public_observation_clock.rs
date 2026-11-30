@@ -144,21 +144,25 @@ async fn public_spot_trade_and_closed_bar_clock_consistency() {
     let mut closed = HashSet::new();
     let mut trades = 0usize;
     let mut ticks = 0usize;
+    let mut depth_last: Option<u64> = None;
+    let mut snapshots = 0usize;
+    let mut deltas = 0usize;
+    let mut consecutive_deltas = 0usize;
     let mut received = 0usize;
-    while closed.len() < 3 || ticks < 3 {
+    while closed.len() < 3 || ticks < 3 || consecutive_deltas < 3 {
         assert!(
             Instant::now() < deadline,
-            "public observations deadline: {received} events, {trades} trades, {ticks} ticks, {} closed bars",
+            "public observations deadline: {received} events, {trades} trades, {ticks} ticks, {snapshots} snapshots, {deltas} deltas, {} closed bars",
             closed.len()
         );
         let event = match timeout_at(deadline, stream.next()).await {
             Ok(Some(event)) => event,
             Ok(None) => panic!(
-                "public stream ended: {received} events, {trades} trades, {ticks} ticks, {} closed bars",
+                "public stream ended: {received} events, {trades} trades, {ticks} ticks, {snapshots} snapshots, {deltas} deltas, {} closed bars",
                 closed.len()
             ),
             Err(_) => panic!(
-                "public observations deadline: {received} events, {trades} trades, {ticks} ticks, {} closed bars",
+                "public observations deadline: {received} events, {trades} trades, {ticks} ticks, {snapshots} snapshots, {deltas} deltas, {} closed bars",
                 closed.len()
             ),
         };
@@ -192,6 +196,35 @@ async fn public_spot_trade_and_closed_bar_clock_consistency() {
                 assert!(tick.timestamp <= observed_at, "tick is in consumer future");
                 ticks += 1;
             }
+            MarketEvent::Depth(depth) => {
+                assert_eq!(depth.venue, Venue::Binance);
+                assert_eq!(depth.symbol, "BTCUSDT");
+                assert!(
+                    depth.timestamp <= observed_at,
+                    "depth is in consumer future"
+                );
+                depth.validate_source_range().unwrap();
+                if depth.is_invalidation() {
+                    depth_last = None;
+                    consecutive_deltas = 0;
+                } else if depth.is_snapshot {
+                    assert!(!depth.bids.is_empty() && !depth.asks.is_empty());
+                    assert!(depth.bids[0].price < depth.asks[0].price);
+                    assert!(depth.source_range.is_none());
+                    depth_last = Some(depth.sequence.expect("native snapshot ID"));
+                    snapshots += 1;
+                    consecutive_deltas = 0;
+                } else {
+                    let range = depth.source_range.expect("native Spot delta range");
+                    let last = depth_last.expect("delta before synchronized snapshot");
+                    let next = last.checked_add(1).unwrap();
+                    assert!(range.first <= next && next <= range.last);
+                    assert!(range.previous_final.is_none());
+                    depth_last = Some(range.last);
+                    deltas += 1;
+                    consecutive_deltas += 1;
+                }
+            }
             MarketEvent::Bar(bar) if bar.interval == BarInterval::OneSecond => {
                 assert_eq!(bar.venue, Venue::Binance);
                 assert_eq!(bar.symbol, "BTCUSDT");
@@ -211,7 +244,7 @@ async fn public_spot_trade_and_closed_bar_clock_consistency() {
     drop(stream);
     check_public_time(&client, network).await;
     eprintln!(
-        "qualified sample: {trades} public trades, {ticks} public ticks, {} populated one-second bars",
+        "qualified sample: {trades} public trades, {ticks} public ticks, {snapshots} depth snapshots, {deltas} depth deltas, {} populated one-second bars",
         closed.len()
     );
 }
