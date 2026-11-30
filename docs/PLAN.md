@@ -36,6 +36,8 @@ Independent gateway monitoring increment (issue #244): [authenticated gateway me
 
 Independent DEX V2 polling increment (issue #230): [bounded V2 polling and delivery](superpowers/specs/2026-12-01-apexes-v2-polling-design.md). Reuse canonical range and hash-pinned metadata validation with explicit protocol selection; real complete block-hash log response retained. Hosted CI pending; durable sink and continuous reconnect remain open.
 
+Independent DEX public RPC qualification increment (issue #230): [opt-in real endpoint retry/restart probe](superpowers/specs/2026-12-01-apexes-dex-public-reconnect-design.md) introduces a bounded forwarding fault injector and production Rust journal recovery test, with fresh endpoint prerequisite evidence. Full Rust execution remains outstanding; legacy reader wiring is still open.
+
 Independent DEX live gateway increment (issue #230): [bounded finalized archive following](superpowers/specs/2026-12-01-apexes-dex-live-route-design.md) adds a shared authenticated WebSocket route with explicit ordinal resume and fail-closed append validation. Direct RPC reconnect qualification and legacy reader wiring remain open.
 
 Independent DEX gateway routing increment (issue #230): [authenticated history route](superpowers/specs/2026-12-01-apexes-dex-history-route-design.md) exposes an explicitly configured verified prefix via separate ordinal HTTP reads. Startup refuses missing or invalid archive data; no Binance protocol changes. Live DEX subscription, legacy reader wiring and Rust live reconnect qualification remain open.
