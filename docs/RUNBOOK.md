@@ -261,9 +261,51 @@ Stop only monitoring with the same Compose files and profile, using
 `stop prometheus grafana`, not `down` (which can affect the rest of the project).
 Data is persisted in named volumes; retention is 15 days for Prometheus.
 Alert rules evaluate locally; this overlay does **not** deliver notifications
-to an external pager. Gateway metrics, alert routing and production degraded-service
-drills remain open. Run `bash scripts/check_monitoring.sh` for configuration,
+to an external pager. External alert routing and production degraded-service drills remain open. Run `bash scripts/check_monitoring.sh` for configuration,
 dashboard transformation and synthetic alert tests (no trading services are started).
+
+### Optional gateway metrics
+
+The gateway's `/metrics` route is absent by default. Configure
+`APEXES_GATEWAY_METRICS_TOKEN_FILE` with the path of a private file
+containing a separate random bearer token (at least 16 visible ASCII
+characters; a terminal newline is accepted). Invalid configured files
+refuse gateway startup. The token does not change `/market` authentication,
+and must be different from the market-stream and engine tokens. Healthz
+remains an unauthenticated liveness check.
+
+For Compose, use the existing two monitoring files plus
+`docker-compose.gateway-metrics.yml`. Set the host path to the new
+secret before invoking Compose:
+
+```sh
+export APEXES_GATEWAY_METRICS_TOKEN_FILE=/absolute/path/gateway-metrics-token
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml \
+  -f docker-compose.gateway-metrics.yml --profile monitoring config --quiet
+```
+
+The secret file must be readable by both the gateway's non-root
+container user and the Prometheus user, using restricted ownership
+or ACLs appropriate to your Docker UID mapping. Do not make it
+world-readable or commit it. During an approved maintenance window,
+recreate the gateway using the three Compose files and then recreate
+Prometheus with the same overlay. Do not restart a gateway serving a live
+session without coordinating recovery; a monitoring-only start does
+not start or reconfigure the gateway. After the restart, verify that
+`apexes-gateway` is UP at Prometheus /targets. The Grafana engine
+dashboard remains unchanged; inspect gateway metrics in Prometheus.
+
+The gateway reports aggregate, per-process counters (no symbol/user labels):
+received provider events, accepted broadcasts (including those with no
+receivers), rejected depth events, active/total WebSocket handlers,
+lagged clients and skipped receiver events. The stream-active gauge
+tracks the forwarding task, not proof of exchange transport connectivity.
+Idle seconds use monotonic time since the stream start or last accepted
+event; they cannot establish per-symbol freshness. Scrapes are
+observations of individual atomics, not transactional snapshots.
+Gateway-down, inactive forwarding, idle and client-lag alerts evaluate
+locally; no notifications are routed. These signals do not replace the
+engine's own safety checks.
 
 | Condition | Metric |
 |---|---|

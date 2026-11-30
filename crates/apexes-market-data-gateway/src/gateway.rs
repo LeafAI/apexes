@@ -5,6 +5,7 @@
 //! `lib.rs` docs and the design spec for the full rationale.
 
 use crate::book_cache::BookCache;
+use crate::metrics::GatewayMetrics;
 use crate::persistence::PersistenceBuffer;
 use apexes_core::{ApexesError, Instrument, MarketDataProvider, MarketEvent};
 use futures::StreamExt;
@@ -35,6 +36,7 @@ pub struct Gateway {
     sender: broadcast::Sender<MarketEvent>,
     state: Mutex<ConnectState>,
     books: Arc<Mutex<BookCache>>,
+    metrics: Arc<GatewayMetrics>,
     /// `None` until/unless `attach_persistence` is called. Shared via
     /// `Arc` (not just `Mutex`) because `connect`'s forwarding loop
     /// runs in its own spawned task that outlives the `&self` borrow
@@ -62,8 +64,13 @@ impl Gateway {
             sender,
             state: Mutex::new(ConnectState::NotConnected),
             books: Arc::new(Mutex::new(BookCache::default())),
+            metrics: Arc::new(GatewayMetrics::default()),
             persistence: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn metrics(&self) -> &Arc<GatewayMetrics> {
+        &self.metrics
     }
 
     /// Attaches `buffer` as this `Gateway`'s persistence sink. Can be
@@ -146,8 +153,12 @@ impl Gateway {
         let forward_sender = self.sender.clone();
         let persistence = Arc::clone(&self.persistence);
         let books = Arc::clone(&self.books);
+        let metrics = Arc::clone(&self.metrics);
+        let guard = metrics.stream_guard();
         tokio::spawn(async move {
+            let _stream_guard = guard;
             while let Some(event) = stream.next().await {
+                metrics.received();
                 // Buffering into `persistence` only appends to an
                 // in-memory `Vec` and, at most, `tokio::spawn`s a
                 // flush task -- it never itself awaits a ClickHouse
@@ -166,10 +177,12 @@ impl Gateway {
                 if let MarketEvent::Depth(update) = &event
                     && !cache.apply(update)
                 {
+                    metrics.rejected_depth();
                     tracing::warn!(symbol = %update.symbol, "discarding depth delta without a valid base or with an old sequence");
                     continue;
                 }
-                let _ = forward_sender.send(event);
+                let has_receivers = forward_sender.send(event).is_ok();
+                metrics.forwarded(has_receivers);
             }
             books.lock().await.clear();
             tracing::info!("Gateway: upstream provider stream ended, forwarding task exiting");
