@@ -42,3 +42,15 @@ The new OMS writer cycle test, existing fresh-execution regression and
 transport regression all passed locally with the shared wait harness.
 
 Both OMS writer tests and the existing atomic batch transport/contention regressions passed locally after sharing the cancellation harness.
+
+## Managed final-stop database-wait cancellation
+
+The actual managed final-stop fixture now uses a test-only batch INSERT
+trigger that waits on a schema-scoped advisory lock held by an independent
+transaction. This leaves startup and periodic capture unaffected. A separate
+observer confirms the PostgreSQL advisory wait edge before the runner is
+dropped. Release the blocker and require the retained selected intent and
+receipts, faulted health gate, original head and sole durable startup claim,
+empty batch/member/boundary state, and exact read-only unchanged resolution.
+No production code or retry authority is introduced. All six atomic integration
+tests passed locally, with strict targeted Clippy, format and diff checks.

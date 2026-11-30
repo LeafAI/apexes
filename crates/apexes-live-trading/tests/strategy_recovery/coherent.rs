@@ -2050,7 +2050,7 @@ fn refuse_malformed_periodic_files(
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
-    exercise_periodic_candidates(None, None).await;
+    exercise_periodic_candidates(None, None, false).await;
 }
 
 #[tokio::test]
@@ -2064,7 +2064,7 @@ async fn atomic_batch_transport_faults_resolve_without_retry() {
         Fault::CancelBefore,
         Fault::CancelAfter,
     ] {
-        exercise_periodic_candidates(Some(fault), None).await;
+        exercise_periodic_candidates(Some(fault), None, false).await;
     }
 }
 
@@ -2075,13 +2075,20 @@ async fn atomic_batch_publication_refuses_competing_batch_writers() {
         "LOCK TABLE strategy_checkpoint_batch IN SHARE ROW EXCLUSIVE MODE NOWAIT",
         "LOCK TABLE strategy_checkpoint_batch_members IN SHARE ROW EXCLUSIVE MODE NOWAIT",
     ] {
-        exercise_periodic_candidates(None, Some(lock)).await;
+        exercise_periodic_candidates(None, Some(lock), false).await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn atomic_final_stop_cancellation_during_database_wait() {
+    exercise_periodic_candidates(None, None, true).await;
 }
 
 async fn exercise_periodic_candidates(
     transport: Option<super::commit_transport::Fault>,
     batch_lock: Option<&'static str>,
+    cancel_database_wait: bool,
 ) {
     use apexes_backtest::observation_receipt::CapturedObservations;
     use apexes_backtest::periodic_capture::{PeriodicCapture, PeriodicRefusal};
@@ -2100,7 +2107,7 @@ async fn exercise_periodic_candidates(
     let contention_case = [(true, false, false, true, false)];
     let cases = if transport.is_some() {
         &transport_case[..]
-    } else if batch_lock.is_some() {
+    } else if batch_lock.is_some() || cancel_database_wait {
         &contention_case[..]
     } else {
         &ordinary_cases[..]
@@ -2113,10 +2120,10 @@ async fn exercise_periodic_candidates(
             None
         };
         let committed = transport.map_or(!fail_commit && !collision, |f| f.committed());
-        let cancelled = transport.is_some_and(|f| f.cancellation());
+        let cancelled = cancel_database_wait || transport.is_some_and(|f| f.cancellation());
         let selection = fixture.seed().await;
         let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
-        if fail_commit && batch_lock.is_none() {
+        if fail_commit && batch_lock.is_none() && !cancel_database_wait {
             let function = if disconnect {
                 "CREATE FUNCTION refuse_periodic_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NEW; END; $$"
             } else if terminal_only {
@@ -2126,6 +2133,15 @@ async fn exercise_periodic_candidates(
             };
             sqlx::query(function).execute(&pool).await.unwrap();
             sqlx::query("CREATE CONSTRAINT TRIGGER periodic_commit_failure AFTER INSERT ON strategy_checkpoint_boundary DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_periodic_commit()")
+                .execute(&pool).await.unwrap();
+        }
+        if cancel_database_wait {
+            // A test-only trigger blocks the real batch INSERT after the
+            // independently selected intent has been persisted. It cannot
+            // interfere with startup or detached periodic capture.
+            sqlx::query("CREATE FUNCTION block_batch_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(hashtext(current_schema()), 20261130); RETURN NEW; END; $$")
+                .execute(&pool).await.unwrap();
+            sqlx::query("CREATE TRIGGER block_batch_insert BEFORE INSERT ON strategy_checkpoint_batch FOR EACH ROW EXECUTE FUNCTION block_batch_insert()")
                 .execute(&pool).await.unwrap();
         }
         let gateway = Arc::new(MockExecutionGateway::new());
@@ -2154,7 +2170,20 @@ async fn exercise_periodic_candidates(
         config.initial_balances.insert("BTC".into(), dec!(0));
         // A separate transaction holds a writer-conflicting lock, compatible
         // with the earlier detached candidate and startup reads.
-        let contender = if let Some(lock) = batch_lock {
+        let mut wait_observer = None;
+        let contender = if cancel_database_wait {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()), 20261130)")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            wait_observer = Some((pid, pool.acquire().await.unwrap()));
+            Some(tx)
+        } else if let Some(lock) = batch_lock {
             let mut tx = pool.begin().await.unwrap();
             sqlx::query(lock).execute(&mut *tx).await.unwrap();
             Some(tx)
@@ -2302,7 +2331,26 @@ async fn exercise_periodic_candidates(
                 &mut periodic,
                 &mut staging,
             );
-            if cancelled {
+            if let Some((pid, observer)) = &mut wait_observer {
+                tokio::pin!(run);
+                let observed = async {
+                    loop {
+                        let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND wait_event_type = 'Lock' AND wait_event = 'advisory')")
+                            .bind(*pid).fetch_one(&mut **observer).await.unwrap();
+                        if waiting {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(25), async {
+                    tokio::select! {
+                        result = &mut run => panic!("runner returned before observed database cancellation: {:?}", result.err()),
+                        () = observed => (),
+                    }
+                }).await.expect("actual batch INSERT must wait on the independent transaction");
+                None
+            } else if cancelled {
                 let relay = relay.as_ref().unwrap();
                 tokio::pin!(run);
                 tokio::select! {
@@ -2324,6 +2372,7 @@ async fn exercise_periodic_candidates(
         if let Some(tx) = contender {
             tx.rollback().await.unwrap();
         }
+        drop(wait_observer);
         if let (Some(relay), Some(fault)) = (&relay, transport) {
             if cancelled {
                 tokio::time::timeout(Duration::from_secs(5), relay.release())
