@@ -128,7 +128,7 @@ impl DexMarketDataProvider {
 
 /// Caller-established base-token orientation. Token metadata must be
 /// verified at the observed block; decimals alone cannot identify tokens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum V3BaseToken {
     Token0,
     Token1,
