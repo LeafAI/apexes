@@ -654,3 +654,16 @@ and exact original checkpoint. One runtime loss, twelve startup and
 one retained-capture test passed, with strict OMS/live Clippy and
 fmt/diff checks. This qualifies connection loss propagation, not a
 concurrent catalog identity change during a transaction lock wait.
+
+## Effective database namespace qualification
+
+The shared connected identity probe uses catalog-qualified functions,
+types and equality operators. It refuses an allocated temporary
+namespace and requires pg_catalog to be first in effective lookup
+order. Valid v1 fingerprint encoding is unchanged. Real PostgreSQL
+regression checks unsafe explicit catalog ordering, temporary namespace
+refusal and fresh-connection identity compatibility. Nine checkpoint
+integration and three identity tests passed, with strict OMS Clippy
+and fmt/diff checks. This is a conservative qualification restriction,
+not proof of physical server authenticity or continuous identity.
+Concurrent identity change during a lock wait remains unqualified.
