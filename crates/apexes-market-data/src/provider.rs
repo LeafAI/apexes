@@ -79,7 +79,8 @@ impl BinanceMarketDataProvider {
     }
 
     /// Opt in to timer finalization of nonempty bars during quiet periods.
-    /// Mainnet Spot trades and ticks use the canonical public TLS endpoint.
+    /// Mainnet Spot trades and ticks use the canonical public TLS endpoint;
+    /// depth uses the native-range public snapshot/delta synchronizer.
     pub fn with_quiet_bars(mut self, enabled: bool) -> Self {
         self.quiet_bars = enabled;
         self
@@ -159,7 +160,13 @@ impl MarketDataProvider for BinanceMarketDataProvider {
             if network == BinanceNetwork::Mainnet {
                 spawn_task_thread("depth_task_spot", {
                     let tx = tx.clone();
-                    move || crate::depth_task::run(symbols, BinanceExchangeKind::Spot, tx)
+                    move || {
+                        if quiet_bars {
+                            crate::public_spot_depth::run(symbols, tx);
+                        } else {
+                            crate::depth_task::run(symbols, BinanceExchangeKind::Spot, tx);
+                        }
+                    }
                 });
             } else {
                 tracing::info!("order-book depth is not available on the Binance testnet");
