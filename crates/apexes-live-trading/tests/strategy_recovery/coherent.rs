@@ -14735,6 +14735,9 @@ async fn managed_startup_feed_faults_and_mark_only_coverage() {
         "mark",
         "invalidation",
         "pre-boundary-invalidation",
+        "wrong-venue",
+        "wrong-symbol",
+        "pre-boundary-wrong-venue",
     ] {
         let fixture = Fixture::new().await;
         let selection = fixture.seed().await;
@@ -14773,6 +14776,23 @@ async fn managed_startup_feed_faults_and_mark_only_coverage() {
                         mark_price: dec!(100),
                         timestamp: Utc::now(),
                     })
+                } else if case.contains("wrong-") {
+                    let mut event = sample_events().pop().unwrap();
+                    if let MarketEvent::Trade(t) = &mut event {
+                        if case.contains("wrong-venue") {
+                            t.venue = Venue::Okx;
+                        } else {
+                            t.symbol = "UNSUBSCRIBED".into();
+                        }
+                        t.timestamp = if case.starts_with("pre-boundary") {
+                            cursor().observed_at
+                        } else {
+                            Utc::now()
+                        };
+                    } else {
+                        panic!("expected trade fixture");
+                    }
+                    event
                 } else {
                     MarketEvent::Depth(DepthUpdate {
                         symbol: "BTCUSDT".into(),
@@ -14800,7 +14820,19 @@ async fn managed_startup_feed_faults_and_mark_only_coverage() {
                     while !health.is_engaged() {
                         tokio::task::yield_now().await;
                     }
-                    assert!(health.reason().unwrap().contains("invalidated"));
+                    if case.contains("wrong-") {
+                        assert!(
+                            health
+                                .reason()
+                                .unwrap()
+                                .contains("market data source mismatch")
+                        );
+                        assert!(observed.lock().unwrap().is_empty());
+                        health.startup_ready();
+                        assert!(health.blocks_submissions());
+                    } else {
+                        assert!(health.reason().unwrap().contains("invalidated"));
+                    }
                 }
                 assert!(health.blocks_submissions());
                 stop.send(()).unwrap();

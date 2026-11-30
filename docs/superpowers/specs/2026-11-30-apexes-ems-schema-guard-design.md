@@ -563,3 +563,20 @@ all-target Clippy and format/diff checks. This verifies local subscription
 routing rather than exchange authentication or external source provenance.
 Restored single-venue mismatch and connection-change fault qualification
 remain separate follow-up work.
+
+## Restored source mismatch and changed database identity evidence
+
+The actual restored runner feed-fault matrix now includes a wrong venue,
+wrong symbol, and a wrong venue at the retained observation boundary.
+Each is rejected before callbacks and readiness, with health latched,
+one startup claim consumed and exact original checkpoint preserved.
+The connected database regression verifies identity on the same open
+connection before and after changing its search path, then restores
+the original path and confirms matching identity. Recreating an empty
+isolated fixture schema under the same name and URL changes its catalog
+identity; qualified initialization refuses before DDL. All eight OMS
+checkpoint and twelve managed startup tests passed, with strict OMS/live
+Clippy and fmt/diff checks. These tests do not establish continuous
+monitoring of every pooled connection or physical server attestation.
+Actual pool reconnection refusal and runtime health latching remain
+follow-up qualification items.
