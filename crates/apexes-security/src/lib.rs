@@ -8,7 +8,9 @@
 //!   to disk per record (control commands are rare and each matters).
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -338,12 +340,18 @@ pub struct AuditLog {
 }
 
 impl AuditLog {
-    /// Opens (creating parent directories and the file as needed) for append.
+    /// Opens for append, creating parent directories as needed.
+    /// New Unix files have mode 0600 (subject to umask); existing modes
+    /// are unchanged and must be secured by the operator.
     pub fn open(path: &Path) -> std::io::Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(path)?;
         Ok(Self {
             file: Mutex::new(file),
         })
@@ -352,18 +360,36 @@ impl AuditLog {
     /// Records one event. Failures are logged, never panic: an action
     /// that already happened must not be turned into a crash by auditing.
     pub fn record(&self, actor: &str, action: &str, detail: serde_json::Value) {
+        match self.try_record(actor, action, &detail) {
+            Ok(()) => tracing::info!(target: "audit", actor, action, %detail, "audit"),
+            Err(error) => {
+                tracing::error!(target: "audit", ?error, actor, action, %detail, "FAILED to write audit record")
+            }
+        }
+    }
+
+    /// Appends one JSON line and syncs its data. An error means durability
+    /// was not acknowledged; a partial append may already have occurred.
+    pub fn try_record(
+        &self,
+        actor: &str,
+        action: &str,
+        detail: &serde_json::Value,
+    ) -> io::Result<()> {
         let line = serde_json::json!({
             "ts": chrono::Utc::now().to_rfc3339(),
             "actor": actor,
             "action": action,
             "detail": detail,
         });
-        let mut file = self.file.lock().unwrap();
-        let result = writeln!(file, "{line}").and_then(|()| file.sync_data());
-        if let Err(error) = result {
-            tracing::error!(?error, action, "FAILED to write audit record");
-        }
-        tracing::info!(target: "audit", actor, action, %detail, "audit");
+        let mut bytes = serde_json::to_vec(&line).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("audit log lock poisoned"))?;
+        file.write_all(&bytes)?;
+        file.sync_data()
     }
 }
 
@@ -449,6 +475,114 @@ mod tests {
         assert_eq!(lines[1]["actor"], "anonymous");
         assert!(lines[0]["ts"].is_string());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_new_file_is_private_and_existing_mode_is_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("apexes-audit-mode-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        drop(AuditLog::open(&path).unwrap());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        drop(AuditLog::open(&path).unwrap());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn audit_write_failure_is_reported_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("apexes-audit-failure-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        std::fs::write(&path, b"existing\n").unwrap();
+        let log = AuditLog {
+            file: Mutex::new(File::open(&path).unwrap()),
+        };
+        assert!(
+            log.try_record("alice", "halt", &serde_json::json!({}))
+                .is_err()
+        );
+        log.record("alice", "halt", serde_json::json!({}));
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing\n");
+        drop(log);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn audit_poisoned_lock_returns_error() {
+        let dir = std::env::temp_dir().join(format!("apexes-audit-poison-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let log = AuditLog::open(&dir.join("audit.jsonl")).unwrap();
+        std::thread::scope(|scope| {
+            let result = scope
+                .spawn(|| {
+                    let _guard = log.file.lock().unwrap();
+                    panic!("test-only audit lock poison");
+                })
+                .join();
+            assert!(result.is_err());
+        });
+        assert!(
+            log.try_record("alice", "halt", &serde_json::json!({}))
+                .is_err()
+        );
+        log.record("alice", "halt", serde_json::json!({}));
+        drop(log);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn audit_concurrent_records_are_complete_json_lines() {
+        let dir =
+            std::env::temp_dir().join(format!("apexes-audit-concurrent-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        let log = AuditLog::open(&path).unwrap();
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let log = &log;
+                scope.spawn(move || {
+                    for sequence in 0..8 {
+                        log.try_record(
+                            "alice",
+                            "test",
+                            &serde_json::json!({
+                                "worker": worker, "sequence": sequence, "text": "line\nbreak"
+                            }),
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        drop(log);
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let mut observed = std::collections::BTreeSet::new();
+        for line in contents.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(record["actor"], "alice");
+            assert_eq!(record["action"], "test");
+            assert_eq!(record["detail"]["text"], "line\nbreak");
+            assert!(observed.insert((
+                record["detail"]["worker"].as_u64().unwrap(),
+                record["detail"]["sequence"].as_u64().unwrap(),
+            )));
+        }
+        assert_eq!(
+            observed,
+            (0_u64..4)
+                .flat_map(|w| (0_u64..8).map(move |s| (w, s)))
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

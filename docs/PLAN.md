@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent audit reliability increment (issue #245): [private file creation and fallible synced append](superpowers/specs/2026-12-01-apexes-audit-reliability-design.md). Preserve existing file modes, control dispatch and JSONL schema; report write/lock errors without panic or false success tracing. Four filesystem/concurrency regression tests added; hosted CI pending. No tamper-proofing or complete RBAC claim.
+
 Independent RBAC increment (issue #245): refuse duplicate control credentials across named and legacy identities, malformed credential fields without echoing supplied values, and invalid Unicode environment configuration. Identity lookup refuses ambiguous matches even if a future constructor bypasses validation. Five regression tests; local formatting/diff checks pass, hosted CI pending. Token rotation and per-instrument policy remain open.
 
 Independent message-bus increment (issue #240): [JetStream transport qualification](superpowers/specs/2026-11-30-apexes-jetstream-qualification.md). Select a bounded durable file-backed stream and verify real-server subject isolation, publish deduplication, explicit ack/redelivery, capacity refusal, and restart/replay on the isolated racknerd runner. Application adapter, replicated deployment and production recovery remain open.
