@@ -132,7 +132,23 @@ impl ValidatedState<'_> {
     }
 }
 
+/// Verify the local strategy's declared configuration fingerprint without
+/// interpreting checkpoint bytes or calling any restore hook.
+pub fn verify_strategy_config(
+    strategy: &dyn Strategy,
+    identity: &StateIdentity,
+) -> Result<(), CheckpointError> {
+    if strategy
+        .checkpoint_config_sha256()
+        .is_some_and(|digest| digest != identity.config_sha256)
+    {
+        return Err(CheckpointError::Identity);
+    }
+    Ok(())
+}
+
 fn verify_schema(strategy: &dyn Strategy, identity: &StateIdentity) -> Result<(), CheckpointError> {
+    verify_strategy_config(strategy, identity)?;
     match strategy.checkpoint_schema_version() {
         None => Err(CheckpointError::Unsupported),
         Some(version) if version != 0 && version == identity.payload_version => Ok(()),
