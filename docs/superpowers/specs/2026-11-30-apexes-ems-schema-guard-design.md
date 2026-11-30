@@ -454,3 +454,22 @@ with strict engine/live all-target Clippy and fmt/diff checks. This is
 explicit caller-supplied policy evidence, not attestation of arbitrary
 registered risk checkers, runtime policy projection or endpoint/database
 identity; those and independent external qualification remain open.
+
+## Live runtime projection and bound database refusal
+
+The engine no longer accepts duplicate live risk, timing, network,
+credential reference and database parameters alongside LaunchConfig.
+LiveModeParams holds only the runtime readiness marker and health gate;
+the actual live entry derives its settings from the same immutable
+LaunchConfig used for independent policy verification. The real engine
+preflight regression continues to qualify credential/owner/policy refusal.
+The retained-capture PostgreSQL fixture now also exercises the actual
+runner with matching independent policy and a deliberately mismatching
+EMS database URL. The existing bound-store database fingerprint refuses
+before claim, with latched health, no callbacks, exact unchanged head
+and successful fresh matching startup. Twelve engine binary tests and
+one retained-capture integration function passed; strict engine/live
+all-target Clippy and formatting/diff checks passed. This binds the EMS
+configuration to the current bound store, not independently to the original
+physical database or gateway. Independent non-secret endpoint evidence
+remains open; no database credential or URL digest is added to the receipt.

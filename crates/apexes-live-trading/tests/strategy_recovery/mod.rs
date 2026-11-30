@@ -377,6 +377,49 @@ async fn retained_source_pinned_capture_round_trips_acknowledged_publication() {
         apexes_live_trading::IndependentLaunchPolicy::new("e".repeat(64)).unwrap(),
     )
     .unwrap();
+    // Even matching policy evidence cannot redirect the EMS database away
+    // from the manager's bound checkpoint store. The mismatched URL is
+    // deliberately unusable; no attempt to connect to it is necessary.
+    {
+        let (manager, mut config, health) = fixture.manager(&reg).await;
+        config.ems_postgres_url = "intentionally-invalid-database-scope".into();
+        let mut active = Probe::new(999);
+        let mut candidate = Probe::new(0);
+        for instance in [&mut active, &mut candidate] {
+            instance.config_digest = Some(identity().config_sha256);
+            instance.source_digest = Some("d".repeat(64));
+        }
+        let observed = candidate.observed.clone();
+        let result = run_startup(
+            config,
+            &reg,
+            StrategyStartup::Restore {
+                active,
+                candidate,
+                selection: Box::new(selection.clone()),
+            },
+            manager,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ApexesError::InvalidBacktestConfig { reason }) if reason.contains("database")),
+            "unexpected database refusal"
+        );
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(health.is_engaged());
+        health.startup_ready();
+        assert!(health.blocks_submissions());
+        assert_eq!(fixture.claim_count().await, 0);
+        let mut store = fixture.store().await;
+        assert_eq!(
+            store
+                .load_strategy_checkpoint(Some(&ack))
+                .await
+                .unwrap()
+                .unwrap(),
+            prepared.envelope()
+        );
+    }
     let (manager, config, health) = fixture.manager(&reg).await;
     let mut active = Probe::new(999);
     let mut candidate = Probe::new(0);

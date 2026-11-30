@@ -631,27 +631,9 @@ async fn run_inner(
             )
             .await
         }
-        SessionMode::Live {
-            network,
-            risk_limits,
-            credentials_ref,
-            auto_derisk_live,
-            reconcile_interval,
-            ems_postgres_url,
-            stale_data_timeout_secs,
-        } => {
+        SessionMode::Live { network, .. } => {
             tracing::info!(%network, "apexes-engine: LIVE session network");
-            let live_params = LiveModeParams {
-                network,
-                risk_limits,
-                credentials_ref,
-                auto_derisk_live,
-                reconcile_interval,
-                ems_postgres_url,
-                kill_switch,
-                stale_data_timeout: stale_data_timeout_secs.map(std::time::Duration::from_secs),
-                ready,
-            };
+            let live_params = LiveModeParams { kill_switch, ready };
             run_live_mode(
                 &launch_config,
                 &registry,
@@ -859,14 +841,7 @@ async fn run_paper_mode(
 /// `too_many_arguments` threshold -- no behavior beyond that.
 struct LiveModeParams {
     ready: ReadyMarker,
-    network: apexes_core::binance_network::BinanceNetwork,
-    risk_limits: apexes_engine::LiveRiskLimits,
-    credentials_ref: String,
-    auto_derisk_live: bool,
-    reconcile_interval: std::time::Duration,
-    ems_postgres_url: String,
     kill_switch: Arc<apexes_oms::KillSwitch>,
-    stale_data_timeout: Option<std::time::Duration>,
 }
 
 fn resolve_live_inventory_owner<S: Strategy>(
@@ -907,17 +882,23 @@ async fn run_live_mode(
     stop_signal: tokio::sync::oneshot::Receiver<()>,
     credential_lookup: impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Result<(), EngineError> {
-    let LiveModeParams {
-        ready,
+    let LiveModeParams { ready, kill_switch } = live_params;
+    // One source of truth: the same immutable launch configuration used
+    // to verify the retained policy supplies all live-mode settings.
+    let SessionMode::Live {
         network,
         risk_limits,
         credentials_ref,
         auto_derisk_live,
         reconcile_interval,
         ems_postgres_url,
-        kill_switch,
-        stale_data_timeout,
-    } = live_params;
+        stale_data_timeout_secs,
+    } = launch_config.mode.clone()
+    else {
+        kill_switch.fault("live mode configuration refused");
+        return Err(EngineError::UnsupportedStrategyRecovery);
+    };
+    let stale_data_timeout = stale_data_timeout_secs.map(std::time::Duration::from_secs);
 
     let binance_gateway =
         match resolve_binance_credentials(&credentials_ref, network, credential_lookup) {
@@ -1545,16 +1526,12 @@ mod tests {
             let (control, _, _) = build_control_handle(std::time::Duration::from_secs(1));
             let (_stop, stop_rx) = tokio::sync::oneshot::channel();
             let SessionMode::Live {
-                network,
-                risk_limits,
-                credentials_ref,
-                auto_derisk_live,
-                reconcile_interval,
-                ..
-            } = live_config.mode.clone()
+                ems_postgres_url, ..
+            } = &mut live_config.mode
             else {
                 unreachable!()
             };
+            *ems_postgres_url = "intentionally-invalid-url".into();
             let refused = load_startup_strategy(&config, Some(&path)).unwrap();
             let result = runtime
                 .block_on(tokio::time::timeout(
@@ -1566,14 +1543,7 @@ mod tests {
                         control,
                         LiveModeParams {
                             ready,
-                            network,
-                            risk_limits,
-                            credentials_ref,
-                            auto_derisk_live,
-                            reconcile_interval,
-                            ems_postgres_url: "intentionally-invalid-url".into(),
                             kill_switch: gate.clone(),
-                            stale_data_timeout: None,
                         },
                         stop_rx,
                         |name| {
