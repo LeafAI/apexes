@@ -105,6 +105,7 @@ pub struct BarAggregator {
     watermark: Option<DateTime<Utc>>,
     // Connection gaps invalidate the still-open bucket, not the raw feed.
     discarded_until: HashMap<BarInterval, DateTime<Utc>>,
+    awaiting_gap_resume: bool,
 }
 
 impl BarAggregator {
@@ -116,6 +117,7 @@ impl BarAggregator {
             last_trade_at: None,
             watermark: None,
             discarded_until: HashMap::new(),
+            awaiting_gap_resume: false,
         }
     }
 
@@ -206,6 +208,33 @@ impl BarAggregator {
     pub fn discard_open_bars(&mut self) {
         for (interval, bar) in self.open_bars.drain() {
             self.discarded_until.insert(interval, bar.close_time);
+        }
+    }
+
+    /// A transport gap affects every interval, even those without an open
+    /// bucket. Defer qualification until this symbol is observed again.
+    pub(crate) fn note_connection_gap(&mut self) {
+        self.discard_open_bars();
+        self.awaiting_gap_resume = true;
+    }
+
+    /// The first observed post-gap trade establishes a conservative local
+    /// coverage boundary. Suppress all buckets overlapping the unknown
+    /// period, including initially empty symbols. Exact aligned boundaries
+    /// may start a new bucket; no missing trades are synthesized.
+    pub(crate) fn resume_after_gap(&mut self, observed_at: DateTime<Utc>) {
+        if !self.awaiting_gap_resume {
+            return;
+        }
+        self.awaiting_gap_resume = false;
+        for interval in ALL_INTERVALS {
+            if let Some((start, end)) = bucket_bounds(interval, observed_at) {
+                let cutoff = if start == observed_at { start } else { end };
+                self.discarded_until
+                    .entry(interval)
+                    .and_modify(|old| *old = (*old).max(cutoff))
+                    .or_insert(cutoff);
+            }
         }
     }
 

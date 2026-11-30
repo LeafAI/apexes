@@ -120,6 +120,11 @@ fn handle_pulse(
                     Flow::Stop
                 };
             }
+            if let MarketEvent::Trade(t) = &trade
+                && let Some(aggregator) = aggregators.get_mut(&t.symbol)
+            {
+                aggregator.resume_after_gap(now);
+            }
             forward(tx, aggregators, trade)
         }
         Pulse::Tick => {
@@ -146,7 +151,7 @@ fn handle_pulse(
         }
         Pulse::Disconnected => {
             for agg in aggregators.values_mut() {
-                agg.discard_open_bars();
+                agg.note_connection_gap();
             }
             Flow::Continue
         }
@@ -350,6 +355,43 @@ mod tests {
             trade_id: None,
             timestamp: at(seconds),
         })
+    }
+
+    #[test]
+    fn quiet_gap_suppresses_partial_buckets_for_previously_empty_symbols() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut aggregators = HashMap::from([(
+            "BTCUSDT".into(),
+            BarAggregator::new("BTCUSDT", Venue::Binance),
+        )]);
+        handle_pulse(&tx, &mut aggregators, Pulse::Disconnected, at(3));
+        handle_pulse(&tx, &mut aggregators, Pulse::Tick, at(62));
+        let event = trade("BTCUSDT", 62, 100);
+        let observed = at(62) + chrono::TimeDelta::milliseconds(500);
+        handle_pulse(&tx, &mut aggregators, Pulse::Item(event.clone()), observed);
+        assert_eq!(rx.try_recv().unwrap(), event);
+        handle_pulse(&tx, &mut aggregators, Pulse::Tick, at(65));
+        assert!(
+            rx.try_recv().is_err(),
+            "first partial second must not be emitted"
+        );
+        let event = trade("BTCUSDT", 66, 101);
+        handle_pulse(&tx, &mut aggregators, Pulse::Item(event.clone()), at(66));
+        assert_eq!(rx.try_recv().unwrap(), event);
+        handle_pulse(&tx, &mut aggregators, Pulse::Tick, at(69));
+        let MarketEvent::Bar(bar) = rx.try_recv().unwrap() else {
+            panic!("expected full post-gap second")
+        };
+        assert_eq!((bar.open_time, bar.close_time), (at(66), at(67)));
+        handle_pulse(&tx, &mut aggregators, Pulse::Tick, at(122));
+        assert!(rx.try_recv().is_err(), "partial minute must not be emitted");
+        let event = trade("BTCUSDT", 123, 102);
+        handle_pulse(&tx, &mut aggregators, Pulse::Item(event.clone()), at(123));
+        assert_eq!(rx.try_recv().unwrap(), event);
+        handle_pulse(&tx, &mut aggregators, Pulse::Tick, at(182));
+        let bars: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(bars.len(), 2);
+        assert!(bars.iter().any(|event| matches!(event, MarketEvent::Bar(b) if b.open_time == at(120) && b.close_time == at(180))));
     }
 
     #[test]
