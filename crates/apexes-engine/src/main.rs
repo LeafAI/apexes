@@ -433,13 +433,20 @@ fn load_startup_strategy(
         return Err(EngineError::UnsupportedStrategyRecovery);
     };
     let selection = RecoverySelection::read(path)?;
+    let source_sha256 = selection
+        .source_sha256()
+        .ok_or(EngineError::StrategyRecoveryFingerprint)?;
     let build = || -> Result<Box<dyn Strategy>, EngineError> {
         let strategy =
-            apexes_strategy::drift_dsl::DriftScriptStrategy::from_file_with_scoped_checkpoints(
+            apexes_strategy::drift_dsl::DriftScriptStrategy::from_file_with_verified_scoped_checkpoints(
                 script,
                 selection.initial_params(),
                 &config.instruments,
-            )?;
+                source_sha256,
+            ).map_err(|error| match error {
+                apexes_strategy::StrategyError::Checkpoint(apexes_strategy::checkpoint::CheckpointError::Identity) => EngineError::StrategyRecoveryFingerprint,
+                other => other.into(),
+            })?;
         if strategy.scoped_config_sha256()
             != Some(selection.receipt().identity.config_sha256.as_str())
         {
@@ -1265,13 +1272,28 @@ mod tests {
         };
         let bytes = capture(&strategy, identity.clone(), cursor).unwrap();
         let receipt = verify_checkpoint(&bytes, &identity, cursor).unwrap();
-        let selection =
-            RecoverySelection::new("b".repeat(64), receipt.clone(), params.clone()).unwrap();
+        let source_sha256 = strategy.scoped_source_sha256().unwrap().to_string();
+        let selection = RecoverySelection::new_source_pinned(
+            "b".repeat(64),
+            receipt.clone(),
+            params.clone(),
+            source_sha256.clone(),
+        )
+        .unwrap();
         let dir =
             std::env::temp_dir().join(format!("apexes-engine-restore-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("receipt.json");
         selection.write_new(&path).unwrap();
+        let unpinned = dir.join("unpinned.json");
+        RecoverySelection::new("b".repeat(64), receipt.clone(), params.clone())
+            .unwrap()
+            .write_new(&unpinned)
+            .unwrap();
+        assert!(matches!(
+            load_startup_strategy(&config, Some(&unpinned)),
+            Err(EngineError::StrategyRecoveryFingerprint)
+        ));
         // A validly formed but unrelated digest must not authorize live startup.
         let mut wrong_identity = identity.clone();
         wrong_identity.config_sha256 = "a".repeat(64);
@@ -1279,19 +1301,25 @@ mod tests {
         let mut wrong_receipt = receipt.clone();
         wrong_receipt.identity = wrong_identity;
         let wrong_path = dir.join("wrong.json");
-        RecoverySelection::new("b".repeat(64), wrong_receipt, params.clone())
-            .unwrap()
-            .write_new(&wrong_path)
-            .unwrap();
+        RecoverySelection::new_source_pinned(
+            "b".repeat(64),
+            wrong_receipt,
+            params.clone(),
+            source_sha256.clone(),
+        )
+        .unwrap()
+        .write_new(&wrong_path)
+        .unwrap();
         assert!(matches!(
             load_startup_strategy(&config, Some(&wrong_path)),
             Err(EngineError::StrategyRecoveryFingerprint)
         ));
         let wrong_params_path = dir.join("wrong-params.json");
-        RecoverySelection::new(
+        RecoverySelection::new_source_pinned(
             "b".repeat(64),
             receipt.clone(),
             HashMap::from([("hot".into(), dec!(8))]),
+            source_sha256.clone(),
         )
         .unwrap()
         .write_new(&wrong_params_path)
@@ -1318,7 +1346,7 @@ mod tests {
         config.instruments.reverse();
         let changed_script = dir.join("changed.drift");
         let mut source = std::fs::read_to_string(&script).unwrap();
-        source.push('\n');
+        source.push_str("\nthis is deliberately invalid syntax @@@");
         std::fs::write(&changed_script, source).unwrap();
         config.strategy_ref = apexes_engine::StrategyRef::DriftScript {
             path: changed_script,

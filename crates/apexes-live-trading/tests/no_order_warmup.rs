@@ -102,7 +102,13 @@ fn receipt(
     let selected = checkpoint::verify_checkpoint(&bytes, &identity, through).unwrap();
     let opening = opening(&selected, records, instruments, "b");
     (
-        RecoverySelection::new("b".repeat(64), selected, params).unwrap(),
+        RecoverySelection::new_source_pinned(
+            "b".repeat(64),
+            selected,
+            params,
+            strategy.scoped_source_sha256().unwrap().into(),
+        )
+        .unwrap(),
         opening,
     )
 }
@@ -195,9 +201,28 @@ fn independently_selected_warmup_matches_reference_and_refuses_changed_history()
         inspect_no_order_warmup(&selection, &script(), &instruments, &evidence, &future),
         Err(WarmupInspectionError::Evidence(_))
     ));
-    let wrong_params =
-        RecoverySelection::new("b".repeat(64), selection.receipt().clone(), HashMap::new())
-            .unwrap();
+    let wrong_source = RecoverySelection::new_source_pinned(
+        "b".repeat(64),
+        selection.receipt().clone(),
+        selection.initial_params(),
+        "f".repeat(64),
+    )
+    .unwrap();
+    assert!(matches!(
+        inspect_no_order_warmup(&wrong_source, &script(), &instruments, &evidence, &records),
+        Err(WarmupInspectionError::Strategy(
+            apexes_strategy::StrategyError::Checkpoint(
+                apexes_strategy::checkpoint::CheckpointError::Identity
+            )
+        ))
+    ));
+    let wrong_params = RecoverySelection::new_source_pinned(
+        "b".repeat(64),
+        selection.receipt().clone(),
+        HashMap::new(),
+        selection.source_sha256().unwrap().into(),
+    )
+    .unwrap();
     assert!(matches!(
         inspect_no_order_warmup(&wrong_params, &script(), &instruments, &evidence, &records),
         Err(WarmupInspectionError::Mismatch)

@@ -336,3 +336,28 @@ of trusted source provenance, qualified historical completeness or full
 configuration identity for strategies without the optional hook. Existing
 scoped Drift checkpoints with unrelated digests must not be rewritten or
 automatically migrated. Independent review and external evidence remain open.
+
+## Independently retained source pin
+
+`RecoverySelection::new_source_pinned` creates a version-2 receipt with
+a lowercase SHA-256 source digest. Retain the original qualified
+constructor's `scoped_source_sha256()` and `scoped_config_sha256()`
+with the acknowledged checkpoint and original overrides. Do not compute
+a replacement source pin from a candidate during recovery. Version-1
+generic receipts retain canonical encoding and existing generic behavior;
+the explicit engine Drift loader now refuses them. The verified scoped
+constructor hashes the same bytes it parses before any parsing or
+interpreter evaluation, and the engine verifies the configuration digest
+of both independently constructed instances. Programmatic version-2
+startup checks both source identities before claim, including missing
+identity refusal; pinned offline warm-up verifies the source before
+construction. Tests cover unpinned and wrong-source loader refusal
+(including changed invalid syntax), canonical receipt version/digest
+validation, exact retained checkpoint and zero claims on programmatic
+refusal, fresh matching admission and pinned warm-up. Twelve engine,
+three receipt, twelve startup, two scoped Drift and two offline warm-up
+functions passed (31 total); strict strategy/engine/live all-target
+Clippy, fmt and diff checks passed. The trusted origin and retention of
+the receipt, dependencies/interpreter qualification, launch/account
+identity and source completeness remain operator/external prerequisites.
+No automatic receipt migration, signing or trust establishment is implied.

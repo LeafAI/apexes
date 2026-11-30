@@ -68,7 +68,7 @@ impl DriftScriptStrategy {
     /// level -- construction fails closed, never producing a
     /// partially-usable instance.
     pub fn from_file(path: &Path) -> Result<Self, StrategyError> {
-        Self::from_file_inner(path, std::collections::HashMap::new(), None)
+        Self::from_file_inner(path, std::collections::HashMap::new(), None, None)
     }
 
     /// Like `from_file`, but registers a `param(name, default)` native
@@ -81,7 +81,7 @@ impl DriftScriptStrategy {
         path: &Path,
         overrides: std::collections::HashMap<String, rust_decimal::Decimal>,
     ) -> Result<Self, StrategyError> {
-        Self::from_file_inner(path, overrides, None)
+        Self::from_file_inner(path, overrides, None, None)
     }
 
     /// Explicitly opt in for a script whose complete risk-relevant mutable
@@ -95,7 +95,30 @@ impl DriftScriptStrategy {
         overrides: HashMap<String, Decimal>,
         instruments: &[apexes_core::Instrument],
     ) -> Result<Self, StrategyError> {
-        Self::from_file_inner(path, overrides, Some(instruments))
+        Self::from_file_inner(path, overrides, Some(instruments), None)
+    }
+
+    /// Construct only from exact independently selected source bytes. The
+    /// hash is checked on the same bytes that are parsed, before evaluation.
+    pub fn from_file_with_verified_scoped_checkpoints(
+        path: &Path,
+        overrides: HashMap<String, Decimal>,
+        instruments: &[apexes_core::Instrument],
+        expected_source_sha256: &str,
+    ) -> Result<Self, StrategyError> {
+        Self::from_file_inner(
+            path,
+            overrides,
+            Some(instruments),
+            Some(expected_source_sha256),
+        )
+    }
+
+    /// Exact hash of the source bytes used for this scoped constructor.
+    pub fn scoped_source_sha256(&self) -> Option<&str> {
+        self.checkpoint_config
+            .as_ref()
+            .map(|config| config.source_sha256.as_str())
     }
 
     /// Versioned, domain-separated digest of the exact source hash, initial
@@ -110,6 +133,7 @@ impl DriftScriptStrategy {
         path: &Path,
         overrides: std::collections::HashMap<String, rust_decimal::Decimal>,
         checkpoint_instruments: Option<&[apexes_core::Instrument]>,
+        expected_source_sha256: Option<&str>,
     ) -> Result<Self, StrategyError> {
         let checkpoint_scope = checkpoint_instruments
             .map(InstrumentKey::from_instruments)
@@ -119,6 +143,10 @@ impl DriftScriptStrategy {
             source,
         })?;
 
+        let source_sha256 = format!("{:x}", Sha256::digest(source.as_bytes()));
+        if expected_source_sha256.is_some_and(|expected| expected != source_sha256) {
+            return Err(CheckpointError::Identity.into());
+        }
         let stmts = ScriptParser::new()
             .parse(&source)
             .map_err(|e| StrategyError::Parse(e.to_string()))?;
@@ -178,7 +206,7 @@ impl DriftScriptStrategy {
 
         let checkpoint_config = match checkpoint_scope {
             Some(instruments) => Some(ScopedConfig {
-                source_sha256: format!("{:x}", Sha256::digest(source.as_bytes())),
+                source_sha256,
                 instruments,
                 initial_params: params.checkpoint()?,
             }),
@@ -402,6 +430,10 @@ impl Strategy for DriftScriptStrategy {
 
     fn checkpoint_config_sha256(&self) -> Option<&str> {
         self.scoped_config_sha256()
+    }
+
+    fn checkpoint_source_sha256(&self) -> Option<&str> {
+        self.scoped_source_sha256()
     }
 
     fn checkpoint_payload(&self) -> Result<String, CheckpointError> {

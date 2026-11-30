@@ -51,11 +51,19 @@ pub fn inspect_no_order_warmup(
         .map(|i| (i.venue, i.symbol.clone()))
         .collect::<Vec<_>>();
     opening.verify_history(selection.owner_fingerprint(), target, &scope, records)?;
-    let mut candidate = DriftScriptStrategy::from_file_with_scoped_checkpoints(
-        script,
-        selection.initial_params(),
-        instruments,
-    )?;
+    let mut candidate = match selection.source_sha256() {
+        Some(source_sha256) => DriftScriptStrategy::from_file_with_verified_scoped_checkpoints(
+            script,
+            selection.initial_params(),
+            instruments,
+            source_sha256,
+        ),
+        None => DriftScriptStrategy::from_file_with_scoped_checkpoints(
+            script,
+            selection.initial_params(),
+            instruments,
+        ),
+    }?;
     checkpoint::verify_strategy_config(&candidate, &target.identity)
         .map_err(|_| WarmupInspectionError::Mismatch)?;
     for record in records {

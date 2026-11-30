@@ -53,6 +53,11 @@ pub trait Strategy: Send {
         None
     }
 
+    /// Optional exact source identity for source-pinned recovery selections.
+    fn checkpoint_source_sha256(&self) -> Option<&str> {
+        None
+    }
+
     /// Opt-in state serialization. Never include credentials or exchange secrets.
     fn checkpoint_payload(&self) -> Result<String, crate::checkpoint::CheckpointError> {
         Err(crate::checkpoint::CheckpointError::Unsupported)
@@ -136,6 +141,10 @@ impl Strategy for Box<dyn Strategy> {
 
     fn checkpoint_config_sha256(&self) -> Option<&str> {
         (**self).checkpoint_config_sha256()
+    }
+
+    fn checkpoint_source_sha256(&self) -> Option<&str> {
+        (**self).checkpoint_source_sha256()
     }
 
     fn checkpoint_payload(&self) -> Result<String, crate::checkpoint::CheckpointError> {
