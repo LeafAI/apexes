@@ -93,7 +93,7 @@ fn receipt(
     let identity = StateIdentity {
         strategy: "warmup-test".into(),
         revision: "1".into(),
-        config_sha256: "a".repeat(64),
+        config_sha256: strategy.scoped_config_sha256().unwrap().into(),
         scope: "test".into(),
         payload_version: 1,
     };

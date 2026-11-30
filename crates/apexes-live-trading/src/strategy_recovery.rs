@@ -238,6 +238,8 @@ impl<S: Strategy> StrategyStartup<S> {
                 }
                 selection.validate()?;
                 let receipt = selection.receipt();
+                apexes_strategy::checkpoint::verify_strategy_config(&active, &receipt.identity)?;
+                apexes_strategy::checkpoint::verify_strategy_config(&candidate, &receipt.identity)?;
                 let bytes = manager
                     .claim_strategy_startup(
                         receipt,

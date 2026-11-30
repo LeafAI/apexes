@@ -400,6 +400,10 @@ impl Strategy for DriftScriptStrategy {
         self.checkpoint_config.as_ref().map(|_| 1)
     }
 
+    fn checkpoint_config_sha256(&self) -> Option<&str> {
+        self.scoped_config_sha256()
+    }
+
     fn checkpoint_payload(&self) -> Result<String, CheckpointError> {
         let config = self
             .checkpoint_config

@@ -17,6 +17,7 @@ struct Probe {
     observed: Arc<std::sync::Mutex<Vec<u64>>>,
     observed_at: Arc<std::sync::Mutex<Vec<chrono::DateTime<Utc>>>>,
     fail_restore: bool,
+    config_digest: Option<String>,
 }
 
 impl Probe {
@@ -26,6 +27,7 @@ impl Probe {
             observed: Default::default(),
             observed_at: Default::default(),
             fail_restore: false,
+            config_digest: None,
         }
     }
 }
@@ -40,6 +42,10 @@ impl Strategy for Probe {
 
     fn checkpoint_schema_version(&self) -> Option<u32> {
         Some(1)
+    }
+
+    fn checkpoint_config_sha256(&self) -> Option<&str> {
+        self.config_digest.as_deref()
     }
 
     fn checkpoint_payload(&self) -> Result<String, CheckpointError> {
@@ -217,6 +223,75 @@ fn restore_startup(selection: RecoverySelection, candidate: Probe) -> StrategySt
         active: Probe::new(999),
         candidate,
         selection: Box::new(selection),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn restored_startup_checks_both_declared_fingerprints_before_claim() {
+    for wrong_active in [true, false] {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let reg = registry();
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let mut active = Probe::new(999);
+        let mut candidate = Probe::new(0);
+        let expected = &selection.receipt().identity.config_sha256;
+        active.config_digest = Some(if wrong_active {
+            "a".repeat(64)
+        } else {
+            expected.clone()
+        });
+        candidate.config_digest = Some(if wrong_active {
+            expected.clone()
+        } else {
+            "a".repeat(64)
+        });
+        let observed = candidate.observed.clone();
+        let startup = StrategyStartup::Restore {
+            active,
+            candidate,
+            selection: Box::new(selection.clone()),
+        };
+        assert!(run_startup(config, &reg, startup, manager).await.is_err());
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(health.is_engaged());
+        assert_eq!(fixture.claim_count().await, 0);
+        let mut store = fixture.store().await;
+        assert_eq!(
+            store
+                .load_strategy_checkpoint(Some(selection.receipt()))
+                .await
+                .unwrap()
+                .unwrap(),
+            capture(&Probe::new(42), identity(), cursor()).unwrap()
+        );
+        drop(store);
+        // A new explicitly qualified attempt may claim the unchanged head.
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let mut active = Probe::new(999);
+        let mut candidate = Probe::new(0);
+        active.config_digest = Some(expected.clone());
+        candidate.config_digest = Some(expected.clone());
+        let observed = candidate.observed.clone();
+        assert!(
+            run_startup(
+                config,
+                &reg,
+                StrategyStartup::Restore {
+                    active,
+                    candidate,
+                    selection: Box::new(selection)
+                },
+                manager
+            )
+            .await
+            .is_ok()
+        );
+        assert!(!observed.lock().unwrap().is_empty());
+        assert!(!health.is_engaged());
+        assert_eq!(fixture.claim_count().await, 1);
+        fixture.cleanup().await;
     }
 }
 

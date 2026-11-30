@@ -56,6 +56,8 @@ pub fn inspect_no_order_warmup(
         selection.initial_params(),
         instruments,
     )?;
+    checkpoint::verify_strategy_config(&candidate, &target.identity)
+        .map_err(|_| WarmupInspectionError::Mismatch)?;
     for record in records {
         candidate
             .warmup_observation(&record.event, record.cursor.observed_at)

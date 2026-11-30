@@ -46,6 +46,13 @@ pub trait Strategy: Send {
         None
     }
 
+    /// Optional independently computed configuration identity. Strategies
+    /// exposing this digest require exact equality at capture and restore.
+    /// None preserves the external-identity contract of other strategies.
+    fn checkpoint_config_sha256(&self) -> Option<&str> {
+        None
+    }
+
     /// Opt-in state serialization. Never include credentials or exchange secrets.
     fn checkpoint_payload(&self) -> Result<String, crate::checkpoint::CheckpointError> {
         Err(crate::checkpoint::CheckpointError::Unsupported)
@@ -125,6 +132,10 @@ impl Strategy for Box<dyn Strategy> {
 
     fn checkpoint_schema_version(&self) -> Option<u32> {
         (**self).checkpoint_schema_version()
+    }
+
+    fn checkpoint_config_sha256(&self) -> Option<&str> {
+        (**self).checkpoint_config_sha256()
     }
 
     fn checkpoint_payload(&self) -> Result<String, crate::checkpoint::CheckpointError> {

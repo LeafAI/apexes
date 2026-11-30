@@ -314,3 +314,25 @@ This is a scoped strategy fingerprint, not proof of interpreter dependency
 versions, whole-engine configuration, network/account identity, external
 source provenance or qualified warm-up. Generic programmatic admission
 and capture-side production qualification remain open.
+
+## Capture and programmatic admission fingerprint verification
+
+The optional `Strategy::checkpoint_config_sha256` hook (forwarded through
+boxed strategies) exposes an independently computed configuration identity.
+Scoped Drift implements it using the frozen versioned digest. Generic
+checkpoint capture and restore reject mismatches before payload operations;
+strategies without the hook retain their existing external identity contract.
+Both active and candidate fingerprints are checked before a live startup
+claim; offline no-order warm-up checks configuration before callbacks and
+retains its mismatch result. Real scoped Drift tests now use the constructor
+digest at capture and reject an unrelated digest, while preserving exact
+hot-parameter restart behavior. A PostgreSQL runner fixture checks each
+instance independently, with zero claims/no callbacks/exact unchanged head
+on refusal and successful fresh matching admission. Twelve engine binary,
+two scoped Drift, two offline warm-up, eleven startup and thirteen checkpoint
+test functions passed (40 distinct functions); strict strategy/engine/live
+all-target Clippy, formatting and diff checks passed. This is not proof
+of trusted source provenance, qualified historical completeness or full
+configuration identity for strategies without the optional hook. Existing
+scoped Drift checkpoints with unrelated digests must not be rewritten or
+automatically migrated. Independent review and external evidence remain open.

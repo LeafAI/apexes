@@ -1275,8 +1275,9 @@ mod tests {
         // A validly formed but unrelated digest must not authorize live startup.
         let mut wrong_identity = identity.clone();
         wrong_identity.config_sha256 = "a".repeat(64);
-        let wrong_bytes = capture(&strategy, wrong_identity.clone(), cursor).unwrap();
-        let wrong_receipt = verify_checkpoint(&wrong_bytes, &wrong_identity, cursor).unwrap();
+        assert!(capture(&strategy, wrong_identity.clone(), cursor).is_err());
+        let mut wrong_receipt = receipt.clone();
+        wrong_receipt.identity = wrong_identity;
         let wrong_path = dir.join("wrong.json");
         RecoverySelection::new("b".repeat(64), wrong_receipt, params.clone())
             .unwrap()
