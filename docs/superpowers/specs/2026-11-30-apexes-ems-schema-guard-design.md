@@ -268,3 +268,18 @@ occurs, and readiness cannot subsequently be granted. Nine startup, eight
 atomic and one multi-instrument PostgreSQL regression passed; strict
 OMS/EMS/live all-target Clippy and formatting/diff checks passed. This
 does not independently qualify all registry failures or scope binding.
+
+## Restored OMS scope admission
+
+A real restored-runner fixture reproduced admission of a changed configured
+symbol against the manager's different bound scope. Before consuming the
+claim, the runner now requires exact nonempty Binance Spot symbol/currency
+coverage with no duplicates or unsupported instruments. Seven refusal cases
+cover symbol, currency, venue, asset class, duplicate, empty configuration
+and empty bound scope. No callbacks or claims occur, health latches and
+the exact original checkpoint survives. Ten startup, eight atomic, one
+multi-instrument and one successful restoration regression passed; strict
+OMS/EMS/live all-target Clippy and fmt/diff checks passed. The check binds
+the OMS execution projection to runner configuration, not the operator's
+opaque StateIdentity scope or config fingerprint. Independent strategy
+source and configuration evidence remains an explicit prerequisite.
