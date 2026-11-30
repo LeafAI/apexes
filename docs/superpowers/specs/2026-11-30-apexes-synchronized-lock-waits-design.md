@@ -1,0 +1,23 @@
+# F04.05 — Synchronized claim/head wait cycles
+
+Extend the existing actual atomic batch transport regression. For both
+original-unchanged and acknowledged outcomes, an independent PostgreSQL
+transaction holds the checkpoint head. The production outcome inspector
+locks the startup claim and waits for the head. A third connection observes
+the inspector's blocking PID through PostgreSQL before the head owner
+requests the startup claim. Observe both blocking edges before accepting
+that the cycle occurred. No sleeps or synthetic lock-order model establish
+the cycle.
+
+Require the inspector to refuse, the competing transaction to acquire the
+released claim and roll back, and an exact reinspection to return the
+original independently selected outcome. The ten-second outer test bound
+is a failure condition, not evidence of refusal. The existing production
+lock timeout breaks the exercised cycle; no production code is changed.
+
+Targeted PostgreSQL integration test (five transport scenarios including
+the two observed cycles), Rust 1.99.0 locked integration-target strict
+Clippy, formatting and diff checks passed locally. Hosted CI and independent
+review remain required. This is not a global deadlock proof: competing
+publication-side waits and other cancellation interleavings remain open.
+Do not enable repeatable startup claims or runtime restoration.

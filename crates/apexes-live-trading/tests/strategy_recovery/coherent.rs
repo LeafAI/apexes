@@ -3000,6 +3000,15 @@ async fn exercise_periodic_candidates(
                     );
                 }
             }
+            if matches!(
+                transport,
+                Some(
+                    super::commit_transport::Fault::Before | super::commit_transport::Fault::After
+                )
+            ) {
+                exercise_claim_head_wait_cycle(&pool, &mut store, earlier, *last, &intent, state)
+                    .await;
+            }
             // A conflict is neither a confirmed commit nor a confirmed
             // unchanged predecessor. In particular, a partial batch
             // cannot be interpreted as rollback.
@@ -3064,6 +3073,94 @@ async fn exercise_periodic_candidates(
         std::fs::remove_dir_all(staging_dir).unwrap();
         fixture.cleanup().await;
     }
+}
+
+// The production inspector holds the claim before waiting on the head.
+// Independently observe its actual PostgreSQL wait edge before requesting
+// the claim from the head owner; then observe the reverse edge as well.
+async fn exercise_claim_head_wait_cycle(
+    pool: &sqlx::PgPool,
+    store: &mut OrderStore,
+    earlier: &[apexes_live_trading::periodic_candidate_receipt::PeriodicCandidateReceiptSelection<'_>],
+    final_selected: apexes_live_trading::periodic_candidate_receipt::PeriodicCandidateReceiptSelection<'_>,
+    intent: &apexes_live_trading::final_stop_staging::BatchPublicationIntent,
+    state: apexes_oms::BatchCommitState,
+) {
+    use apexes_live_trading::periodic_batch::resolve_periodic_batch_commit;
+    let mut blocker = pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT singleton FROM strategy_checkpoint_head FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let mut observer = pool.acquire().await.unwrap();
+    let contend =
+        async {
+            let inspector_pid = loop {
+                let pid: Option<i32> = sqlx::query_scalar(
+                    "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                )
+                .bind(blocker_pid)
+                .fetch_optional(&mut *observer)
+                .await
+                .unwrap();
+                if let Some(pid) = pid {
+                    break pid;
+                }
+                tokio::task::yield_now().await;
+            };
+            let reverse_wait =
+                sqlx::query("SELECT singleton FROM strategy_checkpoint_startup_claim FOR UPDATE")
+                    .execute(&mut *blocker);
+            let observe_cycle =
+                async {
+                    loop {
+                        let cycle: bool = sqlx::query_scalar(
+                    "SELECT $1 = ANY(pg_blocking_pids($2)) AND $2 = ANY(pg_blocking_pids($1))",
+                ).bind(blocker_pid).bind(inspector_pid).fetch_one(&mut *observer).await.unwrap();
+                        if cycle {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                };
+            let (claimed, ()) = tokio::join!(reverse_wait, observe_cycle);
+            claimed.unwrap();
+            blocker.rollback().await.unwrap();
+        };
+    let (refused, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            resolve_periodic_batch_commit(
+                store,
+                earlier,
+                final_selected,
+                &intent.batch_sha256,
+                &intent.terminal
+            ),
+            contend,
+        )
+    })
+    .await
+    .expect("both PostgreSQL wait edges must be observed and resolve within the bound");
+    assert!(
+        refused.is_err(),
+        "cycle must not acknowledge unavailable evidence"
+    );
+    assert_eq!(
+        resolve_periodic_batch_commit(
+            store,
+            earlier,
+            final_selected,
+            &intent.batch_sha256,
+            &intent.terminal
+        )
+        .await
+        .unwrap(),
+        state
+    );
 }
 
 #[tokio::test]
