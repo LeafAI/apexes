@@ -33,9 +33,10 @@ use apexes_core::Instrument;
 use apexes_storage::StorageReader;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{Query, Request, State};
 use axum::http::header;
-use axum::response::IntoResponse;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
@@ -114,6 +115,27 @@ pub fn build_app_with_metrics(
     network: Option<String>,
     metrics_token: Option<Arc<apexes_security::BearerToken>>,
 ) -> Router {
+    build_app_with_access_audit(
+        gateway,
+        storage_reader,
+        instruments,
+        token,
+        network,
+        metrics_token,
+        None,
+    )
+}
+
+/// Opt in to gateway request audit without changing access policy.
+pub fn build_app_with_access_audit(
+    gateway: Arc<Gateway>,
+    storage_reader: Option<Arc<StorageReader>>,
+    instruments: Vec<Instrument>,
+    token: Option<Arc<apexes_security::BearerToken>>,
+    network: Option<String>,
+    metrics_token: Option<Arc<apexes_security::BearerToken>>,
+    audit: Option<Arc<apexes_security::AuditLog>>,
+) -> Router {
     let metrics_gateway = Arc::clone(&gateway);
     let state = AppState {
         gateway,
@@ -124,26 +146,83 @@ pub fn build_app_with_metrics(
     let market = Router::new()
         .route("/market", get(market_handler))
         .with_state(state);
-    let market = match token {
-        Some(token) => market.route_layer(axum::middleware::from_fn_with_state(
-            token,
-            apexes_security::require_bearer,
-        )),
-        None => market,
-    };
+    let market = access_layer(market, token, audit.clone(), "market");
     let app = market.route("/healthz", get(|| async { "ok\n" }));
     if let Some(token) = metrics_token {
         let metrics = Router::new()
             .route("/metrics", get(metrics_handler))
-            .with_state(metrics_gateway)
-            .route_layer(axum::middleware::from_fn_with_state(
-                token,
-                apexes_security::require_bearer,
-            ));
-        app.merge(metrics)
+            .with_state(metrics_gateway);
+        app.merge(access_layer(metrics, Some(token), audit, "metrics"))
     } else {
         app
     }
+}
+
+#[derive(Clone)]
+struct AccessState {
+    token: Option<Arc<apexes_security::BearerToken>>,
+    audit: Arc<apexes_security::AuditLog>,
+    route: &'static str,
+}
+
+fn access_layer(
+    router: Router,
+    token: Option<Arc<apexes_security::BearerToken>>,
+    audit: Option<Arc<apexes_security::AuditLog>>,
+    route: &'static str,
+) -> Router {
+    if let Some(audit) = audit {
+        router.route_layer(axum::middleware::from_fn_with_state(
+            AccessState {
+                token,
+                audit,
+                route,
+            },
+            audit_access,
+        ))
+    } else if let Some(token) = token {
+        router.route_layer(axum::middleware::from_fn_with_state(
+            token,
+            apexes_security::require_bearer,
+        ))
+    } else {
+        router
+    }
+}
+
+async fn audit_access(State(state): State<AccessState>, request: Request, next: Next) -> Response {
+    let authorized = state
+        .token
+        .as_ref()
+        .is_none_or(|token| token.check_headers(request.headers()));
+    let actor = match (authorized, state.token.is_some(), state.route) {
+        (false, _, _) => "denied",
+        (true, false, _) => "anonymous",
+        (true, true, "market") => "market-shared",
+        (true, true, _) => "metrics-shared",
+    };
+    let response = if authorized {
+        next.run(request).await
+    } else {
+        tracing::warn!(
+            route = state.route,
+            "rejected request: missing/invalid bearer token"
+        );
+        apexes_security::unauthorized()
+    };
+    let detail = serde_json::json!({
+        "route": state.route,
+        "authorized": authorized,
+        "status": response.status().as_u16(),
+    });
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        state.audit.record(actor, "gateway_access", detail);
+    })
+    .await
+    {
+        tracing::error!(?error, "gateway audit task failed");
+    }
+    response
 }
 
 async fn metrics_handler(State(gateway): State<Arc<Gateway>>) -> impl IntoResponse {

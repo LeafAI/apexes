@@ -707,3 +707,7 @@ and full historical provenance are not supplied by this model.
 Automatic liquidation and de-risking remain immediate. Live launch
 rejects the policy. Omission retains prior simulation timing behavior.
 Crossing-limit and queue calibration remain open.
+
+### Optional gateway access audit
+
+Set `APEXES_GATEWAY_AUDIT_LOG=/absolute/private/path/gateway-audit.jsonl` before gateway startup to record access decisions and HTTP status for /market and enabled /metrics. The gateway refuses startup if the configured file cannot be opened. Omit the variable to retain prior behavior. New Unix files use 0600 (subject to umask); protect existing files and parent directories yourself. Health is excluded; an HTTP 101 record is not a completed session. No raw bearer, query or request headers are recorded. Runtime append failures are traced and do not change authorization. Each append is synced before returning the response; account for scrape volume, storage capacity and latency. Use distinct audit files per gateway; no automatic rotation or tamper resistance is supplied.
