@@ -73,24 +73,49 @@ struct CheckpointLease<'a> {
     gate: Option<&'a crate::KillSwitch>,
 }
 
-impl<'a> CheckpointLease<'a> {
-    async fn begin(self) -> Result<(&'a str, Transaction<'a, Postgres>)> {
-        let mut tx = self.connection.begin_with(CHECKPOINT_TRANSACTION).await?;
+#[derive(Clone, Copy)]
+struct CheckpointIdentity<'a> {
+    expected: Option<&'a super::ConnectedDatabaseIdentity>,
+    gate: Option<&'a crate::KillSwitch>,
+}
+
+impl CheckpointIdentity<'_> {
+    async fn verify(self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
         if let Some(expected) = self.expected {
             let check = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                expected.verify_connection(&mut tx),
+                expected.verify_connection(tx),
             )
             .await;
             if !matches!(check, Ok(Ok(()))) {
                 if let Some(gate) = self.gate {
                     gate.fault("checkpoint connected database identity refused");
                 }
-                tx.rollback().await?;
                 return Err(CheckpointStoreError::DatabaseIdentity);
             }
         }
-        Ok((self.owner, tx))
+        Ok(())
+    }
+
+    async fn qualify<T>(self, tx: &mut Transaction<'_, Postgres>, result: Result<T>) -> Result<T> {
+        let value = result?;
+        self.verify(tx).await?;
+        Ok(value)
+    }
+}
+
+impl<'a> CheckpointLease<'a> {
+    async fn begin(self) -> Result<(&'a str, Transaction<'a, Postgres>, CheckpointIdentity<'a>)> {
+        let mut tx = self.connection.begin_with(CHECKPOINT_TRANSACTION).await?;
+        let identity = CheckpointIdentity {
+            expected: self.expected,
+            gate: self.gate,
+        };
+        if let Err(error) = identity.verify(&mut tx).await {
+            tx.rollback().await?;
+            return Err(error);
+        }
+        Ok((self.owner, tx, identity))
     }
 }
 
@@ -441,7 +466,7 @@ impl OrderStore {
         expected: Option<&CheckpointReceipt>,
     ) -> Result<Option<Vec<u8>>> {
         let lease = self.checkpoint_connection()?;
-        let (owner, mut tx) = lease.begin().await?;
+        let (owner, mut tx, identity_guard) = lease.begin().await?;
         let selected = async {
             sqlx::query("SET LOCAL lock_timeout = '250ms'")
                 .execute(&mut *tx)
@@ -456,6 +481,7 @@ impl OrderStore {
             select_head(&mut tx, owner, expected).await
         }
         .await;
+        let selected = identity_guard.qualify(&mut tx, selected).await;
         tx.rollback().await?;
         selected
     }
@@ -467,7 +493,7 @@ impl OrderStore {
             return Ok(());
         }
         let lease = self.checkpoint_connection()?;
-        let (owner, mut tx) = lease.begin().await?;
+        let (owner, mut tx, identity_guard) = lease.begin().await?;
         let result = async {
             lock_opening_admission(&mut tx).await?;
             lock_head_table(&mut tx).await?;
@@ -478,6 +504,7 @@ impl OrderStore {
             Ok(())
         }
         .await;
+        let result = identity_guard.qualify(&mut tx, result).await;
         finish(tx, result).await
     }
 
@@ -497,12 +524,13 @@ impl OrderStore {
         if format!("{:x}", Sha256::digest(lease.owner.as_bytes())) != owner_sha256 {
             return Err(CheckpointStoreError::Owner);
         }
-        let (owner, mut tx) = lease.begin().await?;
+        let (owner, mut tx, identity_guard) = lease.begin().await?;
         let result = async {
             qualify_opening(&mut tx, owner, expected).await?;
             Ok(())
         }
         .await;
+        let result = identity_guard.qualify(&mut tx, result).await;
         finish(tx, result).await
     }
 
@@ -524,8 +552,9 @@ impl OrderStore {
         if format!("{:x}", Sha256::digest(lease.owner.as_bytes())) != owner_sha256 {
             return Err(CheckpointStoreError::Owner);
         }
-        let (owner, mut tx) = lease.begin().await?;
+        let (owner, mut tx, identity_guard) = lease.begin().await?;
         let result = claim_head(&mut tx, owner, expected).await;
+        let result = identity_guard.qualify(&mut tx, result).await;
         finish(tx, result).await
     }
 
@@ -545,7 +574,7 @@ impl OrderStore {
         validate_transition(previous, &next)?;
         let receipt = serde_json::to_string(&next).map_err(|_| CheckpointStoreError::Corrupt)?;
         let lease = self.checkpoint_connection()?;
-        let (owner, mut tx) = lease.begin().await?;
+        let (owner, mut tx, identity_guard) = lease.begin().await?;
         let written = async {
             // A plain publication must never detach a coherent execution
             // receipt from its state. No downgrade/replacement API yet.
@@ -560,7 +589,81 @@ impl OrderStore {
             write_locked_head(&mut tx, owner, previous, &next, &receipt, envelope, head).await
         }
         .await;
+        let written = identity_guard.qualify(&mut tx, written).await;
         finish(tx, written).await?;
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod identity_exit_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn transaction_exit_refuses_changed_local_identity_and_rolls_back() {
+        let url = "postgres://apexes:apexes@localhost:5432/apexes";
+        let admin = PgPool::connect(url).await.unwrap();
+        let name = format!("checkpoint_exit_{}", uuid::Uuid::new_v4().simple());
+        let other = format!("{name}_other");
+        for schema in [&name, &other] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+                .execute(&admin)
+                .await
+                .unwrap();
+        }
+        let scoped = format!("{url}?options[search_path]={name}");
+        let expected = OrderStore::inspect_connected_database(&scoped)
+            .await
+            .unwrap();
+        let gate = Arc::new(crate::KillSwitch::managed());
+        let mut store =
+            OrderStore::new_qualified_with_health(&scoped, &expected, Some(gate.clone()))
+                .await
+                .unwrap();
+        store
+            .bind_spot_inventory("checkpoint-exit-fixture")
+            .await
+            .unwrap();
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        let (_, mut tx, identity) = store
+            .checkpoint_connection()
+            .unwrap()
+            .begin()
+            .await
+            .unwrap();
+        // Simulate an identity change after successful transaction entry.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL search_path TO {other}"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let result = identity.qualify(&mut tx, Ok(())).await;
+        assert!(matches!(
+            finish(tx, result).await,
+            Err(CheckpointStoreError::DatabaseIdentity)
+        ));
+        assert!(gate.is_engaged());
+        gate.startup_ready();
+        assert!(gate.blocks_submissions());
+        // Rollback restores the original connection settings, but not health.
+        assert!(
+            store
+                .load_strategy_checkpoint(None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(gate.is_engaged());
+        drop(store);
+        for schema in [&name, &other] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+                .execute(&admin)
+                .await
+                .unwrap();
+        }
     }
 }
