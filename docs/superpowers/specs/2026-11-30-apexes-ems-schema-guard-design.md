@@ -256,3 +256,15 @@ and idle-client cancellation; the message-bus suite remains compatible.
 This is transport lifecycle qualification, not proof of executable market
 freshness from a UI connection indicator. Actual ClickHouse readback and
 independent recovery review remain open.
+
+## Managed startup preflight refusal
+
+A real restored-runner regression reproduced an unlatched gate on zero
+reconciliation interval refusal before startup preparation. The existing
+managed startup drop guard is now installed before configuration and
+registry validation. Both shared and separate manager/config gates latch
+on the observed preflight refusal; no callback, claim or head mutation
+occurs, and readiness cannot subsequently be granted. Nine startup, eight
+atomic and one multi-instrument PostgreSQL regression passed; strict
+OMS/EMS/live all-target Clippy and formatting/diff checks passed. This
+does not independently qualify all registry failures or scope binding.

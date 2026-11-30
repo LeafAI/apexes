@@ -222,6 +222,59 @@ fn restore_startup(selection: RecoverySelection, candidate: Probe) -> StrategySt
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
+async fn managed_startup_preflight_refusal_faults_both_gates_without_claim() {
+    for separate in [false, true] {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let reg = registry();
+        let (manager, mut config, health) = fixture.manager(&reg).await;
+        let config_health = if separate {
+            let gate = Arc::new(apexes_oms::KillSwitch::managed());
+            gate.begin_reconciliation();
+            config.kill_switch = Some(gate.clone());
+            gate
+        } else {
+            health.clone()
+        };
+        config.reconcile_interval = Duration::ZERO;
+        let probe = Probe::new(0);
+        let observed = probe.observed.clone();
+        let result = run_startup(
+            config,
+            &reg,
+            restore_startup(selection.clone(), probe),
+            manager,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ApexesError::InvalidBacktestConfig { reason }) if reason.contains("reconcile_interval"))
+        );
+        assert!(observed.lock().unwrap().is_empty());
+        for gate in [&health, &config_health] {
+            assert!(
+                gate.is_engaged(),
+                "preflight refusal must latch managed health"
+            );
+            gate.startup_ready();
+            assert!(gate.blocks_submissions());
+        }
+        assert_eq!(fixture.claim_count().await, 0);
+        let mut store = fixture.store().await;
+        assert_eq!(
+            store
+                .load_strategy_checkpoint(Some(selection.receipt()))
+                .await
+                .unwrap()
+                .unwrap(),
+            capture(&Probe::new(42), identity(), cursor()).unwrap()
+        );
+        drop(store);
+        fixture.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
 async fn legacy_startup_refuses_unavailable_checkpoint_predicates() {
     for statement in [
         "LOCK TABLE strategy_checkpoint_startup_claim IN ROW EXCLUSIVE MODE NOWAIT",

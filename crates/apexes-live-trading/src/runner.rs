@@ -619,6 +619,10 @@ async fn run_live_trading_inner<S: Strategy>(
     periodic: Option<&mut PeriodicCapture>,
     staging: Option<&mut crate::final_stop_staging::FinalStopStaging>,
 ) -> Result<LiveTradingReport, ApexesError> {
+    let _managed_startup = ManagedStartupGuard {
+        manager_gate: order_manager.submission_gate(),
+        config_gate: config.kill_switch.clone(),
+    };
     if config.reconcile_interval.is_zero() {
         return Err(ApexesError::InvalidBacktestConfig {
             reason: "reconcile_interval must be non-zero".to_string(),
@@ -642,10 +646,6 @@ async fn run_live_trading_inner<S: Strategy>(
             reason: format!("registry lookup for VolumeCurveProvider failed: {error}"),
         })?;
 
-    let _managed_startup = ManagedStartupGuard {
-        manager_gate: order_manager.submission_gate(),
-        config_gate: config.kill_switch.clone(),
-    };
     let (strategy, restored_through) =
         startup
             .prepare(&mut order_manager, &config)
