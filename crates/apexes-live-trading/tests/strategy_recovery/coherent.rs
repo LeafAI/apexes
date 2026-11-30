@@ -2050,10 +2050,29 @@ fn refuse_malformed_periodic_files(
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
+    exercise_periodic_candidates(None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn atomic_batch_transport_faults_resolve_without_retry() {
+    use super::commit_transport::Fault;
+    for fault in [
+        Fault::Before,
+        Fault::After,
+        Fault::CancelStaging,
+        Fault::CancelBefore,
+        Fault::CancelAfter,
+    ] {
+        exercise_periodic_candidates(Some(fault)).await;
+    }
+}
+
+async fn exercise_periodic_candidates(transport: Option<super::commit_transport::Fault>) {
     use apexes_backtest::observation_receipt::CapturedObservations;
     use apexes_backtest::periodic_capture::{PeriodicCapture, PeriodicRefusal};
     use apexes_live_trading::final_stop_staging::{FinalStopRefusal, FinalStopStaging};
-    for (fail_commit, collision, terminal_only, atomic, disconnect) in [
+    let ordinary_cases = [
         (false, false, false, false, false),
         (false, false, false, true, false),
         (true, false, false, true, false),
@@ -2062,8 +2081,22 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
         (true, false, false, false, false),
         (false, true, false, false, false),
         (true, false, true, false, false),
-    ] {
+    ];
+    let transport_case = [(false, false, false, true, false)];
+    let cases = if transport.is_some() {
+        &transport_case[..]
+    } else {
+        &ordinary_cases[..]
+    };
+    for &(fail_commit, collision, terminal_only, atomic, disconnect) in cases {
         let fixture = Fixture::new().await;
+        let relay = if let Some(fault) = transport {
+            Some(super::commit_transport::Relay::start(&fixture.url, fault).await)
+        } else {
+            None
+        };
+        let committed = transport.map_or(!fail_commit && !collision, |f| f.committed());
+        let cancelled = transport.is_some_and(|f| f.cancellation());
         let selection = fixture.seed().await;
         let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
         if fail_commit {
@@ -2090,7 +2123,16 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
             Arc::new(registered_progression_checker(true, 2)),
         )
         .unwrap();
-        let (manager, mut config, health) = fixture.manager(&reg).await;
+        let (manager, mut config, health) = if let Some(relay) = &relay {
+            let proxied = Fixture {
+                admin: fixture.admin.clone(),
+                schema: fixture.schema.clone(),
+                url: relay.url.clone(),
+            };
+            proxied.manager(&reg).await
+        } else {
+            fixture.manager(&reg).await
+        };
         config.market_condition_config = Some(progression_market_config(true));
         config.initial_balances.insert("BTC".into(), dec!(0));
         let (updates, stream) = futures::channel::mpsc::unbounded();
@@ -2223,9 +2265,8 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
             FinalStopStaging::new(staging_dir.clone())
         };
         let mut periodic = PeriodicCapture::new(1, 4).unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_secs(25),
-            apexes_live_trading::run_live_trading_with_final_stop_staging(
+        let result = {
+            let run = apexes_live_trading::run_live_trading_with_final_stop_staging(
                 config,
                 &reg,
                 startup,
@@ -2234,10 +2275,34 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
                 receiver,
                 &mut periodic,
                 &mut staging,
-            ),
-        )
-        .await
-        .unwrap();
+            );
+            if cancelled {
+                let relay = relay.as_ref().unwrap();
+                tokio::pin!(run);
+                tokio::select! {
+                    result = &mut run => panic!("runner returned before cancellation: {:?}", result.err()),
+                    hit = tokio::time::timeout(Duration::from_secs(25), relay.hit()) => {
+                        hit.unwrap();
+                        // The pinned future is dropped at the end of this block.
+                    }
+                }
+                None
+            } else {
+                Some(
+                    tokio::time::timeout(Duration::from_secs(25), run)
+                        .await
+                        .unwrap(),
+                )
+            }
+        };
+        if let (Some(relay), Some(fault)) = (&relay, transport) {
+            if cancelled {
+                tokio::time::timeout(Duration::from_secs(5), relay.release())
+                    .await
+                    .unwrap();
+            }
+            relay.verify(fault);
+        }
         let (sent, ids, journal_digests, _feed) = driver.await.unwrap();
         assert_eq!(ids.len(), 2);
         assert_ne!(ids[0], ids[1]);
@@ -2612,7 +2677,16 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
             };
             let proposed =
                 apexes_live_trading::periodic_batch::inspect_periodic_batch(&[a], b).unwrap();
-            if atomic && fail_commit {
+            if cancelled {
+                assert!(staging.outcome().is_none());
+            } else if transport.is_some() {
+                assert_eq!(
+                    staging.outcome(),
+                    Some(&Err(FinalStopRefusal::Publication(
+                        apexes_oms::BatchPublicationError::Unknown
+                    )))
+                );
+            } else if atomic && fail_commit {
                 assert_eq!(
                     staging.outcome(),
                     Some(&Err(FinalStopRefusal::Publication(if disconnect {
@@ -2639,7 +2713,7 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
             "SELECT count(*) FROM strategy_checkpoint_batch_members",
         ] {
             let count: i64 = sqlx::query_scalar(query).fetch_one(&pool).await.unwrap();
-            let expected_count = if atomic && !fail_commit && !collision {
+            let expected_count = if atomic && committed {
                 if query.contains("members") { 2 } else { 1 }
             } else {
                 0
@@ -2648,20 +2722,24 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
         }
         pool.close().await;
         assert_eq!(fixture.claim_count().await, 1);
-        if fail_commit || (atomic && collision) {
-            if atomic {
+        if transport.is_some() || fail_commit || (atomic && collision) {
+            if cancelled {
+                assert!(result.is_none());
+            } else if atomic {
                 assert!(
-                    matches!(result, Err(ApexesError::InvalidBacktestConfig { ref reason }) if reason.contains("atomic periodic batch publication refused"))
+                    matches!(result.unwrap(), Err(ApexesError::InvalidBacktestConfig { ref reason }) if reason.contains("atomic periodic batch publication refused"))
                 );
             } else {
                 assert!(
-                    matches!(result, Err(ApexesError::InvalidBacktestConfig { ref reason }) if reason.contains("checkpoint database operation failed"))
+                    matches!(result.unwrap(), Err(ApexesError::InvalidBacktestConfig { ref reason }) if reason.contains("checkpoint database operation failed"))
                 );
             }
             assert!(health.is_engaged());
-            assert_old_head(&fixture, &selection).await;
+            if !committed {
+                assert_old_head(&fixture, &selection).await;
+            }
         } else {
-            let (_, terminal, captured) = result.unwrap();
+            let (_, terminal, captured) = result.unwrap().unwrap();
             if let Some(staged) = &staged_final {
                 let c = staged.candidate();
                 assert_eq!(c.observation_bytes, captured.encode_durable().unwrap());
@@ -2757,7 +2835,7 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
                 .collect::<Vec<_>>();
             let (last, earlier) = selected.split_last().unwrap();
             let mut store = fixture.store().await;
-            let state = if fail_commit {
+            let state = if !committed {
                 apexes_oms::BatchCommitState::OriginalUnchanged
             } else {
                 apexes_oms::BatchCommitState::Acknowledged
@@ -2787,11 +2865,43 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
                 .await
                 .is_err()
             );
+            // Unavailable locked evidence is not an unchanged state.
+            let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+            if transport.is_some() {
+                let mut lock = pool.begin().await.unwrap();
+                sqlx::query("SELECT singleton FROM strategy_checkpoint_startup_claim FOR UPDATE")
+                    .execute(&mut *lock)
+                    .await
+                    .unwrap();
+                assert!(
+                    apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                        &mut store,
+                        earlier,
+                        *last,
+                        &intent.batch_sha256,
+                        &intent.terminal,
+                    )
+                    .await
+                    .is_err()
+                );
+                lock.rollback().await.unwrap();
+                assert_eq!(
+                    apexes_live_trading::periodic_batch::resolve_periodic_batch_commit(
+                        &mut store,
+                        earlier,
+                        *last,
+                        &intent.batch_sha256,
+                        &intent.terminal,
+                    )
+                    .await
+                    .unwrap(),
+                    state
+                );
+            }
             // A conflict is neither a confirmed commit nor a confirmed
             // unchanged predecessor. In particular, a partial batch
             // cannot be interpreted as rollback.
-            let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
-            if fail_commit {
+            if !committed {
                 sqlx::query("INSERT INTO strategy_checkpoint_batch VALUES(TRUE,$1,$2,$3,2,1)")
                     .bind(OWNER)
                     .bind(serde_json::to_string(selection.receipt()).unwrap())
@@ -2845,6 +2955,9 @@ async fn periodic_candidates_cover_continued_execution_and_commit_failure() {
             },
         )
         .unwrap();
+        if let (Some(relay), Some(fault)) = (&relay, transport) {
+            relay.verify(fault);
+        }
         std::fs::remove_dir_all(receipt_dir).unwrap();
         std::fs::remove_dir_all(staging_dir).unwrap();
         fixture.cleanup().await;

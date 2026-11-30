@@ -475,3 +475,5 @@ mod coherent;
 mod periodic_batch_model;
 
 mod persistent_batch_fixture;
+
+mod commit_transport;
