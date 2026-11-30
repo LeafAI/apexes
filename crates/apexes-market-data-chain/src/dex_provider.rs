@@ -9,21 +9,24 @@
 //! int24 tick)` -- `amount0`/`amount1` (the first two 32-byte words of
 //! `data`) are what this module decodes into a price/quantity pair; a
 //! negative `amount` (two's-complement) means that token flowed OUT
-//! of the pool (the trade's sell side), a positive `amount` means it
-//! flowed IN (the buy side).
+//! of the pool (the taker received it), a positive amount means it
+//! flowed IN (the taker sold it).
 
-use apexes_core::{ApexesError, DexPool, Instrument, MarketDataProvider, MarketEvent, Venue};
+use apexes_core::{
+    ApexesError, ChainBlockHeader, DexPool, Instrument, MarketDataProvider, MarketEvent, Side,
+    TradeEvent, Venue,
+};
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt};
+use rust_decimal::Decimal;
 use std::collections::HashMap;
 
 use crate::eth_rpc_provider::{EthLog, EthRpcProvider};
 
-/// The Uniswap V2/V3 `Swap` event's topic0 (keccak256 of the event
+/// The Uniswap V3 `Swap` event's topic0 (keccak256 of the event
 /// signature `Swap(address,address,int256,int256,uint160,uint128,int24)`),
 /// as independently verified against a real Uniswap V3 pool's logs
 /// during design research.
-#[allow(dead_code)]
 const SWAP_EVENT_TOPIC0: &str =
     "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67";
 
@@ -59,15 +62,10 @@ impl DexMarketDataProvider {
     /// (some malformed/unrelated log could otherwise panic on a slice
     /// index).
     ///
-    /// Not yet called from production code: the polling loop that
-    /// would call this on real `eth_getLogs` results is deliberately
-    /// deferred (see this struct's doc comment) pending live-endpoint
-    /// validation, so this is exercised only by this module's unit
-    /// tests for now -- hence `#[allow(dead_code)]` below.
-    #[allow(dead_code)]
+    /// Used by the explicitly oriented V3 normalizer below.
     pub(crate) fn decode_swap_amounts(log: &EthLog) -> Result<(i128, i128), String> {
         let hex_body = log.data.strip_prefix("0x").unwrap_or(&log.data);
-        if hex_body.len() < 128 {
+        if hex_body.len() < 128 || !hex_body.is_ascii() {
             return Err(format!(
                 "Swap event data too short to contain amount0+amount1: {} hex chars, need >= 128",
                 hex_body.len()
@@ -91,8 +89,10 @@ impl DexMarketDataProvider {
     /// truncating -- an amount whose magnitude doesn't fit in `i128`
     /// returns an explicit `Err` on EITHER sign, rather than silently
     /// truncating/corrupting a value only on the positive side.
-    #[allow(dead_code)]
     fn decode_i256_as_i128(word: &str) -> Result<i128, String> {
+        if word.len() != 64 || !word.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid signed ABI word".into());
+        }
         let bytes = (0..word.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&word[i..i + 2], 16))
@@ -114,12 +114,105 @@ impl DexMarketDataProvider {
             ));
         }
         if is_negative {
-            Ok(i128::from_be_bytes(low_16_bytes))
+            let value = i128::from_be_bytes(low_16_bytes);
+            if value >= 0 {
+                return Err("negative Swap amount overflows i128".into());
+            }
+            Ok(value)
         } else {
             let unsigned = u128::from_be_bytes(low_16_bytes);
             i128::try_from(unsigned).map_err(|_| "positive Swap amount overflows i128".to_string())
         }
     }
+}
+
+/// Caller-established base-token orientation. Token metadata must be
+/// verified at the observed block; decimals alone cannot identify tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V3BaseToken {
+    Token0,
+    Token1,
+}
+
+fn prefixed_hex(value: &str, bytes: usize) -> bool {
+    value
+        .strip_prefix("0x")
+        .is_some_and(|s| s.len() == bytes * 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Convert one V3 swap to a base-denominated trade. The caller must
+/// independently bind the log to a canonical block hash and verify pool
+/// token identity, orientation and decimals. EthLog does not retain a
+/// block hash or removed flag, so this function alone cannot prove that
+/// binding. No local receipt time or guessed token ordering is used.
+pub fn normalize_v3_swap(
+    symbol: &str,
+    pool: &DexPool,
+    base_token: V3BaseToken,
+    log: &EthLog,
+    block: &ChainBlockHeader,
+) -> Result<TradeEvent, String> {
+    if symbol.trim().is_empty()
+        || !prefixed_hex(&pool.pool_address, 20)
+        || !pool.pool_address.eq_ignore_ascii_case(&log.address)
+        || !prefixed_hex(&log.transaction_hash, 32)
+        || !prefixed_hex(&block.block_hash, 32)
+        || log.block_number != block.block_number
+        || log.topics.len() != 3
+        || !log.topics[0].eq_ignore_ascii_case(SWAP_EVENT_TOPIC0)
+        || !log.topics[1..]
+            .iter()
+            .all(|topic| prefixed_hex(topic, 32) && topic[2..26].bytes().all(|b| b == b'0'))
+        || !prefixed_hex(&log.data, 160)
+    {
+        return Err("invalid V3 swap identity or ABI shape".into());
+    }
+    let data = &log.data[2..];
+    // The remaining ABI words have fixed-width unsigned/signed types.
+    let tick = &data[256..320];
+    let tick_negative =
+        u8::from_str_radix(&tick[58..60], 16).map_err(|_| "invalid tick")? & 0x80 != 0;
+    let tick_pad = if tick_negative { b'f' } else { b'0' };
+    if !data[128..152].bytes().all(|b| b == b'0')
+        || !data[192..224].bytes().all(|b| b == b'0')
+        || !tick[..58]
+            .bytes()
+            .all(|b| b.to_ascii_lowercase() == tick_pad)
+    {
+        return Err("invalid V3 ABI word padding".into());
+    }
+    let (amount0, amount1) = DexMarketDataProvider::decode_swap_amounts(log)?;
+    let (base, quote) = match base_token {
+        V3BaseToken::Token0 => (amount0, amount1),
+        V3BaseToken::Token1 => (amount1, amount0),
+    };
+    if base == 0 || quote == 0 || base.is_negative() == quote.is_negative() {
+        return Err("swap amounts must be nonzero and opposite-signed".into());
+    }
+    let scaled = |amount: i128, decimals: u8| {
+        let magnitude = amount.checked_abs().ok_or("amount magnitude overflow")?;
+        Decimal::try_from_i128_with_scale(magnitude, u32::from(decimals))
+            .map_err(|_| "amount or decimals exceed Decimal range")
+    };
+    let quantity = scaled(base, pool.base_decimals)?;
+    let quote_quantity = scaled(quote, pool.quote_decimals)?;
+    let price = quote_quantity
+        .checked_div(quantity)
+        .filter(|p| *p > Decimal::ZERO)
+        .ok_or("price is zero or outside Decimal range")?;
+    Ok(TradeEvent {
+        symbol: symbol.to_owned(),
+        venue: Venue::EthereumMainnet,
+        price,
+        quantity,
+        side: Some(if base < 0 { Side::Buy } else { Side::Sell }),
+        trade_id: Some(format!(
+            "eth:1:{}:{}",
+            log.transaction_hash.to_ascii_lowercase(),
+            log.log_index
+        )),
+        timestamp: block.timestamp,
+    })
 }
 
 #[async_trait]
