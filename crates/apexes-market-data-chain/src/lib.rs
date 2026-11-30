@@ -33,4 +33,4 @@ pub use v2_normalization::{V2_SWAP_EVENT_TOPIC0, normalize_v2_swap};
 
 pub use reconnect::JournalPollingConfig;
 
-pub use archive::{archive_finalized_dex, read_finalized_dex_prefix};
+pub use archive::{FinalizedDexTail, archive_finalized_dex, read_finalized_dex_prefix};
