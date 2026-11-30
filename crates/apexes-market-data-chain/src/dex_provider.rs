@@ -27,7 +27,7 @@ use crate::eth_rpc_provider::{EthLog, EthRpcProvider};
 /// signature `Swap(address,address,int256,int256,uint160,uint128,int24)`),
 /// as independently verified against a real Uniswap V3 pool's logs
 /// during design research.
-const SWAP_EVENT_TOPIC0: &str =
+pub(crate) const SWAP_EVENT_TOPIC0: &str =
     "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67";
 
 /// Real implementation of `apexes_core::MarketDataProvider` for DEX
