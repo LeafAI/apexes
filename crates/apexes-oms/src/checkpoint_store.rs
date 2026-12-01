@@ -10,12 +10,15 @@ use super::OrderStore;
 
 #[path = "coherent_checkpoint.rs"]
 mod coherent_checkpoint;
+#[path = "recovery_turnover.rs"]
+mod recovery_turnover;
 use crate::OmsError;
 pub use coherent_checkpoint::CoherentCheckpointReceipt;
 pub(crate) use coherent_checkpoint::CompletedPrefix;
 pub use coherent_checkpoint::{
     BatchCommitState, BatchPublicationError, CoherentRecoverySnapshot, RollbackBatchMember,
 };
+pub use recovery_turnover::RecoveryTurnoverReceipt;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CheckpointStoreError {

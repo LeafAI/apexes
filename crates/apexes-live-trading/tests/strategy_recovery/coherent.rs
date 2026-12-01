@@ -4814,6 +4814,116 @@ async fn committed_timer_continued_runtime_retention_and_history() {
     captures.push(first);
     let first = &captures[0];
 
+    use apexes_live_trading::{
+        recovery_lineage_inspection::inspect_recovery_lineage,
+        recovery_lineage_retention::{RetainedRecoveryLineage, retain_recovery_lineage},
+    };
+    use apexes_oms::RecoveryTurnoverReceipt;
+    let receipt = RecoveryTurnoverReceipt::build(
+        &retained.selection().execution.owner_sha256,
+        retained.selection().predecessor,
+        retained.proposed(),
+        &first.closing,
+        uuid::Uuid::new_v4(),
+        &first_digest,
+    )
+    .unwrap();
+    let lineage_path = directory.join("lineage");
+    let lineage_digest =
+        retain_recovery_lineage(&lineage_path, &receipt, &retained, first).unwrap();
+    assert!(retain_recovery_lineage(&lineage_path, &receipt, &retained, first).is_err());
+    assert!(
+        RetainedRecoveryLineage::read_verified(&lineage_path, &"0".repeat(64), &retained).is_err()
+    );
+    let lineage =
+        RetainedRecoveryLineage::read_verified(&lineage_path, &lineage_digest, &retained).unwrap();
+    assert_eq!(lineage.receipt(), &receipt);
+    assert_eq!(lineage.continuation(), first);
+    let replay = probe(None);
+    let lineage_trace = replay.trace.clone();
+    inspect_recovery_lineage(
+        &mut store,
+        &fixture.url,
+        &retained,
+        &lineage,
+        replay,
+        |s, _, _| {
+            s.replay_market();
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(lineage_trace.lock().unwrap().len(), 4);
+    let mut invalid = receipt.clone();
+    invalid.next.run_scope = invalid.previous.run_scope;
+    assert!(invalid.verify().is_err());
+    assert!(
+        retain_recovery_lineage(&directory.join("invalid"), &invalid, &retained, first).is_err()
+    );
+    let mut bytes = std::fs::read(&lineage_path).unwrap();
+    bytes.push(b' ');
+    let digest = apexes_live_trading::timer_checkpoint_attachment::attachment_sha256(&bytes);
+    assert!(RetainedRecoveryLineage::decode_verified(&bytes, &digest, &retained).is_err());
+    let mut forged = first.clone();
+    forged.market.ledger.as_mut().unwrap().balances[0].1 += rust_decimal::Decimal::ONE;
+    let digest = apexes_live_trading::timer_checkpoint_attachment::attachment_sha256(
+        &forged.encode_durable(&opening).unwrap(),
+    );
+    let forged_receipt = RecoveryTurnoverReceipt::build(
+        &receipt.owner_sha256,
+        &receipt.original_claim,
+        &receipt.previous,
+        &forged.closing,
+        receipt.next.run_scope,
+        &digest,
+    )
+    .unwrap();
+    let path = directory.join("forged-ledger");
+    let digest = retain_recovery_lineage(&path, &forged_receipt, &retained, &forged).unwrap();
+    let forged = RetainedRecoveryLineage::read_verified(&path, &digest, &retained).unwrap();
+    let replay = probe(None);
+    let trace = replay.trace.clone();
+    assert!(
+        inspect_recovery_lineage(
+            &mut store,
+            &fixture.url,
+            &retained,
+            &forged,
+            replay,
+            |_, _, _| panic!("ledger mismatch must precede replay")
+        )
+        .await
+        .is_err()
+    );
+    assert!(trace.lock().unwrap().is_empty());
+    let replay = probe(None);
+    let trace = replay.trace.clone();
+    assert!(
+        inspect_recovery_lineage(
+            &mut store,
+            &fixture.url,
+            &retained,
+            &lineage,
+            replay,
+            |s, _, _| {
+                s.replay_market();
+                if s.trace.lock().unwrap().len() > 2 {
+                    s.value += 1;
+                }
+                Ok(())
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(trace.lock().unwrap().len(), 4);
+    assert_eq!(fixture.claim_count().await, 1);
+    store
+        .verify_coherent_boundary(retained.proposed())
+        .await
+        .unwrap();
+
     let mut candidate = probe(None);
     apexes_backtest::supplemental_timer_evidence::qualify_supplemental_timer_replay(
         &previous.receipt,

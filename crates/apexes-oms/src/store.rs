@@ -20,7 +20,7 @@ mod checkpoint_store;
 pub(crate) use checkpoint_store::CompletedPrefix;
 pub use checkpoint_store::{
     BatchCommitState, BatchPublicationError, CheckpointStoreError, CoherentCheckpointReceipt,
-    CoherentRecoverySnapshot, RollbackBatchMember,
+    CoherentRecoverySnapshot, RecoveryTurnoverReceipt, RollbackBatchMember,
 };
 
 #[path = "fill_reconciliation.rs"]
