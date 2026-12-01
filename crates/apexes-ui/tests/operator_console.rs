@@ -814,3 +814,113 @@ fn a_parameter_can_still_be_set_at_the_smallest_window_by_scrolling() {
         }]
     );
 }
+
+#[test]
+fn monitoring_distinguishes_heartbeat_from_snapshot_and_tracks_session_pnl() {
+    use apexes_ui::operator_monitoring::{Heartbeat, OperatorMonitoring, PnlChange};
+    use std::time::{Duration, Instant};
+
+    let now = Instant::now();
+    let wall = Utc::now();
+    let mut monitor = OperatorMonitoring::default();
+    let mut snap = screenshot_snapshot();
+    snap.timestamp = wall;
+    monitor.observe_snapshot(&snap);
+    let waiting = monitor.view(true, Some(&snap), now, wall);
+    assert_eq!(waiting.heartbeat, Heartbeat::Waiting);
+    assert!(waiting.pnl_change.is_none());
+    monitor.observe_status(now);
+    let first = monitor.view(true, Some(&snap), now, wall);
+    assert_eq!(first.heartbeat, Heartbeat::Fresh);
+    assert!(!first.snapshot_stale);
+    assert!(first.pnl_change.is_none());
+
+    snap.timestamp += chrono::Duration::seconds(1);
+    let e = snap.evaluation.as_mut().unwrap();
+    e.total_pnl += dec!(10);
+    e.strategy_pnl -= dec!(2);
+    monitor.observe_snapshot(&snap);
+    let view = monitor.view(true, Some(&snap), now, snap.timestamp);
+    assert_eq!(
+        view.pnl_change,
+        Some(PnlChange {
+            account: dec!(10),
+            strategy: dec!(-2),
+        })
+    );
+    monitor.observe_snapshot(&snap);
+    assert_eq!(
+        monitor.view(true, Some(&snap), now, snap.timestamp).pnl_change,
+        view.pnl_change
+    );
+
+    let later = now + Duration::from_secs(6);
+    let later_wall = wall + chrono::Duration::seconds(7);
+    assert_eq!(
+        monitor.view(true, Some(&snap), later, later_wall).heartbeat,
+        Heartbeat::Stale
+    );
+    monitor.observe_status(later);
+    let view = monitor.view(true, Some(&snap), later, later_wall);
+    assert_eq!(view.heartbeat, Heartbeat::Fresh);
+    assert!(view.snapshot_stale);
+    assert!(view.pnl_change.is_none());
+
+    snap.timestamp = later_wall;
+    snap.identity.as_mut().unwrap().session_id = "other-session".into();
+    monitor.observe_snapshot(&snap);
+    assert!(
+        monitor
+            .view(true, Some(&snap), later, later_wall)
+            .pnl_change
+            .is_none()
+    );
+    snap.equity_priced = false;
+    monitor.observe_snapshot(&snap);
+    assert!(
+        monitor
+            .view(true, Some(&snap), later, later_wall)
+            .valuation_unavailable
+    );
+    monitor.reset();
+    let offline = monitor.view(false, Some(&snap), later, later_wall);
+    assert_eq!(offline.heartbeat, Heartbeat::Offline);
+    assert!(offline.snapshot_stale);
+    assert!(offline.pnl_change.is_none());
+}
+
+#[test]
+fn monitoring_surfaces_rejection_reason_and_exhausted_limit() {
+    let mut snap = screenshot_snapshot();
+    snap.recent_orders = vec![
+        order(20, "Buy", "Rejected", Some("position limit exceeded")),
+        order(10, "Buy", "Rejected", None),
+    ];
+    let e = snap.evaluation.as_mut().unwrap();
+    e.limit_usage.push(apexes_backtest::LimitUsage {
+        name: "account exposure".into(),
+        used: dec!(10),
+        limit: dec!(10),
+    });
+    let mut state = state_with(snap);
+    let view = state.monitoring.view(
+        true,
+        state.snapshot.as_ref(),
+        std::time::Instant::now(),
+        Utc::now(),
+    );
+    assert_eq!(view.rejected_orders, 2);
+    assert!(
+        view.latest_rejection
+            .as_deref()
+            .unwrap()
+            .contains("position limit exceeded")
+    );
+    assert!(view.exhausted_limits.iter().any(|s| s == "account exposure"));
+    state.set_connection(ConnectionStatus::Reconnecting);
+    let mut h = wide_harness(state, 1180.0);
+    h.run();
+    assert!(has_text(&h, "Last known: 2 rejected in recent orders"));
+    assert!(has_text(&h, "position limit exceeded"));
+    assert!(has_text(&h, "Last known: Limits reached:"));
+}
