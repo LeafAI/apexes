@@ -5,9 +5,44 @@ use apexes_core::{DepthUpdate, MarketEvent, PriceLevel, Venue};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, HashMap};
 
-#[derive(Default)]
+// Counts bound retained allocation, not exact allocator bytes. Never silently
+// truncate depth or evict an unrelated valid book to admit another.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CacheLimits {
+    pub(crate) books: usize,
+    pub(crate) levels_per_book: usize,
+    pub(crate) total_levels: usize,
+}
+
+impl Default for CacheLimits {
+    fn default() -> Self {
+        Self {
+            books: 128,
+            levels_per_book: 20_000,
+            total_levels: 200_000,
+        }
+    }
+}
+
+const MAX_SYMBOL_BYTES: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheOutcome {
+    Forward,
+    Reject,
+    Invalidate,
+}
+
 pub(crate) struct BookCache {
     books: HashMap<(Venue, String), Book>,
+    limits: CacheLimits,
+    levels: usize,
+}
+
+impl Default for BookCache {
+    fn default() -> Self {
+        Self::new(CacheLimits::default())
+    }
 }
 
 struct Book {
@@ -26,38 +61,120 @@ fn apply_levels(side: &mut BTreeMap<Decimal, Decimal>, levels: &[PriceLevel]) {
     }
 }
 
+// Keep only metadata alongside the maps: no second copy of the last event.
+fn metadata(update: &DepthUpdate) -> DepthUpdate {
+    DepthUpdate {
+        symbol: update.symbol.clone(),
+        venue: update.venue,
+        bids: Vec::new(),
+        asks: Vec::new(),
+        sequence: update.sequence,
+        source_range: update.source_range,
+        is_snapshot: update.is_snapshot,
+        timestamp: update.timestamp,
+    }
+}
+
+pub(crate) fn invalidation(update: &DepthUpdate) -> DepthUpdate {
+    DepthUpdate {
+        sequence: None,
+        source_range: None,
+        is_snapshot: true,
+        ..metadata(update)
+    }
+}
+
 impl BookCache {
-    /// False means the delta cannot be applied safely, so it must not
-    /// be broadcast as if it belonged to a valid book.
-    pub(crate) fn apply(&mut self, update: &DepthUpdate) -> bool {
-        let key = (update.venue, update.symbol.clone());
-        if update.is_snapshot {
-            if update.is_invalidation() {
-                self.books.remove(&key);
-                return true;
-            }
-            self.books.insert(
-                key.clone(),
-                Book {
-                    latest: update.clone(),
-                    bids: BTreeMap::new(),
-                    asks: BTreeMap::new(),
-                },
-            );
+    pub(crate) fn new(limits: CacheLimits) -> Self {
+        Self {
+            books: HashMap::new(),
+            limits,
+            levels: 0,
         }
-        let Some(book) = self.books.get_mut(&key) else {
-            return false;
-        };
-        if !update.is_snapshot
-            && let (Some(previous), Some(next)) = (book.latest.sequence, update.sequence)
-            && next <= previous
-        {
-            return false;
+    }
+
+    pub(crate) fn occupancy(&self) -> (usize, usize) {
+        (self.books.len(), self.levels)
+    }
+
+    fn remove(&mut self, key: &(Venue, String)) {
+        if let Some(book) = self.books.remove(key) {
+            self.levels -= book.bids.len() + book.asks.len();
+        }
+    }
+
+    /// Forward only when the cache and existing subscribers can share a
+    /// consistent book. Capacity/invalid data on an established book must
+    /// invalidate existing consumers rather than quietly drop a delta.
+    pub(crate) fn apply(&mut self, update: &DepthUpdate) -> CacheOutcome {
+        if update.symbol.is_empty() || update.symbol.len() > MAX_SYMBOL_BYTES {
+            return CacheOutcome::Reject;
+        }
+        let key = (update.venue, update.symbol.clone());
+        if update.is_invalidation() {
+            self.remove(&key);
+            return CacheOutcome::Forward;
+        }
+        let existing = self.books.get(&key);
+        if !update.is_snapshot {
+            let Some(book) = existing else {
+                return CacheOutcome::Reject;
+            };
+            if let (Some(previous), Some(next)) = (book.latest.sequence, update.sequence)
+                && next <= previous
+            {
+                return CacheOutcome::Reject;
+            }
+        }
+        let had_book = existing.is_some();
+        if !had_book && self.books.len() >= self.limits.books {
+            return CacheOutcome::Reject;
+        }
+        let input_levels = update.bids.len().saturating_add(update.asks.len());
+        let malformed = input_levels > self.limits.levels_per_book
+            || update.validate_source_range().is_err()
+            || update
+                .bids
+                .iter()
+                .chain(&update.asks)
+                .any(|level| level.price <= Decimal::ZERO || level.quantity < Decimal::ZERO);
+        if malformed {
+            self.remove(&key);
+            return if had_book {
+                CacheOutcome::Invalidate
+            } else {
+                CacheOutcome::Reject
+            };
+        }
+
+        // Move the old book out and account for it before applying. On
+        // overflow drop the entire candidate and emit an invalidation.
+        let mut book = self.books.remove(&key).unwrap_or_else(|| Book {
+            latest: metadata(update),
+            bids: BTreeMap::new(),
+            asks: BTreeMap::new(),
+        });
+        self.levels -= book.bids.len() + book.asks.len();
+        if update.is_snapshot {
+            book.bids.clear();
+            book.asks.clear();
         }
         apply_levels(&mut book.bids, &update.bids);
         apply_levels(&mut book.asks, &update.asks);
-        book.latest = update.clone();
-        true
+        let count = book.bids.len() + book.asks.len();
+        if count > self.limits.levels_per_book
+            || count > self.limits.total_levels.saturating_sub(self.levels)
+        {
+            return if had_book {
+                CacheOutcome::Invalidate
+            } else {
+                CacheOutcome::Reject
+            };
+        }
+        book.latest = metadata(update);
+        self.levels += count;
+        self.books.insert(key, book);
+        CacheOutcome::Forward
     }
 
     pub(crate) fn snapshots(&self) -> Vec<MarketEvent> {
@@ -84,8 +201,12 @@ impl BookCache {
             .collect()
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.books.clear();
+    pub(crate) fn invalidate_all(&mut self) -> Vec<MarketEvent> {
+        self.levels = 0;
+        self.books
+            .drain()
+            .map(|(_, book)| MarketEvent::Depth(invalidation(&book.latest)))
+            .collect()
     }
 }
 
@@ -112,15 +233,25 @@ mod tests {
         PriceLevel { price, quantity }
     }
 
+    fn accepted(cache: &mut BookCache, update: &DepthUpdate) -> bool {
+        cache.apply(update) == CacheOutcome::Forward
+    }
+
     #[test]
     fn snapshot_plus_delta_recovers_complete_book_and_discards_old_updates() {
         let mut cache = BookCache::default();
-        assert!(!cache.apply(&depth(5, false, vec![level(dec!(100), dec!(1))])));
-        assert!(cache.apply(&depth(
-            10,
-            true,
-            vec![level(dec!(100), dec!(1)), level(dec!(99), dec!(3))]
-        )));
+        assert!(!accepted(
+            &mut cache,
+            &depth(5, false, vec![level(dec!(100), dec!(1))])
+        ));
+        assert!(accepted(
+            &mut cache,
+            &depth(
+                10,
+                true,
+                vec![level(dec!(100), dec!(1)), level(dec!(99), dec!(3))]
+            )
+        ));
         let mut update = depth(
             15,
             false,
@@ -131,8 +262,11 @@ mod tests {
             last: 15,
             previous_final: None,
         });
-        assert!(cache.apply(&update));
-        assert!(!cache.apply(&depth(12, false, vec![level(dec!(100), dec!(9))])));
+        assert!(accepted(&mut cache, &update));
+        assert!(!accepted(
+            &mut cache,
+            &depth(12, false, vec![level(dec!(100), dec!(9))])
+        ));
         let snapshots = cache.snapshots();
         let MarketEvent::Depth(snapshot) = &snapshots[0] else {
             panic!("depth expected")
@@ -148,10 +282,119 @@ mod tests {
         let mut invalidation = depth(16, true, vec![]);
         invalidation.asks.clear();
         invalidation.sequence = None;
-        assert!(cache.apply(&invalidation));
+        assert!(accepted(&mut cache, &invalidation));
         assert!(cache.snapshots().is_empty());
-        assert!(!cache.apply(&update));
-        assert!(cache.apply(&depth(20, true, vec![level(dec!(98), dec!(4))])));
+        assert!(!accepted(&mut cache, &update));
+        assert!(accepted(
+            &mut cache,
+            &depth(20, true, vec![level(dec!(98), dec!(4))])
+        ));
         assert_eq!(cache.snapshots().len(), 1);
+    }
+
+    #[test]
+    fn capacity_refusal_invalidates_only_affected_book_and_allows_snapshot_recovery() {
+        let mut cache = BookCache::new(CacheLimits {
+            books: 2,
+            levels_per_book: 4,
+            total_levels: 5,
+        });
+        let btc = depth(1, true, vec![level(dec!(100), dec!(1))]);
+        let mut eth = btc.clone();
+        eth.symbol = "ETHUSDT".into();
+        let mut sol = btc.clone();
+        sol.symbol = "SOLUSDT".into();
+        assert_eq!(cache.apply(&btc), CacheOutcome::Forward);
+        assert_eq!(cache.apply(&eth), CacheOutcome::Forward);
+        assert_eq!(cache.occupancy(), (2, 4));
+        assert_eq!(cache.apply(&sol), CacheOutcome::Reject);
+        let delta = depth(
+            2,
+            false,
+            vec![level(dec!(99), dec!(1)), level(dec!(98), dec!(1))],
+        );
+        assert_eq!(cache.apply(&delta), CacheOutcome::Invalidate);
+        assert_eq!(cache.occupancy(), (1, 2));
+        assert_eq!(cache.apply(&delta), CacheOutcome::Reject);
+        assert_eq!(cache.apply(&sol), CacheOutcome::Forward);
+        assert_eq!(cache.apply(&btc), CacheOutcome::Reject);
+        assert_eq!(cache.apply(&invalidation(&sol)), CacheOutcome::Forward);
+        assert_eq!(cache.apply(&btc), CacheOutcome::Forward);
+        assert_eq!(cache.occupancy(), (2, 4));
+        let oversized = depth(
+            3,
+            true,
+            (1..=5).map(|p| level(Decimal::from(p), dec!(1))).collect(),
+        );
+        assert_eq!(cache.apply(&oversized), CacheOutcome::Invalidate);
+        assert_eq!(cache.occupancy(), (1, 2));
+        let remaining = cache.invalidate_all();
+        assert_eq!(remaining.len(), 1);
+        assert!(
+            matches!(&remaining[0], MarketEvent::Depth(d) if d.symbol == "ETHUSDT" && d.is_invalidation())
+        );
+        assert_eq!(cache.occupancy(), (0, 0));
+        assert!(cache.snapshots().is_empty());
+        assert_eq!(cache.apply(&delta), CacheOutcome::Reject);
+        assert_eq!(cache.apply(&btc), CacheOutcome::Forward);
+    }
+
+    #[test]
+    fn invalid_depth_and_unbounded_symbol_are_refused() {
+        let mut cache = BookCache::default();
+        let base = depth(1, true, vec![level(dec!(100), dec!(1))]);
+        assert_eq!(cache.apply(&base), CacheOutcome::Forward);
+        let mut bad = depth(2, false, vec![level(dec!(99), dec!(-1))]);
+        assert_eq!(cache.apply(&bad), CacheOutcome::Invalidate);
+        assert!(cache.snapshots().is_empty());
+        assert_eq!(cache.apply(&base), CacheOutcome::Forward);
+        bad.symbol = "X".repeat(129);
+        assert_eq!(cache.apply(&bad), CacheOutcome::Reject);
+        assert_eq!(cache.occupancy(), (1, 2));
+        let mut bad_range = depth(3, false, vec![level(dec!(99), dec!(1))]);
+        bad_range.source_range = Some(apexes_core::DepthSourceRange {
+            first: 2,
+            last: 4,
+            previous_final: None,
+        });
+        assert_eq!(cache.apply(&bad_range), CacheOutcome::Invalidate);
+        assert_eq!(cache.occupancy(), (0, 0));
+    }
+
+    #[test]
+    fn bounded_delta_churn_preserves_exact_occupancy() {
+        let mut cache = BookCache::new(CacheLimits {
+            books: 1,
+            levels_per_book: 4096,
+            total_levels: 4096,
+        });
+        let base = depth(
+            1,
+            true,
+            (1..=4000)
+                .map(|p| level(Decimal::from(p), dec!(1)))
+                .collect(),
+        );
+        assert_eq!(cache.apply(&base), CacheOutcome::Forward);
+        let start = std::time::Instant::now();
+        for sequence in 2..=20_001 {
+            let delta = depth(
+                sequence,
+                false,
+                vec![level(Decimal::from(sequence % 4000 + 1), dec!(2))],
+            );
+            assert_eq!(cache.apply(&delta), CacheOutcome::Forward);
+            assert_eq!(cache.occupancy(), (1, 4001));
+        }
+        let MarketEvent::Depth(snapshot) = &cache.snapshots()[0] else {
+            panic!("expected depth");
+        };
+        assert_eq!(snapshot.sequence, Some(20_001));
+        assert_eq!(snapshot.bids.len(), 4000);
+        assert!(snapshot.bids.iter().all(|level| level.quantity == dec!(2)));
+        eprintln!(
+            "20,000 bounded updates and one snapshot: {:?}",
+            start.elapsed()
+        );
     }
 }

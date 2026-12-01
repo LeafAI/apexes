@@ -4,7 +4,7 @@
 //! (an in-process-only broadcast wrapper) -- see this crate's own
 //! `lib.rs` docs and the design spec for the full rationale.
 
-use crate::book_cache::BookCache;
+use crate::book_cache::{BookCache, CacheOutcome, invalidation};
 use crate::metrics::GatewayMetrics;
 use crate::persistence::PersistenceBuffer;
 use apexes_core::{ApexesError, Instrument, MarketDataProvider, MarketEvent};
@@ -174,17 +174,35 @@ impl Gateway {
                 // section as subscribing with a snapshot. No network I/O
                 // takes place under this lock.
                 let mut cache = books.lock().await;
-                if let MarketEvent::Depth(update) = &event
-                    && !cache.apply(update)
-                {
-                    metrics.rejected_depth();
-                    tracing::warn!(symbol = %update.symbol, "discarding depth delta without a valid base or with an old sequence");
-                    continue;
+                if let MarketEvent::Depth(update) = &event {
+                    let outcome = cache.apply(update);
+                    metrics.cache_occupancy(cache.occupancy());
+                    match outcome {
+                        CacheOutcome::Forward => {}
+                        CacheOutcome::Reject => {
+                            metrics.rejected_depth();
+                            continue;
+                        }
+                        CacheOutcome::Invalidate => {
+                            metrics.rejected_depth();
+                            metrics.cache_invalidated();
+                            let has_receivers = forward_sender
+                                .send(MarketEvent::Depth(invalidation(update)))
+                                .is_ok();
+                            metrics.forwarded(has_receivers);
+                            continue;
+                        }
+                    }
                 }
                 let has_receivers = forward_sender.send(event).is_ok();
                 metrics.forwarded(has_receivers);
             }
-            books.lock().await.clear();
+            let mut cache = books.lock().await;
+            for event in cache.invalidate_all() {
+                metrics.cache_invalidated();
+                metrics.forwarded(forward_sender.send(event).is_ok());
+            }
+            metrics.cache_occupancy(cache.occupancy());
             tracing::info!("Gateway: upstream provider stream ended, forwarding task exiting");
         });
         *state = ConnectState::Connected;
@@ -369,5 +387,76 @@ mod tests {
         let next = depth(20, false, dec!(3));
         handle.push_event(next.clone());
         assert_eq!(subscriber.recv().await.unwrap(), next);
+    }
+
+    #[tokio::test]
+    async fn subscribers_receive_capacity_and_stream_end_invalidations_before_recovery() {
+        use crate::book_cache::CacheLimits;
+        use apexes_core::{DepthUpdate, PriceLevel};
+
+        let mock = MockMarketDataProvider::new();
+        let handle = mock.handle();
+        let gateway = Gateway::new(Box::new(mock), 16);
+        *gateway.books.lock().await = BookCache::new(CacheLimits {
+            books: 1,
+            levels_per_book: 2,
+            total_levels: 2,
+        });
+        let mut witness = gateway.subscribe();
+        gateway.connect(&[sample_instrument()]).await.unwrap();
+
+        let depth = |sequence, is_snapshot, bid| {
+            MarketEvent::Depth(DepthUpdate {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                sequence: Some(sequence),
+                source_range: None,
+                is_snapshot,
+                bids: vec![PriceLevel {
+                    price: bid,
+                    quantity: dec!(1),
+                }],
+                asks: vec![PriceLevel {
+                    price: dec!(101),
+                    quantity: dec!(1),
+                }],
+                timestamp: chrono::Utc::now(),
+            })
+        };
+        let snapshot = depth(1, true, dec!(100));
+        handle.push_event(snapshot.clone());
+        assert_eq!(witness.recv().await.unwrap(), snapshot);
+        let (initial, mut subscriber) = gateway.subscribe_with_snapshots().await;
+        assert_eq!(initial, vec![snapshot]);
+
+        handle.push_event(depth(2, false, dec!(99)));
+        let invalid = witness.recv().await.unwrap();
+        assert!(matches!(&invalid, MarketEvent::Depth(d) if d.is_invalidation()));
+        assert_eq!(subscriber.recv().await.unwrap(), invalid);
+        let (missing, mut late) = gateway.subscribe_with_snapshots().await;
+        assert!(missing.is_empty());
+
+        handle.push_event(depth(3, false, dec!(98)));
+        let recovered = depth(4, true, dec!(97));
+        handle.push_event(recovered.clone());
+        assert_eq!(witness.recv().await.unwrap(), recovered);
+        assert_eq!(subscriber.recv().await.unwrap(), recovered);
+        assert_eq!(late.recv().await.unwrap(), recovered);
+
+        handle.close_stream();
+        let ended = witness.recv().await.unwrap();
+        assert!(matches!(&ended, MarketEvent::Depth(d) if d.is_invalidation()));
+        assert_eq!(subscriber.recv().await.unwrap(), ended);
+        assert_eq!(late.recv().await.unwrap(), ended);
+        assert!(gateway.subscribe_with_snapshots().await.0.is_empty());
+        let metrics = gateway.metrics().render();
+        for line in [
+            "cached_books 0",
+            "cached_levels 0",
+            "cache_invalidations_total 2",
+            "depth_rejected_total 2",
+        ] {
+            assert!(metrics.contains(&format!("apexes_gateway_{line}\n")));
+        }
     }
 }

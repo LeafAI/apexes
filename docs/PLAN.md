@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent 8.4 increment (issue #269): [bounded market-data relay cache](bounded-relay-cache.md) adds finite depth storage, atomic downstream invalidation, snapshot-only recovery, occupancy metrics and churn tests. Deployment performance and distributed coherence remain open.
+
 Independent 8.2 increment (issue #268): [relational storage audit and account catalog](relational-storage.md) adds versioned non-secret account/config identity, checksummed migration, concurrent revision CAS and exact receipt selection; extends isolated PostgreSQL recovery with catalog rows. Supervisor integration and deployment retention/recovery remain open.
 
 Independent 6.3 increment (issue #267): [post-trade reporting](post-trade-reporting.md) adds bounded verified shared-account journal reporting, exact native execution and fee reconciliation, pinned exposure peaks, exceptions and prefix digest. Live OMS integration, external reconciliation and regulatory policy remain open.

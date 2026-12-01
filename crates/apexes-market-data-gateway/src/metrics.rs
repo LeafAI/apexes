@@ -13,6 +13,9 @@ pub(crate) struct GatewayMetrics {
     received: AtomicU64,
     forwarded: AtomicU64,
     rejected_depth: AtomicU64,
+    cached_books: AtomicU64,
+    cached_levels: AtomicU64,
+    cache_invalidations: AtomicU64,
     no_receivers: AtomicU64,
     clients: AtomicU64,
     connections: AtomicU64,
@@ -29,6 +32,9 @@ impl Default for GatewayMetrics {
             received: AtomicU64::new(0),
             forwarded: AtomicU64::new(0),
             rejected_depth: AtomicU64::new(0),
+            cached_books: AtomicU64::new(0),
+            cached_levels: AtomicU64::new(0),
+            cache_invalidations: AtomicU64::new(0),
             no_receivers: AtomicU64::new(0),
             clients: AtomicU64::new(0),
             connections: AtomicU64::new(0),
@@ -61,6 +67,15 @@ impl GatewayMetrics {
 
     pub(crate) fn rejected_depth(&self) {
         self.rejected_depth.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn cache_occupancy(&self, (books, levels): (usize, usize)) {
+        self.cached_books.store(books as u64, Relaxed);
+        self.cached_levels.store(levels as u64, Relaxed);
+    }
+
+    pub(crate) fn cache_invalidated(&self) {
+        self.cache_invalidations.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn forwarded(&self, has_receivers: bool) {
@@ -134,6 +149,24 @@ impl GatewayMetrics {
             "counter",
             "Depth events refused by book cache.",
             self.rejected_depth.load(Relaxed)
+        );
+        metric!(
+            "cached_books",
+            "gauge",
+            "Retained validated relay books.",
+            self.cached_books.load(Relaxed)
+        );
+        metric!(
+            "cached_levels",
+            "gauge",
+            "Retained relay price levels.",
+            self.cached_levels.load(Relaxed)
+        );
+        metric!(
+            "cache_invalidations_total",
+            "counter",
+            "Locally generated relay invalidations.",
+            self.cache_invalidations.load(Relaxed)
         );
         metric!(
             "no_receivers_total",
