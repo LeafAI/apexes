@@ -3,10 +3,12 @@
 
 mod attribution;
 mod ledger;
+mod orchestration;
 mod persistence;
 
 pub use attribution::{StrategyAllocations, StrategyAttribution};
 pub use ledger::{
     AccountCapitalState, Amounts, CapitalCommand, CapitalOutcome, ExecutionDebit, Reservation,
 };
+pub use orchestration::{StrategyCapitalClient, StrategyReservation};
 pub use persistence::AccountCapitalStore;

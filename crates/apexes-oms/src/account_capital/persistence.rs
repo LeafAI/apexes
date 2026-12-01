@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::OmsError;
 
-use super::{AccountCapitalState, Amounts, CapitalCommand, CapitalOutcome};
+use super::{AccountCapitalState, Amounts, CapitalCommand, CapitalOutcome, StrategyAllocations};
 
 /// All cooperating clients for an account must use the same database,
 /// schema and stable non-secret account identity. PostgreSQL serializes
@@ -85,6 +85,20 @@ impl AccountCapitalStore {
         limits: PortfolioLimits,
     ) -> Result<(), OmsError> {
         let initial = AccountCapitalState::new_with_limits(balances, limits).map_err(invalid)?;
+        self.initialize_state(account, initial).await
+    }
+
+    /// Initialize a risk-bound account with immutable strategy ownership.
+    pub async fn initialize_orchestrated(
+        &self,
+        account: &str,
+        balances: Amounts,
+        limits: PortfolioLimits,
+        allocations: StrategyAllocations,
+        marks: Amounts,
+    ) -> Result<(), OmsError> {
+        let initial = AccountCapitalState::new_orchestrated(balances, limits, allocations, marks)
+            .map_err(invalid)?;
         self.initialize_state(account, initial).await
     }
 
@@ -195,11 +209,18 @@ impl AccountCapitalStore {
         .fetch_one(&mut *tx)
         .await?;
         let initial: AccountCapitalState = decode(&genesis)?;
-        let mut replay = match initial.limits() {
-            Some(limits) => {
+        let mut replay = match (initial.limits(), initial.attribution_genesis()) {
+            (Some(limits), Some((allocations, marks))) => AccountCapitalState::new_orchestrated(
+                initial.balances().clone(),
+                limits.clone(),
+                allocations.clone(),
+                marks.clone(),
+            ),
+            (Some(limits), None) => {
                 AccountCapitalState::new_with_limits(initial.balances().clone(), limits.clone())
             }
-            None => AccountCapitalState::new(initial.balances().clone()),
+            (None, None) => AccountCapitalState::new(initial.balances().clone()),
+            (None, Some(_)) => return Err(invalid("strategy genesis lacks risk policy")),
         }
         .map_err(invalid)?;
         if initial != replay {
