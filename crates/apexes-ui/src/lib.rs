@@ -1,4 +1,5 @@
 pub mod app_state;
+pub mod backtest_report;
 pub mod chart_state;
 pub mod chart_view;
 pub mod chrome;

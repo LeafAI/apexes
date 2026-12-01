@@ -14,6 +14,7 @@ apexes-message-bus = { path = "../apexes-message-bus" }
 apexes-market-data = { path = "../apexes-market-data" }
 apexes-chart = { path = "../apexes-chart" }
 apexes-backtest = { path = "../apexes-backtest" }
+apexes-research = { path = "../apexes-research" }
 apexes-engine = { path = "../apexes-engine" }
 apexes-security = { path = "../apexes-security" }
 apexes-supervisor = { path = "../apexes-supervisor" }
