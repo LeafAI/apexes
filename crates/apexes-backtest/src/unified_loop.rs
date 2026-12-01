@@ -441,12 +441,52 @@ pub async fn run_unified_event_loop_with_pending_timer_capture_on_stop(
     .await
 }
 
+/// Capture actual returned supplemental notifications alongside timer turns
+/// and pending schedule after explicit stop. No managed recovery authority.
+/// Requires at least one completed timer/market turn and supplemental callback.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_unified_event_loop_with_supplemental_timer_capture_on_stop(
+    config: UnifiedLoopConfig,
+    market_events: impl Stream<Item = MarketEvent> + Unpin,
+    clock: BacktestClock,
+    executor: Arc<dyn OrderExecutor>,
+    liquidation_policy: Arc<dyn LiquidationPolicy>,
+    supplemental_fills: impl SupplementalFillSource,
+    ems: Arc<dyn Ems>,
+    strategy: impl Strategy,
+    stop_signal: tokio::sync::oneshot::Receiver<()>,
+    output: &mut Option<crate::supplemental_timer_evidence::CapturedSupplementalTimers>,
+) -> Result<BacktestReport, ApexesError> {
+    run_unified_event_loop_with_attribution(
+        config,
+        market_events,
+        clock,
+        executor,
+        liquidation_policy,
+        supplemental_fills,
+        ems,
+        strategy,
+        Some(stop_signal),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(TimerOutput::Supplemental(output)),
+    )
+    .await
+}
+
 pub(crate) enum TimerOutput<'a> {
     Timing {
         explicit_stop: bool,
         output: &'a mut Option<crate::timer_observations::CapturedTimerTurns>,
     },
     Pending(&'a mut Option<crate::timer_observations::CapturedPendingTimers>),
+    Supplemental(&'a mut Option<crate::supplemental_timer_evidence::CapturedSupplementalTimers>),
 }
 
 impl TimerOutput<'_> {
@@ -454,13 +494,14 @@ impl TimerOutput<'_> {
         match self {
             Self::Timing { output, .. } => output.is_some(),
             Self::Pending(output) => output.is_some(),
+            Self::Supplemental(output) => output.is_some(),
         }
     }
 
     fn requires_explicit_stop(&self) -> bool {
         match self {
             Self::Timing { explicit_stop, .. } => *explicit_stop,
-            Self::Pending(_) => true,
+            Self::Pending(_) | Self::Supplemental(_) => true,
         }
     }
 }
@@ -602,6 +643,8 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
         .as_ref()
         .is_some_and(TimerOutput::requires_explicit_stop);
     let mut explicit_timer_stop = false;
+    let mut supplemental_capture = matches!(&timer_output, Some(TimerOutput::Supplemental(_)))
+        .then(crate::supplemental_timer_evidence::SupplementalCapture::default);
     let mut timer_capture = None;
     let mut timer_schedule = if let Some(capacity) = timer_capacity {
         if checkpoint_predecessor.is_some()
@@ -1768,8 +1811,12 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
             }
 
             Some(fills) = supplemental_fill_stream.next() => {
-                if timer_capture.is_some() {
-                    return Err(ApexesError::InvalidBacktestConfig { reason: "timer capture cannot represent supplemental callbacks".into() });
+                if let Some(capture) = &timer_capture {
+                    if let Some(supplemental) = &mut supplemental_capture {
+                        supplemental.begin(capture.completed_turns());
+                    } else {
+                        return Err(ApexesError::InvalidBacktestConfig { reason: "timer capture cannot represent supplemental callbacks".into() });
+                    }
                 }
                 // Fills from a source independent of the primary market-event
                 // stream (live trading's exchange push updates and
@@ -1779,7 +1826,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 //
                 // An explicit terminal-only wake never records an equity point.
                 if fills.is_empty() {
-                    crate::live_terminal_notifications::deliver(&mut strategy, executor.as_ref(), ems.as_ref()).await;
+                    crate::live_terminal_notifications::deliver(&mut strategy, executor.as_ref(), ems.as_ref(), supplemental_capture.as_mut()).await;
                     continue;
                 }
                 let before = all_fills.len();
@@ -1808,14 +1855,19 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 let newly_applied = &all_fills[before..];
                 let evidence = crate::live_fill_attribution::resolve(executor.as_ref(), ems.as_ref(), newly_applied).await;
                 let returned = match evidence {
-                    Some(evidence) => notifications.deliver_persisted(&mut strategy, now, newly_applied, &evidence),
-                    None => notifications.deliver(&mut strategy, now, FillSource::Supplemental, newly_applied, &correlation),
+                    Some(evidence) => notifications.deliver_persisted(&mut strategy, now, newly_applied, &evidence, supplemental_capture.as_mut()),
+                    None => notifications.deliver_observed(&mut strategy, now, FillSource::Supplemental, newly_applied, &correlation, supplemental_capture.as_mut()),
                 };
-                if !applied || !returned { periodic_invalid=true; }
+                if !applied || !returned {
+                    periodic_invalid=true;
+                    if let Some(capture) = &mut supplemental_capture {
+                        capture.refuse(crate::timer_observations::TimerReplayError::Order);
+                    }
+                }
                 if applied {
                     executor.acknowledge_supplemental_notifications(newly_applied, returned).await;
                     if returned {
-                        crate::live_terminal_notifications::deliver(&mut strategy, executor.as_ref(), ems.as_ref()).await;
+                        crate::live_terminal_notifications::deliver(&mut strategy, executor.as_ref(), ems.as_ref(), supplemental_capture.as_mut()).await;
                     }
                 }
                 if let Some(error) = risk_capture_error {
@@ -1985,6 +2037,25 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     capture_error(crate::timer_observations::TimerReplayError::Schedule)
                 })?;
                 *output = Some(capture.finish_pending(schedule).map_err(capture_error)?);
+            }
+            TimerOutput::Supplemental(output) => {
+                let schedule = timer_schedule.as_ref().ok_or_else(|| {
+                    capture_error(crate::timer_observations::TimerReplayError::Schedule)
+                })?;
+                let supplemental = supplemental_capture.ok_or_else(|| {
+                    capture_error(crate::timer_observations::TimerReplayError::Schedule)
+                })?;
+                let pending = capture.finish_pending(schedule).map_err(capture_error)?;
+                let scope = config
+                    .instruments
+                    .iter()
+                    .map(|i| (i.venue, i.symbol.clone()))
+                    .collect::<Vec<_>>();
+                *output = Some(
+                    supplemental
+                        .finish(pending, &scope)
+                        .map_err(capture_error)?,
+                );
             }
         }
     }
@@ -3373,6 +3444,305 @@ mod tests {
                 trace: replay_trace.clone(),
             },
             |_, _, _| panic!("quiet-only timer capture must not replay market events"),
+        )
+        .unwrap();
+        assert_eq!(*trace.lock().unwrap(), *replay_trace.lock().unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    struct CallbackWakeSource(futures::channel::mpsc::UnboundedReceiver<Vec<Fill>>);
+
+    impl SupplementalFillSource for CallbackWakeSource {
+        fn stream(&mut self) -> impl Stream<Item = Vec<Fill>> + Unpin + '_ {
+            &mut self.0
+        }
+    }
+
+    struct CallbackCaptureExecutor {
+        terminal: apexes_strategy::LiveTerminalEvidence,
+        run_scope: Option<uuid::Uuid>,
+        trace: Arc<Mutex<Vec<&'static str>>>,
+        terminal_checks: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl OrderExecutor for CallbackCaptureExecutor {
+        async fn submit(
+            &self,
+            _: &OrderIntent,
+            _: &HashMap<String, Position>,
+            _: &HashMap<String, Decimal>,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<(apexes_core::Order, Vec<Fill>), ApexesError> {
+            panic!("no submission expected")
+        }
+        fn on_market_event(&self, _: &MarketEvent) -> Vec<(apexes_core::OrderId, Vec<Fill>)> {
+            panic!("no market event expected")
+        }
+        async fn open_orders(&self) -> HashMap<apexes_core::OrderId, apexes_core::Order> {
+            HashMap::new()
+        }
+        async fn acknowledge_supplemental_fills(&self, fills: &[Fill], applied: bool) {
+            assert!(applied);
+            assert_eq!(fills.len(), 1);
+            self.trace.lock().unwrap().push("applied");
+        }
+        async fn acknowledge_supplemental_notifications(&self, fills: &[Fill], returned: bool) {
+            assert!(returned);
+            assert_eq!(fills.len(), 1);
+            self.trace.lock().unwrap().push("fill-ack");
+        }
+        fn intent_run_scope(&self) -> Option<uuid::Uuid> {
+            self.run_scope
+        }
+        async fn persisted_supplemental_fill_links(
+            &self,
+            fills: &[Fill],
+        ) -> Option<Vec<apexes_strategy::PersistedFillLink>> {
+            self.run_scope.map(|run_scope| {
+                fills
+                    .iter()
+                    .map(|_| apexes_strategy::PersistedFillLink::Direct {
+                        run_scope,
+                        intent_id: apexes_strategy::IntentId(7),
+                    })
+                    .collect()
+            })
+        }
+        async fn ready_live_terminals(&self) -> Vec<apexes_strategy::LiveTerminalEvidence> {
+            let check = self
+                .terminal_checks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match check {
+                0 => Vec::new(),
+                1 => vec![self.terminal.clone()],
+                _ => panic!("unexpected terminal check"),
+            }
+        }
+        async fn acknowledge_live_terminals(&self, ids: &[apexes_core::OrderId]) {
+            assert_eq!(ids, &[self.terminal.order.id]);
+            self.trace.lock().unwrap().push("terminal-ack");
+        }
+    }
+
+    struct CallbackCaptureStrategy {
+        driver: Option<(futures::channel::mpsc::UnboundedSender<Vec<Fill>>, Fill)>,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        acknowledge_stop: bool,
+        expected_intent: Option<apexes_strategy::IntentId>,
+        trace: TimerTrace,
+        execution_trace: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Strategy for CallbackCaptureStrategy {
+        fn timer_capacity(&self) -> Option<usize> {
+            Some(4)
+        }
+        fn initialize_timers(
+            &mut self,
+            registration: &mut apexes_strategy::timer::TimerRegistration<'_>,
+        ) -> Result<(), apexes_strategy::timer::TimerError> {
+            registration.schedule(registration.watermark() + Duration::milliseconds(10))?;
+            registration.schedule(registration.watermark() + Duration::seconds(30))?;
+            Ok(())
+        }
+        fn on_timer(
+            &mut self,
+            observation: apexes_strategy::timer::TimerObservation,
+            _: &mut apexes_strategy::timer::TimerRegistration<'_>,
+        ) -> Result<(), apexes_strategy::timer::TimerError> {
+            self.trace
+                .lock()
+                .unwrap()
+                .push(("timer", observation.observed_at));
+            if let Some((tx, fill)) = &self.driver {
+                tx.unbounded_send(vec![fill.clone()]).unwrap();
+            }
+            Ok(())
+        }
+        fn on_market_event(&mut self, _: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
+            panic!("no market events expected")
+        }
+        fn on_fill(&mut self, outcome: &apexes_strategy::FillOutcome<'_>) {
+            assert_eq!(outcome.source, apexes_strategy::FillSource::Supplemental);
+            assert_eq!(outcome.intent_id, self.expected_intent);
+            assert_eq!(outcome.fill.quantity, dec!(0.01));
+            self.trace.lock().unwrap().push(("fill", outcome.at));
+            self.execution_trace.lock().unwrap().push("fill");
+            if let Some((tx, _)) = &self.driver {
+                tx.unbounded_send(Vec::new()).unwrap();
+            }
+        }
+        fn on_order_terminal(&mut self, outcome: &apexes_strategy::TerminalOutcome<'_>) {
+            assert!(matches!(
+                outcome.kind,
+                apexes_strategy::TerminalKind::Live {
+                    status: apexes_strategy::LiveTerminalStatus::Filled,
+                    ..
+                }
+            ));
+            assert_eq!(outcome.intent_id, self.expected_intent);
+            self.trace.lock().unwrap().push(("terminal", outcome.at));
+            self.execution_trace.lock().unwrap().push("terminal");
+            if let Some(stop) = self.stop.take()
+                && self.acknowledge_stop
+            {
+                stop.send(()).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_supplemental_capture_retains_and_replays_callback_and_ack_order() {
+        for persisted in [false, true] {
+            run_supplemental_capture_fixture(persisted, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_supplemental_capture_refuses_dropped_stop_after_returned_callbacks() {
+        run_supplemental_capture_fixture(true, false).await;
+    }
+
+    async fn run_supplemental_capture_fixture(persisted: bool, acknowledge_stop: bool) {
+        use crate::supplemental_timer_evidence::{
+            CapturedSupplementalTimers, SupplementalCallback, qualify_supplemental_timer_replay,
+        };
+        let fill = live_fill(Side::Buy, dec!(0.01), Decimal::ZERO, "USDT");
+        let order = apexes_core::Order {
+            id: fill.order_id,
+            exchange_order_id: Some("fixture".into()),
+            symbol: fill.symbol.clone(),
+            venue: fill.venue,
+            asset_class: AssetClass::Spot,
+            side: fill.side,
+            order_type: OrderType::Market,
+            quantity: fill.quantity,
+            price: None,
+            stop_price: None,
+            leverage: None,
+            margin_mode: None,
+            filled_quantity: fill.quantity,
+            status: apexes_core::OrderStatus::Filled,
+            created_at: fill.filled_at,
+            updated_at: fill.filled_at,
+        };
+        let execution_trace = Arc::new(Mutex::new(Vec::new()));
+        let run_scope = persisted.then(uuid::Uuid::new_v4);
+        let expected_intent = persisted.then_some(apexes_strategy::IntentId(7));
+        let executor = Arc::new(CallbackCaptureExecutor {
+            run_scope,
+            terminal: apexes_strategy::LiveTerminalEvidence {
+                order: order.clone(),
+                status: apexes_strategy::LiveTerminalStatus::Filled,
+                link: match run_scope {
+                    Some(run_scope) => apexes_strategy::PersistedFillLink::Direct {
+                        run_scope,
+                        intent_id: apexes_strategy::IntentId(7),
+                    },
+                    None => apexes_strategy::PersistedFillLink::Unlinked,
+                },
+            },
+            trace: execution_trace.clone(),
+            terminal_checks: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let engine = Arc::new(Mutex::new(MatchingEngine::new(
+            zero_cost_model(None),
+            dec!(0.5),
+        )));
+        let ems = Arc::new(apexes_ems::InMemoryEms::new(
+            Arc::new(crate::ems_adapter::MatchingEngineChildOrderSink::new(
+                engine,
+            )),
+            Arc::new(apexes_strategy::PriceAndFeeScorer),
+            HashMap::new(),
+            None,
+        ));
+        let mut config = unified_loop_config(dec!(10000), None, HashMap::new());
+        config.instruments = vec![spot_btcusdt()];
+        config.initial_prices.insert("BTC".into(), fill.price);
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let (stop, receiver) = tokio::sync::oneshot::channel();
+        let trace = TimerTrace::default();
+        let mut output = None;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_unified_event_loop_with_supplemental_timer_capture_on_stop(
+                config,
+                futures::stream::pending(),
+                BacktestClock::live_observations(crate::clock::LiveObservationPolicy::ConsumerUtc),
+                executor,
+                Arc::new(BacktestLiquidationPolicy),
+                CallbackWakeSource(rx),
+                ems,
+                CallbackCaptureStrategy {
+                    driver: Some((tx, fill.clone())),
+                    stop: Some(stop),
+                    acknowledge_stop,
+                    expected_intent,
+                    trace: trace.clone(),
+                    execution_trace: execution_trace.clone(),
+                },
+                receiver,
+                &mut output,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *execution_trace.lock().unwrap(),
+            vec!["applied", "fill", "fill-ack", "terminal", "terminal-ack"]
+        );
+        if !acknowledge_stop {
+            assert!(result.is_err());
+            assert!(output.is_none());
+            return;
+        }
+        assert_eq!(result.unwrap().trades, vec![fill.clone()]);
+        let evidence = output.unwrap();
+        assert_eq!(evidence.pending.capture.turns.len(), 1);
+        assert_eq!(evidence.pending.pending.pending.len(), 1);
+        assert_eq!(evidence.rows.len(), 2);
+        assert!(evidence.rows.iter().all(|r| r.after_turn == 1));
+        assert!(
+            matches!(&evidence.rows[0].callback,SupplementalCallback::Fill{fill:f,intent_id,..} if f==&fill && *intent_id==expected_intent.map(|id|id.0))
+        );
+        assert!(
+            matches!(&evidence.rows[1].callback,SupplementalCallback::Terminal{order:o,intent_id,..} if o==&order && *intent_id==expected_intent.map(|id|id.0))
+        );
+        let scope = [(fill.venue, fill.symbol.clone())];
+        let expected = evidence.receipt.clone();
+        let dir = std::env::temp_dir().join(format!(
+            "apexes-runtime-supplemental-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("capture.json");
+        evidence
+            .retain_verified_new(&path, &expected, &scope)
+            .unwrap();
+        let retained = CapturedSupplementalTimers::decode_verified(
+            &std::fs::read(&path).unwrap(),
+            &expected,
+            &scope,
+        )
+        .unwrap();
+        assert_eq!(retained, evidence);
+        let replay_trace = TimerTrace::default();
+        qualify_supplemental_timer_replay(
+            &expected,
+            &retained.pending,
+            &scope,
+            &retained.rows,
+            &mut CallbackCaptureStrategy {
+                driver: None,
+                stop: None,
+                acknowledge_stop: false,
+                expected_intent,
+                trace: replay_trace.clone(),
+                execution_trace: Arc::new(Mutex::new(Vec::new())),
+            },
+            |_, _, _| panic!("no market event expected"),
         )
         .unwrap();
         assert_eq!(*trace.lock().unwrap(), *replay_trace.lock().unwrap());

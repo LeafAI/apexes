@@ -1,5 +1,6 @@
 //! F04.04 — Session-local notification deduplication. Never participates
 //! in settlement or exchange acknowledgement.
+use crate::supplemental_timer_evidence::SupplementalCapture;
 use apexes_core::{Fill, FillId};
 use apexes_strategy::ParentOrderId;
 use apexes_strategy::{FillOutcome, FillSource, IntentId, Strategy};
@@ -57,7 +58,20 @@ impl FillNotifications {
         fills: &[Fill],
         correlation: &crate::lifecycle_correlation::LifecycleCorrelation,
     ) -> bool {
-        self.deliver_with(strategy, at, source, fills, |fill| {
+        self.deliver_observed(strategy, at, source, fills, correlation, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn deliver_observed(
+        &mut self,
+        strategy: &mut impl Strategy,
+        at: DateTime<Utc>,
+        source: FillSource,
+        fills: &[Fill],
+        correlation: &crate::lifecycle_correlation::LifecycleCorrelation,
+        capture: Option<&mut SupplementalCapture>,
+    ) -> bool {
+        self.deliver_with(strategy, at, source, fills, capture, |fill| {
             let parent_id = correlation.child_parent(fill.order_id);
             NotificationAttribution {
                 intent_id: correlation.order(fill.order_id),
@@ -76,14 +90,22 @@ impl FillNotifications {
         at: DateTime<Utc>,
         fills: &[Fill],
         evidence: &crate::live_fill_attribution::LiveFillAttributions,
+        capture: Option<&mut SupplementalCapture>,
     ) -> bool {
         self.live_progress_uncertain |= !evidence.complete;
         let valid = !self.live_progress_uncertain;
-        self.deliver_with(strategy, at, FillSource::Supplemental, fills, |fill| {
-            let mut attribution = evidence.links.get(&fill.id).copied().unwrap_or_default();
-            attribution.parent_progress_valid &= valid;
-            attribution
-        })
+        self.deliver_with(
+            strategy,
+            at,
+            FillSource::Supplemental,
+            fills,
+            capture,
+            |fill| {
+                let mut attribution = evidence.links.get(&fill.id).copied().unwrap_or_default();
+                attribution.parent_progress_valid &= valid;
+                attribution
+            },
+        )
     }
 
     fn deliver_with(
@@ -92,6 +114,7 @@ impl FillNotifications {
         at: DateTime<Utc>,
         source: FillSource,
         fills: &[Fill],
+        mut capture: Option<&mut SupplementalCapture>,
         mut attribute: impl FnMut(&Fill) -> NotificationAttribution,
     ) -> bool {
         let mut all_returned = true;
@@ -111,14 +134,18 @@ impl FillNotifications {
                             .and_then(|q| q.checked_add(fill.quantity));
                         *total
                     });
-                strategy.on_fill(&FillOutcome {
+                let outcome = FillOutcome {
                     parent_id: link.parent_id,
                     parent_executed_quantity,
                     intent_id: link.intent_id,
                     at,
                     source,
                     fill,
-                });
+                };
+                strategy.on_fill(&outcome);
+                if let Some(capture) = capture.as_deref_mut() {
+                    capture.fill_returned(&outcome);
+                }
             } else {
                 tracing::warn!(fill_id=?fill.id, "duplicate fill notification suppressed");
                 all_returned = false;
