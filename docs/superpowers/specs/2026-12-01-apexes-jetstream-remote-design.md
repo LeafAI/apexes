@@ -103,3 +103,14 @@ that durable before the fault, observes its readiness and ACK state
 independently of the runtime durable, and leaves post-heal management
 read-only. This preserves byte-exact replay and convergence assertions
 without retrying an ambiguous administrative mutation.
+
+
+A second hosted run exposed the Python transport's graceful TLS shutdown
+delay on a silent blackhole: pinned nats-py awaits asyncio's default
+30-second SSL shutdown deadline before redialing. Its independent
+reconnect observation now allows up to 50 seconds after quorum
+observation, requires a nonzero reconnect count and an explicit surviving
+endpoint, and retains all delivery and ACL assertions. The actual Rust
+worker and production ping/reconnect configuration are unchanged.
+On failure the private network is healed before bounded concurrent
+client cleanup, so TLS shutdown does not hide the initiating assertion.

@@ -203,10 +203,23 @@ async def exercise(cluster, topology, rust_test):
             # Keep the original clients and pull subscription: require both
             # transports to reconnect to a different explicitly trusted endpoint.
             addresses = {topology.addresses[node] for node in majority}
-            async def reconnected():
-                return all(nc.is_connected and nc.connected_url.hostname in addresses
-                           and not nc.discovered_servers for nc in (capture, inbox))
-            await wait_for(reconnected, bool, "both original scoped clients reconnected")
+            # nats-py awaits asyncio's TLS close_notify on the blackholed
+            # connection before dialing another endpoint. Its default SSL
+            # shutdown deadline is 30 seconds, separate from connect_timeout.
+            # Allow that bounded shutdown plus ping detection and pool dialing;
+            # do not change the actual Rust runtime's connection policy.
+            deadline = time.monotonic() + 50
+            while time.monotonic() < deadline:
+                if all(nc.is_connected and nc.connected_url.hostname in addresses
+                       and not nc.discovered_servers and nc.stats["reconnects"] >= 1
+                       for nc in (capture, inbox)):
+                    break
+                await asyncio.sleep(0.2)
+            else:
+                states = [(nc.is_connected, nc.is_reconnecting, nc.is_closed,
+                           nc.connected_url.hostname if nc.connected_url else None,
+                           nc.stats["reconnects"]) for nc in (capture, inbox)]
+                raise RuntimeError(f"scoped TLS client reconnect deadline: {states}")
             print("both original clients reconnected to majority", file=sys.stderr, flush=True)
             retry = (await sub.fetch(1, timeout=8))[0]
             assert retry.data == second and retry.metadata.num_delivered >= 2
@@ -259,6 +272,11 @@ async def exercise(cluster, topology, rust_test):
                 "healed_replicas_current": True, "replayed_sequences": replay,
                 "physical_multi_host_qualified": False}
     finally:
+        # Preserve the original failure when cleanup itself fails. Healing the
+        # private topology first allows TLS close_notify even after a failed
+        # reconnect assertion, without touching any host firewall.
+        failed = sys.exc_info()[0] is not None
+        topology.heal()
         if worker is not None and worker.poll() is None:
             worker.terminate()
             try:
@@ -268,8 +286,18 @@ async def exercise(cluster, topology, rust_test):
                 worker.wait(timeout=5)
         if worker_log is not None:
             worker_log.close()
-        for nc in clients:
-            await nc.close()
+        closed = await asyncio.gather(
+            *(asyncio.wait_for(nc.close(), timeout=8) for nc in clients),
+            return_exceptions=True,
+        )
+        cleanup_errors = [type(result).__name__ for result in closed
+                          if isinstance(result, BaseException)]
+        if cleanup_errors:
+            message = f"isolated TLS client cleanup errors: {cleanup_errors}"
+            if failed:
+                print(message, file=sys.stderr, flush=True)
+            else:
+                raise RuntimeError(message)
 
 
 async def run(binary, rust_test):
