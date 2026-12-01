@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent F05.02 increment (issue #257): [opt-in Trend Guard V2](trend-guard-v2.md) uses causal one-minute bar decisions, frozen taker-cost screening and explicit elapsed entry/exit gates. The unchanged V1 and V2 share a synthetic causal replay fixture with fixed fees and latency. Hosted CI required; historical comparison, walk-forward and promotion remain open.
+
 Independent F05.01 research portability increment (issue #256): [verified receipt inspection and complete artifact closure transfer](research.md) adds read-only validated inspection and result-last publication to an independent local store. The existing retained V1 backtest fixture now verifies replay after removing the original store. Hosted Rust CI is required; this runner has no Rust toolchain. No strategy promotion, external-source qualification or execution-policy changes.
 
 Independent message-bus external qualification increment (issue #240): [synthetic three-host deployment and operator-driven recovery](superpowers/specs/2026-12-01-apexes-jetstream-multihost-design.md) adds run-scoped private TLS/account bundles, guarded broker launch/restart, authenticated empty-account admission and bounded actual Rust-worker recovery evidence. PR #366 hosted routed TLS recovery passed; generated broker configurations and isolated three-node preflight passed locally. External broker stop/restart and physical host independence remain unqualified pending an operator-provided environment.
