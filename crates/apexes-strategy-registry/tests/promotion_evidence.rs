@@ -12,8 +12,8 @@ use apexes_backtest::{
     run_backtest,
 };
 use apexes_core::{
-    AssetClass, DepthUpdate, Instrument, MarketEvent, MarketType, PriceLevel,
-    TradeEvent, Venue, registry::Registry,
+    AssetClass, DepthUpdate, Instrument, MarketEvent, MarketType, PriceLevel, TradeEvent, Venue,
+    registry::Registry,
 };
 use apexes_optimize::constrained::{
     Constraints, ParameterGrid, SearchPlan, TrainingWindow, TrialInput,
@@ -362,8 +362,6 @@ fn validation_plan(fixture: &Fixture) -> ValidationPlan {
     }
 }
 
-
-
 #[test]
 fn real_walk_forward_receipt_binds_exact_release_and_refuses_changes() {
     use apexes_strategy_registry::{VersionRecord, promotion::VerifiedRelease};
@@ -372,29 +370,84 @@ fn real_walk_forward_receipt_binds_exact_release_and_refuses_changes() {
     let fixture = Fixture::new();
     let validation = validation_plan(&fixture);
     let script = fixture.root.join("promotion.drift");
-    let result = validation.run(&fixture.store, |input| replay(input, &script)).unwrap();
+    let result = validation
+        .run(&fixture.store, |input| replay(input, &script))
+        .unwrap();
     let (receipt, _) = ValidationReceipt::load(&fixture.store, &result).unwrap();
     assert_eq!(receipt.verdict, Verdict::Accepted);
-    let source = fixture.store.get(validation.template.base.strategy()).unwrap();
-    let config = fixture.store.get(validation.template.base.configuration()).unwrap();
+    let source = fixture
+        .store
+        .get(validation.template.base.strategy())
+        .unwrap();
+    let config = fixture
+        .store
+        .get(validation.template.base.configuration())
+        .unwrap();
     let mut version = VersionRecord {
         strategy_name: source.name().into(),
         version: 1,
         script_source: String::from_utf8(source.content().to_vec()).unwrap(),
         content_hash: format!("{:x}", Sha256::digest(source.content())),
-        params: Some(receipt.final_selection.parameters.unwrap().into_iter().collect()),
+        params: Some(
+            receipt
+                .final_selection
+                .parameters
+                .unwrap()
+                .into_iter()
+                .collect(),
+        ),
         description: None,
         created_at: Utc::now(),
     };
-    let bound = VerifiedRelease::load(&fixture.store, &version, config.content(), "fixture-v1", &result).unwrap();
+    let bound = VerifiedRelease::load(
+        &fixture.store,
+        &version,
+        config.content(),
+        "fixture-v1",
+        &result,
+    )
+    .unwrap();
     assert_eq!(bound.binding().holdout_dataset, validation.holdout.dataset);
     assert_eq!(bound.binding().validation_receipt, result);
-    assert!(VerifiedRelease::load(&fixture.store, &version, b"changed", "fixture-v1", &result).is_err());
-    assert!(VerifiedRelease::load(&fixture.store, &version, config.content(), "changed-runtime", &result).is_err());
-    version.params.as_mut().unwrap().insert("threshold".into(), dec!(99999));
-    assert!(VerifiedRelease::load(&fixture.store, &version, config.content(), "fixture-v1", &result).is_err());
+    assert!(
+        VerifiedRelease::load(&fixture.store, &version, b"changed", "fixture-v1", &result).is_err()
+    );
+    assert!(
+        VerifiedRelease::load(
+            &fixture.store,
+            &version,
+            config.content(),
+            "changed-runtime",
+            &result
+        )
+        .is_err()
+    );
+    version
+        .params
+        .as_mut()
+        .unwrap()
+        .insert("threshold".into(), dec!(99999));
+    assert!(
+        VerifiedRelease::load(
+            &fixture.store,
+            &version,
+            config.content(),
+            "fixture-v1",
+            &result
+        )
+        .is_err()
+    );
     version.params = Some(bound.binding().parameters.clone().into_iter().collect());
     version.script_source.push(' ');
     version.content_hash = format!("{:x}", Sha256::digest(version.script_source.as_bytes()));
-    assert!(VerifiedRelease::load(&fixture.store, &version, config.content(), "fixture-v1", &result).is_err());
+    assert!(
+        VerifiedRelease::load(
+            &fixture.store,
+            &version,
+            config.content(),
+            "fixture-v1",
+            &result
+        )
+        .is_err()
+    );
 }

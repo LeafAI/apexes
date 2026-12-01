@@ -68,7 +68,9 @@ impl VerifiedRelease {
             || base.runtime() != runtime
             || receipt.final_selection.parameters.as_ref() != Some(&parameters)
         {
-            return Err(invalid("release does not match accepted validation evidence"));
+            return Err(invalid(
+                "release does not match accepted validation evidence",
+            ));
         }
         Ok(Self(ReleaseBinding {
             strategy: version.strategy_name.clone(),

@@ -76,13 +76,19 @@ fn approval_is_exact_expiring_generation_bound_and_separate_from_activation() {
     let mut changed = one.clone();
     changed.0.configuration_artifact = "changed".into();
     assert_eq!(
-        state.apply(&activate("first", &changed, 0, PromotionAction::Promote), 11),
+        state.apply(
+            &activate("first", &changed, 0, PromotionAction::Promote),
+            11
+        ),
         Decision::Refused
     );
     changed = one.clone();
     changed.0.holdout_dataset = "changed-dataset".into();
     assert_eq!(
-        state.apply(&activate("first", &changed, 0, PromotionAction::Promote), 11),
+        state.apply(
+            &activate("first", &changed, 0, PromotionAction::Promote),
+            11
+        ),
         Decision::Refused
     );
     let mut self_approval = first.clone();
@@ -130,7 +136,10 @@ fn rollback_requires_new_approval_and_exact_previous_release() {
                 Decision::Refused
             );
         }
-        assert_eq!(state.apply(&activate(id, target, generation, action), 11), Decision::Applied);
+        assert_eq!(
+            state.apply(&activate(id, target, generation, action), 11),
+            Decision::Applied
+        );
     }
     assert_eq!(state.generation, 3);
     assert_eq!(state.active, Some(one.0));
@@ -153,22 +162,60 @@ async fn concurrent_activation_and_rollback_replay() {
     let three = release(&strategy, 3);
     let expires = Utc::now().timestamp_millis() + 120_000;
     assert_eq!(
-        store.approve("approve-one", &one, approval("one", &one, 0, PromotionAction::Promote, expires)).await.unwrap(),
+        store
+            .approve(
+                "approve-one",
+                &one,
+                approval("one", &one, 0, PromotionAction::Promote, expires)
+            )
+            .await
+            .unwrap(),
         Decision::Applied
     );
     assert_eq!(
-        store.activate("activate-one", "one", "operator", PromotionAction::Promote, 0, &one).await.unwrap(),
+        store
+            .activate(
+                "activate-one",
+                "one",
+                "operator",
+                PromotionAction::Promote,
+                0,
+                &one
+            )
+            .await
+            .unwrap(),
         Decision::Applied
     );
     for (id, candidate) in [("two", &two), ("three", &three)] {
         assert_eq!(
-            store.approve(id, candidate, approval(id, candidate, 1, PromotionAction::Promote, expires)).await.unwrap(),
+            store
+                .approve(
+                    id,
+                    candidate,
+                    approval(id, candidate, 1, PromotionAction::Promote, expires)
+                )
+                .await
+                .unwrap(),
             Decision::Applied
         );
     }
     let (a, b) = tokio::join!(
-        store.activate("activate-two", "two", "operator", PromotionAction::Promote, 1, &two),
-        other.activate("activate-three", "three", "operator", PromotionAction::Promote, 1, &three)
+        store.activate(
+            "activate-two",
+            "two",
+            "operator",
+            PromotionAction::Promote,
+            1,
+            &two
+        ),
+        other.activate(
+            "activate-three",
+            "three",
+            "operator",
+            PromotionAction::Promote,
+            1,
+            &three
+        )
     );
     assert!(matches!(
         (a.unwrap(), b.unwrap()),
@@ -178,12 +225,29 @@ async fn concurrent_activation_and_rollback_replay() {
     assert_eq!(before.generation, 2);
     assert_eq!(before.previous, Some(one.0.clone()));
     assert_eq!(
-        store.approve("approve-rollback", &one, approval("rollback", &one, 2, PromotionAction::Rollback, expires)).await.unwrap(),
+        store
+            .approve(
+                "approve-rollback",
+                &one,
+                approval("rollback", &one, 2, PromotionAction::Rollback, expires)
+            )
+            .await
+            .unwrap(),
         Decision::Applied
     );
     for _ in 0..2 {
         assert_eq!(
-            store.activate("activate-rollback", "rollback", "operator", PromotionAction::Rollback, 2, &one).await.unwrap(),
+            store
+                .activate(
+                    "activate-rollback",
+                    "rollback",
+                    "operator",
+                    PromotionAction::Rollback,
+                    2,
+                    &one
+                )
+                .await
+                .unwrap(),
             Decision::Applied
         );
     }

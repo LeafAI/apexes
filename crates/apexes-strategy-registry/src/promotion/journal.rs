@@ -98,7 +98,10 @@ impl PromotionSnapshot {
                     || (*action == PromotionAction::Rollback
                         && self.previous.as_ref() != Some(release))
                     || (*action == PromotionAction::Promote
-                        && self.active.as_ref().is_some_and(|a| a.version >= release.version))
+                        && self
+                            .active
+                            .as_ref()
+                            .is_some_and(|a| a.version >= release.version))
                 {
                     return Decision::Refused;
                 }

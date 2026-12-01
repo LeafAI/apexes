@@ -2,8 +2,8 @@ use sqlx::{PgPool, Postgres, Transaction};
 
 use super::journal::{Command, Entry};
 use super::{
-    Approval, Decision, PromotionAction, PromotionError, PromotionSnapshot, VerifiedRelease, invalid,
-    label,
+    Approval, Decision, PromotionAction, PromotionError, PromotionSnapshot, VerifiedRelease,
+    invalid, label,
 };
 
 /// Durable approval and activation journal. The active release is derived
@@ -76,7 +76,9 @@ impl PromotionStore {
         let mut snapshot = PromotionSnapshot::default();
         let mut sequence = 0_i64;
         for (ordinal, encoded) in rows {
-            sequence = sequence.checked_add(1).ok_or_else(|| invalid("journal overflow"))?;
+            sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| invalid("journal overflow"))?;
             let entry: Entry = serde_json::from_str(&encoded)?;
             let binding = match &entry.command {
                 Command::Approve { approval } => &approval.release,
@@ -130,7 +132,9 @@ impl PromotionStore {
             command,
             decision,
         };
-        let sequence = sequence.checked_add(1).ok_or_else(|| invalid("journal overflow"))?;
+        let sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| invalid("journal overflow"))?;
         sqlx::query(
             "INSERT INTO release_promotion_journal(strategy,sequence,operation,entry)
              VALUES($1,$2,$3,$4)",
