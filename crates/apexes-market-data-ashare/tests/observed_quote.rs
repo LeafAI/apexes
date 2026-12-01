@@ -182,3 +182,110 @@ async fn oversized_observed_response_is_refused() {
             .contains("byte limit")
     );
 }
+
+#[tokio::test]
+async fn observation_stream_retries_throttles_and_suppresses_duplicates() {
+    use apexes_market_data_ashare::EastmoneyQuotePoller;
+    use futures::StreamExt;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let server = MockServer::start().await;
+    let mut first = sse();
+    let stamp = chrono::Utc::now().timestamp() - 10;
+    first["data"]["f86"] = json!(stamp);
+    let mut later = first.clone();
+    later["data"]["f86"] = json!(stamp + 1);
+    let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let observed = times.clone();
+    Mock::given(method("GET"))
+        .and(path("/api/qt/stock/get"))
+        .and(query_param("secid", "1.600000"))
+        .and(query_param("fields", "f43,f44,f45,f46,f57,f59,f60,f86"))
+        .respond_with(move |_: &wiremock::Request| {
+            let mut times = observed.lock().unwrap();
+            times.push(Instant::now());
+            match times.len() {
+                1 => ResponseTemplate::new(502),
+                2 | 3 => ResponseTemplate::new(200).set_body_json(&first),
+                4 => ResponseTemplate::new(200).set_body_json(&later),
+                _ => ResponseTemplate::new(500),
+            }
+        })
+        .expect(4)
+        .mount(&server)
+        .await;
+    let mut stream = EastmoneyQuotePoller::new(
+        EastmoneyMarketDataProvider::new(EastmoneyConfig {
+            base_url: server.uri(),
+        }),
+        "600000".into(),
+        Venue::Sse,
+        Duration::from_secs(1),
+        60,
+    )
+    .unwrap()
+    .into_observation_stream(4, 1)
+    .unwrap();
+    assert_eq!(
+        stream
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .source_timestamp
+            .timestamp(),
+        stamp
+    );
+    assert_eq!(times.lock().unwrap().len(), 2);
+    assert_eq!(
+        stream
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .source_timestamp
+            .timestamp(),
+        stamp + 1
+    );
+    assert!(stream.next().await.is_none());
+    assert!(stream.next().await.is_none());
+    let times = times.lock().unwrap();
+    assert_eq!(times.len(), 4);
+    assert!(
+        times
+            .windows(2)
+            .all(|w| w[1].duration_since(w[0]) >= Duration::from_secs(1))
+    );
+}
+
+#[tokio::test]
+async fn observation_stream_terminal_failure_is_explicit() {
+    use apexes_market_data_ashare::EastmoneyQuotePoller;
+    use futures::StreamExt;
+    use std::time::Duration;
+
+    for (status, attempts) in [(502, 2), (429, 1), (200, 1)] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/qt/stock/get"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({"rc":0,"data":null})))
+            .expect(attempts)
+            .mount(&server)
+            .await;
+        let mut stream = EastmoneyQuotePoller::new(
+            EastmoneyMarketDataProvider::new(EastmoneyConfig {
+                base_url: server.uri(),
+            }),
+            "000001".into(),
+            Venue::Szse,
+            Duration::from_secs(1),
+            60,
+        )
+        .unwrap()
+        .into_observation_stream(3, 1)
+        .unwrap();
+        assert!(stream.next().await.unwrap().is_err());
+        assert!(stream.next().await.is_none());
+    }
+}
