@@ -4,7 +4,7 @@
 use apexes_core::ApexesError;
 use apexes_strategy::{
     Strategy,
-    timer::{TimerError, TimerSchedule},
+    timer::{TimerError, TimerObservation, TimerSchedule},
 };
 use chrono::{DateTime, Utc};
 
@@ -38,11 +38,12 @@ pub(crate) fn dispatch_due(
     strategy: &mut impl Strategy,
     schedule: &mut TimerSchedule,
     now: DateTime<Utc>,
-) -> Result<(), ApexesError> {
-    for observation in schedule.advance(now).map_err(timer_error)? {
+) -> Result<Vec<TimerObservation>, ApexesError> {
+    let due = schedule.advance(now).map_err(timer_error)?;
+    for &observation in &due {
         strategy
             .on_timer(observation, &mut schedule.registration())
             .map_err(timer_error)?;
     }
-    Ok(())
+    Ok(due)
 }
