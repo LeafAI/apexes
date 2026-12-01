@@ -187,3 +187,157 @@ impl FeeReferenceReceipt {
         Ok(receipt)
     }
 }
+
+/// Inputs independently selected at the reference collection boundary.
+pub struct FeeReferenceSelection<'a> {
+    pub boundary: &'a CoherentCheckpointReceipt,
+    pub owner_sha256: &'a str,
+    pub source_sha256: &'a str,
+    pub receipt_sha256: &'a str,
+}
+
+impl FeeReferenceSelection<'_> {
+    fn verify(&self, receipt: &FeeReferenceReceipt) -> Result<(), E> {
+        receipt.verify(
+            self.boundary,
+            self.owner_sha256,
+            self.source_sha256,
+            self.receipt_sha256,
+        )
+    }
+}
+
+impl FeeReferenceReceipt {
+    /// Select the latest available direct conversion within the bounded
+    /// reference set. Never interpolate, look ahead or use inverse pairs.
+    fn latest(
+        &self,
+        asset: &str,
+        quote: &str,
+        through: DateTime<Utc>,
+    ) -> Result<&FeeReferenceObservation, E> {
+        let end = self
+            .rows
+            .partition_point(|r| key(r) <= (asset, quote, through));
+        let row = end
+            .checked_sub(1)
+            .and_then(|i| self.rows.get(i))
+            .ok_or(E::FeeMismatch)?;
+        if row.asset != asset
+            || row.quote != quote
+            || through.signed_duration_since(row.available_at) > chrono::TimeDelta::minutes(5)
+        {
+            return Err(E::FeeMismatch);
+        }
+        Ok(row)
+    }
+
+    /// Construct exact per-fill third-asset reference rates from an
+    /// independently selected set and the caller's complete journal.
+    pub fn execution_rates(
+        &self,
+        selected: &FeeReferenceSelection<'_>,
+        instruments: &[apexes_core::Instrument],
+        fills: &[apexes_core::Fill],
+    ) -> Result<crate::ThirdAssetFeeEvidence, E> {
+        use apexes_core::AssetClass;
+        use std::collections::{HashMap, HashSet};
+        selected.verify(self)?;
+        if instruments.is_empty()
+            || instruments.len() > 128
+            || fills.len() > 8192
+            || i64::try_from(fills.len()).ok() != Some(selected.boundary.fill_count)
+        {
+            return Err(E::Execution);
+        }
+        let mut scope = HashMap::new();
+        for i in instruments {
+            let base = i
+                .base_currency
+                .as_deref()
+                .filter(|a| asset_valid(a))
+                .ok_or(E::Execution)?;
+            let quote = i
+                .quote_currency
+                .as_deref()
+                .filter(|a| asset_valid(a))
+                .ok_or(E::Execution)?;
+            if i.venue != Venue::Binance
+                || i.asset_class != AssetClass::Spot
+                || base == quote
+                || i.symbol.is_empty()
+                || i.symbol.len() > 128
+                || scope.insert(i.symbol.as_str(), (base, quote)).is_some()
+            {
+                return Err(E::Execution);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut rates = Vec::new();
+        for fill in fills {
+            let (base, quote) = scope
+                .get(fill.symbol.as_str())
+                .copied()
+                .ok_or(E::Execution)?;
+            if fill.id.0.is_nil()
+                || !seen.insert(fill.id)
+                || fill.venue != Venue::Binance
+                || fill.leverage.is_some()
+                || fill.margin_mode.is_some()
+                || fill.price <= Decimal::ZERO
+                || fill.quantity <= Decimal::ZERO
+                || fill.fee < Decimal::ZERO
+                || fill.filled_at > selected.boundary.checkpoint.cursor.observed_at
+            {
+                return Err(E::Execution);
+            }
+            if fill.fee.is_zero() {
+                continue;
+            }
+            let asset = fill
+                .fee_currency
+                .as_deref()
+                .filter(|a| asset_valid(a))
+                .ok_or(E::Execution)?;
+            if asset == base || asset == quote {
+                continue;
+            }
+            let r = self.latest(asset, quote, fill.filled_at)?;
+            rates.push(crate::ThirdAssetFeeRate {
+                fill_id: fill.id,
+                venue: fill.venue,
+                symbol: fill.symbol.clone(),
+                asset: asset.into(),
+                quote: quote.into(),
+                observed_at: r.available_at,
+                rate: r.rate,
+            });
+        }
+        rates.sort_by_key(|r| r.fill_id.0);
+        Ok(crate::ThirdAssetFeeEvidence {
+            version: 1,
+            boundary: selected.boundary.clone(),
+            owner_fingerprint: selected.owner_sha256.into(),
+            rates,
+        })
+    }
+
+    /// Read-only comparison against exact retained fill decisions, without
+    /// accepting externally classified fees in this restricted method.
+    pub fn compare_execution(
+        &self,
+        selected: &FeeReferenceSelection<'_>,
+        captured: &apexes_backtest::ledger_evidence::LedgerEvidence,
+        instruments: &[apexes_core::Instrument],
+        fills: &[apexes_core::Fill],
+    ) -> Result<(), E> {
+        self.execution_rates(selected, instruments, fills)?
+            .compare_decisions(
+                selected.boundary,
+                selected.owner_sha256,
+                captured,
+                instruments,
+                fills,
+            )
+    }
+}
