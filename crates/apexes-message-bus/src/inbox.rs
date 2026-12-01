@@ -1,0 +1,393 @@
+//! Bounded Unix-local idempotent receipt journal. The durable application
+//! effect provided here is the retained event itself, not arbitrary effects.
+use crate::{durable::DurableScope, jetstream_consumer::Delivery};
+use apexes_core::MarketEvent;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+
+const LOCK: &str = ".consumer.lock";
+const STATE: &str = "consumer.json";
+const STAGING: &str = ".consumer.tmp";
+const MAX_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_EVENTS: usize = 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    version: u8,
+    scope: String,
+    durable: String,
+    // Index + 1 is the producer sequence. Keep exact bytes, not only hashes.
+    payloads: Vec<String>,
+}
+
+fn decode(scope: &DurableScope, sequence: u64, payload: &[u8]) -> Result<MarketEvent, String> {
+    let (actual, event) = scope.decode(&scope.subject(), &scope.message_id(sequence), payload)?;
+    if actual != sequence {
+        return Err("inbox sequence mismatch".into());
+    }
+    Ok(event)
+}
+
+impl Snapshot {
+    fn validate(&self, scope: &DurableScope, durable: &str) -> Result<(), String> {
+        if self.version != 1
+            || self.scope != scope.identity()?
+            || self.durable != durable
+            || self.payloads.len() > MAX_EVENTS
+        {
+            return Err("inbox identity, version or capacity mismatch".into());
+        }
+        for (i, payload) in self.payloads.iter().enumerate() {
+            let _ = decode(scope, i as u64 + 1, payload.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+fn sync_directory(path: &Path) -> Result<(), String> {
+    File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("sync inbox directory: {e}"))
+}
+
+fn lock(path: &Path, durable: &str, create: bool) -> Result<File, String> {
+    if !path.is_absolute()
+        || !path.is_dir()
+        || durable.is_empty()
+        || durable.len() > 64
+        || !durable
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(
+            "inbox requires an existing absolute private directory and valid durable name".into(),
+        );
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).mode(0o600);
+    if create {
+        options.create_new(true);
+    }
+    let file = options
+        .open(path.join(LOCK))
+        .map_err(|e| format!("open inbox lock: {e}"))?;
+    file.try_lock()
+        .map_err(|e| format!("exclusive inbox lock: {e}"))?;
+    Ok(file)
+}
+
+fn persist(path: &Path, state: &Snapshot) -> Result<(), String> {
+    let bytes = serde_json::to_vec(state).map_err(|_| "encode inbox state")?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("inbox byte capacity exceeded".into());
+    }
+    let staging = path.join(STAGING);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staging)
+        .map_err(|e| format!("create inbox staging: {e}"))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("write inbox staging: {e}"))?;
+    drop(file);
+    fs::rename(staging, path.join(STATE)).map_err(|e| format!("commit inbox state: {e}"))?;
+    sync_directory(path)
+}
+
+/// Only the first durable append is new; exact replays are safe to acknowledge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitOutcome {
+    Appended,
+    AlreadyCommitted,
+}
+
+/// A private, exclusively owned journal starting at producer sequence 1.
+/// Requires stable producer, stream and durable identity, local atomic rename,
+/// fsync and OS locks. Do not delete, copy or roll back the state or lock.
+/// No pruning, automatic retry, distributed ownership or external effects.
+pub struct ConsumerInbox {
+    directory: PathBuf,
+    _lock: File,
+    scope: DurableScope,
+    state: Snapshot,
+    poisoned: bool,
+}
+
+impl ConsumerInbox {
+    /// Create only for a new consumer in an empty private directory. Never
+    /// recreate a lost journal for an existing acknowledged subscription.
+    pub fn create(directory: &Path, scope: DurableScope, durable: String) -> Result<Self, String> {
+        let file = lock(directory, &durable, true)?;
+        for entry in fs::read_dir(directory).map_err(|e| format!("read inbox directory: {e}"))? {
+            if entry
+                .map_err(|e| format!("read inbox entry: {e}"))?
+                .file_name()
+                != LOCK
+            {
+                return Err("new inbox directory is not empty".into());
+            }
+        }
+        let state = Snapshot {
+            version: 1,
+            scope: scope.identity()?,
+            durable,
+            payloads: Vec::new(),
+        };
+        persist(directory, &state)?;
+        Ok(Self {
+            directory: directory.into(),
+            _lock: file,
+            scope,
+            state,
+            poisoned: false,
+        })
+    }
+
+    /// Load and validate the full committed prefix before removing staging.
+    pub fn open(directory: &Path, scope: DurableScope, durable: String) -> Result<Self, String> {
+        let file = lock(directory, &durable, false)?;
+        let mut bytes = Vec::new();
+        File::open(directory.join(STATE))
+            .and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes))
+            .map_err(|e| format!("read inbox state: {e}"))?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("inbox byte capacity exceeded".into());
+        }
+        let state: Snapshot = serde_json::from_slice(&bytes).map_err(|_| "invalid inbox state")?;
+        if serde_json::to_vec(&state).map_err(|_| "encode inbox state")? != bytes {
+            return Err("noncanonical inbox state".into());
+        }
+        state.validate(&scope, &durable)?;
+        sync_directory(directory)?;
+        match fs::remove_file(directory.join(STAGING)) {
+            Ok(()) => sync_directory(directory)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("remove uncommitted inbox staging: {e}")),
+        }
+        Ok(Self {
+            directory: directory.into(),
+            _lock: file,
+            scope,
+            state,
+            poisoned: false,
+        })
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.poisoned {
+            return Err("inbox persistence outcome uncertain; reopen before use".into());
+        }
+        Ok(())
+    }
+
+    pub fn high_water(&self) -> Result<u64, String> {
+        self.check()?;
+        Ok(self.state.payloads.len() as u64)
+    }
+
+    /// Read a committed event by producer sequence (one-based).
+    pub fn event(&self, sequence: u64) -> Result<Option<MarketEvent>, String> {
+        self.check()?;
+        let index = sequence.checked_sub(1).ok_or("invalid inbox sequence")?;
+        if index >= self.state.payloads.len() as u64 {
+            return Ok(None);
+        }
+        decode(
+            &self.scope,
+            sequence,
+            self.state.payloads[index as usize].as_bytes(),
+        )
+        .map(Some)
+    }
+
+    /// Commit a validated delivery without ack. Exact replays do not append.
+    /// A gap, conflicting replay or wrong consumer is an error, never an ack.
+    pub fn commit(&mut self, delivery: &Delivery<'_>) -> Result<CommitOutcome, String> {
+        let (scope, durable) = delivery.identity();
+        if scope != &self.scope || durable != self.state.durable {
+            return Err("inbox delivery identity mismatch".into());
+        }
+        self.append(delivery.sequence(), delivery.payload())
+    }
+
+    /// Acknowledge only after the journal contains the exact event. Ack error
+    /// does not roll back committed state; a redelivery can be committed again.
+    pub async fn commit_and_ack(
+        &mut self,
+        delivery: Delivery<'_>,
+    ) -> Result<CommitOutcome, String> {
+        let outcome = self.commit(&delivery)?;
+        delivery.ack().await?;
+        Ok(outcome)
+    }
+
+    fn append(&mut self, sequence: u64, payload: &[u8]) -> Result<CommitOutcome, String> {
+        self.check()?;
+        let _ = decode(&self.scope, sequence, payload)?;
+        let high_water = self.high_water()?;
+        if sequence <= high_water {
+            if self.state.payloads[(sequence - 1) as usize].as_bytes() != payload {
+                return Err("conflicting inbox replay".into());
+            }
+            return Ok(CommitOutcome::AlreadyCommitted);
+        }
+        if sequence != high_water + 1 {
+            return Err("inbox producer sequence gap".into());
+        }
+        if self.state.payloads.len() >= MAX_EVENTS {
+            return Err("inbox event capacity exceeded".into());
+        }
+        let mut next = self.state.clone();
+        next.payloads.push(
+            std::str::from_utf8(payload)
+                .map_err(|_| "invalid inbox payload encoding")?
+                .into(),
+        );
+        if let Err(error) = persist(&self.directory, &next) {
+            self.poisoned = true;
+            return Err(error);
+        }
+        self.state = next;
+        Ok(CommitOutcome::Appended)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apexes_core::{TradeEvent, Venue};
+    use rust_decimal_macros::dec;
+
+    fn scope() -> DurableScope {
+        DurableScope::new(
+            "MARKET".into(),
+            "feed-1".into(),
+            Venue::Binance,
+            "BTCUSDT".into(),
+        )
+        .unwrap()
+    }
+
+    fn event() -> MarketEvent {
+        MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            price: dec!(123.45),
+            quantity: dec!(0.001),
+            side: None,
+            trade_id: Some("trade-1".into()),
+            timestamp: chrono::DateTime::from_timestamp(1700000000, 0).unwrap(),
+        })
+    }
+
+    #[test]
+    fn exact_prefix_recovery_rejects_gaps_and_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let first = scope().prepare(1, event()).unwrap();
+        let second = scope().prepare(2, event()).unwrap();
+        assert!(ConsumerInbox::open(path, scope(), "worker".into()).is_err());
+        let mut inbox = ConsumerInbox::create(path, scope(), "worker".into()).unwrap();
+        assert!(ConsumerInbox::open(path, scope(), "worker".into()).is_err());
+        assert!(inbox.append(2, second.payload()).is_err());
+        assert_eq!(inbox.high_water().unwrap(), 0);
+        assert_eq!(
+            inbox.append(1, first.payload()).unwrap(),
+            CommitOutcome::Appended
+        );
+        drop(inbox);
+        let mut inbox = ConsumerInbox::open(path, scope(), "worker".into()).unwrap();
+        assert_eq!(inbox.event(1).unwrap(), Some(event()));
+        assert_eq!(inbox.event(2).unwrap(), None);
+        assert!(inbox.event(0).is_err());
+        assert_eq!(
+            inbox.append(1, first.payload()).unwrap(),
+            CommitOutcome::AlreadyCommitted
+        );
+        let mut changed = event();
+        if let MarketEvent::Trade(trade) = &mut changed {
+            trade.price = dec!(234.56);
+        }
+        let conflict = scope().prepare(1, changed).unwrap();
+        assert!(inbox.append(1, conflict.payload()).is_err());
+        assert!(inbox.append(0, first.payload()).is_err());
+        assert!(inbox.append(2, first.payload()).is_err());
+        assert_eq!(
+            inbox.append(2, second.payload()).unwrap(),
+            CommitOutcome::Appended
+        );
+        assert_eq!(
+            inbox.append(1, first.payload()).unwrap(),
+            CommitOutcome::AlreadyCommitted
+        );
+        assert_eq!(inbox.high_water().unwrap(), 2);
+        drop(inbox);
+        assert!(ConsumerInbox::open(path, scope(), "other".into()).is_err());
+        assert_eq!(
+            ConsumerInbox::open(path, scope(), "worker".into())
+                .unwrap()
+                .high_water()
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn persistence_failure_blocks_ack_until_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let mut inbox = ConsumerInbox::create(path, scope(), "worker".into()).unwrap();
+        let first = scope().prepare(1, event()).unwrap();
+        fs::write(path.join(STAGING), b"uncommitted").unwrap();
+        assert!(inbox.append(1, first.payload()).is_err());
+        assert!(inbox.high_water().is_err());
+        assert!(inbox.append(1, first.payload()).is_err());
+        drop(inbox);
+        let mut inbox = ConsumerInbox::open(path, scope(), "worker".into()).unwrap();
+        assert!(!path.join(STAGING).exists());
+        assert_eq!(inbox.high_water().unwrap(), 0);
+        assert_eq!(
+            inbox.append(1, first.payload()).unwrap(),
+            CommitOutcome::Appended
+        );
+        drop(inbox);
+        fs::write(path.join(STATE), b"{}").unwrap();
+        assert!(ConsumerInbox::open(path, scope(), "worker".into()).is_err());
+        fs::remove_file(path.join(STATE)).unwrap();
+        assert!(ConsumerInbox::open(path, scope(), "worker".into()).is_err());
+        assert!(ConsumerInbox::create(path, scope(), "worker".into()).is_err());
+    }
+
+    #[test]
+    fn full_prefix_refuses_new_event_but_accepts_exact_replay() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let inbox = ConsumerInbox::create(path, scope(), "worker".into()).unwrap();
+        let mut snapshot = inbox.state.clone();
+        for sequence in 1..=MAX_EVENTS as u64 {
+            let prepared = scope().prepare(sequence, event()).unwrap();
+            snapshot
+                .payloads
+                .push(std::str::from_utf8(prepared.payload()).unwrap().into());
+        }
+        persist(path, &snapshot).unwrap();
+        drop(inbox);
+        let mut inbox = ConsumerInbox::open(path, scope(), "worker".into()).unwrap();
+        let first = scope().prepare(1, event()).unwrap();
+        let next = scope().prepare(MAX_EVENTS as u64 + 1, event()).unwrap();
+        assert!(inbox.append(MAX_EVENTS as u64 + 1, next.payload()).is_err());
+        assert_eq!(
+            inbox.append(1, first.payload()).unwrap(),
+            CommitOutcome::AlreadyCommitted
+        );
+        assert_eq!(inbox.high_water().unwrap(), MAX_EVENTS as u64);
+    }
+}

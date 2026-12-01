@@ -15,6 +15,8 @@
 
 pub mod bus;
 pub mod durable;
+#[cfg(unix)]
+pub mod inbox;
 pub mod jetstream;
 pub mod jetstream_consumer;
 #[cfg(unix)]
