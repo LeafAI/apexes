@@ -130,6 +130,9 @@ impl AccountCapitalState {
     }
 
     pub fn available(&self, asset: &str) -> Option<Decimal> {
+        if self.frozen {
+            return None;
+        }
         let mut free = self.balances.get(asset).copied().unwrap_or_default();
         for reservation in self.reservations.values().filter(|r| !r.terminal) {
             free = free.checked_sub(reservation.remaining.get(asset).copied().unwrap_or_default())?;
@@ -270,5 +273,175 @@ impl AccountCapitalState {
             }
         }
         CapitalOutcome::Applied
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    fn reserve(order: Uuid, strategy: &str, amount: Decimal) -> CapitalCommand {
+        CapitalCommand::Reserve {
+            order,
+            strategy: strategy.into(),
+            spend_asset: "USDT".into(),
+            receive_asset: "BTC".into(),
+            budget: Amounts::from([("USDT".into(), amount), ("BNB".into(), dec!(1))]),
+        }
+    }
+
+    fn fill(order: Uuid, spent: Decimal) -> CapitalCommand {
+        CapitalCommand::Fill {
+            order,
+            strategy: "alpha".into(),
+            execution: ExecutionDebit {
+                fill_id: "binance/BTCUSDT/123".into(),
+                spent,
+                received: dec!(2),
+                fees: Amounts::from([
+                    ("USDT".into(), dec!(1)),
+                    ("BTC".into(), dec!(0.1)),
+                    ("BNB".into(), dec!(0.2)),
+                ]),
+            },
+        }
+    }
+
+    #[test]
+    fn shared_reservations_hold_until_complete_authoritative_terminal() {
+        let mut state = AccountCapitalState::new(Amounts::from([
+            ("USDT".into(), dec!(100)),
+            ("BNB".into(), dec!(2)),
+        ]))
+        .unwrap();
+        let order = Uuid::from_u128(1);
+        let other = Uuid::from_u128(2);
+        assert_eq!(
+            state.apply(&reserve(order, "alpha", dec!(80))),
+            CapitalOutcome::Applied
+        );
+        assert_eq!(state.available("USDT"), Some(dec!(20)));
+        assert_eq!(
+            state.apply(&reserve(other, "beta", dec!(21))),
+            CapitalOutcome::Refused
+        );
+        let execution = fill(order, dec!(40));
+        assert_eq!(state.apply(&execution), CapitalOutcome::Applied);
+        assert_eq!(state.balances()["USDT"], dec!(59));
+        assert_eq!(state.balances()["BTC"], dec!(1.9));
+        assert_eq!(state.balances()["BNB"], dec!(1.8));
+        assert_eq!(state.available("USDT"), Some(dec!(20)));
+        assert_eq!(state.available("BNB"), Some(dec!(1)));
+        let prior = state.clone();
+        assert_eq!(state.apply(&execution), CapitalOutcome::Applied);
+        assert_eq!(state, prior);
+        assert_eq!(
+            state.apply(&CapitalCommand::RequestCancel {
+                order,
+                strategy: "alpha".into(),
+            }),
+            CapitalOutcome::Applied
+        );
+        assert_eq!(state.available("USDT"), Some(dec!(20)));
+        let mut terminal = CapitalCommand::Terminal {
+            order,
+            strategy: "alpha".into(),
+            expected_fills: BTreeSet::new(),
+        };
+        assert_eq!(state.apply(&terminal), CapitalOutcome::Refused);
+        assert_eq!(state.available("USDT"), Some(dec!(20)));
+        if let CapitalCommand::Terminal { expected_fills, .. } = &mut terminal {
+            expected_fills.insert("binance/BTCUSDT/123".into());
+        }
+        assert_eq!(state.apply(&terminal), CapitalOutcome::Applied);
+        assert_eq!(state.available("USDT"), Some(dec!(59)));
+        assert_eq!(state.available("BNB"), Some(dec!(1.8)));
+        assert_eq!(
+            state.apply(&reserve(other, "beta", dec!(59))),
+            CapitalOutcome::Applied
+        );
+        assert_eq!(state.available("USDT"), Some(Decimal::ZERO));
+    }
+
+    #[test]
+    fn over_budget_authoritative_fill_freezes_without_partial_debits() {
+        let mut state = AccountCapitalState::new(Amounts::from([
+            ("USDT".into(), dec!(100)),
+            ("BNB".into(), dec!(2)),
+        ]))
+        .unwrap();
+        let order = Uuid::from_u128(1);
+        assert_eq!(
+            state.apply(&reserve(order, "alpha", dec!(80))),
+            CapitalOutcome::Applied
+        );
+        let prior = state.clone();
+        assert_eq!(
+            state.apply(&fill(order, dec!(80))),
+            CapitalOutcome::Frozen
+        );
+        assert_eq!(state.balances(), prior.balances());
+        assert_eq!(state.reservations(), prior.reservations());
+        assert!(state.frozen());
+        assert_eq!(state.available("USDT"), None);
+        assert_eq!(
+            state.apply(&reserve(Uuid::from_u128(2), "beta", dec!(1))),
+            CapitalOutcome::Frozen
+        );
+    }
+
+    #[test]
+    fn conflicting_fill_identity_and_late_fill_after_terminal_fail_closed() {
+        let mut state = AccountCapitalState::new(Amounts::from([
+            ("USDT".into(), dec!(100)),
+            ("BNB".into(), dec!(2)),
+        ]))
+        .unwrap();
+        let order = Uuid::from_u128(1);
+        assert_eq!(
+            state.apply(&reserve(order, "alpha", dec!(80))),
+            CapitalOutcome::Applied
+        );
+        let mut terminal_state = state.clone();
+        assert_eq!(
+            terminal_state.apply(&CapitalCommand::Terminal {
+                order,
+                strategy: "alpha".into(),
+                expected_fills: BTreeSet::new(),
+            }),
+            CapitalOutcome::Applied
+        );
+        assert_eq!(
+            terminal_state.apply(&fill(order, dec!(10))),
+            CapitalOutcome::Frozen
+        );
+        assert_eq!(state.apply(&fill(order, dec!(10))), CapitalOutcome::Applied);
+        assert_eq!(state.apply(&fill(order, dec!(11))), CapitalOutcome::Frozen);
+        assert!(state.frozen());
+    }
+
+    #[test]
+    fn fee_asset_is_reserved_account_wide_even_with_disjoint_spend_assets() {
+        let mut state = AccountCapitalState::new(Amounts::from([
+            ("USDT".into(), dec!(100)),
+            ("EURC".into(), dec!(100)),
+            ("BNB".into(), dec!(1)),
+        ]))
+        .unwrap();
+        assert_eq!(
+            state.apply(&reserve(Uuid::from_u128(1), "alpha", dec!(50))),
+            CapitalOutcome::Applied
+        );
+        assert_eq!(
+            state.apply(&CapitalCommand::Reserve {
+                order: Uuid::from_u128(2),
+                strategy: "beta".into(),
+                spend_asset: "EURC".into(),
+                receive_asset: "ETH".into(),
+                budget: Amounts::from([("EURC".into(), dec!(50)), ("BNB".into(), dec!(0.1))]),
+            }),
+            CapitalOutcome::Refused
+        );
     }
 }
