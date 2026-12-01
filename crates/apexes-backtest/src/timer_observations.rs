@@ -523,25 +523,35 @@ pub fn replay_timer_turns_with_schedule<S: Strategy>(
     let mut schedule =
         crate::timer_dispatch::initialize(strategy, receipt.capacity, receipt.started_at)?;
     for turn in turns {
-        let due = schedule
-            .advance(turn.observed_at)
-            .map_err(crate::timer_dispatch::timer_error)?;
-        if due != turn.due {
-            return Err(TimerReplayError::Schedule);
-        }
-        for timer in due {
-            strategy
-                .on_timer(timer, &mut schedule.registration())
-                .map_err(crate::timer_dispatch::timer_error)?;
-        }
-        if let Some(event) = &turn.market {
-            market(strategy, event, turn.observed_at)?;
-            strategy
-                .update_timers(event, &mut schedule.registration())
-                .map_err(crate::timer_dispatch::timer_error)?;
-        }
+        replay_one_timer_turn(strategy, &mut schedule, turn, &mut market)?;
     }
     schedule.snapshot().map_err(|_| TimerReplayError::Schedule)
+}
+
+pub(crate) fn replay_one_timer_turn<S: Strategy>(
+    strategy: &mut S,
+    schedule: &mut apexes_strategy::timer::TimerSchedule,
+    turn: &TimerTurn,
+    market: &mut impl FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> Result<(), ApexesError>,
+) -> Result<(), TimerReplayError> {
+    let due = schedule
+        .advance(turn.observed_at)
+        .map_err(crate::timer_dispatch::timer_error)?;
+    if due != turn.due {
+        return Err(TimerReplayError::Schedule);
+    }
+    for timer in due {
+        strategy
+            .on_timer(timer, &mut schedule.registration())
+            .map_err(crate::timer_dispatch::timer_error)?;
+    }
+    if let Some(event) = &turn.market {
+        market(strategy, event, turn.observed_at)?;
+        strategy
+            .update_timers(event, &mut schedule.registration())
+            .map_err(crate::timer_dispatch::timer_error)?;
+    }
+    Ok(())
 }
 
 /// Verify the independently selected pending receipt before any callback,

@@ -325,28 +325,51 @@ async fn exchange_update_push_produces_a_fill_applied_to_the_ledger() {
     };
     let exchange_updates = futures::stream::iter(vec![update]).chain(futures::stream::pending());
 
-    // Send the stop signal shortly after the single update should have
-    // been processed, since `futures::stream::pending()` never
-    // completes on its own (the loop would otherwise run forever).
+    // Stop only after the actual supplemental callback, rather than
+    // racing database initialization and reconciliation against a sleep.
     let (tx, rx_stop) = oneshot::channel();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let _ = tx.send(());
-    });
-
-    let report = run_live_trading(
-        base_config(),
-        &registry,
-        BuyOnceStrategy { bought: true }, // already "bought" so it emits no new intents
-        order_manager,
-        exchange_updates,
-        rx_stop,
+    let report = tokio::time::timeout(
+        Duration::from_secs(15),
+        run_live_trading(
+            base_config(),
+            &registry,
+            PushFillStopProbe {
+                order_id,
+                stop: Some(tx),
+            },
+            order_manager,
+            exchange_updates,
+            rx_stop,
+        ),
     )
     .await
+    .expect("supplemental fill callback and shutdown must complete")
     .unwrap();
 
     assert_eq!(report.trades.len(), 1);
     assert_eq!(report.trades[0].quantity, dec!(1));
+}
+
+struct PushFillStopProbe {
+    order_id: OrderId,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+impl Strategy for PushFillStopProbe {
+    fn on_market_event(&mut self, _: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
+        panic!("no market event expected");
+    }
+
+    fn on_fill(&mut self, outcome: &apexes_strategy::FillOutcome<'_>) {
+        assert_eq!(outcome.source, apexes_strategy::FillSource::Supplemental);
+        assert_eq!(outcome.fill.order_id, self.order_id);
+        assert_eq!(outcome.fill.quantity, dec!(1));
+        self.stop
+            .take()
+            .expect("one fill callback")
+            .send(())
+            .unwrap();
+    }
 }
 
 /// Wraps `MockExecutionGateway`, counting every `submit_order` call so
