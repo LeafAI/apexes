@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent F05.05 increment (issue #260): [retained walk-forward validation](walk-forward.md) composes training-only search, chronological folds, frozen final selection, unseen holdout and precommitted cost/regime cases with explicit reproducible verdicts. Real historical and independently sourced holdout qualification remain open.
+
 Independent F05.04 increment (issue #259): [retained constrained parameter search](parameter-search.md) adds bounded deterministic grids, validated training-only observation windows, full trial receipts and reproducible Pareto selection. Historical tuning, holdout isolation beyond the trusted adapter and walk-forward qualification remain open.
 
 Independent F05.03 increment (issue #258): [four offline reference candidates](alternative-strategies.md) cover trend, mean reversion, prior-window breakout and causally aligned ETH/BTC relative strength. A shared synthetic comparison fixes data, costs and fresh engine risk constraints; historical comparison and promotion remain open.

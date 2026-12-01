@@ -138,9 +138,8 @@ impl ValidationPlan {
             self.final_training.window,
             self.holdout.window,
             self.embargo_ms,
-        ) || prior.is_some_and(|p| {
-            self.final_training.window.end_ms < p.forward.window.end_ms
-        }) {
+        ) || prior.is_some_and(|p| self.final_training.window.end_ms < p.forward.window.end_ms)
+        {
             return Err(invalid("invalid final training/holdout boundary"));
         }
         let mut names = BTreeSet::new();

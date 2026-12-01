@@ -552,16 +552,23 @@ fn walk_forward_freezes_final_selection_before_holdout_and_replays_all_cases() {
     for (index, expected) in [
         (14, validation.holdout.window),
         (15, validation.holdout.window),
-        (16, match &validation.scenarios[1] {
-            Scenario::Regime { period, .. } => period.window,
-            _ => unreachable!(),
-        }),
+        (
+            16,
+            match &validation.scenarios[1] {
+                Scenario::Regime { period, .. } => period.window,
+                _ => unreachable!(),
+            },
+        ),
     ] {
         assert_eq!(calls[index].0, expected);
         assert_eq!(&calls[index].1, frozen);
     }
     assert_eq!(
-        fixture.store.get(&receipt.frozen_selection_id).unwrap().name(),
+        fixture
+            .store
+            .get(&receipt.frozen_selection_id)
+            .unwrap()
+            .name(),
         "walk-forward-frozen-selection"
     );
     ValidationReceipt::verify(&fixture.store, &result, |input| replay(input, &script)).unwrap();
@@ -642,6 +649,11 @@ fn walk_forward_no_feasible_training_skips_unseen_evaluations_and_rejects() {
     assert_eq!(calls, 12);
     assert_eq!(receipt.final_selection.parameters, None);
     assert_eq!(receipt.holdout.verdict, Verdict::NotEvaluated);
-    assert!(receipt.stress.iter().all(|c| c.verdict == Verdict::NotEvaluated));
+    assert!(
+        receipt
+            .stress
+            .iter()
+            .all(|c| c.verdict == Verdict::NotEvaluated)
+    );
     assert_eq!(receipt.verdict, Verdict::Rejected);
 }
