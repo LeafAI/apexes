@@ -416,6 +416,26 @@ pub async fn inspect_verified_attachment<S: Strategy>(
     candidate: S,
     market_path: impl FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> std::result::Result<(), ApexesError>,
 ) -> Result<()> {
+    replay_verified_attachment(
+        store,
+        ems_postgres_url,
+        selected,
+        expected,
+        candidate,
+        market_path,
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn replay_verified_attachment<S: Strategy>(
+    store: &mut OrderStore,
+    ems_postgres_url: &str,
+    selected: &TimerAttachmentSelection<'_>,
+    expected: &CoherentCheckpointReceipt,
+    candidate: S,
+    market_path: impl FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> std::result::Result<(), ApexesError>,
+) -> Result<(S, CapturedSupplementalTimers)> {
     let digest = expected
         .capture_sha256
         .as_deref()
@@ -436,7 +456,7 @@ pub async fn inspect_verified_attachment<S: Strategy>(
         .as_deref()
         .ok_or(TimerAttachmentError::Encoding)?;
     let (market, timers) = decode_attachment(bytes, digest, selected)?;
-    qualify_candidate_state(
+    let candidate = qualify_candidate_state(
         selected.predecessor,
         selected.closing,
         &TimerReplaySelection {
@@ -450,6 +470,96 @@ pub async fn inspect_verified_attachment<S: Strategy>(
         market_path,
     )?;
     drop(snapshot);
+    store
+        .inspect_coherent_recovery(
+            selected.predecessor,
+            expected,
+            &selected.execution.owner_sha256,
+            ems_postgres_url,
+        )
+        .await?;
+    Ok((candidate, timers))
+}
+
+/// Independently retained next historical segment and its expected closing
+/// strategy checkpoint. The segment is not a committed database boundary.
+pub struct TimerHistoricalContinuation<'a> {
+    pub link: &'a apexes_backtest::timer_continuation::TimerContinuationReceipt,
+    pub evidence: &'a CapturedSupplementalTimers,
+    pub closing: &'a CheckpointReceipt,
+}
+
+/// Replay the original committed managed checkpoint into an isolated
+/// candidate, then continue from its verified pending schedule without
+/// initializing timers again. The next segment's selected observations,
+/// due batches, callbacks, pending set and closing state must match.
+/// No mutation, startup claim, or execution authority is returned.
+pub async fn inspect_committed_timer_continuation<S: Strategy>(
+    store: &mut OrderStore,
+    ems_postgres_url: &str,
+    retained: &crate::timer_attachment_retention::RetainedTimerAttachment,
+    next: TimerHistoricalContinuation<'_>,
+    candidate: S,
+    mut market_path: impl FnMut(
+        &mut S,
+        &MarketEvent,
+        DateTime<Utc>,
+    ) -> std::result::Result<(), ApexesError>,
+) -> Result<()> {
+    let selected = retained.selection();
+    let expected = retained.proposed();
+    let digest = expected
+        .capture_sha256
+        .as_deref()
+        .ok_or(TimerAttachmentError::Encoding)?;
+    let (_, previous) = decode_attachment(retained.attachment(), digest, &selected)?;
+    next.link
+        .verify(&previous, next.evidence, selected.scope)
+        .map_err(TimerCheckpointInspectionError::from)?;
+    // Market cursor advances only for completed market observations. Timer
+    // wakes and supplemental callbacks never fabricate cursor increments.
+    let mut cursor = selected.closing.cursor;
+    for turn in &next.evidence.pending.capture.turns {
+        if turn.market.is_some() {
+            cursor.ordinal = cursor
+                .ordinal
+                .checked_add(1)
+                .ok_or(TimerAttachmentError::Encoding)?;
+            cursor.observed_at = turn.observed_at;
+        }
+    }
+    if next.closing.identity != selected.closing.identity
+        || cursor != next.closing.cursor
+        || cursor.ordinal <= selected.closing.cursor.ordinal
+    {
+        return Err(TimerAttachmentError::Encoding);
+    }
+    let (mut candidate, actual) = replay_verified_attachment(
+        store,
+        ems_postgres_url,
+        &selected,
+        expected,
+        candidate,
+        &mut market_path,
+    )
+    .await?;
+    apexes_backtest::timer_continuation::qualify_continued_timer_replay(
+        next.link,
+        &actual,
+        next.evidence,
+        selected.scope,
+        &mut candidate,
+        market_path,
+    )
+    .map_err(TimerCheckpointInspectionError::from)?;
+    let envelope =
+        apexes_strategy::checkpoint::capture(&candidate, next.closing.identity.clone(), cursor)
+            .map_err(TimerCheckpointInspectionError::from)?;
+    let actual = verify_checkpoint(&envelope, &next.closing.identity, cursor)
+        .map_err(TimerCheckpointInspectionError::from)?;
+    if &actual != next.closing {
+        return Err(TimerCheckpointInspectionError::State.into());
+    }
     store
         .inspect_coherent_recovery(
             selected.predecessor,
