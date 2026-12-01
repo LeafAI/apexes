@@ -65,11 +65,27 @@ async def provision(js, scope, members):
                    lambda info: current_cluster(info, members), "current consumer replicas")
 
 
-async def verify_replay(js, scope, payloads):
-    stream, consumer, producer = scope
+REPLAY_DURABLE = "remote-replay"
+
+
+async def provision_replay(js, scope, members):
+    stream, consumer, _ = scope
+    # Create the verifier before fault injection. Stream/consumer convergence
+    # does not necessarily mean the metadata leader is ready for mutations.
     await js.add_consumer(stream["name"], config=ConsumerConfig.from_response(
-        {**consumer, "name": "remote-replay", "durable_name": "remote-replay", "num_replicas": 3}))
-    replay = await js.pull_subscribe_bind(stream=stream["name"], consumer="remote-replay")
+        {**consumer, "name": REPLAY_DURABLE, "durable_name": REPLAY_DURABLE, "num_replicas": 3}))
+    await wait_for(lambda: js.consumer_info(stream["name"], REPLAY_DURABLE),
+                   lambda v: current_cluster(v, members) and v.ack_floor.stream_seq == 0
+                   and v.num_pending == 0, "initial replay durable replicas")
+
+
+async def verify_replay(js, scope, payloads, members):
+    stream, _, producer = scope
+    await wait_for(lambda: js.consumer_info(stream["name"], REPLAY_DURABLE),
+                   lambda v: current_cluster(v, members) and v.ack_floor.stream_seq == 0
+                   and v.num_ack_pending == 0 and v.num_pending == len(payloads),
+                   "healed replay durable with complete retained prefix")
+    replay = await js.pull_subscribe_bind(stream=stream["name"], consumer=REPLAY_DURABLE)
     observed = []
     for expected in range(1, 4):
         msg = await next_message(replay)
@@ -79,6 +95,11 @@ async def verify_replay(js, scope, payloads):
         assert msg.metadata.sequence.stream == expected
         observed.append(expected)
         await msg.ack_sync(timeout=5)
+    await wait_for(lambda: js.consumer_info(stream["name"], REPLAY_DURABLE),
+                   lambda v: current_cluster(v, members)
+                   and v.ack_floor.stream_seq == len(payloads)
+                   and v.num_pending == 0 and v.num_ack_pending == 0,
+                   "verified replay durable acknowledgments")
     return observed
 
 
@@ -121,6 +142,7 @@ async def exercise(cluster, topology, rust_test):
         main_js = main_admin.jetstream(timeout=5)
         await provision(js, test, members)
         await provision(main_js, main, members)
+        await provision_replay(js, test, members)
         print("both scoped streams provisioned", file=sys.stderr, flush=True)
         info = await js.stream_info(name)
         isolated = info.cluster.leader
@@ -225,9 +247,12 @@ async def exercise(cluster, topology, rust_test):
                        lambda v: current_cluster(v, members)
                        and v.ack_floor.stream_seq == 3 and v.num_ack_pending == 0,
                        "healed consumer replicas")
-        replay = await verify_replay(survivor, test, payloads)
+        replay = await verify_replay(survivor, test, payloads, members)
         main_survivor = await client(cluster, "mainnet_admin", [pool[1]], clients, errors)
-        assert (await main_survivor.jetstream(timeout=5).stream_info(main[0]["name"])).state.messages == 0
+        main_observer = main_survivor.jetstream(timeout=5)
+        await wait_for(lambda: main_observer.stream_info(main[0]["name"]),
+                       lambda v: current_cluster(v, members) and v.state.messages == 0,
+                       "healed empty foreign-account stream")
         return {"isolated_leader": isolated, "broker_namespaces": 3,
                 "route_drops": route_drops, "client_drops": client_drops,
                 "original_clients_reconnected": True, "rust_adapter": rust_test is not None, "cross_account_denied_after_reconnect": True,

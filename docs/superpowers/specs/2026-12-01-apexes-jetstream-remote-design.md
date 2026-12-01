@@ -52,7 +52,11 @@ and consumer state. Mainnet's stream is a foreign-account isolation control.
    reconnection; the account admin must not see its stream.
 5. Heal, verify three current stream and consumer replicas, ACK floor 3,
    zero pending acknowledgments and exact replay of all three payloads.
-   Independently verify the mainnet stream is still empty.
+   The independent replay durable is provisioned before fault injection;
+   wait for its own replica convergence, complete pending prefix and zero
+   ACK floor before replay, then require its confirmed ACK floor and zero
+   pending deliveries. Independently verify the healed mainnet stream
+   is still empty. No post-heal metadata mutation is required.
 
 The local NATS 2.15.3 / nats-py 2.17.0 experiment succeeded: isolated
 node-0, 126 forwarded packet drops and 64 client-path drops, original
@@ -90,3 +94,12 @@ physical hosts or production WAN behavior. Production multi-host
 deployment must still validate independent persistent disks, time/latency
 bounds, actual firewall and certificate provisioning, failure recovery
 and operational resource limits. Feature 8.3 remains In progress.
+
+
+The first hosted run passed the Python and actual Rust recovery workers,
+but post-heal creation of the verification consumer returned JetStream
+503/10008 while metadata leadership recovered. The verifier now provisions
+that durable before the fault, observes its readiness and ACK state
+independently of the runtime durable, and leaves post-heal management
+read-only. This preserves byte-exact replay and convergence assertions
+without retrying an ambiguous administrative mutation.
