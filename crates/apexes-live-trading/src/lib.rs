@@ -33,6 +33,7 @@ pub use recovery_fill_availability::{
 };
 mod recovery_fee;
 mod recovery_fee_mark;
+pub mod recovery_fee_reference;
 pub use recovery_fee_mark::{ClosingFeeMarkEvidence, ClosingFeeMarkRate, ClosingFeeRevaluation};
 mod recovery_fee_ownership;
 pub use recovery_fee_ownership::OpeningTrackedAssetEvidence;
