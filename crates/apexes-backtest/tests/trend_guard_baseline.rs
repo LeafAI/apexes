@@ -87,24 +87,42 @@ fn replay_events(
     registry: &Registry,
     script: &Path,
 ) -> BacktestReport {
+    replay_events_with_instruments(
+        events,
+        taker_bps,
+        registry,
+        script,
+        vec![comparison_instrument(SYMBOL, "ETH")],
+    )
+}
+
+fn comparison_instrument(symbol: &str, base: &str) -> Instrument {
+    Instrument::new(
+        symbol,
+        MarketType::Crypto,
+        Venue::Binance,
+        AssetClass::Spot,
+        Some(base.into()),
+        Some("USDT".into()),
+        dec!(0.01),
+        dec!(0.0001),
+        dec!(1),
+    )
+    .unwrap()
+}
+
+fn replay_events_with_instruments(
+    events: Vec<MarketEvent>,
+    taker_bps: Decimal,
+    registry: &Registry,
+    script: &Path,
+    instruments: Vec<Instrument>,
+) -> BacktestReport {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
     let strategy = DriftScriptStrategy::from_file(script).unwrap();
     let config = BacktestConfig {
-        instruments: vec![
-            Instrument::new(
-                SYMBOL,
-                MarketType::Crypto,
-                Venue::Binance,
-                AssetClass::Spot,
-                Some("ETH".into()),
-                Some("USDT".into()),
-                dec!(0.01),
-                dec!(0.0001),
-                dec!(1),
-            )
-            .unwrap(),
-        ],
+        instruments,
         date_range: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
             ..NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(),
         initial_balances: HashMap::from([("USDT".into(), dec!(1000))]),
@@ -389,15 +407,57 @@ fn trend_guard_protects_recovered_position_on_first_trade_before_warmup() {
 }
 
 // F00.02: capture the same JSON tracing records the engine can persist.
-struct TraceWriter(Arc<Mutex<Vec<u8>>>);
+// Install one stable dispatcher for this integration-test process. Scoped
+// dispatchers can change global callsite interest as parallel replays run.
+// Only the thread explicitly capturing a replay retains the formatted bytes.
+type TraceBuffer = Arc<Mutex<Vec<u8>>>;
+
+thread_local! {
+    static TRACE_OUTPUT: std::cell::RefCell<Option<TraceBuffer>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+struct TraceWriter(Option<TraceBuffer>);
 
 impl Write for TraceWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        if let Some(output) = &self.0 {
+            output.lock().unwrap().extend_from_slice(bytes);
+        }
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+struct TraceCapture;
+
+impl TraceCapture {
+    fn start(output: TraceBuffer) -> Self {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(|| TraceWriter(TRACE_OUTPUT.with(|slot| slot.borrow().clone())))
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
+        TRACE_OUTPUT.with(|slot| {
+            assert!(slot.borrow().is_none(), "nested trace capture");
+            *slot.borrow_mut() = Some(output);
+        });
+        Self
+    }
+}
+
+impl Drop for TraceCapture {
+    fn drop(&mut self) {
+        TRACE_OUTPUT.with(|slot| {
+            slot.borrow_mut().take();
+        });
     }
 }
 
@@ -406,15 +466,10 @@ fn trace_replay(
     registry: &Registry,
 ) -> (BacktestReport, Vec<serde_json::Value>) {
     let output = Arc::new(Mutex::new(Vec::new()));
-    let writer = Arc::clone(&output);
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || TraceWriter(Arc::clone(&writer)))
-        .finish();
-    let report = tracing::subscriber::with_default(subscriber, || {
-        replay_with_registry(prices, dec!(10), registry)
-    });
+    let capture = TraceCapture::start(Arc::clone(&output));
+    // replay_with_registry drives the trading future on this thread.
+    let report = replay_with_registry(prices, dec!(10), registry);
+    drop(capture);
     let buffer = output.lock().unwrap();
     let records = std::str::from_utf8(&buffer)
         .unwrap()
@@ -487,7 +542,15 @@ fn decision_trace_correlates_risk_refusal_without_a_submission() {
         .iter()
         .filter(|r| r["stage"] == "risk_rejected")
         .collect();
-    assert!(!refused.is_empty());
+    assert!(
+        !refused.is_empty(),
+        "missing risk refusal: {} captured records; non-decision records: {:?}",
+        records.len(),
+        records
+            .iter()
+            .filter(|r| r["stage"] != "decision")
+            .collect::<Vec<_>>()
+    );
     for rejection in refused {
         assert_eq!(rejection["reason"], "order_quantity_exceeded");
         assert!(records.iter().any(|r| r["stage"] == "intent"
@@ -585,10 +648,18 @@ fn research_receipt_replays_retained_strategy_dataset_and_costs() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-fn v2_comparison_fixture() -> Vec<MarketEvent> {
+fn comparison_closes() -> Vec<Decimal> {
     let mut closes = vec![dec!(100); 8];
     closes.extend((1..=12).map(|i| dec!(100) + Decimal::from(i) * dec!(0.5)));
     closes.extend([dec!(98); 8]);
+    closes
+}
+
+fn v2_comparison_fixture() -> Vec<MarketEvent> {
+    closed_bar_fixture(comparison_closes())
+}
+
+fn closed_bar_fixture(closes: Vec<Decimal>) -> Vec<MarketEvent> {
     let prices: Vec<_> = closes
         .iter()
         .flat_map(|price| std::iter::repeat_n(*price, 30))
@@ -671,4 +742,139 @@ fn trend_guard_v2_refuses_expensive_or_noncausal_entries() {
         legacy.trades.is_empty(),
         "open-time bars cannot authorize V2"
     );
+}
+
+const REFERENCE_CANDIDATES: [&str; 4] = [
+    "reference_trend",
+    "reference_mean_reversion",
+    "reference_breakout",
+    "reference_relative_strength",
+];
+
+fn alternative_fixture(include_benchmark: bool) -> Vec<MarketEvent> {
+    let mut closes = comparison_closes();
+    // Extend the shared dip with a recovery and subsequent observation
+    // events, so a mean-reversion exit can actually arrive and fill.
+    closes.extend([dec!(101); 8]);
+    let mut events = closed_bar_fixture(closes);
+    if include_benchmark {
+        // Both instruments have identical bar boundaries; benchmark is
+        // observed before the target at equal close times. It stays flat.
+        let benchmark: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                MarketEvent::Bar(bar) => Some(MarketEvent::Bar(Bar {
+                    symbol: "BTCUSDT".into(),
+                    open: dec!(200),
+                    high: dec!(200),
+                    low: dec!(200),
+                    close: dec!(200),
+                    ..bar.clone()
+                })),
+                _ => None,
+            })
+            .collect();
+        events.splice(0..0, benchmark);
+    }
+    events
+}
+
+fn reference_replay(
+    name: &str,
+    events: Vec<MarketEvent>,
+    fee: Decimal,
+    causal: bool,
+    quantity_limit: Decimal,
+) -> BacktestReport {
+    use apexes_risk::{CompositeRiskChecker, LimitChecker, RiskLimits};
+    let registry = if causal {
+        comparison_registry()
+    } else {
+        Registry::new()
+    };
+    // Fresh checker for every run: its accepted-order counters are mutable.
+    registry
+        .register::<Arc<CompositeRiskChecker>, ()>(
+            (),
+            Arc::new(CompositeRiskChecker::new().with_pre_trade_check(Box::new(
+                LimitChecker::new(RiskLimits {
+                    max_order_quantity: Some(quantity_limit),
+                    max_position_per_symbol: Some(dec!(1)),
+                    max_order_notional: Some(dec!(75)),
+                    ..Default::default()
+                }),
+            ))),
+        )
+        .unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../research/strategies/{name}.drift"));
+    replay_events_with_instruments(
+        events,
+        fee,
+        &registry,
+        &script,
+        vec![
+            comparison_instrument(SYMBOL, "ETH"),
+            comparison_instrument("BTCUSDT", "BTC"),
+        ],
+    )
+}
+
+#[test]
+fn alternative_strategies_share_replay_cost_and_risk_assumptions() {
+    let events = alternative_fixture(true);
+    let mut fee_report = None;
+    for name in REFERENCE_CANDIDATES {
+        let report = reference_replay(name, events.clone(), dec!(10), true, dec!(1));
+        assert!(!report.trades.is_empty(), "{name}: no fills");
+        assert_eq!(report.trades[0].side, Side::Buy, "{name}");
+        assert!(
+            report.trades.iter().any(|fill| fill.side == Side::Sell),
+            "{name}: no exits"
+        );
+        assert!(report.trades.iter().all(|fill| {
+            fill.symbol == SYMBOL
+                && fill.quantity <= dec!(1)
+                && fill.quantity * fill.price <= dec!(75)
+                && fill.fee > Decimal::ZERO
+        }));
+        assert_eq!(report.event_latency.as_ref().unwrap().regressing_events, 0);
+        if let Some(expected) = &fee_report {
+            assert_eq!(&report.simulated_fees, expected);
+        } else {
+            fee_report = Some(report.simulated_fees.clone());
+        }
+        let repeat = reference_replay(name, events.clone(), dec!(10), true, dec!(1));
+        assert_eq!(economic_report(&report), economic_report(&repeat), "{name}");
+    }
+}
+
+#[test]
+fn alternative_strategies_refuse_high_fees_legacy_time_and_tight_risk() {
+    let events = alternative_fixture(true);
+    for name in REFERENCE_CANDIDATES {
+        for (fee, causal, limit) in [
+            (dec!(100), true, dec!(1)),
+            (dec!(10), false, dec!(1)),
+            (dec!(10), true, dec!(0.001)),
+        ] {
+            let report = reference_replay(name, events.clone(), fee, causal, limit);
+            assert!(
+                report.trades.is_empty(),
+                "{name}: entry bypassed constraints"
+            );
+        }
+    }
+}
+
+#[test]
+fn alternative_relative_strength_requires_causal_aligned_benchmark() {
+    let name = "reference_relative_strength";
+    let missing = reference_replay(name, alternative_fixture(false), dec!(10), true, dec!(1));
+    assert!(missing.trades.is_empty());
+    let mut late = alternative_fixture(true);
+    // Move benchmark bars after target bars at the same close time.
+    late.sort_by_key(|event| event.symbol() == "BTCUSDT");
+    let late = reference_replay(name, late, dec!(10), true, dec!(1));
+    assert!(late.trades.is_empty());
 }

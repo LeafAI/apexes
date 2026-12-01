@@ -1224,13 +1224,30 @@ struct ManagedCallbackProbe {
 }
 
 impl Strategy for ManagedCallbackProbe {
-    fn on_market_event(&mut self, event: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
-        if matches!(event, MarketEvent::Trade(_)) && matches!(self.stage, 0 | 2) {
-            let algo = self.stage == 2;
-            self.stage += 1;
-            vec![callback_probe_intent(algo)]
-        } else {
-            Vec::new()
+    fn on_market_event(&mut self, event: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
+        // The prior run's fill can still be awaiting durable ledger
+        // acknowledgement when the first market tick arrives. Do not
+        // consume the one-shot direct intent until its terminal callback
+        // has returned and the next event is being processed.
+        if !matches!(event, MarketEvent::Trade(_))
+            || !ctx.health.is_some_and(|health| !health.blocks_submissions)
+            || !matches!(self.stage, 0 | 2)
+            || self.terminals.lock().unwrap().len() != if self.stage == 0 { 1 } else { 2 }
+        {
+            return Vec::new();
+        }
+        let algo = self.stage == 2;
+        self.stage += 1;
+        vec![callback_probe_intent(algo)]
+    }
+
+    fn on_order_outcome(&mut self, outcome: &apexes_strategy::OrderOutcome<'_>) {
+        use apexes_strategy::OrderOutcomeKind;
+        match outcome.kind {
+            OrderOutcomeKind::Rejected { code } | OrderOutcomeKind::SubmissionFailed { code } => {
+                panic!("managed callback probe direct intent refused: {code}; outcome={outcome:?}");
+            }
+            _ => {}
         }
     }
 
@@ -1242,9 +1259,6 @@ impl Strategy for ManagedCallbackProbe {
             outcome.parent_id,
             outcome.parent_executed_quantity,
         ));
-        if outcome.intent_id == Some(apexes_strategy::IntentId(1)) && self.stage == 1 {
-            self.stage = 2;
-        }
     }
 
     fn on_order_terminal(&mut self, outcome: &apexes_strategy::TerminalOutcome<'_>) {
@@ -1275,6 +1289,11 @@ impl Strategy for ManagedCallbackProbe {
             dispatch_id,
             order.filled_quantity,
         ));
+        // The EMS parent must also wait for the direct fill's terminal
+        // callback; its managed reservation requires reconciled inventory.
+        if outcome.intent_id == Some(apexes_strategy::IntentId(1)) && self.stage == 1 {
+            self.stage = 2;
+        }
         if terminals.len() == 3
             && let Some(stop) = self.stop.take()
         {
