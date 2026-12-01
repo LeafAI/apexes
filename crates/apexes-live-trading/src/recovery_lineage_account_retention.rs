@@ -62,8 +62,13 @@ pub async fn inspect_lineage_account<S: Strategy>(
 ) -> Result<(), ApexesError> {
     selected.verify()?;
     receipt.validate()?;
+    store
+        .verify_connected_database(selected.database)
+        .await
+        .map_err(refused)?;
     if receipt.sha256() != independently_selected_sha256
         || receipt.body.lineage_sha256 != selected.lineage.receipt().sha256
+        || receipt.body.database_sha256 != selected.database.sha256()
     {
         return Err(refused("account receipt selection mismatch"));
     }
@@ -105,5 +110,9 @@ pub async fn inspect_lineage_account<S: Strategy>(
         candidate,
         market,
     )
-    .await
+    .await?;
+    store
+        .verify_connected_database(selected.database)
+        .await
+        .map_err(refused)
 }

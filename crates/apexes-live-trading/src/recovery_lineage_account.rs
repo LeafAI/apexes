@@ -9,7 +9,7 @@ use crate::{
     timer_attachment_retention::RetainedTimerAttachment,
 };
 use apexes_core::{ApexesError, AssetClass, Instrument, MarketEvent, Venue};
-use apexes_oms::{OrderStore, SpotEvidenceSource};
+use apexes_oms::{ConnectedDatabaseIdentity, OrderStore, SpotEvidenceSource};
 use apexes_strategy::Strategy;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -31,11 +31,19 @@ pub struct LineageAccountSelection<'a> {
     pub original: &'a RetainedTimerAttachment,
     pub lineage: &'a RetainedRecoveryLineage,
     pub instruments: &'a [Instrument],
+    pub database: &'a ConnectedDatabaseIdentity,
 }
 
 impl LineageAccountSelection<'_> {
     pub(crate) fn verify(&self) -> Result<(), ApexesError> {
         self.boundary.encode().map_err(refused)?;
+        if let Ok(original) = self.boundary.predecessor.connected_database_identity()
+            && &original != self.database
+        {
+            return Err(refused(
+                "selected database differs from original pinned selection",
+            ));
+        }
         let r = self.lineage.receipt();
         r.verify().map_err(refused)?;
         let original = self.original.selection();
@@ -104,6 +112,7 @@ impl LineageAccountSelection<'_> {
 pub(crate) struct AccountBody {
     pub version: u32,
     pub lineage_sha256: String,
+    pub database_sha256: String,
     pub collection: SpotCollectionReceipt,
     pub open_after: EvidenceWindow,
     pub inspected_at: DateTime<Utc>,
@@ -127,6 +136,7 @@ impl LineageAccountReceipt {
         let b = &self.body;
         if b.version != 1
             || !crate::strategy_recovery::digest_valid(&b.lineage_sha256)
+            || !crate::strategy_recovery::digest_valid(&b.database_sha256)
             || b.open_after.started_at < b.collection.collected_at()
             || b.open_after.finished_at < b.open_after.started_at
             || b.inspected_at < b.open_after.finished_at
@@ -155,6 +165,10 @@ pub async fn collect_lineage_account<S: Strategy>(
     strategy_ref: &serde_json::Value,
 ) -> Result<LineageAccountReceipt, ApexesError> {
     selected.verify()?;
+    store
+        .verify_connected_database(selected.database)
+        .await
+        .map_err(refused)?;
     inspect_recovery_lineage(
         store,
         ems_postgres_url,
@@ -164,6 +178,10 @@ pub async fn collect_lineage_account<S: Strategy>(
         market,
     )
     .await?;
+    store
+        .verify_connected_database(selected.database)
+        .await
+        .map_err(refused)?;
     let started = Instant::now();
     let evidence = selected
         .boundary
@@ -223,6 +241,10 @@ pub async fn collect_lineage_account<S: Strategy>(
         )
         .await
         .map_err(refused)?;
+    store
+        .verify_connected_database(selected.database)
+        .await
+        .map_err(refused)?;
     let inspected_at = Utc::now();
     if inspected_at < after_finished
         || started.elapsed() > Duration::from_secs(60)
@@ -234,6 +256,7 @@ pub async fn collect_lineage_account<S: Strategy>(
     let body = AccountBody {
         version: 1,
         lineage_sha256: selected.lineage.receipt().sha256.clone(),
+        database_sha256: selected.database.sha256().into(),
         collection: SpotCollectionReceipt::issue(selected.boundary, selected.instruments, evidence)
             .map_err(refused)?,
         open_after: EvidenceWindow {
