@@ -1,9 +1,13 @@
-use std::{collections::{BTreeMap, HashMap}, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+};
 
 use apexes_backtest::{
     BacktestConfig, BacktestReport, CostModel, EventLatencyPolicy, FeeRates, FlatFeeSchedule,
-    InMemoryMarketDataSource, ReplaySpeed, SimulatedFeeReport, replay_identity::ReplayIdentityPolicy,
-    run_backtest,
+    InMemoryMarketDataSource, ReplaySpeed, SimulatedFeeReport,
+    historical_dataset::{DatasetDefinition, DatasetStream, StreamKind, seal_observation_dataset},
+    replay_identity::ReplayIdentityPolicy, run_backtest,
 };
 use apexes_core::{
     AssetClass, Bar, BarInterval, DepthUpdate, Instrument, MarketEvent, MarketType, PriceLevel,
@@ -132,8 +136,14 @@ fn grid_is_bounded_ordered_and_rejects_duplicates_before_expansion() {
     };
     let combinations = grid.combinations().unwrap();
     assert_eq!(combinations.len(), 4);
-    assert_eq!(combinations[0], BTreeMap::from([("a".into(), dec!(1)), ("b".into(), dec!(2))]));
-    assert_eq!(combinations[3], BTreeMap::from([("a".into(), dec!(8)), ("b".into(), dec!(3))]));
+    assert_eq!(
+        combinations[0],
+        BTreeMap::from([("a".into(), dec!(1)), ("b".into(), dec!(2))])
+    );
+    assert_eq!(
+        combinations[3],
+        BTreeMap::from([("a".into(), dec!(8)), ("b".into(), dec!(3))])
+    );
     grid.max_trials = 3;
     assert!(grid.combinations().is_err());
     grid.max_trials = 4;
@@ -161,12 +171,25 @@ fn pareto_excludes_infeasible_and_failed_trials_and_preserves_ties() {
 #[test]
 fn training_rejects_holdout_and_bar_crossings_and_regressions() {
     let mut events = training_events();
-    assert_eq!(window().decode(&serde_json::to_vec(&events).unwrap()).unwrap(), events);
+    assert_eq!(
+        window()
+            .decode(&serde_json::to_vec(&events).unwrap())
+            .unwrap(),
+        events
+    );
     events.push(trade(60, dec!(999)));
-    assert!(window().decode(&serde_json::to_vec(&events).unwrap()).is_err());
+    assert!(
+        window()
+            .decode(&serde_json::to_vec(&events).unwrap())
+            .is_err()
+    );
     events.pop();
     events.swap(1, 2);
-    assert!(window().decode(&serde_json::to_vec(&events).unwrap()).is_err());
+    assert!(
+        window()
+            .decode(&serde_json::to_vec(&events).unwrap())
+            .is_err()
+    );
     let bar = MarketEvent::Bar(Bar {
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
@@ -179,7 +202,11 @@ fn training_rejects_holdout_and_bar_crossings_and_regressions() {
         open_time: at(0),
         close_time: at(60),
     });
-    assert!(window().decode(&serde_json::to_vec(&[bar]).unwrap()).is_err());
+    assert!(
+        window()
+            .decode(&serde_json::to_vec(&[bar]).unwrap())
+            .is_err()
+    );
 }
 
 #[derive(Serialize, Deserialize)]
@@ -205,22 +232,36 @@ fn plan(fixture: &Fixture, events: &[MarketEvent]) -> SearchPlan {
             maker_bps: dec!(2),
             taker_bps: dec!(10),
             delay_ms: 500,
-        }).unwrap(),
+        })
+        .unwrap(),
     );
     SearchPlan {
-        base: Experiment::new(strategy, dataset, hypothesis, configuration, "fixture-v1", 42)
-            .unwrap(),
+        base: Experiment::new(
+            strategy,
+            dataset,
+            hypothesis,
+            configuration,
+            "fixture-v1",
+            42,
+        )
+        .unwrap(),
         window: window(),
         grid: ParameterGrid {
-            axes: BTreeMap::from([("threshold".into(), vec![dec!(999), dec!(105), dec!(115), dec!(0)])]),
+            axes: BTreeMap::from([(
+                "threshold".into(),
+                vec![dec!(999), dec!(105), dec!(115), dec!(0)],
+            )]),
             max_trials: 4,
         },
         constraints: constraints(),
         fees: SimulatedFeeReport {
-            rates_by_venue: BTreeMap::from([("Binance".into(), FeeRates {
-                maker_bps: dec!(2),
-                taker_bps: dec!(10),
-            })]),
+            rates_by_venue: BTreeMap::from([(
+                "Binance".into(),
+                FeeRates {
+                    maker_bps: dec!(2),
+                    taker_bps: dec!(10),
+                },
+            )]),
         },
         latency: EventLatencyPolicy { delay_ms: 500 },
     }
@@ -240,21 +281,63 @@ fn replay(input: &TrialInput<'_>, script: &std::path::Path) -> Result<BacktestRe
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let _guard = rt.enter();
     let registry = Registry::new();
-    registry.register::<_, ()>((), EventLatencyPolicy { delay_ms: fixed.delay_ms }).unwrap();
-    registry.register::<_, ()>((), ReplayIdentityPolicy {
-        namespace: "00000000-0000-0000-0000-000000000042".parse().unwrap(),
-    }).unwrap();
+    registry
+        .register::<_, ()>(
+            (),
+            EventLatencyPolicy {
+                delay_ms: fixed.delay_ms,
+            },
+        )
+        .unwrap();
+    let manifest = seal_observation_dataset(
+        DatasetDefinition {
+            dataset_id: "training-fixture".into(),
+            version: "1".into(),
+            source_id: "synthetic".into(),
+            start_day: at(0).date_naive(),
+            end_day_exclusive: at(0).date_naive().succ_opt().unwrap(),
+            streams: [StreamKind::Depth, StreamKind::Trade]
+                .into_iter()
+                .map(|kind| DatasetStream {
+                    symbol: "BTCUSDT".into(),
+                    venue: Venue::Binance,
+                    kind,
+                })
+                .collect(),
+        },
+        input.events,
+    )?;
+    registry.register::<_, ()>((), manifest).unwrap();
+    registry
+        .register::<_, ()>(
+            (),
+            ReplayIdentityPolicy {
+                namespace: "00000000-0000-0000-0000-000000000042".parse().unwrap(),
+            },
+        )
+        .unwrap();
     let strategy = DriftScriptStrategy::from_file_with_params(
         script,
         input.params.clone().into_iter().collect(),
-    ).map_err(|e| e.to_string())?;
+    )
+    .map_err(|e| e.to_string())?;
     let source = InMemoryMarketDataSource::from_observation_ordered(input.events.to_vec())
         .map_err(|e| e.to_string())?;
     let config = BacktestConfig {
-        instruments: vec![Instrument::new(
-            "BTCUSDT", MarketType::Crypto, Venue::Binance, AssetClass::Spot,
-            Some("BTC".into()), Some("USDT".into()), dec!(0.01), dec!(0.0001), dec!(1),
-        ).unwrap()],
+        instruments: vec![
+            Instrument::new(
+                "BTCUSDT",
+                MarketType::Crypto,
+                Venue::Binance,
+                AssetClass::Spot,
+                Some("BTC".into()),
+                Some("USDT".into()),
+                dec!(0.01),
+                dec!(0.0001),
+                dec!(1),
+            )
+            .unwrap(),
+        ],
         date_range: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
             ..NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(),
         initial_balances: HashMap::from([("USDT".into(), fixed.cash)]),
@@ -281,7 +364,9 @@ fn retained_search_replays_real_drift_trials_and_refuses_missing_evidence() {
     let fixture = Fixture::new();
     let plan = plan(&fixture, &training_events());
     let script = fixture.root.join("retained.drift");
-    let result = plan.run(&fixture.store, |input| replay(input, &script)).unwrap();
+    let result = plan
+        .run(&fixture.store, |input| replay(input, &script))
+        .unwrap();
     let (receipt, restored) = SearchReceipt::load(&fixture.store, &result).unwrap();
     assert_eq!(restored, plan);
     assert_eq!(receipt.trials.len(), 4);
@@ -290,7 +375,10 @@ fn retained_search_replays_real_drift_trials_and_refuses_missing_evidence() {
     assert!(receipt.trials[2].feasible);
     assert!(!receipt.trials[3].feasible);
     assert!(!receipt.pareto.is_empty());
-    let retained = fixture.store.inspect_result(&receipt.trials[1].result_id).unwrap();
+    let retained = fixture
+        .store
+        .inspect_result(&receipt.trials[1].result_id)
+        .unwrap();
     let outcome: TrialOutcome = serde_json::from_slice(retained.output()).unwrap();
     let TrialOutcome::Evaluated { report, .. } = outcome else {
         panic!("expected evaluated trial");
@@ -303,7 +391,13 @@ fn retained_search_replays_real_drift_trials_and_refuses_missing_evidence() {
         SearchReceipt::verify(&fixture.store, &result, |_| Err("changed executor".into())),
         Err(ResearchError::ReplayMismatch)
     ));
-    std::fs::remove_file(fixture.root.join("artifacts").join(format!("{}.json", receipt.trials[0].result_id))).unwrap();
+    std::fs::remove_file(
+        fixture
+            .root
+            .join("artifacts")
+            .join(format!("{}.json", receipt.trials[0].result_id)),
+    )
+    .unwrap();
     assert!(SearchReceipt::load(&fixture.store, &result).is_err());
 }
 
@@ -315,4 +409,25 @@ fn mixed_dataset_is_refused_before_any_evaluator_invocation() {
     let plan = plan(&fixture, &events);
     let result = plan.run(&fixture.store, |_| panic!("must not evaluate mixed dataset"));
     assert!(result.is_err());
+}
+
+#[test]
+fn reports_with_unpinned_fees_or_outside_training_are_never_selected() {
+    let fixture = Fixture::new();
+    let plan = plan(&fixture, &training_events());
+    let script = fixture.root.join("retained.drift");
+    let result = plan
+        .run(&fixture.store, |input| {
+            let mut report = replay(input, &script)?;
+            if input.params["threshold"] == dec!(105) {
+                report.simulated_fees = None;
+            } else {
+                report.equity_curve.push((at(60), dec!(1000)));
+            }
+            Ok(report)
+        })
+        .unwrap();
+    let (receipt, _) = SearchReceipt::load(&fixture.store, &result).unwrap();
+    assert!(receipt.pareto.is_empty());
+    assert!(receipt.trials.iter().all(|trial| !trial.feasible));
 }

@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use apexes_backtest::{BacktestReport, EventLatencyPolicy, SimulatedFeeReport};
+use apexes_backtest::{
+    BacktestReport, EventLatencyPolicy, SimulatedFeeReport, historical_dataset::OBSERVATION_SCHEMA,
+};
 use apexes_core::MarketEvent;
 use apexes_research::{Artifact, ArtifactKind, Experiment, ResearchError, ResearchStore};
 use serde::{Deserialize, Serialize};
@@ -78,11 +80,7 @@ fn invalid(message: impl Into<String>) -> ResearchError {
     ResearchError::Invalid(message.into())
 }
 
-fn get_kind(
-    store: &ResearchStore,
-    id: &str,
-    kind: ArtifactKind,
-) -> Result<Artifact, ResearchError> {
+fn get_kind(store: &ResearchStore, id: &str, kind: ArtifactKind) -> Result<Artifact, ResearchError> {
     let artifact = store.get(id)?;
     if artifact.kind() != kind {
         return Err(ResearchError::WrongKind {
@@ -109,23 +107,15 @@ impl SearchPlan {
         mut execute: impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
     ) -> Result<String, ResearchError> {
         let combinations = self.grid.combinations().map_err(invalid)?;
-        self.constraints.validate().map_err(invalid)?;
-        self.latency.validate().map_err(invalid)?;
-        if self.fees.rates_by_venue.is_empty()
-            || self.fees.rates_by_venue.values().any(|rates| {
-                [rates.maker_bps, rates.taker_bps].iter().any(|bps| {
-                    *bps < rust_decimal::Decimal::ZERO
-                        || *bps >= rust_decimal::Decimal::from(10_000)
-                })
-            })
-        {
-            return Err(invalid("invalid expected fee rates"));
-        }
+        self.validate_assumptions()?;
         let strategy = get_kind(store, self.base.strategy(), ArtifactKind::Strategy)?;
         let dataset = get_kind(store, self.base.dataset(), ArtifactKind::Dataset)?;
         let hypothesis = get_kind(store, self.base.hypothesis(), ArtifactKind::Hypothesis)?;
-        let configuration =
-            get_kind(store, self.base.configuration(), ArtifactKind::Configuration)?;
+        let configuration = get_kind(
+            store,
+            self.base.configuration(),
+            ArtifactKind::Configuration,
+        )?;
         let events = self.window.decode(dataset.content()).map_err(invalid)?;
         let plan_id = retain(
             store,
@@ -164,7 +154,9 @@ impl SearchPlan {
                     seed: self.base.seed(),
                     window: self.window,
                 };
-                let outcome = self.evaluate(execute(&input)).map_err(|e| e.to_string())?;
+                let outcome = self
+                    .evaluate(execute(&input), &events)
+                    .map_err(|e| e.to_string())?;
                 serde_json::to_vec(&outcome).map_err(|e| e.to_string())
             })?;
             let receipt = store.inspect_result(&result_id)?;
@@ -191,9 +183,26 @@ impl SearchPlan {
         )
     }
 
+    fn validate_assumptions(&self) -> Result<(), ResearchError> {
+        self.constraints.validate().map_err(invalid)?;
+        self.latency.validate().map_err(invalid)?;
+        if self.fees.rates_by_venue.is_empty()
+            || self.fees.rates_by_venue.values().any(|rates| {
+                [rates.maker_bps, rates.taker_bps].iter().any(|bps| {
+                    *bps < rust_decimal::Decimal::ZERO
+                        || *bps >= rust_decimal::Decimal::from(10_000)
+                })
+            })
+        {
+            return Err(invalid("invalid expected fee rates"));
+        }
+        Ok(())
+    }
+
     fn evaluate(
         &self,
         result: Result<BacktestReport, String>,
+        events: &[MarketEvent],
     ) -> Result<TrialOutcome, ResearchError> {
         let Ok(report) = result else {
             // Keep a deterministic failure receipt, not arbitrary logs that
@@ -215,9 +224,20 @@ impl SearchPlan {
                 latency.policy == self.latency && latency.regressing_events == 0
             })
             && report.replay_identity.is_some()
+            && report.historical_dataset.as_ref().is_some_and(|verified| {
+                verified.manifest.schema_version == OBSERVATION_SCHEMA
+                    && verified.manifest.verify(events).is_ok()
+                    && verified.event_count == events.len() as u64
+            })
             && !report.equity_curve.is_empty()
-            && report.equity_curve.iter().all(|(at, _)| self.window.contains(at.timestamp_millis()))
-            && report.trades.iter().all(|fill| self.window.contains(fill.filled_at.timestamp_millis()));
+            && report
+                .equity_curve
+                .iter()
+                .all(|(at, _)| self.window.contains(at.timestamp_millis()))
+            && report
+                .trades
+                .iter()
+                .all(|fill| self.window.contains(fill.filled_at.timestamp_millis()));
         let mut value = serde_json::to_value(&report)?;
         value.sort_all_objects();
         Ok(if valid {
@@ -249,7 +269,7 @@ impl SearchReceipt {
         }
         let plan: SearchPlan = serde_json::from_slice(plan_artifact.content())?;
         let combinations = plan.grid.combinations().map_err(invalid)?;
-        plan.constraints.validate().map_err(invalid)?;
+        plan.validate_assumptions()?;
         if receipt.trials.len() != combinations.len() {
             return Err(ResearchError::Integrity);
         }
@@ -257,11 +277,15 @@ impl SearchReceipt {
         // retained training boundary even during inspection without execution.
         get_kind(store, plan.base.configuration(), ArtifactKind::Configuration)?;
         let dataset = get_kind(store, plan.base.dataset(), ArtifactKind::Dataset)?;
-        plan.window.decode(dataset.content()).map_err(invalid)?;
+        let events = plan.window.decode(dataset.content()).map_err(invalid)?;
         for (trial, parameters) in receipt.trials.iter().zip(combinations) {
             let result = store.inspect_result(&trial.result_id)?;
             let experiment = result.experiment();
-            let config = get_kind(store, experiment.configuration(), ArtifactKind::Configuration)?;
+            let config = get_kind(
+                store,
+                experiment.configuration(),
+                ArtifactKind::Configuration,
+            )?;
             let expected = serde_json::to_vec(&TrialConfiguration {
                 search_plan: &receipt.plan_id,
                 fixed_configuration: plan.base.configuration(),
@@ -273,10 +297,10 @@ impl SearchReceipt {
             let recomputed = match &outcome {
                 TrialOutcome::Evaluated { report, .. }
                 | TrialOutcome::Refused { report: Some(report), .. } => {
-                    plan.evaluate(Ok(serde_json::from_value(report.clone())?))?
+                    plan.evaluate(Ok(serde_json::from_value(report.clone())?), &events)?
                 }
                 TrialOutcome::Refused { report: None, .. } => {
-                    plan.evaluate(Err(String::new()))?
+                    plan.evaluate(Err(String::new()), &events)?
                 }
             };
             if outcome != recomputed

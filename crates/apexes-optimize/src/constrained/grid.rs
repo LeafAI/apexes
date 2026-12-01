@@ -15,10 +15,7 @@ pub struct ParameterGrid {
 
 impl ParameterGrid {
     pub fn combinations(&self) -> Result<Vec<Parameters>, String> {
-        if self.axes.is_empty()
-            || self.axes.len() > 32
-            || !(1..=4096).contains(&self.max_trials)
-        {
+        if self.axes.is_empty() || self.axes.len() > 32 || !(1..=4096).contains(&self.max_trials) {
             return Err("invalid grid bounds".into());
         }
         let mut count = 1usize;

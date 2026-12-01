@@ -22,8 +22,7 @@ impl TrainingWindow {
         if self.start_ms >= self.end_ms {
             return Err("invalid training window".into());
         }
-        let events: Vec<MarketEvent> =
-            serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let events: Vec<MarketEvent> = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if events.is_empty() {
             return Err("empty training dataset".into());
         }
