@@ -54,10 +54,10 @@ impl ConnectionConfig {
             }
             servers.push(server);
         }
-        if let Some(path) = &ca {
-            if !tls || !path.is_absolute() || !path.is_file() {
-                return Err("NATS CA must be an existing absolute file for TLS endpoints".into());
-            }
+        if let Some(path) = &ca
+            && (!tls || !path.is_absolute() || !path.is_file())
+        {
+            return Err("NATS CA must be an existing absolute file for TLS endpoints".into());
         }
         Ok(Self {
             servers,
