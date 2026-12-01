@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent F06.02 increment (issue #262): [shared-account Spot exposure limits](portfolio-risk.md) adds pinned native and weighted caps, atomic filled-plus-pending admission, fee-aware exposure transitions and retained reconciliation verdicts. Dynamic marking, live OMS coupling and real exchange qualification remain open.
+
 Independent F06.01 increment (issue #261): [shared account capital ledger](account-capital.md) adds transactional per-asset reservations, fee-aware idempotent execution debits, authoritative terminal release, durable breach freeze and journal replay across cooperating clients. Atomic managed OMS integration and real account qualification remain open.
 
 Independent F05.05 increment (issue #260): [retained walk-forward validation](walk-forward.md) composes training-only search, chronological folds, frozen final selection, unseen holdout and precommitted cost/regime cases with explicit reproducible verdicts. Real historical and independently sourced holdout qualification remain open.
