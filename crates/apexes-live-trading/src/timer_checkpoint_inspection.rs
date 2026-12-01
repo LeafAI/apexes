@@ -109,6 +109,11 @@ fn verify_execution_prefix(
     captured: &CapturedObservations,
 ) -> Result<()> {
     use TimerCheckpointInspectionError::ExecutionPrefix as E;
+    if selected.evidence.rows.is_empty()
+        && (!snapshot.orders.is_empty() || !snapshot.fills.is_empty())
+    {
+        return Err(E);
+    }
     let fills: HashMap<_, _> = snapshot
         .fills
         .iter()
@@ -206,6 +211,7 @@ pub(crate) fn qualify_snapshot<S: Strategy>(
         candidate,
         market,
     )
+    .map(|_| ())
 }
 
 pub(crate) fn qualify_candidate_state<S: Strategy>(
@@ -216,7 +222,7 @@ pub(crate) fn qualify_candidate_state<S: Strategy>(
     observations: &CapturedObservations,
     mut candidate: S,
     market: impl FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> std::result::Result<(), ApexesError>,
-) -> Result<()> {
+) -> Result<S> {
     // Refuse mismatched independent receipts and all durable prefix
     // discrepancies before invoking any strategy hook.
     selected
@@ -248,7 +254,7 @@ pub(crate) fn qualify_candidate_state<S: Strategy>(
     if closing != snapshot.envelope {
         return Err(TimerCheckpointInspectionError::State);
     }
-    Ok(())
+    Ok(candidate)
 }
 
 /// Read-only inspection of the selected durable boundary before and after

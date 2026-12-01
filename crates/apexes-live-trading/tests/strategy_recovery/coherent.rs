@@ -3999,6 +3999,7 @@ struct RuntimeTimerProbe {
     terminal: bool,
     stop: Option<oneshot::Sender<()>>,
     drop_stop: bool,
+    execution_free: bool,
     trace: Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
 
@@ -4011,6 +4012,7 @@ impl RuntimeTimerProbe {
             terminal: false,
             stop,
             drop_stop: false,
+            execution_free: false,
             trace: Default::default(),
         }
     }
@@ -4020,7 +4022,7 @@ impl RuntimeTimerProbe {
     }
     fn maybe_stop(&mut self) {
         if self.fired
-            && self.terminal
+            && (self.terminal || self.execution_free)
             && let Some(stop) = self.stop.take()
         {
             if self.drop_stop {
@@ -4032,14 +4034,26 @@ impl RuntimeTimerProbe {
     }
     fn replay_market(&mut self) {
         self.observe("market", 1);
-        self.observe("order", 10);
+        if !self.execution_free {
+            self.observe("order", 10);
+        }
+    }
+
+    fn no_orders(stop: Option<oneshot::Sender<()>>) -> Self {
+        let mut probe = Self::new(stop);
+        probe.execution_free = true;
+        probe
     }
 }
 
 impl Strategy for RuntimeTimerProbe {
     fn on_market_event(&mut self, _: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
         self.observe("market", 1);
-        vec![callback_probe_intent(false)]
+        if self.execution_free {
+            vec![]
+        } else {
+            vec![callback_probe_intent(false)]
+        }
     }
     fn on_order_outcome(&mut self, outcome: &OrderOutcome<'_>) {
         assert_eq!(outcome.intent_id, Some(IntentId(1)));
@@ -4380,6 +4394,242 @@ async fn managed_fresh_timer_preflight_refuses_wrong_seed_or_missing_clock_befor
         assert_old_head(&fixture, &selection).await;
         fixture.cleanup().await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_timer_empty_execution_and_historical_continuation() {
+    use apexes_backtest::{
+        clock::LiveObservationPolicy,
+        supplemental_timer_evidence::{CapturedSupplementalTimers, SupplementalTimerReceipt},
+        timer_continuation::TimerContinuationReceipt,
+        timer_observations::{
+            CapturedPendingTimers, CapturedTimerTurns, PendingTimerReceipt, TimerReceipt, TimerTurn,
+        },
+    };
+    use apexes_live_trading::{
+        managed_timer_stop::run_live_trading_with_fresh_timer_checkpoint_on_stop,
+        timer_attachment_retention::RetainedTimerAttachment,
+        timer_checkpoint_attachment::{
+            TimerAttachmentSelection, TimerHistoricalContinuation, encode_attachment,
+            inspect_committed_timer_continuation, inspect_verified_attachment,
+        },
+    };
+    use apexes_strategy::timer::TimerSchedule;
+    let fixture = Fixture::new().await;
+    let selection = fixture.seed().await;
+    let registry = registry_with(
+        Arc::new(MockExecutionGateway::new()),
+        Arc::new(MockMarketDataProvider {
+            events: sample_events(),
+            keep_open: true,
+        }),
+    );
+    registry
+        .register::<LiveObservationPolicy, ()>((), LiveObservationPolicy::ConsumerUtc)
+        .unwrap();
+    let (manager, config, health) = fixture.manager(&registry).await;
+    let (stop, receiver) = oneshot::channel();
+    let active = RuntimeTimerProbe::no_orders(Some(stop));
+    let trace = active.trace.clone();
+    let directory =
+        std::env::temp_dir().join(format!("apexes-empty-timer-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("proposal");
+    let retained_digest = Arc::new(std::sync::Mutex::new(None));
+    let digest_out = retained_digest.clone();
+    let (report, output) = tokio::time::timeout(
+        Duration::from_secs(15),
+        run_live_trading_with_fresh_timer_checkpoint_on_stop(
+            config,
+            &registry,
+            active,
+            selection.clone(),
+            RuntimeTimerProbe::no_orders(None),
+            manager,
+            futures::stream::empty(),
+            receiver,
+            |s, _, _| {
+                s.replay_market();
+                Ok(())
+            },
+            &path,
+            move |digest, _| {
+                *digest_out.lock().unwrap() = Some(digest.to_owned());
+                Ok(())
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(*trace.lock().unwrap(), vec!["market", "timer"]);
+    assert!(report.trades.is_empty());
+    assert_eq!(output.capture.timers.receipt.version, 2);
+    assert!(output.capture.timers.rows.is_empty());
+    assert_eq!(output.capture.execution.last_intent, 0);
+    assert_eq!(output.capture.execution.order_count, 0);
+    assert_eq!(output.capture.execution.fill_count, 0);
+    assert_eq!(
+        output.capture.market.fill_observation_prefixes.as_deref(),
+        Some([].as_slice())
+    );
+    let digest = retained_digest.lock().unwrap().clone().unwrap();
+    let proposal = RetainedTimerAttachment::read_verified(&path, &digest).unwrap();
+    let selected = proposal.selection();
+    let mut forged = output.capture.execution.clone();
+    forged.last_intent = 1;
+    assert!(
+        encode_attachment(
+            &TimerAttachmentSelection {
+                execution: &forged,
+                ..selected
+            },
+            &output.capture.market,
+            &output.capture.timers
+        )
+        .is_err()
+    );
+    let mut store = fixture.store().await;
+    inspect_verified_attachment(
+        &mut store,
+        &fixture.url,
+        &proposal.selection(),
+        proposal.proposed(),
+        RuntimeTimerProbe::no_orders(None),
+        |s, _, _| {
+            s.replay_market();
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    let previous = &output.capture.timers;
+    let opening = &previous.pending.pending;
+    let mut schedule = TimerSchedule::from_snapshot(opening).unwrap();
+    let resumed = opening.pending[0].deadline + chrono::TimeDelta::seconds(1);
+    let due = schedule.advance(resumed).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].id, opening.pending[0].id);
+    schedule
+        .schedule(resumed + chrono::TimeDelta::seconds(60))
+        .unwrap();
+    let MarketEvent::Trade(mut trade) = sample_events().remove(1) else {
+        unreachable!()
+    };
+    trade.timestamp = resumed;
+    let turns = vec![TimerTurn {
+        ordinal: 1,
+        observed_at: resumed,
+        due,
+        market: Some(MarketEvent::Trade(trade)),
+    }];
+    let scope = &output.capture.market.scope;
+    let timing = TimerReceipt::build(opening.watermark, opening.capacity, scope, &turns).unwrap();
+    let pending = schedule.snapshot().unwrap();
+    let pending_receipt = PendingTimerReceipt::build(&timing, scope, &turns, &pending).unwrap();
+    let evidence = CapturedPendingTimers {
+        version: 1,
+        capture: CapturedTimerTurns {
+            receipt: timing,
+            turns,
+        },
+        pending,
+        receipt: pending_receipt,
+    };
+    let receipt = SupplementalTimerReceipt::build(&evidence, scope, &[]).unwrap();
+    let next = CapturedSupplementalTimers {
+        version: receipt.version,
+        pending: evidence,
+        rows: vec![],
+        receipt,
+    };
+    let link = TimerContinuationReceipt::build(previous, &next, scope).unwrap();
+    let cursor = StateCursor {
+        ordinal: output.capture.closing.cursor.ordinal + 1,
+        observed_at: resumed,
+    };
+    let closing_bytes = capture(&Probe::new(20044), identity(), cursor).unwrap();
+    let closing =
+        apexes_strategy::checkpoint::verify_checkpoint(&closing_bytes, &identity(), cursor)
+            .unwrap();
+    let candidate = RuntimeTimerProbe::no_orders(None);
+    let continued_trace = candidate.trace.clone();
+    inspect_committed_timer_continuation(
+        &mut store,
+        &fixture.url,
+        &proposal,
+        TimerHistoricalContinuation {
+            link: &link,
+            evidence: &next,
+            closing: &closing,
+        },
+        candidate,
+        |s, _, _| {
+            s.replay_market();
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *continued_trace.lock().unwrap(),
+        vec!["market", "timer", "timer", "market"]
+    );
+    let mut wrong = closing.clone();
+    wrong.envelope_sha256 = "0".repeat(64);
+    assert!(
+        inspect_committed_timer_continuation(
+            &mut store,
+            &fixture.url,
+            &proposal,
+            TimerHistoricalContinuation {
+                link: &link,
+                evidence: &next,
+                closing: &wrong
+            },
+            RuntimeTimerProbe::no_orders(None),
+            |s, _, _| {
+                s.replay_market();
+                Ok(())
+            }
+        )
+        .await
+        .is_err()
+    );
+    let mut wrong = link.clone();
+    wrong.sha256 = "0".repeat(64);
+    let candidate = RuntimeTimerProbe::no_orders(None);
+    let no_trace = candidate.trace.clone();
+    assert!(
+        inspect_committed_timer_continuation(
+            &mut store,
+            &fixture.url,
+            &proposal,
+            TimerHistoricalContinuation {
+                link: &wrong,
+                evidence: &next,
+                closing: &closing
+            },
+            candidate,
+            |s, _, _| {
+                s.replay_market();
+                Ok(())
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert!(no_trace.lock().unwrap().is_empty());
+    assert!(!health.is_engaged());
+    assert_eq!(fixture.claim_count().await, 1);
+    store
+        .verify_coherent_boundary(proposal.proposed())
+        .await
+        .unwrap();
+    drop(store);
+    fixture.cleanup().await;
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 // Controlled real PostgreSQL attachment write, not a timer-enabled live run.
