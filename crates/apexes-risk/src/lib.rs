@@ -14,6 +14,7 @@ pub mod lists;
 pub mod margin_monitor;
 pub mod market_condition_config;
 pub mod market_condition_monitor;
+pub mod portfolio;
 pub mod position_monitor;
 pub mod pre_trade;
 pub mod self_trade;
