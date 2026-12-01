@@ -380,7 +380,7 @@ impl CapturedPendingTimers {
     }
 }
 
-fn retain_new_bytes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn retain_new_bytes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path
         .parent()
@@ -421,6 +421,10 @@ impl TimerCapture {
             turns: Vec::new(),
             bytes: 0,
         }
+    }
+
+    pub(crate) fn completed_turns(&self) -> usize {
+        self.turns.len()
     }
 
     pub(crate) fn record(

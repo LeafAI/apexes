@@ -1,5 +1,8 @@
 //! F04.04 — authoritative live terminal callbacks in the unified loop.
 //! No inference from disappeared orders; only the managed executor opts in.
+use crate::{
+    supplemental_timer_evidence::SupplementalCapture, timer_observations::TimerReplayError,
+};
 use apexes_core::OrderStatus;
 use apexes_ems::{Ems, FillParentEvidence};
 use apexes_strategy::{
@@ -12,6 +15,7 @@ pub(crate) async fn deliver(
     strategy: &mut impl Strategy,
     executor: &dyn OrderExecutor,
     ems: &dyn Ems,
+    mut capture: Option<&mut SupplementalCapture>,
 ) {
     let batch = executor.ready_live_terminals().await;
     if batch.is_empty() {
@@ -33,6 +37,9 @@ pub(crate) async fn deliver(
     let mut returned = Vec::with_capacity(batch.len());
     for evidence in &batch {
         if !valid_status(evidence) {
+            if let Some(capture) = capture.as_deref_mut() {
+                capture.refuse(TimerReplayError::Order);
+            }
             executor.report_live_fill_attribution_fault();
             break;
         }
@@ -41,10 +48,13 @@ pub(crate) async fn deliver(
             .flatten();
         let attribution = attribute(evidence, parent, executor.intent_run_scope());
         if attribution.is_none() {
+            if let Some(capture) = capture.as_deref_mut() {
+                capture.refuse(TimerReplayError::Order);
+            }
             executor.report_live_fill_attribution_fault();
         }
         let (intent_id, parent_id, dispatch_id) = attribution.unwrap_or_default();
-        strategy.on_order_terminal(&TerminalOutcome {
+        let outcome = TerminalOutcome {
             intent_id,
             at: chrono::Utc::now(),
             kind: TerminalKind::Live {
@@ -53,7 +63,11 @@ pub(crate) async fn deliver(
                 parent_id,
                 dispatch_id,
             },
-        });
+        };
+        strategy.on_order_terminal(&outcome);
+        if let Some(capture) = capture.as_deref_mut() {
+            capture.terminal_returned(&outcome);
+        }
         returned.push(evidence.order.id);
     }
     executor.acknowledge_live_terminals(&returned).await;
