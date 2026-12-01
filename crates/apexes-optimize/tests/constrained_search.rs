@@ -18,6 +18,9 @@ use apexes_optimize::constrained::{
     Constraints, Metrics, ParameterGrid, SearchPlan, SearchReceipt, TrainingWindow, TrialInput,
     TrialOutcome, pareto_front,
 };
+use apexes_optimize::walk_forward::{
+    Acceptance, Fold, Period, Scenario, ValidationPlan, ValidationReceipt, Verdict,
+};
 use apexes_research::{Artifact, ArtifactKind, Experiment, ResearchError, ResearchStore};
 use apexes_strategy::drift_dsl::DriftScriptStrategy;
 use chrono::{Duration, NaiveDate, TimeZone, Utc};
@@ -271,7 +274,7 @@ fn plan(fixture: &Fixture, events: &[MarketEvent]) -> SearchPlan {
 fn replay(input: &TrialInput<'_>, script: &std::path::Path) -> Result<BacktestReport, String> {
     assert_eq!(input.runtime, "fixture-v1");
     assert_eq!(input.seed, 42);
-    assert_eq!(input.window, window());
+    assert!(input.window.start_ms >= at(0).timestamp_millis());
     // Simulate a deterministic evaluator refusal for one candidate.
     if input.params["threshold"].is_zero() {
         return Err("fixture refusal".into());
@@ -433,4 +436,212 @@ fn reports_with_unpinned_fees_or_outside_training_are_never_selected() {
     let (receipt, _) = SearchReceipt::load(&fixture.store, &result).unwrap();
     assert!(receipt.pareto.is_empty());
     assert!(receipt.trials.iter().all(|trial| !trial.feasible));
+}
+
+fn period(fixture: &Fixture, start: i64, flat: bool) -> Period {
+    let mut events = training_events();
+    for event in &mut events {
+        match event {
+            MarketEvent::Depth(depth) => depth.timestamp += Duration::seconds(start),
+            MarketEvent::Trade(trade) => {
+                trade.timestamp += Duration::seconds(start);
+                if flat {
+                    trade.price = dec!(100);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    Period {
+        dataset: fixture.retain(ArtifactKind::Dataset, serde_json::to_vec(&events).unwrap()),
+        window: TrainingWindow {
+            start_ms: at(start).timestamp_millis(),
+            end_ms: at(start + 60).timestamp_millis(),
+        },
+    }
+}
+
+fn validation_plan(fixture: &Fixture) -> ValidationPlan {
+    let mut template = plan(fixture, &training_events());
+    let training = period(fixture, 0, false);
+    let first_forward = period(fixture, 61, false);
+    let second_forward = period(fixture, 122, false);
+    let final_training = second_forward.clone();
+    template.base = Experiment::new(
+        template.base.strategy().into(),
+        final_training.dataset.clone(),
+        template.base.hypothesis().into(),
+        template.base.configuration().into(),
+        template.base.runtime(),
+        template.base.seed(),
+    )
+    .unwrap();
+    template.window = final_training.window;
+    let stress_config = fixture.retain(
+        ArtifactKind::Configuration,
+        serde_json::to_vec(&FixedConfig {
+            cash: dec!(1000),
+            maker_bps: dec!(4),
+            taker_bps: dec!(20),
+            delay_ms: 600,
+        })
+        .unwrap(),
+    );
+    ValidationPlan {
+        template,
+        folds: vec![
+            Fold {
+                training,
+                forward: first_forward.clone(),
+            },
+            Fold {
+                training: first_forward,
+                forward: second_forward,
+            },
+        ],
+        final_training,
+        holdout: period(fixture, 183, false),
+        scenarios: vec![
+            Scenario::Cost {
+                name: "higher-cost".into(),
+                configuration: stress_config,
+                fees: SimulatedFeeReport {
+                    rates_by_venue: BTreeMap::from([(
+                        "Binance".into(),
+                        FeeRates {
+                            maker_bps: dec!(4),
+                            taker_bps: dec!(20),
+                        },
+                    )]),
+                },
+                latency: EventLatencyPolicy { delay_ms: 600 },
+            },
+            Scenario::Regime {
+                name: "separate-regime".into(),
+                period: period(fixture, 244, false),
+            },
+        ],
+        acceptance: Acceptance {
+            constraints: constraints(),
+            min_net_pnl: dec!(-100),
+        },
+        embargo_ms: 1000,
+        max_evaluations: 17,
+    }
+}
+
+#[test]
+fn walk_forward_freezes_final_selection_before_holdout_and_replays_all_cases() {
+    let fixture = Fixture::new();
+    let validation = validation_plan(&fixture);
+    let script = fixture.root.join("walk-forward.drift");
+    let mut calls = Vec::new();
+    let result = validation
+        .run(&fixture.store, |input| {
+            calls.push((input.window, input.params.clone()));
+            replay(input, &script)
+        })
+        .unwrap();
+    let (receipt, restored) = ValidationReceipt::load(&fixture.store, &result).unwrap();
+    assert_eq!(validation, restored);
+    assert_eq!(receipt.verdict, Verdict::Accepted);
+    assert_eq!(calls.len(), 17);
+    assert_eq!(calls[4].0, validation.folds[0].forward.window);
+    assert_eq!(calls[9].0, validation.folds[1].forward.window);
+    let frozen = receipt.final_selection.parameters.as_ref().unwrap();
+    for (index, expected) in [
+        (14, validation.holdout.window),
+        (15, validation.holdout.window),
+        (16, match &validation.scenarios[1] {
+            Scenario::Regime { period, .. } => period.window,
+            _ => unreachable!(),
+        }),
+    ] {
+        assert_eq!(calls[index].0, expected);
+        assert_eq!(&calls[index].1, frozen);
+    }
+    assert_eq!(
+        fixture.store.get(&receipt.frozen_selection_id).unwrap().name(),
+        "walk-forward-frozen-selection"
+    );
+    ValidationReceipt::verify(&fixture.store, &result, |input| replay(input, &script)).unwrap();
+    // An independently supplied aggregate cannot claim a different verdict.
+    let mut forged = receipt;
+    forged.verdict = Verdict::Rejected;
+    let forged_id = fixture
+        .store
+        .put(
+            &Artifact::new(
+                ArtifactKind::Result,
+                "walk-forward-result",
+                "1",
+                BTreeMap::new(),
+                serde_json::to_vec(&forged).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        ValidationReceipt::load(&fixture.store, &forged_id),
+        Err(ResearchError::Integrity)
+    ));
+}
+
+#[test]
+fn walk_forward_unseen_regime_refusal_does_not_retune_final_candidate() {
+    let fixture = Fixture::new();
+    let mut validation = validation_plan(&fixture);
+    let script = fixture.root.join("walk-forward.drift");
+    let baseline = validation
+        .run(&fixture.store, |input| replay(input, &script))
+        .unwrap();
+    let (baseline, _) = ValidationReceipt::load(&fixture.store, &baseline).unwrap();
+    validation.scenarios[1] = Scenario::Regime {
+        name: "flat-regime".into(),
+        period: period(&fixture, 244, true),
+    };
+    let result = validation
+        .run(&fixture.store, |input| replay(input, &script))
+        .unwrap();
+    let (receipt, _) = ValidationReceipt::load(&fixture.store, &result).unwrap();
+    assert_eq!(receipt.final_selection, baseline.final_selection);
+    assert_eq!(receipt.holdout, baseline.holdout);
+    assert_eq!(receipt.stress[1].verdict, Verdict::Rejected);
+    assert_eq!(receipt.verdict, Verdict::Rejected);
+}
+
+#[test]
+fn walk_forward_refuses_bad_boundaries_and_cost_assumptions_before_execution() {
+    let fixture = Fixture::new();
+    let mut validation = validation_plan(&fixture);
+    let original = validation.clone();
+    validation.holdout = validation.final_training.clone();
+    assert!(validation.run(&fixture.store, |_| unreachable!()).is_err());
+    validation = original.clone();
+    validation.max_evaluations = 16;
+    assert!(validation.run(&fixture.store, |_| unreachable!()).is_err());
+    validation = original;
+    if let Scenario::Cost { fees, .. } = &mut validation.scenarios[0] {
+        fees.rates_by_venue.get_mut("Binance").unwrap().taker_bps = dec!(1);
+    }
+    assert!(validation.run(&fixture.store, |_| unreachable!()).is_err());
+}
+
+#[test]
+fn walk_forward_no_feasible_training_skips_unseen_evaluations_and_rejects() {
+    let fixture = Fixture::new();
+    let validation = validation_plan(&fixture);
+    let mut calls = 0;
+    let result = validation
+        .run(&fixture.store, |_| {
+            calls += 1;
+            Err("fixture evaluator refusal".into())
+        })
+        .unwrap();
+    let (receipt, _) = ValidationReceipt::load(&fixture.store, &result).unwrap();
+    assert_eq!(calls, 12);
+    assert_eq!(receipt.final_selection.parameters, None);
+    assert_eq!(receipt.holdout.verdict, Verdict::NotEvaluated);
+    assert!(receipt.stress.iter().all(|c| c.verdict == Verdict::NotEvaluated));
+    assert_eq!(receipt.verdict, Verdict::Rejected);
 }
