@@ -23,13 +23,10 @@ mod unix {
     pub async fn run() -> Result<(), String> {
         let cli = Cli::parse();
         let config = CaptureConfig::load(&cli.config)?;
-        let client = apexes_message_bus::connection::ConnectionConfig::from_env(
-            "APEXES_CAPTURE_NATS_URL",
-            "APEXES_CAPTURE_NATS_TOKEN",
-            "APEXES_CAPTURE_NATS_CA",
-        )?
-        .connect()
-        .await?;
+        let client =
+            apexes_message_bus::connection::ConnectionConfig::from_env("APEXES_CAPTURE_NATS")?
+                .connect()
+                .await?;
         let scope = config.scope()?;
         let context = async_nats::jetstream::new(client.clone());
         let stream =
