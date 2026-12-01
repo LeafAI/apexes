@@ -44,6 +44,7 @@ pub struct ValidationReceipt {
     pub plan_id: String,
     pub folds: Vec<FoldResult>,
     pub final_selection: Selection,
+    pub frozen_selection_id: String,
     pub holdout: CaseResult,
     pub stress: Vec<CaseResult>,
     pub verdict: Verdict,
@@ -244,6 +245,12 @@ impl ValidationPlan {
             folds.push(FoldResult { selection, forward });
         }
         let final_selection = self.run_selection(store, &self.final_training, &mut execute)?;
+        let frozen_selection_id = retain(
+            store,
+            ArtifactKind::Result,
+            "walk-forward-frozen-selection",
+            &(&plan_id, &final_selection),
+        )?;
         let holdout = self.run_case(
             store,
             self.baseline_case("holdout", &self.holdout),
@@ -268,6 +275,7 @@ impl ValidationPlan {
                 plan_id,
                 folds,
                 final_selection,
+                frozen_selection_id,
                 holdout,
                 stress,
                 verdict,
@@ -354,6 +362,15 @@ impl ValidationReceipt {
             )?;
         }
         plan.inspect_selection(store, &plan.final_training, &receipt.final_selection)?;
+        let frozen: (String, Selection) = load(
+            store,
+            &receipt.frozen_selection_id,
+            ArtifactKind::Result,
+            "walk-forward-frozen-selection",
+        )?;
+        if frozen != (receipt.plan_id.clone(), receipt.final_selection.clone()) {
+            return Err(ResearchError::Integrity);
+        }
         plan.inspect_case(
             store,
             plan.baseline_case("holdout", &plan.holdout),

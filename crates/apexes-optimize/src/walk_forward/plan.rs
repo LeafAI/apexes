@@ -145,7 +145,7 @@ impl ValidationPlan {
         }
         let mut names = BTreeSet::new();
         let mut has_cost = false;
-        let mut has_regime = false;
+        let mut last_regime = self.holdout.window;
         for scenario in &self.scenarios {
             let name = match scenario {
                 Scenario::Cost {
@@ -176,13 +176,13 @@ impl ValidationPlan {
                     name
                 }
                 Scenario::Regime { name, period } => {
-                    has_regime = true;
                     period.validate(store)?;
                     // Regimes are separate unseen periods, never training or
                     // a renamed copy of the final holdout.
-                    if !separated(self.holdout.window, period.window, self.embargo_ms) {
-                        return Err(invalid("regime overlaps development or holdout"));
+                    if !separated(last_regime, period.window, self.embargo_ms) {
+                        return Err(invalid("regime overlaps or regresses"));
                     }
+                    last_regime = period.window;
                     name
                 }
             };
@@ -190,7 +190,7 @@ impl ValidationPlan {
                 return Err(invalid("invalid or duplicate scenario name"));
             }
         }
-        if !has_cost || !has_regime {
+        if !has_cost || last_regime == self.holdout.window {
             return Err(invalid("cost and regime stress are both required"));
         }
         Ok(())
