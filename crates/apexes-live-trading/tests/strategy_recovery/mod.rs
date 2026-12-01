@@ -17,6 +17,7 @@ struct Probe {
     observed: Arc<std::sync::Mutex<Vec<u64>>>,
     observed_at: Arc<std::sync::Mutex<Vec<chrono::DateTime<Utc>>>>,
     fail_restore: bool,
+    timer_capacity: Option<usize>,
     config_digest: Option<String>,
     source_digest: Option<String>,
 }
@@ -28,6 +29,7 @@ impl Probe {
             observed: Default::default(),
             observed_at: Default::default(),
             fail_restore: false,
+            timer_capacity: None,
             config_digest: None,
             source_digest: None,
         }
@@ -35,6 +37,10 @@ impl Probe {
 }
 
 impl Strategy for Probe {
+    fn timer_capacity(&self) -> Option<usize> {
+        self.timer_capacity
+    }
+
     fn on_market_event(&mut self, _: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
         self.value += 1;
         self.observed_at.lock().unwrap().push(ctx.now);
@@ -713,6 +719,53 @@ async fn restored_startup_refuses_mismatched_oms_scope_before_claim() {
         health.startup_ready();
         assert!(health.blocks_submissions());
         assert_eq!(fixture.claim_count().await, 0);
+        let mut store = fixture.store().await;
+        assert_eq!(
+            store
+                .load_strategy_checkpoint(Some(selection.receipt()))
+                .await
+                .unwrap()
+                .unwrap(),
+            capture(&Probe::new(42), identity(), cursor()).unwrap()
+        );
+        drop(store);
+        fixture.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn restored_timer_strategy_refused_before_durable_claim() {
+    for active_timer in [false, true] {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let reg = registry();
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let mut active = Probe::new(999);
+        let mut candidate = Probe::new(0);
+        let observed = candidate.observed.clone();
+        if active_timer {
+            active.timer_capacity = Some(4);
+        } else {
+            candidate.timer_capacity = Some(4);
+        }
+        let result = run_startup(
+            config,
+            &reg,
+            StrategyStartup::Restore {
+                active,
+                candidate,
+                selection: Box::new(selection.clone()),
+            },
+            manager,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ApexesError::InvalidBacktestConfig { reason }) if reason.contains("timer schedule"))
+        );
+        assert!(observed.lock().unwrap().is_empty());
+        assert_eq!(fixture.claim_count().await, 0);
+        assert!(health.is_engaged());
         let mut store = fixture.store().await;
         assert_eq!(
             store
