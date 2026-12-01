@@ -172,4 +172,179 @@ mod tests {
         config.mode = SessionMode::Paper;
         assert!(validate_mode(&config, &selected).is_err());
     }
+    #[tokio::test]
+    #[ignore = "requires pinned isolated NATS server; scripts/check_jetstream.sh --rust"]
+    async fn real_broker_gateway_to_engine_recovery() {
+        use apexes_core::{ApexesError, Instrument, MarketDataProvider};
+        use apexes_engine::jetstream_inbox::capture as capture_inbox;
+        use apexes_market_data_gateway::jetstream_capture::{
+            CaptureConfig, capture as capture_gateway,
+        };
+        use apexes_message_bus::{
+            durable::{DurablePublisher, PreparedEvent, PublishReceipt},
+            inbox::CommitOutcome,
+            jetstream::JetStreamPublisher,
+            jetstream_consumer::JetStreamConsumer,
+            outbox::ProducerOutbox,
+        };
+        use async_nats::jetstream::{
+            consumer::pull,
+            stream::{Config, DiscardPolicy, StorageType},
+        };
+        use async_trait::async_trait;
+        use futures::{
+            StreamExt,
+            stream::{self, BoxStream},
+        };
+        use std::{
+            net::TcpListener,
+            process::{Child, Command, Stdio},
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        struct Server(Child);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        struct Provider {
+            events: Vec<MarketEvent>,
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl MarketDataProvider for Provider {
+            async fn subscribe(
+                &self,
+                instruments: &[Instrument],
+            ) -> Result<BoxStream<'static, MarketEvent>, ApexesError> {
+                assert_eq!(instruments.len(), 1);
+                assert_eq!(instruments[0].symbol, "BTCUSDT");
+                assert_eq!(instruments[0].asset_class, AssetClass::Spot);
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(stream::iter(self.events.clone()).boxed())
+            }
+        }
+        struct LostReceipt<'a>(&'a JetStreamPublisher);
+        #[async_trait]
+        impl DurablePublisher for LostReceipt<'_> {
+            async fn publish(&self, event: &PreparedEvent) -> Result<PublishReceipt, String> {
+                let receipt = event.publish(self.0).await?;
+                assert!(!receipt.duplicate);
+                Err("injected lost successful broker receipt".into())
+            }
+        }
+        let binary = std::env::var_os("APEXES_TEST_NATS_SERVER")
+            .expect("explicit isolated NATS binary required");
+        let root = tempfile::tempdir().unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let token = format!(
+            "qualification-{}",
+            root.path().file_name().unwrap().to_str().unwrap()
+        );
+        let server_config = root.path().join("nats.conf");
+        std::fs::write(&server_config, format!("host: 127.0.0.1\nport: {port}\nauthorization {{ token: \"{token}\" }}\njetstream {{ store_dir: \"{}\"; max_mem_store: 16MB; max_file_store: 64MB }}\n", root.path().join("store").display())).unwrap();
+        let mut server = Server(
+            Command::new(binary)
+                .arg("-c")
+                .arg(&server_config)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let client = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                assert!(
+                    server.0.try_wait().unwrap().is_none(),
+                    "isolated server exited"
+                );
+                match async_nats::ConnectOptions::with_token(token.clone())
+                    .connection_timeout(Duration::from_millis(300))
+                    .max_reconnects(1)
+                    .ignore_discovered_servers()
+                    .connect(format!("nats://127.0.0.1:{port}"))
+                    .await
+                {
+                    Ok(client) => break client,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        })
+        .await
+        .expect("isolated broker ready");
+        tokio::time::timeout(Duration::from_secs(35), async {
+            let inbox_dir = root.path().join("inbox");
+            let outbox_dir = root.path().join("outbox");
+            std::fs::create_dir(&inbox_dir).unwrap();
+            std::fs::create_dir(&outbox_dir).unwrap();
+            let selected = selection(&inbox_dir);
+            let scope = selected.scope().unwrap();
+            let mut capture_config = CaptureConfig { network: selected.network, symbol: selected.symbol.clone(), stream: selected.stream.clone(), producer: selected.producer.clone(), outbox_dir: outbox_dir.clone(), max_events: 1, idle_seconds: 2, publish_timeout_seconds: 3 };
+            let mut stream = async_nats::jetstream::new(client.clone()).create_stream(Config {
+                name: selected.stream.clone(), subjects: vec![scope.subject()], storage: StorageType::File, discard: DiscardPolicy::New, max_messages: 16, max_bytes: 1024 * 1024, max_message_size: 256 * 1024, max_age: Duration::from_secs(3600), duplicate_window: Duration::from_secs(120), num_replicas: 1, ..Default::default()
+            }).await.unwrap();
+            let mut broker_consumer = stream.create_consumer(pull::Config { durable_name: Some(selected.durable.clone()), filter_subject: scope.subject(), ack_wait: Duration::from_secs(1), max_ack_pending: 1, max_deliver: -1, ..Default::default() }).await.unwrap();
+            let publisher = JetStreamPublisher::new(client.clone(), Duration::from_secs(3)).unwrap();
+            let later = trade(1, 2, "later");
+            let first = trade(1, 1, "first");
+            let tied = trade(1, 1, "tied");
+            let outside = trade(2, 0, "outside");
+            let tick = MarketEvent::Tick(apexes_core::Tick { symbol: "BTCUSDT".into(), venue: Venue::Binance, bid_price: dec!(120), bid_size: dec!(1), ask_price: dec!(121), ask_size: dec!(1), timestamp: Utc.with_ymd_and_hms(2026, 12, 1, 1, 0, 0).unwrap() });
+            let expected = [later.clone(), tick.clone(), first.clone(), tied.clone(), outside.clone()];
+            let initial = Provider { events: vec![later.clone()], calls: AtomicUsize::new(0) };
+            let mut outbox = ProducerOutbox::create(&outbox_dir, scope.clone()).unwrap();
+            assert!(capture_gateway(&capture_config, &initial, &mut outbox, &LostReceipt(&publisher), false).await.is_err());
+            assert_eq!(initial.calls.load(Ordering::SeqCst), 1);
+            assert!(outbox.pending_attempted().unwrap());
+            assert_eq!(stream.info().await.unwrap().state.messages, 1);
+            drop(outbox);
+            let mut outbox = ProducerOutbox::open(&outbox_dir, scope.clone()).unwrap();
+            capture_config.max_events = 4;
+            let remaining = Provider { events: vec![tick, first.clone(), tied.clone(), outside], calls: AtomicUsize::new(0) };
+            assert!(capture_gateway(&capture_config, &remaining, &mut outbox, &publisher, false).await.is_err());
+            assert_eq!(remaining.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(capture_gateway(&capture_config, &remaining, &mut outbox, &publisher, true).await.unwrap(), 4);
+            assert_eq!(remaining.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(outbox.high_water().unwrap(), 5);
+            assert!(outbox.pending().unwrap().is_none());
+            assert_eq!(stream.info().await.unwrap().state.messages, 5);
+            for (i, event) in expected.iter().enumerate() {
+                let sequence = i as u64 + 1;
+                let raw = stream.get_raw_message(sequence).await.unwrap();
+                let prepared = scope.prepare(sequence, event.clone()).unwrap();
+                assert_eq!(raw.payload.as_ref(), prepared.payload());
+                assert_eq!(raw.headers.get("Nats-Msg-Id").unwrap().as_str(), prepared.message_id());
+            }
+            let mut inbox = ConsumerInbox::create(&inbox_dir, scope.clone(), selected.durable.clone()).unwrap();
+            let mut consumer = JetStreamConsumer::bind(client.clone(), scope.clone(), selected.durable.clone(), Duration::from_secs(3)).await.unwrap();
+            let delivery = consumer.next().await.unwrap().unwrap();
+            assert_eq!(delivery.sequence(), 1);
+            assert_eq!(inbox.commit(&delivery).unwrap(), CommitOutcome::Appended);
+            drop(delivery); // crash boundary: no broker ack
+            drop(consumer);
+            drop(inbox);
+            assert_eq!(broker_consumer.info().await.unwrap().num_ack_pending, 1);
+            let mut inbox = selected.open().unwrap();
+            let mut consumer = JetStreamConsumer::bind(client, scope, selected.durable.clone(), Duration::from_secs(3)).await.unwrap();
+            assert_eq!(capture_inbox(&mut inbox, &mut consumer, 5).await.unwrap(), 5);
+            assert_eq!(inbox.high_water().unwrap(), 5);
+            for (i, event) in expected.iter().enumerate() { assert_eq!(inbox.event(i as u64 + 1).unwrap().as_ref(), Some(event)); }
+            let info = broker_consumer.info().await.unwrap();
+            assert_eq!(info.num_ack_pending, 0);
+            assert_eq!(info.ack_floor.stream_sequence, 5);
+            assert_eq!(stream.info().await.unwrap().state.messages, 5);
+            drop(inbox);
+            let path = root.path().join("selection.json");
+            std::fs::write(&path, serde_json::to_vec(&serde_json::json!({"network":"testnet","symbol":"BTCUSDT","stream":selected.stream,"producer":selected.producer,"durable":selected.durable,"inbox_dir":inbox_dir,"prefix_count":5})).unwrap()).unwrap();
+            let source = prepare(&config(), Some(&path)).unwrap().unwrap();
+            assert_eq!(source.events().await.unwrap(), vec![first, tied, later]);
+        }).await.expect("bounded gateway-to-engine qualification");
+    }
 }
