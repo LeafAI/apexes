@@ -40,6 +40,8 @@ Independent DEX backtest CLI increment (issue #230): [explicit archive selection
 
 Independent DEX trade-reader increment (issue #230): [source-bound historical trade projection](superpowers/specs/2026-12-01-apexes-dex-trade-reader-design.md) provides exact UTC date/range reads and an opt-in backtest data source. Rejects incomplete coverage, preserves exact Decimal values, and does not change the legacy Binance reader. Live Rust RPC qualification remains open.
 
+Independent DEX hosted qualification increment (issue #230): the separate public RPC qualification workflow runs the production Rust retry/restart test with an explicit endpoint and retains commit-bound logs, while normal CI runs deterministic proxy tests. A successful live run is required before recording qualification.
+
 Independent DEX public RPC qualification increment (issue #230): [opt-in real endpoint retry/restart probe](superpowers/specs/2026-12-01-apexes-dex-public-reconnect-design.md) introduces a bounded forwarding fault injector and production Rust journal recovery test, with fresh endpoint prerequisite evidence. Full Rust execution remains outstanding; legacy reader wiring is still open.
 
 Independent DEX live gateway increment (issue #230): [bounded finalized archive following](superpowers/specs/2026-12-01-apexes-dex-live-route-design.md) adds a shared authenticated WebSocket route with explicit ordinal resume and fail-closed append validation. Direct RPC reconnect qualification and legacy reader wiring remain open.

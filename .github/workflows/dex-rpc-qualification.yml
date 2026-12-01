@@ -1,0 +1,58 @@
+name: DEX public RPC qualification
+
+# Explicit manual runs, plus PRs that change this qualification harness.
+# Ordinary workspace CI remains independent of the external service.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/dex-rpc-qualification.yml'
+      - 'scripts/qualify_dex_rpc_reconnect.py'
+      - 'scripts/test_qualify_dex_rpc_reconnect.py'
+      - 'crates/apexes-market-data-chain/tests/public_dex_reconnect.rs'
+      - 'crates/apexes-market-data-chain/tests/fixtures/uniswap-v2-finalized-swap.json'
+
+permissions:
+  contents: read
+
+jobs:
+  live-dex-rpc:
+    # No execution of fork code in this live qualification job.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      APEXES_DEX_RPC_URL: https://ethereum-rpc.publicnode.com
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTFLAGS: '-D warnings'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check deterministic qualification harness
+        run: python3 -m unittest discover -s scripts -p test_qualify_dex_rpc_reconnect.py -v
+      - name: Qualify live Rust poller retry and journal recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p qualification-evidence
+          {
+            printf 'commit=%s\n' "$(git rev-parse HEAD)"
+            printf 'utc_started=%s\n' "$(date -u +%FT%TZ)"
+            printf 'endpoint=%s\n' "$APEXES_DEX_RPC_URL"
+            rustc --version
+            python3 scripts/qualify_dex_rpc_reconnect.py
+            printf 'utc_completed=%s\n' "$(date -u +%FT%TZ)"
+          } 2>&1 | tee qualification-evidence/live-dex-rpc.log
+      - name: Retain qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dex-rpc-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: qualification-evidence/live-dex-rpc.log
+          if-no-files-found: warn
+          retention-days: 30
