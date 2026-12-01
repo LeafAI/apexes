@@ -4749,6 +4749,63 @@ async fn committed_timer_continued_runtime_retention_and_history() {
         trade.timestamp = Utc::now();
         MarketEvent::Trade(trade)
     };
+    {
+        // Configuration refusal must precede even the original replay.
+        let mut unsupported = make_config();
+        unsupported.funding_rate_bps = Some(dec!(1));
+        let (_stop, receiver) = oneshot::channel();
+        let candidate = probe(None);
+        let trace = candidate.trace.clone();
+        let result = Box::pin(capture_committed_timer_diagnostic(
+            &mut store,
+            &fixture.url,
+            &retained,
+            candidate,
+            |_, _, _| panic!("unsupported config must precede replay"),
+            unsupported,
+            futures::stream::empty(),
+            receiver,
+        ))
+        .await;
+        assert!(result.is_err());
+        assert!(trace.lock().unwrap().is_empty());
+
+        // No silently discarded observations in the exact detached input.
+        for foreign in [false, true] {
+            let MarketEvent::Trade(mut trade) = fresh_trade() else {
+                unreachable!()
+            };
+            if foreign {
+                trade.symbol = "ETHUSDT".into();
+            } else {
+                trade.timestamp = output.capture.closing.cursor.observed_at;
+            }
+            let (_stop, receiver) = oneshot::channel();
+            let candidate = probe(None);
+            let trace = candidate.trace.clone();
+            let result = Box::pin(capture_committed_timer_diagnostic(
+                &mut store,
+                &fixture.url,
+                &retained,
+                candidate,
+                |s, _, _| {
+                    s.replay_market();
+                    Ok(())
+                },
+                make_config(),
+                futures::stream::iter([MarketEvent::Trade(trade)]),
+                receiver,
+            ))
+            .await;
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("stale or foreign continuation observation")
+            );
+            assert_eq!(trace.lock().unwrap().len(), 2);
+        }
+    }
     let events = futures::stream::iter([fresh_trade()]).chain(futures::stream::pending());
     let first = tokio::time::timeout(
         Duration::from_secs(8),

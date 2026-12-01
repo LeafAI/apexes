@@ -127,6 +127,7 @@ pub mod timer_wake;
 
 mod timer_dispatch;
 
+mod bounded_evidence_json;
 pub mod continued_timer_capture;
 pub mod supplemental_timer_evidence;
 pub mod timer_continuation;

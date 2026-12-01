@@ -158,11 +158,16 @@ impl ContinuedTimerCapture {
         opening: &ContinuedTimerOpening<'_>,
     ) -> Result<Vec<u8>, ApexesError> {
         self.verify(opening)?;
-        let bytes = serde_json::to_vec(self).map_err(refused)?;
-        if bytes.len() > Self::MAX_DURABLE_BYTES {
-            return Err(refused("continuation capacity exceeded"));
-        }
-        Ok(bytes)
+        crate::bounded_evidence_json::encode(self, Self::MAX_DURABLE_BYTES).map_err(|error| {
+            match error {
+                crate::bounded_evidence_json::EncodeError::Capacity => {
+                    refused("continuation capacity exceeded")
+                }
+                crate::bounded_evidence_json::EncodeError::Encoding => {
+                    refused("continuation encoding failed")
+                }
+            }
+        })
     }
 
     pub fn decode_verified(
@@ -198,6 +203,36 @@ impl ContinuedTimerCapture {
     }
 }
 
+/// Validate the execution-disabled configuration before replaying any
+/// strategy callbacks. Does not establish the original ledger or state.
+pub fn validate_continued_timer_config(
+    config: &UnifiedLoopConfig,
+    scope: &[(Venue, String)],
+) -> Result<(), ApexesError> {
+    if config.control.is_some()
+        || config.risk_checker.is_some()
+        || config.market_condition_config.is_some()
+        || !config.initial_positions.is_empty()
+        || config.funding_rate_bps.is_some()
+        || !config.margin_tiers.is_empty()
+        || config.instruments.len() != scope.len()
+        || config
+            .instruments
+            .iter()
+            .map(|i| (&i.venue, &i.symbol))
+            .collect::<HashSet<_>>()
+            .len()
+            != scope.len()
+        || config.instruments.iter().any(|i| {
+            i.asset_class != apexes_core::AssetClass::Spot
+                || !scope.contains(&(i.venue, i.symbol.clone()))
+        })
+    {
+        return Err(refused("unsupported diagnostic policy or scope"));
+    }
+    Ok(())
+}
+
 /// Caller must independently qualify the opening state and exact pending
 /// receipt. The runtime cannot access an exchange or real OMS/EMS; any
 /// generated execution intent aborts. Market input must be newer than the
@@ -209,37 +244,33 @@ pub async fn capture_continued_timer_diagnostic(
     opening: ContinuedTimerOpening<'_>,
     stop_signal: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<ContinuedTimerCapture, ApexesError> {
-    if config.control.is_some()
-        || config.risk_checker.is_some()
-        || config.market_condition_config.is_some()
-        || !config.initial_positions.is_empty()
-        || config.funding_rate_bps.is_some()
-        || !config.margin_tiers.is_empty()
-        || config.instruments.len() != opening.scope.len()
-        || config
-            .instruments
-            .iter()
-            .map(|i| (&i.venue, &i.symbol))
-            .collect::<HashSet<_>>()
-            .len()
-            != opening.scope.len()
-        || config.instruments.iter().any(|i| {
-            i.asset_class != apexes_core::AssetClass::Spot
-                || !opening.scope.contains(&(i.venue, i.symbol.clone()))
-        })
-    {
-        return Err(refused("unsupported diagnostic policy or scope"));
+    validate_continued_timer_config(&config, opening.scope)?;
+    if !opening.previous.rows.is_empty() {
+        return Err(refused("execution-bearing opening is unsupported"));
     }
     opening
         .previous
         .verify(opening.expected, opening.scope)
         .map_err(refused)?;
     let through = opening.checkpoint.cursor.observed_at;
-    let market_events = futures::StreamExt::filter(market_events, move |event| {
-        futures::future::ready(crate::market_data_source::observation_timestamp(event) > through)
+    // Unlike the normal live subscription, this diagnostic requires the
+    // caller to supply an exact continuation stream. Silently filtering
+    // stale or foreign observations would conceal a broken boundary.
+    let invalid = std::sync::atomic::AtomicBool::new(false);
+    let invalid_input = &invalid;
+    let scope = opening.scope;
+    let market_events = futures::StreamExt::take_while(market_events, move |event| {
+        let valid = crate::market_data_source::observation_timestamp(event) > through
+            && scope
+                .iter()
+                .any(|(venue, symbol)| *venue == event.venue() && symbol == event.symbol());
+        if !valid {
+            invalid_input.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        futures::future::ready(valid)
     });
     let mut output = None;
-    Box::pin(crate::unified_loop::run_continued_timer_loop(
+    let result = Box::pin(crate::unified_loop::run_continued_timer_loop(
         config,
         market_events,
         BacktestClock::live_observations(LiveObservationPolicy::ConsumerUtc),
@@ -248,7 +279,11 @@ pub async fn capture_continued_timer_diagnostic(
         &opening,
         &mut output,
     ))
-    .await?;
+    .await;
+    if invalid.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(refused("stale or foreign continuation observation"));
+    }
+    result?;
     output.ok_or_else(|| refused("missing acknowledged explicit stop"))
 }
 
