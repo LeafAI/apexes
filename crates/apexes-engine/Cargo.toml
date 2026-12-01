@@ -10,6 +10,7 @@ name = "apexes-engine"
 path = "src/main.rs"
 
 [dependencies]
+async-nats = { version = "=0.53.0", default-features = false, features = ["jetstream", "ring", "nuid", "server_2_10"] }
 apexes-backtest = { path = "../apexes-backtest" }
 apexes-core = { path = "../apexes-core" }
 apexes-gateway-binance = { path = "../apexes-gateway-binance" }
@@ -42,6 +43,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+tempfile = "3"
 sqlx = { workspace = true }
 apexes-market-data = { path = "../apexes-market-data" }
 apexes-market-data-gateway = { path = "../apexes-market-data-gateway" }
