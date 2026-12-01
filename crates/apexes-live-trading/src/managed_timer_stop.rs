@@ -11,7 +11,10 @@ use apexes_oms::{CoherentCheckpointReceipt, ExchangeUpdate, OrderManager};
 use apexes_strategy::Strategy;
 use chrono::{DateTime, Utc};
 use futures::Stream;
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::sync::oneshot;
 
 /// Returned only after the actual selected atomic write acknowledges.
@@ -19,11 +22,12 @@ pub struct ManagedTimerStopResult {
     pub capture: ManagedTimerStopCapture,
     pub receipt: CoherentCheckpointReceipt,
     pub attachment: Vec<u8>,
+    pub proposal_sha256: String,
 }
 
 pub(crate) trait TimerStopHandler: Send {
     fn selection(&self) -> &crate::RecoverySelection;
-    fn verify_candidate(&self) -> Result<(), ApexesError>;
+    fn verify_candidate(&self, active_capacity: Option<usize>) -> Result<(), ApexesError>;
     fn publish<'a>(
         &'a mut self,
         manager: &'a mut OrderManager,
@@ -35,6 +39,7 @@ struct Handler<S, F, H> {
     selection: crate::RecoverySelection,
     candidate: Option<S>,
     market_path: Option<F>,
+    proposal_path: PathBuf,
     retain: Option<H>,
     output: Option<ManagedTimerStopResult>,
 }
@@ -49,24 +54,21 @@ impl<S, F, H> TimerStopHandler for Handler<S, F, H>
 where
     S: Strategy + Send,
     F: FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> Result<(), ApexesError> + Send,
-    H: FnOnce(
-            &TimerAttachmentSelection<'_>,
-            &[u8],
-            &CoherentCheckpointReceipt,
-        ) -> Result<(), ApexesError>
-        + Send,
+    H: FnOnce(&str, &CoherentCheckpointReceipt) -> Result<(), ApexesError> + Send,
 {
     fn selection(&self) -> &crate::RecoverySelection {
         &self.selection
     }
 
-    fn verify_candidate(&self) -> Result<(), ApexesError> {
+    fn verify_candidate(&self, active_capacity: Option<usize>) -> Result<(), ApexesError> {
         let candidate = self
             .candidate
             .as_ref()
             .ok_or_else(|| refused("missing isolated replay candidate"))?;
         let receipt = self.selection.receipt();
-        if candidate.timer_capacity().is_none()
+        if !active_capacity
+            .is_some_and(|n| (1..=apexes_strategy::timer::MAX_EVIDENCE_TIMERS).contains(&n))
+            || candidate.timer_capacity() != active_capacity
             || self
                 .selection
                 .source_sha256()
@@ -120,7 +122,15 @@ where
                 .retain
                 .take()
                 .ok_or_else(|| refused("missing independent retention handler"))?;
-            retain(&selected, &attachment, &proposed)?;
+            let proposal_sha256 =
+                crate::timer_attachment_retention::retain_proposed_timer_attachment(
+                    &self.proposal_path,
+                    &selected,
+                    &attachment,
+                    &proposed,
+                )
+                .map_err(refused)?;
+            retain(&proposal_sha256, &proposed)?;
             let candidate = self
                 .candidate
                 .take()
@@ -144,6 +154,7 @@ where
                 capture,
                 receipt,
                 attachment,
+                proposal_sha256,
             });
             Ok(())
         })
@@ -153,9 +164,10 @@ where
 /// Fresh initialization only, from an independently retained seed matching
 /// both already-constructed strategies. The existing DB claim must be
 /// unused, with no execution history or committed coherent boundary.
-/// The caller provides isolated deterministic market-path replay and must
-/// durably retain the selected receipts and exact attachment in `retain`
-/// before permitting publication. No recovery authority is returned.
+/// The caller provides isolated deterministic market-path replay. The
+/// runtime exclusively creates and syncs `proposal_path` before attempting
+/// publication; the caller independently retains the file digest and
+/// proposed receipt through `retain`. No recovery authority is returned.
 /// A dropped/failed session latches the managed gate.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_live_trading_with_fresh_timer_checkpoint_on_stop<S, F, H>(
@@ -168,39 +180,36 @@ pub async fn run_live_trading_with_fresh_timer_checkpoint_on_stop<S, F, H>(
     exchange_updates: impl Stream<Item = ExchangeUpdate> + Unpin + Send,
     stop_signal: oneshot::Receiver<()>,
     market_path: F,
+    proposal_path: &Path,
     retain: H,
 ) -> Result<(crate::LiveTradingReport, ManagedTimerStopResult), ApexesError>
 where
     S: Strategy + Send,
     F: FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> Result<(), ApexesError> + Send,
-    H: FnOnce(
-            &TimerAttachmentSelection<'_>,
-            &[u8],
-            &CoherentCheckpointReceipt,
-        ) -> Result<(), ApexesError>
-        + Send,
+    H: FnOnce(&str, &CoherentCheckpointReceipt) -> Result<(), ApexesError> + Send,
 {
     struct Guard {
-        gate: Option<Arc<apexes_oms::KillSwitch>>,
+        gates: [Option<Arc<apexes_oms::KillSwitch>>; 2],
         acknowledged: bool,
     }
     impl Drop for Guard {
         fn drop(&mut self) {
-            if !self.acknowledged
-                && let Some(gate) = &self.gate
-            {
-                gate.fault("fresh timer session failed or cancelled");
+            if !self.acknowledged {
+                for gate in self.gates.iter().flatten() {
+                    gate.fault("fresh timer session failed or cancelled");
+                }
             }
         }
     }
     let mut guard = Guard {
-        gate: config.kill_switch.clone(),
+        gates: [config.kill_switch.clone(), order_manager.submission_gate()],
         acknowledged: false,
     };
     let mut handler = Handler {
         selection,
         candidate: Some(candidate),
         market_path: Some(market_path),
+        proposal_path: proposal_path.to_path_buf(),
         retain: Some(retain),
         output: None,
     };

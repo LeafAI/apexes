@@ -690,7 +690,7 @@ async fn run_live_trading_inner<S: Strategy>(
                     reason: "fresh timer startup cannot restore a strategy".into(),
                 });
             };
-            handler.verify_candidate()?;
+            handler.verify_candidate(active.timer_capacity())?;
             if registry
                 .try_one::<apexes_backtest::clock::LiveObservationPolicy>()
                 .map_err(|error| ApexesError::InvalidBacktestConfig {
