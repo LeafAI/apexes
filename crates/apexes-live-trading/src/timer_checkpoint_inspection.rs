@@ -193,6 +193,27 @@ pub(crate) fn qualify_snapshot<S: Strategy>(
     boundary: &CoherentCheckpointReceipt,
     selected: &TimerReplaySelection<'_>,
     snapshot: &CoherentRecoverySnapshot,
+    candidate: S,
+    market: impl FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> std::result::Result<(), ApexesError>,
+) -> Result<()> {
+    let observations = verify_market_prefix(predecessor, boundary, selected, snapshot)?;
+    qualify_candidate_state(
+        predecessor,
+        &boundary.checkpoint,
+        selected,
+        snapshot,
+        &observations,
+        candidate,
+        market,
+    )
+}
+
+pub(crate) fn qualify_candidate_state<S: Strategy>(
+    predecessor: &CheckpointReceipt,
+    closing: &CheckpointReceipt,
+    selected: &TimerReplaySelection<'_>,
+    snapshot: &CoherentRecoverySnapshot,
+    observations: &CapturedObservations,
     mut candidate: S,
     market: impl FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> std::result::Result<(), ApexesError>,
 ) -> Result<()> {
@@ -201,16 +222,16 @@ pub(crate) fn qualify_snapshot<S: Strategy>(
     selected
         .evidence
         .verify(selected.expected, selected.scope)?;
-    let actual = verify_checkpoint(
-        &snapshot.envelope,
-        &boundary.checkpoint.identity,
-        boundary.checkpoint.cursor,
-    )?;
-    if actual != boundary.checkpoint || predecessor.identity != boundary.checkpoint.identity {
+    let actual = verify_checkpoint(&snapshot.envelope, &closing.identity, closing.cursor)?;
+    if &actual != closing
+        || predecessor.identity != closing.identity
+        || observations.receipt.predecessor != predecessor.cursor
+        || observations.receipt.through != closing.cursor
+    {
         return Err(TimerCheckpointInspectionError::State);
     }
-    let observations = verify_market_prefix(predecessor, boundary, selected, snapshot)?;
-    verify_execution_prefix(selected, snapshot, &observations)?;
+    verify_market_projection(predecessor, selected, observations)?;
+    verify_execution_prefix(selected, snapshot, observations)?;
     let opening = capture(&candidate, predecessor.identity.clone(), predecessor.cursor)?;
     if digest(&opening) != predecessor.envelope_sha256 {
         return Err(TimerCheckpointInspectionError::State);
@@ -223,11 +244,7 @@ pub(crate) fn qualify_snapshot<S: Strategy>(
         &mut candidate,
         market,
     )?;
-    let closing = capture(
-        &candidate,
-        boundary.checkpoint.identity.clone(),
-        boundary.checkpoint.cursor,
-    )?;
+    let closing = capture(&candidate, closing.identity.clone(), closing.cursor)?;
     if closing != snapshot.envelope {
         return Err(TimerCheckpointInspectionError::State);
     }
