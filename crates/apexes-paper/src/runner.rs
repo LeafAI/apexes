@@ -118,6 +118,54 @@ pub async fn run_paper_trading_from_events(
     .await
 }
 
+/// Pull a fallible observation stream directly into the simulated loop.
+/// A source failure is terminal and is never reported as successful EOF.
+/// This does not checkpoint strategy, account, or order effects.
+pub async fn run_paper_trading_from_stream(
+    config: PaperTradingConfig,
+    registry: &Registry,
+    stream: impl futures::Stream<Item = Result<MarketEvent, ApexesError>>,
+    strategy: impl Strategy,
+    stop_signal: oneshot::Receiver<()>,
+) -> Result<BacktestReport, ApexesError> {
+    let instruments = config.instruments.clone();
+    let mut failure = None;
+    let events = stream
+        .scan((), |_, result| {
+            let result = result.and_then(|event| {
+                if instruments.iter().any(|instrument| {
+                    instrument.symbol == event.symbol() && instrument.venue == event.venue()
+                }) {
+                    Ok(event)
+                } else {
+                    Err(ApexesError::InvalidBacktestConfig {
+                        reason: "paper source instrument mismatch".into(),
+                    })
+                }
+            });
+            futures::future::ready(match result {
+                Ok(event) => Some(event),
+                Err(error) => {
+                    failure = Some(error);
+                    None
+                }
+            })
+        })
+        .fuse();
+    let report = run_paper_source(
+        config,
+        registry,
+        async { Ok(Box::pin(events)) },
+        strategy,
+        stop_signal,
+    )
+    .await;
+    match failure {
+        Some(error) => Err(error),
+        None => report,
+    }
+}
+
 async fn run_paper_source<S: futures::Stream<Item = MarketEvent> + Unpin>(
     mut config: PaperTradingConfig,
     registry: &Registry,
@@ -368,6 +416,39 @@ mod tests {
             market_condition_config: None,
             control: None,
         }
+    }
+
+    #[tokio::test]
+    async fn fallible_source_does_not_turn_failure_into_successful_eof() {
+        let mut events = sample_events().into_iter().map(Ok).collect::<Vec<_>>();
+        let failure = ApexesError::ConnectionFailed {
+            reason: "injected source failure".into(),
+            source_detail: None,
+        };
+        events.push(Err(failure.clone()));
+        let (_tx, rx) = oneshot::channel();
+        let result = run_paper_trading_from_stream(
+            base_config(),
+            &Registry::new(),
+            futures::stream::iter(events),
+            BuyOnceStrategy { bought: false },
+            rx,
+        )
+        .await;
+        assert_eq!(result.err(), Some(failure));
+        let (tx, rx) = oneshot::channel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            run_paper_trading_from_stream(
+                base_config(),
+                &Registry::new(),
+                futures::stream::pending(),
+                BuyOnceStrategy { bought: false },
+                rx,
+            ),
+        );
+        drop(tx);
+        assert!(result.await.unwrap().is_ok());
     }
 
     #[tokio::test]
