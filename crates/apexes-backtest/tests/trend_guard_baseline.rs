@@ -8,8 +8,8 @@ use apexes_backtest::{
 };
 use apexes_core::registry::Registry;
 use apexes_core::{
-    AssetClass, DepthUpdate, Instrument, MarketEvent, MarketType, PriceLevel, Side, TradeEvent,
-    Venue,
+    AssetClass, Bar, BarInterval, DepthUpdate, Instrument, MarketEvent, MarketType, PriceLevel,
+    Side, TradeEvent, Venue,
 };
 use apexes_strategy::drift_dsl::DriftScriptStrategy;
 use chrono::{Duration, NaiveDate, TimeZone, Utc};
@@ -78,6 +78,15 @@ fn replay_with_script(
     registry: &Registry,
     script: &Path,
 ) -> BacktestReport {
+    replay_events(fixture(prices), taker_bps, registry, script)
+}
+
+fn replay_events(
+    events: Vec<MarketEvent>,
+    taker_bps: Decimal,
+    registry: &Registry,
+    script: &Path,
+) -> BacktestReport {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
     let strategy = DriftScriptStrategy::from_file(script).unwrap();
@@ -118,7 +127,7 @@ fn replay_with_script(
     futures::executor::block_on(run_backtest(
         config,
         registry,
-        InMemoryMarketDataSource::new(fixture(prices)),
+        InMemoryMarketDataSource::new(events),
         strategy,
     ))
     .unwrap()
@@ -568,4 +577,83 @@ fn research_receipt_replays_retained_strategy_dataset_and_costs() {
     transferred.verify(&result, execute).unwrap();
     assert_eq!(transferred.run(&experiment, execute).unwrap(), result);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+fn v2_comparison_fixture() -> Vec<MarketEvent> {
+    let mut closes = vec![dec!(100); 8];
+    closes.extend((1..=12).map(|i| dec!(100) + Decimal::from(i) * dec!(0.5)));
+    closes.extend([dec!(98); 8]);
+    let prices: Vec<_> = closes
+        .iter()
+        .flat_map(|price| std::iter::repeat_n(*price, 30))
+        .collect();
+    let mut events = fixture(&prices);
+    let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    for (i, price) in closes.into_iter().enumerate() {
+        let open_time = start + Duration::minutes(i as i64);
+        events.push(MarketEvent::Bar(Bar {
+            symbol: SYMBOL.into(),
+            venue: Venue::Binance,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: dec!(30),
+            interval: BarInterval::OneMinute,
+            open_time,
+            close_time: open_time + Duration::minutes(1),
+        }));
+    }
+    events
+}
+
+fn v2_path() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../research/strategies/trend_guard_v2.drift")
+}
+
+fn comparison_registry() -> Registry {
+    let registry = Registry::new();
+    registry
+        .register::<_, ()>((), apexes_backtest::EventLatencyPolicy { delay_ms: 500 })
+        .unwrap();
+    registry
+}
+
+#[test]
+fn trend_guard_v2_comparison_uses_same_events_and_costs_as_v1() {
+    let events = v2_comparison_fixture();
+    let v1_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/strategy.trend_guard.drift");
+    let registry = comparison_registry();
+    let v1 = replay_events(events.clone(), dec!(10), &registry, &v1_path);
+    let v2 = replay_events(events.clone(), dec!(10), &registry, &v2_path());
+    assert!(
+        !v1.trades.is_empty(),
+        "V1 must execute on the comparison fixture"
+    );
+    assert!(
+        !v2.trades.is_empty(),
+        "V2 must execute on the comparison fixture"
+    );
+    assert_eq!(v2.trades[0].side, Side::Buy);
+    assert!(v2.trades.iter().any(|fill| fill.side == Side::Sell));
+    assert!(v2.trades.iter().all(|fill| fill.fee > Decimal::ZERO));
+    // Same fixture and frozen costs; compare the actual simulator outputs,
+    // without asserting that either strategy is economically superior.
+    assert_eq!(v1.simulated_fees, v2.simulated_fees);
+    assert_eq!(
+        v1.event_latency.as_ref().unwrap().policy,
+        v2.event_latency.as_ref().unwrap().policy
+    );
+    let repeat = replay_events(events, dec!(10), &registry, &v2_path());
+    assert_eq!(economic_report(&v2), economic_report(&repeat));
+}
+
+#[test]
+fn trend_guard_v2_refuses_expensive_or_noncausal_entries() {
+    let events = v2_comparison_fixture();
+    let expensive = replay_events(events.clone(), dec!(100), &comparison_registry(), &v2_path());
+    assert!(expensive.trades.is_empty(), "fees exceed target hurdle");
+    let legacy = replay_events(events, dec!(10), &Registry::new(), &v2_path());
+    assert!(legacy.trades.is_empty(), "open-time bars cannot authorize V2");
 }
