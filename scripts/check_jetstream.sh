@@ -19,6 +19,7 @@ printf '%s  %s\n' fc7d01f68957462220d6bdce310cad1707eeb5fbd369903d84217b18ea341c
 python3 -m zipfile -e "$tmp/client.whl" "$tmp/site"
 PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream.py --nats-server "$tmp/nats-server"
 PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream_replicas.py --nats-server "$tmp/nats-server"
+PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream_scopes.py --nats-server "$tmp/nats-server"
 if [[ "${1:-}" == --rust ]]; then
     APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-message-bus --locked --test jetstream_publisher -- --ignored --test-threads=1
     APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-engine --locked --bin apexes-engine inbox_backtest::tests::real_broker_gateway_to_engine_recovery -- --ignored --exact --test-threads=1
