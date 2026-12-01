@@ -57,6 +57,7 @@ use clap::Parser;
 use tokio::net::TcpListener;
 
 mod combined_market_data;
+mod dex_backtest;
 
 use combined_market_data::CombinedMarketDataSource;
 
@@ -69,6 +70,9 @@ struct Cli {
     /// Path to a JSON-serialized `LaunchConfig` file.
     #[arg(long)]
     launch_config: PathBuf,
+    /// Explicit local DEX finalized archive selection (backtest only).
+    #[arg(long, conflicts_with = "strategy_recovery_receipt")]
+    dex_backtest_config: Option<PathBuf>,
     /// Explicit local receipt for a qualified, pre-execution scoped Drift
     /// checkpoint. This is a one-time recovery, not automatic restart.
     #[arg(long)]
@@ -435,7 +439,12 @@ fn main() {
             }
         };
 
-    let exit_code = futures::executor::block_on(run(launch_config, strategy, stop_timing));
+    let exit_code = futures::executor::block_on(run(
+        launch_config,
+        strategy,
+        stop_timing,
+        cli.dex_backtest_config,
+    ));
     std::process::exit(exit_code);
 }
 
@@ -515,8 +524,9 @@ async fn run(
     launch_config: LaunchConfig,
     strategy: StrategyStartup<Box<dyn Strategy>>,
     stop_timing: Option<stop_timing::StopTimingOutput>,
+    dex_backtest_config: Option<PathBuf>,
 ) -> i32 {
-    match run_inner(launch_config, strategy, stop_timing).await {
+    match run_inner(launch_config, strategy, stop_timing, dex_backtest_config).await {
         Ok(()) => 0,
         Err(error @ EngineError::StopTimingRetention { .. }) => {
             eprintln!("apexes-engine: {error}");
@@ -548,7 +558,11 @@ async fn run_inner(
     launch_config: LaunchConfig,
     strategy: StrategyStartup<Box<dyn Strategy>>,
     stop_timing: Option<stop_timing::StopTimingOutput>,
+    dex_backtest_config: Option<PathBuf>,
 ) -> Result<(), EngineError> {
+    let dex_history = dex_backtest::prepare(&launch_config, dex_backtest_config.as_deref())
+        .await
+        .map_err(|reason| EngineError::Run(ApexesError::InvalidBacktestConfig { reason }))?;
     let registry = Registry::new();
     if let Some(policy) = launch_config.simulated_execution.clone() {
         registry.register::<apexes_backtest::SimulatedExecution, ()>((), policy)?;
@@ -651,6 +665,7 @@ async fn run_inner(
                 control_handle,
                 date_range,
                 clickhouse_url,
+                dex_history,
             )
             .await
         }
@@ -794,7 +809,27 @@ async fn run_backtest_mode(
     control_handle: apexes_backtest::ControlHandle,
     date_range: std::ops::Range<chrono::NaiveDate>,
     clickhouse_url: String,
+    dex_history: Option<apexes_backtest::InMemoryMarketDataSource>,
 ) -> Result<(), EngineError> {
+    let config = BacktestConfig {
+        instruments: launch_config.instruments.clone(),
+        date_range: date_range.clone(),
+        initial_balances: launch_config.initial_balances.clone(),
+        cost_model: launch_config.cost_model(),
+        speed: ReplaySpeed::AsFastAsPossible,
+        queue_position_factor: rust_decimal::Decimal::ZERO,
+        risk_free_return: launch_config.risk_free_return,
+        margin_tiers: launch_config.margin_tiers.clone(),
+        market_condition_config: launch_config.market_condition_config.clone(),
+        control: Some(control_handle),
+    };
+
+    if let Some(history) = dex_history {
+        run_backtest(config, registry, history, strategy)
+            .await
+            .map_err(EngineError::Run)?;
+        return Ok(());
+    }
     let mut sources: Vec<StorageMarketDataSource> = Vec::new();
     for instrument in &launch_config.instruments {
         let reader = StorageReader::new(&clickhouse_url).await.map_err(|error| {
@@ -816,19 +851,6 @@ async fn run_backtest_mode(
         CombinedMarketDataSource::new_observation_ordered(sources)
     } else {
         CombinedMarketDataSource::new(sources)
-    };
-
-    let config = BacktestConfig {
-        instruments: launch_config.instruments.clone(),
-        date_range,
-        initial_balances: launch_config.initial_balances.clone(),
-        cost_model: launch_config.cost_model(),
-        speed: ReplaySpeed::AsFastAsPossible,
-        queue_position_factor: rust_decimal::Decimal::ZERO,
-        risk_free_return: launch_config.risk_free_return,
-        margin_tiers: launch_config.margin_tiers.clone(),
-        market_condition_config: launch_config.market_condition_config.clone(),
-        control: Some(control_handle),
     };
 
     run_backtest(config, registry, market_data, strategy)
@@ -1312,7 +1334,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn sample_instrument(symbol: &str, venue: Venue) -> Instrument {
+    pub(super) fn sample_instrument(symbol: &str, venue: Venue) -> Instrument {
         Instrument::new(
             symbol,
             MarketType::Crypto,
@@ -1327,7 +1349,7 @@ mod tests {
         .unwrap()
     }
 
-    fn sample_launch_config(mode: SessionMode) -> LaunchConfig {
+    pub(super) fn sample_launch_config(mode: SessionMode) -> LaunchConfig {
         LaunchConfig {
             session_id: format!("test-session-{}", uuid::Uuid::new_v4()),
             mode,
