@@ -118,12 +118,17 @@ async fn publishes_exact_bytes_and_validates_broker_receipts() {
                 .is_err()
         );
         assert_eq!(stream.info().await.unwrap().state.messages, 0);
-        let first = prepared.publish(&publisher).await.unwrap();
-        assert_eq!(first.stream, "MARKET");
-        assert_eq!(first.stream_sequence, 1);
-        assert!(!first.duplicate);
+        #[cfg(unix)]
+        qualify_outbox(&publisher, scope.clone(), event.clone()).await;
+        #[cfg(not(unix))]
+        {
+            let first = prepared.publish(&publisher).await.unwrap();
+            assert_eq!(first.stream, "MARKET");
+            assert_eq!(first.stream_sequence, 1);
+            assert!(!first.duplicate);
+        }
         let retry = prepared.publish(&publisher).await.unwrap();
-        assert_eq!(retry.stream_sequence, first.stream_sequence);
+        assert_eq!(retry.stream_sequence, 1);
         assert!(retry.duplicate);
         assert!(
             scope
@@ -313,4 +318,48 @@ async fn qualify_consumer(
             .stream_sequence,
         0
     );
+}
+
+#[cfg(unix)]
+async fn qualify_outbox(publisher: &JetStreamPublisher, scope: DurableScope, event: MarketEvent) {
+    use apexes_message_bus::{
+        durable::{DurablePublisher, PreparedEvent, PublishReceipt},
+        outbox::ProducerOutbox,
+    };
+
+    struct LostReceipt<'a>(&'a JetStreamPublisher);
+    #[async_trait::async_trait]
+    impl DurablePublisher for LostReceipt<'_> {
+        async fn publish(&self, event: &PreparedEvent) -> Result<PublishReceipt, String> {
+            let receipt = event.publish(self.0).await?;
+            assert_eq!(receipt.stream, "MARKET");
+            assert_eq!(receipt.stream_sequence, 1);
+            assert!(!receipt.duplicate);
+            Err("injected lost receipt after broker acceptance".into())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let mut outbox = ProducerOutbox::create(root.path(), scope.clone()).unwrap();
+    assert_eq!(outbox.stage(event.clone()).unwrap(), 1);
+    drop(outbox);
+    let mut outbox = ProducerOutbox::open(root.path(), scope.clone()).unwrap();
+    assert_eq!(
+        outbox
+            .publish_pending(&LostReceipt(publisher))
+            .await
+            .unwrap_err(),
+        "injected lost receipt after broker acceptance"
+    );
+    drop(outbox);
+    let mut outbox = ProducerOutbox::open(root.path(), scope.clone()).unwrap();
+    assert!(outbox.pending_attempted().unwrap());
+    assert!(outbox.publish_pending(publisher).await.is_err());
+    let receipt = outbox.retry_pending(publisher).await.unwrap();
+    assert_eq!(receipt.stream_sequence, 1);
+    assert!(receipt.duplicate);
+    drop(outbox);
+    let mut outbox = ProducerOutbox::open(root.path(), scope).unwrap();
+    assert!(outbox.pending().unwrap().is_none());
+    assert_eq!(outbox.stage(event).unwrap(), 2);
 }
