@@ -142,7 +142,7 @@ impl LineageAccountReceipt {
             || b.open_after.finished_at < b.open_after.started_at
             || b.inspected_at < b.open_after.finished_at
             || b.inspected_at
-                .signed_duration_since(b.collection.collected_at())
+                .signed_duration_since(b.collection.started_at())
                 > crate::recovery_evidence_window::MAX_EVIDENCE_AGE
             || self.sha256 != digest(b"apexes-lineage-account-v1:", b).map_err(refused)?
         {
