@@ -423,6 +423,10 @@ impl TimerCapture {
         }
     }
 
+    pub(crate) fn completed_turns(&self) -> usize {
+        self.turns.len()
+    }
+
     pub(crate) fn record(
         &mut self,
         observed_at: DateTime<Utc>,

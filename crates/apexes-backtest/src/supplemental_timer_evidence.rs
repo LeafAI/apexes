@@ -268,6 +268,140 @@ impl CapturedSupplementalTimers {
     }
 }
 
+/// Incremental bounded collection of actual returned callback payloads.
+/// Latch capture errors; never interrupt the existing notification or
+/// acknowledgement sequence in the middle of a batch.
+#[derive(Default)]
+pub(crate) struct SupplementalCapture {
+    after_turn: usize,
+    rows: Vec<SupplementalCallbackRow>,
+    bytes: usize,
+    error: Option<TimerReplayError>,
+}
+
+impl SupplementalCapture {
+    pub(crate) fn begin(&mut self, after_turn: usize) {
+        self.after_turn = after_turn;
+    }
+
+    pub(crate) fn refuse(&mut self, error: TimerReplayError) {
+        if self.error.is_none() {
+            self.error = Some(error);
+        }
+    }
+
+    pub(crate) fn fill_returned(&mut self, outcome: &FillOutcome<'_>) {
+        if self.error.is_some() {
+            return;
+        }
+        if outcome.source != FillSource::Supplemental {
+            self.refuse(TimerReplayError::Order);
+            return;
+        }
+        if outcome.fill.symbol.len() > 128
+            || outcome
+                .fill
+                .fee_currency
+                .as_ref()
+                .is_some_and(|s| s.len() > 128)
+        {
+            self.refuse(TimerReplayError::Capacity);
+            return;
+        }
+        self.record(
+            outcome.at,
+            SupplementalCallback::Fill {
+                fill: outcome.fill.clone(),
+                intent_id: outcome.intent_id.map(|id| id.0),
+                parent_id: outcome.parent_id.map(|id| id.0),
+                parent_executed_quantity: outcome.parent_executed_quantity,
+            },
+        );
+    }
+
+    pub(crate) fn terminal_returned(&mut self, outcome: &TerminalOutcome<'_>) {
+        if self.error.is_some() {
+            return;
+        }
+        let TerminalKind::Live {
+            order,
+            status,
+            parent_id,
+            dispatch_id,
+        } = outcome.kind
+        else {
+            self.refuse(TimerReplayError::Order);
+            return;
+        };
+        if terminal_status(order) != Some(status) {
+            self.refuse(TimerReplayError::Order);
+            return;
+        }
+        if order.symbol.len() > 128
+            || order
+                .exchange_order_id
+                .as_ref()
+                .is_some_and(|id| id.len() > 256)
+        {
+            self.refuse(TimerReplayError::Capacity);
+            return;
+        }
+        self.record(
+            outcome.at,
+            SupplementalCallback::Terminal {
+                order: order.clone(),
+                intent_id: outcome.intent_id.map(|id| id.0),
+                parent_id: parent_id.map(|id| id.0),
+                dispatch_id,
+            },
+        );
+    }
+
+    fn record(&mut self, at: DateTime<Utc>, callback: SupplementalCallback) {
+        if self.rows.len() >= MAX_CALLBACKS {
+            self.refuse(TimerReplayError::Capacity);
+            return;
+        }
+        let row = SupplementalCallbackRow {
+            ordinal: self.rows.len() as u64 + 1,
+            after_turn: self.after_turn,
+            at,
+            callback,
+        };
+        let Ok(bytes) = serde_json::to_vec(&row) else {
+            self.refuse(TimerReplayError::Encoding);
+            return;
+        };
+        let Some(total) = self.bytes.checked_add(bytes.len()) else {
+            self.refuse(TimerReplayError::Capacity);
+            return;
+        };
+        if bytes.len() > MAX_CALLBACK_BYTES || total > MAX_BYTES {
+            self.refuse(TimerReplayError::Capacity);
+            return;
+        }
+        self.bytes = total;
+        self.rows.push(row);
+    }
+
+    pub(crate) fn finish(
+        self,
+        pending: CapturedPendingTimers,
+        scope: &[(Venue, String)],
+    ) -> Result<CapturedSupplementalTimers, TimerReplayError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        let receipt = SupplementalTimerReceipt::build(&pending, scope, &self.rows)?;
+        Ok(CapturedSupplementalTimers {
+            version: 1,
+            pending,
+            rows: self.rows,
+            receipt,
+        })
+    }
+}
+
 /// Verify the independently selected receipt before invoking any callbacks.
 /// Replay supplemental notifications in the captured inter-turn order, not
 /// through the OMS or risk pipeline. The market closure must reproduce the
@@ -692,6 +826,21 @@ mod tests {
             .is_err()
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn incremental_capture_latches_capacity_and_cannot_publish_partial_rows() {
+        let (pending, rows) = sample();
+        let mut capture = SupplementalCapture::default();
+        for _ in 0..=MAX_CALLBACKS {
+            capture.record(rows[0].at, rows[0].callback.clone());
+        }
+        assert_eq!(capture.rows.len(), MAX_CALLBACKS);
+        assert!(matches!(capture.error, Some(TimerReplayError::Capacity)));
+        assert!(matches!(
+            capture.finish(pending, &scope()),
+            Err(TimerReplayError::Capacity)
+        ));
     }
 
     #[test]
