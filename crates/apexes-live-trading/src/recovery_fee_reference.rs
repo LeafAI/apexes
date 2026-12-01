@@ -410,3 +410,233 @@ impl FeeReferenceReceipt {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apexes_backtest::ledger::PortfolioLedger;
+    use apexes_core::{AssetClass, Fill, FillId, Instrument, MarketType, OrderId, Side};
+    use apexes_strategy::checkpoint::{CheckpointReceipt, StateCursor, StateIdentity};
+    use rust_decimal_macros::dec;
+    use uuid::Uuid;
+
+    fn at(t: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000 + t, 0).unwrap()
+    }
+    fn row(asset: &str, t: i64, rate: Decimal) -> FeeReferenceObservation {
+        FeeReferenceObservation {
+            venue: Venue::Binance,
+            asset: asset.into(),
+            quote: "USDT".into(),
+            available_at: at(t),
+            rate,
+        }
+    }
+    fn boundary() -> CoherentCheckpointReceipt {
+        CoherentCheckpointReceipt {
+            version: 1,
+            checkpoint: CheckpointReceipt {
+                identity: StateIdentity {
+                    strategy: "fixture".into(),
+                    revision: "1".into(),
+                    config_sha256: "a".repeat(64),
+                    scope: "fixture".into(),
+                    payload_version: 1,
+                },
+                cursor: StateCursor {
+                    ordinal: 5,
+                    observed_at: at(15),
+                },
+                envelope_sha256: "b".repeat(64),
+            },
+            run_scope: Uuid::new_v4(),
+            last_intent: 3,
+            fill_sequence: 3,
+            terminal_sequence: 3,
+            order_count: 3,
+            fill_count: 3,
+            journal_sha256: "c".repeat(64),
+            capture_sha256: Some("d".repeat(64)),
+        }
+    }
+    fn rows() -> Vec<FeeReferenceObservation> {
+        vec![
+            row("BNB", 0, dec!(299)),
+            row("BNB", 1, dec!(300)),
+            row("BNB", 14, dec!(400)),
+            row("BTC", 13, dec!(150)),
+        ]
+    }
+
+    #[test]
+    fn reference_retention_and_selection_are_exact() {
+        let boundary = boundary();
+        let owner = "e".repeat(64);
+        let source = "f".repeat(64);
+        let receipt = FeeReferenceReceipt::build(&boundary, &owner, &source, rows()).unwrap();
+        let dir = std::env::temp_dir().join(format!("apexes-fee-reference-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("reference");
+        receipt.write_new(&path).unwrap();
+        assert!(receipt.write_new(&path).is_err());
+        let read =
+            FeeReferenceReceipt::read_verified(&path, &boundary, &owner, &source, receipt.sha256())
+                .unwrap();
+        assert_eq!(read.sha256(), receipt.sha256());
+        assert!(
+            FeeReferenceReceipt::read_verified(
+                &path,
+                &boundary,
+                &owner,
+                &"0".repeat(64),
+                receipt.sha256()
+            )
+            .is_err()
+        );
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.push(b' ');
+        assert!(
+            FeeReferenceReceipt::decode_verified(
+                &bytes,
+                &boundary,
+                &owner,
+                &source,
+                receipt.sha256()
+            )
+            .is_err()
+        );
+        let mut duplicate = rows();
+        duplicate.insert(1, duplicate[0].clone());
+        assert!(FeeReferenceReceipt::build(&boundary, &owner, &source, duplicate).is_err());
+        let mut future = rows();
+        future.push(row("BTC", 16, dec!(1)));
+        assert!(FeeReferenceReceipt::build(&boundary, &owner, &source, future).is_err());
+        assert!(receipt.latest("BNB", "USDT", at(301)).is_ok());
+        assert!(receipt.latest("BNB", "USDT", at(315)).is_err());
+        assert!(receipt.latest("BNB", "USDT", at(-1)).is_err());
+        assert!(receipt.latest("USDT", "BNB", at(15)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn causal_execution_and_closing_reference_comparison() {
+        let boundary = boundary();
+        let owner = "e".repeat(64);
+        let source = "f".repeat(64);
+        let instruments = ["BNB", "BTC"]
+            .into_iter()
+            .map(|base| {
+                Instrument::new(
+                    format!("{base}USDT"),
+                    MarketType::Crypto,
+                    Venue::Binance,
+                    AssetClass::Spot,
+                    Some(base.into()),
+                    Some("USDT".into()),
+                    dec!(0.01),
+                    dec!(0.001),
+                    dec!(1),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut ledger = PortfolioLedger::new(
+            instruments
+                .iter()
+                .map(|i| (i.symbol.clone(), i.clone()))
+                .collect(),
+            [("USDT".into(), dec!(1000)), ("BNB".into(), dec!(1))]
+                .into_iter()
+                .collect(),
+        );
+        ledger.observe_spot_price("BNBUSDT", at(1), dec!(300));
+        let fills = [
+            ("BTC", dec!(0.01), 2),
+            ("USDT", dec!(1), 3),
+            ("BNB", dec!(0.01), 4),
+        ]
+        .into_iter()
+        .map(|(asset, fee, t)| Fill {
+            id: FillId(Uuid::new_v4()),
+            order_id: OrderId(Uuid::new_v4()),
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            side: Side::Buy,
+            price: dec!(100),
+            quantity: dec!(1),
+            fee,
+            fee_currency: Some(asset.into()),
+            filled_at: at(t),
+            leverage: None,
+            margin_mode: None,
+        })
+        .collect::<Vec<_>>();
+        for fill in &fills {
+            ledger.apply_fill(fill).unwrap();
+        }
+        ledger.observe_spot_price("BTCUSDT", at(13), dec!(150));
+        ledger.observe_spot_price("BNBUSDT", at(14), dec!(400));
+        let captured = ledger.inspect_evidence().unwrap();
+        let reference = FeeReferenceReceipt::build(&boundary, &owner, &source, rows()).unwrap();
+        let selection = |r: &FeeReferenceReceipt| r.sha256().to_owned();
+        let expected = selection(&reference);
+        let selected = FeeReferenceSelection {
+            boundary: &boundary,
+            owner_sha256: &owner,
+            source_sha256: &source,
+            receipt_sha256: &expected,
+        };
+        let execution = reference
+            .execution_rates(&selected, &instruments, &fills)
+            .unwrap();
+        assert_eq!(execution.rates.len(), 1);
+        assert_eq!(execution.rates[0].fill_id, fills[2].id);
+        assert_eq!(execution.rates[0].observed_at, at(1));
+        assert_eq!(execution.rates[0].rate, dec!(300));
+        let closing = reference
+            .compare_execution_and_closing(&selected, &captured, &instruments, &fills)
+            .unwrap();
+        assert_eq!(closing.symbols[0].fee_at_execution, dec!(5));
+        assert_eq!(closing.symbols[0].fee_at_mark, dec!(6.5));
+        assert_eq!(closing.symbols[0].fee_revaluation, dec!(1.5));
+        assert!(
+            reference
+                .execution_rates(&selected, &instruments, &fills[..2])
+                .is_err()
+        );
+        let mut duplicate = fills.clone();
+        duplicate[1].id = duplicate[0].id;
+        assert!(
+            reference
+                .execution_rates(&selected, &instruments, &duplicate)
+                .is_err()
+        );
+        let mut changed = rows();
+        changed[1].rate = dec!(301);
+        let wrong = FeeReferenceReceipt::build(&boundary, &owner, &source, changed).unwrap();
+        let wrong_selected = FeeReferenceSelection {
+            receipt_sha256: wrong.sha256(),
+            ..selected
+        };
+        assert!(
+            wrong
+                .compare_execution(&wrong_selected, &captured, &instruments, &fills)
+                .is_err()
+        );
+        let mut changed = rows();
+        changed[2].rate = dec!(401);
+        let wrong = FeeReferenceReceipt::build(&boundary, &owner, &source, changed).unwrap();
+        let wrong_selected = FeeReferenceSelection {
+            receipt_sha256: wrong.sha256(),
+            ..selected
+        };
+        wrong
+            .compare_execution(&wrong_selected, &captured, &instruments, &fills)
+            .unwrap();
+        assert!(
+            wrong
+                .compare_execution_and_closing(&wrong_selected, &captured, &instruments, &fills)
+                .is_err()
+        );
+    }
+}
