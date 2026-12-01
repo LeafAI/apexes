@@ -23,7 +23,8 @@ class Topology:
     def __enter__(self):
         # Refuse to modify a namespace with any pre-existing interfaces.
         links = json.loads(command("ip", "-j", "link", "show"))
-        if [link["ifname"] for link in links] != ["lo"]:
+        if (self.parent == pathlib.Path("/proc/1/ns/net").stat().st_ino
+                or [link["ifname"] for link in links] != ["lo"]):
             raise RuntimeError("qualification requires a fresh isolated network namespace")
         command("ip", "link", "set", "lo", "up")
         pathlib.Path("/proc/sys/net/ipv4/ip_forward").write_text("1\n")
