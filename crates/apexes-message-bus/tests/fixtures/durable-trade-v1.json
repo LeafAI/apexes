@@ -1,0 +1,1 @@
+{"version":1,"producer":"feed-1","sequence":1,"event":{"Trade":{"symbol":"BTCUSDT","venue":"Binance","price":"123.45","quantity":"0.001","side":null,"trade_id":"trade-1","timestamp":"2023-11-14T22:13:20Z"}}}
