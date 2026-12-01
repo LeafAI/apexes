@@ -155,6 +155,28 @@ impl ResearchStore {
         Ok(receipt)
     }
 
+    /// Copy the complete verified result closure to another trusted local store.
+    /// All source inputs are validated before writing; inputs are published first
+    /// and the original result artifact last. Existing identical artifacts are
+    /// reused, never overwritten. Failure may leave reusable input artifacts.
+    pub fn copy_result_to(
+        &self,
+        result_id: &str,
+        destination: &ResearchStore,
+    ) -> Result<(), ResearchError> {
+        let (result, _, resolved) = self.load_result(result_id)?;
+        for artifact in [
+            &resolved.strategy,
+            &resolved.dataset,
+            &resolved.hypothesis,
+            &resolved.configuration,
+        ] {
+            destination.put(artifact)?;
+        }
+        destination.put(&result)?;
+        Ok(())
+    }
+
     fn load_result(
         &self,
         result_id: &str,
