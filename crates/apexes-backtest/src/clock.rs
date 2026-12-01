@@ -174,6 +174,7 @@ impl BacktestClock {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use futures::FutureExt;
     use std::time::Instant;
 
     fn time_at(hour: u32, minute: u32, second: u32) -> DateTime<Utc> {
@@ -184,23 +185,31 @@ mod tests {
     #[tokio::test]
     async fn as_fast_as_possible_never_sleeps() {
         let mut clock = BacktestClock::new(ReplaySpeed::AsFastAsPossible);
-        let start = Instant::now();
 
-        clock.wait_for_next_event(time_at(10, 0, 0)).await;
-        clock.wait_for_next_event(time_at(10, 5, 0)).await; // 5 minutes later in event-time
-
-        // No real sleep should have occurred despite a 5-minute event-time gap.
-        assert!(start.elapsed().as_millis() < 100);
+        assert!(
+            clock
+                .wait_for_next_event(time_at(10, 0, 0))
+                .now_or_never()
+                .is_some()
+        );
+        assert!(
+            clock
+                .wait_for_next_event(time_at(10, 5, 0))
+                .now_or_never()
+                .is_some()
+        ); // 5 minutes later in event-time
     }
 
     #[tokio::test]
     async fn first_call_never_sleeps_regardless_of_speed() {
         let mut clock = BacktestClock::new(ReplaySpeed::RealTime);
-        let start = Instant::now();
 
-        clock.wait_for_next_event(time_at(10, 0, 0)).await;
-
-        assert!(start.elapsed().as_millis() < 100);
+        assert!(
+            clock
+                .wait_for_next_event(time_at(10, 0, 0))
+                .now_or_never()
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -227,25 +236,43 @@ mod tests {
     #[tokio::test]
     async fn backward_or_identical_timestamps_never_sleep() {
         let mut clock = BacktestClock::new(ReplaySpeed::RealTime);
-        clock.wait_for_next_event(time_at(10, 0, 5)).await;
+        assert!(
+            clock
+                .wait_for_next_event(time_at(10, 0, 5))
+                .now_or_never()
+                .is_some()
+        );
 
-        let start = Instant::now();
-        clock.wait_for_next_event(time_at(10, 0, 0)).await; // earlier than the previous event
-        clock.wait_for_next_event(time_at(10, 0, 0)).await; // identical timestamp
-        let elapsed = start.elapsed();
-
-        assert!(elapsed.as_millis() < 100);
+        assert!(
+            clock
+                .wait_for_next_event(time_at(10, 0, 0))
+                .now_or_never()
+                .is_some()
+        ); // earlier than the previous event
+        assert!(
+            clock
+                .wait_for_next_event(time_at(10, 0, 0))
+                .now_or_never()
+                .is_some()
+        ); // identical timestamp
     }
 
     #[tokio::test]
     async fn non_positive_multiplier_is_treated_as_as_fast_as_possible() {
         let mut clock = BacktestClock::new(ReplaySpeed::Multiplier(0.0));
-        let start = Instant::now();
 
-        clock.wait_for_next_event(time_at(10, 0, 0)).await;
-        clock.wait_for_next_event(time_at(10, 0, 10)).await; // 10 second event-time gap
-
-        assert!(start.elapsed().as_millis() < 100);
+        assert!(
+            clock
+                .wait_for_next_event(time_at(10, 0, 0))
+                .now_or_never()
+                .is_some()
+        );
+        assert!(
+            clock
+                .wait_for_next_event(time_at(10, 0, 10))
+                .now_or_never()
+                .is_some()
+        ); // 10 second event-time gap
     }
     #[test]
     fn consumer_clock_rejects_future_and_regressing_samples_without_rewriting_source() {
