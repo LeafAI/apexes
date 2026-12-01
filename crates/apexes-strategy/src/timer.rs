@@ -1,15 +1,73 @@
 //! Explicit session-local one-shot timer scheduling. The caller supplies
 //! logical time; no wall clock, market event or execution is invented here.
-//! This is the scheduling contract, not yet a strategy dispatch integration.
+//! Pending state is inspection evidence, not managed recovery authority.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Unique within one schedule instance. Never an exchange or durable session ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TimerId(u64);
+
+impl TimerId {
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Maximum capacity of the versioned pending-state evidence format.
+/// Existing unconstrained in-memory schedules need not use this format.
+pub const MAX_EVIDENCE_TIMERS: usize = 1024;
+
+/// Exact pending entry, in stable (deadline, registration ID) order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingTimer {
+    pub deadline: DateTime<Utc>,
+    pub id: TimerId,
+}
+
+/// Complete schedule state at one logical observation boundary, including
+/// the allocated-ID high watermark even if all timers fired or were cancelled.
+/// No session identity or strategy state is authenticated by this structure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimerScheduleState {
+    pub version: u32,
+    pub watermark: DateTime<Utc>,
+    pub capacity: usize,
+    pub last_id: u64,
+    pub pending: Vec<PendingTimer>,
+}
+
+impl TimerScheduleState {
+    pub fn validate(&self) -> Result<(), TimerError> {
+        if self.version != 1
+            || self.capacity == 0
+            || self.capacity > MAX_EVIDENCE_TIMERS
+            || self.pending.len() > self.capacity
+        {
+            return Err(TimerError::Snapshot);
+        }
+        let mut seen = HashSet::new();
+        let mut previous = None;
+        for timer in &self.pending {
+            let key = (timer.deadline, timer.id);
+            if timer.deadline <= self.watermark
+                || timer.id.0 == 0
+                || timer.id.0 > self.last_id
+                || previous.is_some_and(|prior| prior >= key)
+                || !seen.insert(timer.id)
+            {
+                return Err(TimerError::Snapshot);
+            }
+            previous = Some(key);
+        }
+        Ok(())
+    }
+}
 
 /// The requested deadline and the causal time at which it was observed.
 /// Late wakes retain both rather than backdating the callback.
@@ -33,6 +91,8 @@ pub enum TimerError {
     Regression,
     #[error("timer identity exhausted")]
     Identity,
+    #[error("invalid or unsupported pending timer snapshot")]
+    Snapshot,
 }
 
 /// Bounded pending set with deterministic (deadline, registration ID) order.
@@ -85,6 +145,40 @@ impl TimerSchedule {
 
     pub fn watermark(&self) -> DateTime<Utc> {
         self.watermark
+    }
+
+    /// Snapshot the exact schedule after completed callback dispatch.
+    pub fn snapshot(&self) -> Result<TimerScheduleState, TimerError> {
+        if self.capacity > MAX_EVIDENCE_TIMERS {
+            return Err(TimerError::Snapshot);
+        }
+        let state = TimerScheduleState {
+            version: 1,
+            watermark: self.watermark,
+            capacity: self.capacity,
+            last_id: self.last_id,
+            pending: self
+                .ordered
+                .iter()
+                .map(|&(deadline, id)| PendingTimer { deadline, id })
+                .collect(),
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    /// Reconstitute an isolated logical schedule from structurally valid
+    /// state. The caller must independently verify its provenance and
+    /// matching strategy/session state before any managed recovery.
+    pub fn from_snapshot(state: &TimerScheduleState) -> Result<Self, TimerError> {
+        state.validate()?;
+        let mut schedule = Self::new(state.watermark, state.capacity)?;
+        schedule.last_id = state.last_id;
+        for timer in &state.pending {
+            schedule.ordered.insert((timer.deadline, timer.id));
+            schedule.by_id.insert(timer.id, timer.deadline);
+        }
+        Ok(schedule)
     }
 
     pub fn next_deadline(&self) -> Option<DateTime<Utc>> {
@@ -202,6 +296,71 @@ mod tests {
         assert!(!schedule.cancel(first));
         assert_eq!(schedule.advance(at(2)).unwrap()[0].id, second);
         assert!(!schedule.cancel(second));
+    }
+
+    #[test]
+    fn pending_snapshot_preserves_due_order_and_nonreused_ids() {
+        let mut schedule = TimerSchedule::new(at(0), 4).unwrap();
+        let cancelled = schedule.schedule(at(7)).unwrap();
+        let completed = schedule.schedule(at(2)).unwrap();
+        let a = schedule.schedule(at(5)).unwrap();
+        let b = schedule.schedule(at(5)).unwrap();
+        assert!(schedule.cancel(cancelled));
+        assert_eq!(schedule.advance(at(3)).unwrap()[0].id, completed);
+        let state = schedule.snapshot().unwrap();
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let state: TimerScheduleState = serde_json::from_slice(&bytes).unwrap();
+        let mut recovered = TimerSchedule::from_snapshot(&state).unwrap();
+        assert_eq!(recovered.snapshot().unwrap(), state);
+        assert!(!recovered.cancel(cancelled));
+        assert!(!recovered.cancel(completed));
+        assert_eq!(
+            recovered
+                .advance(at(6))
+                .unwrap()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![a, b]
+        );
+        assert_eq!(recovered.schedule(at(9)).unwrap().get(), 5);
+        assert_eq!(schedule.advance(at(6)).unwrap().len(), 2);
+        assert_eq!(schedule.schedule(at(9)).unwrap().get(), 5);
+        assert_eq!(recovered.snapshot().unwrap(), schedule.snapshot().unwrap());
+    }
+
+    #[test]
+    fn snapshot_refuses_malformed_pending_state_and_preserves_empty_high_watermark() {
+        let mut schedule = TimerSchedule::new(at(0), 2).unwrap();
+        let a = schedule.schedule(at(1)).unwrap();
+        schedule.schedule(at(2)).unwrap();
+        let state = schedule.snapshot().unwrap();
+        for change in 0..8 {
+            let mut invalid = state.clone();
+            match change {
+                0 => invalid.version = 2,
+                1 => invalid.capacity = 1,
+                2 => invalid.capacity = MAX_EVIDENCE_TIMERS + 1,
+                3 => invalid.pending.swap(0, 1),
+                4 => invalid.pending[1].id = a,
+                5 => invalid.pending[0].id = TimerId(0),
+                6 => invalid.pending[0].deadline = at(0),
+                7 => invalid.last_id = 0,
+                _ => unreachable!(),
+            }
+            assert!(matches!(
+                TimerSchedule::from_snapshot(&invalid),
+                Err(TimerError::Snapshot)
+            ));
+        }
+        schedule.advance(at(2)).unwrap();
+        let mut state = schedule.snapshot().unwrap();
+        assert!(state.pending.is_empty());
+        assert_eq!(state.last_id, 2);
+        state.last_id = u64::MAX;
+        let mut isolated = TimerSchedule::from_snapshot(&state).unwrap();
+        assert_eq!(isolated.schedule(at(3)), Err(TimerError::Identity));
+        assert_eq!(isolated.snapshot().unwrap(), state);
     }
 
     #[test]
