@@ -231,6 +231,7 @@ pub async fn run_live_trading_with_startup<S: Strategy>(
         None,
         None,
         None,
+        None,
     ))
     .await
 }
@@ -543,6 +544,7 @@ async fn run_checkpoint_on_stop<S: Strategy>(
         observations,
         periodic,
         staging,
+        None,
     ))
     .await;
     if result.is_err()
@@ -607,6 +609,36 @@ impl Drop for ManagedStartupGuard {
     }
 }
 
+pub(crate) async fn run_fresh_timer_inner<S: Strategy>(
+    config: LiveTradingConfig,
+    registry: &Registry,
+    active: S,
+    order_manager: OrderManager,
+    exchange_updates: impl Stream<Item = ExchangeUpdate> + Unpin + Send,
+    stop_signal: oneshot::Receiver<()>,
+    handler: &mut dyn crate::managed_timer_stop::TimerStopHandler,
+) -> Result<LiveTradingReport, ApexesError> {
+    let request = Arc::new(StopCheckpoint {
+        previous: handler.selection().receipt().clone(),
+        published: Default::default(),
+        opening_risk_handoff: Default::default(),
+    });
+    Box::pin(run_live_trading_inner(
+        config,
+        registry,
+        StrategyStartup::Legacy(active),
+        order_manager,
+        exchange_updates,
+        stop_signal,
+        Some(request),
+        None,
+        None,
+        None,
+        Some(handler),
+    ))
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_live_trading_inner<S: Strategy>(
     config: LiveTradingConfig,
@@ -619,6 +651,7 @@ async fn run_live_trading_inner<S: Strategy>(
     observations: Option<&mut Option<CapturedObservations>>,
     periodic: Option<&mut PeriodicCapture>,
     staging: Option<&mut crate::final_stop_staging::FinalStopStaging>,
+    timer_handler: Option<&mut dyn crate::managed_timer_stop::TimerStopHandler>,
 ) -> Result<LiveTradingReport, ApexesError> {
     let _managed_startup = ManagedStartupGuard {
         manager_gate: order_manager.submission_gate(),
@@ -647,18 +680,47 @@ async fn run_live_trading_inner<S: Strategy>(
             reason: format!("registry lookup for VolumeCurveProvider failed: {error}"),
         })?;
 
-    let expected_database =
-        startup
-            .expected_database()
-            .map_err(|error| ApexesError::InvalidBacktestConfig {
-                reason: format!("strategy checkpoint startup: {error}"),
-            })?;
-    let (strategy, restored_through) = startup
-        .prepare(&mut order_manager, &config, registry)
-        .await
-        .map_err(|error| ApexesError::InvalidBacktestConfig {
-            reason: format!("strategy checkpoint startup: {error}"),
-        })?;
+    let startup_error = |error: crate::StrategyRecoveryError| ApexesError::InvalidBacktestConfig {
+        reason: format!("strategy checkpoint startup: {error}"),
+    };
+    let (strategy, restored_through, expected_database) =
+        if let Some(handler) = timer_handler.as_ref() {
+            let StrategyStartup::Legacy(active) = startup else {
+                return Err(ApexesError::InvalidBacktestConfig {
+                    reason: "fresh timer startup cannot restore a strategy".into(),
+                });
+            };
+            handler.verify_candidate(active.timer_capacity())?;
+            if registry
+                .try_one::<apexes_backtest::clock::LiveObservationPolicy>()
+                .map_err(|error| ApexesError::InvalidBacktestConfig {
+                    reason: format!("registry lookup for LiveObservationPolicy failed: {error}"),
+                })?
+                .is_none()
+            {
+                return Err(ApexesError::InvalidBacktestConfig {
+                    reason: "fresh timer startup requires consumer UTC observation policy".into(),
+                });
+            }
+            let selection = handler.selection();
+            let database = selection.fresh_timer_database().map_err(startup_error)?;
+            selection
+                .prepare_fresh_timer(&active, &mut order_manager, &config, registry)
+                .await
+                .map_err(startup_error)?;
+            (
+                active,
+                Some(selection.receipt().cursor.observed_at),
+                database,
+            )
+        } else {
+            let expected_database = startup.expected_database().map_err(startup_error)?;
+            let (strategy, restored_through) = startup
+                .prepare(&mut order_manager, &config, registry)
+                .await
+                .map_err(startup_error)?;
+            (strategy, restored_through, expected_database)
+        };
 
     // `tokio::sync::Mutex` (matching `OrderManagerChildOrderSink`'s
     // expected type): every critical section the executor/sink runs
@@ -859,30 +921,61 @@ async fn run_live_trading_inner<S: Strategy>(
             |output| crate::final_stop_staging::ManagedFinalStopDiagnostic {
                 output,
                 manager: order_manager.clone(),
-                explicit_stop,
+                explicit_stop: explicit_stop.clone(),
                 request: stop_checkpoint.expect("validated restored stop request"),
             },
         );
-    let report = Box::pin(run_unified_event_loop_with_final_stop_diagnostic(
-        unified_loop_config,
-        market_events,
-        clock,
-        executor,
-        liquidation_policy,
-        supplemental_fills,
-        ems,
-        strategy,
-        None,
-        None,
-        observations,
-        periodic,
-        diagnostic
-            .as_mut()
-            .map(|d| d as &mut dyn apexes_backtest::periodic_capture::FinalStopDiagnostic),
-    ))
-    .await;
-    halt_tasks.shutdown().await;
-    let report = report?;
+    let report = if let Some(handler) = timer_handler {
+        let mut output = None;
+        let result = Box::pin(
+            apexes_backtest::unified_loop::run_unified_event_loop_with_managed_timer_stop(
+                unified_loop_config,
+                market_events,
+                clock,
+                executor,
+                liquidation_policy,
+                supplemental_fills,
+                ems,
+                strategy,
+                &explicit_stop,
+                &mut output,
+            ),
+        )
+        .await;
+        halt_tasks.shutdown().await;
+        let report = result?;
+        let capture = output.ok_or_else(|| ApexesError::InvalidBacktestConfig {
+            reason: "missing quiesced timer capture".into(),
+        })?;
+        let mut manager = tokio::time::timeout(Duration::from_secs(2), order_manager.lock())
+            .await
+            .map_err(|_| ApexesError::InvalidBacktestConfig {
+                reason: "timer stop manager lock timeout".into(),
+            })?;
+        handler.publish(&mut manager, capture).await?;
+        Ok(report)
+    } else {
+        let result = Box::pin(run_unified_event_loop_with_final_stop_diagnostic(
+            unified_loop_config,
+            market_events,
+            clock,
+            executor,
+            liquidation_policy,
+            supplemental_fills,
+            ems,
+            strategy,
+            None,
+            None,
+            observations,
+            periodic,
+            diagnostic
+                .as_mut()
+                .map(|d| d as &mut dyn apexes_backtest::periodic_capture::FinalStopDiagnostic),
+        ))
+        .await;
+        halt_tasks.shutdown().await;
+        result
+    }?;
 
     // `UnifiedLoopReport` (a `BacktestReport` alias) carries
     // `overall: SerializablePerformanceSummary` (a serde-derived

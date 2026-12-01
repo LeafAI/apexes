@@ -3991,6 +3991,397 @@ async fn no_completed_market_observation_does_not_publish_a_checkpoint() {
     fixture.cleanup().await;
 }
 
+// Actual managed runtime, real PostgreSQL and mocked exchange transport.
+struct RuntimeTimerProbe {
+    value: u64,
+    scheduled: bool,
+    fired: bool,
+    terminal: bool,
+    stop: Option<oneshot::Sender<()>>,
+    drop_stop: bool,
+    trace: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl RuntimeTimerProbe {
+    fn new(stop: Option<oneshot::Sender<()>>) -> Self {
+        Self {
+            value: 42,
+            scheduled: false,
+            fired: false,
+            terminal: false,
+            stop,
+            drop_stop: false,
+            trace: Default::default(),
+        }
+    }
+    fn observe(&mut self, name: &'static str, delta: u64) {
+        self.value += delta;
+        self.trace.lock().unwrap().push(name);
+    }
+    fn maybe_stop(&mut self) {
+        if self.fired
+            && self.terminal
+            && let Some(stop) = self.stop.take()
+        {
+            if self.drop_stop {
+                drop(stop);
+            } else {
+                stop.send(()).unwrap();
+            }
+        }
+    }
+    fn replay_market(&mut self) {
+        self.observe("market", 1);
+        self.observe("order", 10);
+    }
+}
+
+impl Strategy for RuntimeTimerProbe {
+    fn on_market_event(&mut self, _: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
+        self.observe("market", 1);
+        vec![callback_probe_intent(false)]
+    }
+    fn on_order_outcome(&mut self, outcome: &OrderOutcome<'_>) {
+        assert_eq!(outcome.intent_id, Some(IntentId(1)));
+        assert!(matches!(outcome.kind, OrderOutcomeKind::Returned { .. }));
+        self.observe("order", 10);
+    }
+    fn on_fill(&mut self, outcome: &FillOutcome<'_>) {
+        assert_eq!(outcome.intent_id, Some(IntentId(1)));
+        self.observe("fill", 100);
+    }
+    fn on_order_terminal(&mut self, outcome: &TerminalOutcome<'_>) {
+        assert_eq!(outcome.intent_id, Some(IntentId(1)));
+        self.observe("terminal", 1000);
+        self.terminal = true;
+        self.maybe_stop();
+    }
+    fn timer_capacity(&self) -> Option<usize> {
+        Some(2)
+    }
+    fn update_timers(
+        &mut self,
+        _: &MarketEvent,
+        r: &mut apexes_strategy::timer::TimerRegistration<'_>,
+    ) -> Result<(), apexes_strategy::timer::TimerError> {
+        if !self.scheduled {
+            self.scheduled = true;
+            r.schedule(r.watermark() + chrono::TimeDelta::milliseconds(50))?;
+        }
+        Ok(())
+    }
+    fn on_timer(
+        &mut self,
+        observation: apexes_strategy::timer::TimerObservation,
+        r: &mut apexes_strategy::timer::TimerRegistration<'_>,
+    ) -> Result<(), apexes_strategy::timer::TimerError> {
+        self.observe("timer", 10000);
+        self.fired = true;
+        r.schedule(observation.observed_at + chrono::TimeDelta::seconds(60))?;
+        self.maybe_stop();
+        Ok(())
+    }
+    fn checkpoint_schema_version(&self) -> Option<u32> {
+        Some(1)
+    }
+    fn checkpoint_payload(&self) -> Result<String, CheckpointError> {
+        Ok(self.value.to_string())
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_fresh_timer_actual_callbacks_commit_and_replay() {
+    exercise_managed_fresh_timer(RuntimeTimerExercise::Commit).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_fresh_timer_refuses_dropped_stop_and_failed_retention() {
+    for exercise in [
+        RuntimeTimerExercise::DroppedStop,
+        RuntimeTimerExercise::RetentionFailure,
+        RuntimeTimerExercise::DigestRetentionFailure,
+    ] {
+        exercise_managed_fresh_timer(exercise).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_fresh_timer_cancellation_faults_gate_without_publication() {
+    exercise_managed_fresh_timer(RuntimeTimerExercise::Cancel).await;
+}
+
+#[derive(Clone, Copy)]
+enum RuntimeTimerExercise {
+    Commit,
+    DroppedStop,
+    RetentionFailure,
+    DigestRetentionFailure,
+    Cancel,
+}
+
+async fn exercise_managed_fresh_timer(exercise: RuntimeTimerExercise) {
+    use apexes_backtest::clock::LiveObservationPolicy;
+    use apexes_live_trading::{
+        managed_timer_stop::run_live_trading_with_fresh_timer_checkpoint_on_stop,
+        timer_attachment_retention::{RetainedTimerAttachment, retain_proposed_timer_attachment},
+        timer_checkpoint_attachment::inspect_verified_attachment,
+    };
+    let fixture = Fixture::new().await;
+    let selection = fixture.seed().await;
+    let gateway = Arc::new(MockExecutionGateway::new());
+    let registry = registry_with(
+        gateway.clone(),
+        Arc::new(MockMarketDataProvider {
+            events: sample_events(),
+            keep_open: true,
+        }),
+    );
+    registry
+        .register::<LiveObservationPolicy, ()>((), LiveObservationPolicy::ConsumerUtc)
+        .unwrap();
+    let (manager, config, health) = fixture.manager(&registry).await;
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    let driver_pool = pool.clone();
+    let (updates, stream) = futures::channel::mpsc::unbounded();
+    let driver = tokio::spawn(async move {
+        let (id, exchange_id, _) =
+            wait_for_callback_order(&driver_pool, uuid::Uuid::nil(), false).await;
+        publish_mock_fill(
+            &gateway,
+            &updates,
+            id,
+            exchange_id,
+            "managed-fresh-timer-fill",
+        );
+    });
+    let (stop, receiver) = oneshot::channel();
+    let (mut active, _held_stop) = if matches!(exercise, RuntimeTimerExercise::Cancel) {
+        (RuntimeTimerProbe::new(None), Some(stop))
+    } else {
+        (RuntimeTimerProbe::new(Some(stop)), None)
+    };
+    active.drop_stop = matches!(exercise, RuntimeTimerExercise::DroppedStop);
+    let active_trace = active.trace.clone();
+    let candidate = RuntimeTimerProbe::new(None);
+    let replay_trace = candidate.trace.clone();
+    let directory =
+        std::env::temp_dir().join(format!("apexes-managed-timer-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("proposal");
+    if matches!(exercise, RuntimeTimerExercise::RetentionFailure) {
+        std::fs::write(&path, b"existing evidence").unwrap();
+    }
+    let retained = Arc::new(std::sync::Mutex::new(None));
+    let retention = retained.clone();
+    let mut run = Box::pin(run_live_trading_with_fresh_timer_checkpoint_on_stop(
+        config,
+        &registry,
+        active,
+        selection.clone(),
+        candidate,
+        manager,
+        stream,
+        receiver,
+        |s, _, _| {
+            s.replay_market();
+            Ok(())
+        },
+        &path,
+        move |digest, _receipt| {
+            if matches!(exercise, RuntimeTimerExercise::DigestRetentionFailure) {
+                return Err(apexes_core::ApexesError::InvalidBacktestConfig {
+                    reason: "independent digest retention refused".into(),
+                });
+            }
+            *retention.lock().unwrap() = Some(digest.to_owned());
+            Ok(())
+        },
+    ));
+    let result =
+        if matches!(exercise, RuntimeTimerExercise::Cancel) {
+            let observed = async {
+                loop {
+                    {
+                        let trace = active_trace.lock().unwrap();
+                        if trace.contains(&"timer") && trace.contains(&"terminal") {
+                            break;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20),async{
+            tokio::select! {
+                _ = &mut run => panic!("managed timer session ended before observed cancellation"),
+                () = observed => (),
+            }
+        }).await.unwrap();
+            None
+        } else {
+            Some(
+                tokio::time::timeout(Duration::from_secs(20), &mut run)
+                    .await
+                    .unwrap(),
+            )
+        };
+    drop(run);
+    driver.await.unwrap();
+    if !matches!(exercise, RuntimeTimerExercise::Commit) {
+        assert!(result.is_none_or(|r| r.is_err()));
+        assert!(health.is_engaged());
+        assert!(retained.lock().unwrap().is_none());
+        assert_eq!(fixture.claim_count().await, 1);
+        assert_old_head(&fixture, &selection).await;
+        if matches!(exercise, RuntimeTimerExercise::RetentionFailure) {
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing evidence");
+        } else if matches!(exercise, RuntimeTimerExercise::DigestRetentionFailure) {
+            // The durable proposal is not commit acknowledgement.
+            assert!(path.exists());
+        } else {
+            assert!(!path.exists());
+        }
+        pool.close().await;
+        fixture.cleanup().await;
+        std::fs::remove_dir_all(directory).unwrap();
+        return;
+    }
+    let (report, output) = result.unwrap().unwrap();
+    assert_eq!(report.trades.len(), 1);
+    assert_eq!(output.capture.market.records.len(), 1);
+    assert_eq!(output.capture.timers.pending.capture.turns.len(), 2);
+    assert_eq!(output.capture.timers.rows.len(), 2);
+    assert_eq!(output.capture.timers.pending.pending.pending.len(), 1);
+    let trace = active_trace.lock().unwrap().clone();
+    assert_eq!(trace.len(), 5);
+    assert_eq!(trace, *replay_trace.lock().unwrap());
+    let digest = retained.lock().unwrap().clone().unwrap();
+    assert_eq!(output.proposal_sha256, digest);
+    let proposal = RetainedTimerAttachment::read_verified(&path, &digest).unwrap();
+    assert_eq!(proposal.attachment(), output.attachment);
+    assert_eq!(proposal.proposed(), &output.receipt);
+    assert!(RetainedTimerAttachment::read_verified(&path, &"0".repeat(64)).is_err());
+    assert!(
+        retain_proposed_timer_attachment(
+            &path,
+            &proposal.selection(),
+            proposal.attachment(),
+            proposal.proposed()
+        )
+        .is_err()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let selected = proposal.selection();
+    let changed_path = directory.join("altered");
+    let mut changed = std::fs::read(&path).unwrap();
+    let end = changed.len() - 1;
+    changed[end] ^= 1;
+    std::fs::write(&changed_path, &changed).unwrap();
+    assert!(RetainedTimerAttachment::read_verified(&changed_path, &digest).is_err());
+    // Even a newly selected digest cannot bless altered inner evidence.
+    assert!(
+        RetainedTimerAttachment::read_verified(
+            &changed_path,
+            &apexes_live_trading::timer_checkpoint_attachment::attachment_sha256(&changed)
+        )
+        .is_err()
+    );
+    let mut store = fixture.store().await;
+    let replay = RuntimeTimerProbe::new(None);
+    let readback_trace = replay.trace.clone();
+    inspect_verified_attachment(
+        &mut store,
+        &fixture.url,
+        &selected,
+        proposal.proposed(),
+        replay,
+        |s, _, _| {
+            s.replay_market();
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(trace, *readback_trace.lock().unwrap());
+    assert!(!health.is_engaged());
+    drop(store);
+    pool.close().await;
+    fixture.cleanup().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn managed_fresh_timer_preflight_refuses_wrong_seed_or_missing_clock_before_claim() {
+    use apexes_backtest::clock::LiveObservationPolicy;
+    use apexes_live_trading::managed_timer_stop::run_live_trading_with_fresh_timer_checkpoint_on_stop;
+    for case in 0..3 {
+        let fixture = Fixture::new().await;
+        let selection = fixture.seed().await;
+        let registry = registry_with(
+            Arc::new(MockExecutionGateway::new()),
+            Arc::new(MockMarketDataProvider {
+                events: sample_events(),
+                keep_open: true,
+            }),
+        );
+        if case != 2 {
+            registry
+                .register::<LiveObservationPolicy, ()>((), LiveObservationPolicy::ConsumerUtc)
+                .unwrap();
+        }
+        let (manager, config, health) = fixture.manager(&registry).await;
+        let (stop, receiver) = oneshot::channel();
+        let mut active = RuntimeTimerProbe::new(Some(stop));
+        let mut candidate = RuntimeTimerProbe::new(None);
+        if case == 0 {
+            active.value = 41;
+        }
+        if case == 1 {
+            candidate.value = 41;
+        }
+        let trace = active.trace.clone();
+        let path = std::env::temp_dir().join(format!(
+            "apexes-refused-fresh-timer-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_live_trading_with_fresh_timer_checkpoint_on_stop(
+                config,
+                &registry,
+                active,
+                selection.clone(),
+                candidate,
+                manager,
+                futures::stream::empty(),
+                receiver,
+                |_, _, _| panic!("preflight refusal must not replay"),
+                &path,
+                |_, _| panic!("preflight refusal must not retain"),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err(), "case {case}");
+        assert_eq!(fixture.claim_count().await, 0);
+        assert!(trace.lock().unwrap().is_empty());
+        assert!(health.is_engaged());
+        assert!(!path.exists());
+        assert_old_head(&fixture, &selection).await;
+        fixture.cleanup().await;
+    }
+}
+
 // Controlled real PostgreSQL attachment write, not a timer-enabled live run.
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
@@ -4015,6 +4406,13 @@ enum AttachmentExercise {
     Rollback,
     Commit,
     Refusal,
+    Cancel,
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn combined_timer_attachment_cancelled_write_consumes_claim() {
+    exercise_combined_timer_attachment(AttachmentExercise::Cancel).await;
 }
 
 struct AttachmentReplayProbe {
@@ -4486,6 +4884,32 @@ async fn exercise_combined_timer_attachment(exercise: AttachmentExercise) {
                     .await
                     .is_err()
             );
+            assert!(health.is_engaged());
+            assert!(
+                manager
+                    .publish_selected_coherent_attachment(
+                        selection.receipt(),
+                        through,
+                        &envelope,
+                        &bytes,
+                        &execution
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fixture.claim_count().await, 1);
+        } else if matches!(exercise, AttachmentExercise::Cancel) {
+            cancel_observed_head_wait(
+                &pool,
+                manager.publish_selected_coherent_attachment(
+                    selection.receipt(),
+                    through,
+                    &envelope,
+                    &bytes,
+                    &execution,
+                ),
+            )
+            .await;
             assert!(health.is_engaged());
             assert!(
                 manager

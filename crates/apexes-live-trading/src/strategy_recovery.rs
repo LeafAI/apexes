@@ -548,6 +548,90 @@ impl<S: Strategy> StrategyStartup<S> {
     }
 }
 
+impl RecoverySelection {
+    /// Fresh timer initialization is deliberately not restoration. Exact
+    /// independently selected seed bytes must match the already constructed
+    /// strategy before the empty-history one-time claim is consumed.
+    pub(crate) async fn prepare_fresh_timer<S: Strategy>(
+        &self,
+        active: &S,
+        manager: &mut OrderManager,
+        config: &crate::LiveTradingConfig,
+        registry: &apexes_core::registry::Registry,
+    ) -> Result<()> {
+        if active.timer_capacity().is_none() {
+            return Err(StrategyRecoveryError::UnsupportedTimers);
+        }
+        let same_gate = manager
+            .submission_gate()
+            .zip(config.kill_switch.as_ref())
+            .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(&a, b));
+        if !same_gate
+            || !config.initial_positions.is_empty()
+            || config.control.is_some()
+            || config.auto_derisk_live
+        {
+            return Err(StrategyRecoveryError::StartupConfig);
+        }
+        if !manager.matches_restored_spot_scope(&config.instruments) {
+            return Err(StrategyRecoveryError::StartupScope);
+        }
+        self.validate()?;
+        if self.launch_policy_sha256.is_some() {
+            let evidence = registry
+                .try_one::<IndependentLaunchPolicy>()
+                .map_err(|_| StrategyRecoveryError::LaunchPolicyMismatch)?
+                .ok_or(StrategyRecoveryError::LaunchPolicyMismatch)?;
+            self.verify_launch_policy(&evidence.0)?;
+        }
+        if self.connected_database_sha256.is_some() {
+            manager
+                .verify_connected_database(&self.connected_database_identity()?)
+                .await
+                .map_err(|_| StrategyRecoveryError::DatabaseIdentityMismatch)?;
+        }
+        if self
+            .source_sha256()
+            .is_some_and(|expected| active.checkpoint_source_sha256() != Some(expected))
+        {
+            return Err(CheckpointError::Identity.into());
+        }
+        let seed = apexes_strategy::checkpoint::capture(
+            active,
+            self.receipt.identity.clone(),
+            self.receipt.cursor,
+        )?;
+        if apexes_strategy::checkpoint::verify_checkpoint(
+            &seed,
+            &self.receipt.identity,
+            self.receipt.cursor,
+        )? != self.receipt
+        {
+            return Err(StrategyRecoveryError::PublicationMismatch);
+        }
+        let bytes = manager
+            .claim_strategy_startup(
+                &self.receipt,
+                &self.inventory_owner_sha256,
+                &config.ems_postgres_url,
+            )
+            .await?;
+        if seed != bytes {
+            return Err(StrategyRecoveryError::PublicationMismatch);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fresh_timer_database(
+        &self,
+    ) -> Result<Option<apexes_oms::ConnectedDatabaseIdentity>> {
+        self.connected_database_sha256
+            .as_ref()
+            .map(|_| self.connected_database_identity())
+            .transpose()
+    }
+}
+
 /// Exclude source events at or before the restored observation boundary;
 /// a closed bar is available at its close, not at its open. This is only
 /// a conservative lower-bound filter, not proof of gap-free warm-up.
