@@ -299,28 +299,105 @@ impl CapturedTimerTurns {
         expected: &TimerReceipt,
         scope: &[(Venue, String)],
     ) -> std::io::Result<()> {
-        use std::io::{self, Write};
+        use std::io;
         if &self.receipt != expected {
             return Err(io::Error::other(TimerReplayError::Receipt));
         }
         let bytes = self.encode_durable(scope).map_err(io::Error::other)?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let directory = std::fs::File::open(parent)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut output = options.open(path)?;
-        output.write_all(&bytes)?;
-        output.sync_all()?;
-        directory.sync_all()
+        retain_new_bytes(path, &bytes)
     }
+}
+
+/// Completed explicit-stop timing and actual closing pending schedule.
+/// The receipt binds both; it does not authenticate a stop request, cover
+/// execution callbacks or grant checkpoint recovery authority.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapturedPendingTimers {
+    pub version: u32,
+    pub capture: CapturedTimerTurns,
+    pub pending: TimerScheduleState,
+    pub receipt: PendingTimerReceipt,
+}
+
+impl CapturedPendingTimers {
+    pub const MAX_DURABLE_BYTES: usize = CapturedTimerTurns::MAX_DURABLE_BYTES + 256 * 1024;
+
+    pub fn verify(
+        &self,
+        expected: &PendingTimerReceipt,
+        scope: &[(Venue, String)],
+    ) -> Result<(), TimerReplayError> {
+        if self.version != 1 || &self.receipt != expected {
+            return Err(TimerReplayError::Receipt);
+        }
+        expected.verify(
+            &self.capture.receipt,
+            scope,
+            &self.capture.turns,
+            &self.pending,
+        )
+    }
+
+    pub fn encode_durable(&self, scope: &[(Venue, String)]) -> Result<Vec<u8>, TimerReplayError> {
+        self.verify(&self.receipt, scope)?;
+        let bytes = serde_json::to_vec(self).map_err(|_| TimerReplayError::Encoding)?;
+        if bytes.len() > Self::MAX_DURABLE_BYTES {
+            return Err(TimerReplayError::Capacity);
+        }
+        Ok(bytes)
+    }
+
+    pub fn decode_verified(
+        bytes: &[u8],
+        expected: &PendingTimerReceipt,
+        scope: &[(Venue, String)],
+    ) -> Result<Self, TimerReplayError> {
+        if bytes.is_empty() || bytes.len() > Self::MAX_DURABLE_BYTES {
+            return Err(TimerReplayError::Capacity);
+        }
+        let evidence: Self =
+            serde_json::from_slice(bytes).map_err(|_| TimerReplayError::Encoding)?;
+        evidence.verify(expected, scope)?;
+        if serde_json::to_vec(&evidence).map_err(|_| TimerReplayError::Encoding)? != bytes {
+            return Err(TimerReplayError::Encoding);
+        }
+        Ok(evidence)
+    }
+
+    /// Exclusive new private file, synced together with its directory.
+    /// A partial file after I/O failure is not acknowledged evidence.
+    pub fn retain_verified_new(
+        &self,
+        path: &std::path::Path,
+        expected: &PendingTimerReceipt,
+        scope: &[(Venue, String)],
+    ) -> std::io::Result<()> {
+        self.verify(expected, scope)
+            .map_err(std::io::Error::other)?;
+        let bytes = self.encode_durable(scope).map_err(std::io::Error::other)?;
+        retain_new_bytes(path, &bytes)
+    }
+}
+
+fn retain_new_bytes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let directory = std::fs::File::open(parent)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options.open(path)?;
+    output.write_all(bytes)?;
+    output.sync_all()?;
+    directory.sync_all()
 }
 
 pub(crate) struct TimerCapture {
@@ -375,6 +452,28 @@ impl TimerCapture {
         self.bytes = total;
         self.turns.push(turn);
         Ok(())
+    }
+
+    pub(crate) fn finish_pending(
+        self,
+        schedule: &apexes_strategy::timer::TimerSchedule,
+    ) -> Result<CapturedPendingTimers, TimerReplayError> {
+        let pending = schedule
+            .snapshot()
+            .map_err(|_| TimerReplayError::Schedule)?;
+        let receipt =
+            TimerReceipt::build(self.started_at, self.capacity, &self.scope, &self.turns)?;
+        let pending_receipt =
+            PendingTimerReceipt::build(&receipt, &self.scope, &self.turns, &pending)?;
+        Ok(CapturedPendingTimers {
+            version: 1,
+            capture: CapturedTimerTurns {
+                receipt,
+                turns: self.turns,
+            },
+            pending,
+            receipt: pending_receipt,
+        })
     }
 
     pub(crate) fn finish(self) -> Result<CapturedTimerTurns, TimerReplayError> {

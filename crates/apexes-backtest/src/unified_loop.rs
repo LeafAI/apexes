@@ -352,7 +352,10 @@ pub async fn run_unified_event_loop_with_timer_capture(
         None,
         None,
         None,
-        Some((false, output)),
+        Some(TimerOutput::Timing {
+            explicit_stop: false,
+            output,
+        }),
     )
     .await
 }
@@ -391,9 +394,75 @@ pub async fn run_unified_event_loop_with_timer_capture_on_stop(
         None,
         None,
         None,
-        Some((true, output)),
+        Some(TimerOutput::Timing {
+            explicit_stop: true,
+            output,
+        }),
     )
     .await
+}
+
+/// Capture completed turns and the actual pending schedule only after an
+/// explicit stop message. No extra clock advance or timer callbacks occur
+/// at shutdown. Does not grant managed checkpoint or execution authority.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_unified_event_loop_with_pending_timer_capture_on_stop(
+    config: UnifiedLoopConfig,
+    market_events: impl Stream<Item = MarketEvent> + Unpin,
+    clock: BacktestClock,
+    executor: Arc<dyn OrderExecutor>,
+    liquidation_policy: Arc<dyn LiquidationPolicy>,
+    supplemental_fills: impl SupplementalFillSource,
+    ems: Arc<dyn Ems>,
+    strategy: impl Strategy,
+    stop_signal: tokio::sync::oneshot::Receiver<()>,
+    output: &mut Option<crate::timer_observations::CapturedPendingTimers>,
+) -> Result<BacktestReport, ApexesError> {
+    run_unified_event_loop_with_attribution(
+        config,
+        market_events,
+        clock,
+        executor,
+        liquidation_policy,
+        supplemental_fills,
+        ems,
+        strategy,
+        Some(stop_signal),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(TimerOutput::Pending(output)),
+    )
+    .await
+}
+
+pub(crate) enum TimerOutput<'a> {
+    Timing {
+        explicit_stop: bool,
+        output: &'a mut Option<crate::timer_observations::CapturedTimerTurns>,
+    },
+    Pending(&'a mut Option<crate::timer_observations::CapturedPendingTimers>),
+}
+
+impl TimerOutput<'_> {
+    fn occupied(&self) -> bool {
+        match self {
+            Self::Timing { output, .. } => output.is_some(),
+            Self::Pending(output) => output.is_some(),
+        }
+    }
+
+    fn requires_explicit_stop(&self) -> bool {
+        match self {
+            Self::Timing { explicit_stop, .. } => *explicit_stop,
+            Self::Pending(_) => true,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -415,10 +484,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     observations: Option<&mut Option<crate::observation_receipt::CapturedObservations>>,
     mut periodic: Option<&mut crate::periodic_capture::PeriodicCapture>,
     diagnostic: Option<&mut dyn crate::periodic_capture::FinalStopDiagnostic>,
-    timer_output: Option<(
-        bool,
-        &mut Option<crate::timer_observations::CapturedTimerTurns>,
-    )>,
+    timer_output: Option<TimerOutput<'_>>,
 ) -> Result<BacktestReport, ApexesError> {
     let instruments_by_symbol: HashMap<String, Instrument> = config
         .instruments
@@ -526,13 +592,15 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     let timer_capacity = strategy.timer_capacity();
     if timer_output
         .as_ref()
-        .is_some_and(|(_, output)| output.is_some() || timer_capacity.is_none())
+        .is_some_and(|output| output.occupied() || timer_capacity.is_none())
     {
         return Err(ApexesError::InvalidBacktestConfig {
             reason: "timer capture requires fresh output and opt-in strategy".into(),
         });
     }
-    let require_explicit_timer_stop = timer_output.as_ref().is_some_and(|(required, _)| *required);
+    let require_explicit_timer_stop = timer_output
+        .as_ref()
+        .is_some_and(TimerOutput::requires_explicit_stop);
     let mut explicit_timer_stop = false;
     let mut timer_capture = None;
     let mut timer_schedule = if let Some(capacity) = timer_capacity {
@@ -1906,12 +1974,19 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
             reason: "timer capture requires acknowledged explicit stop".into(),
         });
     }
-    if let (Some((_, output)), Some(capture)) = (timer_output, timer_capture) {
-        *output = Some(
-            capture
-                .finish()
-                .map_err(crate::timer_observations::capture_error)?,
-        );
+    if let (Some(output), Some(capture)) = (timer_output, timer_capture) {
+        use crate::timer_observations::capture_error;
+        match output {
+            TimerOutput::Timing { output, .. } => {
+                *output = Some(capture.finish().map_err(capture_error)?);
+            }
+            TimerOutput::Pending(output) => {
+                let schedule = timer_schedule.as_ref().ok_or_else(|| {
+                    capture_error(crate::timer_observations::TimerReplayError::Schedule)
+                })?;
+                *output = Some(capture.finish_pending(schedule).map_err(capture_error)?);
+            }
+        }
     }
 
     Ok(BacktestReport {
@@ -3122,6 +3197,229 @@ mod tests {
                 )
                 .await
             }
+        }
+    }
+
+    struct PendingTimerStrategy {
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        trace: TimerTrace,
+    }
+
+    impl Strategy for PendingTimerStrategy {
+        fn timer_capacity(&self) -> Option<usize> {
+            Some(4)
+        }
+        fn initialize_timers(
+            &mut self,
+            registration: &mut apexes_strategy::timer::TimerRegistration<'_>,
+        ) -> Result<(), apexes_strategy::timer::TimerError> {
+            let start = registration.watermark();
+            registration.schedule(start + Duration::seconds(2))?;
+            registration.schedule(start + Duration::seconds(10))?;
+            let cancelled = registration.schedule(start + Duration::seconds(8))?;
+            assert!(registration.cancel(cancelled));
+            Ok(())
+        }
+        fn on_timer(
+            &mut self,
+            observation: apexes_strategy::timer::TimerObservation,
+            registration: &mut apexes_strategy::timer::TimerRegistration<'_>,
+        ) -> Result<(), apexes_strategy::timer::TimerError> {
+            self.trace
+                .lock()
+                .unwrap()
+                .push(("timer", observation.observed_at));
+            registration.schedule(registration.watermark() + Duration::seconds(4))?;
+            let cancelled =
+                registration.schedule(registration.watermark() + Duration::seconds(3))?;
+            assert!(registration.cancel(cancelled));
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+            Ok(())
+        }
+        fn on_market_event(&mut self, _: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
+            self.trace.lock().unwrap().push(("market", ctx.now));
+            Vec::new()
+        }
+    }
+
+    async fn run_pending_timer_fixture(
+        clock: BacktestClock,
+        events: impl Stream<Item = MarketEvent> + Unpin,
+        strategy: impl Strategy,
+        stop: tokio::sync::oneshot::Receiver<()>,
+        output: &mut Option<crate::timer_observations::CapturedPendingTimers>,
+    ) -> Result<BacktestReport, ApexesError> {
+        let engine = Arc::new(Mutex::new(MatchingEngine::new(
+            zero_cost_model(None),
+            dec!(0.5),
+        )));
+        let executor = Arc::new(MatchingEngineOrderExecutor::new(engine.clone()));
+        let ems = Arc::new(apexes_ems::InMemoryEms::new(
+            Arc::new(crate::ems_adapter::MatchingEngineChildOrderSink::new(
+                engine,
+            )),
+            Arc::new(apexes_strategy::PriceAndFeeScorer),
+            HashMap::new(),
+            None,
+        ));
+        run_unified_event_loop_with_pending_timer_capture_on_stop(
+            unified_loop_config(dec!(10000), None, HashMap::new()),
+            events,
+            clock,
+            executor,
+            Arc::new(BacktestLiquidationPolicy),
+            NeverFillSupplementalFillSource,
+            ems,
+            strategy,
+            stop,
+            output,
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn actual_pending_timer_stop_capture_retains_and_replays_exact_schedule() {
+        use crate::timer_observations::{CapturedPendingTimers, qualify_pending_timer_replay};
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = tokio::time::Instant::now();
+        let clock = BacktestClock::with_observation_source(move || {
+            t0 + Duration::from_std(start.elapsed()).unwrap()
+        });
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let trace = TimerTrace::default();
+        let mut output = None;
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            run_pending_timer_fixture(
+                clock,
+                futures::stream::pending(),
+                PendingTimerStrategy {
+                    stop: Some(tx),
+                    trace: trace.clone(),
+                },
+                rx,
+                &mut output,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(report.trades.is_empty());
+        let evidence = output.unwrap();
+        assert_eq!(evidence.capture.turns.len(), 1);
+        assert_eq!(evidence.pending.watermark, t0 + Duration::seconds(2));
+        assert_eq!(evidence.pending.last_id, 5);
+        assert_eq!(
+            evidence
+                .pending
+                .pending
+                .iter()
+                .map(|p| (p.deadline, p.id.get()))
+                .collect::<Vec<_>>(),
+            vec![
+                (t0 + Duration::seconds(6), 4),
+                (t0 + Duration::seconds(10), 2)
+            ]
+        );
+        assert_eq!(
+            *trace.lock().unwrap(),
+            vec![("timer", t0 + Duration::seconds(2))]
+        );
+        let scope = [(apexes_core::Venue::Binance, "BTCUSDT".into())];
+        let expected = evidence.receipt.clone();
+        let dir =
+            std::env::temp_dir().join(format!("apexes-pending-stop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("pending.json");
+        let mut wrong = expected.clone();
+        wrong.sha256 = "0".repeat(64);
+        assert!(evidence.retain_verified_new(&path, &wrong, &scope).is_err());
+        assert!(!path.exists());
+        evidence
+            .retain_verified_new(&path, &expected, &scope)
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            evidence
+                .retain_verified_new(&path, &expected, &scope)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let retained = CapturedPendingTimers::decode_verified(&bytes, &expected, &scope).unwrap();
+        assert_eq!(retained, evidence);
+        let mut mutated = retained.clone();
+        mutated.pending.last_id += 1;
+        assert!(
+            CapturedPendingTimers::decode_verified(
+                &serde_json::to_vec(&mutated).unwrap(),
+                &expected,
+                &scope
+            )
+            .is_err()
+        );
+        let mut noncanonical = bytes.clone();
+        noncanonical.push(b'\n');
+        assert!(CapturedPendingTimers::decode_verified(&noncanonical, &expected, &scope).is_err());
+        let replay_trace = TimerTrace::default();
+        qualify_pending_timer_replay(
+            &expected,
+            &retained.capture,
+            &scope,
+            &retained.pending,
+            &mut PendingTimerStrategy {
+                stop: None,
+                trace: replay_trace.clone(),
+            },
+            |_, _, _| panic!("quiet-only timer capture must not replay market events"),
+        )
+        .unwrap();
+        assert_eq!(*trace.lock().unwrap(), *replay_trace.lock().unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_timer_capture_requires_explicit_stop_and_completed_turn() {
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        for case in 0..3 {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut tx = Some(tx);
+            let mut first = true;
+            if case == 2 {
+                tx.take().unwrap().send(()).unwrap();
+            }
+            let events = futures::stream::poll_fn(move |_| {
+                if std::mem::take(&mut first) {
+                    return std::task::Poll::Ready(Some(trade_event(dec!(100), t0)));
+                }
+                if case == 0 {
+                    drop(tx.take());
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(None)
+                }
+            });
+            let trace = TimerTrace::default();
+            let mut output = None;
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                run_pending_timer_fixture(
+                    BacktestClock::with_observation_source(move || t0),
+                    events,
+                    PendingTimerStrategy {
+                        stop: None,
+                        trace: trace.clone(),
+                    },
+                    rx,
+                    &mut output,
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(result.is_err());
+            assert!(output.is_none());
+            assert_eq!(trace.lock().unwrap().len(), usize::from(case != 2));
         }
     }
 
