@@ -188,6 +188,73 @@ impl FeeReferenceReceipt {
     }
 }
 
+/// Canonical offline input format. Source time and rate are assertions by
+/// its producer; the digest alone does not authenticate that producer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeeReferenceSource {
+    pub version: u32,
+    pub rows: Vec<FeeReferenceObservation>,
+}
+
+impl FeeReferenceSource {
+    fn decode(bytes: &[u8], expected_sha256: &str) -> Result<Self, E> {
+        use sha2::{Digest, Sha256};
+        if bytes.is_empty()
+            || bytes.len() > MAX_BYTES
+            || !digest_valid(expected_sha256)
+            || format!("{:x}", Sha256::digest(bytes)) != expected_sha256
+        {
+            return Err(E::Identity);
+        }
+        let source: Self = serde_json::from_slice(bytes).map_err(|_| E::FeeMismatch)?;
+        if source.version != 1
+            || source.rows.len() > MAX_ROWS
+            || serde_json::to_vec(&source).map_err(|_| E::FeeMismatch)? != bytes
+        {
+            return Err(E::FeeMismatch);
+        }
+        Ok(source)
+    }
+}
+
+impl FeeReferenceReceipt {
+    /// Derive the reference from actual independently selected source bytes,
+    /// not a caller-supplied digest paired with unrelated observations.
+    pub fn from_source_bytes(
+        boundary: &CoherentCheckpointReceipt,
+        owner_sha256: &str,
+        expected_source_sha256: &str,
+        bytes: &[u8],
+    ) -> Result<Self, E> {
+        let source = FeeReferenceSource::decode(bytes, expected_source_sha256)?;
+        Self::build(boundary, owner_sha256, expected_source_sha256, source.rows)
+    }
+
+    /// Verify exact source-byte selection and every retained observation.
+    pub fn verify_source_bytes(
+        &self,
+        selected: &FeeReferenceSelection<'_>,
+        bytes: &[u8],
+    ) -> Result<(), E> {
+        selected.verify(self)?;
+        let source = FeeReferenceSource::decode(bytes, selected.source_sha256)?;
+        if source.rows != self.rows {
+            return Err(E::FeeMismatch);
+        }
+        Ok(())
+    }
+
+    pub fn verify_source_file(
+        &self,
+        selected: &FeeReferenceSelection<'_>,
+        path: &Path,
+    ) -> Result<(), E> {
+        let bytes = read_bounded_receipt_file(path, MAX_BYTES).map_err(|_| E::FeeMismatch)?;
+        self.verify_source_bytes(selected, &bytes)
+    }
+}
+
 /// Inputs independently selected at the reference collection boundary.
 pub struct FeeReferenceSelection<'a> {
     pub boundary: &'a CoherentCheckpointReceipt,
