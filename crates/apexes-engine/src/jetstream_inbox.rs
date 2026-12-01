@@ -153,13 +153,9 @@ impl InboxTail {
 /// Token-based connection for the finite companion. Never use default
 /// addresses, plaintext remote credentials, or advertised server redirects.
 pub async fn connect() -> Result<async_nats::Client, String> {
-    apexes_message_bus::connection::ConnectionConfig::from_env(
-        "APEXES_INBOX_NATS_URL",
-        "APEXES_INBOX_NATS_TOKEN",
-        "APEXES_INBOX_NATS_CA",
-    )?
-    .connect()
-    .await
+    apexes_message_bus::connection::ConnectionConfig::from_env("APEXES_INBOX_NATS")?
+        .connect()
+        .await
 }
 
 #[cfg(test)]
