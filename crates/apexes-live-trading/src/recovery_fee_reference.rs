@@ -442,9 +442,37 @@ impl FeeReferenceReceipt {
         instruments: &[apexes_core::Instrument],
         fills: &[apexes_core::Fill],
     ) -> Result<crate::ClosingFeeMarkEvidence, E> {
+        self.compare_execution(selected, captured, instruments, fills)?;
+        self.compare_closing(selected, captured, instruments)
+    }
+
+    /// Qualify a source-bound offline valuation against the selected
+    /// chronological fills, complete wallets, local fee attribution, gross
+    /// realized P&L and closing marks. Does not establish external
+    /// authenticity, journal completeness, or actual recovery authority.
+    pub fn compare_source_with_ownership_and_closing(
+        &self,
+        selected: &FeeReferenceSelection<'_>,
+        source_bytes: &[u8],
+        captured: &apexes_backtest::ledger_evidence::LedgerEvidence,
+        instruments: &[apexes_core::Instrument],
+        fills: &[apexes_core::Fill],
+        ownership: &crate::FeeOwnershipSelection<'_>,
+    ) -> Result<crate::ClosingFeeMarkEvidence, E> {
+        self.verify_source_bytes(selected, source_bytes)?;
+        self.compare_execution_with_ownership(selected, captured, instruments, fills, ownership)?;
+        crate::recovery_pnl::compare_fee_bearing_pnl(captured, instruments, fills)?;
+        self.compare_closing(selected, captured, instruments)
+    }
+
+    fn compare_closing(
+        &self,
+        selected: &FeeReferenceSelection<'_>,
+        captured: &apexes_backtest::ledger_evidence::LedgerEvidence,
+        instruments: &[apexes_core::Instrument],
+    ) -> Result<crate::ClosingFeeMarkEvidence, E> {
         use crate::recovery_ledger::{exact_add, exact_mul};
         use std::collections::BTreeMap;
-        self.compare_execution(selected, captured, instruments, fills)?;
         let fees = captured.fee_valuation.as_ref().ok_or(E::FeeMismatch)?;
         let through = selected.boundary.checkpoint.cursor.observed_at;
         let mut rates = BTreeMap::new();
