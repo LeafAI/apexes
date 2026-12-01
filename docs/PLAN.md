@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent F07.02 increment (issue #265): [operator monitoring](operator-monitoring.md) adds periodic status heartbeats, independent feed freshness, recent refusal reasons, limit alerts, session-bound P&L changes and heartbeat telemetry. External alert delivery and live incident qualification remain open.
+
 Independent F07.01 increment (issue #264): [evidence-bound release authorization](promotion-lifecycle.md) binds exact version/configuration/runtime and accepted validation receipts to expiring operator approvals, serialized activation and explicit rollback. Production launch enforcement and authenticated operator ingress remain open.
 
 Independent F06.03 increment (issue #263): [shared-account strategy ownership and attribution](multi-strategy.md) adds native capital partitions, strategy clients, fee-aware inventory attribution, fixed-reference P&L and journal recovery under capital and risk gates. Live orchestration and realized P&L remain open.
