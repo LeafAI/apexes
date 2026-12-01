@@ -73,6 +73,16 @@ fn verify_market_prefix(
         predecessor.cursor,
         boundary.checkpoint.cursor,
     )?;
+    verify_market_projection(predecessor, selected, &captured)?;
+    Ok(captured)
+}
+
+pub(crate) fn verify_market_projection(
+    predecessor: &CheckpointReceipt,
+    selected: &TimerReplaySelection<'_>,
+    captured: &CapturedObservations,
+) -> Result<()> {
+    use TimerCheckpointInspectionError::MarketPrefix;
     let timing = &selected.evidence.pending.capture;
     let market = timing
         .turns
@@ -88,7 +98,7 @@ fn verify_market_prefix(
     {
         return Err(MarketPrefix);
     }
-    Ok(captured)
+    Ok(())
 }
 
 /// This initial qualification deliberately requires complete direct
@@ -653,6 +663,102 @@ mod tests {
             Err(TimerCheckpointInspectionError::State)
         ));
         assert_eq!(initialized.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn combined_attachment_is_canonical_and_independently_selected() {
+        use crate::timer_checkpoint_attachment::{
+            TimerAttachmentSelection, attachment_sha256, decode_attachment, encode_attachment,
+        };
+        use apexes_strategy::{
+            PeriodicExecutionPrefix,
+            periodic_journal::{PeriodicFillRow, PeriodicJournalRows, PeriodicOrderRow},
+        };
+        let f = fixture();
+        let rows = PeriodicJournalRows {
+            orders: vec![PeriodicOrderRow {
+                id: f.snapshot.orders[0].id.0,
+                intent: 1,
+                terminal_sequence: Some(1),
+                sha256: [1; 32],
+            }],
+            fills: f
+                .snapshot
+                .fills
+                .iter()
+                .enumerate()
+                .map(|(i, fill)| PeriodicFillRow {
+                    id: fill.id,
+                    order_id: fill.order_id,
+                    delivery_sequence: i as i64 + 1,
+                    sha256: [2; 32],
+                })
+                .collect(),
+        };
+        let execution = PeriodicExecutionPrefix {
+            owner_sha256: "a".repeat(64),
+            run_scope: f.boundary.run_scope,
+            last_intent: 1,
+            fill_sequence: 2,
+            terminal_sequence: 1,
+            order_count: 1,
+            fill_count: 2,
+            journal_sha256: rows.journal_sha256(),
+            rows,
+        };
+        let selected = TimerAttachmentSelection {
+            predecessor: &f.previous,
+            closing: &f.boundary.checkpoint,
+            execution: &execution,
+            timer: &f.evidence.receipt,
+            scope: &scope(),
+        };
+        let market = CapturedObservations::decode_durable(
+            f.snapshot.capture.as_ref().unwrap(),
+            f.previous.cursor,
+            f.boundary.checkpoint.cursor,
+        )
+        .unwrap();
+        let bytes = encode_attachment(&selected, &market, &f.evidence).unwrap();
+        let digest = attachment_sha256(&bytes);
+        let (decoded, timers) = decode_attachment(&bytes, &digest, &selected).unwrap();
+        assert_eq!(
+            decoded.encode_durable().unwrap(),
+            market.encode_durable().unwrap()
+        );
+        assert_eq!(timers, f.evidence);
+        assert!(decode_attachment(&bytes, &"0".repeat(64), &selected).is_err());
+        for mut changed in [
+            bytes[..bytes.len() - 1].to_vec(),
+            [bytes.as_slice(), b"x"].concat(),
+            bytes.clone(),
+            bytes.clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut bytes)| {
+            if i == 2 {
+                bytes[0] ^= 1;
+            }
+            if i == 3 {
+                bytes[8] ^= 0x80;
+            }
+            bytes
+        }) {
+            let forged = attachment_sha256(&changed);
+            assert!(decode_attachment(&changed, &forged, &selected).is_err());
+            changed.clear();
+        }
+        let mut reordered = execution.clone();
+        reordered.rows.fills[0].delivery_sequence = 2;
+        reordered.rows.fills[1].delivery_sequence = 1;
+        assert!(reordered.valid_rows());
+        let wrong = TimerAttachmentSelection {
+            execution: &reordered,
+            ..selected
+        };
+        assert!(decode_attachment(&bytes, &digest, &wrong).is_err());
+        assert!(encode_attachment(&wrong, &market, &f.evidence).is_err());
     }
 
     #[test]

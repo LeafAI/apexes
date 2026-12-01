@@ -460,6 +460,24 @@ impl OrderManager {
         })
     }
 
+    /// Controlled diagnostic of the real atomic stop attachment write.
+    /// Requalifies the independently selected execution prefix under lock,
+    /// always rolls back, and never consumes the process-local claim.
+    pub async fn stage_coherent_attachment_rollback(
+        &mut self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        envelope: &[u8],
+        capture: &[u8],
+        selected: &apexes_strategy::PeriodicExecutionPrefix,
+    ) -> Result<(), crate::CheckpointStoreError> {
+        let prefix =
+            self.completed_periodic_prefix(previous, selected.run_scope, selected.last_intent)?;
+        self.store
+            .stage_coherent_boundary_rollback(previous, cursor, envelope, prefix, capture, selected)
+            .await
+    }
+
     /// Explicit diagnostic only. Writes the actual checkpoint rows in a
     /// transaction that always rolls back. No running-loop integration.
     pub async fn stage_periodic_batch_rollback(
