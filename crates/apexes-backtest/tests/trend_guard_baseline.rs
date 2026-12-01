@@ -739,16 +739,14 @@ fn reference_replay(
     registry
         .register::<Arc<CompositeRiskChecker>, ()>(
             (),
-            Arc::new(
-                CompositeRiskChecker::new().with_pre_trade_check(Box::new(LimitChecker::new(
-                    RiskLimits {
-                        max_order_quantity: Some(quantity_limit),
-                        max_position_per_symbol: Some(dec!(1)),
-                        max_order_notional: Some(dec!(75)),
-                        ..Default::default()
-                    },
-                ))),
-            ),
+            Arc::new(CompositeRiskChecker::new().with_pre_trade_check(Box::new(
+                LimitChecker::new(RiskLimits {
+                    max_order_quantity: Some(quantity_limit),
+                    max_position_per_symbol: Some(dec!(1)),
+                    max_order_notional: Some(dec!(75)),
+                    ..Default::default()
+                }),
+            ))),
         )
         .unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
