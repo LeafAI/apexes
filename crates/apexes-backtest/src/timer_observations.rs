@@ -1,6 +1,6 @@
 //! Versioned notification-only timer/market transcript. Each turn preserves
 //! the complete due batch, followed by an optional market observation.
-//! This is a caller-supplied evidence/replay contract, not live capture or
+//! Runtime capture and offline replay retain timing evidence only, not
 //! proof of source completeness. Legacy market-only receipts are unchanged.
 
 use apexes_core::{ApexesError, MarketEvent, Venue};
@@ -172,6 +172,92 @@ impl TimerReceipt {
 pub struct CapturedTimerTurns {
     pub receipt: TimerReceipt,
     pub turns: Vec<TimerTurn>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DurableTimerEnvelope {
+    version: u32,
+    capture: CapturedTimerTurns,
+}
+
+impl CapturedTimerTurns {
+    /// Maximum canonical envelope size, including JSON delimiters and header.
+    pub const MAX_DURABLE_BYTES: usize = MAX_BYTES + MAX_TURNS + 4096;
+
+    /// Canonical versioned timing-only evidence. Scope is selected separately,
+    /// and must match the receipt. This is not a recovery checkpoint.
+    pub fn encode_durable(&self, scope: &[(Venue, String)]) -> Result<Vec<u8>, TimerReplayError> {
+        self.receipt.verify(scope, &self.turns)?;
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            version: u32,
+            capture: &'a CapturedTimerTurns,
+        }
+        let bytes = serde_json::to_vec(&Envelope {
+            version: 1,
+            capture: self,
+        })
+        .map_err(|_| TimerReplayError::Encoding)?;
+        if bytes.len() > Self::MAX_DURABLE_BYTES {
+            return Err(TimerReplayError::Capacity);
+        }
+        Ok(bytes)
+    }
+
+    /// Refuse noncanonical or altered bytes and mismatched independent receipt.
+    pub fn decode_verified(
+        bytes: &[u8],
+        expected: &TimerReceipt,
+        scope: &[(Venue, String)],
+    ) -> Result<Self, TimerReplayError> {
+        if bytes.is_empty() || bytes.len() > Self::MAX_DURABLE_BYTES {
+            return Err(TimerReplayError::Capacity);
+        }
+        let envelope: DurableTimerEnvelope =
+            serde_json::from_slice(bytes).map_err(|_| TimerReplayError::Encoding)?;
+        if envelope.version != 1 {
+            return Err(TimerReplayError::Encoding);
+        }
+        if &envelope.capture.receipt != expected {
+            return Err(TimerReplayError::Receipt);
+        }
+        if envelope.capture.encode_durable(scope)? != bytes {
+            return Err(TimerReplayError::Encoding);
+        }
+        Ok(envelope.capture)
+    }
+
+    /// Verify before creating an exclusive new file and sync file/directory.
+    /// Failure is not acknowledgement; a partial new file may remain.
+    pub fn retain_verified_new(
+        &self,
+        path: &std::path::Path,
+        expected: &TimerReceipt,
+        scope: &[(Venue, String)],
+    ) -> std::io::Result<()> {
+        use std::io::{self, Write};
+        if &self.receipt != expected {
+            return Err(io::Error::other(TimerReplayError::Receipt));
+        }
+        let bytes = self.encode_durable(scope).map_err(io::Error::other)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let directory = std::fs::File::open(parent)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.open(path)?;
+        output.write_all(&bytes)?;
+        output.sync_all()?;
+        directory.sync_all()
+    }
 }
 
 pub(crate) struct TimerCapture {
@@ -370,6 +456,41 @@ mod tests {
     fn market(s: &mut Fixture, _: &MarketEvent, now: DateTime<Utc>) -> Result<(), ApexesError> {
         s.trace.push(("market", now));
         Ok(())
+    }
+
+    #[test]
+    fn durable_timer_capture_requires_exact_receipt_scope_and_canonical_bytes() {
+        let turns = sample();
+        let receipt = TimerReceipt::build(at(0), 3, &scope(), &turns).unwrap();
+        let capture = CapturedTimerTurns {
+            receipt: receipt.clone(),
+            turns,
+        };
+        let bytes = capture.encode_durable(&scope()).unwrap();
+        assert_eq!(
+            CapturedTimerTurns::decode_verified(&bytes, &receipt, &scope()).unwrap(),
+            capture
+        );
+        let mut wrong = receipt.clone();
+        wrong.sha256 = "a".repeat(64);
+        assert!(CapturedTimerTurns::decode_verified(&bytes, &wrong, &scope()).is_err());
+        assert!(
+            CapturedTimerTurns::decode_verified(
+                &bytes,
+                &receipt,
+                &[(Venue::Binance, "ETHUSDT".into())]
+            )
+            .is_err()
+        );
+        let mut noncanonical = bytes.clone();
+        noncanonical.push(b'\n');
+        assert!(CapturedTimerTurns::decode_verified(&noncanonical, &receipt, &scope()).is_err());
+        let mut altered = capture.clone();
+        altered.turns[0].due.pop();
+        assert!(altered.encode_durable(&scope()).is_err());
+        let altered_bytes =
+            serde_json::to_vec(&serde_json::json!({"version":1,"capture":altered})).unwrap();
+        assert!(CapturedTimerTurns::decode_verified(&altered_bytes, &receipt, &scope()).is_err());
     }
 
     #[test]

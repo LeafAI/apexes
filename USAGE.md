@@ -179,4 +179,12 @@ For historical DEX trades, use `apexes_market_data_chain::FinalizedDexTradeReade
 
 To use a finalized DEX archive in the engine backtest CLI, add `--dex-backtest-config dex.json` to `apexes-engine --launch-config launch.json`. See the [selection format and restrictions](docs/superpowers/specs/2026-12-01-apexes-dex-backtest-cli-design.md). The archive must cover the entire requested UTC day range.
 
+For timer timing evidence, library callers can encode a successful CapturedTimerTurns via encode_durable(scope) and retain it using retain_verified_new(path, expected_receipt, scope). Independently retain the TimerReceipt and configured scope for later verification. The offline engine utility verifies and retains exact canonical bytes in a new file:
+
+```sh
+cargo run --locked -p apexes-engine --bin apexes-timer-observation-timing -- --capture capture.json --receipt receipt.json --scope scope.json --output timing.json
+```
+
+The scope file is a JSON array of [venue, symbol] pairs. The utility refuses existing output, mismatched receipt/scope and noncanonical bytes, and syncs file and directory on success. A partial new file may remain after I/O failure; it is not acknowledged evidence. This timing export grants no managed checkpoint, execution or startup authority.
+
 For live DEX retry/restart qualification, dispatch the `DEX public RPC qualification` Actions workflow or explicitly run `APEXES_DEX_RPC_URL=https://ethereum-rpc.publicnode.com python3 scripts/qualify_dex_rpc_reconnect.py --protocol v2` (or `--protocol v3`). The hosted workflow runs both protocols. Inspect the retained run log and require both a successful exit and `qualified: true`. Ordinary CI remains independent of public RPC availability.
