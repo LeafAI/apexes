@@ -1,0 +1,96 @@
+import copy
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from production_release_gate import GATES, check, unique_pairs
+
+COMMIT = "a" * 40
+RELEASE = "b" * 64
+
+
+class ReleaseGateTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        gates = {}
+        for name, kind in GATES.items():
+            content = f"fixture only: {name}".encode()
+            path = self.root / (name + ".txt")
+            path.write_bytes(content)
+            gates[name] = {
+                "kind": kind, "status": "passed", "reviewer": "fixture-reviewer",
+                "evidence": path.name, "sha256": hashlib.sha256(content).hexdigest(),
+            }
+        self.manifest = {
+            "schema_version": 1, "commit": COMMIT, "release_sha256": RELEASE,
+            "gates": gates,
+        }
+
+    def check(self, manifest=None):
+        return check(self.manifest if manifest is None else manifest,
+                     self.root, COMMIT, RELEASE)
+
+    def test_complete_dossier_never_authorizes_deployment(self):
+        result = self.check()
+        self.assertTrue(result["dossier_complete"])
+        self.assertFalse(result["deployment_authorized"])
+        self.assertEqual(result["failures"], [])
+
+    def test_missing_extra_and_wrong_release_fail_closed(self):
+        for field, value in [("commit", "c" * 40), ("release_sha256", "d" * 64),
+                             ("schema_version", True)]:
+            changed = copy.deepcopy(self.manifest)
+            changed[field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.check(changed)
+        del self.manifest["gates"]["physical_gpu"]
+        with self.assertRaises(ValueError):
+            self.check()
+        self.manifest["gates"]["unknown"] = {}
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_synthetic_or_unapproved_evidence_does_not_clear_gate(self):
+        gate = self.manifest["gates"]["postgres_recovery"]
+        gate["kind"] = "synthetic_postgres_recovery"
+        self.manifest["gates"]["critical_defects"]["status"] = "blocked"
+        self.manifest["gates"]["physical_gpu"]["reviewer"] = " "
+        result = self.check()
+        self.assertFalse(result["dossier_complete"])
+        self.assertEqual({x["gate"] for x in result["failures"]},
+                         {"postgres_recovery", "critical_defects", "physical_gpu"})
+
+    def test_changed_deleted_and_reused_bytes_refused(self):
+        gates = self.manifest["gates"]
+        (self.root / gates["workspace_ci"]["evidence"]).write_text("changed")
+        (self.root / gates["binance_testnet_halt"]["evidence"]).unlink()
+        other = gates["binance_testnet_startup"]
+        gates["binance_testnet_reconnect"].update(
+            evidence=other["evidence"], sha256=other["sha256"])
+        result = self.check()
+        self.assertEqual({x["gate"] for x in result["failures"]},
+                         {"workspace_ci", "binance_testnet_halt", "binance_testnet_reconnect"})
+
+    def test_paths_must_stay_inside_dossier(self):
+        gate = self.manifest["gates"]["workspace_ci"]
+        for path in ["../outside", str(self.root / gate["evidence"])]:
+            with self.subTest(path=path):
+                changed = copy.deepcopy(self.manifest)
+                changed["gates"]["workspace_ci"]["evidence"] = path
+                self.assertFalse(self.check(changed)["dossier_complete"])
+        (self.root / "link").symlink_to(self.root / gate["evidence"])
+        gate["evidence"] = "link"
+        self.assertFalse(self.check()["dossier_complete"])
+
+    def test_duplicate_json_keys_refused(self):
+        with self.assertRaises(ValueError):
+            json.loads('{"status":"blocked","status":"passed"}',
+                       object_pairs_hook=unique_pairs)
+
+
+if __name__ == "__main__":
+    unittest.main()
