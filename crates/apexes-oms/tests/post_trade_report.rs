@@ -59,10 +59,7 @@ async fn apply(
     outcome: CapitalOutcome,
 ) {
     assert_eq!(
-        store
-            .apply(account, Uuid::new_v4(), command)
-            .await
-            .unwrap(),
+        store.apply(account, Uuid::new_v4(), command).await.unwrap(),
         outcome
     );
 }
@@ -82,7 +79,13 @@ async fn report_reconciles_native_flows_exposure_refusals_and_freeze() {
     assert_eq!(empty.sequence, 0);
     assert_eq!(empty.opening, empty.closing);
     let order = Uuid::new_v4();
-    apply(&store, &account, &reserve(order, dec!(3)), CapitalOutcome::Applied).await;
+    apply(
+        &store,
+        &account,
+        &reserve(order, dec!(3)),
+        CapitalOutcome::Applied,
+    )
+    .await;
     apply(
         &store,
         &account,
@@ -180,7 +183,10 @@ async fn report_reconciles_native_flows_exposure_refusals_and_freeze() {
     assert_ne!(report.journal_sha256, empty.journal_sha256);
     let reopened = AccountCapitalStore::new(pool.clone()).await.unwrap();
     assert_eq!(reopened.post_trade_report(&account).await.unwrap(), report);
-    assert_eq!(reopened.verify(&account).await.unwrap().balances(), &closing);
+    assert_eq!(
+        reopened.verify(&account).await.unwrap().balances(),
+        &closing
+    );
     let json = serde_json::to_string(&report).unwrap();
     assert_eq!(
         serde_json::from_str::<apexes_oms::account_capital::PostTradeReport>(&json).unwrap(),
