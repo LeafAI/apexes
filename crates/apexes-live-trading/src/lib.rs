@@ -36,7 +36,7 @@ mod recovery_fee_mark;
 pub mod recovery_fee_reference;
 pub use recovery_fee_mark::{ClosingFeeMarkEvidence, ClosingFeeMarkRate, ClosingFeeRevaluation};
 mod recovery_fee_ownership;
-pub use recovery_fee_ownership::OpeningTrackedAssetEvidence;
+pub use recovery_fee_ownership::{FeeOwnershipSelection, OpeningTrackedAssetEvidence};
 mod recovery_pnl;
 mod recovery_rounding;
 pub use recovery_fee::{ThirdAssetFeeEvidence, ThirdAssetFeeRate};
