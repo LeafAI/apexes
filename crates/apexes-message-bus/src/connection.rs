@@ -146,6 +146,7 @@ impl ConnectionConfig {
         let mut options = options
             .require_tls(self.tls)
             .connection_timeout(Duration::from_secs(3))
+            .ping_interval(Duration::from_secs(2))
             .max_reconnects(self.servers.len())
             .retain_servers_order()
             .ignore_discovered_servers();

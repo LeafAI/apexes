@@ -17,6 +17,7 @@ curl -fsSL --retry 3 --retry-all-errors --retry-max-time 90 --connect-timeout 10
     -o "$tmp/client.whl"
 printf '%s  %s\n' fc7d01f68957462220d6bdce310cad1707eeb5fbd369903d84217b18ea341c0e "$tmp/client.whl" | sha256sum -c -
 python3 -m zipfile -e "$tmp/client.whl" "$tmp/site"
+PYTHONPATH="$tmp/site" python3 -B -m unittest discover -s scripts -p test_qualify_jetstream_remote.py
 PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream.py --nats-server "$tmp/nats-server"
 PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream_replicas.py --nats-server "$tmp/nats-server"
 PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream_scopes.py --nats-server "$tmp/nats-server"
@@ -26,6 +27,26 @@ if [[ "${1:-}" == --rust ]]; then
     APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-message-bus --locked --test jetstream_connection -- --ignored --test-threads=1
     APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-message-bus --locked --test jetstream_publisher -- --ignored --test-threads=1
     APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-engine --locked --bin apexes-engine inbox_backtest::tests::real_broker_gateway_to_engine_recovery -- --ignored --exact --test-threads=1
+    if [[ "${2:-}" == --partition ]]; then
+        # Compile unprivileged; only the resulting dedicated test executable
+        # runs inside the disposable network namespace.
+        cargo test -p apexes-message-bus --locked --test jetstream_remote --no-run --message-format=json > "$tmp/remote-build.json"
+        remote_worker="$(python3 - "$tmp/remote-build.json" <<'PYTHON'
+import json
+import pathlib
+import sys
+
+with open(sys.argv[1]) as source:
+    records = [json.loads(line) for line in source]
+workers = {record["executable"] for record in records
+           if record.get("reason") == "compiler-artifact"
+           and record.get("target", {}).get("name") == "jetstream_remote"
+           and record.get("executable") and record.get("profile", {}).get("test")}
+assert len(workers) == 1, "expected one compiled remote integration test"
+print(pathlib.Path(workers.pop()).resolve(strict=True))
+PYTHON
+)"
+    fi
 fi
 
 # Opt-in privileged Linux qualification. The Python launcher creates a
@@ -33,9 +54,17 @@ fi
 if [[ "${2:-}" == --partition || "${1:-}" == --partition ]]; then
     command -v ip >/dev/null
     command -v nft >/dev/null
-    if [[ "$(id -u)" == 0 ]]; then
-        PYTHONPATH="$tmp/site" python3 -B scripts/qualify_jetstream_partition.py --nats-server "$tmp/nats-server"
-    else
-        sudo -n env PYTHONPATH="$tmp/site" python3 -B scripts/qualify_jetstream_partition.py --nats-server "$tmp/nats-server"
+    run_partition() {
+        if [[ "$(id -u)" == 0 ]]; then
+            PYTHONPATH="$tmp/site" python3 -B "$@"
+        else
+            sudo -n env PYTHONPATH="$tmp/site" python3 -B "$@"
+        fi
+    }
+    run_partition scripts/qualify_jetstream_partition.py --nats-server "$tmp/nats-server"
+    command -v openssl >/dev/null
+    run_partition scripts/qualify_jetstream_remote.py --nats-server "$tmp/nats-server"
+    if [[ -n "${remote_worker:-}" ]]; then
+        run_partition scripts/qualify_jetstream_remote.py --nats-server "$tmp/nats-server" --rust-test "$remote_worker"
     fi
 fi
