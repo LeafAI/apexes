@@ -174,3 +174,58 @@ pub(crate) fn compare_external_fee_ownership(
     }
     Ok(())
 }
+
+/// Independent offline wallet/ownership selection. The caller supplies
+/// the selected predecessor and complete chronological journal; this does
+/// not inspect a database or prove that omitted cash movements never occurred.
+pub struct FeeOwnershipSelection<'a> {
+    pub predecessor: &'a CheckpointReceipt,
+    pub allocation: &'a OpeningTrackedAssetEvidence,
+    pub opening: &'a OpeningWalletEvidence,
+    pub closing: &'a WalletEvidence,
+}
+
+impl FeeOwnershipSelection<'_> {
+    pub(crate) fn compare_account(
+        &self,
+        boundary: &apexes_oms::CoherentCheckpointReceipt,
+        owner: &str,
+        instruments: &[Instrument],
+        fills: &[Fill],
+    ) -> Result<(), E> {
+        if &self.opening.predecessor != self.predecessor
+            || self.predecessor.identity != boundary.checkpoint.identity
+            || self.predecessor.cursor.ordinal >= boundary.checkpoint.cursor.ordinal
+            || self.predecessor.cursor.observed_at > boundary.checkpoint.cursor.observed_at
+            || [&self.opening.wallet, self.closing].iter().any(|w| {
+                w.owner_fingerprint != owner
+                    || w.venue != Venue::Binance
+                    || w.asset_class != AssetClass::Spot
+                    || !w.account_wide_complete
+            })
+        {
+            return Err(E::Identity);
+        }
+        let initial = &self.opening.wallet.window;
+        let final_window = &self.closing.window;
+        if initial.started_at < self.predecessor.cursor.observed_at
+            || initial.finished_at < initial.started_at
+            || initial.finished_at > boundary.checkpoint.cursor.observed_at
+            || final_window.started_at < boundary.checkpoint.cursor.observed_at
+            || final_window.finished_at < final_window.started_at
+            || fills.iter().any(|f| {
+                f.filled_at < initial.finished_at
+                    || f.filled_at > boundary.checkpoint.cursor.observed_at
+            })
+            || !fills.windows(2).all(|w| w[0].filled_at < w[1].filled_at)
+        {
+            return Err(E::Interval);
+        }
+        crate::recovery_ledger::compare_account_cash_flows(
+            &self.opening.wallet,
+            self.closing,
+            instruments,
+            fills,
+        )
+    }
+}

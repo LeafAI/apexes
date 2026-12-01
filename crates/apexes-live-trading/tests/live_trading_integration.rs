@@ -567,12 +567,9 @@ async fn liquidation_breach_is_logged_but_never_submits_an_order() {
     assert_eq!(gateway.submit_count.load(Ordering::SeqCst), 1);
 }
 
-/// A `MarketDataProvider` whose stream delivers one seed-position-
-/// enabling delay, then a sequence of `MarketEvent::Trade` prices for
-/// the same symbol (to drive `MarketConditionMonitor`'s jump
-/// detection), then stays open via `futures::stream::pending()`.
+/// Gate both price observations on the actual seed fill callback.
 struct DelayedPriceJumpProvider {
-    prices: Vec<rust_decimal::Decimal>,
+    filled: tokio::sync::watch::Receiver<bool>,
 }
 
 #[async_trait]
@@ -581,22 +578,67 @@ impl MarketDataProvider for DelayedPriceJumpProvider {
         &self,
         _instruments: &[Instrument],
     ) -> Result<BoxStream<'static, MarketEvent>, apexes_core::ApexesError> {
-        let prices = self.prices.clone();
-        let events =
-            futures::stream::iter(prices.into_iter().enumerate().map(|(i, price)| TradeEvent {
-                symbol: "BTCUSDT".to_string(),
-                venue: Venue::Binance,
-                price,
-                quantity: dec!(1),
-                side: None,
-                trade_id: None,
-                timestamp: Utc.with_ymd_and_hms(2026, 1, 1, 0, i as u32, 0).unwrap(),
-            }))
-            .then(|trade| async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                MarketEvent::Trade(trade)
-            });
+        let mut filled = self.filled.clone();
+        let events = futures::stream::once(async move {
+            filled
+                .wait_for(|ready| *ready)
+                .await
+                .expect("seed fill signal");
+            futures::stream::iter([dec!(100), dec!(135)].into_iter().enumerate().map(
+                |(i, price)| {
+                    MarketEvent::Trade(TradeEvent {
+                        symbol: "BTCUSDT".into(),
+                        venue: Venue::Binance,
+                        price,
+                        quantity: dec!(1),
+                        side: None,
+                        trade_id: None,
+                        timestamp: Utc.with_ymd_and_hms(2026, 1, 1, 0, i as u32, 0).unwrap(),
+                    })
+                },
+            ))
+        })
+        .flatten();
         Ok(Box::pin(events.chain(futures::stream::pending())))
+    }
+}
+
+struct PriceJumpStopProbe {
+    seed: OrderId,
+    filled: tokio::sync::watch::Sender<bool>,
+    stop: Option<oneshot::Sender<()>>,
+    market_count: usize,
+}
+
+impl Strategy for PriceJumpStopProbe {
+    fn on_fill(&mut self, outcome: &apexes_strategy::FillOutcome<'_>) {
+        assert_eq!(outcome.fill.order_id, self.seed);
+        assert_eq!(outcome.fill.quantity, dec!(1));
+        assert_eq!(outcome.source, apexes_strategy::FillSource::Supplemental);
+        self.filled.send(true).expect("market subscription alive");
+    }
+
+    fn on_market_event(&mut self, event: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
+        assert_eq!(ctx.positions.get("BTCUSDT").unwrap().quantity, dec!(1));
+        let MarketEvent::Trade(trade) = event else {
+            panic!("expected trade")
+        };
+        self.market_count += 1;
+        match self.market_count {
+            1 => assert_eq!(trade.price, dec!(100)),
+            2 => {
+                assert_eq!(trade.price, dec!(135));
+                // The loop has awaited the de-risking submission, if any,
+                // before invoking this callback.
+                self.stop
+                    .take()
+                    .expect("one completed jump")
+                    .send(())
+                    .unwrap();
+            }
+            _ => panic!("unexpected market event"),
+        }
+        Vec::new()
     }
 }
 
@@ -673,9 +715,9 @@ async fn extreme_price_jump_is_logged_but_never_submits_an_order_by_default() {
     });
     // 100 -> 135 is a 35% jump, well past the 10% threshold configured
     // in seed_leveraged_long_config.
-    let provider: Arc<dyn MarketDataProvider> = Arc::new(DelayedPriceJumpProvider {
-        prices: vec![dec!(100), dec!(135)],
-    });
+    let (filled, ready) = tokio::sync::watch::channel(false);
+    let provider: Arc<dyn MarketDataProvider> =
+        Arc::new(DelayedPriceJumpProvider { filled: ready });
     let registry = registry_with(gateway.clone() as Arc<dyn ExecutionGateway>, provider);
 
     let store = OrderStore::new(POSTGRES_URL).await.unwrap();
@@ -695,20 +737,24 @@ async fn extreme_price_jump_is_logged_but_never_submits_an_order_by_default() {
     .chain(futures::stream::pending());
 
     let (tx, rx_stop) = oneshot::channel();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let _ = tx.send(());
-    });
-
-    let report = run_live_trading(
-        seed_leveraged_long_config(false), // auto_derisk_live: false (default)
-        &registry,
-        BuyOnceStrategy { bought: true }, // emits no intents
-        order_manager,
-        exchange_updates,
-        rx_stop,
+    let report = tokio::time::timeout(
+        Duration::from_secs(15),
+        run_live_trading(
+            seed_leveraged_long_config(false), // auto_derisk_live: false (default)
+            &registry,
+            PriceJumpStopProbe {
+                seed: order_id,
+                filled,
+                stop: Some(tx),
+                market_count: 0,
+            },
+            order_manager,
+            exchange_updates,
+            rx_stop,
+        ),
     )
     .await
+    .expect("seed fill and both price callbacks must complete")
     .unwrap();
 
     // The seeded order's fill was applied to the ledger...
@@ -732,9 +778,9 @@ async fn extreme_price_jump_submits_a_partial_close_when_auto_derisk_live_is_tru
         inner: MockExecutionGateway::new(),
         submit_count: AtomicUsize::new(0),
     });
-    let provider: Arc<dyn MarketDataProvider> = Arc::new(DelayedPriceJumpProvider {
-        prices: vec![dec!(100), dec!(135)],
-    });
+    let (filled, ready) = tokio::sync::watch::channel(false);
+    let provider: Arc<dyn MarketDataProvider> =
+        Arc::new(DelayedPriceJumpProvider { filled: ready });
     let registry = registry_with(gateway.clone() as Arc<dyn ExecutionGateway>, provider);
 
     let store = OrderStore::new(POSTGRES_URL).await.unwrap();
@@ -754,20 +800,24 @@ async fn extreme_price_jump_submits_a_partial_close_when_auto_derisk_live_is_tru
     .chain(futures::stream::pending());
 
     let (tx, rx_stop) = oneshot::channel();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let _ = tx.send(());
-    });
-
-    let report = run_live_trading(
-        seed_leveraged_long_config(true), // auto_derisk_live: true
-        &registry,
-        BuyOnceStrategy { bought: true },
-        order_manager,
-        exchange_updates,
-        rx_stop,
+    let report = tokio::time::timeout(
+        Duration::from_secs(15),
+        run_live_trading(
+            seed_leveraged_long_config(true), // auto_derisk_live: true
+            &registry,
+            PriceJumpStopProbe {
+                seed: order_id,
+                filled,
+                stop: Some(tx),
+                market_count: 0,
+            },
+            order_manager,
+            exchange_updates,
+            rx_stop,
+        ),
     )
     .await
+    .expect("seed fill and both price callbacks must complete")
     .unwrap();
 
     assert_eq!(report.trades.len(), 1);
