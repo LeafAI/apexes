@@ -232,7 +232,12 @@ impl ValidationPlan {
         mut execute: impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
     ) -> Result<String, ResearchError> {
         self.validate(store)?;
-        let plan_id = retain(store, ArtifactKind::Configuration, "walk-forward-plan", self)?;
+        let plan_id = retain(
+            store,
+            ArtifactKind::Configuration,
+            "walk-forward-plan",
+            self,
+        )?;
         let mut folds = Vec::with_capacity(self.folds.len());
         for fold in &self.folds {
             let selection = self.run_selection(store, &fold.training, &mut execute)?;
@@ -325,7 +330,9 @@ impl ValidationPlan {
 }
 
 fn aggregate_verdict(folds: &[FoldResult], holdout: &CaseResult, stress: &[CaseResult]) -> Verdict {
-    if folds.iter().all(|fold| fold.forward.verdict == Verdict::Accepted)
+    if folds
+        .iter()
+        .all(|fold| fold.forward.verdict == Verdict::Accepted)
         && holdout.verdict == Verdict::Accepted
         && stress.iter().all(|case| case.verdict == Verdict::Accepted)
     {
@@ -341,7 +348,12 @@ impl ValidationReceipt {
         store: &ResearchStore,
         result_id: &str,
     ) -> Result<(Self, ValidationPlan), ResearchError> {
-        let receipt: Self = load(store, result_id, ArtifactKind::Result, "walk-forward-result")?;
+        let receipt: Self = load(
+            store,
+            result_id,
+            ArtifactKind::Result,
+            "walk-forward-result",
+        )?;
         let plan: ValidationPlan = load(
             store,
             &receipt.plan_id,
