@@ -603,10 +603,18 @@ fn research_receipt_replays_retained_strategy_dataset_and_costs() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-fn v2_comparison_fixture() -> Vec<MarketEvent> {
+fn comparison_closes() -> Vec<Decimal> {
     let mut closes = vec![dec!(100); 8];
     closes.extend((1..=12).map(|i| dec!(100) + Decimal::from(i) * dec!(0.5)));
     closes.extend([dec!(98); 8]);
+    closes
+}
+
+fn v2_comparison_fixture() -> Vec<MarketEvent> {
+    closed_bar_fixture(comparison_closes())
+}
+
+fn closed_bar_fixture(closes: Vec<Decimal>) -> Vec<MarketEvent> {
     let prices: Vec<_> = closes
         .iter()
         .flat_map(|price| std::iter::repeat_n(*price, 30))
@@ -699,7 +707,11 @@ const REFERENCE_CANDIDATES: [&str; 4] = [
 ];
 
 fn alternative_fixture(include_benchmark: bool) -> Vec<MarketEvent> {
-    let mut events = v2_comparison_fixture();
+    let mut closes = comparison_closes();
+    // Extend the shared dip with a recovery and subsequent observation
+    // events, so a mean-reversion exit can actually arrive and fill.
+    closes.extend([dec!(101); 8]);
+    let mut events = closed_bar_fixture(closes);
     if include_benchmark {
         // Both instruments have identical bar boundaries; benchmark is
         // observed before the target at equal close times. It stays flat.

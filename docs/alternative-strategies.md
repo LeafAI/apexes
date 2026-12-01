@@ -34,8 +34,10 @@ cargo test --locked -p apexes-backtest --test trend_guard_baseline alternative_ 
 ```
 
 Every candidate receives the same unsealed, observation-ordered fixture from
-the V2 comparison (flat, rising and falling ETH prices) plus flat BTC bars
-on identical boundaries. Each independent run starts with 1,000 USDT,
+the V2 comparison (flat, rising and falling ETH prices) extended by eight
+one-minute recovery bars at 101 USDT, plus flat BTC bars on identical
+boundaries. The recovery supplies both an exit signal for mean reversion
+and subsequent events for its delayed order to execute. Each independent run starts with 1,000 USDT,
 10 bps taker fees, 500 ms causal order latency and a fresh engine limit checker:
 maximum order quantity 1, maximum position quantity 1, maximum order notional
 75 USDT. A repeated run must reproduce its normalized economic report,
