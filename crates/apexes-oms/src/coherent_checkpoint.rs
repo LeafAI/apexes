@@ -651,6 +651,41 @@ impl OrderStore {
         prefix: CompletedPrefix,
         capture: Option<&[u8]>,
     ) -> Result<CoherentCheckpointReceipt> {
+        self.write_coherent_boundary(previous, cursor, envelope, prefix, capture, None)
+            .await
+    }
+
+    pub(crate) async fn stage_coherent_boundary_rollback(
+        &mut self,
+        previous: &CheckpointReceipt,
+        cursor: StateCursor,
+        envelope: &[u8],
+        prefix: CompletedPrefix,
+        capture: &[u8],
+        expected: &apexes_strategy::PeriodicExecutionPrefix,
+    ) -> Result<()> {
+        self.write_coherent_boundary(
+            previous,
+            cursor,
+            envelope,
+            prefix,
+            Some(capture),
+            Some(expected),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_coherent_boundary(
+        &mut self,
+        previous: &CheckpointReceipt,
+        cursor: StateCursor,
+        envelope: &[u8],
+        prefix: CompletedPrefix,
+        capture: Option<&[u8]>,
+        rollback_selection: Option<&apexes_strategy::PeriodicExecutionPrefix>,
+    ) -> Result<CoherentCheckpointReceipt> {
         if capture.is_some_and(|bytes| bytes.is_empty() || bytes.len() > 68 * 1024 * 1024) {
             return Err(CheckpointStoreError::Boundary);
         }
@@ -675,6 +710,23 @@ impl OrderStore {
             let mut receipt = witness(&mut tx, prefix, next.clone()).await?;
             lock_batch(&mut tx).await?;
             require_absent(&mut tx).await?;
+            if let Some(expected) = rollback_selection {
+                let rows = periodic_rows(&mut tx, &receipt).await?;
+                let actual = apexes_strategy::PeriodicExecutionPrefix {
+                    owner_sha256: format!("{:x}", Sha256::digest(owner.as_bytes())),
+                    rows,
+                    run_scope: receipt.run_scope,
+                    last_intent: receipt.last_intent,
+                    fill_sequence: receipt.fill_sequence,
+                    terminal_sequence: receipt.terminal_sequence,
+                    order_count: receipt.order_count,
+                    fill_count: receipt.fill_count,
+                    journal_sha256: receipt.journal_sha256.clone(),
+                };
+                if !actual.valid_rows() || &actual != expected {
+                    return Err(CheckpointStoreError::JournalChanged);
+                }
+            }
             receipt.capture_sha256 = capture.map(|bytes| format!("{:x}",Sha256::digest(bytes)));
             let head_json = serde_json::to_string(&next).map_err(|_| CheckpointStoreError::Corrupt)?;
             write_head(&mut tx, owner, Some(previous), &next, &head_json, envelope).await?;
@@ -684,7 +736,13 @@ impl OrderStore {
             Ok(receipt)
         }.await;
         let result = identity_guard.qualify(&mut tx, result).await;
-        finish(tx, result).await
+        if rollback_selection.is_some() {
+            // Never expose a receipt for an uncommitted boundary.
+            tx.rollback().await?;
+            result
+        } else {
+            finish(tx, result).await
+        }
     }
 
     /// Exercise the actual owner-bound head and terminal boundary write
