@@ -27,3 +27,7 @@ Retain the lineage receipt separately using exclusive private synced creation.
 Neither a detached proposal nor successful rollback establishes live recovery
 authority. Next steps require a design for committed generation lineage,
 concurrent ownership, real exchange reconciliation and risk/ledger recovery.
+
+Implementation status: only detached receipt, retained proposal and read-only
+replay qualification are implemented in this batch. Transactional turnover
+qualification described above remains prospective.
