@@ -554,6 +554,116 @@ mod combined_tests {
             .unwrap()
             .1 = dec!(401);
         assert_eq!(check(&rates, &changed, &allocation), Err(E::FeeMismatch));
+        // The source-bound offline path must qualify the same external
+        // fee without changing the public recovery admission restriction.
+        use crate::recovery_fee_reference::{
+            FeeReferenceObservation, FeeReferenceReceipt, FeeReferenceSelection, FeeReferenceSource,
+        };
+        use sha2::{Digest, Sha256};
+        let owner = "e".repeat(64);
+        let mut opening = opening.clone();
+        opening.wallet.owner_fingerprint = owner.clone();
+        let mut closing = closing.clone();
+        closing.owner_fingerprint = owner.clone();
+        let mut allocation = allocation.clone();
+        allocation.owner_fingerprint = owner.clone();
+        let source = FeeReferenceSource {
+            version: 1,
+            rows: vec![
+                FeeReferenceObservation {
+                    venue: Venue::Binance,
+                    asset: "BNB".into(),
+                    quote: "USDT".into(),
+                    available_at: at(1),
+                    rate: dec!(300),
+                },
+                FeeReferenceObservation {
+                    venue: Venue::Binance,
+                    asset: "BNB".into(),
+                    quote: "USDT".into(),
+                    available_at: at(10),
+                    rate: dec!(400),
+                },
+            ],
+        };
+        let bytes = serde_json::to_vec(&source).unwrap();
+        let source_digest = format!("{:x}", Sha256::digest(&bytes));
+        let reference =
+            FeeReferenceReceipt::from_source_bytes(&boundary, &owner, &source_digest, &bytes)
+                .unwrap();
+        let selected = FeeReferenceSelection {
+            boundary: &boundary,
+            owner_sha256: &owner,
+            source_sha256: &source_digest,
+            receipt_sha256: reference.sha256(),
+        };
+        let qualify = |opening: &OpeningWalletEvidence,
+                       closing: &WalletEvidence,
+                       allocation: &OpeningTrackedAssetEvidence,
+                       captured: &LedgerEvidence| {
+            reference.compare_source_with_ownership_and_closing(
+                &selected,
+                &bytes,
+                captured,
+                &instruments,
+                &fills,
+                &crate::FeeOwnershipSelection {
+                    predecessor: &allocation.predecessor,
+                    allocation,
+                    opening,
+                    closing,
+                },
+            )
+        };
+        let result = qualify(&opening, &closing, &allocation, &captured).unwrap();
+        assert_eq!(result.symbols, marks.symbols);
+        let mut altered = closing.clone();
+        altered.balances.get_mut("BNB").unwrap().free += dec!(0.01);
+        assert!(qualify(&opening, &altered, &allocation, &captured).is_err());
+        let mut altered = closing.clone();
+        altered.balances.get_mut("BNB").unwrap().locked = dec!(0.01);
+        assert!(qualify(&opening, &altered, &allocation, &captured).is_err());
+        let mut altered = closing.clone();
+        altered.owner_fingerprint = "0".repeat(64);
+        assert!(qualify(&opening, &altered, &allocation, &captured).is_err());
+        let mut altered = opening.clone();
+        altered.wallet.window.finished_at = at(3);
+        assert!(qualify(&altered, &closing, &allocation, &captured).is_err());
+        let mut altered = allocation.clone();
+        altered.balances.insert(0, ("BNB".into(), dec!(1)));
+        assert!(qualify(&opening, &closing, &altered, &captured).is_err());
+        let mut altered = captured.clone();
+        altered.realized_pnl[0].1 += dec!(1);
+        assert!(qualify(&opening, &closing, &allocation, &altered).is_err());
+        let mut altered = source.rows.clone();
+        altered[0].rate = dec!(301);
+        let forged =
+            FeeReferenceReceipt::build(&boundary, &owner, &source_digest, altered).unwrap();
+        let forged_selected = FeeReferenceSelection {
+            receipt_sha256: forged.sha256(),
+            ..selected
+        };
+        assert!(
+            forged
+                .verify_source_bytes(&forged_selected, &bytes)
+                .is_err()
+        );
+        let mut noncanonical = bytes.clone();
+        noncanonical.push(b' ');
+        let noncanonical_digest = format!("{:x}", Sha256::digest(&noncanonical));
+        assert!(
+            FeeReferenceReceipt::from_source_bytes(
+                &boundary,
+                &owner,
+                &noncanonical_digest,
+                &noncanonical
+            )
+            .is_err()
+        );
+        assert!(
+            FeeReferenceReceipt::from_source_bytes(&boundary, &owner, &"0".repeat(64), &bytes)
+                .is_err()
+        );
         // The price-only conversion instrument is still considered an owned
         // base by the current public recovery gate. Do not relax that gate.
         assert!(matches!(
