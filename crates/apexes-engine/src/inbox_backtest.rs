@@ -384,8 +384,8 @@ mod tests {
             selected.prefix_count = 8;
             let mut tail = InboxTail::bind(&selected, client, Duration::from_secs(3), 1).await.unwrap();
             for event in expected { assert_eq!(tail.next_event().await.unwrap(), Some(event)); }
-            assert!(tail.next_event().await.err().unwrap().contains("idle limit"));
-            assert!(tail.next_event().await.err().unwrap().contains("stopped after failure"));
+            assert!(tail.next_event().await.err().unwrap().contains("idle budget"));
+            assert!(tail.next_event().await.err().unwrap().contains("previously failed"));
 
         }).await.expect("bounded gateway-to-engine qualification");
     }

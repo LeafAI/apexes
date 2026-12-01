@@ -287,7 +287,6 @@ impl InboxTail {
             || durable != inbox.state.durable
             || !(1..=1024).contains(&target)
             || !(1..=10).contains(&max_empty_pulls)
-            || inbox.high_water()? > u64::from(target)
         {
             return Err("invalid tail identity, bounds or existing prefix".into());
         }
@@ -302,17 +301,28 @@ impl InboxTail {
         })
     }
 
+    pub fn committed_prefix(&self) -> Result<u64, String> {
+        self.inbox.high_water()
+    }
+
+    /// Preflight retained input without advancing the read cursor.
+    pub fn retained_event(&self, sequence: u64) -> Result<Option<MarketEvent>, String> {
+        if sequence > self.target {
+            return Ok(None);
+        }
+        self.inbox.event(sequence)
+    }
+
     /// A clean end means the explicitly selected target has been reached,
     /// not that an exchange or stream is complete. Idle budget exhaustion,
     /// storage/transport failure and sequence conflicts are terminal errors.
     /// Drop the whole tail on cancellation; do not repoll a cancelled pull.
     pub async fn next_event(&mut self) -> Result<Option<MarketEvent>, String> {
-        if self.finished {
+        if self.next_sequence > self.target {
             return Ok(None);
         }
-        if self.next_sequence > self.target {
-            self.finished = true;
-            return Ok(None);
+        if self.finished {
+            return Err("tail previously failed or was cancelled; reopen explicitly".into());
         }
         // Mark terminal before awaiting so cancellation cannot silently retry.
         self.finished = true;

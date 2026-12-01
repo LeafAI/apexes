@@ -106,18 +106,8 @@ pub async fn capture(
     Ok(captured)
 }
 
-/// Pull-driven capture and replay of a bounded producer prefix. A fresh
-/// caller reads from sequence one, never from an alleged effects cursor.
-/// Existing committed events are returned from local storage; newly received
-/// events are committed and confirmed by the broker before being returned.
-pub struct InboxTail {
-    inbox: ConsumerInbox,
-    consumer: JetStreamConsumer,
-    next_sequence: u64,
-    target: u64,
-    max_empty_pulls: u8,
-    failed: bool,
-}
+/// Network-qualified engine adapter to the shared durable tail.
+pub struct InboxTail(apexes_message_bus::inbox::InboxTail);
 
 impl InboxTail {
     /// Bind a pre-provisioned durable and lock its existing journal. No
@@ -139,74 +129,24 @@ impl InboxTail {
             timeout,
         )
         .await?;
-        Ok(Self {
+        Ok(Self(apexes_message_bus::inbox::InboxTail::new(
             inbox,
             consumer,
-            next_sequence: 1,
-            target: u64::from(selection.prefix_count),
+            selection.prefix_count,
             max_empty_pulls,
-            failed: false,
-        })
+        )?))
     }
 
     pub fn committed_prefix(&self) -> Result<u64, String> {
-        self.inbox.high_water()
+        self.0.committed_prefix()
     }
 
-    /// Preflight retained input without advancing the in-process read cursor.
     pub fn retained_event(&self, sequence: u64) -> Result<Option<MarketEvent>, String> {
-        if sequence > self.target {
-            return Ok(None);
-        }
-        self.inbox.event(sequence)
+        self.0.retained_event(sequence)
     }
 
-    /// End successfully only after the selected sequence is returned. Empty
-    /// broker pulls are bounded idle waits, not evidence of prefix completion.
-    /// Any error permanently stops this handle. Dropping during an ack can
-    /// leave a committed event; reopen for a fresh replay, not effect resume.
     pub async fn next_event(&mut self) -> Result<Option<MarketEvent>, String> {
-        if self.failed {
-            return Err("inbox tail stopped after failure".into());
-        }
-        let result = self.advance().await;
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
-    }
-
-    async fn advance(&mut self) -> Result<Option<MarketEvent>, String> {
-        if self.next_sequence > self.target {
-            return Ok(None);
-        }
-        if let Some(event) = self.inbox.event(self.next_sequence)? {
-            self.next_sequence += 1;
-            return Ok(Some(event));
-        }
-        let mut empty = 0;
-        // At most the entire retained journal can be redelivered while
-        // seeking the next unseen sequence; never spin on exact duplicates.
-        for _ in 0..(1024 + u16::from(self.max_empty_pulls)) {
-            let Some(delivery) = self.consumer.next().await? else {
-                empty += 1;
-                if empty >= self.max_empty_pulls {
-                    return Err("inbox tail idle limit before target prefix".into());
-                }
-                continue;
-            };
-            let sequence = delivery.sequence();
-            let event = delivery.event().clone();
-            self.inbox.commit_and_ack(delivery).await?;
-            if sequence == self.next_sequence {
-                self.next_sequence += 1;
-                return Ok(Some(event));
-            }
-            if sequence > self.next_sequence {
-                return Err("inbox tail unexpected sequence".into());
-            }
-        }
-        Err("inbox tail redelivery limit before next event".into())
+        self.0.next_event().await
     }
 }
 
