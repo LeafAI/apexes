@@ -65,3 +65,6 @@ must pass before merge. This fixture evidence is not a claim that the
 Rust test has already passed. Physical multi-host quorum deployment,
 remote access controls, client reconnect under a running partition,
 production throughput and execution-state recovery remain open.
+
+For the combined routed TLS/account/partition experiment and bounded
+client reconnect policy, see [remote qualification](2026-12-01-apexes-jetstream-remote-design.md).

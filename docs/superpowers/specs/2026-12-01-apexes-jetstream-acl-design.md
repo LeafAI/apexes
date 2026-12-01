@@ -79,3 +79,6 @@ by the missing cc linker; hosted CI must validate actual adapter behavior.
 No production account, remote broker or exchange is contacted. Physical
 multi-host deployment, live partition reconnect and remote ACL operation
 remain unqualified; keep feature 8.3 In progress.
+
+For the combined routed TLS/account/partition experiment and bounded
+client reconnect policy, see [remote qualification](2026-12-01-apexes-jetstream-remote-design.md).
