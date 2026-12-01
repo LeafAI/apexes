@@ -8,6 +8,8 @@ license.workspace = true
 apexes-core = { path = "../apexes-core" }
 apexes-strategy = { path = "../apexes-strategy" }
 apexes-backtest = { path = "../apexes-backtest" }
+apexes-research = { path = "../apexes-research" }
+chrono = { workspace = true }
 async-trait = { workspace = true }
 rust_decimal = { workspace = true }
 serde = { workspace = true }
@@ -16,6 +18,5 @@ tokio = { workspace = true, features = ["process", "io-util", "macros", "rt-mult
 tracing = { workspace = true }
 
 [dev-dependencies]
-chrono = { workspace = true }
 futures = { workspace = true }
 rust_decimal_macros = "1.40"

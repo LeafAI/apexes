@@ -7,6 +7,7 @@
 //! deliberately NOT a native dynamic-library plugin, since Rust has no
 //! stable ABI and that approach would require `unsafe` code).
 
+pub mod constrained;
 pub mod evaluator;
 pub mod external_process;
 pub mod grid_search;

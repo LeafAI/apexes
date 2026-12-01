@@ -684,6 +684,7 @@ version = "0.1.0"
 dependencies = [
  "apexes-backtest",
  "apexes-core",
+ "apexes-research",
  "apexes-strategy",
  "async-trait",
  "chrono",
