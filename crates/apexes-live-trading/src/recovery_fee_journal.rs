@@ -17,6 +17,10 @@ pub struct SelectedFeeJournalEvidence<'a> {
     pub ownership: FeeOwnershipSelection<'a>,
     pub conversion_scope: &'a crate::ConversionScopeEvidence,
     pub observations: &'a crate::ObservationBoundaryEvidence,
+    /// Independently collected terminal and account-wide open-order evidence.
+    pub window: &'a crate::RecoveryEvidenceWindow,
+    /// Historical inspection time selected independently of supplied windows.
+    pub inspected_at: chrono::DateTime<chrono::Utc>,
 }
 
 struct FeeJournal {
@@ -85,12 +89,36 @@ impl CoherentRecoverySelection {
             .reference
             .verify_source_bytes(&evidence.selection, evidence.source_bytes)?;
         let journal = self.load_fee_journal(store, ems_postgres_url).await?;
-        if journal.snapshot.orders.iter().any(|o| {
-            o.created_at < evidence.ownership.opening.wallet.window.finished_at
-                || o.created_at > self.receipt().checkpoint.cursor.observed_at
-        }) {
-            return Err(E::Interval.into());
-        }
+        crate::recovery_evidence_window::validate_evidence_window(
+            evidence.window,
+            &journal.snapshot,
+            self.receipt().checkpoint.cursor.observed_at,
+            self.predecessor.owner_fingerprint(),
+            evidence.inspected_at,
+        )?;
+        apexes_oms::compare_terminal_evidence(&journal.snapshot, &evidence.window.terminal_orders)?;
+        crate::recovery_wallet::validate_wallet_evidence(
+            evidence.ownership.closing,
+            evidence.window,
+            self.predecessor.owner_fingerprint(),
+            evidence.inspected_at,
+            instruments,
+            &journal.fills,
+        )?;
+        // Include durable order creation and the terminal query start in the
+        // opening interval, rather than relying on fill timestamps alone.
+        crate::recovery_ledger::validate_ledger_continuity(
+            evidence.ownership.opening,
+            evidence.ownership.closing,
+            (
+                self.predecessor.receipt(),
+                self.predecessor.owner_fingerprint(),
+            ),
+            evidence.window,
+            &journal.snapshot,
+            instruments,
+            &journal.fills,
+        )?;
         let ledger = journal
             .capture
             .ledger
