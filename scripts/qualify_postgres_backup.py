@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -99,7 +100,7 @@ class Cluster:
         return {
             table: json.loads(self.sql(
                 f"SELECT coalesce(json_agg(t ORDER BY id), '[]')::text FROM {table} t;"
-            ))
+            ), parse_float=Decimal)
             for table in TABLES
         }
 
@@ -130,12 +131,20 @@ def qualify(binaries):
                 "00000000-0000-0000-0000-000000000002",
                 "00000000-0000-0000-0000-000000000003",
             )
-            restored.sql(duplicate, expected=3)
+            restored.sql(
+                "DO $$ BEGIN " + duplicate +
+                " RAISE EXCEPTION 'duplicate unexpectedly accepted'; "
+                "EXCEPTION WHEN unique_violation THEN NULL; END $$;"
+            )
             orphan = duplicate.replace("synthetic-trade", "orphan").replace(
                 "00000000-0000-0000-0000-000000000001",
                 "00000000-0000-0000-0000-000000000004",
             )
-            restored.sql(orphan, expected=3)
+            restored.sql(
+                "DO $$ BEGIN " + orphan +
+                " RAISE EXCEPTION 'orphan unexpectedly accepted'; "
+                "EXCEPTION WHEN foreign_key_violation THEN NULL; END $$;"
+            )
             if restored.snapshot() != before:
                 raise RuntimeError("constraint refusal mutated restored rows")
         return {
