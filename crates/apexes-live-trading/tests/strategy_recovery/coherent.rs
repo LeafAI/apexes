@@ -3995,6 +3995,72 @@ async fn no_completed_market_observation_does_not_publish_a_checkpoint() {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn combined_timer_attachment_rollback_preserves_claim_head_and_journal() {
+    exercise_combined_timer_attachment(AttachmentExercise::Rollback).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn combined_timer_attachment_commit_and_independent_readback() {
+    exercise_combined_timer_attachment(AttachmentExercise::Commit).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn combined_timer_attachment_write_refusal_consumes_claim() {
+    exercise_combined_timer_attachment(AttachmentExercise::Refusal).await;
+}
+
+#[derive(Clone, Copy)]
+enum AttachmentExercise {
+    Rollback,
+    Commit,
+    Refusal,
+}
+
+struct AttachmentReplayProbe {
+    value: u64,
+    start: chrono::DateTime<Utc>,
+    divergent: bool,
+}
+
+impl Strategy for AttachmentReplayProbe {
+    fn on_market_event(&mut self, _: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
+        unreachable!("fixture supplies the isolated market path")
+    }
+    fn checkpoint_schema_version(&self) -> Option<u32> {
+        Some(1)
+    }
+    fn checkpoint_payload(&self) -> Result<String, CheckpointError> {
+        Ok(self.value.to_string())
+    }
+    fn timer_capacity(&self) -> Option<usize> {
+        Some(2)
+    }
+    fn initialize_timers(
+        &mut self,
+        r: &mut apexes_strategy::timer::TimerRegistration<'_>,
+    ) -> Result<(), apexes_strategy::timer::TimerError> {
+        r.schedule(self.start + chrono::TimeDelta::seconds(1))?;
+        Ok(())
+    }
+    fn on_timer(
+        &mut self,
+        _: apexes_strategy::timer::TimerObservation,
+        r: &mut apexes_strategy::timer::TimerRegistration<'_>,
+    ) -> Result<(), apexes_strategy::timer::TimerError> {
+        self.value += 1000;
+        r.schedule(self.start + chrono::TimeDelta::seconds(3))?;
+        Ok(())
+    }
+    fn on_fill(&mut self, _: &FillOutcome<'_>) {
+        self.value += 100;
+    }
+    fn on_order_terminal(&mut self, _: &TerminalOutcome<'_>) {
+        self.value += if self.divergent { 10001 } else { 10000 };
+    }
+}
+
+async fn exercise_combined_timer_attachment(exercise: AttachmentExercise) {
     use apexes_backtest::{
         PortfolioLedger,
         observation_receipt::{CapturedObservations, FillObservationPrefix},
@@ -4007,7 +4073,9 @@ async fn combined_timer_attachment_rollback_preserves_claim_head_and_journal() {
         },
     };
     use apexes_live_trading::timer_checkpoint_attachment::{
-        TimerAttachmentSelection, attachment_sha256, encode_attachment, stage_attachment_rollback,
+        TimerAttachmentSelection, attachment_sha256, encode_attachment,
+        inspect_verified_attachment, proposed_boundary, publish_verified_attachment,
+        stage_attachment_rollback,
     };
     let fixture = Fixture::new().await;
     let selection = fixture.seed().await;
@@ -4180,7 +4248,7 @@ async fn combined_timer_attachment_rollback_preserves_claim_head_and_journal() {
         rows,
         receipt: timer.clone(),
     };
-    let envelope = capture(&Probe::new(43), identity(), through).unwrap();
+    let envelope = capture(&Probe::new(11153), identity(), through).unwrap();
     let closing =
         apexes_strategy::checkpoint::verify_checkpoint(&envelope, &identity(), through).unwrap();
     let execution = manager
@@ -4268,8 +4336,174 @@ async fn combined_timer_attachment_rollback_preserves_claim_head_and_journal() {
     blocker.rollback().await.unwrap();
     assert_eq!(fixture.claim_count().await, 1);
     assert!(!health.is_engaged());
-    drop(manager);
-    assert_old_head(&fixture, &selection).await;
+    if matches!(exercise, AttachmentExercise::Commit) {
+        let candidate = |divergent| AttachmentReplayProbe {
+            value: 42,
+            start,
+            divergent,
+        };
+        let market_path =
+            |s: &mut AttachmentReplayProbe, _: &MarketEvent, _: chrono::DateTime<Utc>| {
+                s.value += 11; // model complete market decision and order-attempt callback
+                Ok(())
+            };
+        let mut bad_timers = timers.clone();
+        if let SupplementalCallback::Fill { fill, .. } = &mut bad_timers.rows[0].callback {
+            fill.price += dec!(1);
+        }
+        bad_timers.receipt =
+            SupplementalTimerReceipt::build(&bad_timers.pending, &scope, &bad_timers.rows).unwrap();
+        let bad_selected = TimerAttachmentSelection {
+            timer: &bad_timers.receipt,
+            ..selected
+        };
+        let bad_bytes = encode_attachment(&bad_selected, &market, &bad_timers).unwrap();
+        assert!(
+            publish_verified_attachment(
+                &mut manager,
+                &bad_selected,
+                &envelope,
+                &bad_bytes,
+                &attachment_sha256(&bad_bytes),
+                candidate(false),
+                market_path
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            publish_verified_attachment(
+                &mut manager,
+                &selected,
+                &envelope,
+                &bytes,
+                &digest,
+                candidate(true),
+                market_path
+            )
+            .await
+            .is_err()
+        );
+        let before: Vec<u8> =
+            sqlx::query_scalar("SELECT envelope FROM strategy_checkpoint_head WHERE singleton")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            before,
+            capture(&Probe::new(42), identity(), cursor()).unwrap()
+        );
+        assert_eq!(fixture.claim_count().await, 1);
+        assert!(!health.is_engaged());
+        let expected = proposed_boundary(&selected, &digest).unwrap();
+        let acknowledged = publish_verified_attachment(
+            &mut manager,
+            &selected,
+            &envelope,
+            &bytes,
+            &digest,
+            candidate(false),
+            market_path,
+        )
+        .await
+        .unwrap();
+        assert_eq!(acknowledged, expected);
+        assert!(!health.is_engaged());
+        assert!(
+            publish_verified_attachment(
+                &mut manager,
+                &selected,
+                &envelope,
+                &bytes,
+                &digest,
+                candidate(false),
+                market_path
+            )
+            .await
+            .is_err()
+        );
+        drop(manager);
+        let mut store = fixture.store().await;
+        inspect_verified_attachment(
+            &mut store,
+            &fixture.url,
+            &selected,
+            &expected,
+            candidate(false),
+            market_path,
+        )
+        .await
+        .unwrap();
+        let mut wrong = expected.clone();
+        wrong.capture_sha256 = Some("0".repeat(64));
+        assert!(
+            inspect_verified_attachment(
+                &mut store,
+                &fixture.url,
+                &selected,
+                &wrong,
+                candidate(false),
+                market_path
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            inspect_verified_attachment(
+                &mut store,
+                &fixture.url,
+                &selected,
+                &expected,
+                candidate(true),
+                market_path
+            )
+            .await
+            .is_err()
+        );
+        let stored: Vec<u8> =
+            sqlx::query_scalar("SELECT capture FROM strategy_checkpoint_boundary WHERE singleton")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, bytes);
+        assert_eq!(fixture.claim_count().await, 1);
+        drop(store);
+    } else {
+        if matches!(exercise, AttachmentExercise::Refusal) {
+            // The detached preflight has already qualified the genuine journal.
+            // Exercise the lower-level write boundary with a forged selection:
+            // the transaction must independently reject it and consume the
+            // local attempt even though no checkpoint has been published.
+            assert!(
+                manager
+                    .publish_selected_coherent_attachment(
+                        selection.receipt(),
+                        through,
+                        &envelope,
+                        &forged_bytes,
+                        &forged
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(health.is_engaged());
+            assert!(
+                manager
+                    .publish_selected_coherent_attachment(
+                        selection.receipt(),
+                        through,
+                        &envelope,
+                        &bytes,
+                        &execution
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fixture.claim_count().await, 1);
+        }
+        drop(manager);
+        assert_old_head(&fixture, &selection).await;
+    }
     pool.close().await;
     fixture.cleanup().await;
 }

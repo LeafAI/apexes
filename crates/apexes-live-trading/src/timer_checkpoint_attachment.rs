@@ -1,8 +1,9 @@
 //! F04.02: bounded, separately selected combined timer/market attachment
-//! for the existing coherent checkpoint transaction. Diagnostic only:
-//! no new publication or restore authority.
+//! for controlled stop-only coherent checkpoint publication and inspection.
+//! No managed timer startup or restore authority.
 use crate::timer_checkpoint_inspection::{
-    TimerCheckpointInspectionError, TimerReplaySelection, verify_market_projection,
+    TimerCheckpointInspectionError, TimerReplaySelection, qualify_candidate_state,
+    verify_market_projection,
 };
 use apexes_backtest::{
     observation_receipt::CapturedObservations,
@@ -10,11 +11,13 @@ use apexes_backtest::{
         CapturedSupplementalTimers, SupplementalCallback, SupplementalTimerReceipt,
     },
 };
-use apexes_core::Venue;
+use apexes_core::{ApexesError, MarketEvent, Venue};
+use apexes_oms::{CoherentCheckpointReceipt, OrderManager, OrderStore};
 use apexes_strategy::{
-    PeriodicExecutionPrefix,
+    PeriodicExecutionPrefix, Strategy,
     checkpoint::{CheckpointReceipt, verify_checkpoint},
 };
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -33,7 +36,7 @@ pub enum TimerAttachmentError {
     Execution,
     #[error("timer/market evidence refused: {0}")]
     Evidence(#[from] TimerCheckpointInspectionError),
-    #[error("coherent attachment staging refused: {0}")]
+    #[error("coherent attachment database operation refused: {0}")]
     Store(#[from] apexes_oms::CheckpointStoreError),
 }
 type Result<T> = std::result::Result<T, TimerAttachmentError>;
@@ -305,6 +308,142 @@ pub async fn stage_attachment_rollback(
             envelope,
             bytes,
             selected.execution,
+        )
+        .await?;
+    Ok(())
+}
+
+/// Derive the exact proposed receipt from independently retained selections.
+/// This is not a publication acknowledgement or permission to recover.
+pub fn proposed_boundary(
+    selected: &TimerAttachmentSelection<'_>,
+    expected_sha256: &str,
+) -> Result<CoherentCheckpointReceipt> {
+    selected.header()?;
+    if !crate::strategy_recovery::digest_valid(expected_sha256) {
+        return Err(TimerAttachmentError::Encoding);
+    }
+    let e = selected.execution;
+    Ok(CoherentCheckpointReceipt {
+        version: 1,
+        checkpoint: selected.closing.clone(),
+        run_scope: e.run_scope,
+        last_intent: e.last_intent,
+        fill_sequence: e.fill_sequence,
+        terminal_sequence: e.terminal_sequence,
+        order_count: e.order_count,
+        fill_count: e.fill_count,
+        journal_sha256: e.journal_sha256.clone(),
+        capture_sha256: Some(expected_sha256.to_owned()),
+    })
+}
+
+/// Controlled quiescent stop only. Verify the independent attachment and
+/// actual durable callback payloads, replay into an isolated candidate,
+/// then commit with the *same* selected journal rechecked under write locks.
+/// The caller must reproduce the full market path without side effects and
+/// establish the explicit stop boundary; this is not a live runtime driver.
+/// A failed/uncertain write cannot be retried on the claimed manager.
+pub async fn publish_verified_attachment<S: Strategy>(
+    manager: &mut OrderManager,
+    selected: &TimerAttachmentSelection<'_>,
+    envelope: &[u8],
+    bytes: &[u8],
+    expected_sha256: &str,
+    candidate: S,
+    market_path: impl FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> std::result::Result<(), ApexesError>,
+) -> Result<CoherentCheckpointReceipt> {
+    let (market, timers) = decode_attachment(bytes, expected_sha256, selected)?;
+    let expected = proposed_boundary(selected, expected_sha256)?;
+    let snapshot = manager
+        .inspect_selected_coherent_candidate(
+            selected.predecessor,
+            selected.closing.cursor,
+            envelope,
+            selected.execution,
+        )
+        .await?;
+    qualify_candidate_state(
+        selected.predecessor,
+        selected.closing,
+        &TimerReplaySelection {
+            expected: selected.timer,
+            evidence: &timers,
+            scope: selected.scope,
+        },
+        &snapshot,
+        &market,
+        candidate,
+        market_path,
+    )?;
+    drop(snapshot);
+    let acknowledged = manager
+        .publish_selected_coherent_attachment(
+            selected.predecessor,
+            selected.closing.cursor,
+            envelope,
+            bytes,
+            selected.execution,
+        )
+        .await?;
+    if acknowledged != expected {
+        return Err(TimerAttachmentError::Encoding);
+    }
+    Ok(acknowledged)
+}
+
+/// Fresh owner/database-bound readback against a separately retained
+/// proposed/acknowledged boundary and independent attachment selection.
+/// Replays the exact committed bytes and rechecks the boundary after
+/// replay. Does not claim startup, mutate journals, or authorize trading.
+pub async fn inspect_verified_attachment<S: Strategy>(
+    store: &mut OrderStore,
+    ems_postgres_url: &str,
+    selected: &TimerAttachmentSelection<'_>,
+    expected: &CoherentCheckpointReceipt,
+    candidate: S,
+    market_path: impl FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> std::result::Result<(), ApexesError>,
+) -> Result<()> {
+    let digest = expected
+        .capture_sha256
+        .as_deref()
+        .ok_or(TimerAttachmentError::Encoding)?;
+    if &proposed_boundary(selected, digest)? != expected {
+        return Err(TimerAttachmentError::Encoding);
+    }
+    let snapshot = store
+        .inspect_coherent_recovery(
+            selected.predecessor,
+            expected,
+            &selected.execution.owner_sha256,
+            ems_postgres_url,
+        )
+        .await?;
+    let bytes = snapshot
+        .capture
+        .as_deref()
+        .ok_or(TimerAttachmentError::Encoding)?;
+    let (market, timers) = decode_attachment(bytes, digest, selected)?;
+    qualify_candidate_state(
+        selected.predecessor,
+        selected.closing,
+        &TimerReplaySelection {
+            expected: selected.timer,
+            evidence: &timers,
+            scope: selected.scope,
+        },
+        &snapshot,
+        &market,
+        candidate,
+        market_path,
+    )?;
+    drop(snapshot);
+    store
+        .inspect_coherent_recovery(
+            selected.predecessor,
+            expected,
+            &selected.execution.owner_sha256,
+            ems_postgres_url,
         )
         .await?;
     Ok(())

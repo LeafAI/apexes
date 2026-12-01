@@ -478,6 +478,63 @@ impl OrderManager {
             .await
     }
 
+    /// Read-only exact candidate snapshot; no publication or claim mutation.
+    pub async fn inspect_selected_coherent_candidate(
+        &mut self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        envelope: &[u8],
+        selected: &apexes_strategy::PeriodicExecutionPrefix,
+    ) -> Result<crate::CoherentRecoverySnapshot, crate::CheckpointStoreError> {
+        let prefix =
+            self.completed_periodic_prefix(previous, selected.run_scope, selected.last_intent)?;
+        self.store
+            .inspect_selected_coherent_candidate(previous, cursor, envelope, prefix, selected)
+            .await
+    }
+
+    /// Controlled stop-only publication; the caller must qualify attachment
+    /// semantics and actual replay before invoking this low-level writer.
+    /// Recheck the exact selected execution prefix under the write locks.
+    /// A cancelled/failed attempt consumes the claim and faults the gate.
+    pub async fn publish_selected_coherent_attachment(
+        &mut self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        envelope: &[u8],
+        capture: &[u8],
+        selected: &apexes_strategy::PeriodicExecutionPrefix,
+    ) -> Result<crate::CoherentCheckpointReceipt, crate::CheckpointStoreError> {
+        let prefix =
+            self.completed_periodic_prefix(previous, selected.run_scope, selected.last_intent);
+        struct AttemptGuard {
+            gate: Option<Arc<KillSwitch>>,
+            acknowledged: bool,
+        }
+        impl Drop for AttemptGuard {
+            fn drop(&mut self) {
+                if !self.acknowledged
+                    && let Some(gate) = &self.gate
+                {
+                    gate.fault("selected coherent attachment publication refused or uncertain");
+                }
+            }
+        }
+        let mut guard = AttemptGuard {
+            gate: self.kill_switch.clone(),
+            acknowledged: false,
+        };
+        self.claimed_checkpoint = None;
+        let result = self
+            .store
+            .publish_selected_coherent_attachment(
+                previous, cursor, envelope, prefix?, capture, selected,
+            )
+            .await;
+        guard.acknowledged = result.is_ok();
+        result
+    }
+
     /// Explicit diagnostic only. Writes the actual checkpoint rows in a
     /// transaction that always rolls back. No running-loop integration.
     pub async fn stage_periodic_batch_rollback(
