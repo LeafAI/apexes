@@ -380,7 +380,7 @@ impl CapturedPendingTimers {
     }
 }
 
-fn retain_new_bytes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn retain_new_bytes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path
         .parent()

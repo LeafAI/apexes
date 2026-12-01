@@ -201,6 +201,73 @@ impl SupplementalTimerReceipt {
     }
 }
 
+/// Completed explicit-stop evidence for inter-turn supplemental notifications.
+/// It does not prove raw batch completeness, settlement or durable acknowledgement.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapturedSupplementalTimers {
+    pub version: u32,
+    pub pending: CapturedPendingTimers,
+    pub rows: Vec<SupplementalCallbackRow>,
+    pub receipt: SupplementalTimerReceipt,
+}
+
+impl CapturedSupplementalTimers {
+    pub const MAX_DURABLE_BYTES: usize =
+        CapturedPendingTimers::MAX_DURABLE_BYTES + MAX_BYTES + MAX_CALLBACKS + 4096;
+
+    pub fn verify(
+        &self,
+        expected: &SupplementalTimerReceipt,
+        scope: &[(Venue, String)],
+    ) -> Result<(), TimerReplayError> {
+        if self.version != 1 || &self.receipt != expected {
+            return Err(TimerReplayError::Receipt);
+        }
+        expected.verify(&self.pending, scope, &self.rows)
+    }
+
+    pub fn encode_durable(&self, scope: &[(Venue, String)]) -> Result<Vec<u8>, TimerReplayError> {
+        self.verify(&self.receipt, scope)?;
+        let bytes = serde_json::to_vec(self).map_err(|_| TimerReplayError::Encoding)?;
+        if bytes.len() > Self::MAX_DURABLE_BYTES {
+            return Err(TimerReplayError::Capacity);
+        }
+        Ok(bytes)
+    }
+
+    pub fn decode_verified(
+        bytes: &[u8],
+        expected: &SupplementalTimerReceipt,
+        scope: &[(Venue, String)],
+    ) -> Result<Self, TimerReplayError> {
+        if bytes.is_empty() || bytes.len() > Self::MAX_DURABLE_BYTES {
+            return Err(TimerReplayError::Capacity);
+        }
+        let evidence: Self =
+            serde_json::from_slice(bytes).map_err(|_| TimerReplayError::Encoding)?;
+        evidence.verify(expected, scope)?;
+        if evidence.encode_durable(scope)? != bytes {
+            return Err(TimerReplayError::Encoding);
+        }
+        Ok(evidence)
+    }
+
+    /// Exclusive new private file, synced with its parent directory. An I/O
+    /// failure may leave a partial file but never acknowledges retention.
+    pub fn retain_verified_new(
+        &self,
+        path: &std::path::Path,
+        expected: &SupplementalTimerReceipt,
+        scope: &[(Venue, String)],
+    ) -> std::io::Result<()> {
+        self.verify(expected, scope)
+            .map_err(std::io::Error::other)?;
+        let bytes = self.encode_durable(scope).map_err(std::io::Error::other)?;
+        crate::timer_observations::retain_new_bytes(path, &bytes)
+    }
+}
+
 /// Verify the independently selected receipt before invoking any callbacks.
 /// Replay supplemental notifications in the captured inter-turn order, not
 /// through the OMS or risk pipeline. The market closure must reproduce the
@@ -564,6 +631,67 @@ mod tests {
         fn on_market_event(&mut self, _: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
             Vec::new()
         }
+    }
+
+    #[test]
+    fn durable_envelope_checks_independent_receipt_and_refuses_overwrite() {
+        let (pending, rows) = sample();
+        let receipt = SupplementalTimerReceipt::build(&pending, &scope(), &rows).unwrap();
+        let evidence = CapturedSupplementalTimers {
+            version: 1,
+            pending,
+            rows,
+            receipt: receipt.clone(),
+        };
+        let bytes = evidence.encode_durable(&scope()).unwrap();
+        assert_eq!(
+            CapturedSupplementalTimers::decode_verified(&bytes, &receipt, &scope()).unwrap(),
+            evidence
+        );
+        let mut wrong = receipt.clone();
+        wrong.sha256 = "0".repeat(64);
+        let dir = std::env::temp_dir().join(format!("apexes-supplemental-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("supplemental.json");
+        assert!(
+            evidence
+                .retain_verified_new(&path, &wrong, &scope())
+                .is_err()
+        );
+        assert!(!path.exists());
+        evidence
+            .retain_verified_new(&path, &receipt, &scope())
+            .unwrap();
+        assert!(
+            evidence
+                .retain_verified_new(&path, &receipt, &scope())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let mut noncanonical = bytes.clone();
+        noncanonical.push(b'\n');
+        assert!(
+            CapturedSupplementalTimers::decode_verified(&noncanonical, &receipt, &scope()).is_err()
+        );
+        let mut changed = evidence.clone();
+        changed.rows[0].at = at(2);
+        assert!(
+            CapturedSupplementalTimers::decode_verified(
+                &serde_json::to_vec(&changed).unwrap(),
+                &receipt,
+                &scope()
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
