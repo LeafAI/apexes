@@ -8,6 +8,7 @@ license.workspace = true
 apexes-strategy = { path = "../apexes-strategy" }
 apexes-storage = { path = "../apexes-storage" }
 apexes-optimize = { path = "../apexes-optimize" }
+apexes-research = { path = "../apexes-research" }
 apexes-backtest = { path = "../apexes-backtest" }
 clickhouse = { workspace = true }
 chrono = { workspace = true }
@@ -15,6 +16,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 rust_decimal = { workspace = true }
 sha2 = { workspace = true }
+sqlx = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }

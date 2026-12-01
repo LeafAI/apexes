@@ -6,6 +6,7 @@
 
 pub mod comparator;
 pub mod error;
+pub mod promotion;
 pub mod schema;
 pub mod version_store;
 

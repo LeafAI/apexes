@@ -1,0 +1,69 @@
+# F07.01 — Evidence-bound release authorization
+
+Production release authorization is independent of the legacy research
+`VersionStore::set_current` pointer and backtest-only canary comparator.
+A research winner is not permission to deploy.
+
+## Verified release
+
+`VerifiedRelease::load` validates a retained walk-forward receipt with
+the existing validation loader. The aggregate verdict must be Accepted;
+the stored strategy source and computed SHA-256, final frozen parameter
+selection, exact configuration bytes and runtime identity must match the
+intended release. The resulting binding includes the registry strategy
+and version, the source digest, selected parameters, configuration and
+strategy artifact IDs, validation plan and receipt IDs, frozen selection
+and final holdout dataset ID. The plan and receipt bind all other
+training, forward and stress datasets and verdicts transitively.
+
+The caller must read the actual release inputs afresh before approval,
+activation and deployment. The opaque verified value is evidence of
+validation at construction time, not a guarantee against later changes
+in the caller's runtime environment. Research execution and approval
+ingress must be trusted; content-addressing is not a signature.
+
+## Authorization journal
+
+`PromotionStore` uses PostgreSQL, serializing each strategy's stream
+under a row lock. The initial state has no active release. An explicit
+approval records an ID, approver, reason, exact binding, action, expected
+generation and expiration. Activation requires a separate actor, current
+generation, unexpired matching approval, and exact verified release.
+Forward promotion requires a strictly newer version. Rollback requires
+a new explicit rollback approval for the exact immediately previous
+release, not an arbitrary historical version. Either transition advances
+the generation and invalidates all earlier approvals.
+
+Every well-formed journal command retains its database timestamp,
+evidence and decision. Stable operation IDs return the original verdict
+on exact retry and refuse conflicting retries. A successful retry is
+historical evidence, not new authorization. The active generation and
+previous binding are reconstructed by replay, checking contiguous
+ordinals and every retained decision. This is not a tamper-proof external
+audit log; database access and authenticated operator roles are external
+responsibilities.
+
+## Qualification
+
+```sh
+cargo test --locked -p apexes-strategy-registry promotion
+cargo test --locked -p apexes-strategy-registry --test promotion_evidence
+cargo test --locked -p apexes-strategy-registry concurrent_activation_and_rollback_replay -- --ignored
+```
+
+The synthetic but real Drift replay fixture exercises an accepted
+walk-forward receipt and mismatched source, parameters, configuration
+and runtime. Journal tests exercise missing, expired, stale and changed
+approvals, separation of actor and approver, explicit rollback, concurrent
+clients, idempotency and restart. Hosted CI runs ignored registry tests
+with both database services.
+
+## Remaining production scope
+
+The authorization journal does not change the existing supervisor,
+launch or research-current APIs. Enforcing this authorization in every
+live launch, authenticating and authorizing operator identities, binding
+actual executable/configuration at dispatch without a race, independently
+qualifying historical datasets and live rollback/position reconciliation
+remain open. There is no deployment side effect in this module. The
+authoritative feature row remains unchanged.
