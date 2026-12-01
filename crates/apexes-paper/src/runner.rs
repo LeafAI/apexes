@@ -15,7 +15,7 @@ use apexes_backtest::order_executor_adapter::{
 use apexes_backtest::unified_loop::{UnifiedLoopConfig, run_unified_event_loop};
 use apexes_backtest::{BacktestReport, CostModel, LatencyModel, MatchingEngine, ReplaySpeed};
 use apexes_core::registry::Registry;
-use apexes_core::{ApexesError, Instrument};
+use apexes_core::{ApexesError, Instrument, MarketEvent};
 use apexes_ems::Ems;
 use apexes_message_bus::{MarketEventBus, receiver_into_stream};
 use apexes_risk::CompositeRiskChecker;
@@ -69,9 +69,59 @@ pub struct PaperTradingConfig {
 /// direct parameter (NOT a registry lookup) -- paper trading only ever
 /// needs one directly-supplied event bus.
 pub async fn run_paper_trading(
-    mut config: PaperTradingConfig,
+    config: PaperTradingConfig,
     registry: &Registry,
     bus: &MarketEventBus,
+    strategy: impl Strategy,
+    stop_signal: oneshot::Receiver<()>,
+) -> Result<BacktestReport, ApexesError> {
+    let instruments = config.instruments.clone();
+    run_paper_source(
+        config,
+        registry,
+        async { Ok(receiver_into_stream(bus.subscribe(&instruments).await?)) },
+        strategy,
+        stop_signal,
+    )
+    .await
+}
+
+/// Run a fresh simulated paper session over an explicitly supplied, finite
+/// observation prefix, in input order, without a broadcast queue. No broker
+/// acknowledgment, durable strategy state, restart cursor or real execution.
+pub async fn run_paper_trading_from_events(
+    config: PaperTradingConfig,
+    registry: &Registry,
+    events: Vec<MarketEvent>,
+    strategy: impl Strategy,
+    stop_signal: oneshot::Receiver<()>,
+) -> Result<BacktestReport, ApexesError> {
+    if events.is_empty()
+        || events.len() > 1024
+        || events.iter().any(|event| {
+            !config.instruments.iter().any(|instrument| {
+                instrument.symbol == event.symbol() && instrument.venue == event.venue()
+            })
+        })
+    {
+        return Err(ApexesError::InvalidBacktestConfig {
+            reason: "invalid finite paper observation prefix".into(),
+        });
+    }
+    run_paper_source(
+        config,
+        registry,
+        async { Ok(futures::stream::iter(events)) },
+        strategy,
+        stop_signal,
+    )
+    .await
+}
+
+async fn run_paper_source<S: futures::Stream<Item = MarketEvent> + Unpin>(
+    mut config: PaperTradingConfig,
+    registry: &Registry,
+    source: impl std::future::Future<Output = Result<S, ApexesError>>,
     strategy: impl Strategy,
     stop_signal: oneshot::Receiver<()>,
 ) -> Result<BacktestReport, ApexesError> {
@@ -108,11 +158,9 @@ pub async fn run_paper_trading(
     // sender is dropped" semantics `run_unified_event_loop` documents for
     // its own `stop_signal` parameter (a dropped oneshot sender resolves
     // the await).
-    let event_stream = receiver_into_stream(bus.subscribe(&config.instruments).await?).take_until(
-        Box::pin(async move {
-            let _ = stop_signal.await;
-        }),
-    );
+    let event_stream = source.await?.take_until(Box::pin(async move {
+        let _ = stop_signal.await;
+    }));
     let clock = BacktestClock::new(ReplaySpeed::AsFastAsPossible);
 
     // `funding_rate_bps` is read off the `CostModel` BEFORE it is moved
@@ -320,6 +368,53 @@ mod tests {
             market_condition_config: None,
             control: None,
         }
+    }
+
+    #[tokio::test]
+    async fn finite_paper_source_drains_without_stop_and_preserves_input_order() {
+        struct Observe(Arc<Mutex<Vec<MarketEvent>>>, BuyOnceStrategy);
+        impl Strategy for Observe {
+            fn on_market_event(
+                &mut self,
+                event: &MarketEvent,
+                ctx: &StrategyContext,
+            ) -> Vec<OrderIntent> {
+                self.0.lock().unwrap().push(event.clone());
+                self.1.on_market_event(event, ctx)
+            }
+        }
+        let events = sample_events();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = oneshot::channel();
+        let report = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_paper_trading_from_events(
+                base_config(),
+                &Registry::new(),
+                events.clone(),
+                Observe(observed.clone(), BuyOnceStrategy { bought: false }),
+                rx,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(tx);
+        assert_eq!(*observed.lock().unwrap(), events);
+        assert_eq!(report.trades.len(), 1);
+        assert_eq!(report.trades[0].price, dec!(100));
+        let (_tx, rx) = oneshot::channel();
+        assert!(
+            run_paper_trading_from_events(
+                base_config(),
+                &Registry::new(),
+                Vec::new(),
+                BuyOnceStrategy { bought: false },
+                rx
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]

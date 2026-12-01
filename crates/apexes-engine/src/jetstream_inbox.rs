@@ -72,6 +72,17 @@ impl InboxSelection {
     pub fn open(&self) -> Result<ConsumerInbox, String> {
         ConsumerInbox::open(&self.inbox_dir, self.scope()?, self.durable.clone())
     }
+
+    /// Read the explicitly selected contiguous prefix, not a broker tail.
+    pub fn read_prefix(&self) -> Result<Vec<apexes_core::MarketEvent>, String> {
+        let inbox = self.open()?;
+        if inbox.high_water()? < u64::from(self.prefix_count) {
+            return Err("selected inbox prefix is incomplete".into());
+        }
+        (1..=u64::from(self.prefix_count))
+            .map(|seq| inbox.event(seq)?.ok_or("missing inbox event".into()))
+            .collect()
+    }
 }
 
 /// A bounded number of deliveries, counting exact redeliveries. Empty pull

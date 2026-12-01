@@ -59,6 +59,7 @@ use tokio::net::TcpListener;
 mod combined_market_data;
 mod dex_backtest;
 mod inbox_backtest;
+mod inbox_paper;
 
 use combined_market_data::CombinedMarketDataSource;
 
@@ -77,6 +78,9 @@ struct Cli {
     /// Explicit committed JetStream inbox prefix for trade-only backtest.
     #[arg(long, conflicts_with_all = ["dex_backtest_config", "strategy_recovery_receipt"])]
     inbox_backtest_config: Option<PathBuf>,
+    /// Explicit finite committed inbox prefix for fresh simulated Paper mode.
+    #[arg(long, conflicts_with_all = ["dex_backtest_config", "inbox_backtest_config", "strategy_recovery_receipt"])]
+    inbox_paper_config: Option<PathBuf>,
     /// Explicit local receipt for a qualified, pre-execution scoped Drift
     /// checkpoint. This is a one-time recovery, not automatic restart.
     #[arg(long)]
@@ -449,6 +453,7 @@ fn main() {
         stop_timing,
         cli.dex_backtest_config,
         cli.inbox_backtest_config,
+        cli.inbox_paper_config,
     ));
     std::process::exit(exit_code);
 }
@@ -531,6 +536,7 @@ async fn run(
     stop_timing: Option<stop_timing::StopTimingOutput>,
     dex_backtest_config: Option<PathBuf>,
     inbox_backtest_config: Option<PathBuf>,
+    inbox_paper_config: Option<PathBuf>,
 ) -> i32 {
     match run_inner(
         launch_config,
@@ -538,6 +544,7 @@ async fn run(
         stop_timing,
         dex_backtest_config,
         inbox_backtest_config,
+        inbox_paper_config,
     )
     .await
     {
@@ -574,8 +581,18 @@ async fn run_inner(
     stop_timing: Option<stop_timing::StopTimingOutput>,
     dex_backtest_config: Option<PathBuf>,
     inbox_backtest_config: Option<PathBuf>,
+    inbox_paper_config: Option<PathBuf>,
 ) -> Result<(), EngineError> {
-    if dex_backtest_config.is_some() && inbox_backtest_config.is_some() {
+    if [
+        dex_backtest_config.is_some(),
+        inbox_backtest_config.is_some(),
+        inbox_paper_config.is_some(),
+    ]
+    .into_iter()
+    .filter(|selected| *selected)
+    .count()
+        > 1
+    {
         return Err(EngineError::Run(ApexesError::InvalidBacktestConfig {
             reason: "historical source selections are mutually exclusive".into(),
         }));
@@ -587,6 +604,8 @@ async fn run_inner(
         inbox_backtest::prepare(&launch_config, inbox_backtest_config.as_deref())
             .map_err(|reason| EngineError::Run(ApexesError::InvalidBacktestConfig { reason }))?;
     let history = history.or(inbox_history);
+    let paper_events = inbox_paper::prepare(&launch_config, inbox_paper_config.as_deref())
+        .map_err(|reason| EngineError::Run(ApexesError::InvalidBacktestConfig { reason }))?;
     let registry = Registry::new();
     if let Some(policy) = launch_config.simulated_execution.clone() {
         registry.register::<apexes_backtest::SimulatedExecution, ()>((), policy)?;
@@ -700,6 +719,7 @@ async fn run_inner(
                 legacy_strategy(strategy)?,
                 control_handle,
                 stop_rx,
+                paper_events,
             )
             .await
         }
@@ -899,11 +919,8 @@ async fn run_paper_mode(
     strategy: Box<dyn Strategy>,
     control_handle: apexes_backtest::ControlHandle,
     stop_signal: tokio::sync::oneshot::Receiver<()>,
+    paper_events: Option<Vec<apexes_core::MarketEvent>>,
 ) -> Result<(), EngineError> {
-    let provider = GatewayMarketDataProvider::new(launch_config.gateway_url.clone())
-        .with_token(std::env::var("APEXES_GATEWAY_TOKEN").ok());
-    let bus = MarketEventBus::new(Box::new(provider));
-
     let config = PaperTradingConfig {
         instruments: launch_config.instruments.clone(),
         initial_balances: launch_config.initial_balances.clone(),
@@ -916,9 +933,24 @@ async fn run_paper_mode(
         control: Some(control_handle),
     };
 
-    run_paper_trading(config, registry, &bus, strategy, stop_signal)
+    if let Some(events) = paper_events {
+        apexes_paper::run_paper_trading_from_events(
+            config,
+            registry,
+            events,
+            strategy,
+            stop_signal,
+        )
         .await
         .map_err(EngineError::Run)?;
+    } else {
+        let provider = GatewayMarketDataProvider::new(launch_config.gateway_url.clone())
+            .with_token(std::env::var("APEXES_GATEWAY_TOKEN").ok());
+        let bus = MarketEventBus::new(Box::new(provider));
+        run_paper_trading(config, registry, &bus, strategy, stop_signal)
+            .await
+            .map_err(EngineError::Run)?;
+    }
     Ok(())
 }
 

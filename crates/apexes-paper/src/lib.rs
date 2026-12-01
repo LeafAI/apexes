@@ -13,4 +13,4 @@ pub mod runner;
 
 pub use account::{AccountSnapshot, PaperAccount};
 pub use apexes_backtest::LatencyModel;
-pub use runner::{PaperTradingConfig, run_paper_trading};
+pub use runner::{PaperTradingConfig, run_paper_trading, run_paper_trading_from_events};
