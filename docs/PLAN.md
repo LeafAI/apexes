@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent message-bus external qualification increment (issue #240): [synthetic three-host deployment and operator-driven recovery](superpowers/specs/2026-12-01-apexes-jetstream-multihost-design.md) adds run-scoped private TLS/account bundles, guarded broker launch/restart, authenticated empty-account admission and bounded actual Rust-worker recovery evidence. PR #366 hosted routed TLS recovery passed; generated broker configurations and isolated three-node preflight passed locally. External broker stop/restart and physical host independence remain unqualified pending an operator-provided environment.
+
 Independent gateway audit increment (issue #245): [opt-in access audit](superpowers/specs/2026-12-01-apexes-gateway-access-audit-design.md). Fixed route/actor, authorization and HTTP response status; preserve bearer policy and public health; no credentials or query details. Loopback regression tests added; hosted CI pending. Session lifecycle and production qualification remain open.
 
 Independent audit reliability increment (issue #245): [private file creation and fallible synced append](superpowers/specs/2026-12-01-apexes-audit-reliability-design.md). Preserve existing file modes, control dispatch and JSONL schema; report write/lock errors without panic or false success tracing. Four filesystem/concurrency regression tests added; hosted CI pending. No tamper-proofing or complete RBAC claim.
