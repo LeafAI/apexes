@@ -277,4 +277,104 @@ mod tests {
         assert!(accepted(&mut cache, &depth(20, true, vec![level(dec!(98), dec!(4))])));
         assert_eq!(cache.snapshots().len(), 1);
     }
+
+    #[test]
+    fn capacity_refusal_invalidates_only_affected_book_and_allows_snapshot_recovery() {
+        let mut cache = BookCache::new(CacheLimits {
+            books: 2,
+            levels_per_book: 4,
+            total_levels: 5,
+        });
+        let btc = depth(1, true, vec![level(dec!(100), dec!(1))]);
+        let mut eth = btc.clone();
+        eth.symbol = "ETHUSDT".into();
+        let mut sol = btc.clone();
+        sol.symbol = "SOLUSDT".into();
+        assert_eq!(cache.apply(&btc), CacheOutcome::Forward);
+        assert_eq!(cache.apply(&eth), CacheOutcome::Forward);
+        assert_eq!(cache.occupancy(), (2, 4));
+        assert_eq!(cache.apply(&sol), CacheOutcome::Reject);
+        let delta = depth(
+            2,
+            false,
+            vec![level(dec!(99), dec!(1)), level(dec!(98), dec!(1))],
+        );
+        assert_eq!(cache.apply(&delta), CacheOutcome::Invalidate);
+        assert_eq!(cache.occupancy(), (1, 2));
+        assert_eq!(cache.apply(&delta), CacheOutcome::Reject);
+        assert_eq!(cache.apply(&sol), CacheOutcome::Forward);
+        assert_eq!(cache.apply(&btc), CacheOutcome::Reject);
+        assert_eq!(cache.apply(&invalidation(&sol)), CacheOutcome::Forward);
+        assert_eq!(cache.apply(&btc), CacheOutcome::Forward);
+        assert_eq!(cache.occupancy(), (2, 4));
+        let oversized = depth(
+            3,
+            true,
+            (1..=5).map(|p| level(Decimal::from(p), dec!(1))).collect(),
+        );
+        assert_eq!(cache.apply(&oversized), CacheOutcome::Invalidate);
+        assert_eq!(cache.occupancy(), (1, 2));
+        let remaining = cache.invalidate_all();
+        assert_eq!(remaining.len(), 1);
+        assert!(matches!(&remaining[0], MarketEvent::Depth(d) if d.symbol == "ETHUSDT" && d.is_invalidation()));
+        assert_eq!(cache.occupancy(), (0, 0));
+        assert!(cache.snapshots().is_empty());
+        assert_eq!(cache.apply(&delta), CacheOutcome::Reject);
+        assert_eq!(cache.apply(&btc), CacheOutcome::Forward);
+    }
+
+    #[test]
+    fn invalid_depth_and_unbounded_symbol_are_refused() {
+        let mut cache = BookCache::default();
+        let base = depth(1, true, vec![level(dec!(100), dec!(1))]);
+        assert_eq!(cache.apply(&base), CacheOutcome::Forward);
+        let mut bad = depth(2, false, vec![level(dec!(99), dec!(-1))]);
+        assert_eq!(cache.apply(&bad), CacheOutcome::Invalidate);
+        assert!(cache.snapshots().is_empty());
+        assert_eq!(cache.apply(&base), CacheOutcome::Forward);
+        bad.symbol = "X".repeat(129);
+        assert_eq!(cache.apply(&bad), CacheOutcome::Reject);
+        assert_eq!(cache.occupancy(), (1, 2));
+        let mut bad_range = depth(3, false, vec![level(dec!(99), dec!(1))]);
+        bad_range.source_range = Some(apexes_core::DepthSourceRange {
+            first: 2,
+            last: 4,
+            previous_final: None,
+        });
+        assert_eq!(cache.apply(&bad_range), CacheOutcome::Invalidate);
+        assert_eq!(cache.occupancy(), (0, 0));
+    }
+
+    #[test]
+    fn bounded_delta_churn_preserves_exact_occupancy() {
+        let mut cache = BookCache::new(CacheLimits {
+            books: 1,
+            levels_per_book: 4096,
+            total_levels: 4096,
+        });
+        let base = depth(
+            1,
+            true,
+            (1..=4000).map(|p| level(Decimal::from(p), dec!(1))).collect(),
+        );
+        assert_eq!(cache.apply(&base), CacheOutcome::Forward);
+        let start = std::time::Instant::now();
+        for sequence in 2..=20_001 {
+            let delta = depth(
+                sequence,
+                false,
+                vec![level(Decimal::from(sequence % 4000 + 1), dec!(2))],
+            );
+            assert_eq!(cache.apply(&delta), CacheOutcome::Forward);
+            assert_eq!(cache.occupancy(), (1, 4001));
+        }
+        let MarketEvent::Depth(snapshot) = &cache.snapshots()[0] else {
+            panic!("expected depth");
+        };
+        assert_eq!(snapshot.sequence, Some(20_001));
+        assert_eq!(snapshot.bids.len(), 4000);
+        assert!(snapshot.bids.iter().all(|level| level.quantity == dec!(2)));
+        eprintln!("20,000 bounded updates and one snapshot: {:?}", start.elapsed());
+    }
+
 }
