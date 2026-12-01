@@ -34,6 +34,9 @@ class Topology:
             command("nft", "add", "table", "inet", "apexes_qual")
             command("nft", "add", "chain", "inet", "apexes_qual", "forward",
                     "{ type filter hook forward priority 0; policy accept; }")
+            for chain in ("input", "output"):
+                command("nft", "add", "chain", "inet", "apexes_qual", chain,
+                        f"{{ type filter hook {chain} priority 0; policy accept; }}")
             return self
         except BaseException:
             self.__exit__(None, None, None)
@@ -81,12 +84,23 @@ class Topology:
             command("nft", "add", "rule", "inet", "apexes_qual", "forward",
                     direction, edge, "counter", "drop")
 
-    def heal(self):
-        command("nft", "flush", "chain", "inet", "apexes_qual", "forward")
+    def partition_client(self, name):
+        """Also cut router-local client traffic to this broker."""
+        self.partition(name)
+        edge = self.interfaces[name]
+        for chain, direction in (("input", "iifname"), ("output", "oifname")):
+            command("nft", "add", "rule", "inet", "apexes_qual", chain,
+                    direction, edge, "counter", "drop")
 
-    def dropped_packets(self):
+    def heal(self):
+        for chain in ("forward", "input", "output"):
+            command("nft", "flush", "chain", "inet", "apexes_qual", chain)
+
+    def dropped_packets(self, chain="forward"):
+        if chain not in ("forward", "input", "output"):
+            raise ValueError("invalid qualification chain")
         rules = json.loads(command("nft", "-j", "list", "chain", "inet",
-                                   "apexes_qual", "forward"))
+                                   "apexes_qual", chain))
         return sum(expr["counter"]["packets"]
                    for item in rules["nftables"] for expr in item.get("rule", {}).get("expr", [])
                    if "counter" in expr)
