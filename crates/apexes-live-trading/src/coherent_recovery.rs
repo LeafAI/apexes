@@ -45,7 +45,7 @@ impl CoherentRecoverySelection {
         Ok(selection)
     }
 
-    fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
         self.predecessor.validate()?;
         let previous = self.predecessor.receipt();
         let b = &self.boundary;
