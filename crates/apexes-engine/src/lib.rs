@@ -8,6 +8,7 @@
 //! to whichever of `run_backtest`/`run_paper_trading`/
 //! `run_live_trading` the selected `SessionMode` needs.
 
+pub mod account_catalog;
 pub mod credentials;
 pub mod gateway_client;
 pub mod launch_config;
