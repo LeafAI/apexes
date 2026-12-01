@@ -220,3 +220,133 @@ async fn durable_breach_freezes_all_clients_and_journal_tampering_is_detected() 
         .unwrap();
     assert!(restarted.verify(&account).await.is_err());
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn concurrent_portfolio_admission_and_reconciliation_replay() {
+    use apexes_risk::portfolio::{AssetExposureLimit, PortfolioLimits};
+    use std::collections::BTreeMap;
+
+    let first = AccountCapitalStore::new(PgPool::connect(POSTGRES_URL).await.unwrap())
+        .await
+        .unwrap();
+    let second = AccountCapitalStore::new(PgPool::connect(POSTGRES_URL).await.unwrap())
+        .await
+        .unwrap();
+    let account = Uuid::new_v4().to_string();
+    let opening = Amounts::from([("USDT".into(), dec!(100)), ("BTC".into(), dec!(1))]);
+    let limits = PortfolioLimits {
+        assets: BTreeMap::from([
+            (
+                "USDT".into(),
+                AssetExposureLimit {
+                    max_quantity: dec!(1000),
+                    weight: Decimal::ZERO,
+                },
+            ),
+            (
+                "BTC".into(),
+                AssetExposureLimit {
+                    max_quantity: dec!(3),
+                    weight: dec!(10),
+                },
+            ),
+        ]),
+        max_weighted_exposure: dec!(30),
+    };
+    first
+        .initialize_with_limits(&account, opening.clone(), limits.clone())
+        .await
+        .unwrap();
+    assert!(second.initialize(&account, opening.clone()).await.is_err());
+    let mut changed = limits.clone();
+    changed.max_weighted_exposure = dec!(40);
+    assert!(
+        second
+            .initialize_with_limits(&account, opening.clone(), changed)
+            .await
+            .is_err()
+    );
+    let request = |order, strategy: &str| CapitalCommand::ReserveExposed {
+        order,
+        strategy: strategy.into(),
+        spend_asset: "USDT".into(),
+        receive_asset: "BTC".into(),
+        budget: Amounts::from([("USDT".into(), dec!(20))]),
+        max_received: dec!(2),
+    };
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let alpha = request(a, "alpha");
+    let beta = request(b, "beta");
+    let (one, two) = tokio::join!(
+        first.apply(&account, Uuid::new_v4(), &alpha),
+        second.apply(&account, Uuid::new_v4(), &beta)
+    );
+    let (order, strategy) = match (one.unwrap(), two.unwrap()) {
+        (CapitalOutcome::Applied, CapitalOutcome::Refused) => (a, "alpha"),
+        (CapitalOutcome::Refused, CapitalOutcome::Applied) => (b, "beta"),
+        outcomes => panic!("exactly one risk admission must succeed: {outcomes:?}"),
+    };
+    let state = first.verify(&account).await.unwrap();
+    assert_eq!(state.available("USDT"), Some(dec!(80)));
+    assert_eq!(state.exposure().unwrap().unwrap().weighted_exposure, dec!(30));
+    let fill = CapitalCommand::Fill {
+        order,
+        strategy: strategy.into(),
+        execution: ExecutionDebit {
+            fill_id: "venue/BTCUSDT/portfolio".into(),
+            spent: dec!(10),
+            received: dec!(1),
+            fees: Amounts::from([("BTC".into(), dec!(0.1))]),
+        },
+    };
+    assert_eq!(
+        second.apply(&account, Uuid::new_v4(), &fill).await.unwrap(),
+        CapitalOutcome::Applied
+    );
+    drop(first);
+    drop(second);
+
+    let restarted = AccountCapitalStore::new(PgPool::connect(POSTGRES_URL).await.unwrap())
+        .await
+        .unwrap();
+    restarted
+        .initialize_with_limits(&account, opening, limits)
+        .await
+        .unwrap();
+    let state = restarted.verify(&account).await.unwrap();
+    assert_eq!(state.exposure().unwrap().unwrap().weighted_exposure, dec!(29));
+    let evidence = CapitalCommand::Reconcile {
+        balances: state.balances().clone(),
+        working_orders: BTreeSet::from([order]),
+        fill_ids: BTreeSet::from(["venue/BTCUSDT/portfolio".into()]),
+    };
+    assert_eq!(
+        restarted
+            .apply(&account, Uuid::new_v4(), &evidence)
+            .await
+            .unwrap(),
+        CapitalOutcome::Applied
+    );
+    let discrepancy = CapitalCommand::Reconcile {
+        balances: state.balances().clone(),
+        working_orders: BTreeSet::new(),
+        fill_ids: BTreeSet::from(["venue/BTCUSDT/portfolio".into()]),
+    };
+    assert_eq!(
+        restarted
+            .apply(&account, Uuid::new_v4(), &discrepancy)
+            .await
+            .unwrap(),
+        CapitalOutcome::Frozen
+    );
+    assert!(restarted.verify(&account).await.unwrap().frozen());
+    assert_eq!(
+        restarted
+            .apply(&account, Uuid::new_v4(), &request(Uuid::new_v4(), "gamma"))
+            .await
+            .unwrap(),
+        CapitalOutcome::Frozen
+    );
+}
