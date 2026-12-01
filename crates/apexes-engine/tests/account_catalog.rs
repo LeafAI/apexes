@@ -121,3 +121,43 @@ async fn catalog_refuses_invalid_config_and_secret_like_reference() {
     ));
     assert!(catalog.head(valid.account_id).await.unwrap().is_none());
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn catalog_refuses_unknown_migration_and_changed_checksum() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(POSTGRES_URL)
+        .await
+        .unwrap();
+    let schema = format!("catalog_test_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(&format!("SET search_path TO {schema}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    AccountCatalog::new(pool.clone()).await.unwrap();
+    sqlx::query("UPDATE apexes_catalog_migration SET version=2")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        AccountCatalog::new(pool.clone()).await,
+        Err(CatalogError::Migration)
+    ));
+    sqlx::query("UPDATE apexes_catalog_migration SET version=1,sha256=repeat('0',64)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        AccountCatalog::new(pool.clone()).await,
+        Err(CatalogError::Migration)
+    ));
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&pool)
+        .await
+        .unwrap();
+}
