@@ -80,11 +80,17 @@ impl SupplementalTimerReceipt {
     ) -> Result<Self, TimerReplayError> {
         use TimerReplayError as E;
         evidence.verify(&evidence.receipt, scope)?;
-        if rows.is_empty() || rows.len() > MAX_CALLBACKS {
+        if rows.len() > MAX_CALLBACKS {
             return Err(E::Capacity);
         }
         let mut hash = Sha256::new();
-        hash.update(b"apexes-supplemental-timer-callbacks-v1\0");
+        let version = if rows.is_empty() {
+            hash.update(b"apexes-empty-supplemental-timer-prefix-v2\0");
+            2
+        } else {
+            hash.update(b"apexes-supplemental-timer-callbacks-v1\0");
+            1
+        };
         let header = serde_json::to_vec(&evidence.receipt).map_err(|_| E::Encoding)?;
         hash.update((header.len() as u64).to_be_bytes());
         hash.update(header);
@@ -181,7 +187,7 @@ impl SupplementalTimerReceipt {
             previous_time = row.at;
         }
         Ok(Self {
-            version: 1,
+            version,
             pending_sha256: evidence.receipt.sha256.clone(),
             callbacks: rows.len(),
             sha256: format!("{:x}", hash.finalize()),
@@ -194,7 +200,7 @@ impl SupplementalTimerReceipt {
         scope: &[(Venue, String)],
         rows: &[SupplementalCallbackRow],
     ) -> Result<(), TimerReplayError> {
-        if self.version != 1 || &Self::build(evidence, scope, rows)? != self {
+        if &Self::build(evidence, scope, rows)? != self {
             return Err(TimerReplayError::Receipt);
         }
         Ok(())
@@ -221,7 +227,7 @@ impl CapturedSupplementalTimers {
         expected: &SupplementalTimerReceipt,
         scope: &[(Venue, String)],
     ) -> Result<(), TimerReplayError> {
-        if self.version != 1 || &self.receipt != expected {
+        if self.version != expected.version || &self.receipt != expected {
             return Err(TimerReplayError::Receipt);
         }
         expected.verify(&self.pending, scope, &self.rows)
@@ -384,6 +390,17 @@ impl SupplementalCapture {
         self.rows.push(row);
     }
 
+    pub(crate) fn finish_nonempty(
+        self,
+        pending: CapturedPendingTimers,
+        scope: &[(Venue, String)],
+    ) -> Result<CapturedSupplementalTimers, TimerReplayError> {
+        if self.rows.is_empty() {
+            return Err(self.error.unwrap_or(TimerReplayError::Capacity));
+        }
+        self.finish(pending, scope)
+    }
+
     pub(crate) fn finish(
         self,
         pending: CapturedPendingTimers,
@@ -394,7 +411,7 @@ impl SupplementalCapture {
         }
         let receipt = SupplementalTimerReceipt::build(&pending, scope, &self.rows)?;
         Ok(CapturedSupplementalTimers {
-            version: 1,
+            version: receipt.version,
             pending,
             rows: self.rows,
             receipt,
@@ -877,10 +894,32 @@ mod tests {
                 "case {case}"
             );
         }
-        assert!(matches!(
-            SupplementalTimerReceipt::build(&evidence, &scope(), &[]),
-            Err(TimerReplayError::Capacity)
-        ));
+        let empty = SupplementalTimerReceipt::build(&evidence, &scope(), &[]).unwrap();
+        assert_eq!(empty.version, 2);
+        assert_eq!(empty.callbacks, 0);
+        assert!(empty.verify(&evidence, &scope(), &rows).is_err());
+        let mut forged = empty.clone();
+        forged.version = 1;
+        assert!(forged.verify(&evidence, &scope(), &[]).is_err());
+        let captured = CapturedSupplementalTimers {
+            version: 2,
+            pending: evidence.clone(),
+            rows: vec![],
+            receipt: empty.clone(),
+        };
+        let bytes = captured.encode_durable(&scope()).unwrap();
+        assert_eq!(
+            CapturedSupplementalTimers::decode_verified(&bytes, &empty, &scope()).unwrap(),
+            captured
+        );
+        let mut refused = SupplementalCapture::default();
+        refused.refuse(TimerReplayError::Order);
+        assert!(refused.finish(evidence.clone(), &scope()).is_err());
+        assert!(
+            SupplementalCapture::default()
+                .finish_nonempty(evidence.clone(), &scope())
+                .is_err()
+        );
         let oversized = vec![rows[0].clone(); MAX_CALLBACKS + 1];
         assert!(matches!(
             SupplementalTimerReceipt::build(&evidence, &scope(), &oversized),

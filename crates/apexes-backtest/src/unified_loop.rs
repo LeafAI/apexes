@@ -2221,7 +2221,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     .collect::<Vec<_>>();
                 *output = Some(
                     supplemental
-                        .finish(pending, &scope)
+                        .finish_nonempty(pending, &scope)
                         .map_err(capture_error)?,
                 );
             }

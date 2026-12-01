@@ -98,6 +98,18 @@ fn verify_execution(
     timers: &CapturedSupplementalTimers,
 ) -> Result<()> {
     use TimerAttachmentError::Execution as E;
+    // The v2 empty prefix is intentionally narrower than a journal of
+    // rejected/terminal orders. No execution history or intent attempts
+    // may be inferred from absence of returned supplemental callbacks.
+    if timers.rows.is_empty()
+        && (selected.execution.last_intent != 0
+            || selected.execution.order_count != 0
+            || selected.execution.fill_count != 0
+            || selected.execution.fill_sequence != 0
+            || selected.execution.terminal_sequence != 0)
+    {
+        return Err(E);
+    }
     let orders: HashMap<_, _> = selected
         .execution
         .rows

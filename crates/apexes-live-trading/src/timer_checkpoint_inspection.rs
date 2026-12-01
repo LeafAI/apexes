@@ -109,6 +109,11 @@ fn verify_execution_prefix(
     captured: &CapturedObservations,
 ) -> Result<()> {
     use TimerCheckpointInspectionError::ExecutionPrefix as E;
+    if selected.evidence.rows.is_empty()
+        && (!snapshot.orders.is_empty() || !snapshot.fills.is_empty())
+    {
+        return Err(E);
+    }
     let fills: HashMap<_, _> = snapshot
         .fills
         .iter()
