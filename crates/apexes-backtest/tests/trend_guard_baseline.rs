@@ -423,6 +423,11 @@ fn trace_replay(
     prices: &[Decimal],
     registry: &Registry,
 ) -> (BacktestReport, Vec<serde_json::Value>) {
+    // Scoped tracing dispatchers share global callsite interest caches.
+    // Serialize the two capture sessions so one cannot drop its dispatcher
+    // while the other is capturing a decision/refusal.
+    static TRACE_CAPTURE: Mutex<()> = Mutex::new(());
+    let _capture = TRACE_CAPTURE.lock().unwrap();
     let output = Arc::new(Mutex::new(Vec::new()));
     let writer = Arc::clone(&output);
     let subscriber = tracing_subscriber::fmt()
