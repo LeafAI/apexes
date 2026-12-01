@@ -186,3 +186,5 @@ cargo run --locked -p apexes-engine --bin apexes-timer-observation-timing -- --c
 ```
 
 The scope file is a JSON array of [venue, symbol] pairs. The utility refuses existing output, mismatched receipt/scope and noncanonical bytes, and syncs file and directory on success. A partial new file may remain after I/O failure; it is not acknowledged evidence. This timing export grants no managed checkpoint, execution or startup authority.
+
+For live DEX retry/restart qualification, dispatch the `DEX public RPC qualification` Actions workflow or explicitly run `APEXES_DEX_RPC_URL=https://ethereum-rpc.publicnode.com python3 scripts/qualify_dex_rpc_reconnect.py`. Inspect the retained run log and require both a successful exit and `qualified: true`. Ordinary CI remains independent of public RPC availability.
