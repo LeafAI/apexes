@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent F07.01 increment (issue #264): [evidence-bound release authorization](promotion-lifecycle.md) binds exact version/configuration/runtime and accepted validation receipts to expiring operator approvals, serialized activation and explicit rollback. Production launch enforcement and authenticated operator ingress remain open.
+
 Independent F06.03 increment (issue #263): [shared-account strategy ownership and attribution](multi-strategy.md) adds native capital partitions, strategy clients, fee-aware inventory attribution, fixed-reference P&L and journal recovery under capital and risk gates. Live orchestration and realized P&L remain open.
 
 Independent F06.02 increment (issue #262): [shared-account Spot exposure limits](portfolio-risk.md) adds pinned native and weighted caps, atomic filled-plus-pending admission, fee-aware exposure transitions and retained reconciliation verdicts. Dynamic marking, live OMS coupling and real exchange qualification remain open.
