@@ -459,5 +459,4 @@ mod tests {
             assert!(metrics.contains(&format!("apexes_gateway_{line}\n")));
         }
     }
-
 }

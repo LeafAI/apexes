@@ -133,9 +133,11 @@ impl BookCache {
         let input_levels = update.bids.len().saturating_add(update.asks.len());
         let malformed = input_levels > self.limits.levels_per_book
             || update.validate_source_range().is_err()
-            || update.bids.iter().chain(&update.asks).any(|level| {
-                level.price <= Decimal::ZERO || level.quantity < Decimal::ZERO
-            });
+            || update
+                .bids
+                .iter()
+                .chain(&update.asks)
+                .any(|level| level.price <= Decimal::ZERO || level.quantity < Decimal::ZERO);
         if malformed {
             self.remove(&key);
             return if had_book {
@@ -238,12 +240,18 @@ mod tests {
     #[test]
     fn snapshot_plus_delta_recovers_complete_book_and_discards_old_updates() {
         let mut cache = BookCache::default();
-        assert!(!accepted(&mut cache, &depth(5, false, vec![level(dec!(100), dec!(1))])));
-        assert!(accepted(&mut cache, &depth(
-            10,
-            true,
-            vec![level(dec!(100), dec!(1)), level(dec!(99), dec!(3))]
-        )));
+        assert!(!accepted(
+            &mut cache,
+            &depth(5, false, vec![level(dec!(100), dec!(1))])
+        ));
+        assert!(accepted(
+            &mut cache,
+            &depth(
+                10,
+                true,
+                vec![level(dec!(100), dec!(1)), level(dec!(99), dec!(3))]
+            )
+        ));
         let mut update = depth(
             15,
             false,
@@ -255,7 +263,10 @@ mod tests {
             previous_final: None,
         });
         assert!(accepted(&mut cache, &update));
-        assert!(!accepted(&mut cache, &depth(12, false, vec![level(dec!(100), dec!(9))])));
+        assert!(!accepted(
+            &mut cache,
+            &depth(12, false, vec![level(dec!(100), dec!(9))])
+        ));
         let snapshots = cache.snapshots();
         let MarketEvent::Depth(snapshot) = &snapshots[0] else {
             panic!("depth expected")
@@ -274,7 +285,10 @@ mod tests {
         assert!(accepted(&mut cache, &invalidation));
         assert!(cache.snapshots().is_empty());
         assert!(!accepted(&mut cache, &update));
-        assert!(accepted(&mut cache, &depth(20, true, vec![level(dec!(98), dec!(4))])));
+        assert!(accepted(
+            &mut cache,
+            &depth(20, true, vec![level(dec!(98), dec!(4))])
+        ));
         assert_eq!(cache.snapshots().len(), 1);
     }
 
@@ -316,7 +330,9 @@ mod tests {
         assert_eq!(cache.occupancy(), (1, 2));
         let remaining = cache.invalidate_all();
         assert_eq!(remaining.len(), 1);
-        assert!(matches!(&remaining[0], MarketEvent::Depth(d) if d.symbol == "ETHUSDT" && d.is_invalidation()));
+        assert!(
+            matches!(&remaining[0], MarketEvent::Depth(d) if d.symbol == "ETHUSDT" && d.is_invalidation())
+        );
         assert_eq!(cache.occupancy(), (0, 0));
         assert!(cache.snapshots().is_empty());
         assert_eq!(cache.apply(&delta), CacheOutcome::Reject);
@@ -355,7 +371,9 @@ mod tests {
         let base = depth(
             1,
             true,
-            (1..=4000).map(|p| level(Decimal::from(p), dec!(1))).collect(),
+            (1..=4000)
+                .map(|p| level(Decimal::from(p), dec!(1)))
+                .collect(),
         );
         assert_eq!(cache.apply(&base), CacheOutcome::Forward);
         let start = std::time::Instant::now();
@@ -374,7 +392,9 @@ mod tests {
         assert_eq!(snapshot.sequence, Some(20_001));
         assert_eq!(snapshot.bids.len(), 4000);
         assert!(snapshot.bids.iter().all(|level| level.quantity == dec!(2)));
-        eprintln!("20,000 bounded updates and one snapshot: {:?}", start.elapsed());
+        eprintln!(
+            "20,000 bounded updates and one snapshot: {:?}",
+            start.elapsed()
+        );
     }
-
 }
