@@ -1,0 +1,417 @@
+use std::{cmp::Reverse, collections::BTreeMap};
+
+use apexes_backtest::{BacktestReport, EventLatencyPolicy, SimulatedFeeReport};
+use apexes_research::{Artifact, ArtifactKind, Experiment, ResearchError, ResearchStore};
+use serde::{Deserialize, Serialize};
+
+use crate::constrained::{ParameterGrid, Parameters, SearchPlan, SearchReceipt, TrialInput};
+
+use super::{Period, Scenario, ValidationPlan};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    pub training_result: String,
+    pub parameters: Option<Parameters>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Accepted,
+    Rejected,
+    NotEvaluated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaseResult {
+    pub name: String,
+    pub result: Option<String>,
+    pub verdict: Verdict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FoldResult {
+    pub selection: Selection,
+    pub forward: CaseResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidationReceipt {
+    pub plan_id: String,
+    pub folds: Vec<FoldResult>,
+    pub final_selection: Selection,
+    pub frozen_selection_id: String,
+    pub holdout: CaseResult,
+    pub stress: Vec<CaseResult>,
+    pub verdict: Verdict,
+}
+
+fn retain(
+    store: &ResearchStore,
+    kind: ArtifactKind,
+    name: &str,
+    value: &impl Serialize,
+) -> Result<String, ResearchError> {
+    store.put(&Artifact::new(
+        kind,
+        name,
+        "1",
+        BTreeMap::new(),
+        serde_json::to_vec(value)?,
+    )?)
+}
+
+fn load<T: serde::de::DeserializeOwned>(
+    store: &ResearchStore,
+    id: &str,
+    kind: ArtifactKind,
+    name: &str,
+) -> Result<T, ResearchError> {
+    let artifact = store.get(id)?;
+    if artifact.kind() != kind || artifact.name() != name || artifact.revision() != "1" {
+        return Err(ResearchError::Integrity);
+    }
+    Ok(serde_json::from_slice(artifact.content())?)
+}
+
+fn rebind(
+    template: &SearchPlan,
+    period: &Period,
+    configuration: &str,
+) -> Result<SearchPlan, ResearchError> {
+    let mut plan = template.clone();
+    plan.base = Experiment::new(
+        template.base.strategy().to_owned(),
+        period.dataset.clone(),
+        template.base.hypothesis().to_owned(),
+        configuration.to_owned(),
+        template.base.runtime(),
+        template.base.seed(),
+    )?;
+    plan.window = period.window;
+    Ok(plan)
+}
+
+/// The fixed rule uses only training metrics: highest net P&L, then
+/// lowest drawdown, turnover, and canonical grid index. No forward
+/// report can enter this ranking.
+fn select(receipt: &SearchReceipt, result: String) -> Selection {
+    let parameters = receipt
+        .pareto
+        .iter()
+        .filter_map(|&i| {
+            let trial = receipt.trials.get(i)?;
+            let m = trial.metrics?;
+            Some(((Reverse(m.net_pnl), m.drawdown, m.turnover, i), trial))
+        })
+        .min_by_key(|(key, _)| *key)
+        .map(|(_, trial)| trial.parameters.clone());
+    Selection {
+        training_result: result,
+        parameters,
+    }
+}
+
+struct CaseSpec<'a> {
+    name: &'a str,
+    period: &'a Period,
+    configuration: &'a str,
+    fees: &'a SimulatedFeeReport,
+    latency: EventLatencyPolicy,
+}
+
+impl ValidationPlan {
+    fn training_plan(&self, period: &Period) -> Result<SearchPlan, ResearchError> {
+        rebind(&self.template, period, self.template.base.configuration())
+    }
+
+    fn case_plan(
+        &self,
+        spec: &CaseSpec<'_>,
+        parameters: &Parameters,
+    ) -> Result<SearchPlan, ResearchError> {
+        let mut plan = rebind(&self.template, spec.period, spec.configuration)?;
+        // A singleton grid is evaluation, not another opportunity to tune.
+        plan.grid = ParameterGrid {
+            axes: parameters
+                .iter()
+                .map(|(key, value)| (key.clone(), vec![*value]))
+                .collect(),
+            max_trials: 1,
+        };
+        plan.constraints = self.acceptance.constraints;
+        plan.fees = spec.fees.clone();
+        plan.latency = spec.latency;
+        Ok(plan)
+    }
+
+    fn baseline_case<'a>(&'a self, name: &'a str, period: &'a Period) -> CaseSpec<'a> {
+        CaseSpec {
+            name,
+            period,
+            configuration: self.template.base.configuration(),
+            fees: &self.template.fees,
+            latency: self.template.latency,
+        }
+    }
+
+    fn scenario_case<'a>(&'a self, scenario: &'a Scenario) -> CaseSpec<'a> {
+        match scenario {
+            Scenario::Cost {
+                name,
+                configuration,
+                fees,
+                latency,
+            } => CaseSpec {
+                name,
+                period: &self.holdout,
+                configuration,
+                fees,
+                latency: *latency,
+            },
+            Scenario::Regime { name, period } => self.baseline_case(name, period),
+        }
+    }
+
+    fn run_selection(
+        &self,
+        store: &ResearchStore,
+        period: &Period,
+        execute: &mut impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
+    ) -> Result<Selection, ResearchError> {
+        let result = self.training_plan(period)?.run(store, execute)?;
+        let (receipt, _) = SearchReceipt::load(store, &result)?;
+        Ok(select(&receipt, result))
+    }
+
+    fn case_verdict(&self, receipt: &SearchReceipt) -> Verdict {
+        if receipt.trials.len() == 1
+            && receipt.trials[0]
+                .metrics
+                .is_some_and(|m| self.acceptance.accepts(m))
+        {
+            Verdict::Accepted
+        } else {
+            Verdict::Rejected
+        }
+    }
+
+    fn run_case(
+        &self,
+        store: &ResearchStore,
+        spec: CaseSpec<'_>,
+        selection: &Selection,
+        execute: &mut impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
+    ) -> Result<CaseResult, ResearchError> {
+        let Some(parameters) = &selection.parameters else {
+            return Ok(CaseResult {
+                name: spec.name.into(),
+                result: None,
+                verdict: Verdict::NotEvaluated,
+            });
+        };
+        let result = self.case_plan(&spec, parameters)?.run(store, execute)?;
+        let (receipt, _) = SearchReceipt::load(store, &result)?;
+        Ok(CaseResult {
+            name: spec.name.into(),
+            result: Some(result),
+            verdict: self.case_verdict(&receipt),
+        })
+    }
+
+    /// Freeze the plan before running any executor. The final selection
+    /// is retained before holdout or stress runs, and forward/holdout
+    /// verdicts never change the precommitted search rule or parameters.
+    pub fn run(
+        &self,
+        store: &ResearchStore,
+        mut execute: impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
+    ) -> Result<String, ResearchError> {
+        self.validate(store)?;
+        let plan_id = retain(
+            store,
+            ArtifactKind::Configuration,
+            "walk-forward-plan",
+            self,
+        )?;
+        let mut folds = Vec::with_capacity(self.folds.len());
+        for fold in &self.folds {
+            let selection = self.run_selection(store, &fold.training, &mut execute)?;
+            let forward = self.run_case(
+                store,
+                self.baseline_case("forward", &fold.forward),
+                &selection,
+                &mut execute,
+            )?;
+            folds.push(FoldResult { selection, forward });
+        }
+        let final_selection = self.run_selection(store, &self.final_training, &mut execute)?;
+        let frozen_selection_id = retain(
+            store,
+            ArtifactKind::Result,
+            "walk-forward-frozen-selection",
+            &(&plan_id, &final_selection),
+        )?;
+        let holdout = self.run_case(
+            store,
+            self.baseline_case("holdout", &self.holdout),
+            &final_selection,
+            &mut execute,
+        )?;
+        let mut stress = Vec::with_capacity(self.scenarios.len());
+        for scenario in &self.scenarios {
+            stress.push(self.run_case(
+                store,
+                self.scenario_case(scenario),
+                &final_selection,
+                &mut execute,
+            )?);
+        }
+        let verdict = aggregate_verdict(&folds, &holdout, &stress);
+        retain(
+            store,
+            ArtifactKind::Result,
+            "walk-forward-result",
+            &ValidationReceipt {
+                plan_id,
+                folds,
+                final_selection,
+                frozen_selection_id,
+                holdout,
+                stress,
+                verdict,
+            },
+        )
+    }
+
+    fn inspect_selection(
+        &self,
+        store: &ResearchStore,
+        period: &Period,
+        selection: &Selection,
+    ) -> Result<(), ResearchError> {
+        let (receipt, plan) = SearchReceipt::load(store, &selection.training_result)?;
+        if plan != self.training_plan(period)?
+            || select(&receipt, selection.training_result.clone()) != *selection
+        {
+            return Err(ResearchError::Integrity);
+        }
+        Ok(())
+    }
+
+    fn inspect_case(
+        &self,
+        store: &ResearchStore,
+        spec: CaseSpec<'_>,
+        selection: &Selection,
+        case: &CaseResult,
+    ) -> Result<(), ResearchError> {
+        if case.name != spec.name {
+            return Err(ResearchError::Integrity);
+        }
+        match (&selection.parameters, &case.result) {
+            (None, None) if case.verdict == Verdict::NotEvaluated => Ok(()),
+            (Some(parameters), Some(result)) => {
+                let (receipt, plan) = SearchReceipt::load(store, result)?;
+                if plan != self.case_plan(&spec, parameters)?
+                    || self.case_verdict(&receipt) != case.verdict
+                {
+                    return Err(ResearchError::Integrity);
+                }
+                Ok(())
+            }
+            _ => Err(ResearchError::Integrity),
+        }
+    }
+}
+
+fn aggregate_verdict(folds: &[FoldResult], holdout: &CaseResult, stress: &[CaseResult]) -> Verdict {
+    if folds
+        .iter()
+        .all(|fold| fold.forward.verdict == Verdict::Accepted)
+        && holdout.verdict == Verdict::Accepted
+        && stress.iter().all(|case| case.verdict == Verdict::Accepted)
+    {
+        Verdict::Accepted
+    } else {
+        Verdict::Rejected
+    }
+}
+
+impl ValidationReceipt {
+    /// Verify every nested search closure and recompute selection and verdicts.
+    pub fn load(
+        store: &ResearchStore,
+        result_id: &str,
+    ) -> Result<(Self, ValidationPlan), ResearchError> {
+        let receipt: Self = load(
+            store,
+            result_id,
+            ArtifactKind::Result,
+            "walk-forward-result",
+        )?;
+        let plan: ValidationPlan = load(
+            store,
+            &receipt.plan_id,
+            ArtifactKind::Configuration,
+            "walk-forward-plan",
+        )?;
+        plan.validate(store)?;
+        if receipt.folds.len() != plan.folds.len() || receipt.stress.len() != plan.scenarios.len() {
+            return Err(ResearchError::Integrity);
+        }
+        for (fold, result) in plan.folds.iter().zip(&receipt.folds) {
+            plan.inspect_selection(store, &fold.training, &result.selection)?;
+            plan.inspect_case(
+                store,
+                plan.baseline_case("forward", &fold.forward),
+                &result.selection,
+                &result.forward,
+            )?;
+        }
+        plan.inspect_selection(store, &plan.final_training, &receipt.final_selection)?;
+        let frozen: (String, Selection) = load(
+            store,
+            &receipt.frozen_selection_id,
+            ArtifactKind::Result,
+            "walk-forward-frozen-selection",
+        )?;
+        if frozen != (receipt.plan_id.clone(), receipt.final_selection.clone()) {
+            return Err(ResearchError::Integrity);
+        }
+        plan.inspect_case(
+            store,
+            plan.baseline_case("holdout", &plan.holdout),
+            &receipt.final_selection,
+            &receipt.holdout,
+        )?;
+        for (scenario, case) in plan.scenarios.iter().zip(&receipt.stress) {
+            plan.inspect_case(
+                store,
+                plan.scenario_case(scenario),
+                &receipt.final_selection,
+                case,
+            )?;
+        }
+        if receipt.verdict != aggregate_verdict(&receipt.folds, &receipt.holdout, &receipt.stress) {
+            return Err(ResearchError::Integrity);
+        }
+        Ok((receipt, plan))
+    }
+
+    pub fn verify(
+        store: &ResearchStore,
+        result_id: &str,
+        execute: impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
+    ) -> Result<(), ResearchError> {
+        let (_, plan) = Self::load(store, result_id)?;
+        if plan.run(store, execute)? != result_id {
+            return Err(ResearchError::ReplayMismatch);
+        }
+        Ok(())
+    }
+}

@@ -13,6 +13,7 @@ pub mod external_process;
 pub mod grid_search;
 pub mod optimizer;
 pub mod search_space;
+pub mod walk_forward;
 
 pub use evaluator::Evaluator;
 pub use external_process::ExternalProcessOptimizer;
