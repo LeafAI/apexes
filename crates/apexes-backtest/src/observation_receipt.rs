@@ -834,15 +834,17 @@ impl CapturedObservations {
             version: u32,
             capture: &'a CapturedObservations,
         }
-        let bytes = serde_json::to_vec(&BorrowedEnvelope {
-            version: 1,
-            capture: self,
+        crate::bounded_evidence_json::encode(
+            &BorrowedEnvelope {
+                version: 1,
+                capture: self,
+            },
+            MAX_CAPTURE_BYTES,
+        )
+        .map_err(|error| match error {
+            crate::bounded_evidence_json::EncodeError::Capacity => ObservationError::Capacity,
+            crate::bounded_evidence_json::EncodeError::Encoding => ObservationError::Encoding,
         })
-        .map_err(|_| ObservationError::Encoding)?;
-        if bytes.len() > MAX_CAPTURE_BYTES {
-            return Err(ObservationError::Capacity);
-        }
-        Ok(bytes)
     }
 
     pub fn decode_durable(

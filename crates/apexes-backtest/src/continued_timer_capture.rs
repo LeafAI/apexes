@@ -158,11 +158,16 @@ impl ContinuedTimerCapture {
         opening: &ContinuedTimerOpening<'_>,
     ) -> Result<Vec<u8>, ApexesError> {
         self.verify(opening)?;
-        let bytes = serde_json::to_vec(self).map_err(refused)?;
-        if bytes.len() > Self::MAX_DURABLE_BYTES {
-            return Err(refused("continuation capacity exceeded"));
-        }
-        Ok(bytes)
+        crate::bounded_evidence_json::encode(self, Self::MAX_DURABLE_BYTES).map_err(|error| {
+            match error {
+                crate::bounded_evidence_json::EncodeError::Capacity => {
+                    refused("continuation capacity exceeded")
+                }
+                crate::bounded_evidence_json::EncodeError::Encoding => {
+                    refused("continuation encoding failed")
+                }
+            }
+        })
     }
 
     pub fn decode_verified(

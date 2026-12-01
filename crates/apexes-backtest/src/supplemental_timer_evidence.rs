@@ -235,11 +235,12 @@ impl CapturedSupplementalTimers {
 
     pub fn encode_durable(&self, scope: &[(Venue, String)]) -> Result<Vec<u8>, TimerReplayError> {
         self.verify(&self.receipt, scope)?;
-        let bytes = serde_json::to_vec(self).map_err(|_| TimerReplayError::Encoding)?;
-        if bytes.len() > Self::MAX_DURABLE_BYTES {
-            return Err(TimerReplayError::Capacity);
-        }
-        Ok(bytes)
+        crate::bounded_evidence_json::encode(self, Self::MAX_DURABLE_BYTES).map_err(|error| {
+            match error {
+                crate::bounded_evidence_json::EncodeError::Capacity => TimerReplayError::Capacity,
+                crate::bounded_evidence_json::EncodeError::Encoding => TimerReplayError::Encoding,
+            }
+        })
     }
 
     pub fn decode_verified(
