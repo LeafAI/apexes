@@ -124,13 +124,19 @@ fn replay_events(
     };
     // Drift internally uses Handle::block_on: enter the runtime but drive
     // the loop outside Tokio's task context, just as apexes-engine does.
-    futures::executor::block_on(run_backtest(
-        config,
-        registry,
-        InMemoryMarketDataSource::new(events),
-        strategy,
-    ))
-    .unwrap()
+    let source = if apexes_backtest::EventLatencyPolicy::from_registry(registry)
+        .unwrap()
+        .is_some()
+    {
+        // This fixture is an unsealed export. Causal replay must observe bars
+        // at close, not open, or intervening trades are discarded as regressions.
+        let mut events = events;
+        apexes_backtest::market_data_source::order_unsealed_observations(&mut events).unwrap();
+        InMemoryMarketDataSource::from_observation_ordered(events).unwrap()
+    } else {
+        InMemoryMarketDataSource::new(events)
+    };
+    futures::executor::block_on(run_backtest(config, registry, source, strategy)).unwrap()
 }
 
 fn trending_prices() -> Vec<Decimal> {
@@ -641,10 +647,11 @@ fn trend_guard_v2_comparison_uses_same_events_and_costs_as_v1() {
     // Same fixture and frozen costs; compare the actual simulator outputs,
     // without asserting that either strategy is economically superior.
     assert_eq!(v1.simulated_fees, v2.simulated_fees);
-    assert_eq!(
-        v1.event_latency.as_ref().unwrap().policy,
-        v2.event_latency.as_ref().unwrap().policy
-    );
+    let v1_latency = v1.event_latency.as_ref().unwrap();
+    let v2_latency = v2.event_latency.as_ref().unwrap();
+    assert_eq!(v1_latency.policy, v2_latency.policy);
+    assert_eq!(v1_latency.regressing_events, 0);
+    assert_eq!(v2_latency.regressing_events, 0);
     let repeat = replay_events(events, dec!(10), &registry, &v2_path());
     assert_eq!(economic_report(&v2), economic_report(&repeat));
 }

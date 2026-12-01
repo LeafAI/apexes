@@ -33,7 +33,9 @@ cargo test --locked -p apexes-backtest --test trend_guard_baseline trend_guard_v
 The deterministic fixture uses the same 28 one-minute periods for both scripts,
 with 30 trades and depth snapshots per minute; eight flat periods, twelve
 rising periods and eight falling periods. Both use the same 1,000 USDT balance,
-instrument, 10 bps taker fees and 500 ms causal order latency. Reports retain
+instrument, 10 bps taker fees and 500 ms causal order latency. The unsealed
+fixture is stably ordered by observation time (bar close, not open) for both
+causal runs, and both reports must record zero timestamp regressions. Reports retain
 fills, fees, equity and performance measures; V2 must repeat its normalized
 economic report, and a 100 bps taker fee or legacy open-time bar replay must
 produce no V2 entries. This does not require either strategy to outperform.
