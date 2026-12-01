@@ -170,9 +170,9 @@ impl AccountCapitalState {
         let mut state = Self::new_with_limits(balances, limits)?;
         if allocations.is_empty()
             || allocations.len() > 64
-            || allocations.iter().any(|(name, amounts)| {
-                !valid_label(name) || !positive_amounts(amounts)
-            })
+            || allocations
+                .iter()
+                .any(|(name, amounts)| !valid_label(name) || !positive_amounts(amounts))
             || total(&allocations).as_ref() != Some(&state.balances)
             || !positive_amounts(&marks)
             || marks.keys().ne(state.limits().unwrap().assets.keys())
@@ -193,12 +193,19 @@ impl AccountCapitalState {
     }
 
     pub fn strategy_attribution(&self, strategy: &str) -> Result<StrategyAttribution, String> {
-        let attribution = self.attribution.as_ref().ok_or("account has no strategy partition")?;
-        let orders: BTreeMap<_, _> = self.reservations.iter()
+        let attribution = self
+            .attribution
+            .as_ref()
+            .ok_or("account has no strategy partition")?;
+        let orders: BTreeMap<_, _> = self
+            .reservations
+            .iter()
             .filter(|(_, r)| r.strategy == strategy)
             .map(|(id, r)| (*id, r.clone()))
             .collect();
-        let fills = self.fills.iter()
+        let fills = self
+            .fills
+            .iter()
             .filter(|(_, (order, _))| orders.contains_key(order))
             .map(|(id, fill)| (id.clone(), fill.clone()))
             .collect();
@@ -211,7 +218,10 @@ impl AccountCapitalState {
         };
         if a.opening.keys().ne(a.balances.keys())
             || total(&a.balances).as_ref() != Some(&self.balances)
-            || self.reservations.values().any(|r| !a.balances.contains_key(&r.strategy))
+            || self
+                .reservations
+                .values()
+                .any(|r| !a.balances.contains_key(&r.strategy))
         {
             return Err("strategy balances do not reconcile to account".into());
         }
@@ -476,9 +486,10 @@ impl AccountCapitalState {
                     None => None,
                 };
                 for (asset, amount) in debits {
-                    if strategy_balances.as_mut().is_some_and(|balances| {
-                        add(balances, &asset, -amount).is_none()
-                    }) || add(&mut reservation.remaining, &asset, -amount).is_none()
+                    if strategy_balances
+                        .as_mut()
+                        .is_some_and(|balances| add(balances, &asset, -amount).is_none())
+                        || add(&mut reservation.remaining, &asset, -amount).is_none()
                         || add(&mut self.balances, &asset, -amount).is_none()
                     {
                         return CapitalOutcome::Frozen;
@@ -486,7 +497,8 @@ impl AccountCapitalState {
                 }
                 if strategy_balances.as_mut().is_some_and(|balances| {
                     add(balances, &reservation.receive_asset, credit).is_none()
-                }) || add(&mut self.balances, &reservation.receive_asset, credit).is_none() {
+                }) || add(&mut self.balances, &reservation.receive_asset, credit).is_none()
+                {
                     return CapitalOutcome::Frozen;
                 }
                 reservation.fills.insert(execution.fill_id.clone());

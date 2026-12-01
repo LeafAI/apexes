@@ -6,9 +6,7 @@ use uuid::Uuid;
 
 use crate::OmsError;
 
-use super::{
-    AccountCapitalStore, Amounts, CapitalCommand, CapitalOutcome, StrategyAttribution,
-};
+use super::{AccountCapitalStore, Amounts, CapitalCommand, CapitalOutcome, StrategyAttribution};
 
 /// All requests carry the immutable strategy identity, never an identity
 /// supplied by the strategy at each call. Authoritative fill and terminal

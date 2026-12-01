@@ -84,15 +84,14 @@ fn request(order: Uuid, budget: Decimal, max_received: Decimal) -> StrategyReser
 #[test]
 fn genesis_rejects_unassigned_or_duplicated_inventory_and_missing_marks() {
     let mut invalid = allocations();
-    invalid.get_mut("beta").unwrap().insert("BTC".into(), dec!(1));
-    assert!(
-        AccountCapitalState::new_orchestrated(opening(), limits(), invalid, marks()).is_err()
-    );
+    invalid
+        .get_mut("beta")
+        .unwrap()
+        .insert("BTC".into(), dec!(1));
+    assert!(AccountCapitalState::new_orchestrated(opening(), limits(), invalid, marks()).is_err());
     let mut invalid = allocations();
     invalid.remove("beta");
-    assert!(
-        AccountCapitalState::new_orchestrated(opening(), limits(), invalid, marks()).is_err()
-    );
+    assert!(AccountCapitalState::new_orchestrated(opening(), limits(), invalid, marks()).is_err());
     let mut invalid = marks();
     invalid.remove("BNB");
     assert!(
@@ -100,7 +99,10 @@ fn genesis_rejects_unassigned_or_duplicated_inventory_and_missing_marks() {
     );
     let state =
         AccountCapitalState::new_orchestrated(opening(), limits(), allocations(), marks()).unwrap();
-    assert_eq!(state.strategy_attribution("alpha").unwrap().reference_pnl, Decimal::ZERO);
+    assert_eq!(
+        state.strategy_attribution("alpha").unwrap().reference_pnl,
+        Decimal::ZERO
+    );
     assert!(state.strategy_attribution("unknown").is_err());
 }
 
@@ -115,7 +117,12 @@ async fn strategy_isolation_fee_attribution_and_restart() {
         .initialize_orchestrated(&account, opening(), limits(), allocations(), marks())
         .await
         .unwrap();
-    assert!(store.initialize_with_limits(&account, opening(), limits()).await.is_err());
+    assert!(
+        store
+            .initialize_with_limits(&account, opening(), limits())
+            .await
+            .is_err()
+    );
     let alpha = StrategyCapitalClient::bind(store.clone(), account.clone(), "alpha".into())
         .await
         .unwrap();
@@ -131,21 +138,34 @@ async fn strategy_isolation_fee_attribution_and_restart() {
     let other = Uuid::new_v4();
     let mut buy = request(order, dec!(30), dec!(1));
     buy.budget.insert("BNB".into(), dec!(0.5));
-    assert_eq!(alpha.reserve(Uuid::new_v4(), buy).await.unwrap(), CapitalOutcome::Applied);
     assert_eq!(
-        beta.reserve(Uuid::new_v4(), request(other, dec!(51), dec!(0.1))).await.unwrap(),
+        alpha.reserve(Uuid::new_v4(), buy).await.unwrap(),
+        CapitalOutcome::Applied
+    );
+    assert_eq!(
+        beta.reserve(Uuid::new_v4(), request(other, dec!(51), dec!(0.1)))
+            .await
+            .unwrap(),
         CapitalOutcome::Refused
     );
     // The account has BNB, but beta does not own it.
     let mut wrong_fee_asset = request(other, dec!(20), dec!(0.1));
     wrong_fee_asset.budget.insert("BNB".into(), dec!(0.1));
-    assert_eq!(beta.reserve(Uuid::new_v4(), wrong_fee_asset).await.unwrap(), CapitalOutcome::Refused);
-    // Sufficient strategy cash, but combined pending exposure is excessive.
     assert_eq!(
-        beta.reserve(Uuid::new_v4(), request(other, dec!(20), dec!(0.6))).await.unwrap(),
+        beta.reserve(Uuid::new_v4(), wrong_fee_asset).await.unwrap(),
         CapitalOutcome::Refused
     );
-    assert_eq!(beta.request_cancel(Uuid::new_v4(), order).await.unwrap(), CapitalOutcome::Refused);
+    // Sufficient strategy cash, but combined pending exposure is excessive.
+    assert_eq!(
+        beta.reserve(Uuid::new_v4(), request(other, dec!(20), dec!(0.6)))
+            .await
+            .unwrap(),
+        CapitalOutcome::Refused
+    );
+    assert_eq!(
+        beta.request_cancel(Uuid::new_v4(), order).await.unwrap(),
+        CapitalOutcome::Refused
+    );
     let fill = CapitalCommand::Fill {
         order,
         strategy: "alpha".into(),
@@ -161,7 +181,10 @@ async fn strategy_isolation_fee_attribution_and_restart() {
         },
     };
     for _ in 0..2 {
-        assert_eq!(store.apply(&account, Uuid::new_v4(), &fill).await.unwrap(), CapitalOutcome::Applied);
+        assert_eq!(
+            store.apply(&account, Uuid::new_v4(), &fill).await.unwrap(),
+            CapitalOutcome::Applied
+        );
     }
     let report = alpha.inspect().await.unwrap();
     assert_eq!(report.balances["BTC"], dec!(1.19));
@@ -176,21 +199,35 @@ async fn strategy_isolation_fee_attribution_and_restart() {
     assert!(untouched.orders.is_empty());
     assert!(untouched.fills.is_empty());
     assert_eq!(untouched.reference_pnl, Decimal::ZERO);
-    assert_eq!(alpha.request_cancel(Uuid::new_v4(), order).await.unwrap(), CapitalOutcome::Applied);
     assert_eq!(
-        beta.reserve(Uuid::new_v4(), request(other, dec!(20), dec!(0.6))).await.unwrap(),
-        CapitalOutcome::Refused
-    );
-    assert_eq!(
-        store.apply(&account, Uuid::new_v4(), &CapitalCommand::Terminal {
-            order,
-            strategy: "alpha".into(),
-            expected_fills: BTreeSet::from(["venue/BTCUSDT/attribution".into()]),
-        }).await.unwrap(),
+        alpha.request_cancel(Uuid::new_v4(), order).await.unwrap(),
         CapitalOutcome::Applied
     );
     assert_eq!(
-        beta.reserve(Uuid::new_v4(), request(other, dec!(20), dec!(0.6))).await.unwrap(),
+        beta.reserve(Uuid::new_v4(), request(other, dec!(20), dec!(0.6)))
+            .await
+            .unwrap(),
+        CapitalOutcome::Refused
+    );
+    assert_eq!(
+        store
+            .apply(
+                &account,
+                Uuid::new_v4(),
+                &CapitalCommand::Terminal {
+                    order,
+                    strategy: "alpha".into(),
+                    expected_fills: BTreeSet::from(["venue/BTCUSDT/attribution".into()]),
+                }
+            )
+            .await
+            .unwrap(),
+        CapitalOutcome::Applied
+    );
+    assert_eq!(
+        beta.reserve(Uuid::new_v4(), request(other, dec!(20), dec!(0.6)))
+            .await
+            .unwrap(),
         CapitalOutcome::Applied
     );
     let expected_alpha = alpha.inspect().await.unwrap();
@@ -243,5 +280,8 @@ async fn independent_clients_race_under_shared_portfolio_limit() {
     ));
     let state = store.verify(&account).await.unwrap();
     assert_eq!(state.reservations().len(), 1);
-    assert_eq!(state.exposure().unwrap().unwrap().worst_case["BTC"], dec!(2));
+    assert_eq!(
+        state.exposure().unwrap().unwrap().worst_case["BTC"],
+        dec!(2)
+    );
 }

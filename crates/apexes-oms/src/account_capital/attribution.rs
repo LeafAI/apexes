@@ -43,9 +43,11 @@ pub(super) fn total(allocations: &StrategyAllocations) -> Option<Amounts> {
 }
 
 fn value(balances: &Amounts, marks: &Amounts) -> Option<Decimal> {
-    balances.iter().try_fold(Decimal::ZERO, |sum, (asset, amount)| {
-        sum.checked_add(amount.checked_mul(*marks.get(asset)?)?)
-    })
+    balances
+        .iter()
+        .try_fold(Decimal::ZERO, |sum, (asset, amount)| {
+            sum.checked_add(amount.checked_mul(*marks.get(asset)?)?)
+        })
 }
 
 impl AttributionState {
@@ -57,8 +59,15 @@ impl AttributionState {
         frozen: bool,
     ) -> Result<StrategyAttribution, String> {
         let opening = self.opening.get(strategy).ok_or("unknown strategy")?;
-        let balances = self.balances.get(strategy).ok_or("missing strategy balances")?;
-        let mut available = if frozen { Amounts::new() } else { balances.clone() };
+        let balances = self
+            .balances
+            .get(strategy)
+            .ok_or("missing strategy balances")?;
+        let mut available = if frozen {
+            Amounts::new()
+        } else {
+            balances.clone()
+        };
         if !frozen {
             for reservation in orders.values().filter(|r| !r.terminal) {
                 for (asset, amount) in &reservation.remaining {
