@@ -1,0 +1,16 @@
+{
+  "name": "binance-mainnet-btc-01",
+  "subjects": [
+    "apexes.market.v1.binance-mainnet-btc-01"
+  ],
+  "retention": "limits",
+  "storage": "file",
+  "discard": "new",
+  "max_msgs": 1024,
+  "max_bytes": 33554432,
+  "max_msg_size": 262144,
+  "max_age": 86400000000000,
+  "duplicate_window": 120000000000,
+  "num_replicas": 1,
+  "no_ack": false
+}

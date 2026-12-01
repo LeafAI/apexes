@@ -1,0 +1,10 @@
+{
+  "name": "paper-01",
+  "durable_name": "paper-01",
+  "filter_subject": "apexes.market.v1.binance-testnet-btc-01",
+  "ack_policy": "explicit",
+  "deliver_policy": "all",
+  "max_ack_pending": 1,
+  "max_deliver": -1,
+  "ack_wait": 5000000000
+}

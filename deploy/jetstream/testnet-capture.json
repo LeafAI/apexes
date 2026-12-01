@@ -1,0 +1,10 @@
+{
+  "network": "testnet",
+  "symbol": "BTCUSDT",
+  "stream": "binance-testnet-btc-01",
+  "producer": "binance-testnet-btc-01",
+  "outbox_dir": "/var/lib/apexes/binance-testnet-btc-01/outbox",
+  "max_events": 16,
+  "idle_seconds": 30,
+  "publish_timeout_seconds": 5
+}

@@ -1,0 +1,9 @@
+{
+  "network": "testnet",
+  "symbol": "BTCUSDT",
+  "stream": "binance-testnet-btc-01",
+  "producer": "binance-testnet-btc-01",
+  "durable": "paper-01",
+  "inbox_dir": "/var/lib/apexes/binance-testnet-btc-01/inbox",
+  "prefix_count": 16
+}

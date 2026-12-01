@@ -1,0 +1,9 @@
+{
+  "network": "mainnet",
+  "symbol": "BTCUSDT",
+  "stream": "binance-mainnet-btc-01",
+  "producer": "binance-mainnet-btc-01",
+  "durable": "paper-01",
+  "inbox_dir": "/var/lib/apexes/binance-mainnet-btc-01/inbox",
+  "prefix_count": 16
+}
