@@ -10,6 +10,7 @@ pub mod launcher_view;
 pub mod number_format;
 pub mod operator;
 pub mod operator_client;
+pub mod operator_monitoring;
 pub mod operator_view;
 pub mod orders_view;
 pub mod preferences;
