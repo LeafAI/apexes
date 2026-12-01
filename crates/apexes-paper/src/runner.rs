@@ -437,11 +437,12 @@ mod tests {
         .await;
         assert_eq!(result.err(), Some(failure));
         let (tx, rx) = oneshot::channel();
+        let registry = Registry::new();
         let result = tokio::time::timeout(
             Duration::from_secs(1),
             run_paper_trading_from_stream(
                 base_config(),
-                &Registry::new(),
+                &registry,
                 futures::stream::pending(),
                 BuyOnceStrategy { bought: false },
                 rx,
