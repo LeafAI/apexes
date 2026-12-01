@@ -61,24 +61,6 @@ impl TimerHistoryReceipt {
             hash.update(bytes);
         };
         frame(&serde_json::to_vec(&(opening, &previous.receipt)).map_err(|_| E::Encoding)?);
-        for row in previous
-            .rows
-            .iter()
-            .chain(segments.iter().flat_map(|s| &s.evidence.rows))
-        {
-            match &row.callback {
-                SupplementalCallback::Fill { fill, .. } => {
-                    if !fills.insert(fill.id) || terminals.contains(&fill.order_id) {
-                        return Err(E::Order);
-                    }
-                }
-                SupplementalCallback::Terminal { order, .. } => {
-                    if !terminals.insert(order.id) {
-                        return Err(E::Order);
-                    }
-                }
-            }
-        }
         for segment in segments {
             segment.link.verify(prior, segment.evidence, scope)?;
             total = total
@@ -104,6 +86,24 @@ impl TimerHistoryReceipt {
             frame(&serde_json::to_vec(&(segment.link, segment.closing)).map_err(|_| E::Encoding)?);
             prior = segment.evidence;
             checkpoint = segment.closing;
+        }
+        for row in previous
+            .rows
+            .iter()
+            .chain(segments.iter().flat_map(|s| &s.evidence.rows))
+        {
+            match &row.callback {
+                SupplementalCallback::Fill { fill, .. } => {
+                    if !fills.insert(fill.id) || terminals.contains(&fill.order_id) {
+                        return Err(E::Order);
+                    }
+                }
+                SupplementalCallback::Terminal { order, .. } => {
+                    if !terminals.insert(order.id) {
+                        return Err(E::Order);
+                    }
+                }
+            }
         }
         Ok(Self {
             version: 1,
