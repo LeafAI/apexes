@@ -31,6 +31,8 @@ mod book_cache;
 pub mod dex_history;
 pub mod dex_live;
 pub mod gateway;
+#[cfg(unix)]
+pub mod jetstream_capture;
 mod metrics;
 pub mod persistence;
 pub mod protocol;

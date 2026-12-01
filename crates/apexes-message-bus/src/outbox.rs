@@ -215,6 +215,10 @@ impl ProducerOutbox {
         Ok(sequence)
     }
 
+    pub fn scope(&self) -> &DurableScope {
+        &self.scope
+    }
+
     pub fn high_water(&self) -> Result<u64, String> {
         self.check()?;
         Ok(self.state.high_water)
