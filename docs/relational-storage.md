@@ -1,0 +1,72 @@
+# 8.2 — Relational storage audit and account configuration catalog
+
+## Existing persistence inventory
+
+| Domain | Existing authority | Remaining scope |
+| --- | --- | --- |
+| OMS orders and fills | PostgreSQL `OrderStore`, orders/fills DDL, exchange fill identity and recovery evidence | Deployment migration/retention/complete restore qualification |
+| EMS parent orders and children | PostgreSQL EMS schema and dispatch/fill attribution journal | Complete cross-store recovery and retention |
+| Managed strategy state | Owner-bound checkpoint head, startup claim, boundary and batch evidence | Independently selected coherent recovery and deployment qualification |
+| Account capital | Opt-in PostgreSQL account capital state and operation journal | Live OMS integration and actual account reconciliation |
+| Account registry | In-memory `AccountRegistry` | Runtime account enrollment and selection integration |
+| Launch configuration | Per-process JSON and supervisor request; secrets resolved locally | Durable versioned selection and enforcement |
+
+No existing order, execution, checkpoint or capital authority is replaced.
+
+## Opt-in catalog
+
+`apexes_engine::account_catalog::AccountCatalog` records immutable local UUID,
+Binance network and credential alias (unique together by network and alias).
+The alias is an identifier only: operators must not put secrets into it.
+There is no exchange credential, DSN, unrestricted JSON, or secret lookup
+in this catalog. The typed revision contains sorted unique supported
+Spot symbols, validated live risk limits and optional positive stale
+data timeout. No strategy binary, launch authorization or mainnet
+confirmation is implied. A catalog UUID does not prove the ownership
+or uniqueness of an actual exchange account.
+
+`AccountCatalog::new(pool)` installs a schema-specific transaction-locked
+migration, stores its SHA-256 and refuses unknown version or changed
+migration checksum. Migration 1 is immutable; future migrations need
+explicit ordered versions, no in-place editing. The caller must use
+a fixed trusted schema/search path and PostgreSQL role. This bootstrap
+does not migrate or validate existing OMS/EMS tables.
+
+Register exactly once with `register`; an exact repeat is idempotent
+and a changed identity or conflicting alias is refused. `publish`
+appends a new revision using compare-and-swap against the exact prior
+receipt (or None for the first revision). Concurrent cooperating writers
+are serialized on the account row. The revision receipt binds identity,
+network, alias, revision and exact serialized payload using SHA-256.
+`load` requires an independently selected receipt and verifies data;
+`head` is inspection, not authorization. Never use head discovery as
+a replacement for retained release selection after uncertain commit.
+There is no automatic retry after an ambiguous publication.
+
+Revisions are retained indefinitely by this API; no deletion, automatic
+retention, rollback of head or destructive migration is implemented.
+A separately retained historical receipt may be loaded without changing
+head. Hashes are not signatures or protection against a privileged DB
+administrator rewriting history. The API does not establish DB-level
+immutability against arbitrary SQL. Maintain restricted database access,
+independent receipt retention and deployment backups.
+
+## Verification and remaining scope
+
+```sh
+cargo test --locked -p apexes-engine --test account_catalog -- --ignored --test-threads=1
+python3 scripts/qualify_postgres_backup.py --pg-bindir "$(pg_config --bindir)"
+```
+
+Required CI runs the PostgreSQL tests: concurrent migration and CAS,
+network/alias separation, exact historical load, invalid input,
+corrupted payload and invalid migration refusal. The isolated recovery
+drill now applies the actual catalog migration files and restores the
+migration, identity and revision rows alongside synthetic OMS orders and
+fills. It checks exact rows and duplicate identity/orphan config SQLSTATE
+refusals. No real database or exchange is accessed by the drill.
+
+Remaining: supervisor/engine integration with independently approved
+configuration receipt, actual account reconciliation, full OMS/EMS and
+journal recovery, production migration upgrade policy, backup retention
+and role enforcement. Feature row 8.2 is not marked done.

@@ -62,9 +62,9 @@ Retain the checker output with the independently reviewed evidence.
 The standard CI runs an unprivileged local-only drill using actual OMS
 order/fill DDL extracted from the checked-out Rust source. Two independent
 temporary PostgreSQL clusters communicate only via private Unix sockets.
-The source is seeded with a synthetic order and fill, dumped and stopped;
+The source is seeded with a synthetic order, fill and account catalog migration/identity/revision, dumped and stopped;
 the target restores transactionally, checks exact row values and confirms
-duplicate-trade and orphan-fill SQLSTATE refusals. Temporary clusters and
+duplicate-trade, orphan-fill, duplicate-account and orphan-config SQLSTATE refusals. Temporary clusters and
 dump are removed after the run. Only the sanitized result with backup and
 DDL hashes is uploaded by CI. The PostgreSQL version is recorded.
 
@@ -75,7 +75,7 @@ python3 scripts/qualify_postgres_backup.py --pg-bindir "$(pg_config --bindir)"
 
 Run as an ordinary non-root user with server and client binaries installed.
 No production connection, credentials or inherited database environment is
-used. This tests orders/fills, not complete live journal or checkpoint
+used. This tests orders/fills and catalog rows, not complete live journal or checkpoint
 restore; the result explicitly reports deployment_recovery_qualified=false.
 
 ## Operator decision boundaries

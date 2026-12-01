@@ -35,6 +35,8 @@ rust_decimal = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+sqlx = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
 url = "2.5"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
@@ -44,9 +46,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
-sqlx = { workspace = true }
 apexes-market-data = { path = "../apexes-market-data" }
 apexes-market-data-gateway = { path = "../apexes-market-data-gateway" }
 tokio = { workspace = true, features = ["test-util"] }
 rust_decimal_macros = "1.40"
-uuid = { workspace = true, features = ["v4"] }

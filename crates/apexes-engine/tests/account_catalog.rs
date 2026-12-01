@@ -1,0 +1,179 @@
+use apexes_core::binance_network::BinanceNetwork;
+use apexes_engine::LiveRiskLimits;
+use apexes_engine::account_catalog::{
+    AccountCatalog, AccountConfig, AccountIdentity, CatalogError,
+};
+use rust_decimal_macros::dec;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const POSTGRES_URL: &str = "postgres://apexes:apexes@localhost:5432/apexes";
+
+fn identity(network: BinanceNetwork) -> AccountIdentity {
+    let account_id = Uuid::new_v4();
+    AccountIdentity {
+        account_id,
+        network,
+        credentials_ref: account_id.simple().to_string(),
+    }
+}
+
+fn config(notional: rust_decimal::Decimal) -> AccountConfig {
+    AccountConfig {
+        symbols: vec!["BTCUSDT".into(), "ETHUSDT".into()],
+        risk_limits: LiveRiskLimits {
+            max_order_notional: notional,
+            max_order_quantity: dec!(1),
+            max_position_per_symbol: dec!(2),
+            max_daily_trade_count: 10,
+            min_account_equity: None,
+            max_daily_volume: None,
+        },
+        stale_data_timeout_secs: Some(60),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn catalog_reopens_and_preserves_exact_revision_selection() {
+    let pool = PgPool::connect(POSTGRES_URL).await.unwrap();
+    let (a, b) = tokio::join!(
+        AccountCatalog::new(pool.clone()),
+        AccountCatalog::new(pool.clone())
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let identity = identity(BinanceNetwork::Testnet);
+    let id = identity.account_id;
+    a.register(&identity).await.unwrap();
+    b.register(&identity).await.unwrap();
+    let mut conflict = identity.clone();
+    conflict.credentials_ref = "other-alias".into();
+    assert!(matches!(
+        a.register(&conflict).await,
+        Err(CatalogError::Conflict)
+    ));
+    conflict = identity.clone();
+    conflict.account_id = Uuid::new_v4();
+    assert!(matches!(
+        a.register(&conflict).await,
+        Err(CatalogError::Conflict)
+    ));
+    conflict.network = BinanceNetwork::Mainnet;
+    a.register(&conflict).await.unwrap();
+    assert!(a.head(id).await.unwrap().is_none());
+    let original = config(dec!(100));
+    let receipt = a.publish(id, None, &original).await.unwrap();
+    assert_eq!(receipt.revision, 1);
+    let alpha = config(dec!(90));
+    let beta = config(dec!(80));
+    let (x, y) = tokio::join!(
+        a.publish(id, Some(&receipt), &alpha),
+        b.publish(id, Some(&receipt), &beta)
+    );
+    let (new, selected) = match (x, y) {
+        (Ok(r), Err(CatalogError::Conflict)) => (r, alpha),
+        (Err(CatalogError::Conflict), Ok(r)) => (r, beta),
+        outcomes => panic!("unexpected publication outcomes: {outcomes:?}"),
+    };
+    assert_eq!(new.revision, 2);
+    drop(a);
+    drop(b);
+    let reopened = AccountCatalog::new(pool.clone()).await.unwrap();
+    let head = reopened.head(id).await.unwrap().unwrap();
+    assert_eq!(head.receipt, new);
+    assert_eq!(head.config, selected);
+    let historic = reopened.load(&receipt).await.unwrap();
+    assert_eq!(historic.config, original);
+    assert_eq!(historic.identity, identity);
+    assert!(matches!(
+        reopened.publish(id, Some(&receipt), &original).await,
+        Err(CatalogError::Conflict)
+    ));
+    let mut incorrect = new.clone();
+    incorrect.sha256 = "0".repeat(64);
+    assert!(matches!(
+        reopened.load(&incorrect).await,
+        Err(CatalogError::Conflict)
+    ));
+    sqlx::query("UPDATE apexes_catalog_configs SET payload=$3 WHERE account_id=$1 AND revision=$2")
+        .bind(id)
+        .bind(new.revision)
+        .bind(serde_json::to_string(&original).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        reopened.load(&new).await,
+        Err(CatalogError::Invalid)
+    ));
+    assert!(reopened.head(id).await.is_err());
+    assert_eq!(reopened.load(&receipt).await.unwrap(), historic);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn catalog_refuses_invalid_config_and_secret_like_reference() {
+    let pool = PgPool::connect(POSTGRES_URL).await.unwrap();
+    let catalog = AccountCatalog::new(pool).await.unwrap();
+    let mut account = identity(BinanceNetwork::Testnet);
+    let valid = account.clone();
+    account.credentials_ref = "postgres://user:password@host/database".into();
+    assert!(matches!(
+        catalog.register(&account).await,
+        Err(CatalogError::Invalid)
+    ));
+    catalog.register(&valid).await.unwrap();
+    let mut bad = config(dec!(100));
+    bad.symbols.push("ETHUSDT".into());
+    assert!(matches!(
+        catalog.publish(valid.account_id, None, &bad).await,
+        Err(CatalogError::Invalid)
+    ));
+    let bad = config(dec!(0));
+    assert!(matches!(
+        catalog.publish(valid.account_id, None, &bad).await,
+        Err(CatalogError::Invalid)
+    ));
+    assert!(catalog.head(valid.account_id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn catalog_refuses_unknown_migration_and_changed_checksum() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(POSTGRES_URL)
+        .await
+        .unwrap();
+    // The identifier consists solely of a fixed prefix and UUID hex digits.
+    let schema = format!("catalog_test_{}", Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
+        .execute(&pool)
+        .await
+        .unwrap();
+    AccountCatalog::new(pool.clone()).await.unwrap();
+    sqlx::query("UPDATE apexes_catalog_migration SET version=2")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        AccountCatalog::new(pool.clone()).await,
+        Err(CatalogError::Migration)
+    ));
+    sqlx::query("UPDATE apexes_catalog_migration SET version=1,sha256=repeat('0',64)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        AccountCatalog::new(pool.clone()).await,
+        Err(CatalogError::Migration)
+    ));
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&pool)
+        .await
+        .unwrap();
+}

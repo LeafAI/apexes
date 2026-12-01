@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated synthetic OMS backup/restore drill; no exchange or existing DB access."""
+"""Isolated synthetic OMS and account catalog backup/restore drill."""
 import argparse
 import hashlib
 import json
@@ -13,7 +13,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DDL_SOURCE = ROOT / "crates/apexes-oms/src/schema.rs"
-TABLES = ("orders", "fills")
+CATALOG_MIGRATIONS = ROOT / "crates/apexes-engine/migrations"
+TABLES = {
+    "orders": "id",
+    "fills": "id",
+    "apexes_catalog_migration": "singleton",
+    "apexes_catalog_accounts": "account_id",
+    "apexes_catalog_configs": "account_id, revision",
+}
 SEED = """
 INSERT INTO orders(id,exchange_order_id,symbol,venue,asset_class,side,order_type,
  quantity,price,filled_quantity,status,created_at,updated_at)
@@ -36,6 +43,35 @@ def run(*args, input_text=None, expected=0, timeout=60):
     if result.returncode != expected:
         raise RuntimeError(f"{Path(args[0]).name} unexpected exit {result.returncode}")
     return result.stdout
+
+
+def catalog_fixture():
+    bootstrap = (CATALOG_MIGRATIONS / "0000_catalog_bootstrap.sql").read_text()
+    migration = (CATALOG_MIGRATIONS / "0001_account_catalog.sql").read_text()
+    checksum = hashlib.sha256(migration.encode()).hexdigest()
+    account = "00000000-0000-0000-0000-000000000010"
+    account_bytes = bytes.fromhex(account.replace("-", ""))
+    payload = json.dumps({
+        "symbols": ["BTCUSDT"],
+        "risk_limits": {
+            "max_order_notional": "100", "max_order_quantity": "1",
+            "max_position_per_symbol": "2", "max_daily_trade_count": 10,
+            "min_account_equity": None, "max_daily_volume": None,
+        },
+        "stale_data_timeout_secs": 60,
+    }, separators=(",", ":"))
+    digest = hashlib.sha256(b"apexes-account-config-v1" + account_bytes
+                            + (1).to_bytes(8, "big"))
+    for field in ("testnet", "synthetic-catalog", payload):
+        value = field.encode()
+        digest.update(len(value).to_bytes(8, "big"))
+        digest.update(value)
+    seed = f"""
+    INSERT INTO apexes_catalog_migration VALUES (true,1,'{checksum}');
+    INSERT INTO apexes_catalog_accounts VALUES ('{account}','testnet','synthetic-catalog');
+    INSERT INTO apexes_catalog_configs VALUES ('{account}',1,'{payload}','{digest.hexdigest()}');
+    """
+    return bootstrap + migration, seed
 
 
 def extract_schema():
@@ -99,21 +135,22 @@ class Cluster:
     def snapshot(self):
         return {
             table: json.loads(self.sql(
-                f"SELECT coalesce(json_agg(t ORDER BY id), '[]')::text FROM {table} t;"
+                f"SELECT coalesce(json_agg(t ORDER BY {order}), '[]')::text FROM {table} t;"
             ), parse_float=Decimal)
-            for table in TABLES
+            for table, order in TABLES.items()
         }
 
 
 def qualify(binaries):
     if os.geteuid() == 0:
         raise RuntimeError("run as an unprivileged user, never root")
-    schema = extract_schema()
+    catalog_schema, catalog_seed = catalog_fixture()
+    schema = extract_schema() + catalog_schema
     with tempfile.TemporaryDirectory(prefix="apexes-pg-") as directory:
         root = Path(directory)
         archive = root / "synthetic.dump"
         with Cluster(root, binaries, "source") as source:
-            source.sql(schema + SEED)
+            source.sql(schema + SEED + catalog_seed)
             before = source.snapshot()
             if any(len(before[t]) != 1 for t in TABLES):
                 raise RuntimeError("unexpected source fixture")
@@ -125,7 +162,7 @@ def qualify(binaries):
                 "--no-privileges", str(archive))
             after = restored.snapshot()
             if before != after:
-                raise RuntimeError("restored orders or fills differ from source")
+                raise RuntimeError("restored OMS or catalog rows differ from source")
             # Existing trade identity must not be inserted twice under a new fill ID.
             duplicate = SEED[SEED.index("INSERT INTO fills"):].replace(
                 "00000000-0000-0000-0000-000000000002",
@@ -145,6 +182,18 @@ def qualify(binaries):
                 " RAISE EXCEPTION 'orphan unexpectedly accepted'; "
                 "EXCEPTION WHEN foreign_key_violation THEN NULL; END $$;"
             )
+            restored.sql("""
+                DO $$ BEGIN
+                    INSERT INTO apexes_catalog_accounts VALUES
+                    ('00000000-0000-0000-0000-000000000011','testnet','synthetic-catalog');
+                    RAISE EXCEPTION 'duplicate identity unexpectedly accepted';
+                EXCEPTION WHEN unique_violation THEN NULL; END $$;
+                DO $$ BEGIN
+                    INSERT INTO apexes_catalog_configs VALUES
+                    ('00000000-0000-0000-0000-000000000011',1,'{}',repeat('a',64));
+                    RAISE EXCEPTION 'orphan config unexpectedly accepted';
+                EXCEPTION WHEN foreign_key_violation THEN NULL; END $$;
+            """)
             if restored.snapshot() != before:
                 raise RuntimeError("constraint refusal mutated restored rows")
         return {
@@ -156,6 +205,8 @@ def qualify(binaries):
             "exact_rows_restored": True,
             "duplicate_trade_refused": True,
             "orphan_fill_refused": True,
+            "duplicate_catalog_identity_refused": True,
+            "orphan_config_refused": True,
             "deployment_recovery_qualified": False,
         }
 
