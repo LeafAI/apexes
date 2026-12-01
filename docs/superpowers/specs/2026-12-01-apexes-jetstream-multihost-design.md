@@ -1,0 +1,122 @@
+# External JetStream qualification deployment (8.3 / #240)
+
+## Scope and admission
+
+This is an opt-in synthetic qualification, not production infrastructure.
+Use three disposable Linux hosts with distinct, explicitly assigned RFC1918
+IPv4 addresses and a fourth operator/client host. Confirm they are separate
+machines/failure domains (not containers or network namespaces on one host);
+record the host inventory and operator attestation separately. Do not run this
+against an exchange, existing NATS account, existing store, or public endpoint.
+The machine-readable evidence deliberately never asserts physical independence.
+
+The generator creates one run-scoped cluster, one short-lived private CA,
+three distinct IP-SAN certificates with route mutual TLS, six randomly generated
+credentials, independent testnet/mainnet accounts (synthetic fixtures only),
+explicit client endpoints with discovery disabled, and separate broker stores.
+The CA signing key is temporary and is not distributed. The private bundle
+contains secrets: transfer each directory only to its designated user over
+an authenticated encrypted channel; never commit, archive publicly, or upload
+the bundle as a CI artifact. No external machines are provisioned automatically.
+
+## Procedure
+
+Use the same checked-out revision and pinned NATS 2.15.3 and nats-py 2.17.0
+on the designated hosts. The pinned Linux amd64 release hashes are in
+`scripts/check_jetstream.sh`; verify distribution integrity before use.
+Install the Python client in an isolated environment. The following addresses
+are examples only; replace them with the actual private addresses of the
+three dedicated hosts. Ensure clients can reach TCP 4222 and the three
+brokers can reach each other on TCP 6222. Deny unrelated ingress and keep
+the broker and verifier directories owner-only (0700) and private files 0600.
+
+```sh
+python3 -B scripts/jetstream_external_bundle.py \
+  --output /absolute/private/new-run 10.33.1.2 10.33.1.6 10.33.1.10
+```
+
+Distribute only node-0, node-1 and node-2 to their respective hosts, and
+verifier to the operator. Never share a broker private key with another node.
+Use a dedicated unprivileged account and foreground terminal for each
+broker. For node-0, for example:
+
+```sh
+python3 -B scripts/jetstream_external_node.py \
+  --directory /absolute/private/node-0 --node node-0 \
+  --nats-server /absolute/bin/nats-server --check
+python3 -B scripts/jetstream_external_node.py \
+  --directory /absolute/private/node-0 --node node-0 \
+  --nats-server /absolute/bin/nats-server
+```
+
+Repeat for node-1 and node-2 with their own bundles. The launcher checks
+the manifest, private files, exact checked-in ACLs, generated configuration
+and server version. It refuses an existing store on first start, holds an
+exclusive local lock, and passes only the synthetic credentials and minimum
+environment to NATS. Do not manually edit the config or reuse the bundle.
+Run all subsequent commands on the separate client host.
+
+```sh
+python3 -B scripts/qualify_jetstream_external.py \
+  --directory /absolute/private/verifier --preflight
+cargo test -p apexes-message-bus --locked --test jetstream_remote \
+  --no-run --message-format=json
+```
+
+Use the absolute executable from the compiler-artifact JSON record whose
+target name is jetstream_remote and profile.test is true (as in the pinned
+CI script). Preflight checks authenticated TLS identity, exact run-specific
+cluster and version, distinct broker IDs, no discovered pool and empty
+accounts on all three addresses before any stream mutation.
+
+Prepare all three operator terminals before launching the verifier:
+
+```sh
+python3 -B scripts/qualify_jetstream_external.py \
+  --directory /absolute/private/verifier \
+  --rust-test /absolute/path/to/compiled/jetstream_remote-TEST_HASH
+```
+
+1. The verifier provisions R3 synthetic streams and durables, starts the
+   actual Rust publisher/consumer/outbox/inbox worker on the client host,
+   and confirms the first event is acknowledged and second committed but
+   pending. It prints the elected broker name.
+2. **Only** stop that dedicated foreground broker when prompted (Ctrl-C in
+   its terminal or SIGTERM to that exact verified process). Do not stop
+   other processes or manipulate host networking. The verifier requires two
+   failed TCP connection attempts and surviving stream/consumer leadership,
+   then allows the original Rust clients to continue. The broker must stay
+   down until the verifier prints the restart prompt. Operators must be
+   prepared to act immediately; the Rust worker has its existing 65-second
+   readiness deadline and the external observer has bounded phase deadlines.
+3. Restart the same broker with the same private directory and binary,
+   adding `--restart` to its original launcher invocation. Do not remove
+   or recreate its store. The verifier requires a new server ID, convergence,
+   exact retained bytes for sequences 1–3, confirmed ACKs, zero pending
+   deliveries and foreign-account invisibility/emptiness.
+4. Only success writes `qualification-evidence.json`, with the run ID,
+   distinct broker identities, restarted identity, observed replay and
+   explicit physical-host attestation requirement. Preserve this result
+   and operator inventory/stop/restart records with the tested revision.
+   Treat the report as internal (it contains private topology addresses).
+   No credential, private key or raw environment is part of the report.
+
+A failure is terminal. Restore only the dedicated stopped broker if needed,
+stop all three dedicated instances, retain redacted diagnostics, and generate
+a fresh bundle for another run. Do not reset or replay an ambiguous test
+against an existing store. Dispose of the private bundle and its credentials
+when evidence collection is complete. The observer never SSHes into a host,
+stops remote processes, or changes a remote firewall.
+
+## Validation boundary
+
+The generated configurations have passed the pinned server's config parser.
+The automated preflight test uses three actual routed private network
+namespaces and checks distinct authenticated server IDs, rejection of a
+wrong cluster identity, and refusal of a nonempty account. The existing
+hosted routed TLS Rust integration (PR #366) passed. This new external
+stop/restart orchestration has not yet been exercised on separate machines;
+the current runner has no independent external test hosts. This increment
+does not qualify real multi-host operation, network fault recovery across
+physical failure domains, production throughput, upstream losslessness,
+or durable strategy execution effects.

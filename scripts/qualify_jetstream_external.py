@@ -78,13 +78,17 @@ class Observer:
             try:
                 _, writer = await asyncio.wait_for(
                     asyncio.open_connection(self.nodes[node], 4222), timeout=1)
-                writer.close()
-                await writer.wait_closed()
-                consecutive = 0
             except (OSError, asyncio.TimeoutError):
                 consecutive += 1
                 if consecutive >= 2:
                     return
+            else:
+                consecutive = 0
+                writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), timeout=1)
+                except (OSError, asyncio.TimeoutError):
+                    pass
             await asyncio.sleep(0.5)
         raise RuntimeError("elected broker did not become unavailable")
 
@@ -141,6 +145,9 @@ async def recover(observer, worker_path, identities):
         worker = start_worker(observer, worker_path, leader, [leader, *majority], log)
         try:
             await wait_worker(worker, observer.root / "rust-ready", 40)
+            await wait_for(lambda: survivor.consumer_info(name, durable),
+                           lambda v: v.ack_floor.stream_seq == 1 and v.num_ack_pending == 1,
+                           "external committed first event and pending second")
             print(f"STOP ONLY the dedicated qualification broker {leader} now.", flush=True)
             await observer.unavailable(leader)
             await wait_for(lambda: survivor.stream_info(name),

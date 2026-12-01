@@ -1,7 +1,10 @@
 import copy
+import pathlib
+import tempfile
 import unittest
 
-from jetstream_external_bundle import NODES, node_config, validate_manifest
+from jetstream_external_bundle import NODES, node_config, private_write, validate_manifest
+from jetstream_external_node import private_file
 
 
 class ManifestTest(unittest.TestCase):
@@ -34,6 +37,24 @@ class ManifestTest(unittest.TestCase):
             value = {**self.valid, field: bad}
             with self.assertRaises(ValueError):
                 validate_manifest(value)
+
+
+    def test_private_file_no_overwrite_or_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            path = root / "secret"
+            private_write(path, "test")
+            self.assertEqual(private_file(path), "test")
+            with self.assertRaises(FileExistsError):
+                private_write(path, "overwritten")
+            self.assertEqual(private_file(path), "test")
+            link = root / "link"
+            link.symlink_to(path)
+            with self.assertRaises(ValueError):
+                private_file(link)
+            path.chmod(0o644)
+            with self.assertRaises(ValueError):
+                private_file(path)
 
 
 if __name__ == "__main__":
