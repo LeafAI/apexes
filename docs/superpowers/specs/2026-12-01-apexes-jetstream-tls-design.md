@@ -5,7 +5,8 @@ Feature 8.3, issue #240. The capture companion and the engine inbox
 An operator can use the existing URL environment variable to specify one
 to three explicitly trusted TLS endpoints of the **same** cluster and
 authorization scope, in preferred order. The token applies to the whole
-pool. Never mix independent clusters or mainnet and testnet in one pool.
+pool. For least-privilege username/password mode, see
+[scoped accounts and runtime roles](2026-12-01-apexes-jetstream-acl-design.md). Never mix independent clusters or mainnet and testnet in one pool.
 
 For example, set the following in the capture process environment:
 
