@@ -114,3 +114,14 @@ endpoint, and retains all delivery and ACL assertions. The actual Rust
 worker and production ping/reconnect configuration are unchanged.
 On failure the private network is healed before bounded concurrent
 client cleanup, so TLS shutdown does not hide the initiating assertion.
+
+
+A subsequent hosted run reached healed replica metadata but timed out
+on a replay pull while consumer leadership was changing. The independent
+replay verifier now permits at most four eight-second pulls per expected
+sequence (still within the overall 180-second qualification deadline).
+Only a timeout with no returned delivery is retryable; an unexpected
+sequence or payload, other error, or failed confirmed ACK remains fatal.
+It rechecks the original runtime stream and consumer convergence and
+zero pending deliveries after replay. The application publish, pull,
+ACK and reconnect policies are unchanged.

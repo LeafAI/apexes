@@ -17,6 +17,7 @@ curl -fsSL --retry 3 --retry-all-errors --retry-max-time 90 --connect-timeout 10
     -o "$tmp/client.whl"
 printf '%s  %s\n' fc7d01f68957462220d6bdce310cad1707eeb5fbd369903d84217b18ea341c0e "$tmp/client.whl" | sha256sum -c -
 python3 -m zipfile -e "$tmp/client.whl" "$tmp/site"
+PYTHONPATH="$tmp/site" python3 -B -m unittest discover -s scripts -p test_qualify_jetstream_remote.py
 PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream.py --nats-server "$tmp/nats-server"
 PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream_replicas.py --nats-server "$tmp/nats-server"
 PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream_scopes.py --nats-server "$tmp/nats-server"

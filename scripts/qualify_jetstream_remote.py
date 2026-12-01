@@ -79,6 +79,22 @@ async def provision_replay(js, scope, members):
                    and v.num_pending == 0, "initial replay durable replicas")
 
 
+async def fetch_replay(subscription, expected):
+    # Replicas can report current before the elected consumer can serve a
+    # pull. Only a timeout with no returned delivery is retryable. Each
+    # pull expires on the broker; never retry a publish or an ambiguous ACK.
+    for attempt in range(1, 5):
+        try:
+            messages = await subscription.fetch(1, timeout=8)
+            assert len(messages) == 1, "replay pull did not return exactly one delivery"
+            return messages[0]
+        except nats.errors.TimeoutError as error:
+            if attempt == 4:
+                raise RuntimeError(f"replay sequence {expected} unavailable after four pulls") from error
+            print(f"replay sequence {expected}: empty pull {attempt}; awaiting consumer leadership",
+                  file=sys.stderr, flush=True)
+
+
 async def verify_replay(js, scope, payloads, members):
     stream, _, producer = scope
     await wait_for(lambda: js.consumer_info(stream["name"], REPLAY_DURABLE),
@@ -87,8 +103,8 @@ async def verify_replay(js, scope, payloads, members):
                    "healed replay durable with complete retained prefix")
     replay = await js.pull_subscribe_bind(stream=stream["name"], consumer=REPLAY_DURABLE)
     observed = []
-    for expected in range(1, 4):
-        msg = await next_message(replay)
+    for expected in range(1, len(payloads) + 1):
+        msg = await fetch_replay(replay, expected)
         assert msg.data == payloads[expected - 1]
         event = json.loads(msg.data)
         assert event["producer"] == producer and event["sequence"] == expected
@@ -261,6 +277,13 @@ async def exercise(cluster, topology, rust_test):
                        and v.ack_floor.stream_seq == 3 and v.num_ack_pending == 0,
                        "healed consumer replicas")
         replay = await verify_replay(survivor, test, payloads, members)
+        await wait_for(lambda: survivor.stream_info(name),
+                       lambda v: current_cluster(v, members) and v.state.messages == 3,
+                       "post-replay stream replicas")
+        await wait_for(lambda: survivor.consumer_info(name, durable),
+                       lambda v: current_cluster(v, members)
+                       and v.ack_floor.stream_seq == 3 and v.num_ack_pending == 0
+                       and v.num_pending == 0, "post-replay runtime acknowledgments")
         main_survivor = await client(cluster, "mainnet_admin", [pool[1]], clients, errors)
         main_observer = main_survivor.jetstream(timeout=5)
         await wait_for(lambda: main_observer.stream_info(main[0]["name"]),
