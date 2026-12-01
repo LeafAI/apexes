@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Qualify scoped TLS clients across a real routed cluster partition."""
+import argparse
+import asyncio
+import importlib.metadata
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+
+import nats
+from nats.js.api import ConsumerConfig, StreamConfig
+from nats.js.errors import APIError, NotFoundError
+
+from jetstream_namespace import Topology
+from jetstream_tls_cluster import TlsCluster
+from qualify_jetstream import MARKET_PAYLOAD, next_message
+from qualify_jetstream_replicas import current_cluster, wait_for
+from qualify_jetstream_scopes import example, publish
+
+
+async def client(cluster, name, nodes, clients, errors, reconnect=False):
+    async def error_cb(error):
+        errors.append(str(error))
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if any(p.poll() is not None for p in cluster.processes.values()):
+            raise RuntimeError("isolated TLS broker exited")
+        try:
+            nc = await nats.connect(
+                [cluster.urls[node] for node in nodes], tls=cluster.trust(),
+                user=name, password=cluster.passwords[name],
+                inbox_prefix=f"_INBOX.apexes.{name}", dont_randomize=True,
+                allow_reconnect=reconnect, max_reconnect_attempts=3 if reconnect else 0,
+                reconnect_time_wait=0.2, connect_timeout=1,
+                ping_interval=1, max_outstanding_pings=2, error_cb=error_cb,
+            )
+            clients.append(nc)
+            return nc
+        except (OSError, nats.errors.Error):
+            await asyncio.sleep(0.1)
+    raise RuntimeError("TLS broker connection failed")
+
+
+async def provision(js, scope, members):
+    stream, consumer, _ = scope
+    await wait_for(js.account_info, lambda _: True, "account metadata leader")
+    deadline = time.monotonic() + 25
+    while True:
+        try:
+            await js.add_stream(config=StreamConfig.from_response({**stream, "num_replicas": 3}))
+            break
+        except APIError as error:
+            if error.err_code != 10005 or time.monotonic() >= deadline:
+                raise
+            await asyncio.sleep(0.5)
+    await js.add_consumer(stream["name"], config=ConsumerConfig.from_response(
+        {**consumer, "num_replicas": 3}))
+    await wait_for(lambda: js.stream_info(stream["name"]),
+                   lambda info: current_cluster(info, members), "current stream replicas")
+    await wait_for(lambda: js.consumer_info(stream["name"], consumer["name"]),
+                   lambda info: current_cluster(info, members), "current consumer replicas")
+
+
+async def verify_replay(js, scope, payloads):
+    stream, consumer, producer = scope
+    await js.add_consumer(stream["name"], config=ConsumerConfig.from_response(
+        {**consumer, "name": "remote-replay", "durable_name": "remote-replay", "num_replicas": 3}))
+    replay = await js.pull_subscribe_bind(stream=stream["name"], consumer="remote-replay")
+    observed = []
+    for expected in range(1, 4):
+        msg = await next_message(replay)
+        assert msg.data == payloads[expected - 1]
+        event = json.loads(msg.data)
+        assert event["producer"] == producer and event["sequence"] == expected
+        assert msg.metadata.sequence.stream == expected
+        observed.append(expected)
+        await msg.ack_sync(timeout=5)
+    return observed
+
+
+async def wait_worker(worker, ready, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status = worker.poll()
+        if status is not None:
+            if ready is None and status == 0:
+                return
+            raise RuntimeError(f"Rust qualification worker exited: {status}")
+        if ready is not None and ready.is_file():
+            return
+        await asyncio.sleep(0.1)
+    raise RuntimeError("Rust qualification worker deadline elapsed")
+
+
+def rust_payloads(scope):
+    _, _, producer = scope
+    payloads = []
+    for sequence in range(1, 4):
+        value = json.loads(MARKET_PAYLOAD)
+        value["producer"] = producer
+        value["sequence"] = sequence
+        payloads.append(json.dumps(value, separators=(",", ":")).encode())
+    return payloads
+
+
+async def exercise(cluster, topology, rust_test):
+    clients, errors = [], []
+    members = set(cluster.urls)
+    test, main = example("testnet"), example("mainnet")
+    stream, consumer, _ = test
+    name, durable = stream["name"], consumer["name"]
+    worker, worker_log = None, None
+    try:
+        admin = await client(cluster, "testnet_admin", ["node-0"], clients, errors)
+        main_admin = await client(cluster, "mainnet_admin", ["node-0"], clients, errors)
+        js = admin.jetstream(timeout=5)
+        main_js = main_admin.jetstream(timeout=5)
+        await provision(js, test, members)
+        await provision(main_js, main, members)
+        print("both scoped streams provisioned", file=sys.stderr, flush=True)
+        info = await js.stream_info(name)
+        isolated = info.cluster.leader
+        majority = members - {isolated}
+        pool = [isolated, *sorted(majority)]
+        majority_admin = await client(cluster, "testnet_admin", [pool[1]], clients, errors)
+        survivor = majority_admin.jetstream(timeout=5)
+        if rust_test is not None:
+            # The same original Rust clients and durable handles survive the
+            # outage. The child gets only restricted runtime credentials.
+            env = os.environ.copy()
+            env.update({
+                "APEXES_REMOTE_TEST_DIR": str(cluster.root),
+                "APEXES_REMOTE_ENDPOINTS": ",".join(cluster.urls[node] for node in pool),
+                "APEXES_REMOTE_LEADER": isolated,
+                "APEXES_REMOTE_CAPTURE_PASSWORD": cluster.passwords["testnet_capture"],
+                "APEXES_REMOTE_INBOX_PASSWORD": cluster.passwords["testnet_inbox"],
+            })
+            worker_log = (cluster.root / "rust-worker.log").open("wb")
+            worker = subprocess.Popen(
+                [rust_test, "--ignored", "--exact", "remote_tls_partition_worker", "--nocapture"],
+                env=env, stdout=worker_log, stderr=worker_log,
+            )
+            await wait_worker(worker, cluster.root / "rust-ready", 40)
+        else:
+            capture = await client(cluster, "testnet_capture", pool, clients, errors, reconnect=True)
+            inbox = await client(cluster, "testnet_inbox", pool, clients, errors, reconnect=True)
+            assert capture.connected_url.hostname == inbox.connected_url.hostname == topology.addresses[isolated]
+            assert not capture.discovered_servers and not inbox.discovered_servers
+            cap_js, in_js = capture.jetstream(timeout=5), inbox.jetstream(timeout=5)
+            assert (await cap_js.stream_info(name)).config.subjects == stream["subjects"]
+            assert (await in_js.consumer_info(name, durable)).name == durable
+            first, _ = await publish(cap_js, test, 1)
+            second, _ = await publish(cap_js, test, 2)
+            sub = await in_js.pull_subscribe_bind(stream=name, consumer=durable)
+            msg = await next_message(sub)
+            assert msg.data == first
+            await msg.ack_sync(timeout=5)
+            pending = await next_message(sub)
+            assert pending.data == second
+        await wait_for(lambda: survivor.consumer_info(name, durable),
+                       lambda v: v.ack_floor.stream_seq == 1 and v.num_ack_pending == 1,
+                       "first committed ack and pending second")
+        print(f"isolating {isolated}", file=sys.stderr, flush=True)
+        topology.partition_client(isolated)
+        await wait_for(lambda: survivor.stream_info(name),
+                       lambda v: v.cluster and v.cluster.leader in majority and v.state.messages == 2,
+                       "surviving stream quorum")
+        await wait_for(lambda: survivor.consumer_info(name, durable),
+                       lambda v: v.cluster and v.cluster.leader in majority and v.ack_floor.stream_seq == 1,
+                       "surviving consumer quorum")
+        if worker is not None:
+            (cluster.root / "rust-continue").write_text("continue")
+            await wait_worker(worker, None, 75)
+            # A test filter matching zero tests cannot reach rust-ready.
+            payloads = rust_payloads(test)
+        else:
+            # Keep the original clients and pull subscription: require both
+            # transports to reconnect to a different explicitly trusted endpoint.
+            addresses = {topology.addresses[node] for node in majority}
+            async def reconnected():
+                return all(nc.is_connected and nc.connected_url.hostname in addresses
+                           and not nc.discovered_servers for nc in (capture, inbox))
+            await wait_for(reconnected, bool, "both original scoped clients reconnected")
+            print("both original clients reconnected to majority", file=sys.stderr, flush=True)
+            retry = (await sub.fetch(1, timeout=8))[0]
+            assert retry.data == second and retry.metadata.num_delivered >= 2
+            await retry.ack_sync(timeout=5)
+            _, duplicate = await publish(cap_js, test, 1)
+            assert duplicate.duplicate
+            third, fresh = await publish(cap_js, test, 3)
+            assert not fresh.duplicate
+            msg = await next_message(sub)
+            assert msg.data == third and msg.metadata.sequence.stream == 3
+            await msg.ack_sync(timeout=5)
+            # Permission enforcement must survive transport reconnect.
+            before = len(errors)
+            forbidden = main[0]["subjects"][0]
+            await capture.publish(forbidden, b"forbidden")
+            await capture.flush(timeout=2)
+            async def permission_error():
+                return any("permissions violation" in e.lower() and forbidden in e.lower()
+                           for e in errors[before:])
+            await wait_for(permission_error, bool, "cross-account publish denial after reconnect")
+            payloads = [first, second, third]
+        try:
+            await survivor.stream_info(main[0]["name"])
+        except NotFoundError:
+            pass
+        else:
+            raise AssertionError("foreign account stream visible")
+        route_drops = topology.dropped_packets()
+        client_drops = topology.dropped_packets("input") + topology.dropped_packets("output")
+        assert route_drops > 0 and client_drops > 0
+        assert all(p.poll() is None for p in cluster.processes.values())
+        print("majority ACK, dedup, ACL checks passed; healing", file=sys.stderr, flush=True)
+        topology.heal()
+        await wait_for(lambda: survivor.stream_info(name),
+                       lambda v: current_cluster(v, members) and v.state.messages == 3,
+                       "healed stream replicas")
+        await wait_for(lambda: survivor.consumer_info(name, durable),
+                       lambda v: current_cluster(v, members)
+                       and v.ack_floor.stream_seq == 3 and v.num_ack_pending == 0,
+                       "healed consumer replicas")
+        replay = await verify_replay(survivor, test, payloads)
+        main_survivor = await client(cluster, "mainnet_admin", [pool[1]], clients, errors)
+        assert (await main_survivor.jetstream(timeout=5).stream_info(main[0]["name"])).state.messages == 0
+        return {"isolated_leader": isolated, "broker_namespaces": 3,
+                "route_drops": route_drops, "client_drops": client_drops,
+                "original_clients_reconnected": True, "rust_adapter": rust_test is not None, "cross_account_denied_after_reconnect": True,
+                "healed_replicas_current": True, "replayed_sequences": replay,
+                "physical_multi_host_qualified": False}
+    finally:
+        if worker is not None and worker.poll() is None:
+            worker.terminate()
+            try:
+                worker.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait(timeout=5)
+        if worker_log is not None:
+            worker_log.close()
+        for nc in clients:
+            await nc.close()
+
+
+async def run(binary, rust_test):
+    with tempfile.TemporaryDirectory(prefix="apexes-remote-") as directory, Topology() as topology:
+        root = pathlib.Path(directory)
+        with TlsCluster(root, topology, binary) as cluster:
+            try:
+                return await exercise(cluster, topology, rust_test)
+            except Exception:
+                # Only isolated server diagnostics; never print credentials/configs.
+                for name in cluster.processes:
+                    log = (root / f"{name}.log").read_text(errors="replace")
+                    print(f"{name}: {log[-3000:]}", file=sys.stderr)
+                worker_log = root / "rust-worker.log"
+                if worker_log.is_file():
+                    print(worker_log.read_text(errors="replace")[-5000:], file=sys.stderr)
+                raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--nats-server", required=True)
+    parser.add_argument("--rust-test", help="absolute path to compiled Rust integration test executable")
+    parser.add_argument("--isolated-parent", type=int, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    binary = str(pathlib.Path(args.nats_server).resolve(strict=True))
+    namespace = pathlib.Path("/proc/self/ns/net").stat().st_ino
+    if args.isolated_parent is None:
+        command = ["unshare", "--net", "--mount", "--", sys.executable, "-B",
+                   str(pathlib.Path(__file__).resolve()), "--nats-server", binary,
+                   "--isolated-parent", str(namespace)]
+        if args.rust_test is not None:
+            command += ["--rust-test", str(pathlib.Path(args.rust_test).resolve(strict=True))]
+        subprocess.run(command, check=True)
+        return
+    if namespace == args.isolated_parent or namespace == pathlib.Path("/proc/1/ns/net").stat().st_ino:
+        raise RuntimeError("network namespace isolation failed")
+    assert importlib.metadata.version("nats-py") == "2.17.0"
+    version = subprocess.check_output([binary, "--version"], text=True, timeout=5).strip()
+    assert version == "nats-server: v2.15.3", version
+    result = asyncio.run(asyncio.wait_for(run(binary, args.rust_test), timeout=180))
+    result.update({"server": version, "client": "async-nats 0.53.0" if args.rust_test else "nats-py 2.17.0",
+                   "tls": True, "scoped_acl": True})
+    print(json.dumps(result, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
