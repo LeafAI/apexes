@@ -81,36 +81,10 @@ impl FreshnessGuard {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn entire_observation_interval_counts_toward_age() {
-        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-        let end = start + TimeDelta::seconds(8);
-        let age = LineageEvidenceAge::new(TimeDelta::seconds(10)).unwrap();
-        assert!(
-            age.verify(start, end, start + TimeDelta::seconds(10))
-                .is_ok()
-        );
-        assert!(
-            age.verify(start, end, start + TimeDelta::seconds(11))
-                .is_err()
-        );
-        assert!(
-            age.verify(start, end, start + TimeDelta::seconds(7))
-                .is_err()
-        );
-        assert!(age.verify(end, start, end).is_err());
-        assert!(LineageEvidenceAge::new(TimeDelta::zero()).is_err());
-        assert!(LineageEvidenceAge::new(TimeDelta::seconds(61)).is_err());
-    }
-}
-
 /// Requalify a recent independently selected historical receipt against
 /// the database and replay, with a bounded age at both entry and exit.
 /// This does not refresh the receipt or make exchange observations.
+#[allow(clippy::too_many_arguments)]
 pub async fn inspect_recent_lineage_account<S: apexes_strategy::Strategy>(
     store: &mut apexes_oms::OrderStore,
     ems_postgres_url: &str,
@@ -146,6 +120,7 @@ pub struct SelectedAccountObservation<'a> {
 /// Compare two nonoverlapping recent observation brackets, including
 /// every account wallet row (not only strategy-tracked assets).
 /// Replays the selected original and continued strategy once.
+#[allow(clippy::too_many_arguments)]
 pub async fn inspect_stable_lineage_account_pair<S: apexes_strategy::Strategy>(
     store: &mut apexes_oms::OrderStore,
     ems_postgres_url: &str,
@@ -208,4 +183,31 @@ pub async fn inspect_stable_lineage_account_pair<S: apexes_strategy::Strategy>(
         .map_err(refused)?;
     guard.check(earlier.receipt)?;
     guard.check(later.receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entire_observation_interval_counts_toward_age() {
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let end = start + TimeDelta::seconds(8);
+        let age = LineageEvidenceAge::new(TimeDelta::seconds(10)).unwrap();
+        assert!(
+            age.verify(start, end, start + TimeDelta::seconds(10))
+                .is_ok()
+        );
+        assert!(
+            age.verify(start, end, start + TimeDelta::seconds(11))
+                .is_err()
+        );
+        assert!(
+            age.verify(start, end, start + TimeDelta::seconds(7))
+                .is_err()
+        );
+        assert!(age.verify(end, start, end).is_err());
+        assert!(LineageEvidenceAge::new(TimeDelta::zero()).is_err());
+        assert!(LineageEvidenceAge::new(TimeDelta::seconds(61)).is_err());
+    }
 }

@@ -5224,6 +5224,131 @@ async fn qualify_lineage_account_fixture(
         .await
         .is_err()
     );
+    use apexes_live_trading::recovery_lineage_freshness::{
+        LineageEvidenceAge, SelectedAccountObservation, inspect_recent_lineage_account,
+        inspect_stable_lineage_account_pair,
+    };
+    let age = LineageEvidenceAge::new(chrono::TimeDelta::seconds(60)).unwrap();
+    assert!(read.verify_recent_at(age, Utc::now()).is_ok());
+    assert!(
+        read.verify_recent_at(age, Utc::now() + chrono::TimeDelta::seconds(61))
+            .is_err()
+    );
+    assert!(
+        read.verify_recent_at(age, Utc::now() - chrono::TimeDelta::seconds(61))
+            .is_err()
+    );
+    inspect_recent_lineage_account(
+        store,
+        &fixture.url,
+        &selected,
+        &read,
+        &digest,
+        probe(),
+        market,
+        age,
+    )
+    .await
+    .unwrap();
+    source.calls.lock().unwrap().clear();
+    let second = collect_lineage_account(
+        store,
+        &fixture.url,
+        &selected,
+        probe(),
+        market,
+        &source,
+        &strategy_ref,
+    )
+    .await
+    .unwrap();
+    let earlier = || SelectedAccountObservation {
+        receipt: &read,
+        sha256: &digest,
+    };
+    let later = || SelectedAccountObservation {
+        receipt: &second,
+        sha256: second.sha256(),
+    };
+    inspect_stable_lineage_account_pair(
+        store,
+        &fixture.url,
+        &selected,
+        earlier(),
+        later(),
+        probe(),
+        market,
+        age,
+    )
+    .await
+    .unwrap();
+    let candidate = probe();
+    let trace = candidate.trace.clone();
+    assert!(
+        inspect_stable_lineage_account_pair(
+            store,
+            &fixture.url,
+            &selected,
+            earlier(),
+            earlier(),
+            candidate,
+            market,
+            age
+        )
+        .await
+        .is_err()
+    );
+    assert!(trace.lock().unwrap().is_empty());
+    assert!(
+        inspect_stable_lineage_account_pair(
+            store,
+            &fixture.url,
+            &selected,
+            later(),
+            earlier(),
+            probe(),
+            market,
+            age
+        )
+        .await
+        .is_err()
+    );
+    // A change in an untracked account asset is detectable by a pair even
+    // though both individual tracked balance comparisons succeed.
+    source.calls.lock().unwrap().clear();
+    source.wallet.get_mut("BNB").unwrap().free += dec!(1);
+    let changed = collect_lineage_account(
+        store,
+        &fixture.url,
+        &selected,
+        probe(),
+        market,
+        &source,
+        &strategy_ref,
+    )
+    .await
+    .unwrap();
+    let candidate = probe();
+    let trace = candidate.trace.clone();
+    assert!(
+        inspect_stable_lineage_account_pair(
+            store,
+            &fixture.url,
+            &selected,
+            earlier(),
+            SelectedAccountObservation {
+                receipt: &changed,
+                sha256: changed.sha256()
+            },
+            candidate,
+            market,
+            age
+        )
+        .await
+        .is_err()
+    );
+    assert!(trace.lock().unwrap().is_empty());
+    source.wallet.get_mut("BNB").unwrap().free -= dec!(1);
     source.calls.lock().unwrap().clear();
     source.after = 1;
     assert!(

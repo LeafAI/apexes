@@ -1028,6 +1028,74 @@ mod connected_identity_tests {
 
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL"]
+    async fn recovery_lease_inspection_refuses_missing_advisory_lock() {
+        let url = "postgres://apexes:apexes@localhost:5432/apexes";
+        let admin = PgPool::connect(url).await.unwrap();
+        let schema = format!("oms_lease_fixture_{}", Uuid::new_v4().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let url = format!("{url}?options[search_path]={schema}");
+        let expected = OrderStore::inspect_connected_database(&url).await.unwrap();
+        let owner = "recovery-lease-fixture";
+        let digest = format!("{:x}", sha2::Sha256::digest(owner.as_bytes()));
+        let mut store = OrderStore::new(&url).await.unwrap();
+        assert!(
+            store
+                .verify_recovery_inventory_lease(&expected, &digest)
+                .await
+                .is_err()
+        );
+        store.bind_spot_inventory(owner).await.unwrap();
+        store
+            .verify_recovery_inventory_lease(&expected, &digest)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .verify_recovery_inventory_lease(&expected, &"0".repeat(64))
+                .await
+                .is_err()
+        );
+        // Test-only simulation: remove this isolated fixture's session lock
+        // while keeping the same connected identity and persisted owner.
+        let released: bool =
+            sqlx::query_scalar("SELECT pg_advisory_unlock(hashtext(current_schema()), $1)")
+                .bind(INVENTORY_LEASE_KEY)
+                .fetch_one(store.inventory_lease.as_mut().unwrap())
+                .await
+                .unwrap();
+        assert!(released);
+        store.verify_connected_database(&expected).await.unwrap();
+        assert!(
+            store
+                .verify_recovery_inventory_lease(&expected, &digest)
+                .await
+                .is_err()
+        );
+        let mut competitor = OrderStore::new(&url).await.unwrap();
+        competitor.bind_spot_inventory(owner).await.unwrap();
+        competitor
+            .verify_recovery_inventory_lease(&expected, &digest)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .verify_recovery_inventory_lease(&expected, &digest)
+                .await
+                .is_err()
+        );
+        drop(competitor);
+        drop(store);
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
     async fn qualified_checkpoint_transactions_refuse_same_owner_other_schema() {
         use apexes_strategy::checkpoint::{CheckpointReceipt, StateCursor, StateIdentity};
         let url = "postgres://apexes:apexes@localhost:5432/apexes";
