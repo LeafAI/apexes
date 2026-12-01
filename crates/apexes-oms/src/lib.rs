@@ -34,8 +34,8 @@ pub use manager::{CancelAllReport, FillDeliveryProgress, OrderManager, TerminalD
 pub use mock_gateway::MockExecutionGateway;
 pub use store::{
     BatchCommitState, BatchPublicationError, CheckpointStoreError, CoherentCheckpointReceipt,
-    CoherentRecoverySnapshot, ConnectedDatabaseIdentity, OrderStore, RollbackBatchMember,
-    SubmissionState, TerminalEvidence,
+    CoherentRecoverySnapshot, ConnectedDatabaseIdentity, OrderStore, RecoveryTurnoverReceipt,
+    RollbackBatchMember, SubmissionState, TerminalEvidence,
 };
 
 pub mod identity_evidence;
