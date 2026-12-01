@@ -326,8 +326,8 @@ impl AccountCapitalState {
                             .iter()
                             .filter(|(_, r)| !r.terminal)
                             .map(|(id, _)| *id)
-                            .collect()
-                    || fill_ids != &self.fills.keys().cloned().collect()
+                            .collect::<BTreeSet<_>>()
+                    || fill_ids != &self.fills.keys().cloned().collect::<BTreeSet<_>>()
                 {
                     return CapitalOutcome::Frozen;
                 }
@@ -598,6 +598,170 @@ mod tests {
                 budget: Amounts::from([("EURC".into(), dec!(50)), ("BNB".into(), dec!(0.1))]),
             }),
             CapitalOutcome::Refused
+        );
+    }
+}
+
+#[cfg(test)]
+mod portfolio_tests {
+    use super::*;
+    use apexes_risk::portfolio::AssetExposureLimit;
+    use rust_decimal_macros::dec;
+
+    fn state() -> AccountCapitalState {
+        AccountCapitalState::new_with_limits(
+            Amounts::from([("USDT".into(), dec!(100)), ("BTC".into(), dec!(1))]),
+            PortfolioLimits {
+                assets: BTreeMap::from([
+                    (
+                        "USDT".into(),
+                        AssetExposureLimit {
+                            max_quantity: dec!(200),
+                            weight: Decimal::ZERO,
+                        },
+                    ),
+                    (
+                        "BTC".into(),
+                        AssetExposureLimit {
+                            max_quantity: dec!(3),
+                            weight: dec!(10),
+                        },
+                    ),
+                    (
+                        "ETH".into(),
+                        AssetExposureLimit {
+                            max_quantity: dec!(10),
+                            weight: dec!(2),
+                        },
+                    ),
+                ]),
+                max_weighted_exposure: dec!(30),
+            },
+        )
+        .unwrap()
+    }
+
+    fn reserve(order: u128, asset: &str, received: Decimal) -> CapitalCommand {
+        CapitalCommand::ReserveExposed {
+            order: Uuid::from_u128(order),
+            strategy: format!("strategy-{order}"),
+            spend_asset: "USDT".into(),
+            receive_asset: asset.into(),
+            budget: Amounts::from([("USDT".into(), dec!(20))]),
+            max_received: received,
+        }
+    }
+
+    fn fill(received: Decimal) -> CapitalCommand {
+        CapitalCommand::Fill {
+            order: Uuid::from_u128(1),
+            strategy: "strategy-1".into(),
+            execution: ExecutionDebit {
+                fill_id: "venue/BTCUSDT/1".into(),
+                spent: dec!(10),
+                received,
+                fees: Amounts::from([("BTC".into(), dec!(0.1))]),
+            },
+        }
+    }
+
+    #[test]
+    fn gross_pending_receipts_and_filled_balances_share_account_limits() {
+        let mut state = state();
+        assert_eq!(
+            state.apply(&CapitalCommand::Reserve {
+                order: Uuid::from_u128(99),
+                strategy: "legacy".into(),
+                spend_asset: "USDT".into(),
+                receive_asset: "BTC".into(),
+                budget: Amounts::from([("USDT".into(), dec!(1))]),
+            }),
+            CapitalOutcome::Refused
+        );
+        assert_eq!(
+            state.apply(&reserve(1, "BTC", dec!(2))),
+            CapitalOutcome::Applied
+        );
+        assert_eq!(
+            state.apply(&reserve(2, "ETH", dec!(1))),
+            CapitalOutcome::Refused
+        );
+        assert_eq!(
+            state.apply(&reserve(2, "BTC", dec!(0.1))),
+            CapitalOutcome::Refused
+        );
+        let debit = fill(dec!(1));
+        assert_eq!(state.apply(&debit), CapitalOutcome::Applied);
+        assert_eq!(state.apply(&debit), CapitalOutcome::Applied);
+        assert_eq!(state.balances()["BTC"], dec!(1.9));
+        assert_eq!(
+            state.exposure().unwrap().unwrap().worst_case["BTC"],
+            dec!(2.9)
+        );
+        assert_eq!(
+            state.apply(&CapitalCommand::RequestCancel {
+                order: Uuid::from_u128(1),
+                strategy: "strategy-1".into(),
+            }),
+            CapitalOutcome::Applied
+        );
+        assert_eq!(
+            state.apply(&reserve(2, "ETH", dec!(1))),
+            CapitalOutcome::Refused
+        );
+        assert_eq!(
+            state.apply(&CapitalCommand::Terminal {
+                order: Uuid::from_u128(1),
+                strategy: "strategy-1".into(),
+                expected_fills: BTreeSet::from(["venue/BTCUSDT/1".into()]),
+            }),
+            CapitalOutcome::Applied
+        );
+        assert_eq!(
+            state.apply(&reserve(2, "ETH", dec!(5))),
+            CapitalOutcome::Applied
+        );
+        assert_eq!(
+            state.exposure().unwrap().unwrap().weighted_exposure,
+            dec!(29)
+        );
+    }
+
+    #[test]
+    fn reconciliation_disagreement_and_excess_execution_freeze() {
+        let mut state = state();
+        assert_eq!(
+            state.apply(&reserve(1, "BTC", dec!(1))),
+            CapitalOutcome::Applied
+        );
+        let mut excess = state.clone();
+        assert_eq!(excess.apply(&fill(dec!(2))), CapitalOutcome::Frozen);
+        assert_eq!(excess.balances(), state.balances());
+        let evidence = CapitalCommand::Reconcile {
+            balances: state.balances().clone(),
+            working_orders: BTreeSet::from([Uuid::from_u128(1)]),
+            fill_ids: BTreeSet::new(),
+        };
+        assert_eq!(state.apply(&evidence), CapitalOutcome::Applied);
+        let CapitalCommand::Reconcile {
+            balances,
+            fill_ids,
+            ..
+        } = evidence
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            state.apply(&CapitalCommand::Reconcile {
+                balances,
+                working_orders: BTreeSet::new(),
+                fill_ids,
+            }),
+            CapitalOutcome::Frozen
+        );
+        assert_eq!(
+            state.apply(&reserve(2, "ETH", dec!(1))),
+            CapitalOutcome::Frozen
         );
     }
 }
