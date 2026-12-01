@@ -5679,16 +5679,16 @@ async fn flat_boundary_with_quote(
     }
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn nonzero_direct_execution_qualifies_complete_risk_progression() {
-    exercise_execution_progression(false, None).await;
+fn nonzero_direct_execution_qualifies_complete_risk_progression() {
+    exercise_execution_progression(false, None);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn roundtrip_qualifies_post_fill_equity_and_flat_boundary() {
-    exercise_execution_progression(true, None).await;
+fn roundtrip_qualifies_post_fill_equity_and_flat_boundary() {
+    exercise_execution_progression(true, None);
 }
 
 struct ProgressionFeed(
@@ -7132,16 +7132,16 @@ impl apexes_oms::SpotEvidenceSource for ProgressionClosingSource {
     }
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn executed_flat_boundary_qualifies_progression_successor() {
-    exercise_execution_progression(true, Some(SuccessorCoverage::Limits)).await;
+fn executed_flat_boundary_qualifies_progression_successor() {
+    exercise_execution_progression(true, Some(SuccessorCoverage::Limits));
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn executed_flat_boundary_qualifies_all_registered_risk_successor() {
-    exercise_execution_progression(true, Some(SuccessorCoverage::Registered)).await;
+fn executed_flat_boundary_qualifies_all_registered_risk_successor() {
+    exercise_execution_progression(true, Some(SuccessorCoverage::Registered));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -7192,52 +7192,52 @@ struct ExecutedPredecessor<'a> {
     reuse: ExecutionReuse,
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn two_executed_flat_boundaries_qualify_disjoint_progression_successor() {
-    exercise_execution_progression(true, Some(SuccessorCoverage::Executed)).await;
+fn two_executed_flat_boundaries_qualify_disjoint_progression_successor() {
+    exercise_execution_progression(true, Some(SuccessorCoverage::Executed));
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn fee_bearing_flat_boundaries_qualify_net_progression_successor() {
-    exercise_execution_progression(true, Some(SuccessorCoverage::FeeBearing)).await;
+fn fee_bearing_flat_boundaries_qualify_net_progression_successor() {
+    exercise_execution_progression(true, Some(SuccessorCoverage::FeeBearing));
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn base_fee_flat_boundaries_qualify_net_inventory_successor() {
-    exercise_execution_progression(true, Some(SuccessorCoverage::BaseFee)).await;
+fn base_fee_flat_boundaries_qualify_net_inventory_successor() {
+    exercise_execution_progression(true, Some(SuccessorCoverage::BaseFee));
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn repeating_cost_basis_qualifies_bounded_flat_successor() {
-    exercise_execution_progression(true, Some(SuccessorCoverage::RepeatingBaseFee)).await;
+fn repeating_cost_basis_qualifies_bounded_flat_successor() {
+    exercise_execution_progression(true, Some(SuccessorCoverage::RepeatingBaseFee));
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn accumulated_rounding_qualifies_managed_four_fill_successor() {
-    exercise_execution_progression(true, Some(SuccessorCoverage::Accumulated)).await;
+fn accumulated_rounding_qualifies_managed_four_fill_successor() {
+    exercise_execution_progression(true, Some(SuccessorCoverage::Accumulated));
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn interleaved_rounding_qualifies_managed_four_fill_successor() {
-    exercise_execution_progression(true, Some(SuccessorCoverage::Interleaved)).await;
+fn interleaved_rounding_qualifies_managed_four_fill_successor() {
+    exercise_execution_progression(true, Some(SuccessorCoverage::Interleaved));
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn native_sell_commission_qualifies_managed_rounded_successor() {
-    exercise_execution_progression(true, Some(SuccessorCoverage::NativeSell)).await;
+fn native_sell_commission_qualifies_managed_rounded_successor() {
+    exercise_execution_progression(true, Some(SuccessorCoverage::NativeSell));
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn managed_rounded_open_boundary_qualifies_inspection_but_refuses_successor() {
-    exercise_execution_progression(true, Some(SuccessorCoverage::RoundedOpen)).await;
+fn managed_rounded_open_boundary_qualifies_inspection_but_refuses_successor() {
+    exercise_execution_progression(true, Some(SuccessorCoverage::RoundedOpen));
 }
 
 // Only the registered limits are seeded by the test's independently known
@@ -7290,44 +7290,50 @@ fn registered_progression_checker(
         .with_position_monitor(Box::new(margin_position))
 }
 
-async fn exercise_execution_progression(roundtrip: bool, successor: Option<SuccessorCoverage>) {
-    run_execution_progression(
-        roundtrip,
-        successor,
-        None,
-        false,
-        false,
-        SeededChain::Single,
-    )
-    .await;
+fn exercise_execution_progression(roundtrip: bool, successor: Option<SuccessorCoverage>) {
+    exercise_progression_fixture(roundtrip, successor, false, false);
 }
 
-#[tokio::test]
-#[ignore = "requires isolated PostgreSQL"]
-async fn managed_multi_asset_seeded_execution_qualifies_native_and_quote_fees() {
-    run_execution_progression(
-        true,
-        Some(SuccessorCoverage::BaseFee),
-        None,
-        true,
-        false,
-        SeededChain::Single,
-    )
-    .await;
+// The debug multi-store fixture recursively retains large recovery futures.
+// Match the existing scoped threaded qualification rather than increasing
+// the suite's default stack or modifying production runtime stack settings.
+fn exercise_progression_fixture(
+    roundtrip: bool,
+    successor: Option<SuccessorCoverage>,
+    seeded_multi: bool,
+    seeded_local: bool,
+) {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_execution_progression(
+                    roundtrip,
+                    successor,
+                    None,
+                    seeded_multi,
+                    seeded_local,
+                    SeededChain::Single,
+                ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn managed_seeded_execution_qualifies_separate_local_market_monitor() {
-    run_execution_progression(
-        true,
-        Some(SuccessorCoverage::BaseFee),
-        None,
-        true,
-        true,
-        SeededChain::Single,
-    )
-    .await;
+fn managed_multi_asset_seeded_execution_qualifies_native_and_quote_fees() {
+    exercise_progression_fixture(true, Some(SuccessorCoverage::BaseFee), true, false);
+}
+
+#[test]
+#[ignore = "requires isolated PostgreSQL"]
+fn managed_seeded_execution_qualifies_separate_local_market_monitor() {
+    exercise_progression_fixture(true, Some(SuccessorCoverage::BaseFee), true, true);
 }
 
 async fn verify_remaining_seeded_risk<'a, 'b>(

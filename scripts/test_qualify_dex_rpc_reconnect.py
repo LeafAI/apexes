@@ -3,12 +3,16 @@
 import json
 import unittest
 from unittest.mock import MagicMock
-from qualify_dex_rpc_reconnect import FIXTURE, Proxy
+from qualify_dex_rpc_reconnect import PROTOCOLS, Proxy
 
 
 class QualificationTest(unittest.TestCase):
     def test_fault_once_and_evidence_gate(self):
-        fixture = json.loads(FIXTURE.read_text())
+        for protocol, path in PROTOCOLS.items():
+            with self.subTest(protocol=protocol):
+                self.check_fixture(json.loads(path.read_text()))
+
+    def check_fixture(self, fixture):
         block = fixture["block"]["hash"]
         with Proxy("http://127.0.0.1:1", fixture) as proxy:
             upstream = MagicMock()
