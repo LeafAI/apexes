@@ -17,6 +17,8 @@ pub mod bus;
 pub mod durable;
 pub mod jetstream;
 pub mod jetstream_consumer;
+#[cfg(unix)]
+pub mod outbox;
 pub mod test_support;
 
 pub use bus::{MarketEventBus, receiver_into_stream};

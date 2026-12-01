@@ -56,6 +56,18 @@ impl DurableScope {
         &self.stream
     }
 
+    #[cfg(unix)]
+    pub(crate) fn identity(&self) -> Result<String, String> {
+        serde_json::to_string(&(
+            "apexes-outbox-v1",
+            &self.stream,
+            &self.producer,
+            &self.venue,
+            &self.symbol,
+        ))
+        .map_err(|_| "encode durable producer scope".into())
+    }
+
     fn validate(&self, envelope: &Envelope) -> Result<(), String> {
         if envelope.version != VERSION
             || envelope.producer != self.producer
@@ -113,7 +125,7 @@ impl DurableScope {
         Ok((envelope.sequence, envelope.event))
     }
 
-    fn message_id(&self, sequence: u64) -> String {
+    pub(crate) fn message_id(&self, sequence: u64) -> String {
         format!("v1:{}:{sequence}", self.producer)
     }
 }

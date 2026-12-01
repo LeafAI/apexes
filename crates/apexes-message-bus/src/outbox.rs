@@ -1,0 +1,430 @@
+//! Single-slot Unix-local durable producer outbox. No automatic retry.
+use crate::durable::{DurablePublisher, DurableScope, PreparedEvent, PublishReceipt};
+use apexes_core::MarketEvent;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+
+const LOCK: &str = ".producer.lock";
+const STATE: &str = "producer.json";
+const STAGING: &str = ".producer.tmp";
+const MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    payload: Vec<u8>,
+    attempted: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    version: u8,
+    scope: String,
+    high_water: u64,
+    pending: Option<Pending>,
+}
+
+impl Snapshot {
+    fn prepared(&self, scope: &DurableScope) -> Result<Option<PreparedEvent>, String> {
+        if self.version != 1 || self.scope != scope.identity()? {
+            return Err("outbox scope or version mismatch".into());
+        }
+        self.pending
+            .as_ref()
+            .map(|pending| {
+                let (sequence, event) = scope.decode(
+                    &scope.subject(),
+                    &scope.message_id(self.high_water),
+                    &pending.payload,
+                )?;
+                if sequence != self.high_water {
+                    return Err("outbox pending sequence mismatch".into());
+                }
+                let prepared = scope.prepare(sequence, event)?;
+                if prepared.payload() != pending.payload.as_slice() {
+                    return Err("outbox retry payload mismatch".into());
+                }
+                Ok(prepared)
+            })
+            .transpose()
+    }
+}
+
+fn sync_directory(path: &Path) -> Result<(), String> {
+    File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("sync outbox directory: {e}"))
+}
+
+fn persist(path: &Path, snapshot: &Snapshot) -> Result<(), String> {
+    let bytes = serde_json::to_vec(snapshot).map_err(|_| "encode outbox state")?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("outbox state exceeds byte limit".into());
+    }
+    let staging = path.join(STAGING);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staging)
+        .map_err(|e| format!("create outbox staging: {e}"))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("write outbox staging: {e}"))?;
+    drop(file);
+    fs::rename(staging, path.join(STATE)).map_err(|e| format!("commit outbox state: {e}"))?;
+    sync_directory(path)
+}
+
+fn lock(path: &Path, create: bool) -> Result<File, String> {
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("outbox requires an existing absolute private directory".into());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).mode(0o600);
+    if create {
+        options.create_new(true);
+    }
+    let file = options
+        .open(path.join(LOCK))
+        .map_err(|e| format!("open outbox lock: {e}"))?;
+    file.try_lock()
+        .map_err(|e| format!("exclusive outbox lock: {e}"))?;
+    Ok(file)
+}
+
+/// Exclusive local producer state. The directory must be private, on a
+/// filesystem supporting atomic rename, file and directory fsync, and OS locks.
+/// Never copy/roll back state, delete the lock, or reuse the producer namespace
+/// in another outbox. Losing state requires a new producer identity.
+/// File operations are synchronous; no network retry or background task.
+pub struct ProducerOutbox {
+    directory: PathBuf,
+    _lock: File,
+    scope: DurableScope,
+    state: Snapshot,
+    poisoned: bool,
+}
+
+impl ProducerOutbox {
+    /// Initialize a NEW producer in an empty directory. Does not overwrite
+    /// prior state. Use `open` for recovery, never create on missing state.
+    pub fn create(directory: &Path, scope: DurableScope) -> Result<Self, String> {
+        let file = lock(directory, true)?;
+        for entry in fs::read_dir(directory).map_err(|e| format!("read outbox directory: {e}"))? {
+            if entry
+                .map_err(|e| format!("read outbox entry: {e}"))?
+                .file_name()
+                != LOCK
+            {
+                return Err("new outbox directory is not empty".into());
+            }
+        }
+        let state = Snapshot {
+            version: 1,
+            scope: scope.identity()?,
+            high_water: 0,
+            pending: None,
+        };
+        persist(directory, &state)?;
+        Ok(Self {
+            directory: directory.into(),
+            _lock: file,
+            scope,
+            state,
+            poisoned: false,
+        })
+    }
+
+    /// Recover only a valid committed snapshot under the existing lock.
+    /// Staging never authorizes publication and may be discarded after the
+    /// committed snapshot is validated and the directory synced.
+    pub fn open(directory: &Path, scope: DurableScope) -> Result<Self, String> {
+        let file = lock(directory, false)?;
+        let mut bytes = Vec::new();
+        File::open(directory.join(STATE))
+            .and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes))
+            .map_err(|e| format!("read outbox state: {e}"))?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("outbox state exceeds byte limit".into());
+        }
+        let state: Snapshot = serde_json::from_slice(&bytes).map_err(|_| "invalid outbox state")?;
+        if serde_json::to_vec(&state).map_err(|_| "encode outbox state")? != bytes {
+            return Err("noncanonical outbox state".into());
+        }
+        let _ = state.prepared(&scope)?;
+        sync_directory(directory)?;
+        match fs::remove_file(directory.join(STAGING)) {
+            Ok(()) => sync_directory(directory)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("remove uncommitted outbox staging: {e}")),
+        }
+        Ok(Self {
+            directory: directory.into(),
+            _lock: file,
+            scope,
+            state,
+            poisoned: false,
+        })
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.poisoned {
+            return Err("outbox persistence outcome uncertain; reopen before use".into());
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, state: Snapshot) -> Result<(), String> {
+        self.check()?;
+        let _ = state.prepared(&self.scope)?;
+        if let Err(error) = persist(&self.directory, &state) {
+            self.poisoned = true;
+            return Err(error);
+        }
+        self.state = state;
+        Ok(())
+    }
+
+    /// Allocate the next producer sequence and durably retain exact bytes
+    /// before any transport call. Backpressure: only one pending event.
+    pub fn stage(&mut self, event: MarketEvent) -> Result<u64, String> {
+        self.check()?;
+        if self.state.pending.is_some() {
+            return Err("outbox already has a pending event".into());
+        }
+        let sequence = self
+            .state
+            .high_water
+            .checked_add(1)
+            .ok_or("producer sequence exhausted")?;
+        let prepared = self.scope.prepare(sequence, event)?;
+        let mut next = self.state.clone();
+        next.high_water = sequence;
+        next.pending = Some(Pending {
+            payload: prepared.payload().to_vec(),
+            attempted: false,
+        });
+        self.commit(next)?;
+        Ok(sequence)
+    }
+
+    pub fn high_water(&self) -> Result<u64, String> {
+        self.check()?;
+        Ok(self.state.high_water)
+    }
+
+    /// Inspect the exact pending payload; submit only through the outbox.
+    pub fn pending(&self) -> Result<Option<PreparedEvent>, String> {
+        self.check()?;
+        self.state.prepared(&self.scope)
+    }
+
+    /// True means submission may have occurred, even if no receipt returned.
+    pub fn pending_attempted(&self) -> Result<bool, String> {
+        self.check()?;
+        Ok(self.state.pending.as_ref().is_some_and(|p| p.attempted))
+    }
+
+    /// First submission only. Persist the ambiguous-attempt marker before
+    /// network I/O. Cancellation, transport error and crash leave it pending.
+    pub async fn publish_pending(
+        &mut self,
+        transport: &dyn DurablePublisher,
+    ) -> Result<PublishReceipt, String> {
+        self.send(transport, false).await
+    }
+
+    /// Explicit operator/caller decision to retry the same immutable bytes
+    /// after an ambiguous attempt. May duplicate beyond broker dedup window;
+    /// caller must reconcile the prior outcome and ensure idempotent consumers.
+    /// No attempt to infer the dedup window or guarantee exactly-once.
+    pub async fn retry_pending(
+        &mut self,
+        transport: &dyn DurablePublisher,
+    ) -> Result<PublishReceipt, String> {
+        self.send(transport, true).await
+    }
+
+    async fn send(
+        &mut self,
+        transport: &dyn DurablePublisher,
+        retry: bool,
+    ) -> Result<PublishReceipt, String> {
+        let prepared = self.pending()?.ok_or("outbox has no pending event")?;
+        if self.pending_attempted()? != retry {
+            return Err(
+                "outbox attempt state mismatch; explicit retry required after ambiguous attempt"
+                    .into(),
+            );
+        }
+        if !retry {
+            let mut next = self.state.clone();
+            if let Some(pending) = &mut next.pending {
+                pending.attempted = true;
+            }
+            self.commit(next)?;
+        }
+        let receipt = prepared.publish(transport).await?;
+        let mut next = self.state.clone();
+        next.pending = None;
+        self.commit(next)?;
+        Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apexes_core::{TradeEvent, Venue};
+    use async_trait::async_trait;
+    use rust_decimal_macros::dec;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn scope() -> DurableScope {
+        DurableScope::new(
+            "MARKET".into(),
+            "feed-1".into(),
+            Venue::Binance,
+            "BTCUSDT".into(),
+        )
+        .unwrap()
+    }
+
+    fn event() -> MarketEvent {
+        MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            price: dec!(123.45),
+            quantity: dec!(0.001),
+            side: None,
+            trade_id: Some("trade-1".into()),
+            timestamp: chrono::DateTime::from_timestamp(1700000000, 0).unwrap(),
+        })
+    }
+
+    struct Transport {
+        result: Result<PublishReceipt, String>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl DurablePublisher for Transport {
+        async fn publish(&self, event: &PreparedEvent) -> Result<PublishReceipt, String> {
+            assert_eq!(event.message_id(), "v1:feed-1:1");
+            assert_eq!(
+                event.payload(),
+                include_bytes!("../tests/fixtures/durable-trade-v1.json")
+            );
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.result.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_recovery_ambiguous_attempt_and_monotonic_sequence() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        assert!(ProducerOutbox::open(path, scope()).is_err());
+        let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+        assert!(ProducerOutbox::create(path, scope()).is_err());
+        assert!(ProducerOutbox::open(path, scope()).is_err());
+        assert_eq!(outbox.stage(event()).unwrap(), 1);
+        assert!(outbox.stage(event()).is_err());
+        drop(outbox);
+        let mut outbox = ProducerOutbox::open(path, scope()).unwrap();
+        assert!(!outbox.pending_attempted().unwrap());
+        assert_eq!(
+            outbox.pending().unwrap().unwrap().payload(),
+            include_bytes!("../tests/fixtures/durable-trade-v1.json")
+        );
+        let lost = Transport {
+            result: Err("ambiguous transport failure".into()),
+            calls: AtomicUsize::new(0),
+        };
+        assert!(outbox.retry_pending(&lost).await.is_err());
+        assert_eq!(lost.calls.load(Ordering::SeqCst), 0);
+        assert!(outbox.publish_pending(&lost).await.is_err());
+        assert_eq!(lost.calls.load(Ordering::SeqCst), 1);
+        drop(outbox);
+        let mut outbox = ProducerOutbox::open(path, scope()).unwrap();
+        assert!(outbox.pending_attempted().unwrap());
+        assert!(outbox.publish_pending(&lost).await.is_err());
+        assert_eq!(lost.calls.load(Ordering::SeqCst), 1);
+        let invalid = Transport {
+            result: Ok(PublishReceipt {
+                stream: "OTHER".into(),
+                stream_sequence: 1,
+                duplicate: false,
+            }),
+            calls: AtomicUsize::new(0),
+        };
+        assert!(outbox.retry_pending(&invalid).await.is_err());
+        assert!(outbox.pending_attempted().unwrap());
+        let accepted = Transport {
+            result: Ok(PublishReceipt {
+                stream: "MARKET".into(),
+                stream_sequence: 1,
+                duplicate: true,
+            }),
+            calls: AtomicUsize::new(0),
+        };
+        assert!(outbox.retry_pending(&accepted).await.unwrap().duplicate);
+        assert!(outbox.pending().unwrap().is_none());
+        drop(outbox);
+        let mut outbox = ProducerOutbox::open(path, scope()).unwrap();
+        assert_eq!(outbox.high_water().unwrap(), 1);
+        assert!(outbox.pending().unwrap().is_none());
+        assert_eq!(outbox.stage(event()).unwrap(), 2);
+    }
+
+    #[test]
+    fn rejects_wrong_scope_missing_or_damaged_state_and_discards_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+        outbox.stage(event()).unwrap();
+        drop(outbox);
+        fs::write(path.join(STAGING), b"uncommitted").unwrap();
+        let wrong = DurableScope::new(
+            "MARKET".into(),
+            "feed-1".into(),
+            Venue::Sse,
+            "BTCUSDT".into(),
+        )
+        .unwrap();
+        assert!(ProducerOutbox::open(path, wrong).is_err());
+        assert!(path.join(STAGING).exists());
+        let outbox = ProducerOutbox::open(path, scope()).unwrap();
+        assert!(!path.join(STAGING).exists());
+        assert_eq!(outbox.high_water().unwrap(), 1);
+        drop(outbox);
+        fs::write(path.join(STATE), b"{}").unwrap();
+        assert!(ProducerOutbox::open(path, scope()).is_err());
+        fs::remove_file(path.join(STATE)).unwrap();
+        assert!(ProducerOutbox::open(path, scope()).is_err());
+        assert!(ProducerOutbox::create(path, scope()).is_err());
+    }
+
+    #[test]
+    fn failed_commit_poisoned_until_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+        fs::write(path.join(STAGING), b"uncommitted").unwrap();
+        assert!(outbox.stage(event()).is_err());
+        assert!(outbox.high_water().is_err());
+        assert!(outbox.pending().is_err());
+        assert!(outbox.stage(event()).is_err());
+        drop(outbox);
+        let mut outbox = ProducerOutbox::open(path, scope()).unwrap();
+        assert_eq!(outbox.high_water().unwrap(), 0);
+        assert_eq!(outbox.stage(event()).unwrap(), 1);
+    }
+}
