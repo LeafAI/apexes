@@ -1,5 +1,5 @@
 //! Explicit local durable inbox selection and bounded broker capture.
-use apexes_core::{Venue, binance_network::BinanceNetwork};
+use apexes_core::{MarketEvent, Venue, binance_network::BinanceNetwork};
 use apexes_message_bus::{
     durable::DurableScope, inbox::ConsumerInbox, jetstream_consumer::JetStreamConsumer,
 };
@@ -104,6 +104,50 @@ pub async fn capture(
         captured += 1;
     }
     Ok(captured)
+}
+
+/// Network-qualified engine adapter to the shared durable tail.
+pub struct InboxTail(apexes_message_bus::inbox::InboxTail);
+
+impl InboxTail {
+    /// Bind a pre-provisioned durable and lock its existing journal. No
+    /// automatic creation, replacement, rollback or broker reconfiguration.
+    pub async fn bind(
+        selection: &InboxSelection,
+        client: async_nats::Client,
+        timeout: Duration,
+        max_empty_pulls: u8,
+    ) -> Result<Self, String> {
+        if !(1..=10).contains(&max_empty_pulls) {
+            return Err("invalid inbox tail idle pull bound".into());
+        }
+        let inbox = selection.open()?;
+        let consumer = JetStreamConsumer::bind(
+            client,
+            selection.scope()?,
+            selection.durable.clone(),
+            timeout,
+        )
+        .await?;
+        Ok(Self(apexes_message_bus::inbox::InboxTail::new(
+            inbox,
+            consumer,
+            selection.prefix_count,
+            max_empty_pulls,
+        )?))
+    }
+
+    pub fn committed_prefix(&self) -> Result<u64, String> {
+        self.0.committed_prefix()
+    }
+
+    pub fn retained_event(&self, sequence: u64) -> Result<Option<MarketEvent>, String> {
+        self.0.retained_event(sequence)
+    }
+
+    pub async fn next_event(&mut self) -> Result<Option<MarketEvent>, String> {
+        self.0.next_event().await
+    }
 }
 
 /// Token-based connection for the finite companion. Never use default

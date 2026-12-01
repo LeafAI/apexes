@@ -260,6 +260,121 @@ impl ConsumerInbox {
     }
 }
 
+/// Pull-driven, bounded extension of a durable prefix. Replays from sequence
+/// one for each fresh observer, never from a presumed strategy checkpoint.
+/// New events are exposed only after durable commit and confirmed broker ack.
+/// Existing committed events may have an uncertain ack; redelivery is verified
+/// and acknowledged before any subsequent append. No automatic effect resume.
+pub struct InboxTail {
+    inbox: ConsumerInbox,
+    consumer: crate::jetstream_consumer::JetStreamConsumer,
+    next_sequence: u64,
+    target: u64,
+    max_empty_pulls: u8,
+    duplicate_budget: u16,
+    finished: bool,
+}
+
+impl InboxTail {
+    pub fn new(
+        inbox: ConsumerInbox,
+        consumer: crate::jetstream_consumer::JetStreamConsumer,
+        target: u16,
+        max_empty_pulls: u8,
+    ) -> Result<Self, String> {
+        let (scope, durable) = consumer.identity();
+        if scope != &inbox.scope
+            || durable != inbox.state.durable
+            || !(1..=1024).contains(&target)
+            || !(1..=10).contains(&max_empty_pulls)
+        {
+            return Err("invalid tail identity, bounds or existing prefix".into());
+        }
+        Ok(Self {
+            inbox,
+            consumer,
+            next_sequence: 1,
+            target: target.into(),
+            max_empty_pulls,
+            duplicate_budget: 1024,
+            finished: false,
+        })
+    }
+
+    pub fn committed_prefix(&self) -> Result<u64, String> {
+        self.inbox.high_water()
+    }
+
+    /// Preflight retained input without advancing the read cursor.
+    pub fn retained_event(&self, sequence: u64) -> Result<Option<MarketEvent>, String> {
+        if sequence > self.target {
+            return Ok(None);
+        }
+        self.inbox.event(sequence)
+    }
+
+    /// A clean end means the explicitly selected target has been reached,
+    /// not that an exchange or stream is complete. Idle budget exhaustion,
+    /// storage/transport failure and sequence conflicts are terminal errors.
+    /// Drop the whole tail on cancellation; do not repoll a cancelled pull.
+    pub async fn next_event(&mut self) -> Result<Option<MarketEvent>, String> {
+        if self.next_sequence > self.target {
+            return Ok(None);
+        }
+        if self.finished {
+            return Err("tail previously failed or was cancelled; reopen explicitly".into());
+        }
+        // Mark terminal before awaiting so cancellation cannot silently retry.
+        self.finished = true;
+        let event = self.read_next().await?;
+        self.next_sequence += 1;
+        self.finished = false;
+        Ok(Some(event))
+    }
+
+    async fn read_next(&mut self) -> Result<MarketEvent, String> {
+        if let Some(event) = self.inbox.event(self.next_sequence)? {
+            return Ok(event);
+        }
+        let mut empty = 0;
+        loop {
+            let Some(delivery) = self.consumer.next().await? else {
+                empty += 1;
+                if empty >= self.max_empty_pulls {
+                    return Err("tail idle budget exhausted before target".into());
+                }
+                continue;
+            };
+            empty = 0;
+            // Never acknowledge beyond the selected target or skip a gap.
+            if delivery.sequence() > self.next_sequence {
+                return Err("tail producer sequence gap".into());
+            }
+            let replay = delivery.sequence() < self.next_sequence;
+            if replay {
+                self.duplicate_budget = self
+                    .duplicate_budget
+                    .checked_sub(1)
+                    .ok_or("tail duplicate budget exhausted")?;
+            }
+            let outcome = self.inbox.commit_and_ack(delivery).await?;
+            if replay {
+                if outcome != CommitOutcome::AlreadyCommitted {
+                    return Err("unexpected tail replay outcome".into());
+                }
+                continue;
+            }
+            if outcome != CommitOutcome::Appended {
+                return Err("unexpected tail append outcome".into());
+            }
+            return self
+                .inbox
+                .event(self.next_sequence)?
+                .ok_or("missing committed tail event".into());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
