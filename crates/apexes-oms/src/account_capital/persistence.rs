@@ -90,7 +90,9 @@ impl AccountCapitalStore {
         .fetch_one(&mut *tx)
         .await?;
         if decode::<AccountCapitalState>(&existing)? != initial {
-            return Err(invalid("account already initialized with different funding"));
+            return Err(invalid(
+                "account already initialized with different funding",
+            ));
         }
         tx.commit().await?;
         Ok(())

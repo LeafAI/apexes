@@ -135,7 +135,13 @@ impl AccountCapitalState {
         }
         let mut free = self.balances.get(asset).copied().unwrap_or_default();
         for reservation in self.reservations.values().filter(|r| !r.terminal) {
-            free = free.checked_sub(reservation.remaining.get(asset).copied().unwrap_or_default())?;
+            free = free.checked_sub(
+                reservation
+                    .remaining
+                    .get(asset)
+                    .copied()
+                    .unwrap_or_default(),
+            )?;
         }
         (free >= Decimal::ZERO).then_some(free)
     }
@@ -200,7 +206,10 @@ impl AccountCapitalState {
                 if let Some((prior_order, prior)) = self.fills.get(&execution.fill_id) {
                     return if prior_order == order
                         && prior == execution
-                        && self.reservations.get(order).is_some_and(|r| r.strategy == *strategy)
+                        && self
+                            .reservations
+                            .get(order)
+                            .is_some_and(|r| r.strategy == *strategy)
                     {
                         CapitalOutcome::Applied
                     } else {
@@ -246,7 +255,8 @@ impl AccountCapitalState {
                     return CapitalOutcome::Frozen;
                 }
                 reservation.fills.insert(execution.fill_id.clone());
-                self.fills.insert(execution.fill_id.clone(), (*order, execution.clone()));
+                self.fills
+                    .insert(execution.fill_id.clone(), (*order, execution.clone()));
             }
             CapitalCommand::RequestCancel { order, strategy } => {
                 let Some(r) = self.reservations.get_mut(order) else {
@@ -377,10 +387,7 @@ mod tests {
             CapitalOutcome::Applied
         );
         let prior = state.clone();
-        assert_eq!(
-            state.apply(&fill(order, dec!(80))),
-            CapitalOutcome::Frozen
-        );
+        assert_eq!(state.apply(&fill(order, dec!(80))), CapitalOutcome::Frozen);
         assert_eq!(state.balances(), prior.balances());
         assert_eq!(state.reservations(), prior.reservations());
         assert!(state.frozen());

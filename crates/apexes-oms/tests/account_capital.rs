@@ -189,7 +189,10 @@ async fn durable_breach_freezes_all_clients_and_journal_tampering_is_detected() 
         },
     };
     assert_eq!(
-        first.apply(&account, Uuid::new_v4(), &command).await.unwrap(),
+        first
+            .apply(&account, Uuid::new_v4(), &command)
+            .await
+            .unwrap(),
         CapitalOutcome::Frozen
     );
     drop(first);
