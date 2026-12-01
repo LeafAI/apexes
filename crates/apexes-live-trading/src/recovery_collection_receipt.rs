@@ -184,6 +184,10 @@ impl SpotCollectionReceipt {
         &self.sha256
     }
 
+    pub(crate) fn started_at(&self) -> DateTime<Utc> {
+        self.body.window.terminal_window.started_at
+    }
+
     pub fn collected_at(&self) -> DateTime<Utc> {
         self.body.inspected_at
     }

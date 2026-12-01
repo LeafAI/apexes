@@ -142,7 +142,7 @@ impl LineageAccountReceipt {
             || b.open_after.finished_at < b.open_after.started_at
             || b.inspected_at < b.open_after.finished_at
             || b.inspected_at
-                .signed_duration_since(b.collection.collected_at())
+                .signed_duration_since(b.collection.started_at())
                 > crate::recovery_evidence_window::MAX_EVIDENCE_AGE
             || self.sha256 != digest(b"apexes-lineage-account-v1:", b).map_err(refused)?
         {
@@ -174,7 +174,10 @@ pub async fn collect_lineage_account<S: Strategy>(
         return Err(refused("authenticated owner mismatch"));
     }
     store
-        .verify_connected_database(selected.database)
+        .verify_recovery_inventory_lease(
+            selected.database,
+            &selected.lineage.receipt().owner_sha256,
+        )
         .await
         .map_err(refused)?;
     inspect_recovery_lineage(
@@ -187,7 +190,10 @@ pub async fn collect_lineage_account<S: Strategy>(
     )
     .await?;
     store
-        .verify_connected_database(selected.database)
+        .verify_recovery_inventory_lease(
+            selected.database,
+            &selected.lineage.receipt().owner_sha256,
+        )
         .await
         .map_err(refused)?;
     let started = Instant::now();
@@ -250,7 +256,10 @@ pub async fn collect_lineage_account<S: Strategy>(
         .await
         .map_err(refused)?;
     store
-        .verify_connected_database(selected.database)
+        .verify_recovery_inventory_lease(
+            selected.database,
+            &selected.lineage.receipt().owner_sha256,
+        )
         .await
         .map_err(refused)?;
     let inspected_at = Utc::now();
