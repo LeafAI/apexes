@@ -110,6 +110,31 @@ impl HistoricalMarketDataSource for StorageMarketDataSource {
     }
 }
 
+/// Explicit single-pool DEX archive adapter for historical block-time replay.
+/// Does not assert original live arrival times or finality observation latency.
+pub struct FinalizedDexMarketDataSource {
+    reader: apexes_market_data_chain::FinalizedDexTradeReader,
+    date_range: Range<NaiveDate>,
+}
+
+impl FinalizedDexMarketDataSource {
+    pub fn new(
+        reader: apexes_market_data_chain::FinalizedDexTradeReader,
+        date_range: Range<NaiveDate>,
+    ) -> Self {
+        Self { reader, date_range }
+    }
+}
+
+impl HistoricalMarketDataSource for FinalizedDexMarketDataSource {
+    async fn events(&self) -> Result<Vec<MarketEvent>, ApexesError> {
+        self.reader
+            .read_batch(self.date_range.clone())
+            .await
+            .map_err(|reason| ApexesError::InvalidBacktestConfig { reason })
+    }
+}
+
 /// Extracts the timestamp used for chronological ordering from any
 /// `MarketEvent` variant (Bar uses `open_time`, all others use
 /// `timestamp`).
@@ -158,6 +183,25 @@ mod tests {
             trade_id: None,
             timestamp: Utc.with_ymd_and_hms(2026, 1, 1, hour, 0, 0).unwrap(),
         })
+    }
+
+    #[tokio::test]
+    async fn dex_source_refuses_invalid_range_without_legacy_fallback() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let reader = apexes_market_data_chain::FinalizedDexTradeReader::new(
+            apexes_storage::FinalizedDexStore::open_existing("http://127.0.0.1:1"),
+            "invalid".into(),
+            1,
+        );
+        let source = FinalizedDexMarketDataSource::new(reader, day..day);
+        assert!(
+            source
+                .events()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("invalid DEX trade range")
+        );
     }
 
     #[tokio::test]

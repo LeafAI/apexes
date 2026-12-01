@@ -8,6 +8,7 @@ license.workspace = true
 apexes-core = { path = "../apexes-core" }
 apexes-ems = { path = "../apexes-ems" }
 apexes-storage = { path = "../apexes-storage" }
+apexes-market-data-chain = { path = "../apexes-market-data-chain" }
 apexes-strategy = { path = "../apexes-strategy" }
 apexes-risk = { path = "../apexes-risk" }
 uuid = { workspace = true }

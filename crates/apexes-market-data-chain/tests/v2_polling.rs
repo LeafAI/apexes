@@ -391,6 +391,34 @@ mod reconnect {
             .unwrap();
         assert_eq!(history, vec![decoded]);
         assert_eq!(history[0].next_anchor(), &anchor);
+        let reader = apexes_market_data_chain::FinalizedDexTradeReader::new(
+            FinalizedDexStore::open_existing("http://localhost:8123"),
+            record.source_id.clone(),
+            1,
+        );
+        let before = anchor.timestamp - chrono::Duration::seconds(1);
+        assert!(
+            reader
+                .read_range(before..anchor.timestamp)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            reader
+                .read_range(anchor.timestamp..anchor.timestamp + chrono::Duration::seconds(1))
+                .await
+                .unwrap_err()
+                .contains("end coverage")
+        );
+        let day = anchor.timestamp.date_naive();
+        assert!(
+            reader
+                .read_batch(day..day.succ_opt().unwrap())
+                .await
+                .is_err()
+        );
+
         assert!(
             read_finalized_dex_prefix(&store, &record.source_id, 2)
                 .await

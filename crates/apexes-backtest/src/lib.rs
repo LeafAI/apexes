@@ -88,7 +88,8 @@ pub use latency::LatencyModel;
 pub use ledger::PortfolioLedger;
 pub use mark_price_source::StorageReaderMarkPriceProvider;
 pub use market_data_source::{
-    HistoricalMarketDataSource, InMemoryMarketDataSource, StorageMarketDataSource,
+    FinalizedDexMarketDataSource, HistoricalMarketDataSource, InMemoryMarketDataSource,
+    StorageMarketDataSource,
 };
 pub use matching_engine::MatchingEngine;
 pub use order_log::{OrderLog, OrderRecord};
