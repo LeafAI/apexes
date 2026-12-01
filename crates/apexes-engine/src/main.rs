@@ -58,6 +58,7 @@ use tokio::net::TcpListener;
 
 mod combined_market_data;
 mod dex_backtest;
+mod inbox_backtest;
 
 use combined_market_data::CombinedMarketDataSource;
 
@@ -73,6 +74,9 @@ struct Cli {
     /// Explicit local DEX finalized archive selection (backtest only).
     #[arg(long, conflicts_with = "strategy_recovery_receipt")]
     dex_backtest_config: Option<PathBuf>,
+    /// Explicit committed JetStream inbox prefix for trade-only backtest.
+    #[arg(long, conflicts_with_all = ["dex_backtest_config", "strategy_recovery_receipt"])]
+    inbox_backtest_config: Option<PathBuf>,
     /// Explicit local receipt for a qualified, pre-execution scoped Drift
     /// checkpoint. This is a one-time recovery, not automatic restart.
     #[arg(long)]
@@ -444,6 +448,7 @@ fn main() {
         strategy,
         stop_timing,
         cli.dex_backtest_config,
+        cli.inbox_backtest_config,
     ));
     std::process::exit(exit_code);
 }
@@ -525,8 +530,17 @@ async fn run(
     strategy: StrategyStartup<Box<dyn Strategy>>,
     stop_timing: Option<stop_timing::StopTimingOutput>,
     dex_backtest_config: Option<PathBuf>,
+    inbox_backtest_config: Option<PathBuf>,
 ) -> i32 {
-    match run_inner(launch_config, strategy, stop_timing, dex_backtest_config).await {
+    match run_inner(
+        launch_config,
+        strategy,
+        stop_timing,
+        dex_backtest_config,
+        inbox_backtest_config,
+    )
+    .await
+    {
         Ok(()) => 0,
         Err(error @ EngineError::StopTimingRetention { .. }) => {
             eprintln!("apexes-engine: {error}");
@@ -559,10 +573,20 @@ async fn run_inner(
     strategy: StrategyStartup<Box<dyn Strategy>>,
     stop_timing: Option<stop_timing::StopTimingOutput>,
     dex_backtest_config: Option<PathBuf>,
+    inbox_backtest_config: Option<PathBuf>,
 ) -> Result<(), EngineError> {
-    let dex_history = dex_backtest::prepare(&launch_config, dex_backtest_config.as_deref())
+    if dex_backtest_config.is_some() && inbox_backtest_config.is_some() {
+        return Err(EngineError::Run(ApexesError::InvalidBacktestConfig {
+            reason: "historical source selections are mutually exclusive".into(),
+        }));
+    }
+    let history = dex_backtest::prepare(&launch_config, dex_backtest_config.as_deref())
         .await
         .map_err(|reason| EngineError::Run(ApexesError::InvalidBacktestConfig { reason }))?;
+    let inbox_history =
+        inbox_backtest::prepare(&launch_config, inbox_backtest_config.as_deref())
+            .map_err(|reason| EngineError::Run(ApexesError::InvalidBacktestConfig { reason }))?;
+    let history = history.or(inbox_history);
     let registry = Registry::new();
     if let Some(policy) = launch_config.simulated_execution.clone() {
         registry.register::<apexes_backtest::SimulatedExecution, ()>((), policy)?;
@@ -665,7 +689,7 @@ async fn run_inner(
                 control_handle,
                 date_range,
                 clickhouse_url,
-                dex_history,
+                history,
             )
             .await
         }
@@ -809,7 +833,7 @@ async fn run_backtest_mode(
     control_handle: apexes_backtest::ControlHandle,
     date_range: std::ops::Range<chrono::NaiveDate>,
     clickhouse_url: String,
-    dex_history: Option<apexes_backtest::InMemoryMarketDataSource>,
+    history: Option<apexes_backtest::InMemoryMarketDataSource>,
 ) -> Result<(), EngineError> {
     let config = BacktestConfig {
         instruments: launch_config.instruments.clone(),
@@ -824,7 +848,7 @@ async fn run_backtest_mode(
         control: Some(control_handle),
     };
 
-    if let Some(history) = dex_history {
+    if let Some(history) = history {
         run_backtest(config, registry, history, strategy)
             .await
             .map_err(EngineError::Run)?;

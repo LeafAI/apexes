@@ -22,3 +22,6 @@ pub use launch_config::{LaunchConfig, SessionMode};
 pub use protocol::{EngineStatus, SessionMessage};
 pub use risk_limits::{LiveRiskLimits, RiskLimitsError};
 pub use server::{ServerSecurity, build_app, build_app_secured, build_app_with_kill_switch};
+
+#[cfg(unix)]
+pub mod jetstream_inbox;
