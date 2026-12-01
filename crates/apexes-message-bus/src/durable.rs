@@ -1,5 +1,5 @@
-//! Versioned, bounded market-event payload and publish contract for a future
-//! JetStream client. No network connection, implicit retry or consumer ack.
+//! Versioned, bounded market-event payload and publish contract for the
+//! opt-in JetStream client. No network connection, implicit retry or consumer ack.
 use apexes_core::{MarketEvent, Venue};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -127,7 +127,7 @@ struct Envelope {
     event: MarketEvent,
 }
 
-/// Immutable retry payload. The eventual JetStream implementation must send
+/// Immutable retry payload. The JetStream implementation must send
 /// Nats-Msg-Id and Nats-Expected-Stream and return the broker's publish ack.
 #[derive(Debug, Clone)]
 pub struct PreparedEvent {

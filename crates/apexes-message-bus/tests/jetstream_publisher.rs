@@ -1,0 +1,152 @@
+//! Explicit real-server test. Starts only its own authenticated loopback server.
+use apexes_core::{MarketEvent, TradeEvent, Venue};
+use apexes_message_bus::{durable::DurableScope, jetstream::JetStreamPublisher};
+use async_nats::jetstream::stream::{Config, DiscardPolicy, StorageType};
+use rust_decimal_macros::dec;
+use std::{
+    net::TcpListener,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned local NATS executable; scripts/check_jetstream.sh --rust"]
+async fn publishes_exact_bytes_and_validates_broker_receipts() {
+    let binary = std::env::var_os("APEXES_TEST_NATS_SERVER")
+        .expect("explicit isolated NATS executable required");
+    let root = tempfile::tempdir().unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let token = root.path().file_name().unwrap().to_str().unwrap();
+    let config = root.path().join("nats.conf");
+    std::fs::write(&config, format!("host: 127.0.0.1\nport: {port}\nauthorization {{ token: \"{token}\" }}\njetstream {{ store_dir: \"{}\"; max_mem_store: 16MB; max_file_store: 64MB }}\n", root.path().join("store").display())).unwrap();
+    let mut server = Server(
+        Command::new(binary)
+            .arg("-c")
+            .arg(&config)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let client = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            assert!(
+                server.0.try_wait().unwrap().is_none(),
+                "isolated server exited"
+            );
+            match async_nats::ConnectOptions::with_token(token.to_string())
+                .connection_timeout(Duration::from_millis(300))
+                .max_reconnects(1)
+                .ignore_discovered_servers()
+                .connect(format!("nats://127.0.0.1:{port}"))
+                .await
+            {
+                Ok(client) => break client,
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    })
+    .await
+    .expect("isolated server ready");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let scope = DurableScope::new(
+            "MARKET".into(),
+            "feed-1".into(),
+            Venue::Binance,
+            "BTCUSDT".into(),
+        )
+        .unwrap();
+        let event = MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            price: dec!(123.45),
+            quantity: dec!(0.001),
+            side: None,
+            trade_id: Some("trade-1".into()),
+            timestamp: chrono::DateTime::from_timestamp(1700000000, 0).unwrap(),
+        });
+        let mut stream = async_nats::jetstream::new(client.clone())
+            .create_stream(Config {
+                name: scope.stream().into(),
+                subjects: vec![scope.subject()],
+                storage: StorageType::File,
+                discard: DiscardPolicy::New,
+                max_messages: 1,
+                max_bytes: 1024 * 1024,
+                max_message_size: 256 * 1024,
+                max_age: Duration::from_secs(3600),
+                duplicate_window: Duration::from_secs(60),
+                num_replicas: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(JetStreamPublisher::new(client.clone(), Duration::ZERO).is_err());
+        assert!(JetStreamPublisher::new(client.clone(), Duration::from_secs(31)).is_err());
+        let publisher = JetStreamPublisher::new(client, Duration::from_secs(3)).unwrap();
+        let prepared = scope.prepare(1, event.clone()).unwrap();
+        let wrong_scope = DurableScope::new(
+            "OTHER".into(),
+            "feed-1".into(),
+            Venue::Binance,
+            "BTCUSDT".into(),
+        )
+        .unwrap();
+        assert!(
+            wrong_scope
+                .prepare(1, event.clone())
+                .unwrap()
+                .publish(&publisher)
+                .await
+                .is_err()
+        );
+        assert_eq!(stream.info().await.unwrap().state.messages, 0);
+        let first = prepared.publish(&publisher).await.unwrap();
+        assert_eq!(first.stream, "MARKET");
+        assert_eq!(first.stream_sequence, 1);
+        assert!(!first.duplicate);
+        let retry = prepared.publish(&publisher).await.unwrap();
+        assert_eq!(retry.stream_sequence, first.stream_sequence);
+        assert!(retry.duplicate);
+        assert!(
+            scope
+                .prepare(2, event.clone())
+                .unwrap()
+                .publish(&publisher)
+                .await
+                .is_err()
+        );
+        assert_eq!(stream.info().await.unwrap().state.messages, 1);
+        let raw = stream.get_raw_message(1).await.unwrap();
+        assert_eq!(raw.subject.as_str(), prepared.subject());
+        assert_eq!(
+            raw.payload.as_ref(),
+            include_bytes!("fixtures/durable-trade-v1.json")
+        );
+        assert_eq!(
+            raw.headers.get("Nats-Expected-Stream").unwrap().as_str(),
+            "MARKET"
+        );
+        let id = raw.headers.get("Nats-Msg-Id").unwrap().as_str();
+        assert_eq!(
+            scope
+                .decode(raw.subject.as_str(), id, &raw.payload)
+                .unwrap(),
+            (1, event)
+        );
+    })
+    .await
+    .expect("bounded real-server test");
+}
