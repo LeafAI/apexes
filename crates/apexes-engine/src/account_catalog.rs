@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::LiveRiskLimits;
 
+const BOOTSTRAP: &str = include_str!("../migrations/0000_catalog_bootstrap.sql");
 const MIGRATION: &str = include_str!("../migrations/0001_account_catalog.sql");
 const MAX_PAYLOAD: usize = 65536;
 
@@ -162,15 +163,7 @@ impl AccountCatalog {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()), 2026120202)")
             .execute(&mut *tx)
             .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS apexes_catalog_migration (
-                singleton BOOLEAN PRIMARY KEY CHECK(singleton),
-                version BIGINT NOT NULL,
-                sha256 TEXT NOT NULL
-            )",
-        )
-        .execute(&mut *tx)
-        .await?;
+        sqlx::raw_sql(BOOTSTRAP).execute(&mut *tx).await?;
         let existing: Option<(i64, String)> = sqlx::query_as(
             "SELECT version,sha256 FROM apexes_catalog_migration WHERE singleton",
         )
