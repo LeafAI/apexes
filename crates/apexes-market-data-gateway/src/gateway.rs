@@ -4,7 +4,7 @@
 //! (an in-process-only broadcast wrapper) -- see this crate's own
 //! `lib.rs` docs and the design spec for the full rationale.
 
-use crate::book_cache::BookCache;
+use crate::book_cache::{BookCache, CacheOutcome, invalidation};
 use crate::metrics::GatewayMetrics;
 use crate::persistence::PersistenceBuffer;
 use apexes_core::{ApexesError, Instrument, MarketDataProvider, MarketEvent};
@@ -174,17 +174,30 @@ impl Gateway {
                 // section as subscribing with a snapshot. No network I/O
                 // takes place under this lock.
                 let mut cache = books.lock().await;
-                if let MarketEvent::Depth(update) = &event
-                    && !cache.apply(update)
-                {
-                    metrics.rejected_depth();
-                    tracing::warn!(symbol = %update.symbol, "discarding depth delta without a valid base or with an old sequence");
-                    continue;
+                if let MarketEvent::Depth(update) = &event {
+                    match cache.apply(update) {
+                        CacheOutcome::Forward => {}
+                        CacheOutcome::Reject => {
+                            metrics.rejected_depth();
+                            continue;
+                        }
+                        CacheOutcome::Invalidate => {
+                            metrics.rejected_depth();
+                            let has_receivers = forward_sender
+                                .send(MarketEvent::Depth(invalidation(update)))
+                                .is_ok();
+                            metrics.forwarded(has_receivers);
+                            continue;
+                        }
+                    }
                 }
                 let has_receivers = forward_sender.send(event).is_ok();
                 metrics.forwarded(has_receivers);
             }
-            books.lock().await.clear();
+            let mut cache = books.lock().await;
+            for event in cache.invalidate_all() {
+                metrics.forwarded(forward_sender.send(event).is_ok());
+            }
             tracing::info!("Gateway: upstream provider stream ended, forwarding task exiting");
         });
         *state = ConnectState::Connected;
