@@ -5,6 +5,7 @@ mod attribution;
 mod ledger;
 mod orchestration;
 mod persistence;
+mod report;
 
 pub use attribution::{StrategyAllocations, StrategyAttribution};
 pub use ledger::{
@@ -12,3 +13,5 @@ pub use ledger::{
 };
 pub use orchestration::{StrategyCapitalClient, StrategyReservation};
 pub use persistence::AccountCapitalStore;
+
+pub use report::{ExposureReport, MAX_REPORT_OPERATIONS, PostTradeReport, ReportException};
