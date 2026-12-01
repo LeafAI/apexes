@@ -3991,6 +3991,289 @@ async fn no_completed_market_observation_does_not_publish_a_checkpoint() {
     fixture.cleanup().await;
 }
 
+// Controlled real PostgreSQL attachment write, not a timer-enabled live run.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn combined_timer_attachment_rollback_preserves_claim_head_and_journal() {
+    use apexes_backtest::{
+        PortfolioLedger,
+        observation_receipt::{CapturedObservations, FillObservationPrefix},
+        supplemental_timer_evidence::{
+            CapturedSupplementalTimers, SupplementalCallback, SupplementalCallbackRow,
+            SupplementalTimerReceipt,
+        },
+        timer_observations::{
+            CapturedPendingTimers, CapturedTimerTurns, PendingTimerReceipt, TimerReceipt, TimerTurn,
+        },
+    };
+    use apexes_live_trading::timer_checkpoint_attachment::{
+        TimerAttachmentSelection, attachment_sha256, encode_attachment, stage_attachment_rollback,
+    };
+    let fixture = Fixture::new().await;
+    let selection = fixture.seed().await;
+    let gateway = Arc::new(MockExecutionGateway::new());
+    let registry = registry_with(
+        gateway.clone(),
+        Arc::new(MockMarketDataProvider {
+            events: vec![],
+            keep_open: true,
+        }),
+    );
+    let (mut manager, config, health) = fixture.manager(&registry).await;
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    create_empty_ems_tables(&pool).await;
+    manager
+        .claim_strategy_startup(selection.receipt(), OWNER_SHA256, &config.ems_postgres_url)
+        .await
+        .unwrap();
+    health.startup_ready();
+    let run_scope = uuid::Uuid::new_v4();
+    let id = manager
+        .submit_correlated_order(
+            callback_probe_intent(false),
+            &HashMap::new(),
+            &config.initial_balances,
+            apexes_oms::IntentLink {
+                run_scope,
+                intent_id: IntentId(1),
+            },
+        )
+        .await
+        .unwrap();
+    let exchange_id = manager.open_orders()[&id].exchange_order_id.clone();
+    let (updates, _stream) = futures::channel::mpsc::unbounded();
+    publish_mock_fill(
+        &gateway,
+        &updates,
+        id,
+        exchange_id.clone(),
+        "timer-attachment-fill",
+    );
+    manager
+        .apply_exchange_update(id, exchange_id, OrderStatus::Filled)
+        .await
+        .unwrap();
+    let batch = manager.durable_fill_batch().await.unwrap();
+    assert_eq!(batch.len(), 1);
+    let fill = batch[0].clone();
+    manager.acknowledge_fill_batch(&[fill.id], true).await;
+    manager.acknowledge_fill_notifications(&[fill.id], true);
+    let terminals = manager.ready_terminal_batch().await;
+    assert_eq!(terminals.len(), 1);
+    let order = terminals[0].order.clone();
+    manager.acknowledge_terminal_batch(&[id]);
+    let at = Utc::now().max(order.updated_at).max(fill.filled_at);
+    let through = StateCursor {
+        ordinal: cursor().ordinal + 1,
+        observed_at: at,
+    };
+    let mut event = sample_events().pop().unwrap();
+    if let MarketEvent::Trade(trade) = &mut event {
+        trade.timestamp = at;
+    }
+    let records = vec![CompletedObservation {
+        cursor: through,
+        event: event.clone(),
+    }];
+    let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+    let mut ledger = PortfolioLedger::new(
+        config
+            .instruments
+            .iter()
+            .map(|i| (i.symbol.clone(), i.clone()))
+            .collect(),
+        config.initial_balances.clone(),
+    );
+    ledger.observe_spot_price("BTCUSDT", at, fill.price);
+    ledger.apply_fill(&fill).unwrap();
+    let market = CapturedObservations {
+        receipt: ObservationReceipt::build(
+            cursor(),
+            through,
+            ObservationClock::ConsumerUtc,
+            &scope,
+            &records,
+        )
+        .unwrap(),
+        scope: scope.clone(),
+        records,
+        registered_risk: None,
+        market_monitor_unqualified: false,
+        margin_monitor_unqualified: false,
+        market_monitor: None,
+        margin_tiers: None,
+        ledger: Some(ledger.inspect_evidence().unwrap()),
+        fill_observation_prefixes: Some(vec![FillObservationPrefix {
+            fill_id: fill.id,
+            observations: 1,
+        }]),
+        opening_risk: None,
+        closing_risk_captured_at: None,
+        equity_observations: None,
+        order_acceptances: None,
+        risk_fill_observations: None,
+        margin_ticks: None,
+    };
+    let start = at - chrono::TimeDelta::seconds(2);
+    let mut schedule = apexes_strategy::timer::TimerSchedule::new(start, 2).unwrap();
+    schedule
+        .schedule(start + chrono::TimeDelta::seconds(1))
+        .unwrap();
+    let due = schedule
+        .advance(start + chrono::TimeDelta::seconds(1))
+        .unwrap();
+    schedule
+        .schedule(at + chrono::TimeDelta::seconds(1))
+        .unwrap();
+    schedule.advance(at).unwrap();
+    let turns = vec![
+        TimerTurn {
+            ordinal: 1,
+            observed_at: start + chrono::TimeDelta::seconds(1),
+            due,
+            market: None,
+        },
+        TimerTurn {
+            ordinal: 2,
+            observed_at: at,
+            due: vec![],
+            market: Some(event),
+        },
+    ];
+    let receipt = TimerReceipt::build(start, 2, &scope, &turns).unwrap();
+    let pending = schedule.snapshot().unwrap();
+    let pending_receipt = PendingTimerReceipt::build(&receipt, &scope, &turns, &pending).unwrap();
+    let pending = CapturedPendingTimers {
+        version: 1,
+        capture: CapturedTimerTurns { receipt, turns },
+        pending,
+        receipt: pending_receipt,
+    };
+    let rows = vec![
+        SupplementalCallbackRow {
+            ordinal: 1,
+            after_turn: 2,
+            at,
+            callback: SupplementalCallback::Fill {
+                fill,
+                intent_id: Some(1),
+                parent_id: None,
+                parent_executed_quantity: None,
+            },
+        },
+        SupplementalCallbackRow {
+            ordinal: 2,
+            after_turn: 2,
+            at,
+            callback: SupplementalCallback::Terminal {
+                order,
+                intent_id: Some(1),
+                parent_id: None,
+                dispatch_id: None,
+            },
+        },
+    ];
+    let timer = SupplementalTimerReceipt::build(&pending, &scope, &rows).unwrap();
+    let timers = CapturedSupplementalTimers {
+        version: 1,
+        pending,
+        rows,
+        receipt: timer.clone(),
+    };
+    let envelope = capture(&Probe::new(43), identity(), through).unwrap();
+    let closing =
+        apexes_strategy::checkpoint::verify_checkpoint(&envelope, &identity(), through).unwrap();
+    let execution = manager
+        .inspect_periodic_candidate_prefix(selection.receipt(), through, run_scope, 1, &envelope)
+        .await
+        .unwrap();
+    let selected = TimerAttachmentSelection {
+        predecessor: selection.receipt(),
+        closing: &closing,
+        execution: &execution,
+        timer: &timer,
+        scope: &scope,
+    };
+    let bytes = encode_attachment(&selected, &market, &timers).unwrap();
+    let digest = attachment_sha256(&bytes);
+    assert!(
+        stage_attachment_rollback(&mut manager, &selected, &envelope, &bytes, &"0".repeat(64))
+            .await
+            .is_err()
+    );
+    for _ in 0..2 {
+        stage_attachment_rollback(&mut manager, &selected, &envelope, &bytes, &digest)
+            .await
+            .unwrap();
+        let retained: Vec<u8> =
+            sqlx::query_scalar("SELECT envelope FROM strategy_checkpoint_head WHERE singleton")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            retained,
+            capture(&Probe::new(42), identity(), cursor()).unwrap()
+        );
+        let boundaries: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM strategy_checkpoint_boundary")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(boundaries, 0);
+        assert_eq!(fixture.claim_count().await, 1);
+        assert_eq!(
+            manager
+                .inspect_periodic_candidate_prefix(
+                    selection.receipt(),
+                    through,
+                    run_scope,
+                    1,
+                    &envelope
+                )
+                .await
+                .unwrap(),
+            execution
+        );
+        assert!(!health.is_engaged());
+    }
+    let mut forged = execution.clone();
+    forged.rows.orders[0].sha256[0] ^= 1;
+    forged.journal_sha256 = forged.rows.journal_sha256();
+    let forged_selected = TimerAttachmentSelection {
+        execution: &forged,
+        ..selected
+    };
+    let forged_bytes = encode_attachment(&forged_selected, &market, &timers).unwrap();
+    assert!(
+        stage_attachment_rollback(
+            &mut manager,
+            &forged_selected,
+            &envelope,
+            &forged_bytes,
+            &attachment_sha256(&forged_bytes)
+        )
+        .await
+        .is_err()
+    );
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    assert!(
+        stage_attachment_rollback(&mut manager, &selected, &envelope, &bytes, &digest)
+            .await
+            .is_err()
+    );
+    blocker.rollback().await.unwrap();
+    assert_eq!(fixture.claim_count().await, 1);
+    assert!(!health.is_engaged());
+    drop(manager);
+    assert_old_head(&fixture, &selection).await;
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
 // The actual locked journal is qualified against separately constructed
 // test-only observation evidence; this does not model live replay provenance.
 #[tokio::test]
