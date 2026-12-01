@@ -42,6 +42,8 @@ pub use recovery_fee::{ThirdAssetFeeEvidence, ThirdAssetFeeRate};
 pub mod continued_timer_diagnostic;
 pub mod managed_timer_stop;
 pub mod recovery_ledger;
+pub mod recovery_lineage_account;
+pub mod recovery_lineage_account_retention;
 pub mod recovery_lineage_inspection;
 pub mod recovery_lineage_retention;
 pub mod recovery_observation;
