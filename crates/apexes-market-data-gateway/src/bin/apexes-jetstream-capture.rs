@@ -23,39 +23,13 @@ mod unix {
     pub async fn run() -> Result<(), String> {
         let cli = Cli::parse();
         let config = CaptureConfig::load(&cli.config)?;
-        let endpoint = std::env::var("APEXES_CAPTURE_NATS_URL")
-            .map_err(|_| "missing explicit NATS endpoint")?;
-        let tls = endpoint.starts_with("tls://");
-        if !tls && !endpoint.starts_with("nats://127.0.0.1:") {
-            return Err("NATS endpoint must be TLS or IPv4 loopback".into());
-        }
-        if endpoint.contains('@')
-            || endpoint.contains(',')
-            || endpoint.chars().any(char::is_whitespace)
-            || (!tls
-                && !endpoint
-                    .strip_prefix("nats://127.0.0.1:")
-                    .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0)))
-        {
-            return Err("invalid NATS endpoint".into());
-        }
-        let token = std::env::var("APEXES_CAPTURE_NATS_TOKEN")
-            .map_err(|_| "missing explicit NATS token")?;
-        if token.len() < 16 || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err("invalid NATS token".into());
-        }
-        let client = tokio::time::timeout(
-            Duration::from_secs(10),
-            async_nats::ConnectOptions::with_token(token)
-                .require_tls(tls)
-                .connection_timeout(Duration::from_secs(5))
-                .max_reconnects(1)
-                .ignore_discovered_servers()
-                .connect(endpoint),
-        )
-        .await
-        .map_err(|_| "NATS connection deadline elapsed")?
-        .map_err(|_| "NATS connection failed")?;
+        let client = apexes_message_bus::connection::ConnectionConfig::from_env(
+            "APEXES_CAPTURE_NATS_URL",
+            "APEXES_CAPTURE_NATS_TOKEN",
+            "APEXES_CAPTURE_NATS_CA",
+        )?
+        .connect()
+        .await?;
         let scope = config.scope()?;
         let context = async_nats::jetstream::new(client.clone());
         let stream =

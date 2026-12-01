@@ -37,7 +37,9 @@ For a previously used namespace, reconcile existing state instead.
    `APEXES_CAPTURE_NATS_TOKEN`, and the inbox process's
    `APEXES_INBOX_NATS_URL` and `APEXES_INBOX_NATS_TOKEN` in their respective
    secret environments. Use no embedded credentials in URLs. Plain NATS
-   is allowed only on IPv4 loopback. Do not use a broker administrator's
+   is allowed only on IPv4 loopback. For a trusted same-cluster TLS pool or
+   a private CA, see [explicit TLS broker pools](2026-12-01-apexes-jetstream-tls-design.md).
+   Do not use a broker administrator's
    credentials for runtime processes.
 3. On the respective hosts create the two existing empty private directories
    named by the JSON (mode 0700, owned by the runtime user) on local persistent
