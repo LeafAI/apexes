@@ -28,3 +28,6 @@ fn invalid(reason: &str) -> PromotionError {
 fn label(value: &str) -> bool {
     !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }
+
+#[cfg(test)]
+mod tests;
