@@ -7,6 +7,7 @@ use crate::{
 use apexes_backtest::{
     continued_timer_capture::{
         ContinuedTimerCapture, ContinuedTimerOpening, capture_continued_timer_diagnostic,
+        validate_continued_timer_config,
     },
     unified_loop::UnifiedLoopConfig,
 };
@@ -37,6 +38,7 @@ pub async fn capture_committed_timer_diagnostic<S: Strategy>(
     stop_signal: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<ContinuedTimerCapture, ApexesError> {
     let selected = retained.selection();
+    validate_continued_timer_config(&config, selected.scope)?;
     let expected = retained.proposed();
     let digest = expected
         .capture_sha256
@@ -44,30 +46,14 @@ pub async fn capture_committed_timer_diagnostic<S: Strategy>(
         .ok_or_else(|| refused("missing selected digest"))?;
     let (market, timers) =
         decode_attachment(retained.attachment(), digest, &selected).map_err(refused)?;
-    let ledger = market
-        .ledger
-        .as_ref()
-        .ok_or_else(|| refused("missing retained ledger"))?;
+    let ledger = crate::recovery_lineage_inspection::basic_ledger(&market)?;
     let mut balances = config
         .initial_balances
         .iter()
         .map(|(k, v)| (k.clone(), *v))
         .collect::<Vec<_>>();
     balances.sort_by(|a, b| a.0.cmp(&b.0));
-    if !timers.rows.is_empty()
-        || selected.execution.last_intent != 0
-        || market.registered_risk.is_some()
-        || market.market_monitor.is_some()
-        || market.market_monitor_unqualified
-        || market.margin_monitor_unqualified
-        || market.margin_tiers.is_some()
-        || market
-            .opening_risk
-            .as_ref()
-            .is_none_or(|r| r.registered_risk.is_some() || r.market_monitor.is_some())
-        || ledger.balances != balances
-        || !ledger.positions.is_empty()
-        || !ledger.realized_pnl.is_empty()
+    if !timers.rows.is_empty() || selected.execution.last_intent != 0 || ledger.balances != balances
     {
         return Err(refused("unsupported execution, ledger or risk state"));
     }
@@ -94,6 +80,10 @@ pub async fn capture_committed_timer_diagnostic<S: Strategy>(
         stop_signal,
     )
     .await?;
+    let closing_ledger = crate::recovery_lineage_inspection::basic_ledger(&capture.market)?;
+    if closing_ledger.balances != balances || closing_ledger.scope != ledger.scope {
+        return Err(refused("basic ledger changed during continuation"));
+    }
     store
         .inspect_coherent_recovery(
             selected.predecessor,
