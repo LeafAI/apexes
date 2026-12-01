@@ -12,6 +12,7 @@
 //! crate. This crate ships only [`mock_gateway::MockExecutionGateway`]
 //! for testing.
 
+pub mod account_capital;
 pub mod error;
 pub mod exchange_update;
 pub mod fee_journal;
