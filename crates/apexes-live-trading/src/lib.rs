@@ -39,6 +39,7 @@ pub use recovery_fee_ownership::OpeningTrackedAssetEvidence;
 mod recovery_pnl;
 mod recovery_rounding;
 pub use recovery_fee::{ThirdAssetFeeEvidence, ThirdAssetFeeRate};
+pub mod managed_timer_stop;
 pub mod recovery_ledger;
 pub mod recovery_observation;
 pub mod recovery_risk;
