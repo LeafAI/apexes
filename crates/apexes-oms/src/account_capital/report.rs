@@ -1,0 +1,250 @@
+//! Read-only, genesis-to-head reporting for the opt-in capital journal.
+//! Amounts remain in native assets; no inferred exchange activity.
+
+use std::collections::BTreeSet;
+
+use apexes_risk::portfolio::{PortfolioExposure, PortfolioLimits};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::{AccountCapitalState, Amounts, CapitalCommand, CapitalOutcome};
+
+/// Bounded full-prefix report; never silently truncate a journal.
+pub const MAX_REPORT_OPERATIONS: i64 = 10_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportException {
+    pub sequence: i64,
+    pub operation: Uuid,
+    pub command: String,
+    pub outcome: CapitalOutcome,
+    /// True only for the first transition into the frozen state.
+    pub newly_frozen: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExposureReport {
+    pub policy: PortfolioLimits,
+    pub closing: PortfolioExposure,
+    /// Independent maxima per asset, not one simultaneous portfolio.
+    pub peak_native: Amounts,
+    pub peak_weighted: Decimal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostTradeReport {
+    pub schema_version: u32,
+    pub account: String,
+    pub sequence: i64,
+    /// Digest of exact persisted genesis and ordered operation evidence.
+    pub journal_sha256: String,
+    pub opening: Amounts,
+    pub closing: Amounts,
+    pub gross_spent: Amounts,
+    pub gross_received: Amounts,
+    pub fees: Amounts,
+    pub unique_fills: u64,
+    pub repeated_fills: u64,
+    pub applied: u64,
+    pub refused: u64,
+    pub frozen_operations: u64,
+    pub last_applied_reconciliation: Option<i64>,
+    pub working_orders: u64,
+    pub frozen: bool,
+    pub exposure: Option<ExposureReport>,
+    pub exceptions: Vec<ReportException>,
+}
+
+pub(super) struct ReportBuilder {
+    report: PostTradeReport,
+    digest: Sha256,
+    fills: BTreeSet<String>,
+    was_frozen: bool,
+}
+
+fn accumulate(amounts: &mut Amounts, asset: &str, amount: Decimal) -> Result<(), String> {
+    let entry = amounts.entry(asset.into()).or_default();
+    *entry = entry.checked_add(amount).ok_or("report amount overflow")?;
+    Ok(())
+}
+
+fn command_name(command: &CapitalCommand) -> &'static str {
+    match command {
+        CapitalCommand::Reserve { .. } => "reserve",
+        CapitalCommand::ReserveExposed { .. } => "reserve_exposed",
+        CapitalCommand::Reconcile { .. } => "reconcile",
+        CapitalCommand::Fill { .. } => "fill",
+        CapitalCommand::RequestCancel { .. } => "request_cancel",
+        CapitalCommand::Terminal { .. } => "terminal",
+    }
+}
+
+impl ReportBuilder {
+    pub(super) fn new(
+        account: &str,
+        genesis: &str,
+        initial: &AccountCapitalState,
+    ) -> Result<Self, String> {
+        let exposure = match (initial.limits(), initial.exposure()?) {
+            (Some(policy), Some(closing)) => Some(ExposureReport {
+                policy: policy.clone(),
+                peak_native: closing.worst_case.clone(),
+                peak_weighted: closing.weighted_exposure,
+                closing,
+            }),
+            (None, None) => None,
+            _ => return Err("missing exposure policy".into()),
+        };
+        let mut builder = Self {
+            report: PostTradeReport {
+                schema_version: 1,
+                account: account.into(),
+                sequence: 0,
+                journal_sha256: String::new(),
+                opening: initial.balances().clone(),
+                closing: Amounts::new(),
+                gross_spent: Amounts::new(),
+                gross_received: Amounts::new(),
+                fees: Amounts::new(),
+                unique_fills: 0,
+                repeated_fills: 0,
+                applied: 0,
+                refused: 0,
+                frozen_operations: 0,
+                last_applied_reconciliation: None,
+                working_orders: 0,
+                frozen: false,
+                exposure,
+                exceptions: Vec::new(),
+            },
+            digest: Sha256::new(),
+            fills: BTreeSet::new(),
+            was_frozen: false,
+        };
+        builder.hash(b"apexes-post-trade-report-v1");
+        builder.hash(account.as_bytes());
+        builder.hash(genesis.as_bytes());
+        Ok(builder)
+    }
+
+    fn hash(&mut self, bytes: &[u8]) {
+        self.digest.update((bytes.len() as u64).to_be_bytes());
+        self.digest.update(bytes);
+    }
+
+    pub(super) fn record(
+        &mut self,
+        row: &(i64, Uuid, String, String),
+        command: &CapitalCommand,
+        outcome: CapitalOutcome,
+        state: &AccountCapitalState,
+    ) -> Result<(), String> {
+        let (sequence, operation, raw_command, raw_outcome) = row;
+        self.hash(&sequence.to_be_bytes());
+        self.hash(operation.as_bytes());
+        self.hash(raw_command.as_bytes());
+        self.hash(raw_outcome.as_bytes());
+        self.report.sequence = *sequence;
+        match outcome {
+            CapitalOutcome::Applied => {
+                self.report.applied += 1;
+                match command {
+                    CapitalCommand::Fill {
+                        order, execution, ..
+                    } => {
+                        if self.fills.insert(execution.fill_id.clone()) {
+                            let reservation = state
+                                .reservations()
+                                .get(order)
+                                .ok_or("applied fill lacks reservation")?;
+                            accumulate(
+                                &mut self.report.gross_spent,
+                                &reservation.spend_asset,
+                                execution.spent,
+                            )?;
+                            accumulate(
+                                &mut self.report.gross_received,
+                                &reservation.receive_asset,
+                                execution.received,
+                            )?;
+                            for (asset, fee) in &execution.fees {
+                                accumulate(&mut self.report.fees, asset, *fee)?;
+                            }
+                            self.report.unique_fills += 1;
+                        } else {
+                            self.report.repeated_fills += 1;
+                        }
+                    }
+                    CapitalCommand::Reconcile { .. } => {
+                        self.report.last_applied_reconciliation = Some(*sequence);
+                    }
+                    _ => {}
+                }
+            }
+            CapitalOutcome::Refused => self.report.refused += 1,
+            CapitalOutcome::Frozen => self.report.frozen_operations += 1,
+        }
+        if outcome != CapitalOutcome::Applied {
+            self.report.exceptions.push(ReportException {
+                sequence: *sequence,
+                operation: *operation,
+                command: command_name(command).into(),
+                outcome,
+                newly_frozen: state.frozen() && !self.was_frozen,
+            });
+        }
+        self.was_frozen = state.frozen();
+        if let Some(exposure) = &mut self.report.exposure {
+            let current = state.exposure()?.ok_or("missing replay exposure")?;
+            for (asset, amount) in &current.worst_case {
+                let peak = exposure.peak_native.entry(asset.clone()).or_default();
+                *peak = (*peak).max(*amount);
+            }
+            exposure.peak_weighted = exposure.peak_weighted.max(current.weighted_exposure);
+            exposure.closing = current;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self, state: &AccountCapitalState) -> Result<PostTradeReport, String> {
+        let report = &mut self.report;
+        let assets: BTreeSet<_> = report
+            .opening
+            .keys()
+            .chain(report.gross_received.keys())
+            .chain(report.gross_spent.keys())
+            .chain(report.fees.keys())
+            .chain(state.balances().keys())
+            .collect();
+        for asset in assets {
+            let amount = |values: &Amounts| values.get(asset).copied().unwrap_or_default();
+            let closing = amount(&report.opening)
+                .checked_add(amount(&report.gross_received))
+                .and_then(|n| n.checked_sub(amount(&report.gross_spent)))
+                .and_then(|n| n.checked_sub(amount(&report.fees)))
+                .ok_or("report balance overflow")?;
+            if closing != amount(state.balances()) {
+                return Err("execution totals do not reconcile to closing balances".into());
+            }
+        }
+        let linked_fills: BTreeSet<_> = state
+            .reservations()
+            .values()
+            .flat_map(|r| r.fills.iter().cloned())
+            .collect();
+        if linked_fills != self.fills {
+            return Err("report fill identities do not reconcile".into());
+        }
+        report.closing = state.balances().clone();
+        report.working_orders = state
+            .reservations()
+            .values()
+            .filter(|r| !r.terminal)
+            .count() as u64;
+        report.frozen = state.frozen();
+        report.journal_sha256 = format!("{:x}", self.digest.finalize());
+        Ok(self.report)
+    }
+}

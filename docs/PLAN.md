@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent 6.3 increment (issue #267): [post-trade reporting](post-trade-reporting.md) adds bounded verified shared-account journal reporting, exact native execution and fee reconciliation, pinned exposure peaks, exceptions and prefix digest. Live OMS integration, external reconciliation and regulatory policy remain open.
+
 Independent F07.03 increment (issue #266): [production validation](production-validation.md) adds exact-release evidence dossier checks and an isolated actual PostgreSQL OMS backup/restore drill with hosted evidence retention. Authorized testnet, physical GPU, live-network, full deployment recovery and policy decisions remain open.
 
 Independent F07.02 increment (issue #265): [operator monitoring](operator-monitoring.md) adds periodic status heartbeats, independent feed freshness, recent refusal reasons, limit alerts, session-bound P&L changes and heartbeat telemetry. External alert delivery and live incident qualification remain open.
