@@ -34,6 +34,8 @@ pub enum StrategyRecoveryError {
     StartupConfig,
     #[error("strategy restoration requires the exact bound Binance Spot instrument scope")]
     StartupScope,
+    #[error("strategy timer schedule is not covered by restored checkpoint startup")]
+    UnsupportedTimers,
     #[error("strategy checkpoint startup refused: {0}")]
     Store(#[from] CheckpointStoreError),
     #[error("strategy checkpoint restoration refused: {0}")]
@@ -487,6 +489,11 @@ impl<S: Strategy> StrategyStartup<S> {
                 candidate,
                 selection,
             } => {
+                // A market-only checkpoint cannot reconstruct pending timers.
+                // Refuse before consuming the single-use durable claim.
+                if active.timer_capacity().is_some() || candidate.timer_capacity().is_some() {
+                    return Err(StrategyRecoveryError::UnsupportedTimers);
+                }
                 let same_gate = manager
                     .submission_gate()
                     .zip(config.kill_switch.as_ref())
