@@ -135,3 +135,77 @@ pub async fn inspect_recent_lineage_account<S: apexes_strategy::Strategy>(
     .await?;
     guard.check(receipt)
 }
+
+/// Two separately retained observations. Neither receipt is a substitute
+/// for the other, and equality is not proof of continuous quiescence.
+pub struct SelectedAccountObservation<'a> {
+    pub receipt: &'a LineageAccountReceipt,
+    pub sha256: &'a str,
+}
+
+/// Compare two nonoverlapping recent observation brackets, including
+/// every account wallet row (not only strategy-tracked assets).
+/// Replays the selected original and continued strategy once.
+pub async fn inspect_stable_lineage_account_pair<S: apexes_strategy::Strategy>(
+    store: &mut apexes_oms::OrderStore,
+    ems_postgres_url: &str,
+    selected: &crate::recovery_lineage_account::LineageAccountSelection<'_>,
+    earlier: SelectedAccountObservation<'_>,
+    later: SelectedAccountObservation<'_>,
+    candidate: S,
+    market: impl FnMut(&mut S, &apexes_core::MarketEvent, DateTime<Utc>) -> Result<(), ApexesError>,
+    age: LineageEvidenceAge,
+) -> Result<(), ApexesError> {
+    use crate::recovery_lineage_account_retention::inspect_account_evidence;
+    let guard = FreshnessGuard::begin(age);
+    for observation in [&earlier, &later] {
+        observation
+            .receipt
+            .verify_recent_at(age, guard.started_at())?;
+        if observation.receipt.sha256() != observation.sha256 {
+            return Err(refused("independent account observation mismatch"));
+        }
+    }
+    if earlier.sha256 == later.sha256
+        || earlier.receipt.body.inspected_at >= later.receipt.body.collection.started_at()
+    {
+        return Err(refused("account observations overlap or repeat"));
+    }
+    let first = inspect_account_evidence(
+        store,
+        ems_postgres_url,
+        selected,
+        earlier.receipt,
+        earlier.sha256,
+    )
+    .await?;
+    let second = inspect_account_evidence(
+        store,
+        ems_postgres_url,
+        selected,
+        later.receipt,
+        later.sha256,
+    )
+    .await?;
+    if first.wallet.balances != second.wallet.balances {
+        return Err(refused("complete wallet changed between observations"));
+    }
+    crate::recovery_lineage_inspection::inspect_recovery_lineage(
+        store,
+        ems_postgres_url,
+        selected.original,
+        selected.lineage,
+        candidate,
+        market,
+    )
+    .await?;
+    store
+        .verify_recovery_inventory_lease(
+            selected.database,
+            &selected.lineage.receipt().owner_sha256,
+        )
+        .await
+        .map_err(refused)?;
+    guard.check(earlier.receipt)?;
+    guard.check(later.receipt)
+}
