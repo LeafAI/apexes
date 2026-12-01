@@ -94,6 +94,11 @@ impl JetStreamConsumer {
         })
     }
 
+    #[cfg(unix)]
+    pub(crate) fn identity(&self) -> (&DurableScope, &str) {
+        (&self.scope, &self.durable)
+    }
+
     /// Request at most one delivery; no implicit acknowledgement. Dropping
     /// the returned value leaves it unacknowledged. An empty batch is not
     /// proof of stream completeness. Errors never acknowledge poison data.
