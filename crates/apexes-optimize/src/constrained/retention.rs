@@ -39,8 +39,14 @@ pub struct TrialInput<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TrialOutcome {
-    Evaluated { metrics: Metrics, report: Value },
-    Refused { reason: String, report: Option<Value> },
+    Evaluated {
+        metrics: Metrics,
+        report: Value,
+    },
+    Refused {
+        reason: String,
+        report: Option<Value>,
+    },
 }
 
 impl TrialOutcome {
@@ -80,7 +86,11 @@ fn invalid(message: impl Into<String>) -> ResearchError {
     ResearchError::Invalid(message.into())
 }
 
-fn get_kind(store: &ResearchStore, id: &str, kind: ArtifactKind) -> Result<Artifact, ResearchError> {
+fn get_kind(
+    store: &ResearchStore,
+    id: &str,
+    kind: ArtifactKind,
+) -> Result<Artifact, ResearchError> {
     let artifact = store.get(id)?;
     if artifact.kind() != kind {
         return Err(ResearchError::WrongKind {
@@ -241,7 +251,10 @@ impl SearchPlan {
         let mut value = serde_json::to_value(&report)?;
         value.sort_all_objects();
         Ok(if valid {
-            TrialOutcome::Evaluated { metrics, report: value }
+            TrialOutcome::Evaluated {
+                metrics,
+                report: value,
+            }
         } else {
             TrialOutcome::Refused {
                 reason: "report_assumptions_or_window_mismatch".into(),
@@ -275,7 +288,11 @@ impl SearchReceipt {
         }
         // The original fixed config is a transitive input. Recheck the
         // retained training boundary even during inspection without execution.
-        get_kind(store, plan.base.configuration(), ArtifactKind::Configuration)?;
+        get_kind(
+            store,
+            plan.base.configuration(),
+            ArtifactKind::Configuration,
+        )?;
         let dataset = get_kind(store, plan.base.dataset(), ArtifactKind::Dataset)?;
         let events = plan.window.decode(dataset.content()).map_err(invalid)?;
         for (trial, parameters) in receipt.trials.iter().zip(combinations) {
@@ -296,9 +313,10 @@ impl SearchReceipt {
             // Derive its metrics/eligibility from the retained report again.
             let recomputed = match &outcome {
                 TrialOutcome::Evaluated { report, .. }
-                | TrialOutcome::Refused { report: Some(report), .. } => {
-                    plan.evaluate(Ok(serde_json::from_value(report.clone())?), &events)?
-                }
+                | TrialOutcome::Refused {
+                    report: Some(report),
+                    ..
+                } => plan.evaluate(Ok(serde_json::from_value(report.clone())?), &events)?,
                 TrialOutcome::Refused { report: None, .. } => {
                     plan.evaluate(Err(String::new()), &events)?
                 }

@@ -7,7 +7,8 @@ use apexes_backtest::{
     BacktestConfig, BacktestReport, CostModel, EventLatencyPolicy, FeeRates, FlatFeeSchedule,
     InMemoryMarketDataSource, ReplaySpeed, SimulatedFeeReport,
     historical_dataset::{DatasetDefinition, DatasetStream, StreamKind, seal_observation_dataset},
-    replay_identity::ReplayIdentityPolicy, run_backtest,
+    replay_identity::ReplayIdentityPolicy,
+    run_backtest,
 };
 use apexes_core::{
     AssetClass, Bar, BarInterval, DepthUpdate, Instrument, MarketEvent, MarketType, PriceLevel,
@@ -407,7 +408,9 @@ fn mixed_dataset_is_refused_before_any_evaluator_invocation() {
     let mut events = training_events();
     events.push(trade(60, dec!(999)));
     let plan = plan(&fixture, &events);
-    let result = plan.run(&fixture.store, |_| panic!("must not evaluate mixed dataset"));
+    let result = plan.run(&fixture.store, |_| {
+        panic!("must not evaluate mixed dataset")
+    });
     assert!(result.is_err());
 }
 
