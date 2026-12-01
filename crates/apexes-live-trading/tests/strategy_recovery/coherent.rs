@@ -4664,7 +4664,11 @@ async fn committed_timer_continued_runtime_retention_and_history() {
     registry
         .register::<LiveObservationPolicy, ()>((), LiveObservationPolicy::ConsumerUtc)
         .unwrap();
-    let (manager, config, health) = fixture.manager(&registry).await;
+    let (manager, mut config, health) = fixture.manager(&registry).await;
+    config.initial_balances.insert("BTC".into(), dec!(0));
+    let database = OrderStore::inspect_connected_database(&fixture.url)
+        .await
+        .unwrap();
     let directory =
         std::env::temp_dir().join(format!("apexes-continued-runtime-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&directory).unwrap();
@@ -4839,6 +4843,10 @@ async fn committed_timer_continued_runtime_retention_and_history() {
         RetainedRecoveryLineage::read_verified(&lineage_path, &lineage_digest, &retained).unwrap();
     assert_eq!(lineage.receipt(), &receipt);
     assert_eq!(lineage.continuation(), first);
+    Box::pin(qualify_lineage_account_fixture(
+        &fixture, &mut store, &selection, &retained, &lineage, &database, &directory,
+    ))
+    .await;
     let replay = probe(None);
     let lineage_trace = replay.trace.clone();
     inspect_recovery_lineage(
@@ -5068,6 +5076,303 @@ async fn committed_timer_continued_runtime_retention_and_history() {
     drop(store);
     fixture.cleanup().await;
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+// A read-only source with a distinct trailing open-order response.
+struct LineageAccountSource {
+    owner: String,
+    wallet: HashMap<String, apexes_oms::SpotEvidenceBalance>,
+    after: usize,
+    calls: std::sync::Mutex<Vec<&'static str>>,
+}
+
+#[async_trait::async_trait]
+impl apexes_oms::SpotEvidenceSource for LineageAccountSource {
+    fn owner_fingerprint(&self, _: &serde_json::Value, _: &[Instrument]) -> Result<String, String> {
+        Ok(self.owner.clone())
+    }
+    async fn terminal_order(&self, _: &Order) -> Result<apexes_oms::TerminalOrderEvidence, String> {
+        panic!("execution-free evidence must not query individual orders")
+    }
+    async fn account_open_order_count(&self) -> Result<usize, String> {
+        let mut calls = self.calls.lock().unwrap();
+        let after = calls.contains(&"wallet");
+        calls.push("open");
+        Ok(if after { self.after } else { 0 })
+    }
+    async fn account_wallet(
+        &self,
+    ) -> Result<HashMap<String, apexes_oms::SpotEvidenceBalance>, String> {
+        self.calls.lock().unwrap().push("wallet");
+        Ok(self.wallet.clone())
+    }
+}
+
+async fn qualify_lineage_account_fixture(
+    fixture: &Fixture,
+    store: &mut OrderStore,
+    selection: &RecoverySelection,
+    original: &apexes_live_trading::timer_attachment_retention::RetainedTimerAttachment,
+    lineage: &apexes_live_trading::recovery_lineage_retention::RetainedRecoveryLineage,
+    database: &apexes_oms::ConnectedDatabaseIdentity,
+    directory: &std::path::Path,
+) {
+    use apexes_live_trading::{
+        CoherentRecoverySelection,
+        recovery_lineage_account::{
+            LineageAccountReceipt, LineageAccountSelection, collect_lineage_account,
+        },
+        recovery_lineage_account_retention::inspect_lineage_account,
+    };
+    use apexes_oms::SpotEvidenceBalance;
+    let boundary =
+        CoherentRecoverySelection::new(selection.clone(), original.proposed().clone()).unwrap();
+    let instruments = [btc_usdt_instrument()];
+    let selected = LineageAccountSelection {
+        boundary: &boundary,
+        original,
+        lineage,
+        instruments: &instruments,
+        database,
+    };
+    let mut source = LineageAccountSource {
+        owner: OWNER_SHA256.into(),
+        wallet: lineage
+            .continuation()
+            .market
+            .ledger
+            .as_ref()
+            .unwrap()
+            .balances
+            .iter()
+            .map(|(asset, amount)| {
+                (
+                    asset.clone(),
+                    SpotEvidenceBalance {
+                        free: *amount,
+                        locked: dec!(0),
+                    },
+                )
+            })
+            .collect(),
+        after: 0,
+        calls: Default::default(),
+    };
+    // Untracked holdings do not get added to the strategy allocation.
+    source.wallet.insert(
+        "BNB".into(),
+        SpotEvidenceBalance {
+            free: dec!(1),
+            locked: dec!(0),
+        },
+    );
+    let strategy_ref = serde_json::json!({"RustNative":{"name":"fixture"}});
+    let probe = || {
+        let mut s = RuntimeTimerProbe::no_orders(None);
+        s.reschedule_seconds = 1;
+        s
+    };
+    let market = |s: &mut RuntimeTimerProbe, _: &MarketEvent, _: chrono::DateTime<Utc>| {
+        s.replay_market();
+        Ok(())
+    };
+    let receipt = collect_lineage_account(
+        store,
+        &fixture.url,
+        &selected,
+        probe(),
+        market,
+        &source,
+        &strategy_ref,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *source.calls.lock().unwrap(),
+        vec!["open", "wallet", "open"]
+    );
+    let path = directory.join("lineage-account");
+    receipt.write_new(&path).unwrap();
+    assert!(receipt.write_new(&path).is_err());
+    let digest = receipt.sha256().to_owned();
+    let read = LineageAccountReceipt::read_verified(&path, &digest).unwrap();
+    assert!(LineageAccountReceipt::read_verified(&path, &"0".repeat(64)).is_err());
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.push(b' ');
+    assert!(LineageAccountReceipt::decode_verified(&bytes, &digest).is_err());
+    inspect_lineage_account(
+        store,
+        &fixture.url,
+        &selected,
+        &read,
+        &digest,
+        probe(),
+        market,
+    )
+    .await
+    .unwrap();
+    assert!(
+        inspect_lineage_account(
+            store,
+            &fixture.url,
+            &selected,
+            &read,
+            &"0".repeat(64),
+            probe(),
+            market
+        )
+        .await
+        .is_err()
+    );
+    source.calls.lock().unwrap().clear();
+    source.after = 1;
+    assert!(
+        collect_lineage_account(
+            store,
+            &fixture.url,
+            &selected,
+            probe(),
+            market,
+            &source,
+            &strategy_ref
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        *source.calls.lock().unwrap(),
+        vec!["open", "wallet", "open"]
+    );
+    source.after = 0;
+    source.calls.lock().unwrap().clear();
+    source.wallet.get_mut("USDT").unwrap().free += dec!(1);
+    assert!(
+        collect_lineage_account(
+            store,
+            &fixture.url,
+            &selected,
+            probe(),
+            market,
+            &source,
+            &strategy_ref
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(*source.calls.lock().unwrap(), vec!["open", "wallet"]);
+    source.calls.lock().unwrap().clear();
+    source.wallet.get_mut("USDT").unwrap().free -= dec!(1);
+    source.owner = "0".repeat(64);
+    assert!(
+        collect_lineage_account(
+            store,
+            &fixture.url,
+            &selected,
+            probe(),
+            market,
+            &source,
+            &strategy_ref
+        )
+        .await
+        .is_err()
+    );
+    assert!(source.calls.lock().unwrap().is_empty());
+    source.owner = OWNER_SHA256.into();
+    let wrong = apexes_oms::ConnectedDatabaseIdentity::from_sha256("0".repeat(64)).unwrap();
+    let wrong_selection = LineageAccountSelection {
+        database: &wrong,
+        ..selected
+    };
+    let candidate = probe();
+    let trace = candidate.trace.clone();
+    assert!(
+        collect_lineage_account(
+            store,
+            &fixture.url,
+            &wrong_selection,
+            candidate,
+            market,
+            &source,
+            &strategy_ref
+        )
+        .await
+        .is_err()
+    );
+    assert!(trace.lock().unwrap().is_empty());
+    assert!(source.calls.lock().unwrap().is_empty());
+    source.wallet.remove("BTC");
+    assert!(
+        collect_lineage_account(
+            store,
+            &fixture.url,
+            &selected,
+            probe(),
+            market,
+            &source,
+            &strategy_ref
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(*source.calls.lock().unwrap(), vec!["open", "wallet"]);
+    source.calls.lock().unwrap().clear();
+    source.wallet.insert(
+        "BTC".into(),
+        SpotEvidenceBalance {
+            free: dec!(0),
+            locked: dec!(0),
+        },
+    );
+    source.wallet.get_mut("BNB").unwrap().locked = dec!(1);
+    assert!(
+        collect_lineage_account(
+            store,
+            &fixture.url,
+            &selected,
+            probe(),
+            market,
+            &source,
+            &strategy_ref
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(*source.calls.lock().unwrap(), vec!["open", "wallet"]);
+    source.calls.lock().unwrap().clear();
+    source.wallet.get_mut("BNB").unwrap().locked = dec!(0);
+    let mut foreign = btc_usdt_instrument();
+    foreign.symbol = "ETHUSDT".into();
+    let wrong_scope = [foreign];
+    let wrong_selection = LineageAccountSelection {
+        instruments: &wrong_scope,
+        ..selected
+    };
+    let candidate = probe();
+    let trace = candidate.trace.clone();
+    assert!(
+        collect_lineage_account(
+            store,
+            &fixture.url,
+            &wrong_selection,
+            candidate,
+            market,
+            &source,
+            &strategy_ref
+        )
+        .await
+        .is_err()
+    );
+    assert!(trace.lock().unwrap().is_empty());
+    assert!(source.calls.lock().unwrap().is_empty());
+    let mut competitor = OrderStore::new(&fixture.url).await.unwrap();
+    assert!(competitor.bind_spot_inventory(OWNER).await.is_err());
+    drop(competitor);
+    store.verify_connected_database(database).await.unwrap();
+    assert_eq!(fixture.claim_count().await, 1);
+    store
+        .verify_coherent_boundary(original.proposed())
+        .await
+        .unwrap();
 }
 
 // Controlled real PostgreSQL attachment write, not a timer-enabled live run.

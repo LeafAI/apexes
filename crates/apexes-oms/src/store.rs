@@ -408,7 +408,7 @@ impl OrderStore {
     }
 
     /// Recheck the actual bound lease, not a separately opened connection.
-    pub(crate) async fn verify_connected_database(
+    pub async fn verify_connected_database(
         &mut self,
         expected: &ConnectedDatabaseIdentity,
     ) -> Result<(), OmsError> {
