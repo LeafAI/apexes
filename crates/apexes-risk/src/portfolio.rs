@@ -41,7 +41,10 @@ impl PortfolioLimits {
                     || limit.max_quantity < Decimal::ZERO
                     || limit.weight < Decimal::ZERO
             })
-            || !self.assets.values().any(|limit| limit.weight > Decimal::ZERO)
+            || !self
+                .assets
+                .values()
+                .any(|limit| limit.weight > Decimal::ZERO)
         {
             return Err("invalid portfolio limits".into());
         }

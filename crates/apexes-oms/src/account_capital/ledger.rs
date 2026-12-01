@@ -290,8 +290,7 @@ impl AccountCapitalState {
                 let Some(risk) = &self.risk else {
                     return CapitalOutcome::Refused;
                 };
-                if *max_received <= Decimal::ZERO
-                    || !risk.limits.assets.contains_key(receive_asset)
+                if *max_received <= Decimal::ZERO || !risk.limits.assets.contains_key(receive_asset)
                 {
                     return CapitalOutcome::Refused;
                 }
@@ -744,9 +743,7 @@ mod portfolio_tests {
         };
         assert_eq!(state.apply(&evidence), CapitalOutcome::Applied);
         let CapitalCommand::Reconcile {
-            balances,
-            fill_ids,
-            ..
+            balances, fill_ids, ..
         } = evidence
         else {
             unreachable!()

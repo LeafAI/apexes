@@ -290,7 +290,10 @@ async fn concurrent_portfolio_admission_and_reconciliation_replay() {
     };
     let state = first.verify(&account).await.unwrap();
     assert_eq!(state.available("USDT"), Some(dec!(80)));
-    assert_eq!(state.exposure().unwrap().unwrap().weighted_exposure, dec!(30));
+    assert_eq!(
+        state.exposure().unwrap().unwrap().weighted_exposure,
+        dec!(30)
+    );
     let fill = CapitalCommand::Fill {
         order,
         strategy: strategy.into(),
@@ -316,7 +319,10 @@ async fn concurrent_portfolio_admission_and_reconciliation_replay() {
         .await
         .unwrap();
     let state = restarted.verify(&account).await.unwrap();
-    assert_eq!(state.exposure().unwrap().unwrap().weighted_exposure, dec!(29));
+    assert_eq!(
+        state.exposure().unwrap().unwrap().weighted_exposure,
+        dec!(29)
+    );
     let evidence = CapitalCommand::Reconcile {
         balances: state.balances().clone(),
         working_orders: BTreeSet::from([order]),
