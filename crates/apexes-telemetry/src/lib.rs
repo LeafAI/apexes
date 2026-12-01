@@ -44,6 +44,9 @@ pub struct Metrics {
     pub equity: Gauge,
     pub realized_pnl: Gauge,
     pub open_positions: IntGauge,
+    /// Successfully delivered connection-level status frames, including
+    /// periodic heartbeats. Counts frames, not unique sessions or clients.
+    pub operator_status_frames: IntCounter,
 }
 
 impl Metrics {
@@ -152,6 +155,13 @@ impl Metrics {
             equity: reg!(Gauge::new("equity", "Session equity (quote currency)").unwrap()),
             realized_pnl: reg!(Gauge::new("realized_pnl", "Session realized PnL").unwrap()),
             open_positions: reg!(IntGauge::new("open_positions", "Open positions").unwrap()),
+            operator_status_frames: reg!(
+                IntCounter::new(
+                    "operator_status_frames_total",
+                    "Successfully sent operator status and heartbeat frames"
+                )
+                .unwrap()
+            ),
             registry,
         }
     }
@@ -234,6 +244,7 @@ mod tests {
         assert!(text.contains("apexes_rest_rate_limited_total"));
         assert!(text.contains("apexes_stream_connected{family=\"spot\"} 1"));
         assert!(text.contains("apexes_kill_switch_engaged 1"));
+        assert!(text.contains("apexes_operator_status_frames_total"));
     }
 
     #[test]

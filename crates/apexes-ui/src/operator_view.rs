@@ -4,7 +4,7 @@
 //! the commands the operator's clicks produced. All decisions (what needs
 //! confirming, who may command) live in `crate::operator`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use apexes_backtest::SessionCommand;
 use apexes_engine::SessionMessage;
@@ -15,13 +15,11 @@ use tokio::sync::{mpsc, watch};
 use crate::client::ConnectionStatus;
 use crate::number_format;
 use crate::operator::{OperatorAction, OperatorState, Requested};
+use crate::operator_monitoring::Heartbeat;
 use crate::orders_view::{self, Placement};
 use crate::theme::palette_of;
 
 const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
-/// A snapshot older than this is flagged: the engine only pushes them as
-/// market data arrives, so an old one is itself a warning sign.
-const STALE_SNAPSHOT_SECS: i64 = 5;
 
 fn dash(value: Option<impl ToString>) -> String {
     value.map_or_else(|| "-".to_string(), |v| v.to_string())
@@ -135,6 +133,7 @@ fn body(
     let layout = crate::console_layout::layout(width, tiles.len());
 
     key_figures(ui, &palette, &tiles, layout.tiles_per_row);
+    monitoring_summary(ui, state, &palette);
     ui.add_space(crate::widgets::GAP);
     crate::chart_view::chart_card(ui, &mut state.chart, &snapshot);
     ui.add_space(crate::widgets::GAP);
@@ -438,13 +437,32 @@ fn run_state_pill(ui: &mut egui::Ui, state: &OperatorState, palette: &crate::the
 }
 
 fn freshness(ui: &mut egui::Ui, state: &OperatorState, palette: &crate::theme::Palette) {
+    let wall_time = Utc::now();
+    let view = state.monitoring.view(
+        state.connected(),
+        state.snapshot.as_ref(),
+        Instant::now(),
+        wall_time,
+    );
+    match view.heartbeat {
+        Heartbeat::Offline => {}
+        Heartbeat::Waiting => {
+            ui.colored_label(palette.warn, "Waiting for heartbeat");
+        }
+        Heartbeat::Fresh => {
+            ui.label(crate::widgets::caption(palette, "Heartbeat OK"));
+        }
+        Heartbeat::Stale => {
+            ui.colored_label(palette.danger, "Heartbeat stale - check engine connection");
+        }
+    }
     match &state.snapshot {
         Some(snapshot) => {
-            let age = (Utc::now() - snapshot.timestamp).num_seconds().max(0);
-            if age > STALE_SNAPSHOT_SECS {
+            let age = (wall_time - snapshot.timestamp).num_seconds();
+            if view.snapshot_stale {
                 ui.colored_label(
                     palette.warn,
-                    format!("snapshot {age}s old - no recent market data?"),
+                    format!("Snapshot not current ({age}s) - check data feed and clock"),
                 );
             } else {
                 ui.label(crate::widgets::caption(
@@ -459,6 +477,51 @@ fn freshness(ui: &mut egui::Ui, state: &OperatorState, palette: &crate::theme::P
                 "waiting for the first snapshot...",
             ));
         }
+    }
+}
+
+fn monitoring_summary(ui: &mut egui::Ui, state: &OperatorState, palette: &crate::theme::Palette) {
+    let view = state.monitoring.view(
+        state.connected(),
+        state.snapshot.as_ref(),
+        Instant::now(),
+        Utc::now(),
+    );
+    let current = view.heartbeat == Heartbeat::Fresh && !view.snapshot_stale;
+    if let Some(change) = view.pnl_change {
+        ui.label(crate::widgets::caption(
+            palette,
+            &format!(
+                "Since previous snapshot: account PnL {} / strategy PnL {}",
+                change.account.normalize(),
+                change.strategy.normalize()
+            ),
+        ));
+    }
+    if view.valuation_unavailable && state.snapshot.as_ref().is_some_and(|s| !s.equity_priced) {
+        ui.colored_label(
+            palette.warn,
+            "Valuation incomplete - check missing asset prices",
+        );
+    }
+    let prefix = if current { "" } else { "Last known: " };
+    if let Some(reason) = view.latest_rejection {
+        ui.colored_label(
+            palette.warn,
+            format!(
+                "{prefix}{} rejected in recent orders; latest: {reason}",
+                view.rejected_orders
+            ),
+        );
+    }
+    if !view.exhausted_limits.is_empty() {
+        ui.colored_label(
+            palette.warn,
+            format!(
+                "{prefix}Limits reached: {} - review exposure before resuming",
+                view.exhausted_limits.join(", ")
+            ),
+        );
     }
 }
 

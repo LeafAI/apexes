@@ -99,6 +99,7 @@ pub struct OperatorState {
     pub connection: ConnectionStatus,
     pub snapshot: Option<SessionSnapshot>,
     pub status: Option<EngineStatus>,
+    pub monitoring: crate::operator_monitoring::OperatorMonitoring,
     /// Latest refusal/engine error, shown until the next successful action.
     pub notice: Option<String>,
     /// An action awaiting the operator's confirmation.
@@ -113,6 +114,9 @@ pub struct OperatorState {
 
 impl OperatorState {
     pub fn set_connection(&mut self, connection: ConnectionStatus) {
+        if self.connection != connection {
+            self.monitoring.reset();
+        }
         self.connection = connection;
         if connection != ConnectionStatus::Connected {
             // Whatever was awaiting confirmation belongs to a session we
@@ -131,9 +135,17 @@ impl OperatorState {
                 // Keep half-typed edits for params that still exist.
                 self.param_edits
                     .retain(|name, _| snapshot.params.contains_key(name));
+                if self.connected() {
+                    self.monitoring.observe_snapshot(&snapshot);
+                }
                 self.snapshot = Some(snapshot);
             }
-            SessionMessage::Status(status) => self.status = Some(status),
+            SessionMessage::Status(status) => {
+                if self.connected() {
+                    self.monitoring.observe_status(std::time::Instant::now());
+                }
+                self.status = Some(status);
+            }
             SessionMessage::Error { message } => self.notice = Some(message),
             SessionMessage::Command(_) => {} // never sent to clients
         }

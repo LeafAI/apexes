@@ -735,3 +735,23 @@ async fn managed_health_is_visible_without_ticks_and_resume_is_denied() {
     assert!(command_rx.try_recv().is_err());
     task.abort();
 }
+
+#[tokio::test]
+async fn unchanged_status_has_heartbeat_without_new_market_snapshots() {
+    let (command_tx, _command_rx) = mpsc::unbounded_channel::<SessionCommand>();
+    let (_snapshot_tx, snapshot_rx) = watch::channel(empty_snapshot());
+    let (stop_tx, _stop_rx) = tokio::sync::oneshot::channel();
+    let app = apexes_engine::build_app(command_tx, snapshot_rx, stop_tx);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/session/ws"))
+        .await
+        .unwrap();
+    let initial = next_status(&mut ws).await;
+    let heartbeat = next_status(&mut ws).await;
+    assert_eq!(initial, heartbeat);
+    task.abort();
+}

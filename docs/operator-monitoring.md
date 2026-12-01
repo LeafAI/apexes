@@ -1,0 +1,70 @@
+# F07.02 — Operator monitoring
+
+The existing operator console now distinguishes transport heartbeat,
+trading-loop snapshot freshness, order refusal context and valuation
+availability. These are read-only indicators, not trading authorization.
+
+## Independent freshness
+
+The authenticated session WebSocket sends its existing Status envelope
+on connection and state change, and at least every two seconds while
+the server is responsive. No market event is required. Older clients
+can parse the unchanged envelope. The console treats a status receipt
+older than five seconds as stale using local monotonic time, and
+separately flags a missing, disconnected, future-dated or more-than-five
+second old snapshot. A responsive server does not imply a healthy feed.
+An older engine without periodic status frames may be reported stale.
+
+The existing managed health, halt reason, and reconciliation-required
+banner remain authoritative. A stale transport or snapshot is a reason
+to inspect connectivity, feed and clocks before making decisions.
+The console retains last-known values when offline and labels the
+monitoring summary accordingly. Reconnection resets delta attribution.
+
+## Refusals and evaluation
+
+The summary displays the count of rejected orders in the bounded recent
+order window and the latest reported reason (or reason unavailable).
+This is not a lifetime count and does not classify every exchange
+rejection as a risk block. Limits at or above a positive configured
+threshold are identified by name. These are actionable informational
+alerts; no automated halt, resume or notification is introduced.
+
+For two strictly ordered, priced snapshots of the same identified
+session, show the change in account and strategy P&L separately.
+A duplicate does not create a new interval. Missing identity, unavailable
+valuation, regressing timestamps, session changes and reconnects reset
+the comparison. The interval delta is hidden when heartbeat or snapshot
+is stale. Session P&L is not lifetime strategy attribution.
+
+## Operational metrics
+
+The Prometheus endpoint includes the new
+`apexes_operator_status_frames_total` counter. This counts successful
+status sends across all clients, not unique sessions, and is not a
+standalone liveness probe. Existing order outcome, latency, reconciliation,
+stream connection, idle market data, halt and P&L metrics remain available.
+Use the existing health/readiness endpoints for process and trading
+readiness; the engine is alive even when deliberately halted.
+
+## Qualification
+
+```sh
+cargo test --locked -p apexes-telemetry
+cargo test --locked -p apexes-engine --test session_ws
+cargo test --locked -p apexes-ui --test operator_console
+```
+
+The WebSocket test verifies periodic identical status without a new
+snapshot. Deterministic console tests cover stale heartbeat versus stale
+feed, duplicate and session-bound P&L, missing valuation, offline
+refusal context and exhausted risk limits. The headless console test
+exercises the actual rendered alerts.
+
+## Remaining production scope
+
+Delivery of external alerts, operator-configurable thresholds, durable
+alert acknowledgement and cross-session aggregation remain open.
+The heartbeat is receipt-time based, not a signed sequence or guarantee
+of trading-loop progress. Live exchange and multi-host incident drills
+are not qualified here. The authoritative feature row remains unchanged.

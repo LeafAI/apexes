@@ -239,6 +239,7 @@ async fn session_ws_handler(
 
 /// How often connection-level status (halt state) is re-checked.
 const STATUS_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+const STATUS_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn engine_status(identity: &Identity, kill_switch: Option<&KillSwitch>) -> EngineStatus {
     let halted = kill_switch.is_some_and(KillSwitch::is_engaged);
@@ -291,6 +292,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, identity: Identity) {
 
     let mut status_tick = tokio::time::interval(STATUS_POLL);
     let mut last_status: Option<EngineStatus> = None;
+    let mut last_status_sent = tokio::time::Instant::now();
 
     loop {
         tokio::select! {
@@ -298,11 +300,15 @@ async fn handle_socket(socket: WebSocket, state: AppState, identity: Identity) {
                 // First tick fires immediately: the client learns its
                 // identity/role and the halt state on connect.
                 let status = engine_status(&identity, kill_switch.as_deref());
-                if last_status.as_ref() != Some(&status) {
+                if last_status.as_ref() != Some(&status)
+                    || last_status_sent.elapsed() >= STATUS_HEARTBEAT
+                {
                     if !send_message(&mut sender, &SessionMessage::Status(status.clone())).await {
                         break;
                     }
                     last_status = Some(status);
+                    last_status_sent = tokio::time::Instant::now();
+                    apexes_telemetry::metrics().operator_status_frames.inc();
                 }
             }
             changed = snapshot_rx.changed() => {

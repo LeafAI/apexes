@@ -36,7 +36,7 @@ pub enum SessionMessage {
     Snapshot(SessionSnapshot),
     Command(SessionCommand),
     /// Engine -> client: who you are, what you may do, and the engine's
-    /// halt state. Sent on connect and whenever it changes.
+    /// halt state. Sent on connect, on change and as a periodic heartbeat.
     Status(EngineStatus),
     /// Engine -> client: a command was refused (e.g. a viewer sent one).
     Error {
