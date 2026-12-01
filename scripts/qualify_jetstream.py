@@ -19,7 +19,9 @@ from nats.js.api import (
 from nats.js.errors import APIError, FetchTimeoutError
 
 STREAM = "APEXES_QUALIFICATION"
-MARKET = "apexes.qual.market"
+MARKET = "apexes.market.v1.feed-1"
+MARKET_PAYLOAD = (pathlib.Path(__file__).resolve().parents[1] / "crates/apexes-message-bus/tests/fixtures/durable-trade-v1.json").read_bytes()
+MARKET_ID = "v1:feed-1:1"
 AUDIT = "apexes.qual.audit"
 
 
@@ -94,9 +96,15 @@ async def run(binary):
                         ack_policy=AckPolicy.EXPLICIT, deliver_policy=DeliverPolicy.ALL,
                         ack_wait=1, max_ack_pending=1, max_deliver=5,
                     ))
-                first = await js.publish(MARKET, b"market-1", headers={"Nats-Msg-Id": "market-1"})
-                repeated = await js.publish(MARKET, b"market-1", headers={"Nats-Msg-Id": "market-1"})
-                assert first.seq == repeated.seq and repeated.duplicate
+                try:
+                    await js.publish(MARKET, MARKET_PAYLOAD, headers={"Nats-Msg-Id": MARKET_ID, "Nats-Expected-Stream": "WRONG_STREAM"})
+                    raise AssertionError("stream accepted mismatched expected stream")
+                except APIError:
+                    pass
+                headers = {"Nats-Msg-Id": MARKET_ID, "Nats-Expected-Stream": STREAM}
+                first = await js.publish(MARKET, MARKET_PAYLOAD, headers=headers)
+                repeated = await js.publish(MARKET, MARKET_PAYLOAD, headers=headers)
+                assert first.stream == repeated.stream == STREAM and first.seq == repeated.seq and repeated.duplicate
                 second = await js.publish(AUDIT, b"audit-1", headers={"Nats-Msg-Id": "audit-1"})
                 third = await js.publish(MARKET, b"market-2", headers={"Nats-Msg-Id": "market-2"})
                 assert (first.seq, second.seq, third.seq) == (1, 2, 3)
@@ -109,7 +117,10 @@ async def run(binary):
                 market = await js.pull_subscribe_bind(consumer="market-worker", stream=STREAM)
                 audit = await js.pull_subscribe_bind(consumer="audit-worker", stream=STREAM)
                 msg = await next_message(market)
-                assert msg.subject == MARKET and msg.data == b"market-1"
+                assert msg.subject == MARKET and msg.data == MARKET_PAYLOAD
+                assert msg.headers["Nats-Msg-Id"] == MARKET_ID
+                assert msg.headers["Nats-Expected-Stream"] == STREAM
+                evidence["versioned_market_fixture_and_headers"] = True
                 try:
                     await market.fetch(1, timeout=0.2)
                     raise AssertionError("unacknowledged delivery bypassed max_ack_pending")
@@ -154,7 +165,7 @@ async def run(binary):
                     msg = await next_message(replay)
                     replayed.append((msg.metadata.sequence.stream, msg.subject, msg.data.decode()))
                     await msg.ack_sync(timeout=3)
-                assert replayed == [(1, MARKET, "market-1"), (2, AUDIT, "audit-1"), (3, MARKET, "market-2")]
+                assert replayed == [(1, MARKET, MARKET_PAYLOAD.decode()), (2, AUDIT, "audit-1"), (3, MARKET, "market-2")]
                 evidence["restart_retained_ack_and_replay"] = True
                 evidence["replayed_sequences"] = [item[0] for item in replayed]
             finally:

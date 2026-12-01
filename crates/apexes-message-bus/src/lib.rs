@@ -14,6 +14,7 @@
 //! rather than accidentally getting them through the existing trait.
 
 pub mod bus;
+pub mod durable;
 pub mod test_support;
 
 pub use bus::{MarketEventBus, receiver_into_stream};
