@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent F05.04 increment (issue #259): [retained constrained parameter search](parameter-search.md) adds bounded deterministic grids, validated training-only observation windows, full trial receipts and reproducible Pareto selection. Historical tuning, holdout isolation beyond the trusted adapter and walk-forward qualification remain open.
+
 Independent F05.03 increment (issue #258): [four offline reference candidates](alternative-strategies.md) cover trend, mean reversion, prior-window breakout and causally aligned ETH/BTC relative strength. A shared synthetic comparison fixes data, costs and fresh engine risk constraints; historical comparison and promotion remain open.
 
 Independent F05.02 increment (issue #257): [opt-in Trend Guard V2](trend-guard-v2.md) uses causal one-minute bar decisions, frozen taker-cost screening and explicit elapsed entry/exit gates. The unchanged V1 and V2 share a synthetic causal replay fixture with fixed fees and latency. Hosted CI required; historical comparison, walk-forward and promotion remain open.
