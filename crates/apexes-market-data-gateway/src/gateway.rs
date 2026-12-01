@@ -175,7 +175,9 @@ impl Gateway {
                 // takes place under this lock.
                 let mut cache = books.lock().await;
                 if let MarketEvent::Depth(update) = &event {
-                    match cache.apply(update) {
+                    let outcome = cache.apply(update);
+                    metrics.cache_occupancy(cache.occupancy());
+                    match outcome {
                         CacheOutcome::Forward => {}
                         CacheOutcome::Reject => {
                             metrics.rejected_depth();
@@ -183,6 +185,7 @@ impl Gateway {
                         }
                         CacheOutcome::Invalidate => {
                             metrics.rejected_depth();
+                            metrics.cache_invalidated();
                             let has_receivers = forward_sender
                                 .send(MarketEvent::Depth(invalidation(update)))
                                 .is_ok();
@@ -196,8 +199,10 @@ impl Gateway {
             }
             let mut cache = books.lock().await;
             for event in cache.invalidate_all() {
+                metrics.cache_invalidated();
                 metrics.forwarded(forward_sender.send(event).is_ok());
             }
+            metrics.cache_occupancy(cache.occupancy());
             tracing::info!("Gateway: upstream provider stream ended, forwarding task exiting");
         });
         *state = ConnectState::Connected;

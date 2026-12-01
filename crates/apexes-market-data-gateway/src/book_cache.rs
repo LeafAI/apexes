@@ -131,11 +131,12 @@ impl BookCache {
             return CacheOutcome::Reject;
         }
         let input_levels = update.bids.len().saturating_add(update.asks.len());
-        let malformed = update.validate_source_range().is_err()
+        let malformed = input_levels > self.limits.levels_per_book
+            || update.validate_source_range().is_err()
             || update.bids.iter().chain(&update.asks).any(|level| {
                 level.price <= Decimal::ZERO || level.quantity < Decimal::ZERO
             });
-        if input_levels > self.limits.levels_per_book || malformed {
+        if malformed {
             self.remove(&key);
             return if had_book {
                 CacheOutcome::Invalidate
