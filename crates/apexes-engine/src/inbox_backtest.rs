@@ -326,7 +326,7 @@ mod tests {
             drop(inbox);
             assert_eq!(broker_consumer.info().await.unwrap().num_ack_pending, 1);
             let mut inbox = selected.open().unwrap();
-            let mut consumer = JetStreamConsumer::bind(client, scope, selected.durable.clone(), Duration::from_secs(3)).await.unwrap();
+            let mut consumer = JetStreamConsumer::bind(client.clone(), scope.clone(), selected.durable.clone(), Duration::from_secs(3)).await.unwrap();
             assert_eq!(capture_inbox(&mut inbox, &mut consumer, 5).await.unwrap(), 5);
             assert_eq!(inbox.high_water().unwrap(), 5);
             for (i, event) in expected.iter().enumerate() { assert_eq!(inbox.event(i as u64 + 1).unwrap().as_ref(), Some(event)); }
@@ -342,6 +342,51 @@ mod tests {
             let mut paper_config = config();
             paper_config.mode = SessionMode::Paper;
             assert_eq!(crate::inbox_paper::prepare(&paper_config, Some(&path)).unwrap().unwrap(), expected.to_vec());
+            // A recovered local receipt must not be delivered twice to the
+            // fresh simulated session when the broker redelivers it.
+            use apexes_engine::jetstream_inbox::InboxTail;
+            use futures::TryStreamExt;
+            let sixth = trade(2, 1, "sixth");
+            let seventh = trade(2, 2, "seventh");
+            assert_eq!(outbox.stage(sixth.clone()).unwrap(), 6);
+            outbox.publish_pending(&publisher).await.unwrap();
+            let mut inbox = selected.open().unwrap();
+            let delivery = consumer.next().await.unwrap().unwrap();
+            assert_eq!(delivery.sequence(), 6);
+            assert_eq!(inbox.commit(&delivery).unwrap(), CommitOutcome::Appended);
+            drop(delivery);
+            drop(consumer);
+            drop(inbox);
+            assert_eq!(broker_consumer.info().await.unwrap().num_ack_pending, 1);
+            let mut selected = InboxSelection { prefix_count: 7, ..selected };
+            assert!(InboxTail::bind(&selected, client.clone(), Duration::from_secs(3), 0).await.is_err());
+            let tail = InboxTail::bind(&selected, client.clone(), Duration::from_secs(3), 5).await.unwrap();
+            assert_eq!(tail.committed_prefix().unwrap(), 6);
+            assert!(selected.open().is_err(), "tail owns inbox exclusively");
+            let (events, ()) = tokio::join!(
+                crate::inbox_paper::tail_stream(Box::new(tail)).try_collect::<Vec<_>>(),
+                async {
+                    // Allow at least one empty-pull interval; an empty pull
+                    // must not be mistaken for successful prefix exhaustion.
+                    tokio::time::sleep(Duration::from_millis(3500)).await;
+                    assert_eq!(outbox.stage(seventh.clone()).unwrap(), 7);
+                    outbox.publish_pending(&publisher).await.unwrap();
+                }
+            );
+            let mut expected = expected.to_vec();
+            expected.extend([sixth, seventh]);
+            assert_eq!(events.unwrap(), expected);
+            let info = broker_consumer.info().await.unwrap();
+            assert_eq!(info.num_ack_pending, 0);
+            assert_eq!(info.ack_floor.stream_sequence, 7);
+            assert_eq!(stream.info().await.unwrap().state.messages, 7);
+            assert_eq!(selected.open().unwrap().high_water().unwrap(), 7);
+            selected.prefix_count = 8;
+            let mut tail = InboxTail::bind(&selected, client, Duration::from_secs(3), 1).await.unwrap();
+            for event in expected { assert_eq!(tail.next_event().await.unwrap(), Some(event)); }
+            assert!(tail.next_event().await.err().unwrap().contains("idle limit"));
+            assert!(tail.next_event().await.err().unwrap().contains("stopped after failure"));
+
         }).await.expect("bounded gateway-to-engine qualification");
     }
 }

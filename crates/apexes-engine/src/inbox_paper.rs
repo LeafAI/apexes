@@ -51,11 +51,8 @@ pub fn prepare(
         let selection = InboxSelection::load(path)?;
         validate(config, &selection)?;
         let events = selection.read_prefix()?;
-        if events
-            .iter()
-            .any(|event| !matches!(event, MarketEvent::Trade(_) | MarketEvent::Tick(_)))
-        {
-            return Err("finite inbox paper source supports only trades and ticks; depth continuity is unqualified".into());
+        for event in &events {
+            validate_event(event)?;
         }
         Ok(Some(events))
     }
