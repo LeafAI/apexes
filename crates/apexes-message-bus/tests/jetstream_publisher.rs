@@ -1,7 +1,12 @@
 //! Explicit real-server test. Starts only its own authenticated loopback server.
 use apexes_core::{MarketEvent, TradeEvent, Venue};
-use apexes_message_bus::{durable::DurableScope, jetstream::JetStreamPublisher};
-use async_nats::jetstream::stream::{Config, DiscardPolicy, StorageType};
+use apexes_message_bus::{
+    durable::DurableScope, jetstream::JetStreamPublisher, jetstream_consumer::JetStreamConsumer,
+};
+use async_nats::jetstream::{
+    consumer::pull,
+    stream::{Config, DiscardPolicy, StorageType},
+};
 use rust_decimal_macros::dec;
 use std::{
     net::TcpListener,
@@ -60,7 +65,7 @@ async fn publishes_exact_bytes_and_validates_broker_receipts() {
     })
     .await
     .expect("isolated server ready");
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(25), async {
         let scope = DurableScope::new(
             "MARKET".into(),
             "feed-1".into(),
@@ -95,7 +100,7 @@ async fn publishes_exact_bytes_and_validates_broker_receipts() {
             .unwrap();
         assert!(JetStreamPublisher::new(client.clone(), Duration::ZERO).is_err());
         assert!(JetStreamPublisher::new(client.clone(), Duration::from_secs(31)).is_err());
-        let publisher = JetStreamPublisher::new(client, Duration::from_secs(3)).unwrap();
+        let publisher = JetStreamPublisher::new(client.clone(), Duration::from_secs(3)).unwrap();
         let prepared = scope.prepare(1, event.clone()).unwrap();
         let wrong_scope = DurableScope::new(
             "OTHER".into(),
@@ -144,9 +149,168 @@ async fn publishes_exact_bytes_and_validates_broker_receipts() {
             scope
                 .decode(raw.subject.as_str(), id, &raw.payload)
                 .unwrap(),
-            (1, event)
+            (1, event.clone())
         );
+        qualify_consumer(client, scope, event, &stream).await;
     })
     .await
     .expect("bounded real-server test");
+}
+
+async fn qualify_consumer(
+    client: async_nats::Client,
+    scope: DurableScope,
+    event: MarketEvent,
+    stream: &async_nats::jetstream::stream::Stream,
+) {
+    let config = pull::Config {
+        durable_name: Some("worker".into()),
+        filter_subject: scope.subject(),
+        ack_wait: Duration::from_secs(1),
+        max_ack_pending: 1,
+        max_deliver: -1,
+        ..Default::default()
+    };
+    stream
+        .create_consumer(pull::Config {
+            durable_name: Some("bad-worker".into()),
+            max_ack_pending: 2,
+            ..config.clone()
+        })
+        .await
+        .unwrap();
+    assert!(
+        JetStreamConsumer::bind(
+            client.clone(),
+            scope.clone(),
+            "bad-worker".into(),
+            Duration::from_secs(3)
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        JetStreamConsumer::bind(
+            client.clone(),
+            scope.clone(),
+            "missing-worker".into(),
+            Duration::from_secs(3)
+        )
+        .await
+        .is_err()
+    );
+    let mut broker_consumer = stream.create_consumer(config).await.unwrap();
+    let mut consumer = JetStreamConsumer::bind(
+        client.clone(),
+        scope.clone(),
+        "worker".into(),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    let first = consumer.next().await.unwrap().unwrap();
+    assert_eq!(first.event(), &event);
+    assert_eq!(first.sequence(), 1);
+    assert_eq!(first.stream_sequence(), 1);
+    assert_eq!(first.deliveries(), 1);
+    drop(first);
+    assert_eq!(broker_consumer.info().await.unwrap().num_ack_pending, 1);
+    drop(consumer);
+    let mut consumer = JetStreamConsumer::bind(
+        client.clone(),
+        scope.clone(),
+        "worker".into(),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    let retry = consumer.next().await.unwrap().unwrap();
+    assert_eq!(retry.event(), &event);
+    assert_eq!(retry.stream_sequence(), 1);
+    assert!(retry.deliveries() >= 2);
+    retry.ack().await.unwrap();
+    let info = broker_consumer.info().await.unwrap();
+    assert_eq!(info.num_ack_pending, 0);
+    assert_eq!(info.ack_floor.stream_sequence, 1);
+    drop(consumer);
+    let mut consumer = JetStreamConsumer::bind(
+        client.clone(),
+        scope,
+        "worker".into(),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert!(consumer.next().await.unwrap().is_none());
+
+    // A raw producer bypassing the adapter must not be acknowledged. The
+    // consumer rejects a malformed identity and leaves the durable pending.
+    let poison = DurableScope::new(
+        "POISON".into(),
+        "poison-feed".into(),
+        Venue::Binance,
+        "BTCUSDT".into(),
+    )
+    .unwrap();
+    let context = async_nats::jetstream::new(client.clone());
+    let poison_stream = context
+        .create_stream(Config {
+            name: poison.stream().into(),
+            subjects: vec![poison.subject()],
+            storage: StorageType::File,
+            discard: DiscardPolicy::New,
+            max_messages: 1,
+            max_bytes: 1024 * 1024,
+            max_message_size: 256 * 1024,
+            max_age: Duration::from_secs(3600),
+            num_replicas: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut poison_broker = poison_stream
+        .create_consumer(pull::Config {
+            durable_name: Some("poison-worker".into()),
+            filter_subject: poison.subject(),
+            ack_wait: Duration::from_secs(1),
+            max_ack_pending: 1,
+            max_deliver: -1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let prepared = poison.prepare(1, event).unwrap();
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert("Nats-Expected-Stream", poison.stream());
+    headers.insert("Nats-Msg-Id", "v1:poison-feed:999");
+    context
+        .publish_with_headers(
+            poison.subject(),
+            headers,
+            prepared.payload().to_vec().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let mut consumer = JetStreamConsumer::bind(
+        client,
+        poison,
+        "poison-worker".into(),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert!(consumer.next().await.is_err());
+    assert_eq!(poison_broker.info().await.unwrap().num_ack_pending, 1);
+    assert!(consumer.next().await.is_err());
+    assert_eq!(
+        poison_broker
+            .info()
+            .await
+            .unwrap()
+            .ack_floor
+            .stream_sequence,
+        0
+    );
 }
