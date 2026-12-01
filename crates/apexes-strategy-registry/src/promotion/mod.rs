@@ -1,0 +1,30 @@
+//! Evidence-bound production release authorization. The legacy research
+//! current-version pointer is deliberately not a deployment authority.
+
+mod evidence;
+mod journal;
+mod store;
+
+pub use evidence::{ReleaseBinding, VerifiedRelease};
+pub use journal::{Approval, Decision, PromotionAction, PromotionSnapshot};
+pub use store::PromotionStore;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PromotionError {
+    #[error("invalid promotion evidence: {0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Serialization(#[from] serde_json::Error),
+    #[error(transparent)]
+    Research(#[from] apexes_research::ResearchError),
+}
+
+fn invalid(reason: &str) -> PromotionError {
+    PromotionError::Invalid(reason.into())
+}
+
+fn label(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+}
