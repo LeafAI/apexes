@@ -98,7 +98,9 @@ impl AccountConfig {
             || self.symbols.windows(2).any(|w| w[0] >= w[1])
             || self.symbols.iter().any(|s| {
                 !(5..=20).contains(&s.len())
-                    || !s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
                     || !["USDT", "USDC", "BUSD"]
                         .iter()
                         .any(|quote| s.strip_suffix(*quote).is_some_and(|base| !base.is_empty()))
@@ -139,7 +141,8 @@ fn decode(
     {
         return Err(CatalogError::Invalid);
     }
-    let config: AccountConfig = serde_json::from_str(&payload).map_err(|_| CatalogError::Invalid)?;
+    let config: AccountConfig =
+        serde_json::from_str(&payload).map_err(|_| CatalogError::Invalid)?;
     config.validate()?;
     Ok(StoredConfig {
         receipt: ConfigReceipt {
@@ -164,11 +167,10 @@ impl AccountCatalog {
             .execute(&mut *tx)
             .await?;
         sqlx::raw_sql(BOOTSTRAP).execute(&mut *tx).await?;
-        let existing: Option<(i64, String)> = sqlx::query_as(
-            "SELECT version,sha256 FROM apexes_catalog_migration WHERE singleton",
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
+        let existing: Option<(i64, String)> =
+            sqlx::query_as("SELECT version,sha256 FROM apexes_catalog_migration WHERE singleton")
+                .fetch_optional(&mut *tx)
+                .await?;
         let checksum = sha256(MIGRATION.as_bytes());
         match existing {
             Some((1, prior)) if prior == checksum => {}

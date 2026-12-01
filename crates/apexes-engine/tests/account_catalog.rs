@@ -48,10 +48,16 @@ async fn catalog_reopens_and_preserves_exact_revision_selection() {
     b.register(&identity).await.unwrap();
     let mut conflict = identity.clone();
     conflict.credentials_ref = "other-alias".into();
-    assert!(matches!(a.register(&conflict).await, Err(CatalogError::Conflict)));
+    assert!(matches!(
+        a.register(&conflict).await,
+        Err(CatalogError::Conflict)
+    ));
     conflict = identity.clone();
     conflict.account_id = Uuid::new_v4();
-    assert!(matches!(a.register(&conflict).await, Err(CatalogError::Conflict)));
+    assert!(matches!(
+        a.register(&conflict).await,
+        Err(CatalogError::Conflict)
+    ));
     conflict.network = BinanceNetwork::Mainnet;
     a.register(&conflict).await.unwrap();
     assert!(a.head(id).await.unwrap().is_none());
@@ -85,7 +91,10 @@ async fn catalog_reopens_and_preserves_exact_revision_selection() {
     ));
     let mut incorrect = new.clone();
     incorrect.sha256 = "0".repeat(64);
-    assert!(matches!(reopened.load(&incorrect).await, Err(CatalogError::Conflict)));
+    assert!(matches!(
+        reopened.load(&incorrect).await,
+        Err(CatalogError::Conflict)
+    ));
     sqlx::query("UPDATE apexes_catalog_configs SET payload=$3 WHERE account_id=$1 AND revision=$2")
         .bind(id)
         .bind(new.revision)
@@ -93,7 +102,10 @@ async fn catalog_reopens_and_preserves_exact_revision_selection() {
         .execute(&pool)
         .await
         .unwrap();
-    assert!(matches!(reopened.load(&new).await, Err(CatalogError::Invalid)));
+    assert!(matches!(
+        reopened.load(&new).await,
+        Err(CatalogError::Invalid)
+    ));
     assert!(reopened.head(id).await.is_err());
     assert_eq!(reopened.load(&receipt).await.unwrap(), historic);
 }
@@ -106,7 +118,10 @@ async fn catalog_refuses_invalid_config_and_secret_like_reference() {
     let mut account = identity(BinanceNetwork::Testnet);
     let valid = account.clone();
     account.credentials_ref = "postgres://user:password@host/database".into();
-    assert!(matches!(catalog.register(&account).await, Err(CatalogError::Invalid)));
+    assert!(matches!(
+        catalog.register(&account).await,
+        Err(CatalogError::Invalid)
+    ));
     catalog.register(&valid).await.unwrap();
     let mut bad = config(dec!(100));
     bad.symbols.push("ETHUSDT".into());
