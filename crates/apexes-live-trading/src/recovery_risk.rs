@@ -239,6 +239,8 @@ mod tests {
         )
         .unwrap();
         let snapshot = CoherentRecoverySnapshot {
+            fill_delivery_order: vec![],
+            terminal_delivery_order: vec![],
             accepted_intents: vec![],
             envelope: vec![],
             orders: vec![],
@@ -313,6 +315,8 @@ mod tests {
         )
         .unwrap();
         let snapshot = CoherentRecoverySnapshot {
+            fill_delivery_order: vec![],
+            terminal_delivery_order: vec![],
             accepted_intents: vec![],
             envelope: vec![],
             orders: vec![],

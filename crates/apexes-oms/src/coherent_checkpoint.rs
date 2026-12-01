@@ -959,7 +959,17 @@ impl OrderStore {
             ).fetch_all(&mut *tx).await?;
             let orders = orders.into_iter().map(apexes_core::Order::try_from)
                 .collect::<std::result::Result<Vec<_>,_>>().map_err(|_| CheckpointStoreError::Corrupt)?;
-            Ok(CoherentRecoverySnapshot { envelope, orders, fills, capture, accepted_intents })
+            let fill_delivery_order: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM fills ORDER BY delivery_seq",
+            ).fetch_all(&mut *tx).await?;
+            let terminal_delivery_order: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM orders WHERE terminal_delivery_seq IS NOT NULL ORDER BY terminal_delivery_seq",
+            ).fetch_all(&mut *tx).await?;
+            if fill_delivery_order.len() != fills.len()
+                || terminal_delivery_order.len() != accepted_intents.len() {
+                return Err(CheckpointStoreError::Corrupt);
+            }
+            Ok(CoherentRecoverySnapshot { envelope, orders, fills, capture, accepted_intents, fill_delivery_order, terminal_delivery_order })
         }.await;
         let result = identity_guard.qualify(&mut tx, result).await;
         finish(tx, result).await
@@ -976,6 +986,10 @@ pub struct CoherentRecoverySnapshot {
     /// Exact accepted direct order identities and original intent ordinals
     /// from the selected journal; rejected submissions are excluded.
     pub accepted_intents: Vec<(Uuid, Decimal)>,
+    /// Exact per-stream delivery order under the verified journal lock.
+    /// This is not a cross-stream callback ordering or timing receipt.
+    pub fill_delivery_order: Vec<Uuid>,
+    pub terminal_delivery_order: Vec<Uuid>,
 }
 
 async fn verify_boundary(
