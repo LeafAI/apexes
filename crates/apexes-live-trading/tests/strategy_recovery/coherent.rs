@@ -431,6 +431,11 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
         .unwrap();
     assert_eq!(snapshot.orders.len() as i64, receipt.order_count);
     assert_eq!(snapshot.fills.len() as i64, receipt.fill_count);
+    assert_eq!(snapshot.fill_delivery_order, vec![snapshot.fills[0].id]);
+    assert_eq!(
+        snapshot.terminal_delivery_order,
+        vec![snapshot.orders[0].id.0]
+    );
     assert_eq!(fixture.claim_count().await, 1);
     for statement in [
         "LOCK TABLE strategy_checkpoint_boundary IN ROW EXCLUSIVE MODE NOWAIT",
