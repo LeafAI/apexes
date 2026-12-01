@@ -480,6 +480,61 @@ pub async fn run_unified_event_loop_with_supplemental_timer_capture_on_stop(
     .await
 }
 
+/// Actual quiesced runtime evidence for a fresh timer session. No
+/// acknowledgement or database publication is implied by this capture.
+pub struct ManagedTimerStopCapture {
+    pub predecessor: apexes_strategy::checkpoint::CheckpointReceipt,
+    pub closing: apexes_strategy::checkpoint::CheckpointReceipt,
+    pub envelope: Vec<u8>,
+    pub market: crate::observation_receipt::CapturedObservations,
+    pub timers: crate::supplemental_timer_evidence::CapturedSupplementalTimers,
+    pub execution: apexes_strategy::PeriodicExecutionPrefix,
+}
+
+/// Controlled managed-runtime capture only. The caller must gate the
+/// market stream with its stop receiver and set the acknowledgement only
+/// on successful delivery. Never calls the legacy checkpoint publisher.
+/// Requires a fresh independently selected opening state and a complete
+/// direct-execution prefix; no pending timers are restored.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_unified_event_loop_with_managed_timer_stop(
+    config: UnifiedLoopConfig,
+    market_events: impl Stream<Item = MarketEvent> + Unpin,
+    clock: BacktestClock,
+    executor: Arc<dyn OrderExecutor>,
+    liquidation_policy: Arc<dyn LiquidationPolicy>,
+    supplemental_fills: impl SupplementalFillSource,
+    ems: Arc<dyn Ems>,
+    strategy: impl Strategy,
+    explicit_stop: &std::sync::atomic::AtomicBool,
+    output: &mut Option<ManagedTimerStopCapture>,
+) -> Result<BacktestReport, ApexesError> {
+    run_unified_event_loop_with_attribution(
+        config,
+        market_events,
+        clock,
+        executor,
+        liquidation_policy,
+        supplemental_fills,
+        ems,
+        strategy,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(TimerOutput::Managed {
+            explicit_stop,
+            output,
+        }),
+    )
+    .await
+}
+
 pub(crate) enum TimerOutput<'a> {
     Timing {
         explicit_stop: bool,
@@ -487,6 +542,10 @@ pub(crate) enum TimerOutput<'a> {
     },
     Pending(&'a mut Option<crate::timer_observations::CapturedPendingTimers>),
     Supplemental(&'a mut Option<crate::supplemental_timer_evidence::CapturedSupplementalTimers>),
+    Managed {
+        explicit_stop: &'a std::sync::atomic::AtomicBool,
+        output: &'a mut Option<ManagedTimerStopCapture>,
+    },
 }
 
 impl TimerOutput<'_> {
@@ -495,13 +554,14 @@ impl TimerOutput<'_> {
             Self::Timing { output, .. } => output.is_some(),
             Self::Pending(output) => output.is_some(),
             Self::Supplemental(output) => output.is_some(),
+            Self::Managed { output, .. } => output.is_some(),
         }
     }
 
     fn requires_explicit_stop(&self) -> bool {
         match self {
             Self::Timing { explicit_stop, .. } => *explicit_stop,
-            Self::Pending(_) | Self::Supplemental(_) => true,
+            Self::Pending(_) | Self::Supplemental(_) | Self::Managed { .. } => true,
         }
     }
 }
@@ -525,7 +585,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     observations: Option<&mut Option<crate::observation_receipt::CapturedObservations>>,
     mut periodic: Option<&mut crate::periodic_capture::PeriodicCapture>,
     diagnostic: Option<&mut dyn crate::periodic_capture::FinalStopDiagnostic>,
-    timer_output: Option<TimerOutput<'_>>,
+    mut timer_output: Option<TimerOutput<'_>>,
 ) -> Result<BacktestReport, ApexesError> {
     let instruments_by_symbol: HashMap<String, Instrument> = config
         .instruments
@@ -630,7 +690,13 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     // Market-only observation receipts cannot yet represent timer callbacks.
     // Do not silently publish incomplete evidence, or run timers under
     // unsupported replay/latency/control policies.
+    let managed_timer_stop = matches!(&timer_output, Some(TimerOutput::Managed { .. }));
     let timer_capacity = strategy.timer_capacity();
+    if managed_timer_stop
+        && (checkpoint_predecessor.is_none() || observations.is_some() || stop_signal.is_some())
+    {
+        return Err(ApexesError::InvalidBacktestConfig { reason: "managed timer capture requires independent predecessor and stream-gated explicit stop".into() });
+    }
     if timer_output
         .as_ref()
         .is_some_and(|output| output.occupied() || timer_capacity.is_none())
@@ -643,11 +709,14 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
         .as_ref()
         .is_some_and(TimerOutput::requires_explicit_stop);
     let mut explicit_timer_stop = false;
-    let mut supplemental_capture = matches!(&timer_output, Some(TimerOutput::Supplemental(_)))
-        .then(crate::supplemental_timer_evidence::SupplementalCapture::default);
+    let mut supplemental_capture = matches!(
+        &timer_output,
+        Some(TimerOutput::Supplemental(_) | TimerOutput::Managed { .. })
+    )
+    .then(crate::supplemental_timer_evidence::SupplementalCapture::default);
     let mut timer_capture = None;
     let mut timer_schedule = if let Some(capacity) = timer_capacity {
-        if checkpoint_predecessor.is_some()
+        if (checkpoint_predecessor.is_some() && !managed_timer_stop)
             || observations.is_some()
             || periodic.is_some()
             || diagnostic.is_some()
@@ -659,6 +728,34 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
             });
         }
         let started_at = clock.live_timer_start()?;
+        if managed_timer_stop {
+            let previous = checkpoint_predecessor.as_ref().ok_or_else(|| {
+                ApexesError::InvalidBacktestConfig {
+                    reason: "missing timer predecessor".into(),
+                }
+            })?;
+            let bytes = apexes_strategy::checkpoint::capture(
+                &strategy,
+                previous.identity.clone(),
+                previous.cursor,
+            )
+            .map_err(|error| ApexesError::InvalidBacktestConfig {
+                reason: format!("opening timer checkpoint: {error}"),
+            })?;
+            let actual = apexes_strategy::checkpoint::verify_checkpoint(
+                &bytes,
+                &previous.identity,
+                previous.cursor,
+            )
+            .map_err(|error| ApexesError::InvalidBacktestConfig {
+                reason: format!("opening timer checkpoint: {error}"),
+            })?;
+            if &actual != previous || started_at < previous.cursor.observed_at {
+                return Err(ApexesError::InvalidBacktestConfig {
+                    reason: "fresh timer opening checkpoint or clock mismatch".into(),
+                });
+            }
+        }
         if timer_output.is_some() {
             timer_capture = Some(crate::timer_observations::TimerCapture::new(
                 started_at,
@@ -694,10 +791,10 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
         return Err(ApexesError::InvalidBacktestConfig {reason:"periodic candidates require a fresh output, explicit stop capture and compatible clock".into()});
     }
     let mut periodic_invalid = false;
-    let mut observation_capture = if let Some(output) = observations.as_ref() {
+    let mut observation_capture = if observations.is_some() || managed_timer_stop {
         let previous = checkpoint_predecessor
             .as_ref()
-            .filter(|_| output.is_none())
+            .filter(|_| observations.as_ref().is_none_or(|output| output.is_none()))
             .ok_or_else(|| ApexesError::InvalidBacktestConfig {
                 reason: "observation capture requires an explicit checkpoint and empty output"
                     .into(),
@@ -1908,6 +2005,12 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     }
 
     drop(supplemental_fill_stream);
+    if let Some(TimerOutput::Managed { explicit_stop, .. }) = &timer_output {
+        explicit_timer_stop = explicit_stop.load(std::sync::atomic::Ordering::Acquire);
+        if !explicit_timer_stop || periodic_invalid {
+            return Err(ApexesError::InvalidBacktestConfig { reason:"managed timer capture requires acknowledged explicit stop and completed callbacks".into() });
+        }
+    }
     if let (Some(previous), Some(cursor)) = (checkpoint_predecessor, checkpoint_cursor) {
         supplemental_fills.quiesce_for_checkpoint().await?;
         if checkpoint_invalid || cursor.ordinal <= previous.cursor.ordinal {
@@ -1966,7 +2069,67 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
             }
             capture.closing_risk_captured_at = Some(chrono::Utc::now());
         }
-        if let Some(capture) = &captured {
+        if managed_timer_stop {
+            use crate::timer_observations::{TimerReplayError, capture_error};
+            let capture = timer_capture
+                .take()
+                .ok_or_else(|| capture_error(TimerReplayError::Schedule))?;
+            let schedule = timer_schedule
+                .as_ref()
+                .ok_or_else(|| capture_error(TimerReplayError::Schedule))?;
+            let supplemental = supplemental_capture
+                .take()
+                .ok_or_else(|| capture_error(TimerReplayError::Schedule))?;
+            let scope = config
+                .instruments
+                .iter()
+                .map(|i| (i.venue, i.symbol.clone()))
+                .collect::<Vec<_>>();
+            let timers = supplemental
+                .finish(
+                    capture.finish_pending(schedule).map_err(capture_error)?,
+                    &scope,
+                )
+                .map_err(capture_error)?;
+            let market = captured
+                .take()
+                .ok_or_else(|| capture_error(TimerReplayError::Schedule))?;
+            market
+                .encode_durable()
+                .map_err(|error| ApexesError::InvalidBacktestConfig {
+                    reason: format!("managed market capture: {error}"),
+                })?;
+            let closing = apexes_strategy::checkpoint::verify_checkpoint(
+                &envelope,
+                &previous.identity,
+                cursor,
+            )
+            .map_err(|error| ApexesError::InvalidBacktestConfig {
+                reason: format!("managed timer closing checkpoint: {error}"),
+            })?;
+            let execution = executor
+                .inspect_periodic_candidate_prefix(
+                    &previous,
+                    cursor,
+                    correlation.last_intent(),
+                    &envelope,
+                )
+                .await
+                .ok_or_else(|| ApexesError::InvalidBacktestConfig {
+                    reason: "managed timer execution prefix unavailable".into(),
+                })?;
+            let Some(TimerOutput::Managed { output, .. }) = timer_output.take() else {
+                return Err(capture_error(TimerReplayError::Schedule));
+            };
+            *output = Some(ManagedTimerStopCapture {
+                predecessor: previous,
+                closing,
+                envelope,
+                market,
+                timers,
+                execution,
+            });
+        } else if let Some(capture) = &captured {
             let bytes =
                 capture
                     .encode_durable()
@@ -2037,6 +2200,11 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     capture_error(crate::timer_observations::TimerReplayError::Schedule)
                 })?;
                 *output = Some(capture.finish_pending(schedule).map_err(capture_error)?);
+            }
+            TimerOutput::Managed { .. } => {
+                return Err(capture_error(
+                    crate::timer_observations::TimerReplayError::Schedule,
+                ));
             }
             TimerOutput::Supplemental(output) => {
                 let schedule = timer_schedule.as_ref().ok_or_else(|| {
