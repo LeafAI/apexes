@@ -407,11 +407,24 @@ fn trend_guard_protects_recovered_position_on_first_trade_before_warmup() {
 }
 
 // F00.02: capture the same JSON tracing records the engine can persist.
-struct TraceWriter(Arc<Mutex<Vec<u8>>>);
+// Install one stable dispatcher for this integration-test process. Scoped
+// dispatchers can change global callsite interest as parallel replays run.
+// Only the thread explicitly capturing a replay retains the formatted bytes.
+type TraceBuffer = Arc<Mutex<Vec<u8>>>;
+
+thread_local! {
+    static TRACE_OUTPUT: std::cell::RefCell<Option<TraceBuffer>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+struct TraceWriter(Option<TraceBuffer>);
 
 impl Write for TraceWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        if let Some(output) = &self.0 {
+            output.lock().unwrap().extend_from_slice(bytes);
+        }
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -419,25 +432,44 @@ impl Write for TraceWriter {
     }
 }
 
+struct TraceCapture;
+
+impl TraceCapture {
+    fn start(output: TraceBuffer) -> Self {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(|| TraceWriter(TRACE_OUTPUT.with(|slot| slot.borrow().clone())))
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
+        TRACE_OUTPUT.with(|slot| {
+            assert!(slot.borrow().is_none(), "nested trace capture");
+            *slot.borrow_mut() = Some(output);
+        });
+        Self
+    }
+}
+
+impl Drop for TraceCapture {
+    fn drop(&mut self) {
+        TRACE_OUTPUT.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
 fn trace_replay(
     prices: &[Decimal],
     registry: &Registry,
 ) -> (BacktestReport, Vec<serde_json::Value>) {
-    // Scoped tracing dispatchers share global callsite interest caches.
-    // Serialize the two capture sessions so one cannot drop its dispatcher
-    // while the other is capturing a decision/refusal.
-    static TRACE_CAPTURE: Mutex<()> = Mutex::new(());
-    let _capture = TRACE_CAPTURE.lock().unwrap();
     let output = Arc::new(Mutex::new(Vec::new()));
-    let writer = Arc::clone(&output);
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || TraceWriter(Arc::clone(&writer)))
-        .finish();
-    let report = tracing::subscriber::with_default(subscriber, || {
-        replay_with_registry(prices, dec!(10), registry)
-    });
+    let capture = TraceCapture::start(Arc::clone(&output));
+    // replay_with_registry drives the trading future on this thread.
+    let report = replay_with_registry(prices, dec!(10), registry);
+    drop(capture);
     let buffer = output.lock().unwrap();
     let records = std::str::from_utf8(&buffer)
         .unwrap()
@@ -510,7 +542,15 @@ fn decision_trace_correlates_risk_refusal_without_a_submission() {
         .iter()
         .filter(|r| r["stage"] == "risk_rejected")
         .collect();
-    assert!(!refused.is_empty());
+    assert!(
+        !refused.is_empty(),
+        "missing risk refusal: {} captured records; non-decision records: {:?}",
+        records.len(),
+        records
+            .iter()
+            .filter(|r| r["stage"] != "decision")
+            .collect::<Vec<_>>()
+    );
     for rejection in refused {
         assert_eq!(rejection["reason"], "order_quantity_exceeded");
         assert!(records.iter().any(|r| r["stage"] == "intent"
