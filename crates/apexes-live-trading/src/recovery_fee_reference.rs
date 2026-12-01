@@ -389,6 +389,28 @@ impl FeeReferenceReceipt {
         })
     }
 
+    /// Compare external fee classification with independent opening
+    /// allocation and complete account cash flows before comparing rates.
+    pub fn compare_execution_with_ownership(
+        &self,
+        selected: &FeeReferenceSelection<'_>,
+        captured: &apexes_backtest::ledger_evidence::LedgerEvidence,
+        instruments: &[apexes_core::Instrument],
+        fills: &[apexes_core::Fill],
+        ownership: &crate::FeeOwnershipSelection<'_>,
+    ) -> Result<(), E> {
+        let rates = self.execution_rates(selected, instruments, fills)?;
+        ownership.compare_account(selected.boundary, selected.owner_sha256, instruments, fills)?;
+        rates.compare_with_ownership(
+            selected.boundary,
+            selected.owner_sha256,
+            captured,
+            instruments,
+            fills,
+            (ownership.allocation, ownership.opening, ownership.closing),
+        )
+    }
+
     /// Read-only comparison against exact retained fill decisions, without
     /// accepting externally classified fees in this restricted method.
     pub fn compare_execution(

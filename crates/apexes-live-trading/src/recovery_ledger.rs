@@ -344,13 +344,25 @@ pub(crate) fn validate_ledger_continuity(
     {
         return Err(E::Interval);
     }
+    compare_account_cash_flows(initial, closing, instruments, fills)
+}
+
+/// Pure cash-flow comparison shared by historical diagnostic callers.
+/// Identity, time and journal selection are checked by the caller.
+pub(crate) fn compare_account_cash_flows(
+    initial: &WalletEvidence,
+    closing: &WalletEvidence,
+    instruments: &[Instrument],
+    fills: &[Fill],
+) -> Result<(), LedgerContinuityError> {
+    use LedgerContinuityError as E;
     let valid = |b: &SpotWalletBalance| b.free >= Decimal::ZERO && b.locked.is_zero();
     if initial.balances.len() > 1024
         || initial.balances.len() != closing.balances.len()
         || initial
             .balances
             .iter()
-            .any(|(asset, b)| !valid(b) || !closing.balances.contains_key(asset))
+            .any(|(asset, b)| !valid(b) || closing.balances.get(asset).is_none_or(|b| !valid(b)))
     {
         return Err(E::Balance);
     }
