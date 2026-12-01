@@ -25,7 +25,7 @@ fn refused(error: impl std::fmt::Display) -> ApexesError {
 /// This deliberately admits only the retained basic flat ledger, with
 /// actual empty fee attribution and no registered or separate risk state.
 /// Market conversion prices may advance without an execution.
-fn basic_ledger(
+pub(crate) fn basic_ledger(
     market: &CapturedObservations,
 ) -> Result<&apexes_backtest::ledger_evidence::LedgerEvidence, ApexesError> {
     let ledger = market

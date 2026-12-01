@@ -98,7 +98,7 @@ pub struct SpotCollectionReceipt {
 }
 
 impl SpotCollectionReceipt {
-    fn issue(
+    pub(crate) fn issue(
         selection: &CoherentRecoverySelection,
         instruments: &[Instrument],
         collected: CollectedSpotEvidence,
