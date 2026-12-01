@@ -253,8 +253,11 @@ impl SearchReceipt {
         if receipt.trials.len() != combinations.len() {
             return Err(ResearchError::Integrity);
         }
-        // The original fixed config is a transitive input.
+        // The original fixed config is a transitive input. Recheck the
+        // retained training boundary even during inspection without execution.
         get_kind(store, plan.base.configuration(), ArtifactKind::Configuration)?;
+        let dataset = get_kind(store, plan.base.dataset(), ArtifactKind::Dataset)?;
+        plan.window.decode(dataset.content()).map_err(invalid)?;
         for (trial, parameters) in receipt.trials.iter().zip(combinations) {
             let result = store.inspect_result(&trial.result_id)?;
             let experiment = result.experiment();
@@ -265,7 +268,19 @@ impl SearchReceipt {
                 parameters: &parameters,
             })?;
             let outcome: TrialOutcome = serde_json::from_slice(result.output())?;
-            if trial.parameters != parameters
+            // A receipt is content-addressed, not inherently authoritative.
+            // Derive its metrics/eligibility from the retained report again.
+            let recomputed = match &outcome {
+                TrialOutcome::Evaluated { report, .. }
+                | TrialOutcome::Refused { report: Some(report), .. } => {
+                    plan.evaluate(Ok(serde_json::from_value(report.clone())?))?
+                }
+                TrialOutcome::Refused { report: None, .. } => {
+                    plan.evaluate(Err(String::new()))?
+                }
+            };
+            if outcome != recomputed
+                || trial.parameters != parameters
                 || config.name() != "constrained-trial-config"
                 || config.content() != expected
                 || experiment.strategy() != plan.base.strategy()
