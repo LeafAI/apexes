@@ -4000,6 +4000,8 @@ struct RuntimeTimerProbe {
     stop: Option<oneshot::Sender<()>>,
     drop_stop: bool,
     execution_free: bool,
+    reschedule_seconds: i64,
+    refuse_continued_intent: bool,
     trace: Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
 
@@ -4013,6 +4015,8 @@ impl RuntimeTimerProbe {
             stop,
             drop_stop: false,
             execution_free: false,
+            reschedule_seconds: 60,
+            refuse_continued_intent: false,
             trace: Default::default(),
         }
     }
@@ -4049,7 +4053,7 @@ impl RuntimeTimerProbe {
 impl Strategy for RuntimeTimerProbe {
     fn on_market_event(&mut self, _: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
         self.observe("market", 1);
-        if self.execution_free {
+        if self.execution_free && !self.refuse_continued_intent {
             vec![]
         } else {
             vec![callback_probe_intent(false)]
@@ -4091,7 +4095,7 @@ impl Strategy for RuntimeTimerProbe {
     ) -> Result<(), apexes_strategy::timer::TimerError> {
         self.observe("timer", 10000);
         self.fired = true;
-        r.schedule(observation.observed_at + chrono::TimeDelta::seconds(60))?;
+        r.schedule(observation.observed_at + chrono::TimeDelta::seconds(self.reschedule_seconds))?;
         self.maybe_stop();
         Ok(())
     }
@@ -4627,6 +4631,330 @@ async fn managed_timer_empty_execution_and_historical_continuation() {
         .verify_coherent_boundary(proposal.proposed())
         .await
         .unwrap();
+    drop(store);
+    fixture.cleanup().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn committed_timer_continued_runtime_retention_and_history() {
+    use apexes_backtest::{
+        clock::LiveObservationPolicy,
+        continued_timer_capture::{ContinuedTimerCapture, ContinuedTimerOpening},
+        timer_history::{TimerHistoryReceipt, TimerHistorySegment},
+        unified_loop::UnifiedLoopConfig,
+    };
+    use apexes_live_trading::{
+        continued_timer_diagnostic::{
+            capture_committed_timer_diagnostic, inspect_committed_timer_history,
+        },
+        managed_timer_stop::run_live_trading_with_fresh_timer_checkpoint_on_stop,
+        timer_attachment_retention::RetainedTimerAttachment,
+    };
+    let fixture = Fixture::new().await;
+    let selection = fixture.seed().await;
+    let registry = registry_with(
+        Arc::new(MockExecutionGateway::new()),
+        Arc::new(MockMarketDataProvider {
+            events: sample_events(),
+            keep_open: true,
+        }),
+    );
+    registry
+        .register::<LiveObservationPolicy, ()>((), LiveObservationPolicy::ConsumerUtc)
+        .unwrap();
+    let (manager, config, health) = fixture.manager(&registry).await;
+    let directory =
+        std::env::temp_dir().join(format!("apexes-continued-runtime-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let proposal_path = directory.join("proposal");
+    let (stop, receiver) = oneshot::channel();
+    let probe = |stop| {
+        let mut s = RuntimeTimerProbe::no_orders(stop);
+        s.reschedule_seconds = 1;
+        s
+    };
+    let (report, output) = tokio::time::timeout(
+        Duration::from_secs(15),
+        run_live_trading_with_fresh_timer_checkpoint_on_stop(
+            config,
+            &registry,
+            probe(Some(stop)),
+            selection.clone(),
+            probe(None),
+            manager,
+            futures::stream::empty(),
+            receiver,
+            |s, _, _| {
+                s.replay_market();
+                Ok(())
+            },
+            &proposal_path,
+            |_, _| Ok(()),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(report.trades.is_empty());
+    let retained =
+        RetainedTimerAttachment::read_verified(&proposal_path, &output.proposal_sha256).unwrap();
+    let make_config = || UnifiedLoopConfig {
+        instruments: vec![btc_usdt_instrument()],
+        initial_balances: output
+            .capture
+            .market
+            .ledger
+            .as_ref()
+            .unwrap()
+            .balances
+            .iter()
+            .cloned()
+            .collect(),
+        initial_positions: HashMap::new(),
+        funding_rate_bps: None,
+        risk_free_return: rust_decimal::Decimal::ZERO,
+        risk_checker: None,
+        margin_tiers: HashMap::new(),
+        market_condition_config: None,
+        control: None,
+        initial_prices: HashMap::new(),
+        symbol_rules: HashMap::new(),
+    };
+    let mut store = fixture.store().await;
+    let mut captures = Vec::new();
+    // First resume from the actual committed state. Then run another
+    // detached continuation from the independently replayed first segment.
+    let candidate = probe(None);
+    let trace = candidate.trace.clone();
+    let (stop, receiver) = oneshot::channel();
+    let driver = tokio::spawn(async move {
+        loop {
+            if trace.lock().unwrap().len() >= 4 {
+                stop.send(()).unwrap();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+    let fresh_trade = || {
+        let MarketEvent::Trade(mut trade) = sample_events().remove(1) else {
+            unreachable!()
+        };
+        trade.timestamp = Utc::now();
+        MarketEvent::Trade(trade)
+    };
+    let events = futures::stream::iter([fresh_trade()]).chain(futures::stream::pending());
+    let first = tokio::time::timeout(
+        Duration::from_secs(8),
+        capture_committed_timer_diagnostic(
+            &mut store,
+            &fixture.url,
+            &retained,
+            candidate,
+            |s, _, _| {
+                s.replay_market();
+                Ok(())
+            },
+            make_config(),
+            events,
+            receiver,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    driver.await.unwrap();
+    let previous = &output.capture.timers;
+    let opening = ContinuedTimerOpening {
+        checkpoint: &output.capture.closing,
+        expected: &previous.receipt,
+        previous,
+        scope: &output.capture.market.scope,
+    };
+    assert_eq!(
+        first
+            .timers
+            .pending
+            .capture
+            .turns
+            .iter()
+            .flat_map(|t| &t.due)
+            .count(),
+        1
+    );
+    assert_eq!(
+        first
+            .timers
+            .pending
+            .capture
+            .turns
+            .iter()
+            .flat_map(|t| &t.due)
+            .next()
+            .unwrap()
+            .id,
+        previous.pending.pending.pending[0].id
+    );
+    assert_eq!(
+        first.closing.cursor.ordinal,
+        output.capture.closing.cursor.ordinal + 1
+    );
+    assert_eq!(
+        first.timers.pending.pending.last_id,
+        previous.pending.pending.last_id + 1
+    );
+    let first_path = directory.join("continued");
+    let first_digest = first.retain_new(&first_path, &opening).unwrap();
+    assert!(first.retain_new(&first_path, &opening).is_err());
+    let bytes = std::fs::read(&first_path).unwrap();
+    assert!(ContinuedTimerCapture::decode_verified(&bytes, &"0".repeat(64), &opening).is_err());
+    let first = ContinuedTimerCapture::decode_verified(&bytes, &first_digest, &opening).unwrap();
+    captures.push(first);
+    let first = &captures[0];
+
+    let mut candidate = probe(None);
+    apexes_backtest::supplemental_timer_evidence::qualify_supplemental_timer_replay(
+        &previous.receipt,
+        &previous.pending,
+        opening.scope,
+        &previous.rows,
+        &mut candidate,
+        |s, _, _| {
+            s.replay_market();
+            Ok(())
+        },
+    )
+    .unwrap();
+    apexes_backtest::timer_continuation::qualify_continued_timer_replay(
+        &first.link,
+        previous,
+        &first.timers,
+        opening.scope,
+        &mut candidate,
+        |s, _, _| {
+            s.replay_market();
+            Ok(())
+        },
+    )
+    .unwrap();
+    let trace = candidate.trace.clone();
+    let (stop, receiver) = oneshot::channel();
+    let driver = tokio::spawn(async move {
+        loop {
+            if trace.lock().unwrap().len() >= 6 {
+                stop.send(()).unwrap();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+    let second = tokio::time::timeout(
+        Duration::from_secs(8),
+        apexes_backtest::continued_timer_capture::capture_continued_timer_diagnostic(
+            make_config(),
+            futures::stream::iter([fresh_trade()]).chain(futures::stream::pending()),
+            candidate,
+            ContinuedTimerOpening {
+                checkpoint: &first.closing,
+                expected: &first.timers.receipt,
+                previous: &first.timers,
+                scope: opening.scope,
+            },
+            receiver,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    driver.await.unwrap();
+    let segments = [
+        TimerHistorySegment {
+            link: &first.link,
+            evidence: &first.timers,
+            closing: &first.closing,
+        },
+        TimerHistorySegment {
+            link: &second.link,
+            evidence: &second.timers,
+            closing: &second.closing,
+        },
+    ];
+    let history =
+        TimerHistoryReceipt::build(opening.checkpoint, previous, opening.scope, &segments).unwrap();
+    let replay = probe(None);
+    let trace = replay.trace.clone();
+    inspect_committed_timer_history(
+        &mut store,
+        &fixture.url,
+        &retained,
+        &history,
+        &segments,
+        replay,
+        |s, _, _| {
+            s.replay_market();
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(trace.lock().unwrap().len(), 6);
+    let bad_segments = [TimerHistorySegment {
+        link: &second.link,
+        evidence: &second.timers,
+        closing: &second.closing,
+    }];
+    let replay = probe(None);
+    let trace = replay.trace.clone();
+    assert!(
+        inspect_committed_timer_history(
+            &mut store,
+            &fixture.url,
+            &retained,
+            &history,
+            &bad_segments,
+            replay,
+            |s, _, _| {
+                s.replay_market();
+                Ok(())
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert!(trace.lock().unwrap().is_empty());
+
+    // No order-capable runtime is supplied, even when the strategy emits
+    // an intent; the shared loop must abort rather than record a rejection.
+    let mut candidate = probe(None);
+    candidate.refuse_continued_intent = true;
+    let (_stop, receiver) = oneshot::channel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        capture_committed_timer_diagnostic(
+            &mut store,
+            &fixture.url,
+            &retained,
+            candidate,
+            |s, _, _| {
+                s.replay_market();
+                Ok(())
+            },
+            make_config(),
+            futures::stream::iter([fresh_trade()]).chain(futures::stream::pending()),
+            receiver,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert_eq!(fixture.claim_count().await, 1);
+    store
+        .verify_coherent_boundary(retained.proposed())
+        .await
+        .unwrap();
+    assert!(!health.is_engaged());
     drop(store);
     fixture.cleanup().await;
     std::fs::remove_dir_all(directory).unwrap();
