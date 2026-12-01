@@ -213,11 +213,27 @@ async fn qualify_consumer(
     )
     .await
     .unwrap();
+    #[cfg(unix)]
+    let inbox_root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let mut inbox = apexes_message_bus::inbox::ConsumerInbox::create(
+        inbox_root.path(),
+        scope.clone(),
+        "worker".into(),
+    )
+    .unwrap();
     let first = consumer.next().await.unwrap().unwrap();
     assert_eq!(first.event(), &event);
     assert_eq!(first.sequence(), 1);
     assert_eq!(first.stream_sequence(), 1);
     assert_eq!(first.deliveries(), 1);
+    #[cfg(unix)]
+    {
+        use apexes_message_bus::inbox::CommitOutcome;
+        assert_eq!(inbox.commit(&first).unwrap(), CommitOutcome::Appended);
+        assert_eq!(inbox.event(1).unwrap(), Some(event.clone()));
+        drop(inbox);
+    }
     drop(first);
     assert_eq!(broker_consumer.info().await.unwrap().num_ack_pending, 1);
     drop(consumer);
@@ -233,6 +249,19 @@ async fn qualify_consumer(
     assert_eq!(retry.event(), &event);
     assert_eq!(retry.stream_sequence(), 1);
     assert!(retry.deliveries() >= 2);
+    #[cfg(unix)]
+    {
+        use apexes_message_bus::inbox::{CommitOutcome, ConsumerInbox};
+        let mut inbox =
+            ConsumerInbox::open(inbox_root.path(), scope.clone(), "worker".into()).unwrap();
+        assert_eq!(
+            inbox.commit_and_ack(retry).await.unwrap(),
+            CommitOutcome::AlreadyCommitted
+        );
+        assert_eq!(inbox.high_water().unwrap(), 1);
+        assert_eq!(inbox.event(1).unwrap(), Some(event.clone()));
+    }
+    #[cfg(not(unix))]
     retry.ack().await.unwrap();
     let info = broker_consumer.info().await.unwrap();
     assert_eq!(info.num_ack_pending, 0);

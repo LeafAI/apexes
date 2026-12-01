@@ -148,6 +148,10 @@ impl JetStreamConsumer {
             &message.message.payload,
         )?;
         Ok(Some(Delivery {
+            #[cfg(unix)]
+            scope: &self.scope,
+            #[cfg(unix)]
+            durable: &self.durable,
             event,
             sequence,
             stream_sequence,
@@ -173,6 +177,10 @@ fn single_header(headers: &HeaderMap, name: async_nats::HeaderName) -> Result<&s
 /// event. A separate process could still bind the same durable; the API does
 /// not provide a distributed ownership lock or extend the server's ack wait.
 pub struct Delivery<'a> {
+    #[cfg(unix)]
+    scope: &'a DurableScope,
+    #[cfg(unix)]
+    durable: &'a str,
     event: MarketEvent,
     sequence: u64,
     stream_sequence: u64,
@@ -183,6 +191,16 @@ pub struct Delivery<'a> {
 }
 
 impl Delivery<'_> {
+    #[cfg(unix)]
+    pub(crate) fn identity(&self) -> (&DurableScope, &str) {
+        (self.scope, self.durable)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn payload(&self) -> &[u8] {
+        &self.message.message.payload
+    }
+
     pub fn event(&self) -> &MarketEvent {
         &self.event
     }
