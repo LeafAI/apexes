@@ -10,6 +10,7 @@ pub struct ReportApp {
     symbol: String,
     page: usize,
     secondary_trades: bool,
+    sample: usize,
 }
 
 impl ReportApp {
@@ -27,6 +28,7 @@ impl ReportApp {
             symbol: String::new(),
             page: 0,
             secondary_trades: false,
+            sample: 0,
         })
     }
 
@@ -88,6 +90,18 @@ impl ReportApp {
                     ));
                 }
             });
+        ui.add(egui::Slider::new(&mut self.sample, 0..=self.primary.equity().len() - 1).text("Exact sample index"));
+        ui.label(format!("Sample UTC: {}", self.primary.equity()[self.sample].0));
+        for (name, report) in std::iter::once(("Primary", &self.primary))
+            .chain(self.comparison.as_ref().map(|r| ("Comparison", r)))
+        {
+            ui.label(format!(
+                "{name}: equity {} (reported unit), change {}%, drawdown {}%",
+                report.equity()[self.sample].1,
+                report.returns()[self.sample],
+                report.drawdown()[self.sample]
+            ));
+        }
         ui.separator();
         ui.heading("Executed fills");
         if self.comparison.is_some()
