@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded opt-in live Ethereum V2 retry/restart qualification (read-only).
+"""Bounded opt-in live Ethereum V2/V3 retry/restart qualification (read-only).
 
 Forward actual JSON-RPC replies, injecting exactly one late HTTP 503. Never
 log credentials or upstream bodies. The Rust assertions and proxy request
@@ -18,6 +18,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "crates/apexes-market-data-chain/tests/fixtures/uniswap-v2-finalized-swap.json"
+PROTOCOLS = {"v2": FIXTURE, "v3": FIXTURE.with_name("uniswap-v3-finalized-swap.json")}
 MAX_BODY = 2 * 1024 * 1024
 MAX_REQUESTS = 40
 ALLOWED = {"eth_chainId", "eth_getBlockByNumber", "eth_getLogs", "eth_call"}
@@ -98,11 +99,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             pass
 
 
-def run(endpoint):
+def run(endpoint, protocol="v2"):
     parsed = urllib.parse.urlsplit(endpoint)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.fragment:
         raise ValueError("invalid explicit RPC endpoint")
-    fixture = json.loads(FIXTURE.read_text())
+    fixture = json.loads(PROTOCOLS[protocol].read_text())
     command = ["cargo", "test", "--locked", "-p", "apexes-market-data-chain", "--test", "public_dex_reconnect"]
     subprocess.run(command + ["--no-run"], cwd=ROOT, check=True, timeout=900)
     with Proxy(endpoint, fixture) as proxy:
@@ -112,8 +113,8 @@ def run(endpoint):
             env = os.environ.copy()
             env.pop("APEXES_DEX_RPC_URL", None)
             env["APEXES_DEX_QUALIFICATION_PROXY"] = f"http://127.0.0.1:{proxy.server_port}"
-            subprocess.run(command + ["--", "--ignored", "--nocapture", "--test-threads=1"], cwd=ROOT, env=env, check=True, timeout=210)
-            print(json.dumps({"qualified": True, **proxy.verify()}, sort_keys=True))
+            subprocess.run(command + ["--", f"public_{protocol}_reconnect_and_restart", "--exact", "--ignored", "--nocapture", "--test-threads=1"], cwd=ROOT, env=env, check=True, timeout=210)
+            print(json.dumps({"qualified": True, "protocol": protocol, **proxy.verify()}, sort_keys=True))
         finally:
             proxy.shutdown()
             worker.join()
@@ -121,11 +122,12 @@ def run(endpoint):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument("--protocol", choices=tuple(PROTOCOLS), default="v2")
+    args = parser.parse_args()
     endpoint = os.environ.get("APEXES_DEX_RPC_URL")
     if not endpoint:
         parser.error("APEXES_DEX_RPC_URL is required")
     try:
-        run(endpoint)
+        run(endpoint, args.protocol)
     except (ValueError, OSError, subprocess.SubprocessError):
         raise SystemExit("qualification failed; no live Rust qualification recorded") from None

@@ -11,6 +11,8 @@ on:
       - 'scripts/test_qualify_dex_rpc_reconnect.py'
       - 'crates/apexes-market-data-chain/tests/public_dex_reconnect.rs'
       - 'crates/apexes-market-data-chain/tests/fixtures/uniswap-v2-finalized-swap.json'
+      - 'crates/apexes-market-data-chain/tests/fixtures/uniswap-v3-finalized-swap.json'
+      - 'crates/apexes-market-data-chain/tests/fixtures/finalized-range-public.json'
 
 permissions:
   contents: read
@@ -20,7 +22,7 @@ jobs:
     # No execution of fork code in this live qualification job.
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       APEXES_DEX_RPC_URL: https://ethereum-rpc.publicnode.com
       CARGO_INCREMENTAL: '0'
@@ -45,7 +47,8 @@ jobs:
             printf 'utc_started=%s\n' "$(date -u +%FT%TZ)"
             printf 'endpoint=%s\n' "$APEXES_DEX_RPC_URL"
             rustc --version
-            python3 scripts/qualify_dex_rpc_reconnect.py
+            python3 scripts/qualify_dex_rpc_reconnect.py --protocol v2
+            python3 scripts/qualify_dex_rpc_reconnect.py --protocol v3
             printf 'utc_completed=%s\n' "$(date -u +%FT%TZ)"
           } 2>&1 | tee qualification-evidence/live-dex-rpc.log
       - name: Retain qualification evidence
