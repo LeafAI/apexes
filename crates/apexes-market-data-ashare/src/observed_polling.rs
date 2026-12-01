@@ -1,10 +1,12 @@
 //! Feature 1.2.1: opt-in single-instrument observation polling.
 //! A quote snapshot without bid/ask or trade size is not a MarketEvent.
 use crate::{
-    EastmoneyMarketDataProvider, EastmoneyObservedQuote, eastmoney_provider::validate_scope,
+    EastmoneyMarketDataProvider, EastmoneyObservedQuote,
+    eastmoney_provider::{QuoteRequestError, validate_scope},
 };
 use apexes_core::Venue;
 use chrono::{DateTime, TimeDelta, Utc};
+use futures::stream::{self, BoxStream, StreamExt};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -58,6 +60,12 @@ impl EastmoneyQuotePoller {
     /// Throttle failures as well as successes. A failed observation
     /// does not update the last accepted quote.
     pub async fn poll(&mut self) -> Result<QuotePollOutcome, String> {
+        self.poll_typed()
+            .await
+            .map_err(QuoteRequestError::into_message)
+    }
+
+    async fn poll_typed(&mut self) -> Result<QuotePollOutcome, QuoteRequestError> {
         let now = Instant::now();
         if now < self.next_attempt {
             return Ok(QuotePollOutcome::NotDue(self.next_attempt - now));
@@ -65,10 +73,56 @@ impl EastmoneyQuotePoller {
         self.next_attempt = now + self.interval;
         let result = self
             .provider
-            .fetch_observed_quote(&self.code, self.venue)
+            .fetch_observed_quote_typed(&self.code, self.venue)
             .await;
         self.next_attempt = Instant::now() + self.interval;
         self.accept_at(result?, Utc::now())
+            .map_err(QuoteRequestError::Fatal)
+    }
+
+    /// Finite, pull-driven stream of source-observed snapshots. No spawned task,
+    /// queue or invented market events. Every logical fetch attempt consumes the budget;
+    /// identical observations are suppressed. Transient request failures retry
+    /// at the existing monotonic interval, but invalid data and exhausted retries
+    /// end the stream with an explicit error. Dropping it cancels further polls.
+    pub fn into_observation_stream(
+        self,
+        max_attempts: u16,
+        max_consecutive_retries: u8,
+    ) -> Result<BoxStream<'static, Result<EastmoneyObservedQuote, String>>, String> {
+        if !(1..=1024).contains(&max_attempts) || max_consecutive_retries > 8 {
+            return Err("invalid quote observation stream budget".into());
+        }
+        Ok(stream::unfold(
+            (self, max_attempts, 0u8),
+            move |(mut poller, mut remaining, mut retries)| async move {
+                while remaining > 0 {
+                    match poller.poll_typed().await {
+                        Ok(QuotePollOutcome::NotDue(delay)) => tokio::time::sleep(delay).await,
+                        Ok(QuotePollOutcome::Updated(quote)) => {
+                            return Some((Ok(quote), (poller, remaining - 1, 0)));
+                        }
+                        Ok(QuotePollOutcome::Unchanged) => {
+                            remaining -= 1;
+                            retries = 0;
+                        }
+                        Err(QuoteRequestError::Transient(message))
+                            if remaining > 1 && retries < max_consecutive_retries =>
+                        {
+                            remaining -= 1;
+                            retries += 1;
+                            tracing::warn!(attempt = retries, reason = %message, "retrying Eastmoney observation");
+                        }
+                        Err(error) => {
+                            return Some((Err(error.into_message()), (poller, 0, 0)));
+                        }
+                    }
+                }
+                None
+            },
+        )
+        .fuse()
+        .boxed())
     }
 
     fn accept_at(

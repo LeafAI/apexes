@@ -116,6 +116,19 @@ pub fn parse_observed_quote(
     })
 }
 
+pub(crate) enum QuoteRequestError {
+    Transient(String),
+    Fatal(String),
+}
+
+impl QuoteRequestError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Transient(message) | Self::Fatal(message) => message,
+        }
+    }
+}
+
 pub struct EastmoneyMarketDataProvider {
     config: EastmoneyConfig,
     http_client: reqwest::Client,
@@ -147,7 +160,17 @@ impl EastmoneyMarketDataProvider {
         code: &str,
         venue: Venue,
     ) -> Result<EastmoneyObservedQuote, String> {
-        validate_scope(code, venue)?;
+        self.fetch_observed_quote_typed(code, venue)
+            .await
+            .map_err(QuoteRequestError::into_message)
+    }
+
+    pub(crate) async fn fetch_observed_quote_typed(
+        &self,
+        code: &str,
+        venue: Venue,
+    ) -> Result<EastmoneyObservedQuote, QuoteRequestError> {
+        validate_scope(code, venue).map_err(QuoteRequestError::Fatal)?;
         let secid = Self::secid_for(code, venue);
         let url = format!("{}/api/qt/stock/get", self.config.base_url);
         let mut response = self
@@ -165,24 +188,39 @@ impl EastmoneyMarketDataProvider {
             .timeout(Duration::from_secs(10))
             .send()
             .await
-            .map_err(|_| "observed quote request failed")?;
+            .map_err(|error| {
+                if error.is_timeout() || error.is_connect() || error.is_request() {
+                    QuoteRequestError::Transient("observed quote request failed".into())
+                } else {
+                    QuoteRequestError::Fatal("observed quote request failed".into())
+                }
+            })?;
         if !response.status().is_success() {
-            return Err(format!("observed quote HTTP {}", response.status()));
+            let status = response.status();
+            let message = format!("observed quote HTTP {status}");
+            return Err(if matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504) {
+                QuoteRequestError::Transient(message)
+            } else {
+                QuoteRequestError::Fatal(message)
+            });
         }
         const MAX_BODY_BYTES: usize = 64 * 1024;
         let mut body = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| "observed quote body failed")?
+            .map_err(|_| QuoteRequestError::Transient("observed quote body failed".into()))?
         {
             if chunk.len() > MAX_BODY_BYTES - body.len() {
-                return Err("observed quote response exceeds byte limit".into());
+                return Err(QuoteRequestError::Fatal(
+                    "observed quote response exceeds byte limit".into(),
+                ));
             }
             body.extend_from_slice(&chunk);
         }
-        let text = std::str::from_utf8(&body).map_err(|_| "invalid observed quote encoding")?;
-        parse_observed_quote(code, venue, text)
+        let text = std::str::from_utf8(&body)
+            .map_err(|_| QuoteRequestError::Fatal("invalid observed quote encoding".into()))?;
+        parse_observed_quote(code, venue, text).map_err(QuoteRequestError::Fatal)
     }
 
     fn scale_field(raw: i64) -> Decimal {
