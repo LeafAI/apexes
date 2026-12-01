@@ -1,0 +1,37 @@
+name: Eastmoney candidate-field evidence
+
+# External availability is not an ordinary PR merge gate.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  candidate-fields:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test deterministic probe
+        run: python3 -m unittest discover -s scripts -p test_probe_eastmoney_quotes.py -v
+      - name: Sample SSE and SZSE candidate fields
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p qualification-evidence
+          {
+            printf 'commit=%s\n' "$(git rev-parse HEAD)"
+            printf 'utc_started=%s\n' "$(date -u +%FT%TZ)"
+            timeout 180s python3 scripts/probe_eastmoney_quotes.py --samples 3
+          } 2>&1 | tee qualification-evidence/eastmoney-candidates.log
+      - name: Retain successful or failed probe evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eastmoney-candidate-fields-${{ github.run_id }}-${{ github.run_attempt }}
+          path: qualification-evidence/eastmoney-candidates.log
+          if-no-files-found: warn
+          retention-days: 30
