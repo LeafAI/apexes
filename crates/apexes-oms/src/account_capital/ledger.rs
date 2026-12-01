@@ -5,6 +5,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::attribution::{AttributionState, StrategyAllocations, StrategyAttribution, total};
+
 pub type Amounts = BTreeMap<String, Decimal>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +95,8 @@ pub struct AccountCapitalState {
     frozen: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     risk: Option<ExposureState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attribution: Option<AttributionState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,7 +117,7 @@ fn positive_amounts(values: &Amounts) -> bool {
             .all(|(asset, amount)| valid_label(asset) && *amount > Decimal::ZERO)
 }
 
-fn add(values: &mut Amounts, asset: &str, delta: Decimal) -> Option<()> {
+pub(super) fn add(values: &mut Amounts, asset: &str, delta: Decimal) -> Option<()> {
     let next = values
         .get(asset)
         .copied()
@@ -141,6 +145,7 @@ impl AccountCapitalState {
             fills: BTreeMap::new(),
             frozen: false,
             risk: None,
+            attribution: None,
         })
     }
 
@@ -152,6 +157,78 @@ impl AccountCapitalState {
             remaining_receipts: BTreeMap::new(),
         });
         Ok(state)
+    }
+
+    /// Fixed ownership partitions and common positive reference marks.
+    /// All opening balances must be assigned exactly once.
+    pub fn new_orchestrated(
+        balances: Amounts,
+        limits: PortfolioLimits,
+        allocations: StrategyAllocations,
+        marks: Amounts,
+    ) -> Result<Self, String> {
+        let mut state = Self::new_with_limits(balances, limits)?;
+        if allocations.is_empty()
+            || allocations.len() > 64
+            || allocations
+                .iter()
+                .any(|(name, amounts)| !valid_label(name) || !positive_amounts(amounts))
+            || total(&allocations).as_ref() != Some(&state.balances)
+            || !positive_amounts(&marks)
+            || marks.keys().ne(state.limits().unwrap().assets.keys())
+        {
+            return Err("invalid strategy allocations or reference marks".into());
+        }
+        state.attribution = Some(AttributionState {
+            opening: allocations.clone(),
+            balances: allocations,
+            marks,
+        });
+        state.validate_attribution()?;
+        Ok(state)
+    }
+
+    pub(super) fn attribution_genesis(&self) -> Option<(&StrategyAllocations, &Amounts)> {
+        self.attribution.as_ref().map(|a| (&a.opening, &a.marks))
+    }
+
+    pub fn strategy_attribution(&self, strategy: &str) -> Result<StrategyAttribution, String> {
+        let attribution = self
+            .attribution
+            .as_ref()
+            .ok_or("account has no strategy partition")?;
+        let orders: BTreeMap<_, _> = self
+            .reservations
+            .iter()
+            .filter(|(_, r)| r.strategy == strategy)
+            .map(|(id, r)| (*id, r.clone()))
+            .collect();
+        let fills = self
+            .fills
+            .iter()
+            .filter(|(_, (order, _))| orders.contains_key(order))
+            .map(|(id, fill)| (id.clone(), fill.clone()))
+            .collect();
+        attribution.report(strategy, orders, fills, self.frozen)
+    }
+
+    fn validate_attribution(&self) -> Result<(), String> {
+        let Some(a) = &self.attribution else {
+            return Ok(());
+        };
+        if a.opening.keys().ne(a.balances.keys())
+            || total(&a.balances).as_ref() != Some(&self.balances)
+            || self
+                .reservations
+                .values()
+                .any(|r| !a.balances.contains_key(&r.strategy))
+        {
+            return Err("strategy balances do not reconcile to account".into());
+        }
+        for strategy in a.balances.keys() {
+            self.strategy_attribution(strategy)?;
+        }
+        Ok(())
     }
 
     pub fn limits(&self) -> Option<&PortfolioLimits> {
@@ -228,7 +305,9 @@ impl AccountCapitalState {
         }
         let mut next = self.clone();
         let mut outcome = next.transition(command);
-        if outcome == CapitalOutcome::Applied && next.exposure().is_err() {
+        if outcome == CapitalOutcome::Applied
+            && (next.exposure().is_err() || next.validate_attribution().is_err())
+        {
             outcome = if matches!(command, CapitalCommand::ReserveExposed { .. }) {
                 CapitalOutcome::Refused
             } else {
@@ -265,6 +344,16 @@ impl AccountCapitalState {
                     })
                 {
                     return CapitalOutcome::Refused;
+                }
+                if self.attribution.is_some() {
+                    let Ok(report) = self.strategy_attribution(strategy) else {
+                        return CapitalOutcome::Refused;
+                    };
+                    if budget.iter().any(|(asset, amount)| {
+                        report.available.get(asset).copied().unwrap_or_default() < *amount
+                    }) {
+                        return CapitalOutcome::Refused;
+                    }
                 }
                 self.reservations.insert(
                     *order,
@@ -389,14 +478,27 @@ impl AccountCapitalState {
                         return CapitalOutcome::Frozen;
                     }
                 }
+                let mut strategy_balances = match &mut self.attribution {
+                    Some(a) => match a.balances.get_mut(strategy) {
+                        Some(balances) => Some(balances),
+                        None => return CapitalOutcome::Frozen,
+                    },
+                    None => None,
+                };
                 for (asset, amount) in debits {
-                    if add(&mut reservation.remaining, &asset, -amount).is_none()
+                    if strategy_balances
+                        .as_mut()
+                        .is_some_and(|balances| add(balances, &asset, -amount).is_none())
+                        || add(&mut reservation.remaining, &asset, -amount).is_none()
                         || add(&mut self.balances, &asset, -amount).is_none()
                     {
                         return CapitalOutcome::Frozen;
                     }
                 }
-                if add(&mut self.balances, &reservation.receive_asset, credit).is_none() {
+                if strategy_balances.as_mut().is_some_and(|balances| {
+                    add(balances, &reservation.receive_asset, credit).is_none()
+                }) || add(&mut self.balances, &reservation.receive_asset, credit).is_none()
+                {
                     return CapitalOutcome::Frozen;
                 }
                 reservation.fills.insert(execution.fill_id.clone());

@@ -1,10 +1,14 @@
 //! F06.01 opt-in shared account capital ledger for cooperating OMS clients.
 //! Not wired into existing single-strategy managed submission.
 
+mod attribution;
 mod ledger;
+mod orchestration;
 mod persistence;
 
+pub use attribution::{StrategyAllocations, StrategyAttribution};
 pub use ledger::{
     AccountCapitalState, Amounts, CapitalCommand, CapitalOutcome, ExecutionDebit, Reservation,
 };
+pub use orchestration::{StrategyCapitalClient, StrategyReservation};
 pub use persistence::AccountCapitalStore;
