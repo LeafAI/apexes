@@ -203,6 +203,36 @@ impl ContinuedTimerCapture {
     }
 }
 
+/// Validate the execution-disabled configuration before replaying any
+/// strategy callbacks. Does not establish the original ledger or state.
+pub fn validate_continued_timer_config(
+    config: &UnifiedLoopConfig,
+    scope: &[(Venue, String)],
+) -> Result<(), ApexesError> {
+    if config.control.is_some()
+        || config.risk_checker.is_some()
+        || config.market_condition_config.is_some()
+        || !config.initial_positions.is_empty()
+        || config.funding_rate_bps.is_some()
+        || !config.margin_tiers.is_empty()
+        || config.instruments.len() != scope.len()
+        || config
+            .instruments
+            .iter()
+            .map(|i| (&i.venue, &i.symbol))
+            .collect::<HashSet<_>>()
+            .len()
+            != scope.len()
+        || config.instruments.iter().any(|i| {
+            i.asset_class != apexes_core::AssetClass::Spot
+                || !scope.contains(&(i.venue, i.symbol.clone()))
+        })
+    {
+        return Err(refused("unsupported diagnostic policy or scope"));
+    }
+    Ok(())
+}
+
 /// Caller must independently qualify the opening state and exact pending
 /// receipt. The runtime cannot access an exchange or real OMS/EMS; any
 /// generated execution intent aborts. Market input must be newer than the
@@ -214,26 +244,9 @@ pub async fn capture_continued_timer_diagnostic(
     opening: ContinuedTimerOpening<'_>,
     stop_signal: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<ContinuedTimerCapture, ApexesError> {
-    if config.control.is_some()
-        || config.risk_checker.is_some()
-        || config.market_condition_config.is_some()
-        || !config.initial_positions.is_empty()
-        || config.funding_rate_bps.is_some()
-        || !config.margin_tiers.is_empty()
-        || config.instruments.len() != opening.scope.len()
-        || config
-            .instruments
-            .iter()
-            .map(|i| (&i.venue, &i.symbol))
-            .collect::<HashSet<_>>()
-            .len()
-            != opening.scope.len()
-        || config.instruments.iter().any(|i| {
-            i.asset_class != apexes_core::AssetClass::Spot
-                || !opening.scope.contains(&(i.venue, i.symbol.clone()))
-        })
-    {
-        return Err(refused("unsupported diagnostic policy or scope"));
+    validate_continued_timer_config(&config, opening.scope)?;
+    if !opening.previous.rows.is_empty() {
+        return Err(refused("execution-bearing opening is unsupported"));
     }
     opening
         .previous
