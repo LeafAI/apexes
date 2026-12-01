@@ -652,8 +652,16 @@ fn trend_guard_v2_comparison_uses_same_events_and_costs_as_v1() {
 #[test]
 fn trend_guard_v2_refuses_expensive_or_noncausal_entries() {
     let events = v2_comparison_fixture();
-    let expensive = replay_events(events.clone(), dec!(100), &comparison_registry(), &v2_path());
+    let expensive = replay_events(
+        events.clone(),
+        dec!(100),
+        &comparison_registry(),
+        &v2_path(),
+    );
     assert!(expensive.trades.is_empty(), "fees exceed target hurdle");
     let legacy = replay_events(events, dec!(10), &Registry::new(), &v2_path());
-    assert!(legacy.trades.is_empty(), "open-time bars cannot authorize V2");
+    assert!(
+        legacy.trades.is_empty(),
+        "open-time bars cannot authorize V2"
+    );
 }
