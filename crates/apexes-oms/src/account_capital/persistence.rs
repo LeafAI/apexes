@@ -1,3 +1,4 @@
+use apexes_risk::portfolio::PortfolioLimits;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -71,8 +72,28 @@ impl AccountCapitalStore {
     /// Bootstrap once from independently reconciled account-wide balances.
     /// Reopening with different initial funding is refused, never reset.
     pub async fn initialize(&self, account: &str, balances: Amounts) -> Result<(), OmsError> {
-        account_id(account)?;
         let initial = AccountCapitalState::new(balances).map_err(invalid)?;
+        self.initialize_state(account, initial).await
+    }
+
+    /// Bind immutable account-wide risk limits at genesis. Existing accounts
+    /// cannot silently opt out or replace their policy.
+    pub async fn initialize_with_limits(
+        &self,
+        account: &str,
+        balances: Amounts,
+        limits: PortfolioLimits,
+    ) -> Result<(), OmsError> {
+        let initial = AccountCapitalState::new_with_limits(balances, limits).map_err(invalid)?;
+        self.initialize_state(account, initial).await
+    }
+
+    async fn initialize_state(
+        &self,
+        account: &str,
+        initial: AccountCapitalState,
+    ) -> Result<(), OmsError> {
+        account_id(account)?;
         let genesis = encode(&initial)?;
         let mut tx = self.pool.begin().await?;
         sqlx::query(
@@ -174,7 +195,13 @@ impl AccountCapitalStore {
         .fetch_one(&mut *tx)
         .await?;
         let initial: AccountCapitalState = decode(&genesis)?;
-        let mut replay = AccountCapitalState::new(initial.balances().clone()).map_err(invalid)?;
+        let mut replay = match initial.limits() {
+            Some(limits) => {
+                AccountCapitalState::new_with_limits(initial.balances().clone(), limits.clone())
+            }
+            None => AccountCapitalState::new(initial.balances().clone()),
+        }
+        .map_err(invalid)?;
         if initial != replay {
             return Err(invalid("invalid capital genesis"));
         }

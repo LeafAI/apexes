@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use apexes_risk::portfolio::{PortfolioExposure, PortfolioLimits};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -39,6 +40,22 @@ pub enum CapitalCommand {
         receive_asset: String,
         budget: Amounts,
     },
+    /// Required for an account initialized with portfolio limits.
+    ReserveExposed {
+        order: Uuid,
+        strategy: String,
+        spend_asset: String,
+        receive_asset: String,
+        budget: Amounts,
+        max_received: Decimal,
+    },
+    /// Independently reconciled, complete account evidence at a quiescent
+    /// boundary (all executions since genesis, all possibly working orders).
+    Reconcile {
+        balances: Amounts,
+        working_orders: BTreeSet<Uuid>,
+        fill_ids: BTreeSet<String>,
+    },
     Fill {
         order: Uuid,
         strategy: String,
@@ -74,6 +91,15 @@ pub struct AccountCapitalState {
     reservations: BTreeMap<Uuid, Reservation>,
     fills: BTreeMap<String, (Uuid, ExecutionDebit)>,
     frozen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    risk: Option<ExposureState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExposureState {
+    limits: PortfolioLimits,
+    remaining_receipts: BTreeMap<Uuid, Decimal>,
 }
 
 fn valid_label(value: &str) -> bool {
@@ -114,7 +140,52 @@ impl AccountCapitalState {
             reservations: BTreeMap::new(),
             fills: BTreeMap::new(),
             frozen: false,
+            risk: None,
         })
+    }
+
+    pub fn new_with_limits(balances: Amounts, limits: PortfolioLimits) -> Result<Self, String> {
+        let mut state = Self::new(balances)?;
+        limits.check(&state.balances, &Amounts::new())?;
+        state.risk = Some(ExposureState {
+            limits,
+            remaining_receipts: BTreeMap::new(),
+        });
+        Ok(state)
+    }
+
+    pub fn limits(&self) -> Option<&PortfolioLimits> {
+        self.risk.as_ref().map(|risk| &risk.limits)
+    }
+
+    pub fn exposure(&self) -> Result<Option<PortfolioExposure>, String> {
+        let Some(risk) = &self.risk else {
+            return Ok(None);
+        };
+        let mut pending = Amounts::new();
+        for (order, reservation) in &self.reservations {
+            if reservation.terminal {
+                if risk.remaining_receipts.contains_key(order) {
+                    return Err("terminal order retains pending exposure".into());
+                }
+                continue;
+            }
+            let amount = risk
+                .remaining_receipts
+                .get(order)
+                .ok_or("working order lacks pending exposure")?;
+            if *amount < Decimal::ZERO
+                || add(&mut pending, &reservation.receive_asset, *amount).is_none()
+            {
+                return Err("invalid pending exposure".into());
+            }
+        }
+        if risk.remaining_receipts.len()
+            != self.reservations.values().filter(|r| !r.terminal).count()
+        {
+            return Err("orphaned pending exposure".into());
+        }
+        risk.limits.check(&self.balances, &pending).map(Some)
     }
 
     pub fn balances(&self) -> &Amounts {
@@ -152,8 +223,18 @@ impl AccountCapitalState {
         if self.frozen {
             return CapitalOutcome::Frozen;
         }
+        if self.risk.is_some() && matches!(command, CapitalCommand::Reserve { .. }) {
+            return CapitalOutcome::Refused;
+        }
         let mut next = self.clone();
-        let outcome = next.transition(command);
+        let mut outcome = next.transition(command);
+        if outcome == CapitalOutcome::Applied && next.exposure().is_err() {
+            outcome = if matches!(command, CapitalCommand::ReserveExposed { .. }) {
+                CapitalOutcome::Refused
+            } else {
+                CapitalOutcome::Frozen
+            };
+        }
         match outcome {
             CapitalOutcome::Applied => *self = next,
             CapitalOutcome::Frozen => self.frozen = true,
@@ -198,6 +279,59 @@ impl AccountCapitalState {
                     },
                 );
             }
+            CapitalCommand::ReserveExposed {
+                order,
+                strategy,
+                spend_asset,
+                receive_asset,
+                budget,
+                max_received,
+            } => {
+                let Some(risk) = &self.risk else {
+                    return CapitalOutcome::Refused;
+                };
+                if *max_received <= Decimal::ZERO
+                    || !risk.limits.assets.contains_key(receive_asset)
+                {
+                    return CapitalOutcome::Refused;
+                }
+                let outcome = self.transition(&CapitalCommand::Reserve {
+                    order: *order,
+                    strategy: strategy.clone(),
+                    spend_asset: spend_asset.clone(),
+                    receive_asset: receive_asset.clone(),
+                    budget: budget.clone(),
+                });
+                if outcome != CapitalOutcome::Applied {
+                    return outcome;
+                }
+                self.risk
+                    .as_mut()
+                    .expect("risk mode is unchanged by reservation")
+                    .remaining_receipts
+                    .insert(*order, *max_received);
+            }
+            CapitalCommand::Reconcile {
+                balances,
+                working_orders,
+                fill_ids,
+            } => {
+                if self.risk.is_none() {
+                    return CapitalOutcome::Refused;
+                }
+                if balances != &self.balances
+                    || working_orders
+                        != &self
+                            .reservations
+                            .iter()
+                            .filter(|(_, r)| !r.terminal)
+                            .map(|(id, _)| *id)
+                            .collect()
+                    || fill_ids != &self.fills.keys().cloned().collect()
+                {
+                    return CapitalOutcome::Frozen;
+                }
+            }
             CapitalCommand::Fill {
                 order,
                 strategy,
@@ -227,6 +361,18 @@ impl AccountCapitalState {
                     || !positive_amounts(&execution.fees)
                 {
                     return CapitalOutcome::Frozen;
+                }
+                if let Some(risk) = &mut self.risk {
+                    let Some(remaining) = risk.remaining_receipts.get_mut(order) else {
+                        return CapitalOutcome::Frozen;
+                    };
+                    let Some(next) = remaining.checked_sub(execution.received) else {
+                        return CapitalOutcome::Frozen;
+                    };
+                    if next < Decimal::ZERO {
+                        return CapitalOutcome::Frozen;
+                    }
+                    *remaining = next;
                 }
                 let mut debits =
                     Amounts::from([(reservation.spend_asset.clone(), execution.spent)]);
@@ -280,6 +426,9 @@ impl AccountCapitalState {
                 }
                 r.terminal = true;
                 r.remaining.clear();
+                if let Some(risk) = &mut self.risk {
+                    risk.remaining_receipts.remove(order);
+                }
             }
         }
         CapitalOutcome::Applied
