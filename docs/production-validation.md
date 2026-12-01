@@ -1,0 +1,95 @@
+# F07.03 — Production validation and evidence handoff
+
+This is a fail-closed **dossier completeness checker**, not a deployment
+approval, exchange execution tool or substitute for operator review.
+Do not treat synthetic recovery, hosted headless rendering or ordinary CI
+as production qualification.
+
+## Evidence requirements
+
+Bind evidence to the exact full Git commit and SHA-256 of the intended
+release manifest (binary digests, runtime/configuration identity, target
+environment and dependencies). Keep sanitized evidence in a private
+operator-controlled directory; do not store API keys, credentials,
+private balances or raw production database dumps in Git or CI artifacts.
+
+The release dossier has schema version 1, fields `commit`,
+`release_sha256`, and `gates`. Each key in
+`scripts/production_release_gate.py:GATES` must appear exactly once.
+Each gate has `kind`, `status`, `reviewer`, `evidence` (relative path)
+and `sha256` (exact file digest). A distinct reviewed, nonempty evidence
+file is required per gate. Use blocked status for unqualified work, never
+invent passing evidence. The checker does not authenticate reviewers,
+verify evidence semantics or assert that a typed category is truthful.
+
+| Gate group | Evidence and review boundary |
+| --- | --- |
+| Workspace CI | Exact-head successful required checks and retained run ID |
+| Binance testnet startup/reconnect/restart/halt/flatten | Separately authorized isolated testnet run, actual session and exchange reconciliation, before/after observations |
+| Stop, Spot unwind, stale-feed flatten policies | Explicit approved policy and qualification against unchanged or newly approved behavior |
+| Physical GPU | Hardware, driver, backend, render tests and observed result; not lavapipe |
+| Live network | Approved endpoint and bounded fault/recovery observation; no mainnet trading implied |
+| PostgreSQL and ClickHouse recovery | Deployment-specific backup inventory, fresh isolated restore, verified application data and reconciliation, recovery time and data-loss bounds |
+| Release review and critical defects | Independent review, unresolved critical defect inventory and explicit disposition; no unresolved critical defects |
+
+Example for a single gate (illustrative; not passing evidence):
+
+```json
+{
+  "kind": "authorized_testnet",
+  "status": "blocked",
+  "reviewer": "operator-review-pending",
+  "evidence": "testnet-startup.txt",
+  "sha256": "<64 lowercase hexadecimal characters>"
+}
+```
+
+Run the offline check against an independently supplied expected release:
+
+```sh
+python3 scripts/production_release_gate.py private-evidence/dossier.json \
+  --commit "$EXPECTED_COMMIT" --release-sha256 "$EXPECTED_RELEASE_SHA256"
+```
+
+Exit 0 means structural completeness and file integrity only; 1 means
+a gate failed; 2 means malformed/unreadable dossier or wrong identity.
+Even a complete result always reports deployment_authorized=false.
+The directory must be trusted and immutable for the duration of checking.
+Retain the checker output with the independently reviewed evidence.
+
+## Synthetic PostgreSQL recovery
+
+The standard CI runs an unprivileged local-only drill using actual OMS
+order/fill DDL extracted from the checked-out Rust source. Two independent
+temporary PostgreSQL clusters communicate only via private Unix sockets.
+The source is seeded with a synthetic order and fill, dumped and stopped;
+the target restores transactionally, checks exact row values and confirms
+duplicate-trade and orphan-fill SQLSTATE refusals. Temporary clusters and
+dump are removed after the run. Only the sanitized result with backup and
+DDL hashes is uploaded by CI. The PostgreSQL version is recorded.
+
+```sh
+python3 -m unittest discover -s scripts -p test_production_release_gate.py -v
+python3 scripts/qualify_postgres_backup.py --pg-bindir "$(pg_config --bindir)"
+```
+
+Run as an ordinary non-root user with server and client binaries installed.
+No production connection, credentials or inherited database environment is
+used. This tests orders/fills, not complete live journal or checkpoint
+restore; the result explicitly reports deployment_recovery_qualified=false.
+
+## Operator decision boundaries
+
+Existing [runbook](RUNBOOK.md) behavior remains unchanged. No stop-policy
+change, automatic Spot holdings sale, automatic stale-feed flatten,
+mainnet orders or exchange drill is authorized by this PR. Before an
+actual drill, record approval, isolated testnet account and risk bounds,
+expected resting orders, stop/restart/reconciliation procedure and
+cleanup responsibility. Confirm actual order/fill and inventory state
+from the authorized exchange, not merely a local status frame. Retain
+sanitized evidence and report incomplete cleanup rather than resuming.
+
+Physical GPU, live-network and testnet execution, production-like complete
+PostgreSQL/ClickHouse recovery, explicit policy decisions and independent
+release review remain open. This increment does not change the
+authoritative F07.03 feature row.
