@@ -14,7 +14,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p apexes-engine -p apexes-market-data-gateway \
  && mkdir -p /out \
- && cp target/release/apexes-engine target/release/apexes-market-data-gateway /out/
+ && cp target/release/apexes-engine target/release/apexes-market-data-gateway \
+       target/release/apexes-jetstream-capture target/release/apexes-jetstream-inbox /out/
 
 FROM debian:bookworm-slim AS runtime-base
 # curl: container healthchecks. ca-certificates: TLS to exchanges.
@@ -27,7 +28,9 @@ USER apexes
 WORKDIR /home/apexes
 
 FROM runtime-base AS engine
-COPY --from=builder /out/apexes-engine /usr/local/bin/apexes-engine
+COPY --from=builder /out/apexes-engine /out/apexes-jetstream-inbox /usr/local/bin/
+# Exercise the optional entrypoint as the unprivileged runtime user.
+RUN /usr/local/bin/apexes-jetstream-inbox --help >/dev/null
 # Fixed, reachable control/metrics port (a live session REQUIRES
 # APEXES_CONTROL_TOKEN, so exposing it is safe by construction).
 ENV APEXES_ENGINE_BIND=0.0.0.0:9100 \
@@ -39,7 +42,8 @@ ENTRYPOINT ["/usr/local/bin/apexes-engine"]
 CMD ["--launch-config", "/etc/apexes/launch-config.json"]
 
 FROM runtime-base AS gateway
-COPY --from=builder /out/apexes-market-data-gateway /usr/local/bin/apexes-market-data-gateway
+COPY --from=builder /out/apexes-market-data-gateway /out/apexes-jetstream-capture /usr/local/bin/
+RUN /usr/local/bin/apexes-jetstream-capture --help >/dev/null
 ENV APEXES_LOG_FORMAT=json
 EXPOSE 9001
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \

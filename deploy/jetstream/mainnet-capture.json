@@ -1,0 +1,10 @@
+{
+  "network": "mainnet",
+  "symbol": "BTCUSDT",
+  "stream": "binance-mainnet-btc-01",
+  "producer": "binance-mainnet-btc-01",
+  "outbox_dir": "/var/lib/apexes/binance-mainnet-btc-01/outbox",
+  "max_events": 16,
+  "idle_seconds": 30,
+  "publish_timeout_seconds": 5
+}
