@@ -253,11 +253,24 @@ pub async fn capture_continued_timer_diagnostic(
         .verify(opening.expected, opening.scope)
         .map_err(refused)?;
     let through = opening.checkpoint.cursor.observed_at;
-    let market_events = futures::StreamExt::filter(market_events, move |event| {
-        futures::future::ready(crate::market_data_source::observation_timestamp(event) > through)
+    // Unlike the normal live subscription, this diagnostic requires the
+    // caller to supply an exact continuation stream. Silently filtering
+    // stale or foreign observations would conceal a broken boundary.
+    let invalid = std::sync::atomic::AtomicBool::new(false);
+    let invalid_input = &invalid;
+    let scope = opening.scope;
+    let market_events = futures::StreamExt::take_while(market_events, move |event| {
+        let valid = crate::market_data_source::observation_timestamp(event) > through
+            && scope
+                .iter()
+                .any(|(venue, symbol)| *venue == event.venue() && symbol == event.symbol());
+        if !valid {
+            invalid_input.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        futures::future::ready(valid)
     });
     let mut output = None;
-    Box::pin(crate::unified_loop::run_continued_timer_loop(
+    let result = Box::pin(crate::unified_loop::run_continued_timer_loop(
         config,
         market_events,
         BacktestClock::live_observations(LiveObservationPolicy::ConsumerUtc),
@@ -266,7 +279,11 @@ pub async fn capture_continued_timer_diagnostic(
         &opening,
         &mut output,
     ))
-    .await?;
+    .await;
+    if invalid.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(refused("stale or foreign continuation observation"));
+    }
+    result?;
     output.ok_or_else(|| refused("missing acknowledged explicit stop"))
 }
 
