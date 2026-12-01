@@ -294,6 +294,7 @@ version = "0.1.0"
 dependencies = [
  "apexes-core",
  "apexes-ems",
+ "apexes-market-data-chain",
  "apexes-research",
  "apexes-risk",
  "apexes-storage",
