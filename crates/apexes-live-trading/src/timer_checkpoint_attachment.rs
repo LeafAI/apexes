@@ -428,7 +428,7 @@ pub async fn inspect_verified_attachment<S: Strategy>(
     .map(|_| ())
 }
 
-async fn replay_verified_attachment<S: Strategy>(
+pub(crate) async fn replay_verified_attachment<S: Strategy>(
     store: &mut OrderStore,
     ems_postgres_url: &str,
     selected: &TimerAttachmentSelection<'_>,
