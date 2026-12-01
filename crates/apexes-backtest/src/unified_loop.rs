@@ -194,6 +194,7 @@ pub async fn run_unified_event_loop(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -231,6 +232,7 @@ pub async fn run_unified_event_loop_with_observation_capture(
         None,
         None,
         observations,
+        None,
         None,
         None,
     )
@@ -271,6 +273,7 @@ pub async fn run_unified_event_loop_with_periodic_capture(
         observations,
         periodic,
         None,
+        None,
     )
     .await
 }
@@ -310,6 +313,46 @@ pub async fn run_unified_event_loop_with_final_stop_diagnostic(
         observations,
         periodic,
         diagnostic,
+        None,
+    )
+    .await
+}
+
+/// Opt-in timing-only capture of actual completed timer/market turns.
+/// Requires a fresh output, a timer-enabled native strategy and the live
+/// consumer clock. Never publishes a checkpoint or execution receipt.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_unified_event_loop_with_timer_capture(
+    config: UnifiedLoopConfig,
+    market_events: impl Stream<Item = MarketEvent> + Unpin,
+    clock: BacktestClock,
+    executor: Arc<dyn OrderExecutor>,
+    liquidation_policy: Arc<dyn LiquidationPolicy>,
+    supplemental_fills: impl SupplementalFillSource,
+    ems: Arc<dyn Ems>,
+    strategy: impl Strategy,
+    stop_signal: Option<tokio::sync::oneshot::Receiver<()>>,
+    output: &mut Option<crate::timer_observations::CapturedTimerTurns>,
+) -> Result<BacktestReport, ApexesError> {
+    run_unified_event_loop_with_attribution(
+        config,
+        market_events,
+        clock,
+        executor,
+        liquidation_policy,
+        supplemental_fills,
+        ems,
+        strategy,
+        stop_signal,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(output),
     )
     .await
 }
@@ -333,6 +376,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     observations: Option<&mut Option<crate::observation_receipt::CapturedObservations>>,
     mut periodic: Option<&mut crate::periodic_capture::PeriodicCapture>,
     diagnostic: Option<&mut dyn crate::periodic_capture::FinalStopDiagnostic>,
+    timer_output: Option<&mut Option<crate::timer_observations::CapturedTimerTurns>>,
 ) -> Result<BacktestReport, ApexesError> {
     let instruments_by_symbol: HashMap<String, Instrument> = config
         .instruments
@@ -437,7 +481,17 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     // Market-only observation receipts cannot yet represent timer callbacks.
     // Do not silently publish incomplete evidence, or run timers under
     // unsupported replay/latency/control policies.
-    let mut timer_schedule = if let Some(capacity) = strategy.timer_capacity() {
+    let timer_capacity = strategy.timer_capacity();
+    if timer_output
+        .as_ref()
+        .is_some_and(|output| output.is_some() || timer_capacity.is_none())
+    {
+        return Err(ApexesError::InvalidBacktestConfig {
+            reason: "timer capture requires fresh output and opt-in strategy".into(),
+        });
+    }
+    let mut timer_capture = None;
+    let mut timer_schedule = if let Some(capacity) = timer_capacity {
         if checkpoint_predecessor.is_some()
             || observations.is_some()
             || periodic.is_some()
@@ -449,10 +503,22 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 reason: "strategy timers are not supported with checkpoint, capture, control or latency policies".into(),
             });
         }
+        let started_at = clock.live_timer_start()?;
+        if timer_output.is_some() {
+            timer_capture = Some(crate::timer_observations::TimerCapture::new(
+                started_at,
+                capacity,
+                config
+                    .instruments
+                    .iter()
+                    .map(|i| (i.venue, i.symbol.clone()))
+                    .collect(),
+            ));
+        }
         Some(crate::timer_dispatch::initialize(
             &mut strategy,
             capacity,
-            clock.live_timer_start()?,
+            started_at,
         )?)
     } else {
         None
@@ -569,7 +635,10 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     break;
                 }
                 if let (Some(schedule), Some(now)) = (timer_schedule.as_mut(), wake?) {
-                    crate::timer_dispatch::dispatch_due(&mut strategy, schedule, now)?;
+                    let due = crate::timer_dispatch::dispatch_due(&mut strategy, schedule, now)?;
+                    if let Some(capture) = &mut timer_capture {
+                        capture.record(now, due, None).map_err(crate::timer_observations::capture_error)?;
+                    }
                 }
             }
             event = market_events.next() => {
@@ -582,9 +651,9 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
 
                 let before = all_fills.len();
                 let timestamp=clock.logical_timestamp(&event, arrivals.is_some())?;
-                if let Some(schedule) = timer_schedule.as_mut() {
-                    crate::timer_dispatch::dispatch_due(&mut strategy, schedule, timestamp)?;
-                }
+                let due = if let Some(schedule) = timer_schedule.as_mut() {
+                    crate::timer_dispatch::dispatch_due(&mut strategy, schedule, timestamp)?
+                } else { Vec::new() };
                 if arrivals.as_mut().is_some_and(|q|!q.observe(timestamp)){continue;}
                 if !recorded_initial_equity {
                     let initial_equity = ledger.equity(&last_prices)?;
@@ -1437,6 +1506,10 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     }
                 }
 
+                if let Some(capture) = &mut timer_capture {
+                    capture.record(timestamp, due, Some(event.clone())).map_err(crate::timer_observations::capture_error)?;
+                }
+
                 if let Some(cursor) = &mut checkpoint_cursor {
                     // No ambiguous regressions or pre-availability bars.
                     // Equal logical times are legal for a later ordinal.
@@ -1572,6 +1645,9 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
             }
 
             Some(fills) = supplemental_fill_stream.next() => {
+                if timer_capture.is_some() {
+                    return Err(ApexesError::InvalidBacktestConfig { reason: "timer capture cannot represent supplemental callbacks".into() });
+                }
                 // Fills from a source independent of the primary market-event
                 // stream (live trading's exchange push updates and
                 // `reconcile()` poll). Backtest/paper's
@@ -1768,6 +1844,14 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
 
     if let Some(evidence) = lifecycle_evidence {
         *evidence = notifications.archive_evidence(&correlation);
+    }
+
+    if let (Some(output), Some(capture)) = (timer_output, timer_capture) {
+        *output = Some(
+            capture
+                .finish()
+                .map_err(crate::timer_observations::capture_error)?,
+        );
     }
 
     Ok(BacktestReport {
@@ -2908,6 +2992,7 @@ mod tests {
         events: impl Stream<Item = MarketEvent> + Unpin,
         strategy: impl Strategy,
         stop: Option<tokio::sync::oneshot::Receiver<()>>,
+        output: Option<&mut Option<crate::timer_observations::CapturedTimerTurns>>,
     ) -> Result<BacktestReport, ApexesError> {
         let engine = Arc::new(Mutex::new(MatchingEngine::new(
             zero_cost_model(None),
@@ -2922,7 +3007,7 @@ mod tests {
             HashMap::new(),
             None,
         ));
-        run_unified_event_loop(
+        run_unified_event_loop_with_attribution(
             unified_loop_config(dec!(10000), None, HashMap::new()),
             events,
             clock,
@@ -2933,6 +3018,14 @@ mod tests {
             strategy,
             stop,
             None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            output,
         )
         .await
     }
@@ -2950,9 +3043,16 @@ mod tests {
             trace: trace.clone(),
             stop: Some(tx),
         });
+        let mut capture = None;
         let report = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            run_timer_fixture(clock, futures::stream::pending(), strategy, Some(rx)),
+            run_timer_fixture(
+                clock,
+                futures::stream::pending(),
+                strategy,
+                Some(rx),
+                Some(&mut capture),
+            ),
         )
         .await
         .unwrap()
@@ -2966,6 +3066,26 @@ mod tests {
         );
         assert_eq!(start.elapsed(), std::time::Duration::from_secs(4));
         assert!(report.trades.is_empty() && report.equity_curve.is_empty());
+        let capture = capture.unwrap();
+        assert_eq!(capture.receipt.started_at, t0);
+        assert_eq!(capture.turns.len(), 2);
+        for (index, turn) in capture.turns.iter().enumerate() {
+            assert_eq!(turn.ordinal, index as u64 + 1);
+            assert_eq!(
+                turn.observed_at,
+                t0 + Duration::seconds(2 * (index as i64 + 1))
+            );
+            assert!(turn.market.is_none());
+            assert_eq!(turn.due.len(), 1);
+            assert_eq!(turn.due[0].scheduled_at, turn.observed_at);
+        }
+        capture
+            .receipt
+            .verify(
+                &[(apexes_core::Venue::Binance, "BTCUSDT".into())],
+                &capture.turns,
+            )
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -2986,7 +3106,7 @@ mod tests {
             tx.send(()).unwrap();
         };
         let (report, ()) = tokio::join!(
-            run_timer_fixture(clock, futures::stream::pending(), strategy, Some(rx)),
+            run_timer_fixture(clock, futures::stream::pending(), strategy, Some(rx), None),
             stop
         );
         assert!(report.unwrap().trades.is_empty());
@@ -3007,11 +3127,13 @@ mod tests {
             trace: trace.clone(),
             stop: None,
         };
+        let mut capture = None;
         let report = run_timer_fixture(
             clock,
             futures::stream::iter([trade_event(dec!(100), due)]),
             strategy,
             None,
+            Some(&mut capture),
         )
         .await
         .unwrap();
@@ -3020,6 +3142,31 @@ mod tests {
             vec![("timer", due), ("market", due)]
         );
         assert!(report.trades.is_empty());
+        let capture = capture.unwrap();
+        let scope = [(apexes_core::Venue::Binance, "BTCUSDT".into())];
+        capture.receipt.verify(&scope, &capture.turns).unwrap();
+        assert_eq!(capture.turns.iter().flat_map(|t| &t.due).count(), 1);
+        assert_eq!(
+            capture.turns.last().unwrap().market,
+            Some(trade_event(dec!(100), due))
+        );
+        let replay_trace = TimerTrace::default();
+        let mut replay = TimerStrategy {
+            trace: replay_trace.clone(),
+            stop: None,
+        };
+        crate::timer_observations::replay_timer_turns(
+            &capture.receipt,
+            &scope,
+            &capture.turns,
+            &mut replay,
+            |s, _, now| {
+                s.trace.lock().unwrap().push(("market", now));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*trace.lock().unwrap(), *replay_trace.lock().unwrap());
     }
 
     #[tokio::test]
@@ -3034,6 +3181,7 @@ mod tests {
             futures::stream::empty(),
             strategy,
             None,
+            None,
         )
         .await;
         assert!(matches!(
@@ -3041,6 +3189,28 @@ mod tests {
             Err(ApexesError::InvalidBacktestConfig { .. })
         ));
         assert!(trace.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn timer_capture_failure_leaves_output_empty() {
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let mut samples = [t0, t0 + Duration::seconds(1), t0 - Duration::seconds(1)].into_iter();
+        let clock = BacktestClock::with_observation_source(move || {
+            samples.next().unwrap_or(t0 - Duration::seconds(1))
+        });
+        let trace = TimerTrace::default();
+        let strategy = TimerStrategy { trace, stop: None };
+        let mut output = None;
+        let result = run_timer_fixture(
+            clock,
+            futures::stream::iter([trade_event(dec!(100), t0), trade_event(dec!(100), t0)]),
+            strategy,
+            None,
+            Some(&mut output),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(output.is_none());
     }
 
     #[tokio::test]

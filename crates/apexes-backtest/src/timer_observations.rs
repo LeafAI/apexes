@@ -165,6 +165,85 @@ impl TimerReceipt {
     }
 }
 
+/// Actual completed runtime turns. The receipt covers timing observations
+/// only, not fills, strategy state, pending timers or a recoverable checkpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapturedTimerTurns {
+    pub receipt: TimerReceipt,
+    pub turns: Vec<TimerTurn>,
+}
+
+pub(crate) struct TimerCapture {
+    started_at: DateTime<Utc>,
+    capacity: usize,
+    scope: Vec<(Venue, String)>,
+    turns: Vec<TimerTurn>,
+    bytes: usize,
+}
+
+impl TimerCapture {
+    pub(crate) fn new(
+        started_at: DateTime<Utc>,
+        capacity: usize,
+        scope: Vec<(Venue, String)>,
+    ) -> Self {
+        Self {
+            started_at,
+            capacity,
+            scope,
+            turns: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        observed_at: DateTime<Utc>,
+        due: Vec<TimerObservation>,
+        market: Option<MarketEvent>,
+    ) -> Result<(), TimerReplayError> {
+        if self.turns.len() >= MAX_TURNS || due.len() > self.capacity {
+            return Err(TimerReplayError::Capacity);
+        }
+        let turn = TimerTurn {
+            ordinal: self.turns.len() as u64 + 1,
+            observed_at,
+            due,
+            market,
+        };
+        // The completed turn is serialized once for the incremental bound.
+        let bytes = serde_json::to_vec(&turn)
+            .map_err(|_| TimerReplayError::Encoding)?
+            .len();
+        let total = self
+            .bytes
+            .checked_add(bytes)
+            .ok_or(TimerReplayError::Capacity)?;
+        if bytes > MAX_TURN_BYTES || total > MAX_BYTES {
+            return Err(TimerReplayError::Capacity);
+        }
+        self.bytes = total;
+        self.turns.push(turn);
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<CapturedTimerTurns, TimerReplayError> {
+        let receipt =
+            TimerReceipt::build(self.started_at, self.capacity, &self.scope, &self.turns)?;
+        Ok(CapturedTimerTurns {
+            receipt,
+            turns: self.turns,
+        })
+    }
+}
+
+pub(crate) fn capture_error(error: TimerReplayError) -> ApexesError {
+    ApexesError::InvalidBacktestConfig {
+        reason: format!("timer observation capture refused: {error}"),
+    }
+}
+
 /// Verify the complete transcript against an independently selected receipt
 /// before initializing a fresh isolated strategy. Replay uses recorded logical
 /// times, never the host clock. The caller supplies the market decision path

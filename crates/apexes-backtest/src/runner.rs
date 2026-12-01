@@ -402,6 +402,7 @@ pub async fn run_backtest(
         None,
         None,
         None,
+        None,
     )
     .await?;
     if fill_origins.len() != report.trades.len() {
