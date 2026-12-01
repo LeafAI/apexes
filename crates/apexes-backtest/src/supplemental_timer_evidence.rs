@@ -430,15 +430,25 @@ pub fn qualify_supplemental_timer_replay<S: Strategy>(
     scope: &[(Venue, String)],
     rows: &[SupplementalCallbackRow],
     strategy: &mut S,
-    mut market: impl FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> Result<(), ApexesError>,
+    market: impl FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> Result<(), ApexesError>,
 ) -> Result<(), TimerReplayError> {
     expected.verify(evidence, scope, rows)?;
     let receipt = &evidence.capture.receipt;
     if strategy.timer_capacity() != Some(receipt.capacity) {
         return Err(TimerReplayError::Schedule);
     }
-    let mut schedule =
+    let schedule =
         crate::timer_dispatch::initialize(strategy, receipt.capacity, receipt.started_at)?;
+    replay_with_schedule(evidence, rows, strategy, schedule, market)
+}
+
+pub(crate) fn replay_with_schedule<S: Strategy>(
+    evidence: &CapturedPendingTimers,
+    rows: &[SupplementalCallbackRow],
+    strategy: &mut S,
+    mut schedule: apexes_strategy::timer::TimerSchedule,
+    mut market: impl FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> Result<(), ApexesError>,
+) -> Result<(), TimerReplayError> {
     let mut callbacks = rows.iter().peekable();
     for anchor in 0..=evidence.capture.turns.len() {
         while callbacks.peek().is_some_and(|r| r.after_turn == anchor) {
