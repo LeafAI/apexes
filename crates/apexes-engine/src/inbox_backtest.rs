@@ -65,13 +65,7 @@ pub fn prepare(
         let SessionMode::Backtest { date_range, .. } = &config.mode else {
             return Err("inbox replay requires Backtest mode".into());
         };
-        let inbox = selection.open()?;
-        if inbox.high_water()? < u64::from(selection.prefix_count) {
-            return Err("selected inbox prefix is incomplete".into());
-        }
-        let events = (1..=u64::from(selection.prefix_count))
-            .map(|seq| inbox.event(seq)?.ok_or("missing inbox event".into()))
-            .collect::<Result<Vec<_>, String>>()?;
+        let events = selection.read_prefix()?;
         Ok(Some(trades(events, date_range)?))
     }
 }
@@ -345,6 +339,9 @@ mod tests {
             std::fs::write(&path, serde_json::to_vec(&serde_json::json!({"network":"testnet","symbol":"BTCUSDT","stream":selected.stream,"producer":selected.producer,"durable":selected.durable,"inbox_dir":inbox_dir,"prefix_count":5})).unwrap()).unwrap();
             let source = prepare(&config(), Some(&path)).unwrap().unwrap();
             assert_eq!(source.events().await.unwrap(), vec![first, tied, later]);
+            let mut paper_config = config();
+            paper_config.mode = SessionMode::Paper;
+            assert_eq!(crate::inbox_paper::prepare(&paper_config, Some(&path)).unwrap().unwrap(), expected.to_vec());
         }).await.expect("bounded gateway-to-engine qualification");
     }
 }
