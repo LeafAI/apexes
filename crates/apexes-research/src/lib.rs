@@ -10,7 +10,7 @@ mod experiment;
 mod store;
 
 pub use artifact::{Artifact, ArtifactKind};
-pub use experiment::{Experiment, ResolvedExperiment};
+pub use experiment::{Experiment, ExperimentReceipt, ResolvedExperiment};
 pub use store::ResearchStore;
 
 #[derive(Debug, thiserror::Error)]

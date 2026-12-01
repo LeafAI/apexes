@@ -89,11 +89,22 @@ pub struct ResolvedExperiment {
     pub seed: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+/// Immutable experiment manifest and retained result bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Receipt {
+pub struct ExperimentReceipt {
     experiment: Experiment,
     output: Vec<u8>,
+}
+
+impl ExperimentReceipt {
+    pub fn experiment(&self) -> &Experiment {
+        &self.experiment
+    }
+
+    pub fn output(&self) -> &[u8] {
+        &self.output
+    }
 }
 
 impl ResearchStore {
@@ -109,7 +120,7 @@ impl ResearchStore {
         if output.is_empty() {
             return Err(invalid("experiment output must not be empty"));
         }
-        let receipt = Receipt {
+        let receipt = ExperimentReceipt {
             experiment: experiment.clone(),
             output,
         };
@@ -129,17 +140,32 @@ impl ResearchStore {
     where
         F: FnOnce(&ResolvedExperiment) -> Result<Vec<u8>, String>,
     {
-        let artifact = self.get_kind(result_id, ArtifactKind::Result)?;
-        let receipt: Receipt = serde_json::from_slice(artifact.content())?;
-        let resolved = self.resolve(&receipt.experiment)?;
-        if receipt.output.is_empty() {
-            return Err(invalid("experiment output must not be empty"));
-        }
+        let (_, receipt, resolved) = self.load_result(result_id)?;
         let actual = execute(&resolved).map_err(ResearchError::Execution)?;
         if actual != receipt.output {
             return Err(ResearchError::ReplayMismatch);
         }
         Ok(())
+    }
+
+    /// Inspect a receipt only after validating its exact result identity and
+    /// every typed input. Does not execute the experiment or assert reproducibility.
+    pub fn inspect_result(&self, result_id: &str) -> Result<ExperimentReceipt, ResearchError> {
+        let (_, receipt, _) = self.load_result(result_id)?;
+        Ok(receipt)
+    }
+
+    fn load_result(
+        &self,
+        result_id: &str,
+    ) -> Result<(Artifact, ExperimentReceipt, ResolvedExperiment), ResearchError> {
+        let artifact = self.get_kind(result_id, ArtifactKind::Result)?;
+        let receipt: ExperimentReceipt = serde_json::from_slice(artifact.content())?;
+        if receipt.output.is_empty() {
+            return Err(invalid("experiment output must not be empty"));
+        }
+        let resolved = self.resolve(&receipt.experiment)?;
+        Ok((artifact, receipt, resolved))
     }
 
     fn resolve(&self, experiment: &Experiment) -> Result<ResolvedExperiment, ResearchError> {

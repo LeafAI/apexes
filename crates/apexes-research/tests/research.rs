@@ -377,3 +377,20 @@ fn oversized_files_and_non_directory_roots_fail_without_reading_payload() {
     assert!(ResearchStore::new(&path).is_err());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn inspect_result_requires_complete_typed_inputs_without_execution() {
+    let (store, root) = store();
+    let experiment = inputs(&store);
+    let result = store.run(&experiment, |_| Ok(vec![0, 255])).unwrap();
+    let receipt = store.inspect_result(&result).unwrap();
+    assert_eq!(receipt.experiment(), &experiment);
+    assert_eq!(receipt.output(), &[0, 255]);
+    assert!(matches!(
+        store.inspect_result(experiment.strategy()),
+        Err(ResearchError::WrongKind { .. })
+    ));
+    std::fs::remove_file(root.join(format!("{}.json", experiment.dataset()))).unwrap();
+    assert!(store.inspect_result(&result).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
