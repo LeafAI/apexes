@@ -153,36 +153,13 @@ impl InboxTail {
 /// Token-based connection for the finite companion. Never use default
 /// addresses, plaintext remote credentials, or advertised server redirects.
 pub async fn connect() -> Result<async_nats::Client, String> {
-    let endpoint = std::env::var("APEXES_INBOX_NATS_URL")
-        .map_err(|_| "missing explicit inbox NATS endpoint")?;
-    let tls = endpoint.starts_with("tls://");
-    if (!tls
-        && !endpoint
-            .strip_prefix("nats://127.0.0.1:")
-            .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0)))
-        || endpoint.contains('@')
-        || endpoint.contains(',')
-        || endpoint.chars().any(char::is_whitespace)
-    {
-        return Err("NATS endpoint must be TLS or IPv4 loopback".into());
-    }
-    let token = std::env::var("APEXES_INBOX_NATS_TOKEN")
-        .map_err(|_| "missing explicit inbox NATS token")?;
-    if token.len() < 16 || !token.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err("invalid inbox NATS token".into());
-    }
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        async_nats::ConnectOptions::with_token(token)
-            .require_tls(tls)
-            .connection_timeout(Duration::from_secs(5))
-            .max_reconnects(1)
-            .ignore_discovered_servers()
-            .connect(endpoint),
-    )
+    apexes_message_bus::connection::ConnectionConfig::from_env(
+        "APEXES_INBOX_NATS_URL",
+        "APEXES_INBOX_NATS_TOKEN",
+        "APEXES_INBOX_NATS_CA",
+    )?
+    .connect()
     .await
-    .map_err(|_| "inbox NATS connection deadline elapsed".into())
-    .and_then(|r| r.map_err(|_| "inbox NATS connection failed".into()))
 }
 
 #[cfg(test)]

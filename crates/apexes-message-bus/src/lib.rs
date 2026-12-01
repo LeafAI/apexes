@@ -14,6 +14,7 @@
 //! rather than accidentally getting them through the existing trait.
 
 pub mod bus;
+pub mod connection;
 pub mod durable;
 #[cfg(unix)]
 pub mod inbox;
