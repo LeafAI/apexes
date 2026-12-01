@@ -120,7 +120,7 @@ impl SpotCollectionReceipt {
         Ok(receipt)
     }
 
-    fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
         let b = &self.body;
         let w = &b.window;
         let wallet = &b.wallet;

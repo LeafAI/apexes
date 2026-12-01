@@ -134,6 +134,7 @@ impl LineageAccountReceipt {
 
     pub(crate) fn validate(&self) -> Result<(), ApexesError> {
         let b = &self.body;
+        b.collection.encode().map_err(refused)?;
         if b.version != 1
             || !crate::strategy_recovery::digest_valid(&b.lineage_sha256)
             || !crate::strategy_recovery::digest_valid(&b.database_sha256)
@@ -165,6 +166,13 @@ pub async fn collect_lineage_account<S: Strategy>(
     strategy_ref: &serde_json::Value,
 ) -> Result<LineageAccountReceipt, ApexesError> {
     selected.verify()?;
+    if source
+        .owner_fingerprint(strategy_ref, selected.instruments)
+        .map_err(|_| refused("owner unavailable"))?
+        != selected.lineage.receipt().owner_sha256
+    {
+        return Err(refused("authenticated owner mismatch"));
+    }
     store
         .verify_connected_database(selected.database)
         .await
