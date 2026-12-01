@@ -559,5 +559,13 @@ fn research_receipt_replays_retained_strategy_dataset_and_costs() {
     let reopened = ResearchStore::new(root.join("artifacts")).unwrap();
     reopened.verify(&result, execute).unwrap();
     assert_eq!(reopened.run(&experiment, execute).unwrap(), result);
+    // A portable closure must be replayable without the original store.
+    let transferred = ResearchStore::new(root.join("transferred")).unwrap();
+    reopened.copy_result_to(&result, &transferred).unwrap();
+    std::fs::remove_dir_all(root.join("artifacts")).unwrap();
+    let receipt = transferred.inspect_result(&result).unwrap();
+    assert_eq!(receipt.experiment(), &experiment);
+    transferred.verify(&result, execute).unwrap();
+    assert_eq!(transferred.run(&experiment, execute).unwrap(), result);
     std::fs::remove_dir_all(root).unwrap();
 }

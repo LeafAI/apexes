@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent F05.01 research portability increment (issue #256): [verified receipt inspection and complete artifact closure transfer](research.md) adds read-only validated inspection and result-last publication to an independent local store. The existing retained V1 backtest fixture now verifies replay after removing the original store. Hosted Rust CI is required; this runner has no Rust toolchain. No strategy promotion, external-source qualification or execution-policy changes.
+
 Independent message-bus external qualification increment (issue #240): [synthetic three-host deployment and operator-driven recovery](superpowers/specs/2026-12-01-apexes-jetstream-multihost-design.md) adds run-scoped private TLS/account bundles, guarded broker launch/restart, authenticated empty-account admission and bounded actual Rust-worker recovery evidence. PR #366 hosted routed TLS recovery passed; generated broker configurations and isolated three-node preflight passed locally. External broker stop/restart and physical host independence remain unqualified pending an operator-provided environment.
 
 Independent gateway audit increment (issue #245): [opt-in access audit](superpowers/specs/2026-12-01-apexes-gateway-access-audit-design.md). Fixed route/actor, authorization and HTTP response status; preserve bearer policy and public health; no credentials or query details. Loopback regression tests added; hosted CI pending. Session lifecycle and production qualification remain open.

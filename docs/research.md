@@ -61,10 +61,33 @@ and seed. Return deterministic serialized economic results: canonicalize maps,
 exclude wall-clock durations, and normalize randomly generated correlation IDs
 without discarding prices, quantities, fees or timestamps. `get(result_id)` exposes
 the retained envelope and JSON receipt bytes for audit/export. Retain the result ID
-and the complete store directory together; copying only a result file omits inputs.
+and its complete artifact closure together; copying only a result file omits inputs.
 Keep the matching executor build and dependency environment available separately:
 the store records their identity, not their binaries or installation environment.
 No CLI, database migration or automatic engine integration is required.
+
+## Inspect and transfer a retained result
+
+`inspect_result(result_id)` verifies the result identity, receipt schema,
+nonempty output and all four typed input identities. It returns the immutable
+manifest and exact output bytes without running the executor. Inspection is
+integrity evidence, not proof of repeatable execution.
+
+```rust,ignore
+let receipt = store.inspect_result(&result_id)?;
+let destination = ResearchStore::new("./research-transfer")?;
+store.copy_result_to(&result_id, &destination)?;
+destination.verify(&result_id, execute_retained_inputs)?;
+```
+
+The transfer copies exactly the four referenced artifacts and the original result
+artifact, not the entire source store. All source artifacts are verified before
+any destination write; inputs are published first and the result last. Identical
+existing artifacts are reused, while corrupt or conflicting destination entries
+are refused without replacement. A failed transfer may leave reusable inputs;
+it is not a transaction or a rollback mechanism. Retrying after correcting the
+underlying storage problem is safe. Both stores require trusted local roots;
+this API does not transport executor binaries or authenticate the sender.
 
 ## Storage and safety
 
@@ -119,5 +142,6 @@ the existing Drift runtime and unified backtest loop. Its runtime label hashes t
 executing binary, fixture harness and dependency lock; remaining backtest constants are defined by
 that harness, not a generic BacktestConfig serializer. It compares the existing
 normalized economic report (random correlation IDs removed), including fees and
-equity. Synthetic results are reproducibility evidence, not profitability, verified
+equity. The fixture also copies the complete closure to an independent store,
+removes the original store and verifies replay using the unchanged executor. Synthetic results are reproducibility evidence, not profitability, verified
 historical-source coverage, production readiness or external-service qualification.
