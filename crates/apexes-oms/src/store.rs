@@ -79,6 +79,7 @@ impl SubmissionState {
 /// it exclusively; checkpoint readers take it shared before relation lookup.
 /// Unrelated external DDL is not covered by this protocol.
 pub const EMS_SCHEMA_LOCK_KEY: i32 = 2026113001;
+const INVENTORY_LEASE_KEY: i32 = 20261126;
 
 /// Non-secret connected database/schema evidence. This includes catalog
 /// identities, effective role and search path, and observed server address.
@@ -348,7 +349,8 @@ impl OrderStore {
         }
         let mut connection = self.pool.acquire().await?.detach();
         let locked: bool =
-            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext(current_schema()), 20261126)")
+            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext(current_schema()), $1)")
+                .bind(INVENTORY_LEASE_KEY)
                 .fetch_one(&mut connection)
                 .await?;
         if !locked {
@@ -430,6 +432,40 @@ impl OrderStore {
             return Err(OmsError::InvalidRow {
                 reason: "connected database identity mismatch".into(),
             });
+        }
+        Ok(())
+    }
+
+    /// Read-only recovery qualification of the actual dedicated connection,
+    /// selected database, persisted owner and granted advisory lock.
+    /// Never reacquires a lock, reconnects, or changes admission state.
+    pub async fn verify_recovery_inventory_lease(
+        &mut self,
+        expected: &ConnectedDatabaseIdentity,
+        owner_sha256: &str,
+    ) -> Result<(), OmsError> {
+        self.verify_connected_database(expected).await?;
+        let refused = || OmsError::InvalidRow {
+            reason: "selected recovery inventory lease unavailable".into(),
+        };
+        let owner = self.inventory_owner.as_deref().ok_or_else(refused)?;
+        if format!("{:x}", sha2::Sha256::digest(owner.as_bytes())) != owner_sha256 {
+            return Err(refused());
+        }
+        let connection = self.inventory_lease.as_mut().ok_or_else(refused)?;
+        let held: bool = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks
+                 WHERE locktype='advisory' AND pid=pg_catalog.pg_backend_pid()
+                 AND database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database())
+                 AND classid::bigint=(pg_catalog.hashtext(pg_catalog.current_schema())::bigint & 4294967295)
+                 AND objid::bigint=$1 AND objsubid=2 AND mode='ExclusiveLock' AND granted)
+                 AND EXISTS(SELECT 1 FROM spot_inventory_owner WHERE singleton AND owner=$2)",
+            ).bind(i64::from(INVENTORY_LEASE_KEY)).bind(owner).fetch_one(&mut *connection),
+        ).await.map_err(|_|refused())?.map_err(|_|refused())?;
+        if !held {
+            return Err(refused());
         }
         Ok(())
     }
@@ -989,6 +1025,74 @@ mod connected_identity_tests {
     use super::*;
     use std::sync::Arc;
     use uuid::Uuid;
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn recovery_lease_inspection_refuses_missing_advisory_lock() {
+        let url = "postgres://apexes:apexes@localhost:5432/apexes";
+        let admin = PgPool::connect(url).await.unwrap();
+        let schema = format!("oms_lease_fixture_{}", Uuid::new_v4().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let url = format!("{url}?options[search_path]={schema}");
+        let expected = OrderStore::inspect_connected_database(&url).await.unwrap();
+        let owner = "recovery-lease-fixture";
+        let digest = format!("{:x}", sha2::Sha256::digest(owner.as_bytes()));
+        let mut store = OrderStore::new(&url).await.unwrap();
+        assert!(
+            store
+                .verify_recovery_inventory_lease(&expected, &digest)
+                .await
+                .is_err()
+        );
+        store.bind_spot_inventory(owner).await.unwrap();
+        store
+            .verify_recovery_inventory_lease(&expected, &digest)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .verify_recovery_inventory_lease(&expected, &"0".repeat(64))
+                .await
+                .is_err()
+        );
+        // Test-only simulation: remove this isolated fixture's session lock
+        // while keeping the same connected identity and persisted owner.
+        let released: bool =
+            sqlx::query_scalar("SELECT pg_advisory_unlock(hashtext(current_schema()), $1)")
+                .bind(INVENTORY_LEASE_KEY)
+                .fetch_one(store.inventory_lease.as_mut().unwrap())
+                .await
+                .unwrap();
+        assert!(released);
+        store.verify_connected_database(&expected).await.unwrap();
+        assert!(
+            store
+                .verify_recovery_inventory_lease(&expected, &digest)
+                .await
+                .is_err()
+        );
+        let mut competitor = OrderStore::new(&url).await.unwrap();
+        competitor.bind_spot_inventory(owner).await.unwrap();
+        competitor
+            .verify_recovery_inventory_lease(&expected, &digest)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .verify_recovery_inventory_lease(&expected, &digest)
+                .await
+                .is_err()
+        );
+        drop(competitor);
+        drop(store);
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL"]

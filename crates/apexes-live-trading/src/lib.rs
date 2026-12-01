@@ -44,6 +44,7 @@ pub mod managed_timer_stop;
 pub mod recovery_ledger;
 pub mod recovery_lineage_account;
 pub mod recovery_lineage_account_retention;
+pub mod recovery_lineage_freshness;
 pub mod recovery_lineage_inspection;
 pub mod recovery_lineage_retention;
 pub mod recovery_observation;

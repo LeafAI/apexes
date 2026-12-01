@@ -60,10 +60,46 @@ pub async fn inspect_lineage_account<S: Strategy>(
     candidate: S,
     market: impl FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> Result<(), ApexesError>,
 ) -> Result<(), ApexesError> {
+    inspect_account_evidence(
+        store,
+        ems_postgres_url,
+        selected,
+        receipt,
+        independently_selected_sha256,
+    )
+    .await?;
+    inspect_recovery_lineage(
+        store,
+        ems_postgres_url,
+        selected.original,
+        selected.lineage,
+        candidate,
+        market,
+    )
+    .await?;
+    store
+        .verify_recovery_inventory_lease(
+            selected.database,
+            &selected.lineage.receipt().owner_sha256,
+        )
+        .await
+        .map_err(refused)
+}
+
+pub(crate) async fn inspect_account_evidence(
+    store: &mut OrderStore,
+    ems_postgres_url: &str,
+    selected: &LineageAccountSelection<'_>,
+    receipt: &LineageAccountReceipt,
+    independently_selected_sha256: &str,
+) -> Result<crate::CollectedSpotEvidence, ApexesError> {
     selected.verify()?;
     receipt.validate()?;
     store
-        .verify_connected_database(selected.database)
+        .verify_recovery_inventory_lease(
+            selected.database,
+            &selected.lineage.receipt().owner_sha256,
+        )
         .await
         .map_err(refused)?;
     if receipt.sha256() != independently_selected_sha256
@@ -102,17 +138,5 @@ pub async fn inspect_lineage_account<S: Strategy>(
             "account evidence outside lineage observation window",
         ));
     }
-    inspect_recovery_lineage(
-        store,
-        ems_postgres_url,
-        selected.original,
-        selected.lineage,
-        candidate,
-        market,
-    )
-    .await?;
-    store
-        .verify_connected_database(selected.database)
-        .await
-        .map_err(refused)
+    Ok(evidence)
 }
