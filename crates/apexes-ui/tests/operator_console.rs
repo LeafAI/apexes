@@ -850,7 +850,9 @@ fn monitoring_distinguishes_heartbeat_from_snapshot_and_tracks_session_pnl() {
     );
     monitor.observe_snapshot(&snap);
     assert_eq!(
-        monitor.view(true, Some(&snap), now, snap.timestamp).pnl_change,
+        monitor
+            .view(true, Some(&snap), now, snap.timestamp)
+            .pnl_change,
         view.pnl_change
     );
 
@@ -916,7 +918,11 @@ fn monitoring_surfaces_rejection_reason_and_exhausted_limit() {
             .unwrap()
             .contains("position limit exceeded")
     );
-    assert!(view.exhausted_limits.iter().any(|s| s == "account exposure"));
+    assert!(
+        view.exhausted_limits
+            .iter()
+            .any(|s| s == "account exposure")
+    );
     state.set_connection(ConnectionStatus::Reconnecting);
     let mut h = wide_harness(state, 1180.0);
     h.run();

@@ -747,10 +747,9 @@ async fn unchanged_status_has_heartbeat_without_new_market_snapshots() {
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    let (mut ws, _) =
-        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/session/ws"))
-            .await
-            .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/session/ws"))
+        .await
+        .unwrap();
     let initial = next_status(&mut ws).await;
     let heartbeat = next_status(&mut ws).await;
     assert_eq!(initial, heartbeat);

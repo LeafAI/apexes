@@ -63,9 +63,7 @@ impl OperatorMonitoring {
 
     pub fn observe_snapshot(&mut self, snapshot: &SessionSnapshot) {
         self.observed_snapshot = true;
-        let (Some(identity), Some(evaluation)) =
-            (&snapshot.identity, &snapshot.evaluation)
-        else {
+        let (Some(identity), Some(evaluation)) = (&snapshot.identity, &snapshot.evaluation) else {
             self.baseline = None;
             self.change = None;
             return;
@@ -130,9 +128,8 @@ impl OperatorMonitoring {
                 let age = (wall_time - s.timestamp).num_milliseconds();
                 !(0..=SNAPSHOT_DEADLINE_MS).contains(&age)
             });
-        let valuation_unavailable = snapshot.is_none_or(|s| {
-            !s.equity_priced || s.evaluation.is_none()
-        });
+        let valuation_unavailable =
+            snapshot.is_none_or(|s| !s.equity_priced || s.evaluation.is_none());
         let mut rejected_orders = 0;
         let mut latest_rejection = None;
         let mut exhausted_limits = Vec::new();

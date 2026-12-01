@@ -499,7 +499,10 @@ fn monitoring_summary(ui: &mut egui::Ui, state: &OperatorState, palette: &crate:
         ));
     }
     if view.valuation_unavailable && state.snapshot.as_ref().is_some_and(|s| !s.equity_priced) {
-        ui.colored_label(palette.warn, "Valuation incomplete - check missing asset prices");
+        ui.colored_label(
+            palette.warn,
+            "Valuation incomplete - check missing asset prices",
+        );
     }
     let prefix = if current { "" } else { "Last known: " };
     if let Some(reason) = view.latest_rejection {
