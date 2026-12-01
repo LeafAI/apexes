@@ -15,6 +15,8 @@ pub struct SelectedFeeJournalEvidence<'a> {
     pub selection: FeeReferenceSelection<'a>,
     pub source_bytes: &'a [u8],
     pub ownership: FeeOwnershipSelection<'a>,
+    pub conversion_scope: &'a crate::ConversionScopeEvidence,
+    pub observations: &'a crate::ObservationBoundaryEvidence,
 }
 
 struct FeeJournal {
@@ -94,6 +96,44 @@ impl CoherentRecoverySelection {
             .ledger
             .as_ref()
             .ok_or(E::CapturedLedgerMismatch)?;
+        // Qualify the exact same snapshot's independent observation receipt,
+        // complete conversion scope, final retained price windows and actual
+        // fill-application prefix. No inferred fill/market interleaving.
+        evidence.conversion_scope.compare(
+            self.receipt(),
+            self.predecessor.owner_fingerprint(),
+            ledger,
+            instruments,
+            (&journal.snapshot.orders, &journal.fills),
+        )?;
+        evidence.observations.compare(
+            self.predecessor.owner_fingerprint(),
+            self.predecessor.receipt(),
+            self.receipt(),
+            &journal.capture.scope,
+            &journal.capture.records,
+        )?;
+        evidence
+            .conversion_scope
+            .compare_prices(ledger, &journal.capture.records)?;
+        let witness = crate::FillObservationAvailability {
+            version: 1,
+            boundary: self.receipt().clone(),
+            owner_fingerprint: self.predecessor.owner_fingerprint().into(),
+            prefixes: journal
+                .capture
+                .fill_observation_prefixes
+                .clone()
+                .ok_or(E::FeeMismatch)?,
+        };
+        witness.compare(
+            self.receipt(),
+            self.predecessor.owner_fingerprint(),
+            evidence.conversion_scope,
+            ledger,
+            &journal.capture.records,
+            &journal.fills,
+        )?;
         let result = evidence
             .reference
             .compare_source_with_ownership_and_closing(
@@ -104,6 +144,7 @@ impl CoherentRecoverySelection {
                 &journal.fills,
                 &evidence.ownership,
             )?;
+        drop(journal);
         // Recheck the exact same selected committed boundary, not a new head.
         store
             .inspect_coherent_recovery(
