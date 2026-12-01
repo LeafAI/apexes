@@ -145,12 +145,13 @@ async fn catalog_refuses_unknown_migration_and_changed_checksum() {
         .connect(POSTGRES_URL)
         .await
         .unwrap();
+    // The identifier consists solely of a fixed prefix and UUID hex digits.
     let schema = format!("catalog_test_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query(&format!("SET search_path TO {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
         .execute(&pool)
         .await
         .unwrap();
@@ -171,7 +172,7 @@ async fn catalog_refuses_unknown_migration_and_changed_checksum() {
         AccountCatalog::new(pool.clone()).await,
         Err(CatalogError::Migration)
     ));
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&pool)
         .await
         .unwrap();
