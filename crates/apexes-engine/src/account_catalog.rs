@@ -150,3 +150,194 @@ fn decode(
         config,
     })
 }
+
+impl AccountCatalog {
+    /// Apply the immutable first migration once under a schema-specific lock.
+    /// Unknown versions and changed migration bytes are refused.
+    pub async fn new(pool: PgPool) -> Result<Self, CatalogError> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()), 2026120202)")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS apexes_catalog_migration (
+                singleton BOOLEAN PRIMARY KEY CHECK(singleton),
+                version BIGINT NOT NULL,
+                sha256 TEXT NOT NULL
+            )",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let existing: Option<(i64, String)> = sqlx::query_as(
+            "SELECT version,sha256 FROM apexes_catalog_migration WHERE singleton",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let checksum = sha256(MIGRATION.as_bytes());
+        match existing {
+            Some((1, prior)) if prior == checksum => {}
+            Some(_) => return Err(CatalogError::Migration),
+            None => {
+                sqlx::raw_sql(MIGRATION).execute(&mut *tx).await?;
+                sqlx::query(
+                    "INSERT INTO apexes_catalog_migration(singleton,version,sha256)
+                     VALUES(true,1,$1)",
+                )
+                .bind(checksum)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(Self { pool })
+    }
+
+    /// Immutable local identity, idempotent on an exact repeat.
+    /// Different network/alias or an already registered alias is a conflict.
+    pub async fn register(&self, identity: &AccountIdentity) -> Result<(), CatalogError> {
+        identity.validate()?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO apexes_catalog_accounts(account_id,network,credentials_ref)
+             VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+        )
+        .bind(identity.account_id)
+        .bind(network_label(identity.network))
+        .bind(&identity.credentials_ref)
+        .execute(&mut *tx)
+        .await?;
+        match read_identity(&mut tx, identity.account_id).await {
+            Ok(stored) if stored == *identity => {}
+            Ok(_) | Err(CatalogError::Missing) => return Err(CatalogError::Conflict),
+            Err(error) => return Err(error),
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Append a revision only if the exact independently selected prior
+    /// receipt is still the head. None is allowed only for the first revision.
+    /// An uncertain commit requires explicit inspection, never automatic retry.
+    pub async fn publish(
+        &self,
+        account_id: Uuid,
+        expected: Option<&ConfigReceipt>,
+        config: &AccountConfig,
+    ) -> Result<ConfigReceipt, CatalogError> {
+        config.validate()?;
+        let payload = serde_json::to_string(config).map_err(|_| CatalogError::Invalid)?;
+        if payload.len() > MAX_PAYLOAD {
+            return Err(CatalogError::Invalid);
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        // The immutable account row serializes cooperating writers even
+        // before the first revision exists.
+        let identity = read_identity(&mut tx, account_id).await?;
+        let current = read_head(&mut tx, &identity).await?;
+        if current.as_ref().map(|stored| &stored.receipt) != expected {
+            return Err(CatalogError::Conflict);
+        }
+        let revision = current
+            .as_ref()
+            .map_or(0, |stored| stored.receipt.revision)
+            .checked_add(1)
+            .ok_or(CatalogError::Invalid)?;
+        let digest = revision_hash(&identity, revision, &payload);
+        sqlx::query(
+            "INSERT INTO apexes_catalog_configs(account_id,revision,payload,sha256)
+             VALUES($1,$2,$3,$4)",
+        )
+        .bind(account_id)
+        .bind(revision)
+        .bind(payload)
+        .bind(&digest)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ConfigReceipt {
+            account_id,
+            revision,
+            sha256: digest,
+        })
+    }
+
+    /// Inspect current configuration, not a launch approval.
+    pub async fn head(&self, account_id: Uuid) -> Result<Option<StoredConfig>, CatalogError> {
+        let mut tx = self.pool.begin().await?;
+        let identity = read_identity(&mut tx, account_id).await?;
+        let head = read_head(&mut tx, &identity).await?;
+        tx.commit().await?;
+        Ok(head)
+    }
+
+    /// Load an explicitly selected immutable historical revision, refusing
+    /// changed data, missing rows or an independently mismatched receipt.
+    pub async fn load(&self, expected: &ConfigReceipt) -> Result<StoredConfig, CatalogError> {
+        let mut tx = self.pool.begin().await?;
+        let identity = read_identity(&mut tx, expected.account_id).await?;
+        let row = sqlx::query_as(
+            "SELECT revision,payload,sha256 FROM apexes_catalog_configs
+             WHERE account_id=$1 AND revision=$2",
+        )
+        .bind(expected.account_id)
+        .bind(expected.revision)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(CatalogError::Missing)?;
+        let stored = decode(identity, row)?;
+        if stored.receipt != *expected {
+            return Err(CatalogError::Conflict);
+        }
+        tx.commit().await?;
+        Ok(stored)
+    }
+}
+
+async fn read_identity(
+    tx: &mut Transaction<'_, Postgres>,
+    account_id: Uuid,
+) -> Result<AccountIdentity, CatalogError> {
+    let (network, credentials_ref): (String, String) = sqlx::query_as(
+        "SELECT network,credentials_ref FROM apexes_catalog_accounts
+         WHERE account_id=$1 FOR UPDATE",
+    )
+    .bind(account_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(CatalogError::Missing)?;
+    let network = match network.as_str() {
+        "mainnet" => BinanceNetwork::Mainnet,
+        "testnet" => BinanceNetwork::Testnet,
+        _ => return Err(CatalogError::Invalid),
+    };
+    let identity = AccountIdentity {
+        account_id,
+        network,
+        credentials_ref,
+    };
+    identity.validate()?;
+    Ok(identity)
+}
+
+async fn read_head(
+    tx: &mut Transaction<'_, Postgres>,
+    identity: &AccountIdentity,
+) -> Result<Option<StoredConfig>, CatalogError> {
+    let row = sqlx::query_as(
+        "SELECT revision,payload,sha256 FROM apexes_catalog_configs
+         WHERE account_id=$1 ORDER BY revision DESC LIMIT 1",
+    )
+    .bind(identity.account_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(|row| decode(identity.clone(), row)).transpose()
+}
