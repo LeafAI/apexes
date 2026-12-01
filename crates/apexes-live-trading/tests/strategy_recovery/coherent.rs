@@ -1302,6 +1302,19 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
         )
         .await
         .unwrap();
+    // Independently selected empty conversion source: the actual durable
+    // journal has one fee-free fill, so no third-asset or closing rates.
+    Box::pin(qualify_selected_fee_journal_fixture(
+        &coherent,
+        &mut store,
+        &fixture.url,
+        &instruments,
+        (&exact_opening, &exact_wallet, &allocation),
+        (&scope, &independent_observation_receipt, &window, wallet_at),
+        &marks,
+        false,
+    ))
+    .await;
     coherent
         .inspect_isolated_ledger_application(
             &mut store,
@@ -1845,6 +1858,124 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
     drop(store);
     pool.close().await;
     fixture.cleanup().await;
+}
+
+// Exercise the full read-only durable journal path with independent input
+// and negative selections. Boxed at the call site to bound fixture stack.
+#[allow(clippy::too_many_arguments)]
+async fn qualify_selected_fee_journal_fixture(
+    coherent: &apexes_live_trading::CoherentRecoverySelection,
+    store: &mut OrderStore,
+    url: &str,
+    instruments: &[Instrument],
+    wallets: (
+        &apexes_live_trading::OpeningWalletEvidence,
+        &apexes_live_trading::WalletEvidence,
+        &apexes_live_trading::OpeningTrackedAssetEvidence,
+    ),
+    evidence: (
+        &apexes_live_trading::ConversionScopeEvidence,
+        &apexes_live_trading::ObservationBoundaryEvidence,
+        &apexes_live_trading::RecoveryEvidenceWindow,
+        chrono::DateTime<Utc>,
+    ),
+    marks: &apexes_live_trading::ClosingFeeMarkEvidence,
+    consumer_clock: bool,
+) {
+    use apexes_live_trading::{
+        FeeOwnershipSelection,
+        recovery_fee_journal::SelectedFeeJournalEvidence,
+        recovery_fee_reference::{FeeReferenceReceipt, FeeReferenceSelection, FeeReferenceSource},
+    };
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(&FeeReferenceSource {
+        version: 1,
+        rows: vec![],
+    })
+    .unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let owner = wallets.0.wallet.owner_fingerprint.as_str();
+    let reference =
+        FeeReferenceReceipt::from_source_bytes(coherent.receipt(), owner, &digest, &bytes).unwrap();
+    let mut selected = SelectedFeeJournalEvidence {
+        reference: &reference,
+        selection: FeeReferenceSelection {
+            boundary: coherent.receipt(),
+            owner_sha256: owner,
+            source_sha256: &digest,
+            receipt_sha256: reference.sha256(),
+        },
+        source_bytes: &bytes,
+        ownership: FeeOwnershipSelection {
+            predecessor: &wallets.0.predecessor,
+            opening: wallets.0,
+            closing: wallets.1,
+            allocation: wallets.2,
+        },
+        conversion_scope: evidence.0,
+        observations: evidence.1,
+        window: evidence.2,
+        inspected_at: evidence.3,
+    };
+    let result = coherent
+        .inspect_source_bound_fee_journal(store, url, instruments, &selected)
+        .await;
+    if !consumer_clock {
+        assert!(matches!(
+            result,
+            Err(apexes_live_trading::CoherentInspectionError::Ledger(
+                apexes_live_trading::LedgerContinuityError::Interval
+            ))
+        ));
+        return;
+    }
+    let result = result.unwrap();
+    assert_eq!(result.symbols, marks.symbols);
+    assert_eq!(result.rates, marks.rates);
+    let mut changed = bytes.clone();
+    changed.push(b' ');
+    selected.source_bytes = &changed;
+    assert!(
+        coherent
+            .inspect_source_bound_fee_journal(store, url, instruments, &selected)
+            .await
+            .is_err()
+    );
+    selected.source_bytes = &bytes;
+    let mut scope = evidence.0.clone();
+    scope.instruments[0].base = "ETH".into();
+    selected.conversion_scope = &scope;
+    assert!(
+        coherent
+            .inspect_source_bound_fee_journal(store, url, instruments, &selected)
+            .await
+            .is_err()
+    );
+    selected.conversion_scope = evidence.0;
+    selected.inspected_at = evidence.3 + chrono::TimeDelta::seconds(61);
+    assert!(
+        coherent
+            .inspect_source_bound_fee_journal(store, url, instruments, &selected)
+            .await
+            .is_err()
+    );
+    selected.inspected_at = evidence.3;
+    let mut wallet = wallets.1.clone();
+    wallet.balances.get_mut("USDT").unwrap().free += dec!(1);
+    selected.ownership.closing = &wallet;
+    assert!(
+        coherent
+            .inspect_source_bound_fee_journal(store, url, instruments, &selected)
+            .await
+            .is_err()
+    );
+    selected.ownership.closing = wallets.1;
+    assert!(
+        coherent
+            .inspect_source_bound_fee_journal(store, url, instruments, &selected)
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -3838,7 +3969,10 @@ async fn exercise_consumer_timing_retention(existing: bool) {
     );
     reg.register::<LiveObservationPolicy, ()>((), LiveObservationPolicy::ConsumerUtc)
         .unwrap();
-    let (manager, config, health) = fixture.manager(&reg).await;
+    let (manager, mut config, health) = fixture.manager(&reg).await;
+    config.initial_balances.insert("BTC".into(), dec!(0));
+    let initial_balances = config.initial_balances.clone();
+    let instruments = config.instruments.clone();
     let scope = config
         .instruments
         .iter()
@@ -3869,7 +4003,7 @@ async fn exercise_consumer_timing_retention(existing: bool) {
         run_live_trading_with_timing_retention_on_stop(
             config,
             &reg,
-            restore_startup(selection, probe),
+            restore_startup(selection.clone(), probe),
             manager,
             futures::stream::empty(),
             receiver,
@@ -3947,6 +4081,100 @@ async fn exercise_consumer_timing_retention(existing: bool) {
     );
     let mut store = fixture.store().await;
     store.verify_coherent_boundary(&boundary).await.unwrap();
+    let coherent =
+        apexes_live_trading::CoherentRecoverySelection::new(selection.clone(), boundary.clone())
+            .unwrap();
+    let independent = apexes_live_trading::ObservationBoundaryEvidence::new(
+        OWNER_SHA256.into(),
+        selection.receipt().clone(),
+        boundary.clone(),
+        expected,
+    )
+    .unwrap();
+    let closing_at = through.observed_at + chrono::TimeDelta::seconds(1);
+    let wallet = |at| apexes_live_trading::WalletEvidence {
+        window: apexes_live_trading::EvidenceWindow {
+            started_at: at,
+            finished_at: at,
+        },
+        owner_fingerprint: OWNER_SHA256.into(),
+        venue: Venue::Binance,
+        asset_class: AssetClass::Spot,
+        account_wide_complete: true,
+        balances: initial_balances
+            .iter()
+            .map(|(asset, amount)| {
+                (
+                    asset.clone(),
+                    apexes_live_trading::spot_recovery::SpotWalletBalance {
+                        free: *amount,
+                        locked: dec!(0),
+                    },
+                )
+            })
+            .collect(),
+    };
+    let opening = apexes_live_trading::OpeningWalletEvidence {
+        predecessor: selection.receipt().clone(),
+        wallet: wallet(predecessor.observed_at),
+    };
+    let closing = wallet(closing_at);
+    let mut balances = initial_balances.into_iter().collect::<Vec<_>>();
+    balances.sort_by(|a, b| a.0.cmp(&b.0));
+    let allocation = apexes_live_trading::OpeningTrackedAssetEvidence {
+        version: 1,
+        predecessor: selection.receipt().clone(),
+        owner_fingerprint: OWNER_SHA256.into(),
+        captured_at: predecessor.observed_at,
+        balances,
+    };
+    let window = apexes_live_trading::RecoveryEvidenceWindow {
+        terminal_window: closing.window,
+        terminal_owner_fingerprint: OWNER_SHA256.into(),
+        terminal_evidence_complete: true,
+        terminal_orders: vec![],
+        open_orders: apexes_live_trading::OpenOrderCoverage {
+            window: closing.window,
+            owner_fingerprint: OWNER_SHA256.into(),
+            venue: Venue::Binance,
+            asset_class: AssetClass::Spot,
+            account_wide_complete: true,
+            open_order_count: 0,
+            foreign_order_count: 0,
+        },
+    };
+    let conversion = apexes_live_trading::ConversionScopeEvidence {
+        version: 1,
+        boundary: boundary.clone(),
+        owner_fingerprint: OWNER_SHA256.into(),
+        instruments: vec![apexes_live_trading::EvidenceInstrumentScope {
+            venue: Venue::Binance,
+            symbol: "BTCUSDT".into(),
+            base: "BTC".into(),
+            quote: "USDT".into(),
+            role: apexes_live_trading::EvidenceInstrumentRole::StrategyInventory,
+        }],
+    };
+    let marks = apexes_live_trading::ClosingFeeMarkEvidence {
+        version: 1,
+        boundary: boundary.clone(),
+        owner_fingerprint: OWNER_SHA256.into(),
+        rates: vec![],
+        symbols: vec![],
+    };
+    Box::pin(qualify_selected_fee_journal_fixture(
+        &coherent,
+        &mut store,
+        &fixture.url,
+        &instruments,
+        (&opening, &closing, &allocation),
+        (&conversion, &independent, &window, closing_at),
+        &marks,
+        true,
+    ))
+    .await;
+    store.verify_coherent_boundary(&boundary).await.unwrap();
+    assert_eq!(fixture.claim_count().await, 1);
     assert!(!health.is_engaged());
     drop(store);
     fixture.cleanup().await;

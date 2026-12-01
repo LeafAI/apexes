@@ -89,6 +89,11 @@ impl CoherentRecoverySelection {
             .reference
             .verify_source_bytes(&evidence.selection, evidence.source_bytes)?;
         let journal = self.load_fee_journal(store, ems_postgres_url).await?;
+        if journal.capture.receipt.clock
+            != apexes_backtest::observation_receipt::ObservationClock::ConsumerUtc
+        {
+            return Err(E::Interval.into());
+        }
         crate::recovery_evidence_window::validate_evidence_window(
             evidence.window,
             &journal.snapshot,
