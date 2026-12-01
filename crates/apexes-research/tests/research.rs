@@ -377,3 +377,77 @@ fn oversized_files_and_non_directory_roots_fail_without_reading_payload() {
     assert!(ResearchStore::new(&path).is_err());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn inspect_result_requires_complete_typed_inputs_without_execution() {
+    let (store, root) = store();
+    let experiment = inputs(&store);
+    let result = store.run(&experiment, |_| Ok(vec![0, 255])).unwrap();
+    let receipt = store.inspect_result(&result).unwrap();
+    assert_eq!(receipt.experiment(), &experiment);
+    assert_eq!(receipt.output(), &[0, 255]);
+    assert!(matches!(
+        store.inspect_result(experiment.strategy()),
+        Err(ResearchError::WrongKind { .. })
+    ));
+    std::fs::remove_file(root.join(format!("{}.json", experiment.dataset()))).unwrap();
+    assert!(store.inspect_result(&result).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn copy_result_transfers_only_verified_closure_and_is_idempotent() {
+    let (source, source_root) = store();
+    let (destination, destination_root) = store();
+    let experiment = inputs(&source);
+    let result = source.run(&experiment, |_| Ok(vec![7, 9])).unwrap();
+    let unrelated = source
+        .put(&artifact(ArtifactKind::Strategy, b"unrelated"))
+        .unwrap();
+    source.copy_result_to(&result, &destination).unwrap();
+    source.copy_result_to(&result, &destination).unwrap();
+    source.copy_result_to(&result, &source).unwrap();
+    assert_eq!(std::fs::read_dir(&destination_root).unwrap().count(), 5);
+    assert!(destination.get(&unrelated).is_err());
+    std::fs::remove_dir_all(source_root).unwrap();
+    let receipt = destination.inspect_result(&result).unwrap();
+    assert_eq!(receipt.experiment(), &experiment);
+    destination
+        .verify(&result, |resolved| {
+            assert_eq!(resolved.dataset.content(), b"1,2,3");
+            Ok(vec![7, 9])
+        })
+        .unwrap();
+    std::fs::remove_dir_all(destination_root).unwrap();
+}
+
+#[test]
+fn copy_result_refuses_incomplete_source_before_writing() {
+    let (source, source_root) = store();
+    let (destination, destination_root) = store();
+    let experiment = inputs(&source);
+    let result = source.run(&experiment, |_| Ok(vec![7])).unwrap();
+    std::fs::remove_file(source_root.join(format!("{}.json", experiment.configuration()))).unwrap();
+    assert!(source.copy_result_to(&result, &destination).is_err());
+    assert_eq!(std::fs::read_dir(&destination_root).unwrap().count(), 0);
+    std::fs::remove_dir_all(source_root).unwrap();
+    std::fs::remove_dir_all(destination_root).unwrap();
+}
+
+#[test]
+fn copy_result_refuses_corrupt_destination_without_publishing_result() {
+    let (source, source_root) = store();
+    let (destination, destination_root) = store();
+    let experiment = inputs(&source);
+    let result = source.run(&experiment, |_| Ok(vec![7])).unwrap();
+    let corrupt = destination_root.join(format!("{}.json", experiment.dataset()));
+    std::fs::write(&corrupt, b"corrupt").unwrap();
+    assert!(source.copy_result_to(&result, &destination).is_err());
+    assert_eq!(std::fs::read(&corrupt).unwrap(), b"corrupt");
+    assert!(!destination_root.join(format!("{result}.json")).exists());
+    std::fs::remove_file(corrupt).unwrap();
+    source.copy_result_to(&result, &destination).unwrap();
+    assert_eq!(destination.inspect_result(&result).unwrap().output(), &[7]);
+    std::fs::remove_dir_all(source_root).unwrap();
+    std::fs::remove_dir_all(destination_root).unwrap();
+}
