@@ -51,14 +51,100 @@ pub fn prepare(
         let selection = InboxSelection::load(path)?;
         validate(config, &selection)?;
         let events = selection.read_prefix()?;
-        if events
-            .iter()
-            .any(|event| !matches!(event, MarketEvent::Trade(_) | MarketEvent::Tick(_)))
-        {
-            return Err("finite inbox paper source supports only trades and ticks; depth continuity is unqualified".into());
+        for event in &events {
+            validate_event(event)?;
         }
         Ok(Some(events))
     }
+}
+
+/// Explicitly selected direct input, or the existing gateway default.
+pub enum PaperInput {
+    Gateway,
+    Finite(Vec<MarketEvent>),
+    #[cfg(unix)]
+    Tail(Box<apexes_engine::jetstream_inbox::InboxTail>),
+}
+
+pub async fn prepare_input(
+    config: &LaunchConfig,
+    finite: Option<&Path>,
+    tail: Option<&Path>,
+) -> Result<PaperInput, String> {
+    if finite.is_some() && tail.is_some() {
+        return Err("paper source selections are mutually exclusive".into());
+    }
+    let Some(path) = tail else {
+        return Ok(match prepare(config, finite)? {
+            Some(events) => PaperInput::Finite(events),
+            None => PaperInput::Gateway,
+        });
+    };
+    #[cfg(not(unix))]
+    {
+        let _ = (config, path);
+        Err("inbox paper tail requires Unix-local storage".into())
+    }
+    #[cfg(unix)]
+    {
+        use apexes_engine::jetstream_inbox::{InboxTail, connect};
+        let selection = InboxSelection::load(path)?;
+        validate(config, &selection)?;
+        let tail = InboxTail::bind(
+            &selection,
+            connect().await?,
+            std::time::Duration::from_secs(3),
+            5,
+        )
+        .await?;
+        for sequence in 1..=tail
+            .committed_prefix()?
+            .min(u64::from(selection.prefix_count))
+        {
+            let event = tail
+                .retained_event(sequence)?
+                .ok_or("missing committed paper event")?;
+            validate_event(&event)?;
+        }
+        Ok(PaperInput::Tail(Box::new(tail)))
+    }
+}
+
+#[cfg(unix)]
+fn validate_event(event: &MarketEvent) -> Result<(), String> {
+    if !matches!(event, MarketEvent::Trade(_) | MarketEvent::Tick(_)) {
+        return Err(
+            "inbox paper source supports only trades and ticks; depth continuity is unqualified"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn tail_stream(
+    tail: Box<apexes_engine::jetstream_inbox::InboxTail>,
+) -> impl futures::Stream<Item = Result<MarketEvent, apexes_core::ApexesError>> {
+    futures::stream::unfold(Some(tail), |state| async move {
+        let mut tail = state?;
+        match tail.next_event().await {
+            Ok(Some(event)) => match validate_event(&event) {
+                Ok(()) => Some((Ok(event), Some(tail))),
+                Err(reason) => Some((
+                    Err(apexes_core::ApexesError::InvalidBacktestConfig { reason }),
+                    None,
+                )),
+            },
+            Ok(None) => None,
+            Err(reason) => Some((
+                Err(apexes_core::ApexesError::ConnectionFailed {
+                    reason,
+                    source_detail: None,
+                }),
+                None,
+            )),
+        }
+    })
 }
 
 #[cfg(all(test, unix))]
