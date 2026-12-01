@@ -133,16 +133,22 @@ impl OrderStore {
                 "exchange cumulative execution quantity disagrees with persisted fills",
             ));
         }
-        let result = sqlx::query(
+        // A repeated authoritative terminal snapshot must not change the
+        // payload already delivered to the strategy. Contradictory or
+        // newly discovered execution still follows the normal update path.
+        let updated_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
             "UPDATE orders SET exchange_order_id=$2, status=$3, filled_quantity=$4,
-              updated_at=$5, submission_state=$6,
+              updated_at=CASE WHEN $7 AND terminal_delivery_seq IS NOT NULL
+                AND exchange_order_id IS NOT DISTINCT FROM $2
+                AND status=$3 AND filled_quantity=$4 AND submission_state=$6
+                THEN updated_at ELSE $5 END, submission_state=$6,
               terminal_delivery_seq=CASE
                 WHEN $7 AND status IN ('New','PartiallyFilled')
                   AND $3 IN ('Filled','Cancelled','Rejected')
                   AND NULLIF(btrim($2),'') IS NOT NULL
                 THEN COALESCE(terminal_delivery_seq,nextval('oms_terminal_delivery_seq'))
                 ELSE terminal_delivery_seq END
-              WHERE id=$1",
+              WHERE id=$1 RETURNING updated_at",
         )
         .bind(candidate.id.0)
         .bind(&candidate.exchange_order_id)
@@ -151,13 +157,10 @@ impl OrderStore {
         .bind(candidate.updated_at)
         .bind(SubmissionState::from_order(candidate).as_str())
         .bind(expected.is_some())
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if result.rows_affected() != 1 {
-            return Err(discrepancy(
-                "order disappeared during execution reconciliation",
-            ));
-        }
+        let updated_at = updated_at
+            .ok_or_else(|| discrepancy("order disappeared during execution reconciliation"))?;
         // Do not discard an authoritative execution because it exceeded
         // its pre-dispatch budget. Persist the breach with the execution,
         // including cumulative native spend-asset fees, then latch health.
@@ -179,6 +182,9 @@ impl OrderStore {
         .await?;
         tx.commit().await?;
         candidate.filled_quantity = total;
+        if expected.is_some() {
+            candidate.updated_at = updated_at;
+        }
         Ok((new_fills, breached))
     }
 

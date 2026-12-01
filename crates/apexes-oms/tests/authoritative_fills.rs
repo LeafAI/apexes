@@ -1014,21 +1014,23 @@ async fn terminal_evidence_waits_for_fill_callbacks_and_survives_restart_without
         batch.iter().map(|e| e.order.id).collect::<Vec<_>>(),
         vec![first, second]
     );
+    assert_eq!(batch[0].order, evidence.order);
     manager.acknowledge_terminal_batch(&[first, second]);
+    // Force a distinct database timestamp on a subsequent reconciliation.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     manager
         .apply_exchange_update(first, exchange_id, OrderStatus::Cancelled)
         .await
         .unwrap();
     assert!(manager.ready_terminal_batch().await.is_empty());
+    let repeated = manager.terminal_evidence(first).await.unwrap().unwrap();
+    assert_eq!(repeated.sequence, evidence.sequence);
+    assert_eq!(repeated.order, evidence.order);
     assert_eq!(
-        manager
-            .terminal_evidence(first)
-            .await
-            .unwrap()
-            .unwrap()
-            .sequence,
-        evidence.sequence
+        repeated.required_fill_sequence,
+        evidence.required_fill_sequence
     );
+    assert_eq!(repeated.intent_link, evidence.intent_link);
     drop(manager);
     let mut reopened = fixture.manager().await;
     assert!(
