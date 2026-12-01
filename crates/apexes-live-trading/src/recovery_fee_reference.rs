@@ -341,3 +341,72 @@ impl FeeReferenceReceipt {
             )
     }
 }
+
+impl FeeReferenceReceipt {
+    /// Compare independently derived execution decisions, and then derive
+    /// exact closing fee marks from the same selected causal price history.
+    /// This is a valuation comparison, not a claim of source provenance.
+    pub fn compare_execution_and_closing(
+        &self,
+        selected: &FeeReferenceSelection<'_>,
+        captured: &apexes_backtest::ledger_evidence::LedgerEvidence,
+        instruments: &[apexes_core::Instrument],
+        fills: &[apexes_core::Fill],
+    ) -> Result<crate::ClosingFeeMarkEvidence, E> {
+        use crate::recovery_ledger::{exact_add, exact_mul};
+        use std::collections::BTreeMap;
+        self.compare_execution(selected, captured, instruments, fills)?;
+        let fees = captured.fee_valuation.as_ref().ok_or(E::FeeMismatch)?;
+        let through = selected.boundary.checkpoint.cursor.observed_at;
+        let mut rates = BTreeMap::new();
+        let mut symbols = Vec::with_capacity(fees.accounts.len());
+        for account in &fees.accounts {
+            let mut marked = Decimal::ZERO;
+            for (asset, quantity) in &account.fees {
+                if quantity.is_zero() {
+                    continue;
+                }
+                let rate = if asset == &account.quote {
+                    Decimal::ONE
+                } else {
+                    let row = self.latest(asset, &account.quote, through)?;
+                    rates.insert(
+                        (asset.clone(), account.quote.clone()),
+                        crate::ClosingFeeMarkRate {
+                            venue: row.venue,
+                            asset: asset.clone(),
+                            quote: account.quote.clone(),
+                            observed_at: row.available_at,
+                            rate: row.rate,
+                        },
+                    );
+                    if rates.len() > 128 {
+                        return Err(E::FeeMismatch);
+                    }
+                    row.rate
+                };
+                marked = exact_add(marked, exact_mul(*quantity, rate)?)?;
+            }
+            symbols.push(crate::ClosingFeeRevaluation {
+                symbol: account.symbol.clone(),
+                fee_at_execution: account.historical_fee,
+                fee_at_mark: marked,
+                fee_revaluation: exact_add(marked, -account.historical_fee)?,
+            });
+        }
+        let result = crate::ClosingFeeMarkEvidence {
+            version: 1,
+            boundary: selected.boundary.clone(),
+            owner_fingerprint: selected.owner_sha256.into(),
+            rates: rates.into_values().collect(),
+            symbols,
+        };
+        result.compare(
+            selected.boundary,
+            selected.owner_sha256,
+            captured,
+            instruments,
+        )?;
+        Ok(result)
+    }
+}
