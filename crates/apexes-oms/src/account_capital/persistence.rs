@@ -1,0 +1,204 @@
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::OmsError;
+
+use super::{AccountCapitalState, Amounts, CapitalCommand, CapitalOutcome};
+
+/// All cooperating clients for an account must use the same database,
+/// schema and stable non-secret account identity. PostgreSQL serializes
+/// admission, execution, cancellation and terminal transitions on one row.
+#[derive(Clone)]
+pub struct AccountCapitalStore {
+    pool: PgPool,
+}
+
+fn invalid(reason: impl Into<String>) -> OmsError {
+    OmsError::InvalidRow {
+        reason: reason.into(),
+    }
+}
+
+fn encode<T: serde::Serialize>(value: &T) -> Result<String, OmsError> {
+    serde_json::to_string(value).map_err(|e| invalid(e.to_string()))
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, OmsError> {
+    serde_json::from_str(value).map_err(|e| invalid(e.to_string()))
+}
+
+fn account_id(account: &str) -> Result<(), OmsError> {
+    if account.is_empty() || account.len() > 256 || account.chars().any(char::is_control) {
+        return Err(invalid("invalid account identity"));
+    }
+    Ok(())
+}
+
+impl AccountCapitalStore {
+    pub async fn new(pool: PgPool) -> Result<Self, OmsError> {
+        let mut tx = pool.begin().await?;
+        // Serialize schema initialization across cooperating processes.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()), 2026120201)")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS account_capital_state (
+                account_id TEXT PRIMARY KEY,
+                genesis TEXT NOT NULL,
+                state TEXT NOT NULL,
+                sequence BIGINT NOT NULL DEFAULT 0 CHECK(sequence >= 0)
+            )",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS account_capital_journal (
+                account_id TEXT NOT NULL REFERENCES account_capital_state(account_id),
+                sequence BIGINT NOT NULL CHECK(sequence > 0),
+                operation UUID NOT NULL,
+                command TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                PRIMARY KEY(account_id, sequence),
+                UNIQUE(account_id, operation)
+            )",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Self { pool })
+    }
+
+    /// Bootstrap once from independently reconciled account-wide balances.
+    /// Reopening with different initial funding is refused, never reset.
+    pub async fn initialize(&self, account: &str, balances: Amounts) -> Result<(), OmsError> {
+        account_id(account)?;
+        let initial = AccountCapitalState::new(balances).map_err(invalid)?;
+        let genesis = encode(&initial)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO account_capital_state(account_id,genesis,state)
+             VALUES($1,$2,$2) ON CONFLICT(account_id) DO NOTHING",
+        )
+        .bind(account)
+        .bind(&genesis)
+        .execute(&mut *tx)
+        .await?;
+        let existing: String = sqlx::query_scalar(
+            "SELECT genesis FROM account_capital_state WHERE account_id=$1 FOR UPDATE",
+        )
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await?;
+        if decode::<AccountCapitalState>(&existing)? != initial {
+            return Err(invalid(
+                "account already initialized with different funding",
+            ));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Stable operation IDs permit retries after uncertain database commits.
+    /// The exact prior outcome is returned without repeating its effects.
+    /// Reusing an operation ID for different evidence is refused.
+    pub async fn apply(
+        &self,
+        account: &str,
+        operation: Uuid,
+        command: &CapitalCommand,
+    ) -> Result<CapitalOutcome, OmsError> {
+        account_id(account)?;
+        if operation.is_nil() {
+            return Err(invalid("operation identity must be nonnil"));
+        }
+        let mut tx = self.pool.begin().await?;
+        let (encoded, sequence): (String, i64) = sqlx::query_as(
+            "SELECT state,sequence FROM account_capital_state
+             WHERE account_id=$1 FOR UPDATE",
+        )
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await?;
+        let prior: Option<(String, String)> = sqlx::query_as(
+            "SELECT command,outcome FROM account_capital_journal
+             WHERE account_id=$1 AND operation=$2",
+        )
+        .bind(account)
+        .bind(operation)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((prior_command, outcome)) = prior {
+            if decode::<CapitalCommand>(&prior_command)? != *command {
+                return Err(invalid("operation identity reused with different command"));
+            }
+            let outcome = decode(&outcome)?;
+            tx.commit().await?;
+            return Ok(outcome);
+        }
+        let mut state: AccountCapitalState = decode(&encoded)?;
+        let outcome = state.apply(command);
+        let sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| invalid("capital journal sequence overflow"))?;
+        sqlx::query(
+            "INSERT INTO account_capital_journal(account_id,sequence,operation,command,outcome)
+             VALUES($1,$2,$3,$4,$5)",
+        )
+        .bind(account)
+        .bind(sequence)
+        .bind(operation)
+        .bind(encode(command)?)
+        .bind(encode(&outcome)?)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE account_capital_state SET state=$2,sequence=$3 WHERE account_id=$1")
+            .bind(account)
+            .bind(encode(&state)?)
+            .bind(sequence)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    /// Replay from genesis under the same account row lock and compare
+    /// every outcome and the final state. No repair or inferred funding.
+    pub async fn verify(&self, account: &str) -> Result<AccountCapitalState, OmsError> {
+        account_id(account)?;
+        let mut tx = self.pool.begin().await?;
+        let (genesis, stored, sequence): (String, String, i64) = sqlx::query_as(
+            "SELECT genesis,state,sequence FROM account_capital_state
+             WHERE account_id=$1 FOR UPDATE",
+        )
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await?;
+        let initial: AccountCapitalState = decode(&genesis)?;
+        let mut replay = AccountCapitalState::new(initial.balances().clone()).map_err(invalid)?;
+        if initial != replay {
+            return Err(invalid("invalid capital genesis"));
+        }
+        let journal: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT sequence,command,outcome FROM account_capital_journal
+             WHERE account_id=$1 ORDER BY sequence",
+        )
+        .bind(account)
+        .fetch_all(&mut *tx)
+        .await?;
+        if i64::try_from(journal.len()).ok() != Some(sequence) {
+            return Err(invalid("capital journal length mismatch"));
+        }
+        for (index, (ordinal, command, outcome)) in journal.into_iter().enumerate() {
+            if i64::try_from(index + 1).ok() != Some(ordinal)
+                || replay.apply(&decode(&command)?) != decode::<CapitalOutcome>(&outcome)?
+            {
+                return Err(invalid("capital journal replay mismatch"));
+            }
+        }
+        if replay != decode::<AccountCapitalState>(&stored)? {
+            return Err(invalid("capital state differs from journal"));
+        }
+        tx.commit().await?;
+        Ok(replay)
+    }
+}
