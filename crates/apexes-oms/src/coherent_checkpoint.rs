@@ -651,7 +651,7 @@ impl OrderStore {
         prefix: CompletedPrefix,
         capture: Option<&[u8]>,
     ) -> Result<CoherentCheckpointReceipt> {
-        self.write_coherent_boundary(previous, cursor, envelope, prefix, capture, None)
+        self.write_coherent_boundary(previous, cursor, envelope, prefix, capture, None, false)
             .await
     }
 
@@ -671,9 +671,31 @@ impl OrderStore {
             prefix,
             Some(capture),
             Some(expected),
+            true,
         )
         .await
         .map(|_| ())
+    }
+
+    pub(crate) async fn publish_selected_coherent_attachment(
+        &mut self,
+        previous: &CheckpointReceipt,
+        cursor: StateCursor,
+        envelope: &[u8],
+        prefix: CompletedPrefix,
+        capture: &[u8],
+        selected: &apexes_strategy::PeriodicExecutionPrefix,
+    ) -> Result<CoherentCheckpointReceipt> {
+        self.write_coherent_boundary(
+            previous,
+            cursor,
+            envelope,
+            prefix,
+            Some(capture),
+            Some(selected),
+            false,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -684,7 +706,8 @@ impl OrderStore {
         envelope: &[u8],
         prefix: CompletedPrefix,
         capture: Option<&[u8]>,
-        rollback_selection: Option<&apexes_strategy::PeriodicExecutionPrefix>,
+        selected: Option<&apexes_strategy::PeriodicExecutionPrefix>,
+        rollback: bool,
     ) -> Result<CoherentCheckpointReceipt> {
         if capture.is_some_and(|bytes| bytes.is_empty() || bytes.len() > 68 * 1024 * 1024) {
             return Err(CheckpointStoreError::Boundary);
@@ -710,7 +733,7 @@ impl OrderStore {
             let mut receipt = witness(&mut tx, prefix, next.clone()).await?;
             lock_batch(&mut tx).await?;
             require_absent(&mut tx).await?;
-            if let Some(expected) = rollback_selection {
+            if let Some(expected) = selected {
                 let rows = periodic_rows(&mut tx, &receipt).await?;
                 let actual = apexes_strategy::PeriodicExecutionPrefix {
                     owner_sha256: format!("{:x}", Sha256::digest(owner.as_bytes())),
@@ -736,7 +759,7 @@ impl OrderStore {
             Ok(receipt)
         }.await;
         let result = identity_guard.qualify(&mut tx, result).await;
-        if rollback_selection.is_some() {
+        if rollback {
             // Never expose a receipt for an uncommitted boundary.
             tx.rollback().await?;
             result
@@ -898,6 +921,39 @@ impl OrderStore {
         envelope: &[u8],
         prefix: CompletedPrefix,
     ) -> Result<apexes_strategy::PeriodicExecutionPrefix> {
+        self.inspect_candidate_prefix(previous, cursor, envelope, prefix, false)
+            .await
+            .map(|(prefix, _)| prefix)
+    }
+
+    pub(crate) async fn inspect_selected_coherent_candidate(
+        &mut self,
+        previous: &CheckpointReceipt,
+        cursor: StateCursor,
+        envelope: &[u8],
+        prefix: CompletedPrefix,
+        selected: &apexes_strategy::PeriodicExecutionPrefix,
+    ) -> Result<CoherentRecoverySnapshot> {
+        let (actual, snapshot) = self
+            .inspect_candidate_prefix(previous, cursor, envelope, prefix, true)
+            .await?;
+        if &actual != selected {
+            return Err(CheckpointStoreError::JournalChanged);
+        }
+        snapshot.ok_or(CheckpointStoreError::Corrupt)
+    }
+
+    async fn inspect_candidate_prefix(
+        &mut self,
+        previous: &CheckpointReceipt,
+        cursor: StateCursor,
+        envelope: &[u8],
+        prefix: CompletedPrefix,
+        include_snapshot: bool,
+    ) -> Result<(
+        apexes_strategy::PeriodicExecutionPrefix,
+        Option<CoherentRecoverySnapshot>,
+    )> {
         let next = verify_checkpoint(envelope, &previous.identity, cursor)?;
         validate_transition(Some(previous), &next)?;
         let lease = self.checkpoint_connection()?;
@@ -921,10 +977,13 @@ impl OrderStore {
                 rows,
                 run_scope:row.run_scope,last_intent:row.last_intent,
                 fill_sequence:row.fill_sequence,terminal_sequence:row.terminal_sequence,
-                order_count:row.order_count,fill_count:row.fill_count,journal_sha256:row.journal_sha256,
+                order_count:row.order_count,fill_count:row.fill_count,journal_sha256:row.journal_sha256.clone(),
             };
             if !result.valid_rows() {return Err(CheckpointStoreError::Boundary);}
-            Ok(result)
+            let snapshot = if include_snapshot {
+                Some(read_recovery_snapshot(&mut tx, &row, envelope.to_vec(), None).await?)
+            } else { None };
+            Ok((result,snapshot))
         }.await;
         let result = identity_guard.qualify(&mut tx, result).await;
         tx.rollback().await?;
@@ -988,46 +1047,7 @@ impl OrderStore {
             }
             lock_terminal_boundary(&mut tx).await?;
             let (envelope, capture) = verify_boundary(&mut tx, owner, expected).await?;
-            let inconsistent: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM orders o WHERE
-                 o.leverage IS NOT NULL OR o.margin_mode IS NOT NULL OR o.quantity<=0
-                 OR o.filled_quantity<0 OR o.filled_quantity>o.quantity
-                 OR (o.status='Filled' AND o.filled_quantity<>o.quantity))
-                 OR EXISTS(SELECT 1 FROM fills f JOIN orders o ON f.order_id=o.id
-                   WHERE f.symbol<>o.symbol OR f.venue<>o.venue OR f.side<>o.side
-                   OR f.price<=0 OR f.fee<0)"
-            ).fetch_one(&mut *tx).await?;
-            if inconsistent {
-                return Err(CheckpointStoreError::Corrupt);
-            }
-            let orders: Vec<crate::schema::OrderRow> = sqlx::query_as(
-                "SELECT * FROM orders ORDER BY id",
-            ).fetch_all(&mut *tx).await?;
-            // Match the existing fee-aware Spot recovery ordering.
-            let fills: Vec<crate::schema::FillRow> = sqlx::query_as(
-                "SELECT * FROM fills ORDER BY filled_at, venue, symbol, length(exchange_trade_id), exchange_trade_id, id",
-            ).fetch_all(&mut *tx).await?;
-            if orders.len() as i64 != expected.order_count || fills.len() as i64 != expected.fill_count {
-                return Err(CheckpointStoreError::Corrupt);
-            }
-            // Read the original accepted-submission identities under the
-            // same verified journal lock, not inferred from final status.
-            let accepted_intents: Vec<(Uuid, Decimal)> = sqlx::query_as(
-                "SELECT id, intent_ordinal FROM orders WHERE submission_state='Accepted' ORDER BY id",
-            ).fetch_all(&mut *tx).await?;
-            let orders = orders.into_iter().map(apexes_core::Order::try_from)
-                .collect::<std::result::Result<Vec<_>,_>>().map_err(|_| CheckpointStoreError::Corrupt)?;
-            let fill_delivery_order: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM fills ORDER BY delivery_seq",
-            ).fetch_all(&mut *tx).await?;
-            let terminal_delivery_order: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM orders WHERE terminal_delivery_seq IS NOT NULL ORDER BY terminal_delivery_seq",
-            ).fetch_all(&mut *tx).await?;
-            if fill_delivery_order.len() != fills.len()
-                || terminal_delivery_order.len() != accepted_intents.len() {
-                return Err(CheckpointStoreError::Corrupt);
-            }
-            Ok(CoherentRecoverySnapshot { envelope, orders, fills, capture, accepted_intents, fill_delivery_order, terminal_delivery_order })
+            read_recovery_snapshot(&mut tx, expected, envelope, capture).await
         }.await;
         let result = identity_guard.qualify(&mut tx, result).await;
         finish(tx, result).await
@@ -1048,6 +1068,75 @@ pub struct CoherentRecoverySnapshot {
     /// This is not a cross-stream callback ordering or timing receipt.
     pub fill_delivery_order: Vec<Uuid>,
     pub terminal_delivery_order: Vec<Uuid>,
+}
+
+// Only called while the selected journal and owner-bound head are locked.
+async fn read_recovery_snapshot(
+    tx: &mut Transaction<'_, Postgres>,
+    expected: &CoherentCheckpointReceipt,
+    envelope: Vec<u8>,
+    capture: Option<Vec<u8>>,
+) -> Result<CoherentRecoverySnapshot> {
+    if !(0..=2048).contains(&expected.order_count) || !(0..=8192).contains(&expected.fill_count) {
+        return Err(CheckpointStoreError::Boundary);
+    }
+    let inconsistent: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM orders o WHERE
+         o.leverage IS NOT NULL OR o.margin_mode IS NOT NULL OR o.quantity<=0
+         OR o.filled_quantity<0 OR o.filled_quantity>o.quantity
+         OR (o.status='Filled' AND o.filled_quantity<>o.quantity))
+         OR EXISTS(SELECT 1 FROM fills f JOIN orders o ON f.order_id=o.id
+           WHERE f.symbol<>o.symbol OR f.venue<>o.venue OR f.side<>o.side
+           OR f.price<=0 OR f.fee<0)",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if inconsistent {
+        return Err(CheckpointStoreError::Corrupt);
+    }
+    let orders: Vec<crate::schema::OrderRow> = sqlx::query_as("SELECT * FROM orders ORDER BY id")
+        .fetch_all(&mut **tx)
+        .await?;
+    // Match the existing fee-aware Spot recovery ordering.
+    let fills: Vec<crate::schema::FillRow> = sqlx::query_as(
+        "SELECT * FROM fills ORDER BY filled_at, venue, symbol, length(exchange_trade_id), exchange_trade_id, id",
+    ).fetch_all(&mut **tx).await?;
+    if orders.len() as i64 != expected.order_count || fills.len() as i64 != expected.fill_count {
+        return Err(CheckpointStoreError::Corrupt);
+    }
+    // Read the original accepted-submission identities under the
+    // same verified journal lock, not inferred from final status.
+    let accepted_intents: Vec<(Uuid, Decimal)> = sqlx::query_as(
+        "SELECT id, intent_ordinal FROM orders WHERE submission_state='Accepted' ORDER BY id",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    let orders = orders
+        .into_iter()
+        .map(apexes_core::Order::try_from)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| CheckpointStoreError::Corrupt)?;
+    let fill_delivery_order: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM fills ORDER BY delivery_seq")
+            .fetch_all(&mut **tx)
+            .await?;
+    let terminal_delivery_order: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM orders WHERE terminal_delivery_seq IS NOT NULL ORDER BY terminal_delivery_seq",
+    ).fetch_all(&mut **tx).await?;
+    if fill_delivery_order.len() != fills.len()
+        || terminal_delivery_order.len() != accepted_intents.len()
+    {
+        return Err(CheckpointStoreError::Corrupt);
+    }
+    Ok(CoherentRecoverySnapshot {
+        envelope,
+        orders,
+        fills,
+        capture,
+        accepted_intents,
+        fill_delivery_order,
+        terminal_delivery_order,
+    })
 }
 
 async fn verify_boundary(
