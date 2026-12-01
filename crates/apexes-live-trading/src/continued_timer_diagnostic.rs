@@ -105,3 +105,58 @@ pub async fn capture_committed_timer_diagnostic<S: Strategy>(
         .map_err(refused)?;
     Ok(capture)
 }
+
+/// Verify a bounded historical chain before replaying the original
+/// committed boundary, then compare every intermediate checkpoint.
+/// This remains an isolated read-only inspection.
+pub async fn inspect_committed_timer_history<S: Strategy>(
+    store: &mut OrderStore,
+    ems_postgres_url: &str,
+    retained: &RetainedTimerAttachment,
+    history: &apexes_backtest::timer_history::TimerHistoryReceipt,
+    segments: &[apexes_backtest::timer_history::TimerHistorySegment<'_>],
+    candidate: S,
+    mut market_path: impl FnMut(&mut S, &MarketEvent, DateTime<Utc>) -> Result<(), ApexesError>,
+) -> Result<(), ApexesError> {
+    let selected = retained.selection();
+    let expected = retained.proposed();
+    let digest = expected
+        .capture_sha256
+        .as_deref()
+        .ok_or_else(|| refused("missing selected digest"))?;
+    let (_, previous) =
+        decode_attachment(retained.attachment(), digest, &selected).map_err(refused)?;
+    history
+        .verify(selected.closing, &previous, selected.scope, segments)
+        .map_err(refused)?;
+    let (mut candidate, actual) = replay_verified_attachment(
+        store,
+        ems_postgres_url,
+        &selected,
+        expected,
+        candidate,
+        &mut market_path,
+    )
+    .await
+    .map_err(refused)?;
+    apexes_backtest::timer_history::qualify_timer_history(
+        history,
+        selected.closing,
+        &actual,
+        selected.scope,
+        segments,
+        &mut candidate,
+        market_path,
+    )
+    .map_err(refused)?;
+    store
+        .inspect_coherent_recovery(
+            selected.predecessor,
+            expected,
+            &selected.execution.owner_sha256,
+            ems_postgres_url,
+        )
+        .await
+        .map_err(refused)?;
+    Ok(())
+}

@@ -130,4 +130,5 @@ mod timer_dispatch;
 pub mod continued_timer_capture;
 pub mod supplemental_timer_evidence;
 pub mod timer_continuation;
+pub mod timer_history;
 pub mod timer_observations;
