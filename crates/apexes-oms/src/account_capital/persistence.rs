@@ -229,6 +229,30 @@ impl AccountCapitalStore {
         .bind(account)
         .fetch_one(&mut *tx)
         .await?;
+        if report {
+            if !(0..=MAX_REPORT_OPERATIONS).contains(&sequence) {
+                return Err(invalid("capital report exceeds operation bound"));
+            }
+            const MAX_BYTES: usize = 64 * 1024 * 1024;
+            let state_bytes = genesis.len().saturating_add(stored.len());
+            if state_bytes > MAX_BYTES {
+                return Err(invalid("capital report exceeds byte bound"));
+            }
+            let within_bound: bool = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(bytes),0) <= $3 FROM (
+                    SELECT octet_length(command)::bigint + octet_length(outcome)::bigint AS bytes
+                    FROM account_capital_journal WHERE account_id=$1 ORDER BY sequence LIMIT $2
+                 ) bounded",
+            )
+            .bind(account)
+            .bind(MAX_REPORT_OPERATIONS + 1)
+            .bind((MAX_BYTES - state_bytes) as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !within_bound {
+                return Err(invalid("capital report exceeds byte bound"));
+            }
+        }
         let initial: AccountCapitalState = decode(&genesis)?;
         let mut replay = match (initial.limits(), initial.attribution_genesis()) {
             (Some(limits), Some((allocations, marks))) => AccountCapitalState::new_orchestrated(
@@ -246,9 +270,6 @@ impl AccountCapitalStore {
         .map_err(invalid)?;
         if initial != replay {
             return Err(invalid("invalid capital genesis"));
-        }
-        if report && !(0..=MAX_REPORT_OPERATIONS).contains(&sequence) {
-            return Err(invalid("capital report exceeds operation bound"));
         }
         let mut builder = if report {
             Some(ReportBuilder::new(account, &genesis, &initial).map_err(invalid)?)
@@ -280,7 +301,9 @@ impl AccountCapitalStore {
                 return Err(invalid("capital journal replay mismatch"));
             }
             if let Some(builder) = &mut builder {
-                builder.record(row, &command, outcome, &replay).map_err(invalid)?;
+                builder
+                    .record(row, &command, outcome, &replay)
+                    .map_err(invalid)?;
             }
         }
         if replay != decode::<AccountCapitalState>(&stored)? {

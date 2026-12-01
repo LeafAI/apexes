@@ -238,7 +238,11 @@ impl ReportBuilder {
             return Err("report fill identities do not reconcile".into());
         }
         report.closing = state.balances().clone();
-        report.working_orders = state.reservations().values().filter(|r| !r.terminal).count() as u64;
+        report.working_orders = state
+            .reservations()
+            .values()
+            .filter(|r| !r.terminal)
+            .count() as u64;
         report.frozen = state.frozen();
         report.journal_sha256 = format!("{:x}", self.digest.finalize());
         Ok(self.report)

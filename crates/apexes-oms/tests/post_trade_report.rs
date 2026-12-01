@@ -162,7 +162,10 @@ async fn report_reconciles_native_flows_exposure_refusals_and_freeze() {
     assert_eq!(report.fees["BNB"], dec!(0.2));
     assert_eq!(report.unique_fills, 1);
     assert_eq!(report.repeated_fills, 1);
-    assert_eq!((report.applied, report.refused, report.frozen_operations), (5, 1, 2));
+    assert_eq!(
+        (report.applied, report.refused, report.frozen_operations),
+        (5, 1, 2)
+    );
     assert_eq!(report.last_applied_reconciliation, Some(6));
     assert_eq!(report.working_orders, 0);
     assert!(report.frozen);
@@ -179,7 +182,10 @@ async fn report_reconciles_native_flows_exposure_refusals_and_freeze() {
     assert_eq!(reopened.post_trade_report(&account).await.unwrap(), report);
     assert_eq!(reopened.verify(&account).await.unwrap().balances(), &closing);
     let json = serde_json::to_string(&report).unwrap();
-    assert_eq!(serde_json::from_str::<apexes_oms::account_capital::PostTradeReport>(&json).unwrap(), report);
+    assert_eq!(
+        serde_json::from_str::<apexes_oms::account_capital::PostTradeReport>(&json).unwrap(),
+        report
+    );
     // Corrupting the retained outcome must fail closed, even though the
     // separately persisted closing state was not changed.
     sqlx::query("UPDATE account_capital_journal SET outcome=$2 WHERE account_id=$1 AND sequence=2")
@@ -201,7 +207,14 @@ async fn report_refuses_truncated_or_oversized_head() {
         .initialize(&account, Amounts::from([("USDT".into(), dec!(1))]))
         .await
         .unwrap();
-    assert!(store.post_trade_report(&account).await.unwrap().exposure.is_none());
+    assert!(
+        store
+            .post_trade_report(&account)
+            .await
+            .unwrap()
+            .exposure
+            .is_none()
+    );
     for sequence in [1, MAX_REPORT_OPERATIONS + 1] {
         sqlx::query("UPDATE account_capital_state SET sequence=$2 WHERE account_id=$1")
             .bind(&account)
