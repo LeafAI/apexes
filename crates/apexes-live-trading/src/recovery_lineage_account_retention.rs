@@ -63,7 +63,10 @@ pub async fn inspect_lineage_account<S: Strategy>(
     selected.verify()?;
     receipt.validate()?;
     store
-        .verify_connected_database(selected.database)
+        .verify_recovery_inventory_lease(
+            selected.database,
+            &selected.lineage.receipt().owner_sha256,
+        )
         .await
         .map_err(refused)?;
     if receipt.sha256() != independently_selected_sha256
@@ -112,7 +115,10 @@ pub async fn inspect_lineage_account<S: Strategy>(
     )
     .await?;
     store
-        .verify_connected_database(selected.database)
+        .verify_recovery_inventory_lease(
+            selected.database,
+            &selected.lineage.receipt().owner_sha256,
+        )
         .await
         .map_err(refused)
 }

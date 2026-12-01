@@ -174,7 +174,10 @@ pub async fn collect_lineage_account<S: Strategy>(
         return Err(refused("authenticated owner mismatch"));
     }
     store
-        .verify_connected_database(selected.database)
+        .verify_recovery_inventory_lease(
+            selected.database,
+            &selected.lineage.receipt().owner_sha256,
+        )
         .await
         .map_err(refused)?;
     inspect_recovery_lineage(
@@ -187,7 +190,10 @@ pub async fn collect_lineage_account<S: Strategy>(
     )
     .await?;
     store
-        .verify_connected_database(selected.database)
+        .verify_recovery_inventory_lease(
+            selected.database,
+            &selected.lineage.receipt().owner_sha256,
+        )
         .await
         .map_err(refused)?;
     let started = Instant::now();
@@ -250,7 +256,10 @@ pub async fn collect_lineage_account<S: Strategy>(
         .await
         .map_err(refused)?;
     store
-        .verify_connected_database(selected.database)
+        .verify_recovery_inventory_lease(
+            selected.database,
+            &selected.lineage.receipt().owner_sha256,
+        )
         .await
         .map_err(refused)?;
     let inspected_at = Utc::now();
