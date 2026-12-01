@@ -4,7 +4,11 @@ use uuid::Uuid;
 
 use crate::OmsError;
 
-use super::{AccountCapitalState, Amounts, CapitalCommand, CapitalOutcome, StrategyAllocations};
+use super::report::ReportBuilder;
+use super::{
+    AccountCapitalState, Amounts, CapitalCommand, CapitalOutcome, MAX_REPORT_OPERATIONS,
+    PostTradeReport, StrategyAllocations,
+};
 
 /// All cooperating clients for an account must use the same database,
 /// schema and stable non-secret account identity. PostgreSQL serializes
@@ -199,6 +203,23 @@ impl AccountCapitalStore {
     /// Replay from genesis under the same account row lock and compare
     /// every outcome and the final state. No repair or inferred funding.
     pub async fn verify(&self, account: &str) -> Result<AccountCapitalState, OmsError> {
+        self.replay(account, false).await.map(|(state, _)| state)
+    }
+
+    /// A complete, bounded genesis-to-head report over one account's
+    /// cooperating journal writers. No exchange query or state mutation.
+    pub async fn post_trade_report(&self, account: &str) -> Result<PostTradeReport, OmsError> {
+        self.replay(account, true)
+            .await?
+            .1
+            .ok_or_else(|| invalid("missing report"))
+    }
+
+    async fn replay(
+        &self,
+        account: &str,
+        report: bool,
+    ) -> Result<(AccountCapitalState, Option<PostTradeReport>), OmsError> {
         account_id(account)?;
         let mut tx = self.pool.begin().await?;
         let (genesis, stored, sequence): (String, String, i64) = sqlx::query_as(
@@ -226,27 +247,50 @@ impl AccountCapitalStore {
         if initial != replay {
             return Err(invalid("invalid capital genesis"));
         }
-        let journal: Vec<(i64, String, String)> = sqlx::query_as(
-            "SELECT sequence,command,outcome FROM account_capital_journal
-             WHERE account_id=$1 ORDER BY sequence",
+        if report && !(0..=MAX_REPORT_OPERATIONS).contains(&sequence) {
+            return Err(invalid("capital report exceeds operation bound"));
+        }
+        let mut builder = if report {
+            Some(ReportBuilder::new(account, &genesis, &initial).map_err(invalid)?)
+        } else {
+            None
+        };
+        let journal: Vec<(i64, Uuid, String, String)> = sqlx::query_as(
+            "SELECT sequence,operation,command,outcome FROM account_capital_journal
+             WHERE account_id=$1 ORDER BY sequence LIMIT $2",
         )
         .bind(account)
+        .bind(if report {
+            MAX_REPORT_OPERATIONS + 1
+        } else {
+            i64::MAX
+        })
         .fetch_all(&mut *tx)
         .await?;
         if i64::try_from(journal.len()).ok() != Some(sequence) {
             return Err(invalid("capital journal length mismatch"));
         }
-        for (index, (ordinal, command, outcome)) in journal.into_iter().enumerate() {
-            if i64::try_from(index + 1).ok() != Some(ordinal)
-                || replay.apply(&decode(&command)?) != decode::<CapitalOutcome>(&outcome)?
+        for (index, row) in journal.iter().enumerate() {
+            let command: CapitalCommand = decode(&row.2)?;
+            let outcome: CapitalOutcome = decode(&row.3)?;
+            if i64::try_from(index + 1).ok() != Some(row.0)
+                || row.1.is_nil()
+                || replay.apply(&command) != outcome
             {
                 return Err(invalid("capital journal replay mismatch"));
+            }
+            if let Some(builder) = &mut builder {
+                builder.record(row, &command, outcome, &replay).map_err(invalid)?;
             }
         }
         if replay != decode::<AccountCapitalState>(&stored)? {
             return Err(invalid("capital state differs from journal"));
         }
+        let report = builder
+            .map(|builder| builder.finish(&replay))
+            .transpose()
+            .map_err(invalid)?;
         tx.commit().await?;
-        Ok(replay)
+        Ok((replay, report))
     }
 }
