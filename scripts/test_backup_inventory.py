@@ -3,6 +3,8 @@ import copy
 import json
 from pathlib import Path
 import tempfile
+import subprocess
+import sys
 import unittest
 
 import backup_inventory as b
@@ -122,6 +124,41 @@ class InventoryTests(unittest.TestCase):
                 pair["restore_evidence"] = self.file(path.name, b.canonical(receipt))
                 with self.assertRaises(ValueError):
                     self.check()
+
+    def test_duplicate_capture_time_not_counted_as_generation(self):
+        self.inventory["pairs"].append(self.pair("same-time", 1))
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_cli_pinned_metadata_and_no_file_mutation(self):
+        policy = b.canonical(self.policy)
+        inventory = b.canonical(self.inventory)
+        self.file("policy.json", policy)
+        self.file("inventory.json", inventory)
+        command = [sys.executable, str(Path(b.__file__).resolve()),
+                   "--policy", str(self.root / "policy.json"),
+                   "--policy-sha256", b.digest(policy),
+                   "--inventory", str(self.root / "inventory.json"),
+                   "--inventory-sha256", b.digest(inventory),
+                   "--artifact-root", str(self.root), "--as-of", str(NOW)]
+        before = {p.name: p.read_bytes() for p in self.root.iterdir()}
+        first = subprocess.run(command, capture_output=True, timeout=5, check=True)
+        second = subprocess.run(command, capture_output=True, timeout=5, check=True)
+        self.assertEqual(first.stdout, second.stdout)
+        self.assertFalse(json.loads(first.stdout)["deletion_authorized"])
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.root.iterdir()})
+        (self.root / "policy.json").write_bytes(policy + b" ")
+        refused = subprocess.run(command, capture_output=True, timeout=5)
+        self.assertEqual(refused.returncode, 2)
+        self.assertEqual(refused.stdout, b"")
+        self.assertNotIn(str(self.root).encode(), refused.stderr)
+        self.policy["min_pairs"] = 10
+        policy = b.canonical(self.policy)
+        self.file("policy.json", policy)
+        command[command.index("--policy-sha256") + 1] = b.digest(policy)
+        blocked = subprocess.run(command, capture_output=True, timeout=5)
+        self.assertEqual(blocked.returncode, 1)
+        self.assertFalse(json.loads(blocked.stdout)["inventory_ready"])
 
     def test_strict_metadata_and_reused_content(self):
         for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', b'{"a":1.5}'):

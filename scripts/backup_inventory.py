@@ -134,7 +134,7 @@ def validate_inventory(inventory, policy, as_of, root):
     pairs = inventory["pairs"]
     require(type(pairs) is list and 0 < len(pairs) <= MAX_PAIRS,
             "invalid inventory size")
-    used, ids, hashes = set(), set(), set()
+    used, ids, hashes, captures = set(), set(), set(), set()
     validated = []
     for pair in pairs:
         fields(pair, ("id", "postgres", "clickhouse", "restore_evidence"))
@@ -155,6 +155,8 @@ def validate_inventory(inventory, policy, as_of, root):
             artifacts[engine] = spec["sha256"]
         require(max(times) - min(times) <= policy["max_pair_skew_seconds"],
                 "pair time skew exceeds policy")
+        require(min(times) not in captures, "duplicate generation capture time")
+        captures.add(min(times))
         evidence = parse(checked_file(root, pair["restore_evidence"], used, metadata=True))
         fields(evidence, ("schema_version", "deployment", "pair_id", "artifacts",
                           "restored_at", "reviewer", "result"))
