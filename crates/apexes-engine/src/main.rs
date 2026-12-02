@@ -441,6 +441,10 @@ fn main() {
     // no knowledge of that marker, so a `Handle::block_on` call nested
     // underneath it no longer collides with anything.
     let _runtime_guard = runtime.enter();
+    apexes_telemetry::trace::start_local_export(
+        apexes_telemetry::trace::Service::Engine,
+        runtime.handle(),
+    );
     let strategy =
         match load_startup_strategy(&launch_config, cli.strategy_recovery_receipt.as_deref()) {
             Ok(strategy) => strategy,

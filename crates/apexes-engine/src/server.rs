@@ -422,86 +422,88 @@ async fn forward_command(
     security: &ServerSecurity,
     identity: &Identity,
 ) -> Forwarded {
-    let actor = identity.name.as_str();
-    let message: SessionMessage = match serde_json::from_str(text) {
-        Ok(message) => message,
-        Err(error) => {
-            tracing::warn!(
-                ?error,
-                "apexes-engine server: failed to parse incoming /session/ws frame as \
-                 SessionMessage, skipping"
-            );
-            return Forwarded::Skipped;
-        }
-    };
-    match message {
-        SessionMessage::Command(command) => {
-            if !identity.role.can_command() {
-                security.audit(
-                    actor,
-                    "command_denied",
-                    serde_json::to_value(&command).unwrap_or(serde_json::Value::Null),
-                );
-                return Forwarded::Denied(format!(
-                    "{actor} is a {} and may not send commands",
-                    identity.role.as_str()
-                ));
-            }
-            let is_stop = matches!(command, SessionCommand::Stop);
-            // Audited BEFORE it takes effect, so the record exists even if
-            // acting on it crashes the process.
-            security.audit(
-                actor,
-                "command",
-                serde_json::to_value(&command).unwrap_or(serde_json::Value::Null),
-            );
-            // Engage/release BEFORE forwarding: the halt must take effect
-            // even if the trading loop is stalled or already gone.
-            match (&command, kill_switch) {
-                (SessionCommand::Halt { reason, flatten }, Some(ks)) => {
-                    // Request first: the runner reads it when `engage` wakes it.
-                    if *flatten {
-                        ks.request_flatten();
-                    }
-                    ks.engage(reason.clone());
-                }
-                (SessionCommand::ResumeTrading, Some(ks)) => {
-                    if let Err(reason) = ks.try_release() {
-                        security.audit(
-                            actor,
-                            "command_denied",
-                            serde_json::json!({"command":"ResumeTrading","reason":reason}),
-                        );
-                        return Forwarded::Denied(reason.into());
-                    }
-                }
-                (SessionCommand::Halt { .. } | SessionCommand::ResumeTrading, None) => {
-                    tracing::warn!(
-                        "apexes-engine server: halt/resume received but no kill switch is configured (non-live session)"
-                    );
-                }
-                _ => {}
-            }
-            if command_tx.send(command).is_err() {
+    apexes_telemetry::trace::observe(apexes_telemetry::trace::Operation::EngineCommand, async {
+        let actor = identity.name.as_str();
+        let message: SessionMessage = match serde_json::from_str(text) {
+            Ok(message) => message,
+            Err(error) => {
                 tracing::warn!(
-                    "apexes-engine server: command_tx receiver dropped (trading loop ended), \
-                     dropping command"
+                    ?error,
+                    "apexes-engine server: failed to parse incoming /session/ws frame as \
+                     SessionMessage, skipping"
                 );
                 return Forwarded::Skipped;
             }
-            if is_stop {
-                fire_stop_signal(stop_tx).await;
+        };
+        match message {
+            SessionMessage::Command(command) => {
+                if !identity.role.can_command() {
+                    security.audit(
+                        actor,
+                        "command_denied",
+                        serde_json::to_value(&command).unwrap_or(serde_json::Value::Null),
+                    );
+                    return Forwarded::Denied(format!(
+                        "{actor} is a {} and may not send commands",
+                        identity.role.as_str()
+                    ));
+                }
+                let is_stop = matches!(command, SessionCommand::Stop);
+                // Audited BEFORE it takes effect, so the record exists even if
+                // acting on it crashes the process.
+                security.audit(
+                    actor,
+                    "command",
+                    serde_json::to_value(&command).unwrap_or(serde_json::Value::Null),
+                );
+                // Engage/release BEFORE forwarding: the halt must take effect
+                // even if the trading loop is stalled or already gone.
+                match (&command, kill_switch) {
+                    (SessionCommand::Halt { reason, flatten }, Some(ks)) => {
+                        // Request first: the runner reads it when `engage` wakes it.
+                        if *flatten {
+                            ks.request_flatten();
+                        }
+                        ks.engage(reason.clone());
+                    }
+                    (SessionCommand::ResumeTrading, Some(ks)) => {
+                        if let Err(reason) = ks.try_release() {
+                            security.audit(
+                                actor,
+                                "command_denied",
+                                serde_json::json!({"command":"ResumeTrading","reason":reason}),
+                            );
+                            return Forwarded::Denied(reason.into());
+                        }
+                    }
+                    (SessionCommand::Halt { .. } | SessionCommand::ResumeTrading, None) => {
+                        tracing::warn!(
+                            "apexes-engine server: halt/resume received but no kill switch is configured (non-live session)"
+                        );
+                    }
+                    _ => {}
+                }
+                if command_tx.send(command).is_err() {
+                    tracing::warn!(
+                        "apexes-engine server: command_tx receiver dropped (trading loop ended), \
+                         dropping command"
+                    );
+                    return Forwarded::Skipped;
+                }
+                if is_stop {
+                    fire_stop_signal(stop_tx).await;
+                }
+                Forwarded::Applied
             }
-            Forwarded::Applied
+            SessionMessage::Snapshot(_) | SessionMessage::Status(_) | SessionMessage::Error { .. } => {
+                tracing::warn!(
+                    "apexes-engine server: received an engine->client frame on /session/ws (clients \
+                     should only send Command frames), ignoring"
+                );
+                Forwarded::Skipped
+            }
         }
-        SessionMessage::Snapshot(_) | SessionMessage::Status(_) | SessionMessage::Error { .. } => {
-            tracing::warn!(
-                "apexes-engine server: received an engine->client frame on /session/ws (clients \
-                 should only send Command frames), ignoring"
-            );
-            Forwarded::Skipped
-        }
-    }
+    }).await
 }
 
 /// Sends on `stop_tx` exactly once across however many times this is

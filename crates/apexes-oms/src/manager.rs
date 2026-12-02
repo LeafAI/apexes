@@ -1063,112 +1063,117 @@ impl OrderManager {
         parent: Option<Uuid>,
         correlation: (Option<crate::IntentLink>, Option<crate::ChildLink>),
     ) -> Result<OrderId, OmsError> {
-        let (link, child) = correlation;
-        if let Some(kill_switch) = &self.kill_switch
-            && kill_switch.blocks_submissions()
-        {
-            apexes_telemetry::metrics()
-                .orders_submitted
-                .with_label_values(&[apexes_telemetry::order_result::HALTED])
-                .inc();
-            return Err(OmsError::TradingHalted {
-                reason: kill_switch
-                    .reason()
-                    .or_else(|| kill_switch.health_reason())
-                    .unwrap_or_default(),
-            });
-        }
-        if let Some(delivery) = &self.fill_delivery {
-            let reason = if delivery.terminal_failed {
-                Some("live terminal notification progress requires recovery")
-            } else if delivery.notification_failed {
-                Some("live fill notification progress requires recovery")
-            } else if delivery.dirty || delivery.failed {
-                Some("durable executions await ledger acknowledgement")
-            } else {
-                None
-            };
-            if let Some(reason) = reason {
+        apexes_telemetry::trace::observe(apexes_telemetry::trace::Operation::OmsSubmit, async {
+            let (link, child) = correlation;
+            if let Some(kill_switch) = &self.kill_switch
+                && kill_switch.blocks_submissions()
+            {
+                apexes_telemetry::metrics()
+                    .orders_submitted
+                    .with_label_values(&[apexes_telemetry::order_result::HALTED])
+                    .inc();
                 return Err(OmsError::TradingHalted {
-                    reason: reason.into(),
+                    reason: kill_switch
+                        .reason()
+                        .or_else(|| kill_switch.health_reason())
+                        .unwrap_or_default(),
                 });
             }
-        }
-        if self.reservation_breached {
-            self.report_health_fault(
-                "managed spot reservation exceeded; audited reconciliation required",
-            );
-            return Err(OmsError::TradingHalted {
-                reason: "persisted reservation breach requires reconciliation".into(),
-            });
-        }
-        let requested_quantity = intent.quantity;
-        let reservation = match self.validate_managed_spot_order(&mut intent).await {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                if matches!(error, OmsError::QueryFailed { .. }) {
-                    self.report_health_fault("managed spot inventory persistence unavailable");
-                }
-                return Err(error);
-            }
-        };
-        if exact_quantity && requested_quantity != intent.quantity {
-            return Err(OmsError::OrderRejected {
-                reason: "EMS child quantity must already conform to current exchange rules".into(),
-            });
-        }
-        if let Some(r) = &reservation {
-            self.store.check_parent_capital(parent, &intent, r).await?;
-        }
-        let mut risk_intent = intent.clone();
-        let mut risk_positions = positions.clone();
-        if let Some(evidence) = &reservation {
-            if risk_intent.price.is_none() {
-                risk_intent.price = Some(evidence.reference_price);
-            }
-            // The position cap must not depend on a caller supplying a
-            // snapshot (EMS children supply none). This quantity-only
-            // risk input is never published as a recovered cost basis.
-            if intent.side == Side::Buy {
-                let position = risk_positions
-                    .entry(intent.symbol.clone())
-                    .or_insert(Position {
-                        symbol: intent.symbol.clone(),
-                        quantity: Decimal::ZERO,
-                        average_entry_price: Decimal::ZERO,
-                        leverage: None,
-                        margin_mode: None,
-                        allocated_margin: Decimal::ZERO,
+            if let Some(delivery) = &self.fill_delivery {
+                let reason = if delivery.terminal_failed {
+                    Some("live terminal notification progress requires recovery")
+                } else if delivery.notification_failed {
+                    Some("live fill notification progress requires recovery")
+                } else if delivery.dirty || delivery.failed {
+                    Some("durable executions await ledger acknowledgement")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    return Err(OmsError::TradingHalted {
+                        reason: reason.into(),
                     });
-                position.quantity = evidence.owned_quantity;
+                }
             }
-        }
-        if let Some(checker) = &self.risk_checker
-            && let Err(violations) = checker.check(
-                &risk_intent,
-                &risk_positions,
-                balances,
-                &self.open_orders,
-                Utc::now(),
-            )
-        {
-            apexes_telemetry::metrics()
-                .orders_submitted
-                .with_label_values(&[apexes_telemetry::order_result::RISK_REJECTED])
-                .inc();
-            return Err(OmsError::RiskCheckFailed { violations });
-        }
+            if self.reservation_breached {
+                self.report_health_fault(
+                    "managed spot reservation exceeded; audited reconciliation required",
+                );
+                return Err(OmsError::TradingHalted {
+                    reason: "persisted reservation breach requires reconciliation".into(),
+                });
+            }
+            let requested_quantity = intent.quantity;
+            let reservation = match self.validate_managed_spot_order(&mut intent).await {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    if matches!(error, OmsError::QueryFailed { .. }) {
+                        self.report_health_fault("managed spot inventory persistence unavailable");
+                    }
+                    return Err(error);
+                }
+            };
+            if exact_quantity && requested_quantity != intent.quantity {
+                return Err(OmsError::OrderRejected {
+                    reason: "EMS child quantity must already conform to current exchange rules"
+                        .into(),
+                });
+            }
+            if let Some(r) = &reservation {
+                self.store.check_parent_capital(parent, &intent, r).await?;
+            }
+            let mut risk_intent = intent.clone();
+            let mut risk_positions = positions.clone();
+            if let Some(evidence) = &reservation {
+                if risk_intent.price.is_none() {
+                    risk_intent.price = Some(evidence.reference_price);
+                }
+                // The position cap must not depend on a caller supplying a
+                // snapshot (EMS children supply none). This quantity-only
+                // risk input is never published as a recovered cost basis.
+                if intent.side == Side::Buy {
+                    let position =
+                        risk_positions
+                            .entry(intent.symbol.clone())
+                            .or_insert(Position {
+                                symbol: intent.symbol.clone(),
+                                quantity: Decimal::ZERO,
+                                average_entry_price: Decimal::ZERO,
+                                leverage: None,
+                                margin_mode: None,
+                                allocated_margin: Decimal::ZERO,
+                            });
+                    position.quantity = evidence.owned_quantity;
+                }
+            }
+            if let Some(checker) = &self.risk_checker
+                && let Err(violations) = checker.check(
+                    &risk_intent,
+                    &risk_positions,
+                    balances,
+                    &self.open_orders,
+                    Utc::now(),
+                )
+            {
+                apexes_telemetry::metrics()
+                    .orders_submitted
+                    .with_label_values(&[apexes_telemetry::order_result::RISK_REJECTED])
+                    .inc();
+                return Err(OmsError::RiskCheckFailed { violations });
+            }
 
-        let result = self
-            .place_order(intent, false, reservation, parent, link, child)
-            .await;
-        if matches!(
-            &result,
-            Err(OmsError::QueryFailed { .. } | OmsError::SubmissionUnresolved { .. })
-        ) {
-            self.report_health_fault("OMS submission persistence or reconciliation failed");
-        }
-        result
+            let result = self
+                .place_order(intent, false, reservation, parent, link, child)
+                .await;
+            if matches!(
+                &result,
+                Err(OmsError::QueryFailed { .. } | OmsError::SubmissionUnresolved { .. })
+            ) {
+                self.report_health_fault("OMS submission persistence or reconciliation failed");
+            }
+            result
+        })
+        .await
     }
 
     pub fn report_health_fault(&self, reason: &'static str) {
@@ -1474,10 +1479,16 @@ impl OrderManager {
         }
 
         let submit_started = std::time::Instant::now();
-        let outcome = match market_buy_cap {
-            Some(cap) => self.gateway.submit_bounded_spot_buy(&order, cap).await,
-            None => self.gateway.submit_order(&order).await,
-        };
+        let outcome = apexes_telemetry::trace::observe(
+            apexes_telemetry::trace::Operation::ExchangeSubmit,
+            async {
+                match market_buy_cap {
+                    Some(cap) => self.gateway.submit_bounded_spot_buy(&order, cap).await,
+                    None => self.gateway.submit_order(&order).await,
+                }
+            },
+        )
+        .await;
         let telemetry = apexes_telemetry::metrics();
         telemetry.observe_submit_latency(submit_started.elapsed());
         telemetry

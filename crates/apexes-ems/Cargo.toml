@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 apexes-core = { path = "../apexes-core" }
 apexes-oms = { path = "../apexes-oms" }
+apexes-telemetry = { path = "../apexes-telemetry" }
 apexes-strategy = { path = "../apexes-strategy" }
 apexes-storage = { path = "../apexes-storage" }
 tokio = { workspace = true, features = ["time", "sync"] }

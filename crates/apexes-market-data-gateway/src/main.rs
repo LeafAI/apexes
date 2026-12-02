@@ -361,7 +361,13 @@ fn main() {
             panic!("apexes-market-data-gateway: failed to build tokio runtime: {error}")
         });
 
-    runtime.block_on(run(cli, port));
+    runtime.block_on(async {
+        apexes_telemetry::trace::start_local_export(
+            apexes_telemetry::trace::Service::MarketGateway,
+            runtime.handle(),
+        );
+        run(cli, port).await;
+    });
 }
 
 fn load_metrics_token(

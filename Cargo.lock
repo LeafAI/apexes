@@ -364,6 +364,7 @@ dependencies = [
  "apexes-oms",
  "apexes-storage",
  "apexes-strategy",
+ "apexes-telemetry",
  "async-trait",
  "chrono",
  "rust_decimal",
@@ -866,8 +867,13 @@ name = "apexes-telemetry"
 version = "0.1.0"
 dependencies = [
  "prometheus",
+ "reqwest",
+ "serde_json",
+ "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+ "wiremock",
 ]
 
 [[package]]

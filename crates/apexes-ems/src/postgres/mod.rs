@@ -682,9 +682,9 @@ impl SchedulingDeps {
         // happens entirely through `OrderManager`'s own persisted
         // state (`apply_exchange_update`/`reconcile()`), not through
         // this return value.
-        let (child_order_id, _fills) = self
-            .sink
-            .submit_dispatched_child(parent_id, dispatch_id, ChildOrderIntent {
+        let (child_order_id, _fills) = apexes_telemetry::trace::observe(
+            apexes_telemetry::trace::Operation::EmsDispatch,
+            self.sink.submit_dispatched_child(parent_id, dispatch_id, ChildOrderIntent {
                 symbol: row.symbol.clone(),
                 venue,
                 // See in_memory/routing.rs's Fixed-routing note (Task
@@ -705,7 +705,8 @@ impl SchedulingDeps {
                 // threads them correctly.
                 leverage: None,
                 margin_mode: None,
-            })
+            }),
+        )
             .await
             .inspect_err(|_| tracing::info!(target: "apexes::decision", stage = "ems_child_failed", parent_id = %parent_id.0, reason = "child_submission_failed"))?;
         // Record the accepted child even if the subsequent persistence fails.
