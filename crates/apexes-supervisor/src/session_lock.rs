@@ -39,7 +39,9 @@ impl Supervisor {
             .map_err(io)?;
         let meta = file.metadata().map_err(io)?;
         if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 {
-            return Err(io(std::io::Error::other("session lock must be a private regular file")));
+            return Err(io(std::io::Error::other(
+                "session lock must be a private regular file",
+            )));
         }
         match file.try_lock() {
             Ok(()) => Ok(file),
