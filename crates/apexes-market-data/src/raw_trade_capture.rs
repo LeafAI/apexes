@@ -5,6 +5,8 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::time::Duration;
 
+pub mod set;
+
 const MAX_FRAME_BYTES: usize = 4096;
 const MAX_ROWS: usize = 8194;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
