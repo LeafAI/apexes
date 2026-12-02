@@ -40,6 +40,7 @@ pub enum Refusal {
     Unavailable,
     InvalidSignature,
     RotationConflict,
+    AuditUnavailable,
 }
 
 impl std::fmt::Display for Refusal {
@@ -50,6 +51,7 @@ impl std::fmt::Display for Refusal {
             Self::Unavailable => "custody unavailable or refused",
             Self::InvalidSignature => "custody signature verification failed",
             Self::RotationConflict => "custody rotation refused",
+            Self::AuditUnavailable => "custody audit unavailable",
         })
     }
 }
@@ -98,11 +100,29 @@ pub trait Provider: Send + Sync {
 pub struct VerifiedSigner<P> {
     binding: KeyBinding,
     provider: P,
+    audit: Option<std::sync::Arc<crate::AuditLog>>,
 }
 
 impl<P: Provider> VerifiedSigner<P> {
     pub fn new(binding: KeyBinding, provider: P) -> Self {
-        Self { binding, provider }
+        Self { binding, provider, audit: None }
+    }
+
+    /// When enabled, refuse to deliver a signature without a durably
+    /// acknowledged audit record. This cannot undo provider side effects.
+    pub fn with_audit(mut self, audit: std::sync::Arc<crate::AuditLog>) -> Self {
+        self.audit = Some(audit);
+        self
+    }
+
+    fn record(&self, purpose: Purpose, outcome: &'static str) -> Result<(), Refusal> {
+        if let Some(audit) = &self.audit {
+            audit.try_record("custody", "signature", &serde_json::json!({
+                "purpose": purpose.code(),
+                "outcome": outcome
+            })).map_err(|_| Refusal::AuditUnavailable)?;
+        }
+        Ok(())
     }
 
     pub fn binding(&self) -> &KeyBinding {
@@ -111,11 +131,20 @@ impl<P: Provider> VerifiedSigner<P> {
 
     pub fn sign(&self, purpose: Purpose, message: &[u8]) -> Result<[u8; 64], Refusal> {
         if purpose != self.binding.purpose || message.is_empty() || message.len() > MAX_MESSAGE_BYTES {
+            self.record(purpose, "invalid_message")?;
             return Err(Refusal::InvalidMessage);
         }
-        let signature = self.provider.sign(&self.binding, message)?;
-        self.binding.verify(message, &signature)?;
-        Ok(signature)
+        self.record(purpose, "requested")?;
+        let result = self.provider.sign(&self.binding, message).and_then(|signature| {
+            self.binding.verify(message, &signature)?;
+            Ok(signature)
+        });
+        self.record(purpose, match &result {
+            Ok(_) => "verified",
+            Err(Refusal::InvalidSignature) => "invalid_signature",
+            Err(_) => "refused",
+        })?;
+        result
     }
 }
 
@@ -260,6 +289,26 @@ mod tests {
         assert_eq!(old.rotate(&old, second.binding("v2", Purpose::BinanceSubscription)), Err(Refusal::RotationConflict));
         assert!(!format!("{old:?}").contains("v1"));
         assert!(KeyBinding::new("bad/version".into(), [7; 32], Purpose::SolanaMessage).is_err());
+    }
+
+    #[test]
+    fn audit_retains_only_fixed_purpose_and_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custody.jsonl");
+        let audit = std::sync::Arc::new(crate::AuditLog::open(&path).unwrap());
+        let fixture = Fixture::new(3);
+        let binding = fixture.binding("private-key-reference", Purpose::SolanaMessage);
+        let signer = VerifiedSigner::new(binding, fixture).with_audit(audit);
+        signer.sign(Purpose::SolanaMessage, b"private-transaction-payload").unwrap();
+        assert_eq!(signer.sign(Purpose::BinanceSubscription, b"private-transaction-payload"), Err(Refusal::InvalidMessage));
+        let contents = std::fs::read_to_string(path).unwrap();
+        assert!(!contents.contains("private-key-reference"));
+        assert!(!contents.contains("private-transaction-payload"));
+        let rows: Vec<serde_json::Value> = contents.lines().map(|row| serde_json::from_str(row).unwrap()).collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["detail"], serde_json::json!({"purpose": 2, "outcome": "requested"}));
+        assert_eq!(rows[1]["detail"], serde_json::json!({"purpose": 2, "outcome": "verified"}));
+        assert_eq!(rows[2]["detail"], serde_json::json!({"purpose": 1, "outcome": "invalid_message"}));
     }
 
     #[cfg(unix)]
