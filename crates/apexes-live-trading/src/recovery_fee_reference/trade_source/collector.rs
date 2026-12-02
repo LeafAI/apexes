@@ -42,6 +42,7 @@ pub struct CollectorSelection<'a> {
 pub struct VerifiedCollectorOutput {
     completion: CollectorCompletion,
     wire: Vec<u8>,
+    interior_count: usize,
 }
 
 impl CollectorSelection<'_> {
@@ -86,6 +87,7 @@ impl CollectorSelection<'_> {
         }
         .decode_through(c.finished_at)?;
         if rows.len() < 2
+            || rows.len() - 2 > super::MAX_ROWS
             || rows.iter().any(|r| r.symbol != c.symbol)
             || rows[0].timestamp > c.start
             || rows[rows.len() - 1].timestamp <= c.end
@@ -105,6 +107,7 @@ impl CollectorSelection<'_> {
         Ok(VerifiedCollectorOutput {
             completion: c,
             wire,
+            interior_count: rows.len() - 2,
         })
     }
 
@@ -167,6 +170,7 @@ pub fn verify_collector_set(
     }
     let mut seen = BTreeSet::new();
     let mut total_bytes = 0usize;
+    let mut interior = 0usize;
     let mut rows = Vec::new();
     for output in outputs {
         let c = &output.completion;
@@ -185,6 +189,10 @@ pub fn verify_collector_set(
         if total_bytes > MAX_WIRE {
             return Err(E::FeeMismatch);
         }
+        interior = interior
+            .checked_add(output.interior_count)
+            .filter(|n| *n <= super::MAX_ROWS)
+            .ok_or(E::FeeMismatch)?;
         rows.extend(output.wire_selection().decode_through(c.finished_at)?);
         if rows.len() > 8192 + 256 {
             return Err(E::FeeMismatch);

@@ -91,6 +91,7 @@ impl CollectorManifestSelection<'_> {
             .map_err(|_| E::FeeMismatch)?;
         let m = self.decode(&bytes)?;
         let mut remaining = MAX_WIRE;
+        let mut remaining_interior = super::super::MAX_ROWS;
         let mut outputs = Vec::with_capacity(m.entries.len());
         for entry in &m.entries {
             let child = directory.join(&entry.symbol);
@@ -99,17 +100,19 @@ impl CollectorManifestSelection<'_> {
             let wire = read_bounded_receipt_file(&child.join("trades.json"), remaining)
                 .map_err(|_| E::FeeMismatch)?;
             remaining = remaining.checked_sub(wire.len()).ok_or(E::FeeMismatch)?;
-            outputs.push(
-                CollectorSelection {
-                    receipt_sha256: &entry.completion_sha256,
-                    network: self.network,
-                    symbol: &entry.symbol,
-                    start: self.start,
-                    end: self.end,
-                    inspected_at: self.inspected_at,
-                }
-                .verify(&receipt, wire)?,
-            );
+            let output = CollectorSelection {
+                receipt_sha256: &entry.completion_sha256,
+                network: self.network,
+                symbol: &entry.symbol,
+                start: self.start,
+                end: self.end,
+                inspected_at: self.inspected_at,
+            }
+            .verify(&receipt, wire)?;
+            remaining_interior = remaining_interior
+                .checked_sub(output.interior_count)
+                .ok_or(E::FeeMismatch)?;
+            outputs.push(output);
         }
         Ok(outputs)
     }
@@ -125,11 +128,17 @@ mod tests {
         DateTime::from_timestamp_millis(ms).unwrap()
     }
     fn fixture(dir: &Path) -> Manifest {
+        fixture_counts(dir, [0, 0])
+    }
+    fn fixture_counts(dir: &Path, counts: [usize; 2]) -> Manifest {
         let mut entries = Vec::new();
-        for symbol in ["BTCUSDT", "ETHUSDT"] {
+        for (symbol, count) in ["BTCUSDT", "ETHUSDT"].into_iter().zip(counts) {
             let child = dir.join(symbol);
             std::fs::create_dir(&child).unwrap();
-            let wire = serde_json::to_vec(&[100, 201].iter().enumerate().map(|(i, t)| json!({"e":"trade","E":t,"s":symbol,"t":i+1,"p":"1","q":"1","T":t,"m":false})).collect::<Vec<_>>()).unwrap();
+            let times = std::iter::once(100)
+                .chain(std::iter::repeat_n(150, count))
+                .chain(std::iter::once(201));
+            let wire = serde_json::to_vec(&times.enumerate().map(|(i, t)| json!({"e":"trade","E":t,"s":symbol,"t":i+1,"p":"1","q":"1","T":t,"m":false})).collect::<Vec<_>>()).unwrap();
             let c = CollectorCompletion {
                 version: 1,
                 network: BinanceNetwork::Testnet,
@@ -169,6 +178,27 @@ mod tests {
             inspected_at: at(300),
         }
     }
+    #[test]
+    fn complete_manifest_refuses_excess_interior_trades() {
+        for (counts, accepted) in [
+            ([4096, 4096], true),
+            ([4096, 4097], false),
+            ([8193, 0], false),
+        ] {
+            let dir = std::env::temp_dir()
+                .join(format!("apexes-manifest-capacity-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let manifest = fixture_counts(&dir, counts);
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            let hash = format!("{:x}", Sha256::digest(&bytes));
+            std::fs::write(dir.join("set-completion.json"), bytes).unwrap();
+            let scope = vec!["BTCUSDT".into(), "ETHUSDT".into()];
+            let result = selection(&hash, &scope).read(&dir);
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(result.is_ok(), accepted, "{counts:?}");
+        }
+    }
+
     #[test]
     fn requires_selected_terminal_manifest_and_every_exact_child() {
         let dir =
