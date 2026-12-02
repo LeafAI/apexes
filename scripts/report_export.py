@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import uuid
 
@@ -35,13 +36,32 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def read_bytes(path, limit=MAX_BYTES):
-    path = Path(path)
-    require(path.is_file() and not path.is_symlink(), "expected a regular input file")
-    with path.open("rb") as stream:
+def file_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def read_bytes(path, limit=MAX_BYTES, *, dir_fd=None, private=False):
+    # The caller protects ancestors; verify the actual opened leaf rather
+    # than inspecting a path and then opening a potentially different file.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=dir_fd)
+    except OSError as exc:
+        raise ValueError("cannot open regular input file") from exc
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1,
+                "expected singly linked regular input file")
+        if private:
+            require(before.st_uid == os.geteuid() and stat.S_IMODE(before.st_mode) == 0o600,
+                    "bundle file must be private and owned by caller")
+        require(0 < before.st_size <= limit, "input size outside bounds")
         data = stream.read(limit + 1)
-    require(0 < len(data) <= limit, "input size outside bounds")
-    return data
+        after = os.fstat(stream.fileno())
+        require(len(data) == before.st_size and file_identity(before) == file_identity(after),
+                "input changed during read")
+        return data
 
 
 def unique_pairs(pairs):
