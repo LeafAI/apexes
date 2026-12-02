@@ -413,4 +413,29 @@ mod tests {
         };
         assert!(capture.verify(&opening).is_err());
     }
+    #[test]
+    fn detached_verifier_refuses_unqualified_policy_even_with_matching_digest() {
+        for margin in [false, true] {
+            let (previous, mut capture) = fixture();
+            let scope = scope();
+            capture.market.margin_monitor_unqualified = margin;
+            capture.market.market_monitor_unqualified = !margin;
+            // The market codec alone accepts these legacy unqualified flags.
+            assert!(capture.market.encode_durable().is_ok());
+            let opening = ContinuedTimerOpening {
+                checkpoint: &capture.predecessor,
+                expected: &previous.receipt,
+                previous: &previous,
+                scope: &scope,
+            };
+            let bytes = serde_json::to_vec(&capture).unwrap();
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            assert!(
+                ContinuedTimerCapture::decode_verified(&bytes, &digest, &opening)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unsupported diagnostic policy")
+            );
+        }
+    }
 }
