@@ -853,6 +853,65 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
     assert!(retained.write_new(&observation_path).is_err());
     let retained =
         apexes_live_trading::ObservationBoundaryEvidence::read(&observation_path).unwrap();
+    // Independently preserve the exact canonical envelope digest, separate
+    // from the selected committed checkpoint and journal metadata.
+    let selected_path = dir.join("selected-observation.json");
+    let selected_digest = retained.retain_selected_envelope(&selected_path).unwrap();
+    assert!(retained.retain_selected_envelope(&selected_path).is_err());
+    assert_eq!(
+        apexes_live_trading::ObservationBoundaryEvidence::read_selected_envelope(
+            &selected_path,
+            &selected_digest
+        )
+        .unwrap(),
+        retained
+    );
+    assert!(
+        apexes_live_trading::ObservationBoundaryEvidence::read_selected_envelope(
+            &selected_path,
+            &"0".repeat(64)
+        )
+        .is_err()
+    );
+    let mut alternative_records = records.clone();
+    if let MarketEvent::Trade(t) = &mut alternative_records[0].event {
+        t.price = dec!(101);
+    }
+    let alternative_history = apexes_backtest::observation_receipt::ObservationReceipt::build(
+        selection.receipt().cursor,
+        receipt.checkpoint.cursor,
+        captured.receipt.clock,
+        &scope,
+        &alternative_records,
+    )
+    .unwrap();
+    let alternative = apexes_live_trading::ObservationBoundaryEvidence::new(
+        OWNER_SHA256.into(),
+        selection.receipt().clone(),
+        receipt.clone(),
+        alternative_history,
+    )
+    .unwrap();
+    let alternative_path = dir.join("alternative-observation.json");
+    let alternative_digest = alternative
+        .retain_selected_envelope(&alternative_path)
+        .unwrap();
+    assert_ne!(selected_digest, alternative_digest);
+    assert!(
+        apexes_live_trading::ObservationBoundaryEvidence::read_selected_envelope(
+            &alternative_path,
+            &selected_digest
+        )
+        .is_err()
+    );
+    assert_eq!(
+        apexes_live_trading::ObservationBoundaryEvidence::read_selected_envelope(
+            &alternative_path,
+            &alternative_digest
+        )
+        .unwrap(),
+        alternative
+    );
     let independent_observation_receipt = retained.clone();
     coherent
         .inspect_observation_evidence(&mut store, &fixture.url, &retained, &scope, &records)
