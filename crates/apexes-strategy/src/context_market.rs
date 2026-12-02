@@ -38,6 +38,7 @@ pub struct InstrumentContext<'a> {
     rules_source: Option<RuleContextSource>,
     historical_rules: Option<&'a HistoricalRuleContext>,
     margin_input_coverage: Option<crate::MarginInputCoverage>,
+    observed_funding: Option<&'a crate::ObservedFundingContext>,
 }
 
 impl<'a> InstrumentContext<'a> {
@@ -58,6 +59,7 @@ impl<'a> InstrumentContext<'a> {
             instrument,
             historical_rules: None,
             margin_input_coverage: None,
+            observed_funding: None,
             rules: rules.get(&instrument.symbol),
             rules_source: rules
                 .get(&instrument.symbol)
@@ -124,6 +126,20 @@ impl<'a> InstrumentContext<'a> {
 
     pub fn margin_input_coverage(self) -> Option<crate::MarginInputCoverage> {
         self.margin_input_coverage
+    }
+
+    /// Attach only a final historical rate for this exact callback boundary.
+    pub fn with_observed_funding(
+        mut self,
+        observation: Option<&'a crate::ObservedFundingContext>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        self.observed_funding = observation.filter(|o| o.matches_at(self.instrument, now));
+        self
+    }
+
+    pub fn observed_funding(self) -> Option<&'a crate::ObservedFundingContext> {
+        self.observed_funding
     }
 
     pub fn matches(self, event: &MarketEvent) -> bool {

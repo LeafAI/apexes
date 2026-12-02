@@ -52,7 +52,7 @@ fn depth(seconds: i64, price: Decimal) -> MarketEvent {
         timestamp: at(seconds),
     })
 }
-struct RoundTrip(Side);
+struct RoundTrip(Side, apexes_strategy::drift_dsl::DriftScriptStrategy);
 impl Strategy for RoundTrip {
     fn on_market_event(&mut self, event: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
         let costs = ctx.costs.as_ref().expect("frozen simulated fee context");
@@ -60,6 +60,37 @@ impl Strategy for RoundTrip {
         // is not a fixed assumption or a prediction for the next interval.
         assert_eq!(costs.funding_rate_bps(), None);
         assert_eq!(costs.estimate_funding_payment(dec!(1000)), None);
+        let observed = ctx.market.unwrap().observed_funding();
+        let expected = if ctx.now == at(10) {
+            Some((dec!(10), dec!(120), dec!(0.12)))
+        } else if ctx.now == at(28810) {
+            Some((dec!(-5), dec!(110), dec!(-0.055)))
+        } else {
+            None
+        };
+        if let Some((rate, price, payment)) = expected {
+            let observed = observed.expect("exact boundary context");
+            assert_eq!(observed.boundary, ctx.now);
+            assert_eq!(observed.published_at, ctx.now);
+            assert_eq!(observed.source_id, "fixture final settlement rates v1");
+            assert_eq!(observed.quote_currency, "USDT");
+            assert_eq!(observed.rate_bps, rate);
+            assert_eq!(observed.settlement_price, price);
+            assert_eq!(observed.estimate_payment(Decimal::ONE), Some(payment));
+            assert_eq!(observed.estimate_payment(-Decimal::ONE), Some(-payment));
+        } else {
+            assert!(observed.is_none());
+        }
+        let marker = self.1.on_market_event(event, ctx);
+        assert_eq!(marker.len(), 1);
+        assert_eq!(
+            marker[0].quantity,
+            if expected.is_some() {
+                dec!(2)
+            } else {
+                Decimal::ONE
+            }
+        );
         let MarketEvent::Trade(t) = event else {
             return vec![];
         };
@@ -229,102 +260,123 @@ async fn replay(
         config,
         &registry,
         &InMemoryMarketDataSource::new(events),
-        RoundTrip(side),
+        RoundTrip(
+            side,
+            apexes_strategy::drift_dsl::DriftScriptStrategy::from_file(
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/observed_funding_context.drift"),
+            )
+            .unwrap(),
+        ),
     )
     .await
 }
 
-#[tokio::test]
-async fn observed_rates_reconcile_actual_cash_and_fee_adjusted_realized_pnl() {
-    for (side, net, final_equity) in [
-        (Side::Buy, dec!(-0.065), dec!(1009.725)),
-        (Side::Sell, dec!(0.065), dec!(989.855)),
-    ] {
-        let report = replay(side, false, false, false, 0).await.unwrap();
-        let repeated = replay(side, false, false, false, 0).await.unwrap();
-        assert_eq!(
-            canonical_report_sha256(&report).unwrap(),
-            canonical_report_sha256(&repeated).unwrap()
-        );
-        assert_eq!(report.trades.len(), 2);
-        let Some(BenchmarkEvidence::LeveragedAvailable { comparison, .. }) = &report.benchmark
-        else {
-            panic!(
-                "expected reconciled leveraged comparison: {:?}",
-                report.benchmark
+#[test]
+fn observed_rates_reconcile_actual_cash_and_fee_adjusted_realized_pnl() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    futures::executor::block_on(async {
+        for (side, net, final_equity) in [
+            (Side::Buy, dec!(-0.065), dec!(1009.725)),
+            (Side::Sell, dec!(0.065), dec!(989.855)),
+        ] {
+            let report = replay(side, false, false, false, 0).await.unwrap();
+            let repeated = replay(side, false, false, false, 0).await.unwrap();
+            assert_eq!(
+                canonical_report_sha256(&report).unwrap(),
+                canonical_report_sha256(&repeated).unwrap()
             );
-        };
-        assert_eq!(comparison.final_strategy_equity, final_equity);
-        assert_eq!(comparison.final_benchmark_equity, dec!(1200));
-        let funding = report.funding.as_ref().unwrap();
-        assert_eq!(funding.rate_bps, None);
-        assert_eq!(funding.settlements.len(), 2);
-        assert_eq!(funding.observed_settlement_passes, 2);
-        assert!(funding.observed_policy.is_some());
-        assert!(
-            funding
-                .settlements
-                .iter()
-                .all(|s| s.boundary == s.observed_at
-                    && s.movement.price_source == FundingPriceSource::ObservedSettlement)
-        );
-        let SymbolFunding::Available(totals) = &funding.per_symbol["BTCUSDT"] else {
-            panic!("unavailable funding")
-        };
-        assert_eq!(totals.net_funding, net);
-        let (income, expenses) = if side == Side::Buy {
-            (dec!(0.055), dec!(0.12))
-        } else {
-            (dec!(0.12), dec!(0.055))
-        };
-        assert_eq!((totals.income, totals.expenses), (income, expenses));
-        assert_eq!(report.equity_curve.last().unwrap().1, final_equity);
-        assert_eq!(
-            totals.net_realized_plus_funding,
-            Some(final_equity - dec!(1000))
-        );
-        let encoded = serde_json::to_string(funding).unwrap();
-        assert_eq!(
-            serde_json::from_str::<apexes_backtest::funding_attribution::FundingReport>(&encoded)
+            assert_eq!(report.trades.len(), 2);
+            let Some(BenchmarkEvidence::LeveragedAvailable { comparison, .. }) = &report.benchmark
+            else {
+                panic!(
+                    "expected reconciled leveraged comparison: {:?}",
+                    report.benchmark
+                );
+            };
+            assert_eq!(comparison.final_strategy_equity, final_equity);
+            assert_eq!(comparison.final_benchmark_equity, dec!(1200));
+            let funding = report.funding.as_ref().unwrap();
+            assert_eq!(funding.rate_bps, None);
+            assert_eq!(funding.settlements.len(), 2);
+            assert_eq!(funding.observed_settlement_passes, 2);
+            assert!(funding.observed_policy.is_some());
+            assert!(
+                funding
+                    .settlements
+                    .iter()
+                    .all(|s| s.boundary == s.observed_at
+                        && s.movement.price_source == FundingPriceSource::ObservedSettlement)
+            );
+            let SymbolFunding::Available(totals) = &funding.per_symbol["BTCUSDT"] else {
+                panic!("unavailable funding")
+            };
+            assert_eq!(totals.net_funding, net);
+            let (income, expenses) = if side == Side::Buy {
+                (dec!(0.055), dec!(0.12))
+            } else {
+                (dec!(0.12), dec!(0.055))
+            };
+            assert_eq!((totals.income, totals.expenses), (income, expenses));
+            assert_eq!(report.equity_curve.last().unwrap().1, final_equity);
+            assert_eq!(
+                totals.net_realized_plus_funding,
+                Some(final_equity - dec!(1000))
+            );
+            let encoded = serde_json::to_string(funding).unwrap();
+            assert_eq!(
+                serde_json::from_str::<apexes_backtest::funding_attribution::FundingReport>(
+                    &encoded
+                )
                 .unwrap(),
-            *funding
+                *funding
+            );
+        }
+    });
+}
+
+#[test]
+fn missing_rate_gap_and_conflicting_fixed_rate_are_rejected() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    futures::executor::block_on(async {
+        assert!(
+            replay(Side::Buy, true, false, false, 0)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("missing boundary observation")
         );
-    }
+        assert!(
+            replay(Side::Buy, false, true, false, 0)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("boundary")
+        );
+        assert!(
+            replay(Side::Buy, false, false, true, 0)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("no fixed funding rate")
+        );
+    });
 }
 
-#[tokio::test]
-async fn missing_rate_gap_and_conflicting_fixed_rate_are_rejected() {
-    assert!(
-        replay(Side::Buy, true, false, false, 0)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("missing boundary observation")
-    );
-    assert!(
-        replay(Side::Buy, false, true, false, 0)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("boundary")
-    );
-    assert!(
-        replay(Side::Buy, false, false, true, 0)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("no fixed funding rate")
-    );
-}
-
-#[tokio::test]
-async fn bar_close_not_open_time_determines_observed_boundary_coverage() {
-    let error = replay(Side::Buy, false, false, false, 1).await.unwrap_err();
-    assert!(error.to_string().contains("boundary"), "{error}");
-    let report = replay(Side::Buy, false, false, false, 2).await.unwrap();
-    let funding = report.funding.unwrap();
-    assert_eq!(funding.settlements.len(), 2);
-    assert_eq!(funding.settlements[0].boundary, at(10));
-    assert_eq!(funding.settlements[0].observed_at, at(10));
-    assert_eq!(funding.settlements[0].movement.balance_delta, dec!(-0.12));
+#[test]
+fn bar_close_not_open_time_determines_observed_boundary_coverage() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    futures::executor::block_on(async {
+        let error = replay(Side::Buy, false, false, false, 1).await.unwrap_err();
+        assert!(error.to_string().contains("boundary"), "{error}");
+        let report = replay(Side::Buy, false, false, false, 2).await.unwrap();
+        let funding = report.funding.unwrap();
+        assert_eq!(funding.settlements.len(), 2);
+        assert_eq!(funding.settlements[0].boundary, at(10));
+        assert_eq!(funding.settlements[0].observed_at, at(10));
+        assert_eq!(funding.settlements[0].movement.balance_delta, dec!(-0.12));
+    });
 }

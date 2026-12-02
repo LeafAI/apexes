@@ -124,6 +124,30 @@ impl ObservedFundingPolicy {
         Ok(())
     }
 
+    /// Called only after offline policy preflight. No future or prior
+    /// boundary is exposed, including when the instrument has no position.
+    pub(crate) fn callback_observation(
+        &self,
+        instrument: &Instrument,
+        now: DateTime<Utc>,
+    ) -> Option<apexes_strategy::ObservedFundingContext> {
+        if now.timestamp().rem_euclid(28800) != 0 || now.timestamp_subsec_nanos() != 0 {
+            return None;
+        }
+        let o = self.observation(&instrument.symbol, now).ok()?;
+        let context = apexes_strategy::ObservedFundingContext {
+            source_id: self.source_id.clone(),
+            symbol: o.symbol.clone(),
+            venue: o.venue,
+            quote_currency: instrument.quote_currency.clone()?,
+            boundary: o.boundary,
+            published_at: o.published_at,
+            rate_bps: o.rate_bps,
+            settlement_price: o.settlement_price,
+        };
+        context.matches_at(instrument, now).then_some(context)
+    }
+
     pub(crate) fn observation(
         &self,
         symbol: &str,

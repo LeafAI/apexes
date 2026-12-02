@@ -1,0 +1,14 @@
+function on_market_event(event, ctx) {
+    let f = ctx.market.observed_funding;
+    let amount = 1;
+    if (f != null) {
+        if (f.boundary != ctx.now || f.published_at != ctx.now || f.source != "historical_final_settlement" ||
+            f.source_id != "fixture final settlement rates v1" || f.symbol != event.symbol || f.venue != event.venue ||
+            f.quote_currency != "USDT" || f.estimate_payment(0) != null) { return []; }
+        let payment = f.estimate_payment(1);
+        if (f.rate_bps == 10 && f.settlement_price == 120 && payment == 0.12 && f.estimate_payment(-1) == -0.12) { amount = 2; }
+        else if (f.rate_bps == -5 && f.settlement_price == 110 && payment == -0.055 && f.estimate_payment(-1) == 0.055) { amount = 2; }
+        else { return []; }
+    }
+    return [{symbol: event.symbol, venue: event.venue, asset_class: "perpetual", side: "buy", order_type: "market", quantity: amount}];
+}
