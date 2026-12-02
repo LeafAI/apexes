@@ -6,7 +6,7 @@ use apexes_core::{Instrument, binance_network::BinanceNetwork};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 const MAX_COMPLETION: usize = 4096;
 const MAX_WIRE: usize = 8 * 1024 * 1024;
@@ -127,25 +127,69 @@ impl VerifiedCollectorOutput {
             sha256: &self.completion.wire_sha256,
         }
     }
-    /// Single-symbol collector output only; the selected recovery interval
-    /// and source must independently agree with the completed acquisition.
+    /// Require the collector interval to agree with the independently selected recovery interval.
     pub fn verify_sequence(
         &self,
         trades: SequenceQualifiedTradeSelection<'_>,
         instruments: &[Instrument],
         inspected_at: DateTime<Utc>,
     ) -> Result<(), E> {
-        let source = trades.source.decode()?;
-        if instruments.len() != 1
-            || instruments[0].symbol != self.completion.symbol
-            || source.predecessor.cursor.observed_at != self.completion.start
-            || source.boundary.checkpoint.cursor.observed_at != self.completion.end
-            || self.completion.finished_at > inspected_at
+        verify_collector_set(
+            &[self],
+            self.completion.network,
+            trades,
+            instruments,
+            inspected_at,
+        )
+    }
+}
+
+/// Require one independently verified collector output per selected symbol,
+/// one explicit network and the exact same independently selected interval.
+/// The aggregate is bounded before decoding and is not a network attestation.
+pub fn verify_collector_set(
+    outputs: &[&VerifiedCollectorOutput],
+    network: BinanceNetwork,
+    trades: SequenceQualifiedTradeSelection<'_>,
+    instruments: &[Instrument],
+    inspected_at: DateTime<Utc>,
+) -> Result<(), E> {
+    let source = trades.source.decode()?;
+    let coverage = trades.coverage.decode()?;
+    if outputs.is_empty() || outputs.len() > 128 || outputs.len() != instruments.len() {
+        return Err(E::Identity);
+    }
+    let expected: BTreeSet<_> = instruments.iter().map(|i| i.symbol.as_str()).collect();
+    if expected.len() != instruments.len() {
+        return Err(E::Identity);
+    }
+    let mut seen = BTreeSet::new();
+    let mut total_bytes = 0usize;
+    let mut rows = Vec::new();
+    for output in outputs {
+        let c = &output.completion;
+        if c.network != network
+            || !expected.contains(c.symbol.as_str())
+            || !seen.insert(c.symbol.as_str())
+            || c.start != source.predecessor.cursor.observed_at
+            || c.end != source.boundary.checkpoint.cursor.observed_at
+            || c.finished_at > inspected_at
         {
             return Err(E::Identity);
         }
-        trades.verify_wire(self.wire_selection(), instruments, inspected_at)
+        total_bytes = total_bytes
+            .checked_add(output.wire.len())
+            .ok_or(E::FeeMismatch)?;
+        if total_bytes > MAX_WIRE {
+            return Err(E::FeeMismatch);
+        }
+        rows.extend(output.wire_selection().decode_through(c.finished_at)?);
+        if rows.len() > 8192 + 256 {
+            return Err(E::FeeMismatch);
+        }
     }
+    coverage.compare_source(&source, trades.source.sha256, instruments, inspected_at)?;
+    super::wire::compare_wire(&source, &coverage.brackets, &rows)
 }
 
 #[cfg(test)]
