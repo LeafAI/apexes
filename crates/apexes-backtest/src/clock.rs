@@ -102,13 +102,19 @@ impl BacktestClock {
                 .ok_or_else(|| ApexesError::InvalidBacktestConfig {
                     reason: "strategy timers require the live consumer observation clock".into(),
                 })?;
-        let observed = crate::timer_wake::wait_for_timer(schedule, source)
-            .await
-            .map_err(crate::timer_dispatch::timer_error)?;
-        if let Some(now) = observed {
-            self.accept_timer_time(now)?;
-        }
-        Ok(observed)
+        let last = &mut self.last_observation;
+        crate::timer_wake::wait_for_timer_checked(schedule, || {
+            let now = source();
+            if now < schedule.watermark() || last.is_some_and(|previous| now < previous) {
+                return Err(apexes_strategy::timer::TimerError::Regression);
+            }
+            // Preserve sampled time even when select cancels this wake.
+            // This is a clock watermark, not a completed timer observation.
+            *last = Some(now);
+            Ok(now)
+        })
+        .await
+        .map_err(crate::timer_dispatch::timer_error)
     }
 
     pub(crate) fn logical_timestamp(
