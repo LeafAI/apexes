@@ -2121,6 +2121,7 @@ fn event_margin_observation_matches_actual_leveraged_ledger() {
     struct Probe {
         inner: DriftScriptStrategy,
         with_tiers: bool,
+        mode: MarginMode,
         observed: Arc<AtomicUsize>,
     }
     impl Strategy for Probe {
@@ -2132,27 +2133,44 @@ fn event_margin_observation_matches_actual_leveraged_ledger() {
             if let MarketEvent::Trade(trade) = event {
                 if trade.trade_id.as_deref() == Some("open") {
                     assert!(ctx.event_margin(event).is_none());
-                    return Perpetual.on_market_event(event, ctx);
+                    let mut intents = Perpetual.on_market_event(event, ctx);
+                    intents[0].margin_mode = Some(self.mode);
+                    return intents;
                 }
                 if trade.trade_id.as_deref() == Some("probe") {
                     let observation = ctx.event_margin(event).expect("ledger margin observation");
                     let position = &ctx.positions[SYMBOL];
                     let status = &ctx.margin_status[SYMBOL];
-                    assert_eq!(observation.mode, MarginMode::Isolated);
+                    assert_eq!(observation.mode, self.mode);
                     assert_eq!(observation.leverage, dec!(10));
                     assert_eq!(observation.allocated_margin, position.allocated_margin);
                     assert_eq!(observation.allocated_margin, dec!(10));
                     assert_eq!(observation.margin_ratio, status.margin_ratio);
                     assert_eq!(observation.liquidation_price, status.liquidation_price);
-                    assert_eq!(
-                        observation.margin_ratio,
-                        self.with_tiers.then_some(dec!(20))
-                    );
+                    match self.mode {
+                        MarginMode::Isolated => assert_eq!(
+                            observation.margin_ratio,
+                            self.with_tiers.then_some(dec!(20))
+                        ),
+                        MarginMode::Cross => {
+                            assert!(observation.liquidation_price.is_none());
+                            if self.with_tiers {
+                                assert!(observation.margin_ratio.is_some_and(|r| r > dec!(1000)));
+                            } else {
+                                assert!(observation.margin_ratio.is_none());
+                            }
+                        }
+                    }
                     let marker = self.inner.on_market_event(event, ctx);
                     assert_eq!(marker.len(), 1);
                     assert_eq!(
                         marker[0].quantity,
-                        if self.with_tiers { dec!(2) } else { dec!(1) }
+                        match (self.mode, self.with_tiers) {
+                            (MarginMode::Isolated, false) => dec!(1),
+                            (MarginMode::Isolated, true) => dec!(2),
+                            (MarginMode::Cross, false) => dec!(3),
+                            (MarginMode::Cross, true) => dec!(4),
+                        }
                     );
                     self.observed.fetch_add(1, Ordering::SeqCst);
                 }
@@ -2164,7 +2182,12 @@ fn event_margin_observation_matches_actual_leveraged_ledger() {
     let _guard = rt.enter();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/replay_margin_context.drift");
-    for with_tiers in [false, true] {
+    for (mode, with_tiers) in [
+        (MarginMode::Isolated, false),
+        (MarginMode::Isolated, true),
+        (MarginMode::Cross, false),
+        (MarginMode::Cross, true),
+    ] {
         let mut config = configuration(AssetClass::Perpetual, None);
         if with_tiers {
             config.margin_tiers.insert(
@@ -2192,6 +2215,7 @@ fn event_margin_observation_matches_actual_leveraged_ledger() {
             Probe {
                 inner: DriftScriptStrategy::from_file(&path).unwrap(),
                 with_tiers,
+                mode,
                 observed: observed.clone(),
             },
         ))
