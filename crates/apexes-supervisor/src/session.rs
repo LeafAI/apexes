@@ -248,6 +248,7 @@ impl Supervisor {
         wait: std::time::Duration,
         force_after_timeout: bool,
     ) -> Result<(), SupervisorError> {
+        let _operation = self.lock_session(id)?;
         let info = self
             .discover()
             .into_iter()
@@ -278,6 +279,7 @@ impl Supervisor {
     /// Deletes a *stopped* session's files (config, token, PID, log).
     /// Refuses while it is running.
     pub fn forget(&self, id: &SessionId) -> Result<(), SupervisorError> {
+        let _operation = self.lock_session(id)?;
         if self.session_alive(id) {
             return Err(SupervisorError::SessionStillRunning {
                 session_id: id.to_string(),
