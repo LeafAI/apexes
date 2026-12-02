@@ -756,6 +756,7 @@ dependencies = [
  "ring",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "tokio",
  "tower",
  "tracing",

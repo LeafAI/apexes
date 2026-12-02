@@ -118,3 +118,83 @@ impl<P: Provider> VerifiedSigner<P> {
         Ok(signature)
     }
 }
+
+/// Unix-domain transport for a separately managed HSM/KMS broker.
+/// The operator must restrict socket access and authorize purpose and key
+/// version at the broker. Signatures are independently verified by the client.
+#[cfg(unix)]
+pub mod broker {
+    use super::{KeyBinding, MAX_MESSAGE_BYTES, Provider, Refusal};
+    use socket2::{Domain, SockAddr, Socket, Type};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    pub struct LocalBroker {
+        socket: PathBuf,
+    }
+
+    impl LocalBroker {
+        pub fn new(socket: PathBuf) -> Result<Self, Refusal> {
+            if !socket.is_absolute() {
+                return Err(Refusal::InvalidBinding);
+            }
+            SockAddr::unix(&socket).map_err(|_| Refusal::InvalidBinding)?;
+            Ok(Self { socket })
+        }
+    }
+
+    fn remaining(deadline: Instant) -> Result<Duration, Refusal> {
+        deadline.checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero()).ok_or(Refusal::Unavailable)
+    }
+
+    impl Provider for LocalBroker {
+        fn sign(&self, binding: &KeyBinding, message: &[u8]) -> Result<[u8; 64], Refusal> {
+            if message.is_empty() || message.len() > MAX_MESSAGE_BYTES {
+                return Err(Refusal::InvalidMessage);
+            }
+            // Fixed binary protocol; no text payload or provider diagnostics in errors.
+            // Request: "AXS1", purpose, version length (u8), message length
+            // (u32 BE), version bytes, message. Response: 0 + 64 signature bytes.
+            let version = binding.version().as_bytes();
+            let mut request = Vec::with_capacity(10 + version.len() + message.len());
+            request.extend_from_slice(b"AXS1");
+            request.push(binding.purpose().code());
+            request.push(version.len() as u8);
+            request.extend_from_slice(&(message.len() as u32).to_be_bytes());
+            request.extend_from_slice(version);
+            request.extend_from_slice(message);
+            let deadline = Instant::now() + TIMEOUT;
+            let socket = Socket::new(Domain::UNIX, Type::STREAM, None)
+                .map_err(|_| Refusal::Unavailable)?;
+            socket.connect_timeout(
+                &SockAddr::unix(&self.socket).map_err(|_| Refusal::Unavailable)?,
+                remaining(deadline)?,
+            ).map_err(|_| Refusal::Unavailable)?;
+            let mut stream: UnixStream = socket.into();
+            let mut sent = 0;
+            while sent < request.len() {
+                stream.set_write_timeout(Some(remaining(deadline)?)).map_err(|_| Refusal::Unavailable)?;
+                let n = stream.write(&request[sent..]).map_err(|_| Refusal::Unavailable)?;
+                if n == 0 { return Err(Refusal::Unavailable); }
+                sent += n;
+            }
+            let mut response = [0u8; 65];
+            let mut read = 0;
+            while read < response.len() {
+                stream.set_read_timeout(Some(remaining(deadline)?)).map_err(|_| Refusal::Unavailable)?;
+                let n = stream.read(&mut response[read..]).map_err(|_| Refusal::Unavailable)?;
+                if n == 0 || response[0] != 0 { return Err(Refusal::Unavailable); }
+                read += n;
+            }
+            remaining(deadline)?;
+            let mut signature = [0; 64];
+            signature.copy_from_slice(&response[1..]);
+            Ok(signature)
+        }
+    }
+}
