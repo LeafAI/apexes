@@ -261,4 +261,26 @@ mod tests {
         config.historical_evidence = None;
         assert!(prepare(&config).unwrap().is_none());
     }
+    #[test]
+    fn selected_file_read_enforces_exact_byte_limit_and_regular_file_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("evidence.json");
+        let mut selected = EvidenceFileSelection {
+            path: path.clone(),
+            expected_sha256: "a".repeat(64),
+        };
+        std::fs::write(&path, b"1234").unwrap();
+        assert_eq!(read_selected(&selected, 4).unwrap(), b"1234");
+        assert!(read_selected(&selected, 3).is_err());
+        selected.path = dir.path().to_owned();
+        assert!(read_selected(&selected, 4).is_err());
+        selected.path = dir.path().join("absent");
+        assert!(read_selected(&selected, 4).is_err());
+        #[cfg(unix)]
+        {
+            selected.path = dir.path().join("link");
+            std::os::unix::fs::symlink(&path, &selected.path).unwrap();
+            assert!(read_selected(&selected, 4).is_err());
+        }
+    }
 }
