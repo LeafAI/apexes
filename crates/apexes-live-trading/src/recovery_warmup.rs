@@ -49,6 +49,35 @@ pub fn inspect_source_pinned_warmup(
     inspect_no_order_warmup(selection, script, instruments, opening, records)
 }
 
+/// Replay an independently selected durable observation export against an
+/// independently source-pinned strategy. File and history validation precede
+/// construction of the isolated interpreter. No runtime state is returned.
+pub fn inspect_retained_source_pinned_warmup(
+    selection: &RecoverySelection,
+    script: &Path,
+    instruments: &[Instrument],
+    opening: &OpeningObservationEvidence,
+    export_path: &Path,
+    export_sha256: &str,
+) -> Result<usize, WarmupInspectionError> {
+    selection.validate()?;
+    if selection.source_sha256().is_none() {
+        return Err(WarmupInspectionError::SourceNotPinned);
+    }
+    let scope = instruments
+        .iter()
+        .map(|i| (i.venue, i.symbol.clone()))
+        .collect::<Vec<_>>();
+    let export = opening.read_selected_timing_export(
+        export_path,
+        export_sha256,
+        selection.owner_fingerprint(),
+        selection.receipt(),
+        &scope,
+    )?;
+    inspect_source_pinned_warmup(selection, script, instruments, opening, &export.records)
+}
+
 /// Compare a freshly constructed trusted scoped Drift script against the
 /// exact independently selected checkpoint. The caller qualifies script
 /// scope, deterministic initialization and required history length; matching
