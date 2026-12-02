@@ -272,6 +272,94 @@ fn valid_hash(hash: &str) -> bool {
 }
 
 impl DatasetManifest {
+    /// Validate sealed manifest structure without claiming event coverage.
+    pub fn verify_manifest_shape(&self) -> Result<(), String> {
+        if !matches!(self.schema_version, SCHEMA | OBSERVATION_SCHEMA)
+            || !valid_hash(&self.replay_sha256)
+        {
+            return Err("unsupported manifest schema or invalid replay digest".into());
+        }
+        if self.partitions.len() > MAX_PARTITIONS || self.definition.streams.len() > MAX_PARTITIONS
+        {
+            return Err("dataset exceeds partition limit".into());
+        }
+        // Bound caller-owned strings before cloning stream/day keys. The
+        // selected interchange format is intentionally narrower than legacy
+        // in-memory manifest verification.
+        if [
+            &self.definition.dataset_id,
+            &self.definition.version,
+            &self.definition.source_id,
+        ]
+        .iter()
+        .any(|s| s.len() > 256)
+            || self.definition.streams.iter().any(|s| s.symbol.len() > 128)
+            || self.partitions.iter().any(|p| p.stream.symbol.len() > 128)
+        {
+            return Err("selected manifest identifier exceeds capacity".into());
+        }
+        let keys = declared_keys(&self.definition)?;
+        if self.partitions.len() != keys.len() {
+            return Err("missing or excess stream/day partition".into());
+        }
+        let mut expected: HashSet<_> = keys.into_iter().collect();
+        for p in &self.partitions {
+            if !valid_hash(&p.sha256) || !expected.remove(&(p.stream.clone(), p.day)) {
+                return Err("invalid digest or unexpected or duplicate partition".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Bounded canonical interchange for an independently selected manifest.
+    /// The digest covers the complete manifest, not just the ordered events.
+    pub const MAX_SELECTED_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
+
+    pub fn encode_selected_manifest(&self) -> Result<Vec<u8>, String> {
+        self.verify_manifest_shape()?;
+        crate::bounded_evidence_json::encode(self, Self::MAX_SELECTED_MANIFEST_BYTES).map_err(
+            |error| match error {
+                crate::bounded_evidence_json::EncodeError::Capacity => {
+                    "selected manifest exceeds encoding capacity".into()
+                }
+                crate::bounded_evidence_json::EncodeError::Encoding => {
+                    "selected manifest encoding failed".into()
+                }
+            },
+        )
+    }
+
+    pub fn selected_manifest_sha256(&self) -> Result<String, String> {
+        let bytes = self.encode_selected_manifest()?;
+        let mut hash = Sha256::new();
+        hash.update(b"apexes-selected-dataset-manifest-v1\0");
+        hash.update(bytes);
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    /// Select exact canonical manifest bytes before any event replay.
+    /// Event integrity and actual configured scope still require verification.
+    pub fn decode_selected_manifest(bytes: &[u8], expected_sha256: &str) -> Result<Self, String> {
+        if !valid_hash(expected_sha256) {
+            return Err("invalid selected manifest digest".into());
+        }
+        if bytes.is_empty() || bytes.len() > Self::MAX_SELECTED_MANIFEST_BYTES {
+            return Err("selected manifest empty or exceeds capacity".into());
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"apexes-selected-dataset-manifest-v1\0");
+        hash.update(bytes);
+        if format!("{:x}", hash.finalize()) != expected_sha256 {
+            return Err("selected manifest digest mismatch".into());
+        }
+        let manifest: Self =
+            serde_json::from_slice(bytes).map_err(|_| "invalid selected manifest JSON")?;
+        if manifest.encode_selected_manifest()? != bytes {
+            return Err("noncanonical selected manifest bytes".into());
+        }
+        Ok(manifest)
+    }
+
     /// Require the declared market universe and date range to match the
     /// actual backtest configuration. Asset class cannot be inferred from
     /// MarketEvent; ambiguous same-venue/symbol instruments are refused.

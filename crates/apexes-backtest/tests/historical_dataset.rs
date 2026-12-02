@@ -2092,3 +2092,105 @@ async fn fingerprint_cli_matches_library_and_preserves_ordered_arrays() {
     assert!(!cli().status.success());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn selected_manifest_commits_metadata_and_refuses_noncanonical_or_invalid_shape() {
+    use sha2::{Digest, Sha256};
+    let manifest = seal_dataset(definition(), &events()).unwrap();
+    let bytes = manifest.encode_selected_manifest().unwrap();
+    let digest = manifest.selected_manifest_sha256().unwrap();
+    assert_eq!(
+        DatasetManifest::decode_selected_manifest(&bytes, &digest).unwrap(),
+        manifest
+    );
+    let mut alternate = manifest.clone();
+    alternate.definition.version = "v2".into();
+    assert_eq!(alternate.replay_sha256, manifest.replay_sha256);
+    assert_ne!(alternate.selected_manifest_sha256().unwrap(), digest);
+    assert!(
+        DatasetManifest::decode_selected_manifest(
+            &alternate.encode_selected_manifest().unwrap(),
+            &digest
+        )
+        .is_err()
+    );
+    let mut noncanonical = bytes.clone();
+    noncanonical.push(b' ');
+    let mut hash = Sha256::new();
+    hash.update(b"apexes-selected-dataset-manifest-v1\0");
+    hash.update(&noncanonical);
+    assert!(
+        DatasetManifest::decode_selected_manifest(&noncanonical, &format!("{:x}", hash.finalize()))
+            .is_err()
+    );
+    for bad in ["", "invalid", &digest.to_uppercase()] {
+        assert!(DatasetManifest::decode_selected_manifest(&bytes, bad).is_err());
+    }
+    assert!(DatasetManifest::decode_selected_manifest(&[], &digest).is_err());
+    let oversized = vec![b' '; DatasetManifest::MAX_SELECTED_MANIFEST_BYTES + 1];
+    assert!(DatasetManifest::decode_selected_manifest(&oversized, &digest).is_err());
+    let mut missing = manifest.clone();
+    missing.partitions.pop();
+    let mut duplicate = manifest.clone();
+    duplicate.partitions[1] = duplicate.partitions[0].clone();
+    let mut wrong_day = manifest.clone();
+    wrong_day.partitions[0].day = day(4);
+    let mut bad_hash = manifest.clone();
+    bad_hash.partitions[0].sha256 = "A".repeat(64);
+    let mut long_symbol = manifest.clone();
+    long_symbol.definition.streams[0].symbol = "X".repeat(129);
+    let mut long_id = manifest.clone();
+    long_id.definition.source_id = "X".repeat(257);
+    for bad in [
+        missing,
+        duplicate,
+        wrong_day,
+        bad_hash,
+        long_symbol,
+        long_id,
+    ] {
+        assert!(bad.encode_selected_manifest().is_err());
+    }
+}
+
+#[tokio::test]
+async fn selected_manifest_import_still_requires_original_events_and_configured_scope() {
+    let manifest = seal_dataset(definition(), &events()).unwrap();
+    let bytes = manifest.encode_selected_manifest().unwrap();
+    let digest = manifest.selected_manifest_sha256().unwrap();
+    let selected = DatasetManifest::decode_selected_manifest(&bytes, &digest).unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let report = run_backtest(
+        config(),
+        &registry(selected.clone()),
+        InMemoryMarketDataSource::new(events()),
+        CountEvents(count.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+    let verified = report.historical_dataset.unwrap();
+    assert_eq!(verified.manifest, selected);
+    assert!(!verified.upstream_completeness_verified);
+    let mut altered_events = events();
+    altered_events.pop();
+    let result = run_backtest(
+        config(),
+        &registry(selected.clone()),
+        InMemoryMarketDataSource::new(altered_events),
+        CountEvents(count.clone()),
+    )
+    .await;
+    assert!(result.is_err());
+    let mut altered_config = config();
+    altered_config.date_range.end = day(3);
+    let result = run_backtest(
+        altered_config,
+        &registry(selected),
+        InMemoryMarketDataSource::new(events()),
+        CountEvents(count.clone()),
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+}

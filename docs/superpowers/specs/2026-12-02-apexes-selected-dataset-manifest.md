@@ -1,0 +1,7 @@
+# F04.03 — Independently selected dataset manifest
+
+The offline manifest codec commits the entire canonical `DatasetManifest` JSON, using the domain prefix `apexes-selected-dataset-manifest-v1` followed by a NUL byte. This commitment differs from the existing ordered-event `replay_sha256`: it also covers the declared source, dataset version, partition records and optional identity policy. Existing legacy sealing and verification APIs are unchanged.
+
+The selected interchange format bounds canonical output and input to 32 MiB, partition and stream counts to 100,000, definition identifiers to 256 bytes and declared/partition symbols to 128 bytes. Structural verification rejects unsupported schemas, invalid digest syntax and missing, duplicate or unexpected stream/day partitions. Decoding requires a separately selected lowercase SHA-256, checks bytes before parsing and rejects noncanonical representations even when rehashed. The manifest structure check is not an event-integrity check or a qualification of the identity policy.
+
+Register the decoded manifest in the offline replay registry and verify it against actual configured instruments, date range and original events. Replay continues to reject missing events or mismatched scope before strategy callbacks. Upstream completeness and external source authenticity are not established. Callers must bound file reads; engine launch selection remains a separate integration task.
