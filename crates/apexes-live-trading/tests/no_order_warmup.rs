@@ -240,6 +240,97 @@ fn independently_selected_warmup_matches_reference_and_refuses_changed_history()
 }
 
 #[test]
+fn durable_selected_history_reproduces_scoped_checkpoint() {
+    use sha2::{Digest, Sha256};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = runtime.enter();
+    let instruments = instruments();
+    let records = vec![
+        record(2, dec!(100), "BTCUSDT"),
+        record(3, dec!(200), "ETHUSDT"),
+        record(4, dec!(105), "BTCUSDT"),
+    ];
+    let (selection, evidence) = receipt(&records, &instruments, &script());
+    let scope = instruments
+        .iter()
+        .map(|i| (i.venue, i.symbol.clone()))
+        .collect::<Vec<_>>();
+    let dir = std::env::temp_dir().join(format!("apexes-warmup-export-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("observations.json");
+    let owner = &"b".repeat(64);
+    let checkpoint = selection.receipt();
+    assert!(
+        evidence
+            .retain_selected_timing_export(&path, owner, checkpoint, &scope, &records[..2])
+            .is_err()
+    );
+    assert!(!path.exists());
+    let digest = evidence
+        .retain_selected_timing_export(&path, owner, checkpoint, &scope, &records)
+        .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(digest, format!("{:x}", Sha256::digest(&bytes)));
+    assert!(
+        evidence
+            .retain_selected_timing_export(&path, owner, checkpoint, &scope, &records)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let export = evidence
+        .read_selected_timing_export(&path, &digest, owner, checkpoint, &scope)
+        .unwrap();
+    assert_eq!(export.records, records);
+    assert_eq!(
+        inspect_no_order_warmup(
+            &selection,
+            &script(),
+            &instruments,
+            &evidence,
+            &export.records
+        )
+        .unwrap(),
+        records.len()
+    );
+    assert!(
+        evidence
+            .read_selected_timing_export(&path, &"0".repeat(64), owner, checkpoint, &scope)
+            .is_err()
+    );
+    assert!(
+        evidence
+            .read_selected_timing_export(&path, &digest, &"a".repeat(64), checkpoint, &scope)
+            .is_err()
+    );
+    assert!(
+        evidence
+            .read_selected_timing_export(&path, &digest, owner, checkpoint, &scope[..1])
+            .is_err()
+    );
+    let mut wrong_checkpoint = checkpoint.clone();
+    wrong_checkpoint.envelope_sha256 = "0".repeat(64);
+    assert!(
+        evidence
+            .read_selected_timing_export(&path, &digest, owner, &wrong_checkpoint, &scope)
+            .is_err()
+    );
+    let mut changed = bytes;
+    changed.push(b' ');
+    let altered = dir.join("altered.json");
+    std::fs::write(&altered, &changed).unwrap();
+    let altered_digest = format!("{:x}", Sha256::digest(&changed));
+    assert!(
+        evidence
+            .read_selected_timing_export(&altered, &altered_digest, owner, checkpoint, &scope)
+            .is_err()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn no_order_hook_refuses_nonempty_malformed_state_and_account_context() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
