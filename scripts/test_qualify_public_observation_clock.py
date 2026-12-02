@@ -150,6 +150,63 @@ class ClockTest(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["status"], "failed")
         self.assertNotIn("PASS:", out.getvalue())
 
+    def test_datagram_size_boundary_and_receive_sentinel(self):
+        packet = self.packet()
+        packet.extend(bytes(clock.MAX_NTP_PACKET_BYTES - len(packet)))
+        self.assertEqual(self.validate(packet), self.validate(self.packet()))
+        with self.assertRaises(ValueError):
+            self.validate(packet + b"\x00")
+        endpoint = (0, 0, 0, "", ("192.0.2.1", 123))
+        for oversized in (False, True):
+            with self.subTest(oversized=oversized), patch.object(clock.socket, "socket") as factory, patch.object(clock.time, "time_ns", side_effect=[self.start, self.end]), patch.object(clock.time, "monotonic_ns", side_effect=[0, 100_000_000]):
+                sock = factory.return_value.__enter__.return_value
+                sock.recv.return_value = bytes(packet) + (b"\x00" if oversized else b"")
+                if oversized:
+                    with self.assertRaises(ValueError):
+                        clock.sample(endpoint)
+                else:
+                    self.assertEqual(clock.sample(endpoint)["response_hex"], packet.hex())
+                sock.recv.assert_called_once_with(clock.MAX_NTP_PACKET_BYTES + 1)
+
+    def test_selected_clock_source_requires_bounded_text_and_numeric_address(self):
+        from copy import deepcopy
+        original = self.selected_records()
+        for server, address in [(None, "192.0.2.1"), ("", "192.0.2.1"),
+                                ("bad server", "192.0.2.1"), ("x" * 254, "192.0.2.1"),
+                                ("test", None), ("test", 123), ("test", "example.org"),
+                                ("test", "192.0.2.1\n"), ("test", "999.0.0.1")]:
+            with self.subTest(server=server, address=address):
+                records = deepcopy(original)
+                for record in records:
+                    if "server" in record:
+                        record["server"] = server
+                    if "address" in record:
+                        record["address"] = address
+                with self.assertRaises(ValueError):
+                    clock.encode_receipt(records, server, address, "observation")
+        records = deepcopy(original)
+        for record in records:
+            if "address" in record:
+                record["address"] = "2001:db8::1"
+        self.assertTrue(clock.encode_receipt(records, "test", "2001:db8::1", "observation"))
+
+    def test_receipt_phase_schema_rejects_extra_fields_even_with_selected_digest(self):
+        from copy import deepcopy
+        records = self.selected_records()
+        scope = ("test", "192.0.2.1", "observation")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "modified.json"
+            for index in range(len(records)):
+                with self.subTest(phase=records[index]["phase"]):
+                    changed = deepcopy(records)
+                    changed[index]["unrecognized_claim"] = True
+                    data = json.dumps({"version": 1, "records": changed}, sort_keys=True, separators=(",", ":")).encode("ascii")
+                    path.write_bytes(data)
+                    with self.assertRaises(ValueError):
+                        clock.read_receipt(path, hashlib.sha256(data).hexdigest(), *scope)
+                    with self.assertRaises(ValueError):
+                        clock.encode_receipt(changed, *scope)
+
     def test_reject_invalid_evidence(self):
         mutations = [
             (0, bytes([0xe4])), (0, bytes([0x23])),
