@@ -9,6 +9,7 @@ trap 'rm -rf "$tmp"' EXIT
 printf 'ci-only-metrics-token\n' > "$tmp/token"
 printf 'ci-only-admin-password\n' > "$tmp/password"
 chmod 0444 "$tmp/token" "$tmp/password"
+python3 scripts/test_monitoring_wall.py
 python3 scripts/prepare_monitoring_dashboard.py "$tmp/apexes-engine.json"
 python3 - "$tmp/apexes-engine.json" <<'PY'
 import json

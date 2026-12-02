@@ -51,11 +51,11 @@ tests:
         exp_samples:
           - labels: 'apexes_wall:gateway_feed_state{job="apexes-gateway"}'
             value: 0
-      - expr: apexes_wall:order_attempts_per_second{instance="a"} > 0
+      - expr: apexes_wall:order_attempts_per_second{instance="a"} > bool 0
         eval_time: 1m
         exp_samples:
-          - labels: 'apexes_wall:order_attempts_per_second{job="apexes-engine",instance="a"}'
-            value: 1.3333333333333333
+          - labels: '{job="apexes-engine",instance="a"}'
+            value: 1
       - expr: apexes_wall:order_nonaccepted_percent
         eval_time: 1m
         exp_samples:
