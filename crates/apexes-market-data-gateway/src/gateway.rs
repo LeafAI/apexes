@@ -407,11 +407,8 @@ mod tests {
 
         let mock = MockMarketDataProvider::new();
         let handle = mock.handle();
-        let gateway = Gateway::with_cache_limits(
-            Box::new(mock),
-            16,
-            CacheLimits::try_new(1, 2, 2).unwrap(),
-        );
+        let gateway =
+            Gateway::with_cache_limits(Box::new(mock), 16, CacheLimits::try_new(1, 2, 2).unwrap());
         let mut witness = gateway.subscribe();
         gateway.connect(&[sample_instrument()]).await.unwrap();
 

@@ -49,8 +49,8 @@
 
 use apexes_core::{AssetClass, Instrument, MarketType, Venue};
 use apexes_market_data::BinanceMarketDataProvider;
-use apexes_market_data_gateway::{CacheLimits, Gateway};
 use apexes_market_data_gateway::persistence::PersistenceBuffer;
+use apexes_market_data_gateway::{CacheLimits, Gateway};
 use apexes_storage::{StorageReader, StorageWriter};
 use clap::Parser;
 use std::path::PathBuf;
@@ -561,6 +561,42 @@ async fn run(cli: Cli, port: u16, cache_limits: CacheLimits) {
 #[cfg(test)]
 mod quiet_bar_cli_tests {
     use super::*;
+
+    #[test]
+    fn cache_cli_preserves_defaults_and_validates_overrides() {
+        let base = [
+            "gateway",
+            "--network",
+            "testnet",
+            "--instruments",
+            "BTCUSDT",
+        ];
+        let default = Cli::try_parse_from(base).unwrap();
+        assert_eq!(resolve_cache_limits(&default), Ok(CacheLimits::default()));
+        let configured = Cli::try_parse_from(base.into_iter().chain([
+            "--cache-books",
+            "2",
+            "--cache-levels-per-book",
+            "5",
+            "--cache-total-levels",
+            "8",
+        ]))
+        .unwrap();
+        assert_eq!(
+            resolve_cache_limits(&configured),
+            CacheLimits::try_new(2, 5, 8)
+        );
+        for args in [
+            ["--cache-books", "0"],
+            ["--cache-books", "129"],
+            ["--cache-total-levels", "10"],
+            ["--cache-levels-per-book", "20001"],
+        ] {
+            let cli = Cli::try_parse_from(base.into_iter().chain(args)).unwrap();
+            assert!(resolve_cache_limits(&cli).is_err());
+        }
+        assert!(Cli::try_parse_from(base.into_iter().chain(["--cache-books", "abc"])).is_err());
+    }
 
     #[test]
     fn quiet_bars_cli_is_explicit_opt_in() {

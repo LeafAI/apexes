@@ -338,7 +338,11 @@ mod tests {
         );
         let limits = CacheLimits::try_new(2, 3, 5).unwrap();
         assert_eq!(
-            (limits.books(), limits.levels_per_book(), limits.total_levels()),
+            (
+                limits.books(),
+                limits.levels_per_book(),
+                limits.total_levels()
+            ),
             (2, 3, 5)
         );
         for (books, per_book, total) in [
