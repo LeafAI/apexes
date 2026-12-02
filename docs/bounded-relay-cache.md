@@ -98,3 +98,22 @@ Remaining: measured RSS/latency under actual feed and subscriber load, distribut
 coherence/HA if a deployment needs multiple relays, and durable
 source recovery qualification. The authoritative feature status remains
 unchanged until full scope is qualified.
+
+## Synthetic multi-book load qualification (#490)
+
+The workspace suite additionally exercises 2,048 incremental updates across
+8 books with 1,024 retained levels, 512 forwarded updates across 64
+snapshot-subscription cycles, deterministic receiver lag at ring capacity
+4, fresh snapshot recovery, aggregate capacity reclamation and complete
+multi-book invalidation after upstream closure. Test observations use
+bounded receives rather than sleep-based scheduling assumptions. Elapsed
+wall time is diagnostic only, not a portable performance threshold.
+
+```sh
+cargo test --locked -p apexes-market-data-gateway --lib book_cache::tests
+cargo test --locked -p apexes-market-data-gateway --lib gateway::tests
+```
+
+These in-process fixtures do not measure physical network throughput,
+WebSocket client backpressure, allocator RSS or live exchange performance.
+Production cache sizing and multi-relay coherence remain open.
