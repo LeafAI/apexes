@@ -54,7 +54,10 @@ over 16 KiB count the whole batch as unconfirmed. A valid OTLP JSON
 response reports the exact rejected span count, including decimal-string
 int64 values. Zero rejected spans with a diagnostic warning is accepted;
 diagnostic text is never logged or retained. Only the canonical lower
-camel case response fields are supported; unknown fields are refused.
+camel case response fields are supported; unknown fields, duplicate fields
+(including equivalent escaped keys), positional arrays and explicit nulls
+are refused. The complete response must be one JSON object; trailing JSON
+values are not accepted.
 HTTP success does not prove collector storage. Best effort
 only, with no guaranteed shutdown flush. Export uses fixed service and
 operation names, trace/span identifiers, times and a completion flag.
