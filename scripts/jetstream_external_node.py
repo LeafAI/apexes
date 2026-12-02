@@ -19,12 +19,31 @@ def private_directory(path):
         raise ValueError("qualification directory must be owner-only and not a symlink")
 
 
+def read_file(path, limit=65536, *, private=True):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise ValueError("cannot open qualification file") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or (private and info.st_mode & 0o077) or info.st_nlink != 1
+                or not 0 < info.st_size <= limit):
+            raise ValueError("invalid qualification file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(limit + 1)
+        after = os.fstat(fd)
+        if (len(data) != info.st_size or after.st_size != info.st_size
+                or after.st_mtime_ns != info.st_mtime_ns
+                or after.st_ctime_ns != info.st_ctime_ns):
+            raise ValueError("qualification file changed during read")
+        return data.decode("utf-8")
+    finally:
+        os.close(fd)
+
+
 def private_file(path, limit=65536):
-    info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > limit):
-        raise ValueError(f"invalid private qualification file: {path.name}")
-    return path.read_text()
+    return read_file(path, limit)
 
 
 def load_bundle(root):
