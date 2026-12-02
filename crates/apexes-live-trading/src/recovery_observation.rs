@@ -58,8 +58,8 @@ impl ObservationBoundaryEvidence {
             || self.boundary.version != 1
             || self.boundary.run_scope.is_nil()
             || !digest_valid(&self.owner_fingerprint)
-            || !digest_valid(&self.predecessor.envelope_sha256)
-            || !digest_valid(&self.boundary.checkpoint.envelope_sha256)
+            || self.predecessor.validate_metadata().is_err()
+            || self.boundary.checkpoint.validate_metadata().is_err()
             || !digest_valid(&self.boundary.journal_sha256)
             || self
                 .boundary
@@ -85,6 +85,35 @@ impl ObservationBoundaryEvidence {
     }
     pub fn read(path: &Path) -> Result<Self, StrategyRecoveryError> {
         let bytes = read_receipt_file(path)?;
+        let evidence: Self =
+            serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+        if evidence.encode()? != bytes {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Ok(evidence)
+    }
+
+    /// Exclusively retain the canonical boundary envelope and return its
+    /// digest for independent selection. No live capture is attested.
+    pub fn retain_selected_envelope(&self, path: &Path) -> Result<String, StrategyRecoveryError> {
+        let bytes = self.encode()?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        write_receipt_file(path, &bytes)?;
+        Ok(digest)
+    }
+
+    /// Read the exact independently selected boundary envelope.
+    pub fn read_selected_envelope(
+        path: &Path,
+        sha256: &str,
+    ) -> Result<Self, StrategyRecoveryError> {
+        if !digest_valid(sha256) {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        let bytes = read_receipt_file(path)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != sha256 {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
         let evidence: Self =
             serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
         if evidence.encode()? != bytes {
@@ -145,7 +174,7 @@ impl OpeningObservationEvidence {
     fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
         if self.version != 1
             || !digest_valid(&self.owner_fingerprint)
-            || !digest_valid(&self.checkpoint.envelope_sha256)
+            || self.checkpoint.validate_metadata().is_err()
             || self.history.through != self.checkpoint.cursor
             || self.history.validate().is_err()
         {
@@ -164,6 +193,36 @@ impl OpeningObservationEvidence {
 
     pub fn read(path: &Path) -> Result<Self, StrategyRecoveryError> {
         let bytes = read_receipt_file(path)?;
+        let evidence: Self =
+            serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+        if evidence.encode()? != bytes {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Ok(evidence)
+    }
+
+    /// Retain the canonical opening envelope exclusively and return its
+    /// digest for independent selection. Does not attest source completeness.
+    pub fn retain_selected_envelope(&self, path: &Path) -> Result<String, StrategyRecoveryError> {
+        let bytes = self.encode()?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        write_receipt_file(path, &bytes)?;
+        Ok(digest)
+    }
+
+    /// Require the independently selected exact envelope, not just an
+    /// internally consistent history ending at the same checkpoint.
+    pub fn read_selected_envelope(
+        path: &Path,
+        sha256: &str,
+    ) -> Result<Self, StrategyRecoveryError> {
+        if !digest_valid(sha256) {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        let bytes = read_receipt_file(path)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != sha256 {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
         let evidence: Self =
             serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
         if evidence.encode()? != bytes {
@@ -320,6 +379,41 @@ mod opening_tests {
             OpeningObservationEvidence::new(owner.clone(), checkpoint.clone(), receipt).unwrap()
         };
         let evidence = make(301);
+        let directory =
+            std::env::temp_dir().join(format!("apexes-opening-envelope-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("opening.json");
+        let digest = evidence.retain_selected_envelope(&path).unwrap();
+        assert_eq!(
+            OpeningObservationEvidence::read_selected_envelope(&path, &digest).unwrap(),
+            evidence
+        );
+        assert!(evidence.retain_selected_envelope(&path).is_err());
+        let alternative = directory.join("alternative.json");
+        let other = make(302);
+        let other_digest = other.retain_selected_envelope(&alternative).unwrap();
+        assert_ne!(digest, other_digest);
+        assert_eq!(
+            OpeningObservationEvidence::read_selected_envelope(&alternative, &other_digest)
+                .unwrap(),
+            other
+        );
+        assert!(OpeningObservationEvidence::read_selected_envelope(&alternative, &digest).is_err());
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.push(b' ');
+        let noncanonical = directory.join("noncanonical.json");
+        std::fs::write(&noncanonical, &bytes).unwrap();
+        let changed_digest = format!("{:x}", Sha256::digest(&bytes));
+        assert!(
+            OpeningObservationEvidence::read_selected_envelope(&noncanonical, &changed_digest)
+                .is_err()
+        );
+        assert!(
+            OpeningObservationEvidence::read_selected_envelope(&path, &digest.to_uppercase())
+                .is_err()
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+
         evidence
             .compare(&owner, &checkpoint, &scope, &records, None)
             .unwrap();
