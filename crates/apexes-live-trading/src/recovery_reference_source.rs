@@ -89,6 +89,32 @@ fn refuse() -> SuccessorInspectionError {
     SuccessorContinuityError::SourceEvidence.into()
 }
 
+// Count exactly the same JSON encoding as to_vec without allocating a
+// temporary buffer that can exceed the remaining aggregate capacity.
+fn encoded_size_within(
+    value: &impl Serialize,
+    budget: usize,
+) -> Result<usize, SuccessorInspectionError> {
+    struct Counter {
+        remaining: usize,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.remaining = self
+                .remaining
+                .checked_sub(bytes.len())
+                .ok_or_else(|| std::io::Error::other("depth-source encoded budget exceeded"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter { remaining: budget };
+    serde_json::to_writer(&mut counter, value).map_err(|_| refuse())?;
+    Ok(budget - counter.remaining)
+}
+
 // Reject structural and aggregate encoded capacity failures before invoking
 // the original strategy recovery replay. Independently selected journal and
 // manifest digests are checked here; exact replay reconciliation follows
@@ -123,16 +149,7 @@ fn preflight_sources_with_budget(
         {
             return Err(refuse());
         }
-        bytes = bytes
-            .checked_add(
-                serde_json::to_vec(source.manifest)
-                    .map_err(|_| refuse())?
-                    .len(),
-            )
-            .ok_or_else(refuse)?;
-        if bytes > budget {
-            return Err(refuse());
-        }
+        bytes += encoded_size_within(source.manifest, budget - bytes)?;
         for event in source.events {
             let MarketEvent::Depth(depth) = event else {
                 return Err(refuse());
@@ -140,12 +157,7 @@ fn preflight_sources_with_budget(
             if depth.bids.len() > 4096 || depth.asks.len() > 4096 || depth.symbol.len() > 128 {
                 return Err(refuse());
             }
-            bytes = bytes
-                .checked_add(serde_json::to_vec(event).map_err(|_| refuse())?.len())
-                .ok_or_else(refuse)?;
-            if bytes > budget {
-                return Err(refuse());
-            }
+            bytes += encoded_size_within(event, budget - bytes)?;
         }
         if format!("{:x}", Sha256::digest(source.journal.journal.as_bytes()))
             != source.journal_sha256
@@ -412,6 +424,16 @@ mod tests {
     use apexes_core::{DepthSourceRange, DepthUpdate, PriceLevel};
     use chrono::{TimeDelta, Utc};
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn encoded_counter_matches_json_bytes_and_refuses_short_budget() {
+        let value = serde_json::json!({"escaped": "line\nquote\"unicode雪", "rows": [1, 2, 3]});
+        let size = serde_json::to_vec(&value).unwrap().len();
+        assert_eq!(encoded_size_within(&value, size).unwrap(), size);
+        assert_eq!(encoded_size_within(&value, size + 1).unwrap(), size);
+        assert!(encoded_size_within(&value, size - 1).is_err());
+        assert!(encoded_size_within(&value, 0).is_err());
+    }
 
     #[test]
     fn source_preflight_refuses_invalid_structure_and_aggregate_event_counts() {
