@@ -6,6 +6,8 @@ Does not execute a deployment, attest that evidence is truthful, or authorize or
 import argparse
 import hashlib
 import json
+import os
+import stat
 import re
 import sys
 from pathlib import Path
@@ -46,27 +48,54 @@ def unique_pairs(pairs):
     return result
 
 
-def digest_file(root, relative):
-    require(isinstance(relative, str) and 0 < len(relative) <= 512, "invalid evidence path")
-    path = Path(relative)
-    require(not path.is_absolute() and ".." not in path.parts, "evidence path must be relative")
-    candidate = root
-    for part in path.parts:
-        candidate = candidate / part
-        require(not candidate.is_symlink(), "symlink evidence forbidden")
-    require(candidate.is_file(), "missing evidence file")
-    h = hashlib.sha256()
-    size = 0
-    with candidate.open("rb") as stream:
+def identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def open_directory(path, *, dir_fd=None):
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+
+
+def read_regular(fd, limit, consume):
+    before = os.fstat(fd)
+    require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1,
+            "expected singly linked regular file")
+    require(0 < before.st_size <= limit, "file size outside bounds")
+    total = 0
+    with os.fdopen(fd, "rb", closefd=False) as stream:
         for block in iter(lambda: stream.read(65536), b""):
-            size += len(block)
-            require(size <= MAX_EVIDENCE, "evidence exceeds size limit")
-            h.update(block)
-    require(size > 0, "empty evidence")
-    return h.hexdigest()
+            total += len(block)
+            require(total <= limit, "file exceeds size limit")
+            consume(block)
+    require(total == before.st_size and identity(before) == identity(os.fstat(fd)),
+            "file changed during read")
 
 
-def check(manifest, root, commit, release_sha256):
+def digest_file(root_fd, relative):
+    require(isinstance(relative, str) and 0 < len(relative) <= 512, "invalid evidence path")
+    parts = relative.split("/")
+    require(len(parts) <= 32 and all(part not in ("", ".", "..") and "\x00" not in part for part in parts),
+            "evidence path must be relative and canonical")
+    # Walk every component from the pinned dossier directory, never a symlink.
+    fd = os.dup(root_fd)
+    try:
+        for part in parts[:-1]:
+            child = open_directory(part, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        try:
+            h = hashlib.sha256()
+            read_regular(leaf, MAX_EVIDENCE, h.update)
+            return h.hexdigest()
+        finally:
+            os.close(leaf)
+    finally:
+        os.close(fd)
+
+
+def check_open(manifest, root_fd, commit, release_sha256):
     require(isinstance(commit, str) and COMMIT.fullmatch(commit), "invalid expected commit")
     require(isinstance(release_sha256, str) and HEX.fullmatch(release_sha256),
             "invalid expected release digest")
@@ -94,7 +123,7 @@ def check(manifest, root, commit, release_sha256):
                     and reviewer.isprintable(), "missing reviewer")
             expected = gate["sha256"]
             require(isinstance(expected, str) and HEX.fullmatch(expected), "invalid evidence digest")
-            require(digest_file(root, gate["evidence"]) == expected, "evidence digest mismatch")
+            require(digest_file(root_fd, gate["evidence"]) == expected, "evidence digest mismatch")
             require(expected not in used, "same evidence bytes reused across gates")
             used.add(expected)
         except (ValueError, OSError) as exc:
@@ -110,18 +139,46 @@ def check(manifest, root, commit, release_sha256):
     }
 
 
+def check(manifest, root, commit, release_sha256):
+    fd = open_directory(root)
+    try:
+        return check_open(manifest, fd, commit, release_sha256)
+    finally:
+        os.close(fd)
+
+
+def verify_manifest(path, commit, release_sha256, expected_manifest):
+    require(isinstance(expected_manifest, str) and HEX.fullmatch(expected_manifest),
+            "invalid expected manifest digest")
+    path = Path(path)
+    root = open_directory(path.parent)
+    try:
+        leaf = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+        try:
+            raw = bytearray()
+            read_regular(leaf, MAX_MANIFEST, raw.extend)
+        finally:
+            os.close(leaf)
+        actual = hashlib.sha256(raw).hexdigest()
+        require(actual == expected_manifest, "manifest digest mismatch")
+        dossier = json.loads(raw, object_pairs_hook=unique_pairs)
+        result = check_open(dossier, root, commit, release_sha256)
+        result["manifest_sha256"] = actual
+        return result
+    finally:
+        os.close(root)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--release-sha256", required=True)
+    parser.add_argument("--manifest-sha256", required=True)
     args = parser.parse_args()
     try:
-        with args.manifest.open("rb") as stream:
-            raw = stream.read(MAX_MANIFEST + 1)
-        require(len(raw) <= MAX_MANIFEST, "manifest exceeds size limit")
-        dossier = json.loads(raw, object_pairs_hook=unique_pairs)
-        result = check(dossier, args.manifest.parent.resolve(), args.commit, args.release_sha256)
+        result = verify_manifest(args.manifest, args.commit, args.release_sha256,
+                                 args.manifest_sha256)
     except (ValueError, OSError, RecursionError):
         print("Invalid or unreadable release dossier", file=sys.stderr)
         return 2

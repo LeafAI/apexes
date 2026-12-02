@@ -1,11 +1,16 @@
 import copy
 import hashlib
 import json
+import os
+import subprocess
+import sys
+from unittest.mock import patch
 import tempfile
 import unittest
 from pathlib import Path
 
-from production_release_gate import GATES, check, unique_pairs
+from production_release_gate import GATES, check, unique_pairs, verify_manifest
+import production_release_gate as gate
 
 COMMIT = "a" * 40
 RELEASE = "b" * 64
@@ -85,6 +90,96 @@ class ReleaseGateTests(unittest.TestCase):
         (self.root / "link").symlink_to(self.root / gate["evidence"])
         gate["evidence"] = "link"
         self.assertFalse(self.check()["dossier_complete"])
+
+    def test_nested_evidence_and_noncanonical_paths(self):
+        entry = self.manifest["gates"]["workspace_ci"]
+        original = self.root / entry["evidence"]
+        nested = self.root / "nested"
+        nested.mkdir()
+        original.rename(nested / "evidence")
+        entry["evidence"] = "nested/evidence"
+        self.assertTrue(self.check()["dossier_complete"])
+        (self.root / "alias").symlink_to(nested, target_is_directory=True)
+        for path in ("alias/evidence", "nested//evidence", "nested/./evidence", "nested/../nested/evidence", "nested/evidence/", "nested/\x00"):
+            with self.subTest(path=path):
+                entry["evidence"] = path
+                self.assertFalse(self.check()["dossier_complete"])
+
+    def test_unsafe_leaf_and_size_refusal(self):
+        entry = self.manifest["gates"]["workspace_ci"]
+        original = self.root / entry["evidence"]
+        alias = self.root / "alias"
+        os.link(original, alias)
+        self.assertFalse(self.check()["dossier_complete"])
+        alias.unlink()
+        self.assertTrue(self.check()["dossier_complete"])
+        os.mkfifo(alias)
+        entry["evidence"] = alias.name
+        self.assertFalse(self.check()["dossier_complete"])
+        entry["evidence"] = "."
+        self.assertFalse(self.check()["dossier_complete"])
+        entry["evidence"] = original.name
+        with patch.object(gate, "MAX_EVIDENCE", 1):
+            self.assertFalse(self.check()["dossier_complete"])
+
+    def test_manifest_commitment_and_cli(self):
+        path = self.root / "dossier.json"
+        raw = json.dumps(self.manifest).encode()
+        path.write_bytes(raw)
+        expected = hashlib.sha256(raw).hexdigest()
+        result = verify_manifest(path, COMMIT, RELEASE, expected)
+        self.assertTrue(result["dossier_complete"])
+        self.assertFalse(result["deployment_authorized"])
+        self.assertEqual(result["manifest_sha256"], expected)
+        command = [sys.executable, str(Path(gate.__file__)), str(path),
+                   "--commit", COMMIT, "--release-sha256", RELEASE,
+                   "--manifest-sha256", expected]
+        completed = subprocess.run(command, capture_output=True, check=True, timeout=5)
+        self.assertEqual(json.loads(completed.stdout), result)
+        path.write_bytes(raw + b" ")
+        completed = subprocess.run(command, capture_output=True, timeout=5)
+        self.assertEqual(completed.returncode, 2)
+        self.assertEqual(completed.stdout, b"")
+        self.assertNotIn(str(path).encode(), completed.stderr)
+        with self.assertRaises(ValueError):
+            verify_manifest(path, COMMIT, RELEASE, expected)
+
+    def test_manifest_unsafe_identity_and_size(self):
+        path = self.root / "dossier.json"
+        raw = json.dumps(self.manifest).encode()
+        path.write_bytes(raw)
+        expected = hashlib.sha256(raw).hexdigest()
+        alias = self.root / "alias.json"
+        alias.symlink_to(path)
+        with self.assertRaises(OSError):
+            verify_manifest(alias, COMMIT, RELEASE, expected)
+        alias.unlink()
+        os.link(path, alias)
+        with self.assertRaises(ValueError):
+            verify_manifest(path, COMMIT, RELEASE, expected)
+        alias.unlink()
+        with patch.object(gate, "MAX_MANIFEST", len(raw)-1), self.assertRaises(ValueError):
+            verify_manifest(path, COMMIT, RELEASE, expected)
+
+    def test_observed_evidence_change_refused(self):
+        entry = self.manifest["gates"]["workspace_ci"]
+        path = self.root / entry["evidence"]
+        original = os.fstat
+        target_inode = path.stat().st_ino
+        calls = 0
+        def changed(fd):
+            nonlocal calls
+            info = original(fd)
+            if info.st_ino == target_inode:
+                calls += 1
+                if calls == 2:
+                    path.write_bytes(b"changed during verification")
+                    info = original(fd)
+            return info
+        with patch.object(gate.os, "fstat", side_effect=changed):
+            result = self.check()
+        self.assertFalse(result["dossier_complete"])
+        self.assertEqual(result["failures"], [{"gate": "workspace_ci", "reason": "file changed during read"}])
 
     def test_duplicate_json_keys_refused(self):
         with self.assertRaises(ValueError):
