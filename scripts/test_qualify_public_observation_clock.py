@@ -1,4 +1,7 @@
 import contextlib
+import hashlib
+import tempfile
+from pathlib import Path
 import io
 import json
 import struct
@@ -53,8 +56,7 @@ class ClockTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             clock.replay_sample({})
 
-    def test_selected_qualification_replay(self):
-        from copy import deepcopy
+    def selected_records(self):
         def sample(phase, shift):
             start = self.start + shift
             packet = bytearray(self.packet())
@@ -71,6 +73,11 @@ class ClockTest(unittest.TestCase):
                    {"phase": "qualification", "version": 1, "status": "passed", "server": "test",
                     "address": "192.0.2.1", "probe": "observation", "authenticated_utc_traceability": False,
                     "continuous_clock_verified": False}]
+        return records
+
+    def test_selected_qualification_replay(self):
+        from copy import deepcopy
+        records = self.selected_records()
         def replay(r):
             return clock.replay_qualification(r, "test", "192.0.2.1", "observation")
         self.assertEqual(replay(records)["before"], clock.replay_sample(records[0]))
@@ -85,6 +92,63 @@ class ClockTest(unittest.TestCase):
         for changed in (records[:-1], [records[2], *records[1:2], records[0], *records[3:]]):
             with self.assertRaises(ValueError):
                 replay(changed)
+
+    def test_exclusive_clock_receipt_retention_and_readback(self):
+        records = self.selected_records()
+        scope = ("test", "192.0.2.1", "observation")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "clock.json"
+            digest = clock.retain_receipt(path, records, *scope)
+            data = path.read_bytes()
+            self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(clock.read_receipt(path, digest, *scope), records)
+            with self.assertRaises(FileExistsError):
+                clock.retain_receipt(path, records, *scope)
+            self.assertEqual(path.read_bytes(), data)
+            with self.assertRaises(ValueError):
+                clock.read_receipt(path, "0" * 64, *scope)
+            with self.assertRaises(ValueError):
+                clock.read_receipt(path, digest, "other", *scope[1:])
+            for altered in (data + b" ", b" " * (clock.MAX_RECEIPT_BYTES + 1), data.replace(b'"version":1', b'"version":true', 1)):
+                changed = Path(directory) / "changed.json"
+                changed.write_bytes(altered)
+                with self.assertRaises(ValueError):
+                    clock.read_receipt(changed, hashlib.sha256(altered).hexdigest(), *scope)
+            link = Path(directory) / "link.json"
+            link.symlink_to(path)
+            with self.assertRaises(OSError):
+                clock.read_receipt(link, digest, *scope)
+            refused = Path(directory) / "refused.json"
+            with self.assertRaises(ValueError):
+                clock.retain_receipt(refused, records[:-1], *scope)
+            self.assertFalse(refused.exists())
+
+    def test_offline_receipt_cli_never_accesses_network_or_runs_probe(self):
+        records = self.selected_records()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "clock.json"
+            digest = clock.retain_receipt(path, records, "test", "192.0.2.1", "observation")
+            args = ["clock", "--server", "test", "--read-receipt", str(path), "--sha256", digest, "--address", "192.0.2.1"]
+            with patch("sys.argv", args), patch.object(clock, "run") as run, contextlib.redirect_stdout(io.StringIO()) as out:
+                clock.main()
+                run.assert_not_called()
+            self.assertEqual(json.loads(out.getvalue())["phase"], "offline-verification")
+            for bad in (args[:-2], args[:-1] + ["192.0.2.2"], args + ["--receipt", str(path)]):
+                with patch("sys.argv", bad), patch.object(clock, "run") as run, contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as error:
+                        clock.main()
+                    self.assertNotEqual(error.exception.code, 0)
+                    run.assert_not_called()
+
+    def test_requested_retention_failure_prevents_overall_pass(self):
+        records = self.selected_records()
+        endpoint = [(0, 0, 0, "", ("192.0.2.1", 123))]
+        with patch.object(clock.socket, "getaddrinfo", return_value=endpoint), patch.object(clock, "sample_phase", side_effect=[records[0], records[2]]), patch.object(clock.subprocess, "run"), patch.object(clock.time, "sleep"), patch.object(clock.time, "time_ns", side_effect=[self.start, self.end + 5 * clock.NANO]), patch.object(clock.time, "monotonic_ns", side_effect=[0, 4 * clock.NANO, 5 * clock.NANO + 100_000_000]), patch.object(clock, "retain_receipt", side_effect=FileExistsError("already exists")), contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(FileExistsError):
+                clock.run("test", receipt_path="unused.json")
+        self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["status"], "failed")
+        self.assertNotIn("PASS:", out.getvalue())
 
     def test_reject_invalid_evidence(self):
         mutations = [
@@ -152,11 +216,12 @@ class ClockTest(unittest.TestCase):
     @patch.object(clock.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("test", 123))])
     def test_explicit_trade_capture_probe_is_bracketed(self, _resolve, sample, run, _sleep):
         with contextlib.redirect_stdout(io.StringIO()) as output:
-            clock.run("test", clock.TRADE_CAPTURE_PROBE)
+            returned = clock.run("test", clock.TRADE_CAPTURE_PROBE)
         run.assert_called_once_with(clock.TRADE_CAPTURE_PROBE, check=True, timeout=180)
         self.assertEqual(sample.call_count, 2)
         lines = output.getvalue().splitlines()
         records = [json.loads(line) for line in lines[:-1]]
+        self.assertEqual(returned, records)
         self.assertEqual([r["phase"] for r in records], ["before", "probe", "after", "span", "qualification"])
         self.assertTrue(all(r["status"] == "passed" for r in records))
         self.assertEqual(records[0]["address"], records[2]["address"])
