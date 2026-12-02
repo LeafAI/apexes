@@ -58,6 +58,7 @@ use tokio::net::TcpListener;
 
 mod combined_market_data;
 mod dex_backtest;
+mod historical_evidence;
 mod inbox_backtest;
 mod inbox_paper;
 
@@ -609,6 +610,8 @@ async fn run_inner(
             reason: "market data source selections are mutually exclusive".into(),
         }));
     }
+    let historical_evidence = historical_evidence::prepare(&launch_config)
+        .map_err(|reason| EngineError::Run(ApexesError::InvalidBacktestConfig { reason }))?;
     let history = dex_backtest::prepare(&launch_config, dex_backtest_config.as_deref())
         .await
         .map_err(|reason| EngineError::Run(ApexesError::InvalidBacktestConfig { reason }))?;
@@ -624,6 +627,12 @@ async fn run_inner(
     .await
     .map_err(|reason| EngineError::Run(ApexesError::InvalidBacktestConfig { reason }))?;
     let registry = Registry::new();
+    if let Some(evidence) = historical_evidence {
+        registry.register::<_, ()>((), evidence.manifest)?;
+        if let Some(rules) = evidence.rules {
+            registry.register::<_, ()>((), rules)?;
+        }
+    }
     if let Some(policy) = launch_config.simulated_execution.clone() {
         registry.register::<apexes_backtest::SimulatedExecution, ()>((), policy)?;
     }
@@ -1456,6 +1465,7 @@ mod tests {
             risk_free_return: dec!(0),
             simulated_fees: None,
             simulated_execution: None,
+            historical_evidence: None,
             simulated_depth: None,
             event_latency: None,
             live_observation: None,

@@ -172,6 +172,7 @@ impl ValidRequest {
             risk_free_return: Decimal::ZERO,
             simulated_fees: None,
             simulated_execution: None,
+            historical_evidence: None,
             simulated_depth: None,
             event_latency: None,
             live_observation: None,

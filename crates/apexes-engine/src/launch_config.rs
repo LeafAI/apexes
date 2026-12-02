@@ -118,6 +118,23 @@ pub enum SessionMode {
     },
 }
 
+/// Caller-selected local evidence file and independent domain-separated digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceFileSelection {
+    pub path: std::path::PathBuf,
+    pub expected_sha256: String,
+}
+
+/// Offline backtest evidence selection, never live execution authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalEvidenceSelection {
+    pub manifest: EvidenceFileSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<EvidenceFileSelection>,
+}
+
 /// The JSON configuration `apexes-ui` hands to a spawned
 /// `apexes-engine` process (design spec §四.2). See this module's doc
 /// comment for the full field-by-field provenance against
@@ -162,6 +179,8 @@ pub struct LaunchConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulated_execution: Option<apexes_backtest::SimulatedExecution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub historical_evidence: Option<HistoricalEvidenceSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulated_depth: Option<apexes_backtest::SimulatedDepthPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_latency: Option<apexes_backtest::EventLatencyPolicy>,
@@ -183,6 +202,8 @@ pub enum LaunchConfigError {
     SimulatedFees(String),
     #[error("invalid simulated execution: {0}")]
     SimulatedExecution(String),
+    #[error("invalid historical evidence selection: {0}")]
+    HistoricalEvidence(String),
     #[error("invalid simulated depth: {0}")]
     SimulatedDepth(String),
     #[error("invalid event latency: {0}")]
@@ -320,6 +341,35 @@ impl LaunchConfig {
     /// positive, and every live instrument is a Binance Spot instrument.
     /// Backtest and paper configs are not constrained here.
     pub fn validate(&self) -> Result<(), LaunchConfigError> {
+        if let Some(selection) = &self.historical_evidence {
+            let invalid = |reason: &str| LaunchConfigError::HistoricalEvidence(reason.into());
+            if !matches!(self.mode, SessionMode::Backtest { .. }) {
+                return Err(invalid("historical evidence requires Backtest mode"));
+            }
+            for file in std::iter::once(&selection.manifest).chain(selection.rules.iter()) {
+                if !file.path.is_absolute()
+                    || file.expected_sha256.len() != 64
+                    || !file
+                        .expected_sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(invalid(
+                        "absolute evidence path and lowercase SHA-256 required",
+                    ));
+                }
+            }
+            if selection.rules.is_some()
+                && !self
+                    .simulated_execution
+                    .as_ref()
+                    .is_some_and(|p| p.bounded())
+            {
+                return Err(invalid(
+                    "historical rules require an explicit bounded execution policy",
+                ));
+            }
+        }
         if self.live_observation.is_some() && !matches!(self.mode, SessionMode::Live { .. }) {
             return Err(LaunchConfigError::LiveObservation);
         }
@@ -478,7 +528,7 @@ mod tests {
         .unwrap()
     }
 
-    fn sample_backtest_config() -> LaunchConfig {
+    pub(super) fn sample_backtest_config() -> LaunchConfig {
         LaunchConfig {
             session_id: "test-session-backtest".to_string(),
             mode: SessionMode::Backtest {
@@ -498,6 +548,7 @@ mod tests {
             risk_free_return: dec!(0.02),
             simulated_fees: None,
             simulated_execution: None,
+            historical_evidence: None,
             simulated_depth: None,
             event_latency: None,
             live_observation: None,
@@ -536,6 +587,7 @@ mod tests {
             risk_free_return: dec!(0.02),
             simulated_fees: None,
             simulated_execution: None,
+            historical_evidence: None,
             simulated_depth: None,
             event_latency: None,
             live_observation: None,
@@ -913,5 +965,52 @@ mod tests {
             SessionMode::Backtest { date_range, .. } => date_range.clone(),
             _ => panic!("expected SessionMode::Backtest"),
         }
+    }
+}
+
+#[cfg(test)]
+mod historical_selection_tests {
+    use super::tests::sample_backtest_config;
+    use super::*;
+
+    #[test]
+    fn historical_evidence_is_opt_in_and_refuses_invalid_mode_or_commitment() {
+        let mut config = sample_backtest_config();
+        let original = serde_json::to_value(&config).unwrap();
+        assert!(original.get("historical_evidence").is_none());
+        let selected = HistoricalEvidenceSelection {
+            manifest: EvidenceFileSelection {
+                path: std::env::temp_dir().join("manifest.json"),
+                expected_sha256: "a".repeat(64),
+            },
+            rules: None,
+        };
+        config.historical_evidence = Some(selected.clone());
+        assert!(config.validate().is_ok());
+        let roundtrip: LaunchConfig =
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        assert_eq!(roundtrip.historical_evidence, Some(selected.clone()));
+        config
+            .historical_evidence
+            .as_mut()
+            .unwrap()
+            .manifest
+            .expected_sha256 = "A".repeat(64);
+        assert!(matches!(
+            config.validate(),
+            Err(LaunchConfigError::HistoricalEvidence(_))
+        ));
+        config.historical_evidence = Some(selected.clone());
+        config.historical_evidence.as_mut().unwrap().manifest.path = "relative.json".into();
+        assert!(config.validate().is_err());
+        config.historical_evidence = Some(selected.clone());
+        config.historical_evidence.as_mut().unwrap().rules = Some(selected.manifest.clone());
+        assert!(config.validate().is_err());
+        config.historical_evidence = Some(selected);
+        config.mode = SessionMode::Paper;
+        assert!(matches!(
+            config.validate(),
+            Err(LaunchConfigError::HistoricalEvidence(_))
+        ));
     }
 }
