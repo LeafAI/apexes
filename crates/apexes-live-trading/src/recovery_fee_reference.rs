@@ -13,6 +13,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+mod consumer;
+
 const MAX_ROWS: usize = 16384;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
@@ -471,6 +473,18 @@ impl FeeReferenceReceipt {
         captured: &apexes_backtest::ledger_evidence::LedgerEvidence,
         instruments: &[apexes_core::Instrument],
     ) -> Result<crate::ClosingFeeMarkEvidence, E> {
+        self.compare_closing_with_source_time(selected, captured, instruments, |row| {
+            Ok(row.available_at)
+        })
+    }
+
+    fn compare_closing_with_source_time(
+        &self,
+        selected: &FeeReferenceSelection<'_>,
+        captured: &apexes_backtest::ledger_evidence::LedgerEvidence,
+        instruments: &[apexes_core::Instrument],
+        source_time: impl Fn(&FeeReferenceObservation) -> Result<DateTime<Utc>, E>,
+    ) -> Result<crate::ClosingFeeMarkEvidence, E> {
         use crate::recovery_ledger::{exact_add, exact_mul};
         use std::collections::BTreeMap;
         let fees = captured.fee_valuation.as_ref().ok_or(E::FeeMismatch)?;
@@ -493,7 +507,7 @@ impl FeeReferenceReceipt {
                             venue: row.venue,
                             asset: asset.clone(),
                             quote: account.quote.clone(),
-                            observed_at: row.available_at,
+                            observed_at: source_time(row)?,
                             rate: row.rate,
                         },
                     );
