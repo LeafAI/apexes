@@ -826,6 +826,21 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
     );
     let records = captured.records.clone();
     let history = captured.receipt.clone();
+    // Equal but malformed checkpoint identities must not be accepted simply
+    // because the selected cursors and envelope digests remain unchanged.
+    let mut invalid_predecessor = selection.receipt().clone();
+    let mut invalid_boundary = receipt.clone();
+    invalid_predecessor.identity.strategy.clear();
+    invalid_boundary.checkpoint.identity = invalid_predecessor.identity.clone();
+    assert!(
+        apexes_live_trading::ObservationBoundaryEvidence::new(
+            OWNER_SHA256.into(),
+            invalid_predecessor,
+            invalid_boundary,
+            history.clone(),
+        )
+        .is_err()
+    );
     let retained = apexes_live_trading::ObservationBoundaryEvidence::new(
         OWNER_SHA256.into(),
         selection.receipt().clone(),
@@ -838,6 +853,99 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
     assert!(retained.write_new(&observation_path).is_err());
     let retained =
         apexes_live_trading::ObservationBoundaryEvidence::read(&observation_path).unwrap();
+    // Independently preserve the exact canonical envelope digest, separate
+    // from the selected committed checkpoint and journal metadata.
+    let selected_path = dir.join("selected-observation.json");
+    let selected_digest = retained.retain_selected_envelope(&selected_path).unwrap();
+    assert!(retained.retain_selected_envelope(&selected_path).is_err());
+    assert_eq!(
+        apexes_live_trading::ObservationBoundaryEvidence::read_selected_envelope(
+            &selected_path,
+            &selected_digest
+        )
+        .unwrap(),
+        retained
+    );
+    assert!(
+        apexes_live_trading::ObservationBoundaryEvidence::read_selected_envelope(
+            &selected_path,
+            &"0".repeat(64)
+        )
+        .is_err()
+    );
+    let mut alternative_records = records.clone();
+    if let MarketEvent::Trade(t) = &mut alternative_records[0].event {
+        t.price = dec!(101);
+    }
+    let alternative_history = apexes_backtest::observation_receipt::ObservationReceipt::build(
+        selection.receipt().cursor,
+        receipt.checkpoint.cursor,
+        captured.receipt.clock,
+        &scope,
+        &alternative_records,
+    )
+    .unwrap();
+    let alternative = apexes_live_trading::ObservationBoundaryEvidence::new(
+        OWNER_SHA256.into(),
+        selection.receipt().clone(),
+        receipt.clone(),
+        alternative_history,
+    )
+    .unwrap();
+    let alternative_path = dir.join("alternative-observation.json");
+    let alternative_digest = alternative
+        .retain_selected_envelope(&alternative_path)
+        .unwrap();
+    assert_ne!(selected_digest, alternative_digest);
+    assert!(
+        apexes_live_trading::ObservationBoundaryEvidence::read_selected_envelope(
+            &alternative_path,
+            &selected_digest
+        )
+        .is_err()
+    );
+    assert_eq!(
+        apexes_live_trading::ObservationBoundaryEvidence::read_selected_envelope(
+            &alternative_path,
+            &alternative_digest
+        )
+        .unwrap(),
+        alternative
+    );
+    // The file digest is necessary but not sufficient: the selected bytes
+    // must also have exactly the supported canonical envelope shape.
+    let mut noncanonical_bytes = std::fs::read(&selected_path).unwrap();
+    noncanonical_bytes.push(b' ');
+    let noncanonical_path = dir.join("noncanonical-observation.json");
+    std::fs::write(&noncanonical_path, &noncanonical_bytes).unwrap();
+    let noncanonical_digest = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&noncanonical_bytes))
+    };
+    assert!(
+        apexes_live_trading::ObservationBoundaryEvidence::read_selected_envelope(
+            &noncanonical_path,
+            &noncanonical_digest
+        )
+        .is_err()
+    );
+    let mut unknown: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&selected_path).unwrap()).unwrap();
+    unknown["upstream_completeness_verified"] = serde_json::Value::Bool(true);
+    let unknown_bytes = serde_json::to_vec(&unknown).unwrap();
+    let unknown_path = dir.join("unknown-observation.json");
+    std::fs::write(&unknown_path, &unknown_bytes).unwrap();
+    let unknown_digest = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&unknown_bytes))
+    };
+    assert!(
+        apexes_live_trading::ObservationBoundaryEvidence::read_selected_envelope(
+            &unknown_path,
+            &unknown_digest
+        )
+        .is_err()
+    );
     let independent_observation_receipt = retained.clone();
     coherent
         .inspect_observation_evidence(&mut store, &fixture.url, &retained, &scope, &records)
