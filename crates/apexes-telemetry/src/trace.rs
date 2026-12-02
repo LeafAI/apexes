@@ -204,38 +204,48 @@ fn local_client() -> Result<reqwest::Client, reqwest::Error> {
 
 /// OTLP JSON uses decimal strings for int64 fields; accept exact JSON
 /// integers as well. Never retain the collector's diagnostic message.
+// Deserialize directly into structs: unlike a JSON Value map this refuses
+// duplicate fields, including equivalent JSON-escaped field names.
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExportResponse {
+    #[serde(default)]
+    partial_success: PartialSuccess,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PartialSuccess {
+    #[serde(default)]
+    rejected_spans: RejectedCount,
+    #[serde(default, rename = "errorMessage")]
+    _error_message: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RejectedCount {
+    Integer(u64),
+    Text(String),
+}
+
+impl Default for RejectedCount {
+    fn default() -> Self {
+        Self::Integer(0)
+    }
+}
+
 fn rejected_spans(body: &[u8], submitted: usize) -> Option<usize> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    let response = value.as_object()?;
-    if response.keys().any(|key| key != "partialSuccess") {
-        return None;
-    }
-    let Some(partial) = response.get("partialSuccess") else {
-        return Some(0);
-    };
-    let partial = partial.as_object()?;
-    if partial
-        .keys()
-        .any(|key| key != "rejectedSpans" && key != "errorMessage")
-    {
-        return None;
-    }
-    let rejected = match partial.get("rejectedSpans") {
-        None => 0,
-        Some(Value::String(value)) => {
+    let response: ExportResponse = serde_json::from_slice(body).ok()?;
+    let rejected = match response.partial_success.rejected_spans {
+        RejectedCount::Integer(value) => usize::try_from(value).ok()?,
+        RejectedCount::Text(value) => {
             if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             value.parse::<usize>().ok()?
         }
-        Some(value) => usize::try_from(value.as_u64()?).ok()?,
     };
-    if partial
-        .get("errorMessage")
-        .is_some_and(|value| !value.is_string())
-    {
-        return None;
-    }
     (rejected <= submitted).then_some(rejected)
 }
 
