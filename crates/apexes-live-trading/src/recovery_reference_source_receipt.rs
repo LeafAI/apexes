@@ -237,6 +237,18 @@ fn valid_source(source: &SourceDepthEvidence) -> bool {
     true
 }
 
+fn valid_event_capacity(counts: impl IntoIterator<Item = usize>) -> bool {
+    counts
+        .into_iter()
+        .try_fold(0usize, |total, count| {
+            if !(1..=MAX_EVENTS).contains(&count) {
+                return None;
+            }
+            total.checked_add(count).filter(|n| *n <= MAX_EVENTS)
+        })
+        .is_some_and(|total| total > 0)
+}
+
 impl Body {
     fn valid(&self) -> bool {
         let q = &self.qualification;
@@ -260,16 +272,9 @@ impl Body {
         }
         // Reject aggregate source capacity before allocating the coverage
         // index or traversing individual source segment/gap reports.
-        let Some(total_events) = q.sources.iter().try_fold(0usize, |total, source| {
-            let count = source.collector.event_count;
-            if !(1..=MAX_EVENTS).contains(&count) {
-                return None;
-            }
-            total.checked_add(count).filter(|n| *n <= MAX_EVENTS)
-        }) else {
+        if !valid_event_capacity(q.sources.iter().map(|source| source.collector.event_count)) {
             return false;
-        };
-        debug_assert!(total_events <= MAX_EVENTS);
+        }
         let index = |cursor: StateCursor| {
             let n = usize::try_from(cursor.ordinal.checked_sub(h.predecessor.ordinal)?).ok()?;
             (n <= h.count
@@ -530,4 +535,28 @@ pub async fn requalify_reference_sequence_depth_source_receipt<S: Strategy>(
         return Err(StrategyRecoveryError::InvalidReceipt.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_source_counts_require_nonempty_exact_bounded_capacity() {
+        assert!(valid_event_capacity([MAX_EVENTS]));
+        assert!(valid_event_capacity([MAX_EVENTS / 2, MAX_EVENTS / 2]));
+        assert!(valid_event_capacity([1, MAX_EVENTS - 1]));
+        assert!(!valid_event_capacity([]));
+        assert!(!valid_event_capacity([0]));
+        assert!(!valid_event_capacity([0, 1]));
+        assert!(!valid_event_capacity([MAX_EVENTS + 1]));
+        assert!(!valid_event_capacity([MAX_EVENTS, 1]));
+        assert!(!valid_event_capacity([1, MAX_EVENTS]));
+        assert!(!valid_event_capacity([usize::MAX]));
+        let mut consumed = 0;
+        assert!(!valid_event_capacity(
+            [MAX_EVENTS, 1, 1].into_iter().inspect(|_| consumed += 1)
+        ));
+        assert_eq!(consumed, 2);
+    }
 }
