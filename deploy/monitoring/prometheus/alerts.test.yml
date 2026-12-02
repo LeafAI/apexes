@@ -153,3 +153,57 @@ tests:
       - eval_time: 2m30s
         alertname: ApexesEngineHealthTelemetryMissing
         exp_alerts: []
+
+  # Optional gateway: only observed, successful scrapes can trigger this
+  # alert. Each required feed metric must be present and fresh.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="apexes-gateway",instance="gateway-a:9001"}'
+        values: '1+0x13'
+      - series: 'apexes_gateway_idle_seconds{job="apexes-gateway",instance="gateway-a:9001"}'
+        values: '0+0x13'
+      - series: 'apexes_gateway_stream_active{job="apexes-gateway",instance="gateway-a:9001"}'
+        values: '1 _ _ _ _ _ _ _ _ 1 1 1 1 1'
+      - series: 'up{job="apexes-gateway",instance="gateway-b:9001"}'
+        values: '1+0x13'
+      - series: 'apexes_gateway_idle_seconds{job="apexes-gateway",instance="gateway-b:9001"}'
+        values: '0+0x13'
+      - series: 'apexes_gateway_stream_active{job="apexes-gateway",instance="gateway-b:9001"}'
+        values: '1+0x13'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: ApexesGatewayHealthTelemetryMissing
+        exp_alerts: []
+      - eval_time: 1m45s
+        alertname: ApexesGatewayHealthTelemetryMissing
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ApexesGatewayHealthTelemetryMissing
+        exp_alerts:
+          - exp_labels: {job: apexes-gateway, instance: 'gateway-a:9001', severity: page}
+            exp_annotations:
+              summary: "Apexes gateway scrape succeeds but feed health telemetry is missing or stale"
+      - eval_time: 2m15s
+        alertname: ApexesGatewayHealthTelemetryMissing
+        exp_alerts: []
+  - interval: 15s
+    input_series:
+      - series: 'up{job="apexes-gateway",instance="gateway-a:9001"}'
+        values: '1 1 1 1 1 1 0 0 1 1 1 1 1'
+      - series: 'apexes_gateway_stream_active{job="apexes-gateway",instance="gateway-a:9001"}'
+        values: '1+0x12'
+      - series: 'apexes_gateway_idle_seconds{job="apexes-gateway",instance="gateway-a:9001"}'
+        values: '_ _ _ _ _ _ _ _ 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ApexesGatewayHealthTelemetryMissing
+        exp_alerts:
+          - exp_labels: {job: apexes-gateway, instance: 'gateway-a:9001', severity: page}
+            exp_annotations:
+              summary: "Apexes gateway scrape succeeds but feed health telemetry is missing or stale"
+      - eval_time: 1m30s
+        alertname: ApexesGatewayHealthTelemetryMissing
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ApexesGatewayHealthTelemetryMissing
+        exp_alerts: []
