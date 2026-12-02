@@ -331,6 +331,31 @@ mod tests {
     }
 
     #[test]
+    fn deployment_budgets_preserve_defaults_and_refuse_invalid_values() {
+        assert_eq!(
+            CacheLimits::try_new(128, 20_000, 200_000),
+            Ok(CacheLimits::default())
+        );
+        let limits = CacheLimits::try_new(2, 3, 5).unwrap();
+        assert_eq!(
+            (limits.books(), limits.levels_per_book(), limits.total_levels()),
+            (2, 3, 5)
+        );
+        for (books, per_book, total) in [
+            (0, 1, 1),
+            (129, 1, 1),
+            (1, 0, 1),
+            (1, 20_001, 20_001),
+            (1, 2, 1),
+            (1, 1, 0),
+            (1, 1, 200_001),
+            (usize::MAX, 1, 1),
+        ] {
+            assert!(CacheLimits::try_new(books, per_book, total).is_err());
+        }
+    }
+
+    #[test]
     fn capacity_refusal_invalidates_only_affected_book_and_allows_snapshot_recovery() {
         let mut cache = BookCache::new(CacheLimits {
             books: 2,
