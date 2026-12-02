@@ -1,0 +1,5 @@
+# F04.03 — Validated simulated top-of-book crossing estimate
+
+Native `BookObservation::estimate_top_of_book_crossing_cost` and Drift `ctx.book.estimate_top_of_book_crossing_cost(side, quantity)` use half of the current positive spread multiplied by the requested quantity. The requested quantity must fit within the remaining best level on the selected side. The result uses price-times-quantity units (quote currency only for an appropriate unit-multiplier quote-priced instrument); it is not a fee, funding payment, multiplier-aware valuation or multi-level fill estimate. Existing bps estimates share the same input checks. Checked decimal arithmetic rejects overflow and nonzero results rounded to zero.
+
+The book view refuses nonpositive levels, crossed/locked two-sided books and stale/future timestamps. Empty or one-sided remaining liquidity remains a valid observation with unavailable spread/estimates. The replay fixture checks both APIs after actual simulated consumption, including insufficient remaining depth. The changes are read-only: execution, live order books and external source authenticity are not established by this qualification.
