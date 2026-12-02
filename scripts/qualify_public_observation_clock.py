@@ -100,7 +100,11 @@ def sample(address):
         packet = sock.recv(512)
         end = time.time_ns()
         elapsed = time.monotonic_ns() - start_mono
-        return validate(packet, stamp, start, end, elapsed)
+        evidence = validate(packet, stamp, start, end, elapsed)
+    # Preserve the exact bounded response and request timestamp for offline
+    # revalidation. These unauthenticated bytes do not attest network origin.
+    return {**evidence, "request_stamp_hex": stamp.hex(),
+            "response_hex": packet.hex()}
 
 
 def sample_phase(phase, server, address):
