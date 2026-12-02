@@ -104,7 +104,9 @@ pub use recovery_observation::{
 };
 
 mod recovery_warmup;
-pub use recovery_warmup::{WarmupInspectionError, inspect_no_order_warmup};
+pub use recovery_warmup::{
+    WarmupInspectionError, inspect_no_order_warmup, inspect_source_pinned_warmup,
+};
 
 mod recovery_ledger_application;
 pub use recovery_ledger_application::OpeningEquityPreview;

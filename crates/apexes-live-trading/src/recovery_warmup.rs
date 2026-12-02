@@ -27,6 +27,26 @@ pub enum WarmupInspectionError {
     Checkpoint(#[from] CheckpointError),
     #[error("warm-up checkpoint differs from the independently selected receipt")]
     Mismatch,
+    #[error("warm-up requires an independently selected original source digest")]
+    SourceNotPinned,
+}
+
+/// Inspect an independently selected source-pinned warm-up. Unlike the
+/// compatibility diagnostic, this entry point refuses legacy selections
+/// without an original script digest before constructing an interpreter.
+/// The result remains an offline comparison, never startup authority.
+pub fn inspect_source_pinned_warmup(
+    selection: &RecoverySelection,
+    script: &Path,
+    instruments: &[Instrument],
+    opening: &OpeningObservationEvidence,
+    records: &[CompletedObservation],
+) -> Result<usize, WarmupInspectionError> {
+    selection.validate()?;
+    if selection.source_sha256().is_none() {
+        return Err(WarmupInspectionError::SourceNotPinned);
+    }
+    inspect_no_order_warmup(selection, script, instruments, opening, records)
 }
 
 /// Compare a freshly constructed trusted scoped Drift script against the
