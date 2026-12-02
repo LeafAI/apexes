@@ -232,3 +232,27 @@ impl CoherentRecoverySelection {
         Ok(result)
     }
 }
+
+impl CoherentRecoverySelection {
+    /// Require the independently selected raw interval and normalized source
+    /// together, then inspect the exact durable journal without mutation.
+    /// Structural sequence consistency is not exchange authentication.
+    pub async fn inspect_sequence_qualified_fee_journal(
+        &self,
+        store: &mut OrderStore,
+        connection: &str,
+        instruments: &[Instrument],
+        evidence: &SelectedFeeJournalEvidence<'_>,
+        trades: crate::recovery_fee_reference::trade_source::sequence::SequenceQualifiedTradeSelection<'_>,
+    ) -> Result<ClosingFeeMarkEvidence, CoherentInspectionError> {
+        trades.verify(instruments, evidence.inspected_at)?;
+        Box::pin(self.inspect_full_trade_source_fee_journal(
+            store,
+            connection,
+            instruments,
+            evidence,
+            trades.source,
+        ))
+        .await
+    }
+}
