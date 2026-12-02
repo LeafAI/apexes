@@ -170,3 +170,69 @@ def validate_inventory(inventory, policy, as_of, root):
                           "restore_fresh": as_of - restored <= policy["max_restore_age_days"] * DAY})
     require(set(policy["holds"]) <= ids, "hold refers to absent inventory pair")
     return sorted(validated, key=lambda pair: (-pair["captured_at"], pair["id"]))
+
+
+def plan(pairs, policy, as_of):
+    fresh = [pair for pair in pairs if pair["restore_fresh"]]
+    recent = bool(fresh) and as_of - fresh[0]["captured_at"] <= policy["max_latest_age_hours"] * 3600
+    ready = len(fresh) >= policy["min_pairs"] and recent
+    protected = {pair["id"] for pair in fresh[:policy["min_pairs"]]}
+    decisions = []
+    for pair in pairs:
+        reasons = []
+        if not ready:
+            reasons.append("inventory_readiness_not_met")
+        if pair["id"] in policy["holds"]:
+            reasons.append("explicit_hold")
+        if pair["id"] in protected:
+            reasons.append("minimum_verified_generations")
+        if as_of - pair["captured_at"] < policy["min_age_days"] * DAY:
+            reasons.append("minimum_age")
+        if not pair["restore_fresh"]:
+            reasons.append("restore_evidence_stale")
+        decisions.append({"id": pair["id"], "captured_at": pair["captured_at"],
+                          "restored_at": pair["restored_at"],
+                          "disposition": "retain" if reasons else "manual_review_candidate",
+                          "reasons": reasons})
+    return {"schema_version": 1, "kind": "offline_retention_review",
+            "as_of": as_of, "policy_id": policy["policy_id"],
+            "deployment": policy["deployment"], "inventory_ready": ready,
+            "fresh_restore_pairs": len(fresh), "decisions": decisions,
+            "deletion_authorized": False, "production_qualified": False}
+
+
+def read_metadata(path, expected):
+    path = Path(path)
+    actual, data = read_regular(path.parent, path.name, path.lstat().st_size,
+                                metadata=True)
+    require(actual == sha(expected), "metadata digest mismatch")
+    return parse(data)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--policy", required=True, type=Path)
+    parser.add_argument("--policy-sha256", required=True)
+    parser.add_argument("--inventory", required=True, type=Path)
+    parser.add_argument("--inventory-sha256", required=True)
+    parser.add_argument("--artifact-root", required=True, type=Path)
+    parser.add_argument("--as-of", required=True, type=int, help="Explicit UTC Unix seconds")
+    args = parser.parse_args()
+    try:
+        require(args.artifact_root.is_dir() and not args.artifact_root.is_symlink(),
+                "invalid artifact root")
+        policy = validate_policy(read_metadata(args.policy, args.policy_sha256), args.as_of)
+        inventory = read_metadata(args.inventory, args.inventory_sha256)
+        pairs = validate_inventory(inventory, policy, args.as_of, args.artifact_root)
+        result = plan(pairs, policy, args.as_of)
+        result["policy_sha256"] = args.policy_sha256
+        result["inventory_sha256"] = args.inventory_sha256
+    except (ValueError, TypeError, OSError, RecursionError, OverflowError):
+        print("Backup inventory refused; review trusted metadata and artifacts.", file=sys.stderr)
+        return 2
+    print(canonical(result).decode("ascii"), end="")
+    return 0 if result["inventory_ready"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
