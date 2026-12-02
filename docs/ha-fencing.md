@@ -1,0 +1,90 @@
+# 10.3 — Database fencing and frozen recovery qualification
+
+This independent, opt-in SQL journal is groundwork for HA/DR. It is
+not installed by engine startup or the existing OMS migrations. It
+does not confer trading authority. The existing OMS inventory binding,
+risk controls, recovery receipts and exchange reconciliation are
+unchanged.
+
+## Design
+
+Use a selected single writable PostgreSQL primary as the serialization
+boundary. Different scopes may have different owners, but a single
+scope must never have two concurrent active writers. The scope is an
+independently selected account/workload identity, not an arbitrary
+host name. A trusted installer initializes a frozen genesis head and
+matching ownership receipt with a stable scope UUID, epoch, owner
+UUID and checkpoint digest. Do not automatically adopt old data.
+
+All three operations lock the same scope row. An append requires the
+current active epoch, owner, exact next sequence and prior digest;
+the operation UUID permits an exact retry in the same active epoch.
+A conflicting retry or stale epoch is refused. A freeze requires the
+current owner and epoch and atomically disables subsequent appends.
+Activation compares the exact frozen head, takes a strictly greater
+epoch and never-reused owner UUID, and binds a witness digest.
+Ownership transitions and accepted checkpoint links remain queryable.
+Checkpoint digests are externally supplied commitments: the journal
+does not calculate or verify underlying checkpoint bytes.
+
+## Administrative boundary
+
+Install only deliberately on a qualified database using
+`deploy/ha/fenced-journal.sql`. Use a dedicated, trusted non-login
+schema/function owner; never use a superuser as the application role.
+Restrict schema usage, table privileges and EXECUTE on individual
+functions. Grant an ordinary writer only the append function and
+schema usage; reserve freeze and activation for a separately
+authenticated coordinator. All functions revoke PUBLIC access and
+use a fixed search path. Never grant direct writes to the journal or
+head. The owner/epoch values are fence tokens, not authentication;
+the database role and external coordinator must bind the claimed
+owner to its authorized process. A compromised writer who knows
+another token is outside this model. No live exchange adapter
+currently consumes this fence.
+
+## Handoff and recovery
+
+1. Freeze the current scope and independently stop/fence the old
+   executor at the exchange/credential/egress boundary. In-flight
+   requests can outlive a database freeze.
+2. Verify exact committed checkpoint bytes, journal, outstanding
+   orders, fills, balances and strategy lineage against independently
+   retained evidence. Refuse ambiguous state.
+3. Preserve a frozen backup with independently retained digest and
+   latest committed epoch/sequence. Restore only on an isolated
+   destination. Do not activate an arbitrary active backup.
+4. Establish exactly one authoritative primary. Verify the selected
+   frozen head against the independent receipt and use an externally
+   witnessed epoch greater than every previously granted epoch. The
+   SQL function validates its CAS and increasing epoch, not the truth
+   of that witness or global epoch freshness after rollback.
+5. Reconcile again and obtain separate execution authorization before
+   any real submission. Never use this qualification journal as a
+   substitute for the existing startup and exchange protections.
+
+## Reproducible qualification
+
+```sh
+python3 scripts/qualify_ha_fencing.py --pg-bindir "$(pg_config --bindir)"
+```
+
+Run as an unprivileged user. The drill creates two temporary,
+Unix-socket-only PostgreSQL clusters with no production credentials
+or services. It exercises competing activations and appends, exact
+retries, identity conflicts, direct-write denial, rollback,
+frozen backup/restore and stale epoch refusal after handoff.
+CI retains a machine-readable synthetic result for 30 days.
+The local activation duration measures one SQL request on the
+restored cluster, not service recovery time or exchange failover.
+
+## Remaining scope
+
+Actual multi-host replication/consensus (including Raft), fencing
+through the real order submission path, independently witnessed epoch
+allocation, partition and failover drills, WAL/PITR and full durable
+state recovery, actual RPO/RTO and sub-second end-to-end failover
+qualification are still required. A database transaction cannot
+prevent split brain between two independently writable primaries.
+No production deployment or trading authorization follows from this
+drill. Leave the authoritative feature row unchanged.
