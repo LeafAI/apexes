@@ -71,6 +71,26 @@ class ClockTest(unittest.TestCase):
         self.assertNotIn("PASS:", output.getvalue())
 
 
+    def test_ntp_failure_phases_are_explicit_and_never_pass(self):
+        address = (0, 0, 0, "", ("test", 123))
+        for phase in ("resolve", "before", "after", "span"):
+            with self.subTest(phase=phase), contextlib.redirect_stdout(io.StringIO()) as output:
+                with patch.object(clock.socket, "getaddrinfo", return_value=[] if phase == "resolve" else [address]), \
+                     patch.object(clock, "sample", side_effect=[TimeoutError("sample timed out")] if phase == "before" else [{}, TimeoutError("sample timed out")] if phase == "after" else [{}, {}]) as sample, \
+                     patch.object(clock.subprocess, "run") as probe, \
+                     patch.object(clock.time, "sleep"), \
+                     patch.object(clock, "wall_check", side_effect=ValueError("wall step") if phase == "span" else None):
+                    with self.assertRaises((OSError, ValueError)):
+                        clock.run("test")
+                records = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertEqual(records[-1]["phase"], phase)
+                self.assertEqual(records[-1]["status"], "failed")
+                if phase in ("resolve", "before"):
+                    probe.assert_not_called()
+                if phase == "resolve":
+                    sample.assert_not_called()
+                self.assertNotIn("PASS:", output.getvalue())
+
     @patch.object(clock.time, "sleep")
     @patch.object(clock.subprocess, "run")
     @patch.object(clock, "sample", return_value={})
