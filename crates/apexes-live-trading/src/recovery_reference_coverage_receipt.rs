@@ -34,15 +34,16 @@ struct Coverage {
     anchors: BTreeMap<usize, StateCursor>,
 }
 impl Coverage {
-    fn new(reference: &ObservationReceipt) -> Self {
-        Self {
+    fn new(reference: &ObservationReceipt) -> Option<Self> {
+        reference.validate().ok()?;
+        Some(Self {
             reference: reference.clone(),
             covered: vec![false; reference.count],
             anchors: BTreeMap::from([
                 (0, reference.predecessor),
                 (reference.count, reference.through),
             ]),
-        }
+        })
     }
     fn index(&self, cursor: StateCursor) -> Option<usize> {
         let offset = usize::try_from(
@@ -126,7 +127,9 @@ impl Body {
         }
         let contexts =
             std::iter::once(links[0].prior_context()).chain(links.iter().map(|l| l.next_context()));
-        let mut coverage = Coverage::new(reference);
+        let Some(mut coverage) = Coverage::new(reference) else {
+            return false;
+        };
         for ((row, context), history) in q.runs.iter().zip(contexts).zip(self.agreement.histories())
         {
             if row.boundary != context.boundary
@@ -332,7 +335,7 @@ mod tests {
             count: (end - start) as usize,
             sha256: "a".repeat(64),
         };
-        let mut coverage = Coverage::new(&range(10, 25));
+        let mut coverage = Coverage::new(&range(10, 25)).unwrap();
         coverage.add(&range(12, 15)).unwrap();
         coverage.add(&range(13, 17)).unwrap();
         coverage.add(&range(19, 23)).unwrap();
@@ -355,7 +358,7 @@ mod tests {
         assert!(coverage.add(&range(9, 12)).is_none());
         assert!(coverage.add(&range(23, 26)).is_none());
 
-        let mut chronology = Coverage::new(&range(10, 25));
+        let mut chronology = Coverage::new(&range(10, 25)).unwrap();
         let mut a = range(11, 15);
         a.through.observed_at = cursor(18).observed_at;
         chronology.add(&a).unwrap();
