@@ -1312,11 +1312,26 @@ mod tests {
             &records,
         )
         .unwrap();
-        let export = ObservationTimingExport {
-            version: 1,
-            receipt: receipt.clone(),
-            records: records.clone(),
-        };
+        let export =
+            ObservationTimingExport::from_selected_records(&receipt, &scope, &records).unwrap();
+        assert_eq!(export.records, records);
+        assert!(
+            ObservationTimingExport::from_selected_records(&receipt, &scope, &records[..1])
+                .is_err()
+        );
+        assert!(
+            ObservationTimingExport::from_selected_records(
+                &receipt,
+                &[(Venue::Binance, "ETHUSDT".into())],
+                &records
+            )
+            .is_err()
+        );
+        let mut reversed = records.clone();
+        reversed.reverse();
+        assert!(
+            ObservationTimingExport::from_selected_records(&receipt, &scope, &reversed).is_err()
+        );
         let bytes = export.encode(&scope).unwrap();
         assert_eq!(
             ObservationTimingExport::decode_verified(&bytes, &receipt, &scope).unwrap(),
