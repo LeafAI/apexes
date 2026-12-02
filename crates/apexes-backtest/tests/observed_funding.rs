@@ -52,7 +52,7 @@ fn depth(seconds: i64, price: Decimal) -> MarketEvent {
         timestamp: at(seconds),
     })
 }
-struct RoundTrip(Side);
+struct RoundTrip(Side, apexes_strategy::drift_dsl::DriftScriptStrategy);
 impl Strategy for RoundTrip {
     fn on_market_event(&mut self, event: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
         let costs = ctx.costs.as_ref().expect("frozen simulated fee context");
@@ -60,6 +60,37 @@ impl Strategy for RoundTrip {
         // is not a fixed assumption or a prediction for the next interval.
         assert_eq!(costs.funding_rate_bps(), None);
         assert_eq!(costs.estimate_funding_payment(dec!(1000)), None);
+        let observed = ctx.market.unwrap().observed_funding();
+        let expected = if ctx.now == at(10) {
+            Some((dec!(10), dec!(120), dec!(0.12)))
+        } else if ctx.now == at(28810) {
+            Some((dec!(-5), dec!(110), dec!(-0.055)))
+        } else {
+            None
+        };
+        if let Some((rate, price, payment)) = expected {
+            let observed = observed.expect("exact boundary context");
+            assert_eq!(observed.boundary, ctx.now);
+            assert_eq!(observed.published_at, ctx.now);
+            assert_eq!(observed.source_id, "fixture final settlement rates v1");
+            assert_eq!(observed.quote_currency, "USDT");
+            assert_eq!(observed.rate_bps, rate);
+            assert_eq!(observed.settlement_price, price);
+            assert_eq!(observed.estimate_payment(Decimal::ONE), Some(payment));
+            assert_eq!(observed.estimate_payment(-Decimal::ONE), Some(-payment));
+        } else {
+            assert!(observed.is_none());
+        }
+        let marker = self.1.on_market_event(event, ctx);
+        assert_eq!(marker.len(), 1);
+        assert_eq!(
+            marker[0].quantity,
+            if expected.is_some() {
+                dec!(2)
+            } else {
+                Decimal::ONE
+            }
+        );
         let MarketEvent::Trade(t) = event else {
             return vec![];
         };
@@ -229,7 +260,14 @@ async fn replay(
         config,
         &registry,
         &InMemoryMarketDataSource::new(events),
-        RoundTrip(side),
+        RoundTrip(
+            side,
+            apexes_strategy::drift_dsl::DriftScriptStrategy::from_file(
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/observed_funding_context.drift"),
+            )
+            .unwrap(),
+        ),
     )
     .await
 }
