@@ -23,6 +23,12 @@ TESTS = (
     "strategy_recovery::coherent::combined_timer_attachment_rollback_preserves_claim_head_and_journal",
     "strategy_recovery::coherent::combined_timer_attachment_commit_and_independent_readback",
 )
+TRANSPORT_TESTS = (
+    "strategy_recovery::coherent::ems_migration_commit_transport_faults_preserve_exact_schema_outcomes",
+    "strategy_recovery::coherent::managed_startup_faults_on_ems_migration_commit_interruption",
+    "strategy_recovery::coherent::managed_startup_faults_on_claim_commit_interruption",
+    "strategy_recovery::coherent::atomic_batch_transport_faults_resolve_without_retry",
+)
 TEST_DATABASE = "APEXES_STRATEGY_RECOVERY_TEST_POSTGRES_URL"
 
 
@@ -43,10 +49,10 @@ def require_exact_pass(output, name, returncode):
         raise RuntimeError(f"recovery qualification failed: {name}")
 
 
-def qualify(binaries):
+def qualify(binaries, tests=TESTS):
     if os.geteuid() == 0:
         raise RuntimeError("run as an unprivileged user, never root")
-    for name in TESTS:
+    for name in tests:
         # Keep the Unix socket pathname short on platforms with small limits.
         # Cluster configures no TCP listener and a private socket directory.
         with tempfile.TemporaryDirectory(prefix="apx-r-", dir="/tmp") as directory:
@@ -67,8 +73,10 @@ def qualify(binaries):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pg-bindir", required=True, type=Path)
+    parser.add_argument("--suite", choices=("timer", "transport", "all"), default="timer")
     args = parser.parse_args()
-    qualify(args.pg_bindir.resolve())
+    tests = {"timer": TESTS, "transport": TRANSPORT_TESTS, "all": TESTS + TRANSPORT_TESTS}[args.suite]
+    qualify(args.pg_bindir.resolve(), tests)
 
 
 if __name__ == "__main__":

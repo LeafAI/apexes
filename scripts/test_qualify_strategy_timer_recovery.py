@@ -18,6 +18,12 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(parse_qs(url.query), {"host": ["/tmp/apx-r-test/recovery-sock"]})
         self.assertEqual(env["RUSTFLAGS"], "-D warnings")
 
+    def test_transport_matrix_is_explicit_and_disjoint(self):
+        self.assertEqual(len(recovery.TRANSPORT_TESTS), 4)
+        self.assertEqual(len(set(recovery.TRANSPORT_TESTS)), 4)
+        self.assertFalse(set(recovery.TESTS) & set(recovery.TRANSPORT_TESTS))
+        self.assertTrue(all(name.startswith("strategy_recovery::coherent::") for name in recovery.TRANSPORT_TESTS))
+
     def test_exact_pass_required_not_empty_success_or_wrong_test(self):
         name = recovery.TESTS[0]
         summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;\n"
