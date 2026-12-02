@@ -80,6 +80,9 @@ fn market_value(market: InstrumentContext<'_>) -> DriftValue {
                     crate::RuleContextSource::SimulatedBoundedSpotIoc => {
                         string("simulated_bounded_spot_ioc")
                     }
+                    crate::RuleContextSource::SelectedHistoricalSimulatedIoc => {
+                        string("selected_historical_simulated_ioc")
+                    }
                 }),
         ),
     ])

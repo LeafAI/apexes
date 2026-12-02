@@ -1,6 +1,7 @@
 //! F04.03 — Read-only per-event instrument metadata and session rule snapshot.
 //! A symbol-keyed ledger cannot safely disambiguate duplicate symbols.
 use apexes_core::{Instrument, MarketEvent, SymbolRules};
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 
 /// Origin of the rules exposed to a callback. Session configuration is
@@ -9,6 +10,25 @@ use std::collections::HashMap;
 pub enum RuleContextSource {
     SessionSupplied,
     SimulatedBoundedSpotIoc,
+    SelectedHistoricalSimulatedIoc,
+}
+
+/// Independently selected local replay evidence, not exchange authentication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoricalRuleContext {
+    pub source_id: String,
+    pub expected_sha256: String,
+    pub published_at: DateTime<Utc>,
+    pub effective_from: DateTime<Utc>,
+    pub effective_until_exclusive: DateTime<Utc>,
+}
+
+impl HistoricalRuleContext {
+    pub fn covers(&self, now: DateTime<Utc>) -> bool {
+        self.published_at <= self.effective_from
+            && self.effective_from <= now
+            && now < self.effective_until_exclusive
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -16,6 +36,7 @@ pub struct InstrumentContext<'a> {
     instrument: &'a Instrument,
     rules: Option<&'a SymbolRules>,
     rules_source: Option<RuleContextSource>,
+    historical_rules: Option<&'a HistoricalRuleContext>,
 }
 
 impl<'a> InstrumentContext<'a> {
@@ -34,6 +55,7 @@ impl<'a> InstrumentContext<'a> {
         }
         Some(Self {
             instrument,
+            historical_rules: None,
             rules: rules.get(&instrument.symbol),
             rules_source: rules
                 .get(&instrument.symbol)
@@ -67,6 +89,26 @@ impl<'a> InstrumentContext<'a> {
             self.rules_source = Some(RuleContextSource::SimulatedBoundedSpotIoc);
         }
         self
+    }
+
+    /// Upgrade only modeled IOC rules, never session-supplied rules. The
+    /// executor must have verified the independent selection before exposing it.
+    pub fn with_historical_ioc_evidence(
+        mut self,
+        evidence: &'a HistoricalRuleContext,
+        now: DateTime<Utc>,
+    ) -> Self {
+        if self.rules_source == Some(RuleContextSource::SimulatedBoundedSpotIoc)
+            && evidence.covers(now)
+        {
+            self.rules_source = Some(RuleContextSource::SelectedHistoricalSimulatedIoc);
+            self.historical_rules = Some(evidence);
+        }
+        self
+    }
+
+    pub fn historical_rules(self) -> Option<&'a HistoricalRuleContext> {
+        self.historical_rules
     }
 
     pub fn matches(self, event: &MarketEvent) -> bool {
