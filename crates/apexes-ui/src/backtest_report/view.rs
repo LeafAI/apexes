@@ -14,10 +14,7 @@ pub struct ReportApp {
 }
 
 impl ReportApp {
-    pub fn new(
-        primary: ReportModel,
-        comparison: Option<ReportModel>,
-    ) -> Result<Self, ReportError> {
+    pub fn new(primary: ReportModel, comparison: Option<ReportModel>) -> Result<Self, ReportError> {
         if let Some(other) = &comparison {
             primary.compare(other)?;
         }
@@ -41,11 +38,17 @@ impl ReportApp {
         {
             ui.collapsing(format!("{label}: {}", model.id()), |ui| {
                 ui.label(format!("Strategy: {}", model.experiment().strategy()));
-                ui.label(format!("Configuration: {}", model.experiment().configuration()));
+                ui.label(format!(
+                    "Configuration: {}",
+                    model.experiment().configuration()
+                ));
                 ui.label(format!("Hypothesis: {}", model.experiment().hypothesis()));
                 ui.label(format!("Runtime: {}", model.experiment().runtime()));
                 ui.label(format!("Seed: {}", model.experiment().seed()));
-                ui.label(format!("Reported maximum drawdown (source value): {}", model.reported_max_drawdown()));
+                ui.label(format!(
+                    "Reported maximum drawdown (source value): {}",
+                    model.reported_max_drawdown()
+                ));
                 ui.label(format!("Fill rows: {}", model.trades().len()));
             });
         }
@@ -57,7 +60,11 @@ impl ReportApp {
         let start = self.primary.equity()[0].0;
         ui.label(format!("Time origin (UTC): {start}"));
         let relative = self.relative;
-        let equity_label = if relative { "Change from first sample (%)" } else { "Equity (reported unit)" };
+        let equity_label = if relative {
+            "Change from first sample (%)"
+        } else {
+            "Equity (reported unit)"
+        };
         Plot::new(("report-equity", self.primary.id(), relative))
             .height(200.0)
             .legend(Legend::default())
@@ -90,8 +97,14 @@ impl ReportApp {
                     ));
                 }
             });
-        ui.add(egui::Slider::new(&mut self.sample, 0..=self.primary.equity().len() - 1).text("Exact sample index"));
-        ui.label(format!("Sample UTC: {}", self.primary.equity()[self.sample].0));
+        ui.add(
+            egui::Slider::new(&mut self.sample, 0..=self.primary.equity().len() - 1)
+                .text("Exact sample index"),
+        );
+        ui.label(format!(
+            "Sample UTC: {}",
+            self.primary.equity()[self.sample].0
+        ));
         for (name, report) in std::iter::once(("Primary", &self.primary))
             .chain(self.comparison.as_ref().map(|r| ("Comparison", r)))
         {
@@ -105,7 +118,9 @@ impl ReportApp {
         ui.separator();
         ui.heading("Executed fills");
         if self.comparison.is_some()
-            && ui.checkbox(&mut self.secondary_trades, "Show comparison fills").changed()
+            && ui
+                .checkbox(&mut self.secondary_trades, "Show comparison fills")
+                .changed()
         {
             self.page = 0;
         }
@@ -125,32 +140,60 @@ impl ReportApp {
         let last = count.saturating_sub(1) / PAGE_SIZE;
         self.page = self.page.min(last);
         ui.horizontal(|ui| {
-            if ui.add_enabled(self.page > 0, egui::Button::new("Previous")).clicked() {
+            if ui
+                .add_enabled(self.page > 0, egui::Button::new("Previous"))
+                .clicked()
+            {
                 self.page -= 1;
             }
-            ui.label(format!("Page {} / {} — {} fills", self.page + 1, last + 1, count));
-            if ui.add_enabled(self.page < last, egui::Button::new("Next")).clicked() {
+            ui.label(format!(
+                "Page {} / {} — {} fills",
+                self.page + 1,
+                last + 1,
+                count
+            ));
+            if ui
+                .add_enabled(self.page < last, egui::Button::new("Next"))
+                .clicked()
+            {
                 self.page += 1;
             }
         });
         egui::ScrollArea::horizontal().show(ui, |ui| {
-            egui::Grid::new("report-fills").striped(true).show(ui, |ui| {
-                for heading in ["UTC", "Symbol", "Venue", "Side", "Price", "Quantity", "Fee", "Fee asset"] {
-                    ui.strong(heading);
-                }
-                ui.end_row();
-                for trade in report.trades().iter().filter(matches).skip(self.page * PAGE_SIZE).take(PAGE_SIZE) {
-                    ui.label(trade.filled_at.to_string());
-                    ui.label(&trade.symbol);
-                    ui.label(format!("{:?}", trade.venue));
-                    ui.label(format!("{:?}", trade.side));
-                    ui.label(trade.price.to_string());
-                    ui.label(trade.quantity.to_string());
-                    ui.label(trade.fee.to_string());
-                    ui.label(trade.fee_currency.as_deref().unwrap_or("Unrecorded"));
+            egui::Grid::new("report-fills")
+                .striped(true)
+                .show(ui, |ui| {
+                    for heading in [
+                        "UTC",
+                        "Symbol",
+                        "Venue",
+                        "Side",
+                        "Price",
+                        "Quantity",
+                        "Fee",
+                        "Fee asset",
+                    ] {
+                        ui.strong(heading);
+                    }
                     ui.end_row();
-                }
-            });
+                    for trade in report
+                        .trades()
+                        .iter()
+                        .filter(matches)
+                        .skip(self.page * PAGE_SIZE)
+                        .take(PAGE_SIZE)
+                    {
+                        ui.label(trade.filled_at.to_string());
+                        ui.label(&trade.symbol);
+                        ui.label(format!("{:?}", trade.venue));
+                        ui.label(format!("{:?}", trade.side));
+                        ui.label(trade.price.to_string());
+                        ui.label(trade.quantity.to_string());
+                        ui.label(trade.fee.to_string());
+                        ui.label(trade.fee_currency.as_deref().unwrap_or("Unrecorded"));
+                        ui.end_row();
+                    }
+                });
         });
     }
 }

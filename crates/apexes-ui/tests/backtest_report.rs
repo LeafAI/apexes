@@ -23,7 +23,10 @@ impl Fixture {
     fn experiment(&self, strategy: &str, dataset: &str) -> Experiment {
         let retain = |kind, name: &str| {
             self.store
-                .put(&Artifact::new(kind, name, "1", BTreeMap::new(), name.as_bytes().to_vec()).unwrap())
+                .put(
+                    &Artifact::new(kind, name, "1", BTreeMap::new(), name.as_bytes().to_vec())
+                        .unwrap(),
+                )
                 .unwrap()
         };
         Experiment::new(
@@ -85,7 +88,10 @@ fn exact_receipt_series_and_comparison_guards() {
     assert_eq!(model.reported_max_drawdown(), dec!(0.25));
     assert_eq!(model.trades()[0].fee, dec!(0.0025));
     assert_eq!(model.trades()[0].fee_currency.as_deref(), Some("BNB"));
-    assert_eq!(model.compare(&model), Err(ReportError::IncompatibleComparison));
+    assert_eq!(
+        model.compare(&model),
+        Err(ReportError::IncompatibleComparison)
+    );
     let comparison = fixture.experiment("beta", "dataset");
     let mut changed = output();
     changed["equity_curve"][2][1] = json!("96");
@@ -96,11 +102,17 @@ fn exact_receipt_series_and_comparison_guards() {
     changed["equity_curve"][2][0] = json!("2026-01-01T00:02:30Z");
     let id = fixture.result(&comparison, &changed);
     let mismatched = ReportModel::load(&fixture.store, &id).unwrap();
-    assert_eq!(model.compare(&mismatched), Err(ReportError::IncompatibleComparison));
+    assert_eq!(
+        model.compare(&mismatched),
+        Err(ReportError::IncompatibleComparison)
+    );
     let other = fixture.experiment("beta", "other");
     let id = fixture.result(&other, &output());
     let mismatched = ReportModel::load(&fixture.store, &id).unwrap();
-    assert_eq!(model.compare(&mismatched), Err(ReportError::IncompatibleComparison));
+    assert_eq!(
+        model.compare(&mismatched),
+        Err(ReportError::IncompatibleComparison)
+    );
 }
 
 #[test]
@@ -108,21 +120,36 @@ fn refuses_missing_evidence_and_invalid_report_shape() {
     let fixture = Fixture::new();
     let experiment = fixture.experiment("alpha", "dataset");
     let missing = "0".repeat(64);
-    assert!(matches!(ReportModel::load(&fixture.store, &missing), Err(ReportError::Evidence)));
+    assert!(matches!(
+        ReportModel::load(&fixture.store, &missing),
+        Err(ReportError::Evidence)
+    ));
     let id = fixture.result(&experiment, &json!({"objective": 1}));
-    assert!(matches!(ReportModel::load(&fixture.store, &id), Err(ReportError::UnsupportedOutput)));
+    assert!(matches!(
+        ReportModel::load(&fixture.store, &id),
+        Err(ReportError::UnsupportedOutput)
+    ));
     let mut bad = output();
     bad["equity_curve"][0][1] = json!("0");
     let id = fixture.result(&experiment, &bad);
-    assert!(matches!(ReportModel::load(&fixture.store, &id), Err(ReportError::InvalidSeries)));
+    assert!(matches!(
+        ReportModel::load(&fixture.store, &id),
+        Err(ReportError::InvalidSeries)
+    ));
     let mut bad = output();
     bad["equity_curve"][0][0] = json!("2026-01-02T00:00:00Z");
     let id = fixture.result(&experiment, &bad);
-    assert!(matches!(ReportModel::load(&fixture.store, &id), Err(ReportError::InvalidSeries)));
+    assert!(matches!(
+        ReportModel::load(&fixture.store, &id),
+        Err(ReportError::InvalidSeries)
+    ));
     let mut bad = output();
     bad["trades"][0]["quantity"] = json!("-1");
     let id = fixture.result(&experiment, &bad);
-    assert!(matches!(ReportModel::load(&fixture.store, &id), Err(ReportError::InvalidSeries)));
+    assert!(matches!(
+        ReportModel::load(&fixture.store, &id),
+        Err(ReportError::InvalidSeries)
+    ));
 }
 
 #[test]
@@ -132,8 +159,7 @@ fn retained_report_and_comparison_render_headlessly() {
     let beta = fixture.result(&fixture.experiment("beta", "dataset"), &output());
     let primary = ReportModel::load(&fixture.store, &alpha).unwrap();
     let comparison = ReportModel::load(&fixture.store, &beta).unwrap();
-    let mut harness = Harness::builder().build_eframe(|_cc| {
-        ReportApp::new(primary, Some(comparison)).unwrap()
-    });
+    let mut harness =
+        Harness::builder().build_eframe(|_cc| ReportApp::new(primary, Some(comparison)).unwrap());
     harness.step();
 }

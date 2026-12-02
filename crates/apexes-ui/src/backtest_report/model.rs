@@ -64,7 +64,9 @@ pub struct ReportModel {
 
 impl ReportModel {
     pub fn load(store: &ResearchStore, id: &str) -> Result<Self, ReportError> {
-        let receipt = store.inspect_result(id).map_err(|_| ReportError::Evidence)?;
+        let receipt = store
+            .inspect_result(id)
+            .map_err(|_| ReportError::Evidence)?;
         if receipt.output().len() > MAX_OUTPUT {
             return Err(ReportError::UnsupportedOutput);
         }
@@ -74,7 +76,10 @@ impl ReportModel {
             || report.equity_curve.len() > MAX_POINTS
             || report.trades.len() > MAX_TRADES
             || report.equity_curve.windows(2).any(|w| w[0].0 > w[1].0)
-            || report.trades.windows(2).any(|w| w[0].filled_at > w[1].filled_at)
+            || report
+                .trades
+                .windows(2)
+                .any(|w| w[0].filled_at > w[1].filled_at)
             || report.trades.iter().any(|t| {
                 t.price <= Decimal::ZERO
                     || t.quantity <= Decimal::ZERO
@@ -151,7 +156,11 @@ impl ReportModel {
             || self.experiment.dataset() != other.experiment.dataset()
             || self.experiment.runtime() != other.experiment.runtime()
             || self.experiment.seed() != other.experiment.seed()
-            || !self.equity.iter().map(|x| x.0).eq(other.equity.iter().map(|x| x.0))
+            || !self
+                .equity
+                .iter()
+                .map(|x| x.0)
+                .eq(other.equity.iter().map(|x| x.0))
         {
             return Err(ReportError::IncompatibleComparison);
         }
@@ -167,7 +176,10 @@ impl ReportModel {
             .zip(values)
             .map(|((at, _), value)| {
                 [
-                    ((at.timestamp() - start.timestamp()) as f64) + (f64::from(at.timestamp_subsec_nanos()) - f64::from(start.timestamp_subsec_nanos())) / 1e9,
+                    ((at.timestamp() - start.timestamp()) as f64)
+                        + (f64::from(at.timestamp_subsec_nanos())
+                            - f64::from(start.timestamp_subsec_nanos()))
+                            / 1e9,
                     value.to_f64().expect("decimal fits in finite f64"),
                 ]
             })
