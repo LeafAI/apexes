@@ -1,18 +1,29 @@
 //! Offline timer/market evidence export. Never connects to a trading service
 //! or grants recovery authority.
-use apexes_backtest::timer_observations::{CapturedTimerTurns, TimerReceipt};
+use apexes_backtest::timer_observations::{
+    CapturedPendingTimers, CapturedTimerTurns, PendingTimerReceipt, TimerReceipt,
+};
 use apexes_core::Venue;
 use apexes_engine::evidence_input::read_bounded_regular;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum EvidenceKind {
+    Turns,
+    Pending,
+}
+
 #[derive(Parser)]
 struct Cli {
+    /// Explicit evidence kind; never infer authority or fall back on parse failure.
+    #[arg(long, value_enum, default_value = "turns")]
+    kind: EvidenceKind,
     /// Existing canonical durable timer capture.
     #[arg(long)]
     capture: PathBuf,
-    /// Independently retained TimerReceipt JSON.
+    /// Independently retained receipt JSON for the selected evidence kind.
     #[arg(long)]
     receipt: PathBuf,
     /// Independently selected JSON array of [venue, symbol] pairs.
@@ -29,17 +40,33 @@ fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
 }
 
 fn retain(cli: Cli) -> io::Result<()> {
-    let expected: TimerReceipt =
-        serde_json::from_slice(&read_bounded(&cli.receipt, 4096)?).map_err(io::Error::other)?;
+    let receipt = read_bounded(&cli.receipt, 4096)?;
     let scope: Vec<(Venue, String)> =
         serde_json::from_slice(&read_bounded(&cli.scope, 128 * 1024)?).map_err(io::Error::other)?;
-    let capture = CapturedTimerTurns::decode_verified(
-        &read_bounded(&cli.capture, CapturedTimerTurns::MAX_DURABLE_BYTES)?,
-        &expected,
-        &scope,
-    )
-    .map_err(io::Error::other)?;
-    capture.retain_verified_new(&cli.output, &expected, &scope)
+    match cli.kind {
+        EvidenceKind::Turns => {
+            let expected: TimerReceipt =
+                serde_json::from_slice(&receipt).map_err(io::Error::other)?;
+            let capture = CapturedTimerTurns::decode_verified(
+                &read_bounded(&cli.capture, CapturedTimerTurns::MAX_DURABLE_BYTES)?,
+                &expected,
+                &scope,
+            )
+            .map_err(io::Error::other)?;
+            capture.retain_verified_new(&cli.output, &expected, &scope)
+        }
+        EvidenceKind::Pending => {
+            let expected: PendingTimerReceipt =
+                serde_json::from_slice(&receipt).map_err(io::Error::other)?;
+            let capture = CapturedPendingTimers::decode_verified(
+                &read_bounded(&cli.capture, CapturedPendingTimers::MAX_DURABLE_BYTES)?,
+                &expected,
+                &scope,
+            )
+            .map_err(io::Error::other)?;
+            capture.retain_verified_new(&cli.output, &expected, &scope)
+        }
+    }
 }
 
 fn main() -> io::Result<()> {
@@ -85,6 +112,7 @@ mod tests {
             let output = dir.path().join("output");
             assert!(
                 retain(Cli {
+                    kind: EvidenceKind::Turns,
                     capture: capture.clone(),
                     receipt: receipt.clone(),
                     scope: scope.clone(),
@@ -117,6 +145,7 @@ mod tests {
             turns,
         };
         let args = || Cli {
+            kind: EvidenceKind::Turns,
             capture: dir.join("capture.json"),
             receipt: dir.join("receipt.json"),
             scope: dir.join("scope.json"),
