@@ -141,6 +141,40 @@ impl ObservationBoundaryEvidence {
         Ok(digest)
     }
 
+    /// Read timing-only boundary evidence against independently selected
+    /// identity, history and file digest. Does not restore executable state.
+    pub fn read_selected_timing_export(
+        &self,
+        path: &Path,
+        sha256: &str,
+        owner: &str,
+        predecessor: &CheckpointReceipt,
+        boundary: &CoherentCheckpointReceipt,
+        scope: &[(Venue, String)],
+    ) -> Result<ObservationTimingExport, ObservationEvidenceError> {
+        self.encode()
+            .map_err(|_| ObservationEvidenceError::Encoding)?;
+        if self.owner_fingerprint != owner
+            || &self.predecessor != predecessor
+            || &self.boundary != boundary
+        {
+            return Err(ObservationEvidenceError::Identity);
+        }
+        if !digest_valid(sha256) {
+            return Err(ObservationEvidenceError::Encoding);
+        }
+        let bytes = read_bounded_receipt_file(path, ObservationTimingExport::MAX_BYTES)
+            .map_err(|_| ObservationEvidenceError::Encoding)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != sha256 {
+            return Err(ObservationEvidenceError::Encoding);
+        }
+        Ok(ObservationTimingExport::decode_verified(
+            &bytes,
+            &self.history,
+            scope,
+        )?)
+    }
+
     pub(crate) fn compare(
         &self,
         owner: &str,
