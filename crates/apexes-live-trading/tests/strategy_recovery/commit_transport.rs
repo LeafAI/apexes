@@ -2,6 +2,7 @@
 //! selected transaction, not unrelated commits on pooled connections.
 use std::{
     io,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -9,7 +10,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UnixListener, UnixStream},
     sync::Notify,
     task::JoinHandle,
 };
@@ -51,6 +52,7 @@ pub(super) struct Relay {
     pub(super) url: String,
     evidence: Arc<Evidence>,
     task: JoinHandle<()>,
+    socket_directory: Option<PathBuf>,
 }
 
 impl Relay {
@@ -68,6 +70,59 @@ impl Relay {
     }
 
     async fn start_matching(url: &str, fault: Fault, marker: &'static [u8]) -> Self {
+        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        if let Some(socket) = options.get_socket() {
+            // This branch is deliberately restricted to the disposable fixture
+            // URL shape. Preserve the exact search_path, not a lossy URL
+            // reconstruction (which would drop connection options).
+            assert_eq!(options.get_username(), "qualification");
+            assert_eq!(options.get_database(), Some("postgres"));
+            assert_eq!(options.get_port(), 5432);
+            let (_, suffix) = url.split_once("?host=").unwrap();
+            let (_, query) = suffix.split_once('&').unwrap();
+            assert!(query.starts_with("options[search_path]=strategy_restore_test_"));
+            assert!(!query.contains('&'));
+            let directory = socket.parent().unwrap().join(format!(
+                "r-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..12]
+            ));
+            std::fs::create_dir(&directory).unwrap();
+            let listener = UnixListener::bind(directory.join(".s.PGSQL.5432")).unwrap();
+            let selected = format!(
+                "postgres://qualification@localhost/postgres?host={}&{query}&sslmode=disable",
+                directory.display()
+            );
+            let server_path = socket.join(".s.PGSQL.5432");
+            let evidence = Arc::new(Evidence {
+                marker,
+                ..Evidence::default()
+            });
+            let shared = evidence.clone();
+            let task = tokio::spawn(async move {
+                let mut connections = tokio::task::JoinSet::new();
+                loop {
+                    tokio::select! {
+                        accepted = listener.accept() => {
+                            let (client, _) = accepted.unwrap();
+                            let shared = shared.clone();
+                            let path = server_path.clone();
+                            connections.spawn(async move {
+                                if let Ok(server) = UnixStream::connect(path).await {
+                                    let _ = relay(client, server, fault, shared).await;
+                                }
+                            });
+                        }
+                        Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                    }
+                }
+            });
+            return Self {
+                url: selected,
+                evidence,
+                task,
+                socket_directory: Some(directory),
+            };
+        }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         assert!(url.contains("localhost:5432"));
@@ -89,7 +144,11 @@ impl Relay {
                         let shared = shared.clone();
                         connections.spawn(async move {
                             // A dropped connection is the intentional injected fault.
-                            let _ = relay(client, fault, shared).await;
+                            if let Ok(server) = TcpStream::connect("127.0.0.1:5432").await {
+                                let _ = client.set_nodelay(true);
+                                let _ = server.set_nodelay(true);
+                                let _ = relay(client, server, fault, shared).await;
+                            }
                         });
                     }
                     Some(_) = connections.join_next(), if !connections.is_empty() => {}
@@ -100,6 +159,7 @@ impl Relay {
             url,
             evidence,
             task,
+            socket_directory: None,
         }
     }
 
@@ -131,6 +191,9 @@ impl Relay {
 impl Drop for Relay {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(directory) = &self.socket_directory {
+            let _ = std::fs::remove_dir_all(directory);
+        }
     }
 }
 
@@ -229,12 +292,13 @@ async fn forward_server<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
 }
 
-async fn relay(client: TcpStream, fault: Fault, evidence: Arc<Evidence>) -> io::Result<()> {
-    let server = TcpStream::connect("127.0.0.1:5432").await?;
-    client.set_nodelay(true)?;
-    server.set_nodelay(true)?;
-    let (client_reader, client_writer) = client.into_split();
-    let (server_reader, server_writer) = server.into_split();
+async fn relay<C, S>(client: C, server: S, fault: Fault, evidence: Arc<Evidence>) -> io::Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (client_reader, client_writer) = tokio::io::split(client);
+    let (server_reader, server_writer) = tokio::io::split(server);
     let target = AtomicBool::new(false);
     let committing = AtomicBool::new(false);
     let result = tokio::select! {
