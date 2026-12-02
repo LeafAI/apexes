@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent backup/retention increment (issue #417): [offline paired backup review](backup-retention-review.md) verifies pinned inventories, artifact and restore evidence digests, freshness and holds, then produces a read-only retention review. Production backup capture, restore/reconciliation, policy approval and retention enforcement remain open.
+
 Independent 11.4 increment (issue #277): [internal report export](internal-report-export.md) binds a retained post-trade report to reviewed policy references, validates native totals and produces a private deterministic export with exact verification. Jurisdiction-specific requirements, authoritative reporting data and regulatory submission remain open.
 
 Independent 11.3 increment (issue #276): [loopback mTLS edge](network-mtls.md) adds opt-in certificate-authenticated exact WebSocket routes, revocation and bearer preservation with real local TLS qualification. Remote network, production certificates and DDoS qualification remain open.

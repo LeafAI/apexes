@@ -1,0 +1,175 @@
+"""Synthetic offline inventory fixtures; no real databases or deletion."""
+import copy
+import json
+from pathlib import Path
+import tempfile
+import subprocess
+import sys
+import unittest
+
+import backup_inventory as b
+
+NOW = 200 * b.DAY
+
+
+class InventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.policy = {
+            "schema_version": 1, "policy_id": "policy-1", "deployment": "fixture",
+            "reviewer": "reviewer", "min_pairs": 2, "min_age_days": 7,
+            "max_latest_age_hours": 48, "max_restore_age_days": 30,
+            "max_pair_skew_seconds": 10, "holds": ["hold"],
+        }
+        self.inventory = {"schema_version": 1, "deployment": "fixture", "pairs": [
+            self.pair("old", 20), self.pair("new", 1), self.pair("second", 5),
+            self.pair("hold", 40), self.pair("stale", 60, restore_age=31),
+        ]}
+
+    def file(self, name, data):
+        (self.root / name).write_bytes(data)
+        return {"file": name, "bytes": len(data), "sha256": b.digest(data)}
+
+    def pair(self, key, age, restore_age=0):
+        pair = {"id": key}
+        for engine in b.ENGINES:
+            pair[engine] = {
+                "kind": "full", "captured_at": NOW - age * b.DAY,
+                **self.file(key + "-" + engine, (key + engine).encode()),
+            }
+        evidence = {"schema_version": 1, "deployment": "fixture", "pair_id": key,
+                    "artifacts": {engine: pair[engine]["sha256"] for engine in b.ENGINES},
+                    "restored_at": NOW - restore_age * b.DAY,
+                    "reviewer": "restore-reviewer", "result": "passed"}
+        pair["restore_evidence"] = self.file(key + "-receipt.json", b.canonical(evidence))
+        return pair
+
+    def check(self):
+        policy = b.validate_policy(self.policy, NOW)
+        return b.plan(b.validate_inventory(self.inventory, policy, NOW, self.root), policy, NOW)
+
+    def test_stable_conservative_review(self):
+        result = self.check()
+        self.assertTrue(result["inventory_ready"])
+        self.assertFalse(result["deletion_authorized"])
+        self.assertFalse(result["production_qualified"])
+        decisions = {row["id"]: row for row in result["decisions"]}
+        self.assertEqual(decisions["old"]["disposition"], "manual_review_candidate")
+        self.assertEqual(decisions["hold"]["reasons"], ["explicit_hold"])
+        self.assertIn("minimum_verified_generations", decisions["new"]["reasons"])
+        self.assertIn("minimum_verified_generations", decisions["second"]["reasons"])
+        self.assertIn("restore_evidence_stale", decisions["stale"]["reasons"])
+        self.inventory["pairs"].reverse()
+        self.assertEqual(result, self.check())
+
+    def test_readiness_failure_retains_everything(self):
+        self.policy["max_latest_age_hours"] = 1
+        result = self.check()
+        self.assertFalse(result["inventory_ready"])
+        self.assertTrue(all(x["disposition"] == "retain" for x in result["decisions"]))
+        self.policy["max_latest_age_hours"] = 48
+        self.policy["min_pairs"] = 5
+        self.assertFalse(self.check()["inventory_ready"])
+
+    def test_policy_validation(self):
+        original = copy.deepcopy(self.policy)
+        for key, value in (("min_pairs", 1), ("min_age_days", True),
+                           ("holds", ["hold", "hold"]), ("holds", ["missing"]),
+                           ("max_pair_skew_seconds", -1), ("deployment", "another")):
+            with self.subTest(key=key, value=value):
+                self.policy = copy.deepcopy(original)
+                self.policy[key] = value
+                with self.assertRaises(ValueError):
+                    self.check()
+
+    def test_artifact_tamper_and_symlink(self):
+        path = self.root / "old-postgres"
+        original = path.read_bytes()
+        path.write_bytes(b"x" * len(original))
+        with self.assertRaises(ValueError):
+            self.check()
+        path.unlink()
+        target = self.root / "target"
+        target.write_bytes(original)
+        path.symlink_to(target)
+        with self.assertRaises(OSError):
+            self.check()
+
+    def test_pair_identity_and_capture_skew(self):
+        original = copy.deepcopy(self.inventory)
+        for key, value in (("kind", "incremental"), ("captured_at", NOW + 1),
+                           ("captured_at", NOW - 19 * b.DAY),
+                           ("file", "../old-postgres")):
+            with self.subTest(key=key, value=value):
+                self.inventory = copy.deepcopy(original)
+                self.inventory["pairs"][0]["postgres"][key] = value
+                with self.assertRaises(ValueError):
+                    self.check()
+        self.inventory = original
+        self.inventory["pairs"].append(copy.deepcopy(self.inventory["pairs"][0]))
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_receipt_must_bind_exact_artifacts_and_times(self):
+        pair = self.inventory["pairs"][0]
+        path = self.root / pair["restore_evidence"]["file"]
+        original = json.loads(path.read_bytes())
+        for key, value in (("pair_id", "wrong"), ("result", "failed"),
+                           ("artifacts", {}), ("restored_at", NOW + 1),
+                           ("restored_at", NOW - 21 * b.DAY)):
+            with self.subTest(key=key):
+                receipt = dict(original, **{key: value})
+                pair["restore_evidence"] = self.file(path.name, b.canonical(receipt))
+                with self.assertRaises(ValueError):
+                    self.check()
+
+    def test_duplicate_capture_time_not_counted_as_generation(self):
+        self.inventory["pairs"].append(self.pair("same-time", 1))
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_cli_pinned_metadata_and_no_file_mutation(self):
+        policy = b.canonical(self.policy)
+        inventory = b.canonical(self.inventory)
+        self.file("policy.json", policy)
+        self.file("inventory.json", inventory)
+        command = [sys.executable, str(Path(b.__file__).resolve()),
+                   "--policy", str(self.root / "policy.json"),
+                   "--policy-sha256", b.digest(policy),
+                   "--inventory", str(self.root / "inventory.json"),
+                   "--inventory-sha256", b.digest(inventory),
+                   "--artifact-root", str(self.root), "--as-of", str(NOW)]
+        before = {p.name: p.read_bytes() for p in self.root.iterdir()}
+        first = subprocess.run(command, capture_output=True, timeout=5, check=True)
+        second = subprocess.run(command, capture_output=True, timeout=5, check=True)
+        self.assertEqual(first.stdout, second.stdout)
+        self.assertFalse(json.loads(first.stdout)["deletion_authorized"])
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.root.iterdir()})
+        (self.root / "policy.json").write_bytes(policy + b" ")
+        refused = subprocess.run(command, capture_output=True, timeout=5)
+        self.assertEqual(refused.returncode, 2)
+        self.assertEqual(refused.stdout, b"")
+        self.assertNotIn(str(self.root).encode(), refused.stderr)
+        self.policy["min_pairs"] = 10
+        policy = b.canonical(self.policy)
+        self.file("policy.json", policy)
+        command[command.index("--policy-sha256") + 1] = b.digest(policy)
+        blocked = subprocess.run(command, capture_output=True, timeout=5)
+        self.assertEqual(blocked.returncode, 1)
+        self.assertFalse(json.loads(blocked.stdout)["inventory_ready"])
+
+    def test_strict_metadata_and_reused_content(self):
+        for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', b'{"a":1.5}'):
+            with self.assertRaises(ValueError):
+                b.parse(raw)
+        pair = self.inventory["pairs"][0]
+        other = self.inventory["pairs"][1]
+        other["postgres"].update(self.file("another-copy", (self.root / pair["postgres"]["file"]).read_bytes()))
+        with self.assertRaises(ValueError):
+            self.check()
+
+
+if __name__ == "__main__":
+    unittest.main()
