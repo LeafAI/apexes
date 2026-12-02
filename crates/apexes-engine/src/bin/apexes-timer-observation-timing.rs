@@ -139,6 +139,67 @@ mod tests {
         }
     }
 
+    fn pending_fixture() -> (Vec<(Venue, String)>, CapturedPendingTimers) {
+        let at = |s| DateTime::from_timestamp(s, 0).unwrap();
+        let scope = vec![(Venue::Binance, "BTCUSDT".to_owned())];
+        let mut schedule = TimerSchedule::new(at(0), 4).unwrap();
+        schedule.schedule(at(2)).unwrap();
+        let turns = vec![TimerTurn {
+            ordinal: 1,
+            observed_at: at(3),
+            due: schedule.advance(at(3)).unwrap(),
+            market: None,
+        }];
+        schedule.schedule(at(9)).unwrap();
+        let pending = schedule.snapshot().unwrap();
+        let receipt = TimerReceipt::build(at(0), 4, &scope, &turns).unwrap();
+        let selected = PendingTimerReceipt::build(&receipt, &scope, &turns, &pending).unwrap();
+        (
+            scope,
+            CapturedPendingTimers {
+                version: 1,
+                capture: CapturedTimerTurns { receipt, turns },
+                pending,
+                receipt: selected,
+            },
+        )
+    }
+
+    fn export_args(dir: &Path, kind: EvidenceKind) -> Cli {
+        Cli {
+            kind,
+            capture: dir.join("capture.json"),
+            receipt: dir.join("receipt.json"),
+            scope: dir.join("scope.json"),
+            output: dir.join("output.json"),
+        }
+    }
+
+    #[test]
+    fn pending_export_preserves_schedule_and_refuses_wrong_receipt_and_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = || export_args(dir.path(), EvidenceKind::Pending);
+        let (scope, evidence) = pending_fixture();
+        let bytes = evidence.encode_durable(&scope).unwrap();
+        std::fs::write(args().capture, &bytes).unwrap();
+        std::fs::write(args().scope, serde_json::to_vec(&scope).unwrap()).unwrap();
+        let mut wrong = evidence.receipt.clone();
+        wrong.sha256 = "a".repeat(64);
+        std::fs::write(args().receipt, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert!(retain(args()).is_err());
+        assert!(!args().output.exists());
+        std::fs::write(
+            args().receipt,
+            serde_json::to_vec(&evidence.receipt).unwrap(),
+        )
+        .unwrap();
+        assert!(retain(export_args(dir.path(), EvidenceKind::Turns)).is_err());
+        assert!(!args().output.exists());
+        retain(args()).unwrap();
+        assert_eq!(std::fs::read(args().output).unwrap(), bytes);
+        assert!(retain(args()).is_err());
+    }
+
     #[test]
     fn exports_exact_timer_evidence_refuses_mismatch_and_never_overwrites() {
         let dir =
