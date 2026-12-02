@@ -93,3 +93,118 @@ impl HistoricalRuleEvidence {
         Ok(format!("{:x}", digest.finalize()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apexes_core::{AssetClass, MarketType, SymbolRules, TradeEvent, Venue};
+    use chrono::{TimeDelta, TimeZone};
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+    use std::collections::BTreeMap;
+
+    fn fixture() -> (Instrument, HistoricalRuleEvidence) {
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let evidence = HistoricalRuleEvidence {
+            source_id: "caller-supplied-fixture".into(),
+            published_at: start - TimeDelta::seconds(1),
+            effective_from: start,
+            effective_until_exclusive: start + TimeDelta::seconds(10),
+            execution: SimulatedExecution::BoundedSpotIoc {
+                rules: BTreeMap::from([(
+                    instrument.symbol.clone(),
+                    SymbolRules {
+                        quantity_step: dec!(0.001),
+                        min_quantity: dec!(0.001),
+                        max_quantity: dec!(100),
+                        price_tick: dec!(0.01),
+                        min_notional: dec!(5),
+                    },
+                )]),
+                max_reference_age_ms: 1000,
+            },
+        };
+        (instrument, evidence)
+    }
+
+    fn event(timestamp: DateTime<Utc>) -> MarketEvent {
+        MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            price: dec!(100),
+            quantity: Decimal::ONE,
+            side: None,
+            trade_id: None,
+            timestamp,
+        })
+    }
+
+    #[test]
+    fn exact_effective_interval_and_policy_selection() {
+        let (instrument, evidence) = fixture();
+        let scope = [instrument.clone()];
+        let start = evidence.effective_from;
+        let end = evidence.effective_until_exclusive;
+        assert!(
+            evidence
+                .verify_events(
+                    &scope,
+                    &evidence.execution,
+                    &[event(start), event(end - TimeDelta::nanoseconds(1))]
+                )
+                .is_ok()
+        );
+        for invalid in [start - TimeDelta::nanoseconds(1), end] {
+            assert!(
+                evidence
+                    .verify_events(&scope, &evidence.execution, &[event(invalid)])
+                    .is_err()
+            );
+        }
+        assert!(
+            evidence
+                .verify_events(&scope, &evidence.execution, &[])
+                .is_err()
+        );
+        assert!(
+            evidence
+                .verify_scope(&scope, &SimulatedExecution::UnrestrictedMarket)
+                .is_err()
+        );
+        assert!(
+            evidence
+                .verify_scope(&[instrument.clone(), instrument], &evidence.execution)
+                .is_err()
+        );
+        let mut different = evidence.execution.clone();
+        let SimulatedExecution::BoundedSpotIoc { rules, .. } = &mut different else {
+            unreachable!()
+        };
+        rules.get_mut("BTCUSDT").unwrap().min_notional = dec!(6);
+        assert!(evidence.verify_scope(&scope, &different).is_err());
+        let mut changed = evidence.clone();
+        changed.published_at = start + TimeDelta::nanoseconds(1);
+        assert!(changed.verify_scope(&scope, &evidence.execution).is_err());
+        let mut wrong = event(start);
+        if let MarketEvent::Trade(t) = &mut wrong {
+            t.venue = Venue::Okx;
+        }
+        assert!(
+            evidence
+                .verify_events(&scope, &evidence.execution, &[wrong])
+                .is_err()
+        );
+    }
+}
