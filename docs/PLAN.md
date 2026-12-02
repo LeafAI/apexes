@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent 9.5 increment (issue #270): [interactive retained backtest report](interactive-backtest-report.md) adds an offline receipt-selected equity/drawdown/fill viewer and guarded comparison, with exact sample inspection and headless rendering tests. Operator integration and real-run visualization qualification remain open.
+
 Independent 8.4 increment (issue #269): [bounded market-data relay cache](bounded-relay-cache.md) adds finite depth storage, atomic downstream invalidation, snapshot-only recovery, occupancy metrics and churn tests. Deployment performance and distributed coherence remain open.
 
 Independent 8.2 increment (issue #268): [relational storage audit and account catalog](relational-storage.md) adds versioned non-secret account/config identity, checksummed migration, concurrent revision CAS and exact receipt selection; extends isolated PostgreSQL recovery with catalog rows. Supervisor integration and deployment retention/recovery remain open.
