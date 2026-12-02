@@ -122,6 +122,8 @@ async fn exercise_consumer_fee_journal(case: FeeCase) {
         unreachable!()
     };
     trade.timestamp = at;
+    trade.trade_id = Some("100".into());
+    trade.side = Some(Side::Buy);
     let first = events[1].clone();
     let mut initial_records = vec![first.clone()];
     if third_fee {
@@ -178,6 +180,7 @@ async fn exercise_consumer_fee_journal(case: FeeCase) {
         };
         t.timestamp = Utc::now();
         t.price = dec!(110);
+        t.trade_id = Some("101".into());
         if third_fee {
             let mut bnb = last.clone();
             let MarketEvent::Trade(t) = &mut bnb else {
@@ -450,6 +453,22 @@ async fn exercise_consumer_fee_journal(case: FeeCase) {
             },
         }],
     };
+    let mut source_trades = records
+        .iter()
+        .filter_map(|r| match &r.event {
+            MarketEvent::Trade(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    source_trades.sort_by(|a, b| (&a.symbol, &a.trade_id).cmp(&(&b.symbol, &b.trade_id)));
+    let full_source = live::recovery_fee_reference::trade_source::FeeTradeSource {
+        version: 1,
+        source_id: "independent-fixture".into(),
+        owner_sha256: OWNER_SHA256.into(),
+        predecessor: predecessor.receipt().clone(),
+        boundary: boundary.clone(),
+        trades: source_trades,
+    };
     let mut store = fixture.store().await;
     Box::pin(qualify_selected_fee_journal_fixture(
         &coherent,
@@ -461,6 +480,7 @@ async fn exercise_consumer_fee_journal(case: FeeCase) {
         &marks,
         true,
         rows,
+        Some(full_source),
     ))
     .await;
     store.verify_coherent_boundary(&boundary).await.unwrap();
@@ -469,4 +489,67 @@ async fn exercise_consumer_fee_journal(case: FeeCase) {
     drop(store);
     pool.close().await;
     fixture.cleanup().await;
+}
+
+pub(super) async fn qualify_full_trade_source(
+    coherent: &live::CoherentRecoverySelection,
+    store: &mut OrderStore,
+    url: &str,
+    instruments: &[Instrument],
+    selected: &live::recovery_fee_journal::SelectedFeeJournalEvidence<'_>,
+    marks: &live::ClosingFeeMarkEvidence,
+    source: live::recovery_fee_reference::trade_source::FeeTradeSource,
+) {
+    use live::recovery_fee_reference::trade_source::FeeTradeSourceSelection;
+    use sha2::{Digest, Sha256};
+    let bytes = source.encode().unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let selection = FeeTradeSourceSelection {
+        bytes: &bytes,
+        sha256: &digest,
+        source_id: &source.source_id,
+    };
+    let result = Box::pin(coherent.inspect_full_trade_source_fee_journal(
+        store,
+        url,
+        instruments,
+        selected,
+        selection,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(result.rates, marks.rates);
+    assert_eq!(result.symbols, marks.symbols);
+    let mut changed = source.clone();
+    changed.trades[0].quantity += dec!(1);
+    let mut missing = source.clone();
+    missing.trades.remove(0);
+    let mut side = source.clone();
+    side.trades[0].side = Some(Side::Sell);
+    let mut source_time = source.clone();
+    source_time.trades[0].timestamp += chrono::TimeDelta::microseconds(1);
+    let mut extra = source.clone();
+    let mut trade = extra.trades.last().unwrap().clone();
+    trade.trade_id = Some("999".into());
+    extra.trades.push(trade);
+    for bad in [changed, missing, side, source_time, extra] {
+        let bytes = bad.encode().unwrap();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let selection = FeeTradeSourceSelection {
+            bytes: &bytes,
+            sha256: &digest,
+            source_id: &source.source_id,
+        };
+        assert!(
+            Box::pin(coherent.inspect_full_trade_source_fee_journal(
+                store,
+                url,
+                instruments,
+                selected,
+                selection
+            ))
+            .await
+            .is_err()
+        );
+    }
 }
