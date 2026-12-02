@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent backup/retention increment (issue #417): [offline paired backup review](backup-retention-review.md) verifies pinned inventories, artifact and restore evidence digests, freshness and holds, then produces a read-only retention review. Production backup capture, restore/reconciliation, policy approval and retention enforcement remain open.
+
 Independent 11.3 increment (issue #276): [loopback mTLS edge](network-mtls.md) adds opt-in certificate-authenticated exact WebSocket routes, revocation and bearer preservation with real local TLS qualification. Remote network, production certificates and DDoS qualification remain open.
 
 Independent 11.1 increment (issue #275): [external Ed25519 custody](key-custody.md) adds pinned key-version/purpose bindings, exact-message verification, a bounded Unix broker, optional durable audit and a Binance subscription adapter. Actual hardware custody, broker authorization, wallet and REST execution integration remain open.
