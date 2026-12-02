@@ -5454,6 +5454,29 @@ async fn committed_timer_continued_runtime_retention_and_history() {
         )
         .is_err()
     );
+    let second_path = directory.join("second-segment.json");
+    second
+        .timers
+        .retain_verified_new(&second_path, &second.link.next, opening.scope)
+        .unwrap();
+    let second_hash = format!("{:x}", Sha256::digest(std::fs::read(&second_path).unwrap()));
+    let selected_second =
+        read_timer_segment_payload(&second_path, &second_hash, &second.link.next, opening.scope)
+            .unwrap();
+    assert_eq!(selected_second, second.timers);
+    assert!(
+        read_timer_segment_payload(
+            &second_path,
+            &segment_hash,
+            &second.link.next,
+            opening.scope
+        )
+        .is_err()
+    );
+    assert!(
+        read_timer_segment_payload(&second_path, &second_hash, &first.link.next, opening.scope)
+            .is_err()
+    );
     let segments = [
         TimerHistorySegment {
             link: &first.link,
@@ -5462,7 +5485,7 @@ async fn committed_timer_continued_runtime_retention_and_history() {
         },
         TimerHistorySegment {
             link: &second.link,
-            evidence: &second.timers,
+            evidence: &selected_second,
             closing: &second.closing,
         },
     ];
