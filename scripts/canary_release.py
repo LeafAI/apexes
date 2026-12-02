@@ -116,3 +116,72 @@ def transition(state, command, now):
         result.update(candidate=None, basis_points=0, started=None)
     result.update(generation=state["generation"] + 1, updated=now)
     return result
+
+
+class Journal:
+    """Single-host SQLite journal, for a trusted coordinator.
+
+    A transaction serializes cooperating writers. Exact retries are historical
+    evidence only. Neither the database nor the actor labels authenticate users.
+    """
+
+    def __init__(self, path, stable):
+        self.path = Path(path)
+        genesis = canonical(initial(stable))
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS genesis (singleton INTEGER PRIMARY KEY CHECK(singleton=1), state TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY, operation TEXT UNIQUE NOT NULL, command TEXT NOT NULL, observed_at INTEGER NOT NULL, state TEXT NOT NULL)")
+            db.execute("INSERT OR IGNORE INTO genesis VALUES (1, ?)", (genesis,))
+            require(db.execute("SELECT state FROM genesis WHERE singleton=1").fetchone() == (genesis,), "genesis mismatch")
+
+    def connect(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def connection():
+            db = sqlite3.connect(self.path, timeout=5)
+            try:
+                db.execute("PRAGMA synchronous=FULL")
+                with db:
+                    yield db
+            finally:
+                db.close()
+        return connection()
+
+    @staticmethod
+    def replay(db):
+        row = db.execute("SELECT state FROM genesis WHERE singleton=1").fetchone()
+        require(row is not None, "missing genesis")
+        state = json.loads(row[0])
+        require(canonical(initial(state["stable"])) == row[0], "invalid genesis")
+        rows = db.execute("SELECT sequence, operation, command, observed_at, state FROM events ORDER BY sequence LIMIT 10001")
+        for index, (seq, op, encoded, at, retained) in enumerate(rows, 1):
+            require(index <= 10000 and seq == index and IDENT.fullmatch(op), "invalid journal sequence")
+            require(len(encoded) <= 8192 and len(retained) <= 8192, "oversized journal row")
+            command = json.loads(encoded)
+            require(canonical(command) == encoded, "noncanonical command")
+            state = transition(state, command, at)
+            require(canonical(state) == retained, "journal replay mismatch")
+        return state
+
+    def read(self):
+        with self.connect() as db:
+            db.execute("BEGIN")
+            return self.replay(db)
+
+    def apply(self, operation, command, now):
+        require(isinstance(operation, str) and IDENT.fullmatch(operation), "invalid operation ID")
+        encoded = canonical(command)
+        require(len(encoded) <= 8192, "oversized command")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = self.replay(db)
+            prior = db.execute("SELECT command, state FROM events WHERE operation=?", (operation,)).fetchone()
+            if prior:
+                require(prior[0] == encoded, "operation identity conflict")
+                return {"historical_retry": True, "decision_state": json.loads(prior[1]), "current_state": current}
+            require(current["generation"] < 10000, "journal capacity exhausted")
+            updated = transition(current, command, now)
+            db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)", (updated["generation"], operation, encoded, now, canonical(updated)))
+            return {"historical_retry": False, "decision_state": updated, "current_state": updated}
