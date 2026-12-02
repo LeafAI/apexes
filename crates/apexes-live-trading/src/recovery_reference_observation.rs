@@ -30,13 +30,35 @@ fn canonical_scope(mut scope: Scope) -> Scope {
     });
     scope
 }
-fn instrument_scope(instruments: &[Instrument]) -> Scope {
+fn valid_scope_members(scope: &[(Venue, String)]) -> bool {
+    !scope.is_empty()
+        && scope.len() <= 128
+        && scope.iter().all(|(_, symbol)| {
+            !symbol.is_empty() && symbol.len() <= 128 && !symbol.chars().any(char::is_control)
+        })
+}
+fn instrument_scope_matches(instruments: &[Instrument], expected: &[(Venue, String)]) -> bool {
+    if instruments.len() != expected.len() || !valid_scope_members(expected) {
+        return false;
+    }
+    // Bound every caller-supplied symbol before cloning it.
+    if instruments.iter().any(|i| {
+        i.symbol.is_empty() || i.symbol.len() > 128 || i.symbol.chars().any(char::is_control)
+    }) {
+        return false;
+    }
     canonical_scope(
         instruments
             .iter()
             .map(|i| (i.venue, i.symbol.clone()))
             .collect(),
-    )
+    ) == expected
+}
+
+fn capture_scope_matches(scope: &[(Venue, String)], expected: &[(Venue, String)]) -> bool {
+    scope.len() == expected.len()
+        && valid_scope_members(scope)
+        && canonical_scope(scope.to_vec()) == expected
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,13 +91,20 @@ impl ReferenceObservationReceipt {
         history: ObservationReceipt,
         records: &[CompletedObservation],
     ) -> Result<Self, StrategyRecoveryError> {
+        if !digest_valid(&owner_fingerprint) || !valid_scope_members(scope) {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        let canonical = canonical_scope(scope.to_vec());
+        if canonical.windows(2).any(|w| w[0] == w[1]) {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
         history
             .verify(scope, records)
             .map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
         let body = Body {
             version: 1,
             owner_fingerprint,
-            scope: canonical_scope(scope.to_vec()),
+            scope: canonical,
             history,
         };
         let sha256 = digest(DOMAIN, &body)?;
@@ -88,13 +117,9 @@ impl ReferenceObservationReceipt {
         if b.version != 1
             || !digest_valid(&b.owner_fingerprint)
             || b.history.validate().is_err()
-            || b.scope.is_empty()
-            || b.scope.len() > 128
+            || !valid_scope_members(&b.scope)
             || canonical_scope(b.scope.clone()) != b.scope
             || b.scope.windows(2).any(|w| w[0] == w[1])
-            || b.scope
-                .iter()
-                .any(|(_, s)| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
             || self.sha256 != digest(DOMAIN, b)?
         {
             return Err(StrategyRecoveryError::InvalidReceipt);
@@ -121,6 +146,9 @@ impl ReferenceObservationReceipt {
         write_receipt_file(path, &self.encode()?)
     }
     pub fn read(path: &Path, selected: &str) -> Result<Self, StrategyRecoveryError> {
+        if !digest_valid(selected) {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
         let bytes = read_bounded_receipt_file(path, MAX_BYTES)?;
         let receipt: Self =
             serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
@@ -179,11 +207,12 @@ struct Comparator<'a> {
 }
 impl<'a> Comparator<'a> {
     fn new(reference: ReferenceObservationSelection<'a>) -> Result<Self, SuccessorInspectionError> {
+        if !digest_valid(reference.sha256) || reference.sha256 != reference.receipt.sha256() {
+            return Err(StrategyRecoveryError::InvalidReceipt.into());
+        }
         reference.receipt.encode()?;
         let b = &reference.receipt.body;
-        if reference.sha256 != reference.receipt.sha256()
-            || b.history.verify(&b.scope, reference.records).is_err()
-        {
+        if b.history.verify(&b.scope, reference.records).is_err() {
             return Err(StrategyRecoveryError::InvalidReceipt.into());
         }
         Ok(Self {
@@ -244,8 +273,8 @@ impl<'a> Comparator<'a> {
         use SuccessorContinuityError::OpeningHistory as E;
         let b = &self.reference.receipt.body;
         if owner != b.owner_fingerprint
-            || instrument_scope(instruments) != b.scope
-            || canonical_scope(capture.scope.clone()) != b.scope
+            || !instrument_scope_matches(instruments, &b.scope)
+            || !capture_scope_matches(&capture.scope, &b.scope)
             || capture.receipt.through != boundary.checkpoint.cursor
         {
             return Err(E.into());
@@ -378,4 +407,86 @@ pub async fn inspect_reference_observation_successor<S: Strategy, T: Strategy>(
     ))
     .await?;
     Ok(comparator.finish(selected.agreement.sha256))
+}
+
+#[cfg(test)]
+mod scope_preflight_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_reference_selection_is_refused_before_file_access() {
+        let absent = std::env::temp_dir()
+            .join(format!("apexes-reference-{}", uuid::Uuid::new_v4()))
+            .join("absent.json");
+        for malformed in [
+            String::new(),
+            "a".repeat(63),
+            "A".repeat(64),
+            "g".repeat(64),
+            "a".repeat(65),
+        ] {
+            assert!(matches!(
+                ReferenceObservationReceipt::read(&absent, &malformed),
+                Err(StrategyRecoveryError::InvalidReceipt)
+            ));
+        }
+        assert!(matches!(
+            ReferenceObservationReceipt::read(&absent, &"a".repeat(64)),
+            Err(StrategyRecoveryError::ReceiptIo)
+        ));
+    }
+
+    #[test]
+    fn scope_comparison_is_order_independent_and_bounded() {
+        use apexes_core::{AssetClass, MarketType};
+        use rust_decimal::Decimal;
+        let expected = vec![
+            (Venue::Binance, "BTCUSDT".into()),
+            (Venue::Binance, "ETHUSDT".into()),
+        ];
+        let reversed = vec![expected[1].clone(), expected[0].clone()];
+        assert!(capture_scope_matches(&reversed, &expected));
+        assert!(!capture_scope_matches(&reversed[..1], &expected));
+        let duplicate = vec![expected[0].clone(), expected[0].clone()];
+        assert!(!capture_scope_matches(&duplicate, &expected));
+        let oversized = vec![expected[0].clone(), (Venue::Binance, "X".repeat(129))];
+        assert!(!capture_scope_matches(&oversized, &expected));
+        let instrument = |symbol: &str| {
+            Instrument::new(
+                symbol,
+                MarketType::Crypto,
+                Venue::Binance,
+                AssetClass::Spot,
+                None,
+                None,
+                Decimal::ONE,
+                Decimal::ONE,
+                Decimal::ONE,
+            )
+            .unwrap()
+        };
+        let mut instruments = vec![instrument("ETHUSDT"), instrument("BTCUSDT")];
+        assert!(instrument_scope_matches(&instruments, &expected));
+        assert!(!instrument_scope_matches(&instruments[..1], &expected));
+        instruments[0].symbol = "X".repeat(129);
+        assert!(!instrument_scope_matches(&instruments, &expected));
+        instruments[0].symbol = "BTCUSDT".into();
+        assert!(!instrument_scope_matches(&instruments, &expected));
+    }
+
+    #[test]
+    fn scope_member_capacity_and_symbol_bounds_are_exact() {
+        let scope: Scope = (0..128)
+            .map(|n| (Venue::Binance, format!("SYMBOL{n}")))
+            .collect();
+        assert!(valid_scope_members(&scope));
+        let mut over = scope.clone();
+        over.push((Venue::Binance, "EXTRA".into()));
+        assert!(!valid_scope_members(&over));
+        assert!(!valid_scope_members(&[]));
+        assert!(valid_scope_members(&[(Venue::Binance, "X".repeat(128))]));
+        for bad in [String::new(), "X".repeat(129), "BTC\nUSDT".into()] {
+            assert!(!valid_scope_members(&[(Venue::Binance, bad)]));
+        }
+    }
 }
