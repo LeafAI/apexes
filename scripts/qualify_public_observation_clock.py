@@ -142,6 +142,14 @@ def replay_qualification(records, server, address, probe):
             or terminal.get("continuous_clock_verified") is not False):
         raise ValueError("selected scope or assurance mismatch")
     first, last = replay_sample(before), replay_sample(after)
+    sample_metadata = {"phase", "status", "server", "address", "request_stamp_hex", "response_hex"}
+    if (set(before) != sample_metadata | set(first)
+            or set(after) != sample_metadata | set(last)
+            or set(selected) != {"phase", "status", "probe"}
+            or set(span) != {"phase", "status", "server", "local_start_ns", "local_end_ns", "elapsed_ns"}
+            or set(terminal) != {"phase", "version", "status", "server", "address", "probe",
+                                 "authenticated_utc_traceability", "continuous_clock_verified"}):
+        raise ValueError("unexpected qualification record fields")
     start, end, elapsed = (span.get(k) for k in ("local_start_ns", "local_end_ns", "elapsed_ns"))
     if any(type(v) is not int for v in (start, end, elapsed)):
         raise ValueError("invalid retained span")
