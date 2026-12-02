@@ -6,6 +6,7 @@ a continuous clock guarantee, or authority to start trading.
 """
 import argparse
 import hashlib
+import ipaddress
 import os
 import stat
 import json
@@ -21,6 +22,7 @@ MAX_RTT_NS = NANO
 MAX_WALL_STEP_NS = 50_000_000
 MAX_ERROR_NS = 500_000_000
 MAX_RECEIPT_BYTES = 16 * 1024
+MAX_NTP_PACKET_BYTES = 512
 PROBE = [
     "cargo", "test", "-p", "apexes-market-data", "--test",
     "public_observation_clock", "--locked",
@@ -57,8 +59,8 @@ def validate(packet, request_stamp, start, end, elapsed):
     wall_check(start, end, elapsed)
     if elapsed > MAX_RTT_NS:
         raise ValueError("NTP round trip too long")
-    if len(packet) < 48:
-        raise ValueError("short NTP reply")
+    if not 48 <= len(packet) <= MAX_NTP_PACKET_BYTES:
+        raise ValueError("NTP reply size outside bounds")
     header, stratum = packet[:2]
     if header >> 6 == 3 or (header >> 3) & 7 not in (3, 4) or header & 7 != 4:
         raise ValueError("unsynchronized or invalid NTP server reply")
@@ -99,7 +101,7 @@ def replay_sample(evidence):
         packet_hex = evidence["response_hex"]
         if not isinstance(stamp_hex, str) or len(stamp_hex) != 16:
             raise ValueError("invalid retained request timestamp")
-        if not isinstance(packet_hex, str) or not 96 <= len(packet_hex) <= 1024:
+        if not isinstance(packet_hex, str) or not 96 <= len(packet_hex) <= 2 * MAX_NTP_PACKET_BYTES:
             raise ValueError("invalid retained response size")
         stamp, packet = bytes.fromhex(stamp_hex), bytes.fromhex(packet_hex)
         if stamp.hex() != stamp_hex or packet.hex() != packet_hex:
@@ -121,6 +123,16 @@ def replay_sample(evidence):
 
 def replay_qualification(records, server, address, probe):
     """Verify selected sampled evidence; does not authenticate the probe or server."""
+    if (not isinstance(server, str) or not 1 <= len(server) <= 253
+            or any(not c.isascii() or c.isspace() or not c.isprintable() for c in server)):
+        raise ValueError("invalid selected clock server")
+    if (not isinstance(address, str) or not 1 <= len(address) <= 128
+            or any(not c.isascii() or c.isspace() or not c.isprintable() for c in address)):
+        raise ValueError("invalid selected clock address")
+    try:
+        ipaddress.ip_address(address)
+    except ValueError as error:
+        raise ValueError("selected clock address must be numeric") from error
     if probe not in ("observation", "testnet-trade-capture"):
         raise ValueError("unknown selected probe")
     if (not isinstance(records, list) or len(records) != 5
@@ -141,6 +153,14 @@ def replay_qualification(records, server, address, probe):
             or terminal.get("continuous_clock_verified") is not False):
         raise ValueError("selected scope or assurance mismatch")
     first, last = replay_sample(before), replay_sample(after)
+    sample_metadata = {"phase", "status", "server", "address", "request_stamp_hex", "response_hex"}
+    if (set(before) != sample_metadata | set(first)
+            or set(after) != sample_metadata | set(last)
+            or set(selected) != {"phase", "status", "probe"}
+            or set(span) != {"phase", "status", "server", "local_start_ns", "local_end_ns", "elapsed_ns"}
+            or set(terminal) != {"phase", "version", "status", "server", "address", "probe",
+                                 "authenticated_utc_traceability", "continuous_clock_verified"}):
+        raise ValueError("unexpected qualification record fields")
     start, end, elapsed = (span.get(k) for k in ("local_start_ns", "local_end_ns", "elapsed_ns"))
     if any(type(v) is not int for v in (start, end, elapsed)):
         raise ValueError("invalid retained span")
@@ -209,7 +229,7 @@ def sample(address):
         start = time.time_ns()
         stamp = encode(start)
         sock.send(bytes([0x23]) + bytes(39) + stamp)
-        packet = sock.recv(512)
+        packet = sock.recv(MAX_NTP_PACKET_BYTES + 1)
         end = time.time_ns()
         elapsed = time.monotonic_ns() - start_mono
         evidence = validate(packet, stamp, start, end, elapsed)
