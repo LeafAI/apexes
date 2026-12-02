@@ -8,6 +8,7 @@ import pathlib
 import re
 import stat
 import subprocess
+import tempfile
 
 from jetstream_external_bundle import NODES, ROLES, node_config, private_write, validate_manifest
 from jetstream_tls_cluster import ACCOUNTS
@@ -19,18 +20,46 @@ def private_directory(path):
         raise ValueError("qualification directory must be owner-only and not a symlink")
 
 
+def read_file(path, limit=65536, *, private=True):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise ValueError("cannot open qualification file") from error
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or (private and info.st_mode & 0o077) or info.st_nlink != 1
+                or not 0 < info.st_size <= limit):
+            raise ValueError("invalid qualification file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(limit + 1)
+        after = os.fstat(fd)
+        if (len(data) != info.st_size or after.st_size != info.st_size
+                or after.st_mtime_ns != info.st_mtime_ns
+                or after.st_ctime_ns != info.st_ctime_ns):
+            raise ValueError("qualification file changed during read")
+        return data.decode("utf-8")
+    finally:
+        os.close(fd)
+
+
 def private_file(path, limit=65536):
-    info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > limit):
-        raise ValueError(f"invalid private qualification file: {path.name}")
-    return path.read_text()
+    return read_file(path, limit)
+
+
+def unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate qualification JSON field")
+        result[key] = value
+    return result
 
 
 def load_bundle(root):
     private_directory(root)
-    manifest = validate_manifest(json.loads(private_file(root / "manifest.json")))
-    credentials = json.loads(private_file(root / "credentials.json"))
+    manifest = validate_manifest(json.loads(private_file(root / "manifest.json"), object_pairs_hook=unique_pairs))
+    credentials = json.loads(private_file(root / "credentials.json"), object_pairs_hook=unique_pairs)
     if (not isinstance(credentials, dict) or set(credentials) != set(ROLES)
             or any(not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value)
                    for value in credentials.values())
@@ -40,17 +69,47 @@ def load_bundle(root):
     return manifest, credentials
 
 
+def verify_certificate(root, address):
+    # Verify one private snapshot; the caller must keep the original bundle
+    # immutable until NATS has opened its own configuration and key files.
+    inputs = {"ca.pem": private_file(root / "ca.pem"),
+              "node.key": private_file(root / "node.key"),
+              "node.pem": read_file(root / "node.pem", private=False)}
+    for name in ("ca.pem", "node.pem"):
+        if not re.fullmatch(r"\s*-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*", inputs[name]):
+            raise ValueError("expected single qualification certificate")
+    with tempfile.TemporaryDirectory(prefix="apexes-node-pki-") as directory:
+        snapshot = pathlib.Path(directory)
+        for name, data in inputs.items():
+            private_write(snapshot / name, data)
+        def run(*args):
+            result = subprocess.run(["openssl", *args], cwd=snapshot,
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+            if result.returncode:
+                raise ValueError("qualification certificate verification failed")
+            return result.stdout
+        for purpose in ("sslserver", "sslclient"):
+            run("verify", "-CAfile", "ca.pem", "-no-CApath", "-no-CAstore",
+                "-purpose", purpose, "-verify_ip", address, "-x509_strict", "node.pem")
+        san = run("x509", "-in", "node.pem", "-noout", "-ext", "subjectAltName")
+        if san.decode("ascii").splitlines()[-1].strip() != "IP Address:" + address:
+            raise ValueError("qualification certificate IP SAN mismatch")
+        eku = run("x509", "-in", "node.pem", "-noout", "-ext", "extendedKeyUsage")
+        if set(eku.decode("ascii").splitlines()[-1].strip().split(", ")) != {
+                "TLS Web Server Authentication", "TLS Web Client Authentication"}:
+            raise ValueError("qualification certificate purpose mismatch")
+        if run("x509", "-in", "node.pem", "-noout", "-pubkey") != run(
+                "pkey", "-in", "node.key", "-passin", "pass:", "-pubout"):
+            raise ValueError("qualification certificate key mismatch")
+
+
 def validate_node(root, name):
     manifest, credentials = load_bundle(root)
     if private_file(root / "nats.conf") != node_config(manifest, name):
         raise ValueError("broker configuration differs from generated configuration")
     if private_file(root / "accounts.conf") != ACCOUNTS.read_text():
         raise ValueError("account permissions differ from checked-in configuration")
-    private_file(root / "node.key")
-    # Leaf certificates are public; directory still restricts access.
-    cert = root / "node.pem"
-    if cert.is_symlink() or not cert.is_file():
-        raise ValueError("missing node certificate")
+    verify_certificate(root, manifest["nodes"][name])
     return manifest, credentials
 
 
@@ -74,7 +133,7 @@ def launch(root, name, binary, restart, check):
         store = root / "store"
         identity = {"run": manifest["run"], "node": name}
         if restart:
-            if json.loads(private_file(marker)) != identity:
+            if json.loads(private_file(marker), object_pairs_hook=unique_pairs) != identity:
                 raise ValueError("restart requires matching started marker")
             private_directory(store)
         else:

@@ -1,10 +1,11 @@
 import copy
+import os
 import pathlib
 import tempfile
 import unittest
 
-from jetstream_external_bundle import NODES, node_config, private_write, validate_manifest
-from jetstream_external_node import private_file
+from jetstream_external_bundle import NODES, generate, node_config, private_write, validate_manifest
+from jetstream_external_node import private_file, load_bundle, validate_node
 
 
 class ManifestTest(unittest.TestCase):
@@ -55,6 +56,54 @@ class ManifestTest(unittest.TestCase):
             path.chmod(0o644)
             with self.assertRaises(ValueError):
                 private_file(path)
+
+
+    def test_unsafe_private_file_and_duplicate_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            path = root / "secret"
+            private_write(path, "test")
+            alias = root / "alias"
+            os.link(path, alias)
+            with self.assertRaises(ValueError):
+                private_file(path)
+            alias.unlink()
+            os.mkfifo(alias, 0o600)
+            with self.assertRaises(ValueError):
+                private_file(alias)
+            with self.assertRaises(ValueError):
+                private_file(path, limit=3)
+            private_write(root / "manifest.json", '{"version":1,"version":1}')
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                load_bundle(root)
+
+    def test_generated_pki_and_wrong_node_certificate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory) / "bundle"
+            generate(root, self.valid)
+            for name in NODES:
+                self.assertEqual(validate_node(root / name, name)[0], self.valid)
+            first, second = root / "node-0", root / "node-1"
+            (first / "node.pem").write_bytes((second / "node.pem").read_bytes())
+            (first / "node.key").write_bytes((second / "node.key").read_bytes())
+            with self.assertRaises(ValueError):
+                validate_node(first, "node-0")
+
+    def test_mismatched_key_and_untrusted_ca(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory) / "bundle"
+            generate(root, self.valid)
+            first, second = root / "node-0", root / "node-1"
+            key = first / "node.key"
+            original = key.read_bytes()
+            key.write_bytes((second / "node.key").read_bytes())
+            with self.assertRaises(ValueError):
+                validate_node(first, "node-0")
+            key.write_bytes(original)
+            ca = first / "ca.pem"
+            ca.write_bytes((second / "node.pem").read_bytes())
+            with self.assertRaises(ValueError):
+                validate_node(first, "node-0")
 
 
 if __name__ == "__main__":

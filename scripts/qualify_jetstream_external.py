@@ -15,7 +15,7 @@ import nats
 from nats.js.errors import NotFoundError
 
 from jetstream_external_bundle import NODES, private_write
-from jetstream_external_node import load_bundle
+from jetstream_external_node import load_bundle, private_file
 from qualify_jetstream_remote import provision, provision_replay, rust_payloads, verify_replay, wait_worker
 from qualify_jetstream_replicas import current_cluster, wait_for
 from qualify_jetstream_scopes import example
@@ -28,7 +28,7 @@ class Observer:
         self.nodes = self.manifest["nodes"]
         self.cluster = "apexes-qual-" + self.manifest["run"]
         self.trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        self.trust.load_verify_locations(cafile=str(root / "ca.pem"))
+        self.trust.load_verify_locations(cadata=private_file(root / "ca.pem"))
         self.clients = []
 
     async def connect(self, node, account):
