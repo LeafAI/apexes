@@ -648,6 +648,34 @@ fn qualify_raw_trade_sequence(
         .verify_source(selection, instruments, inspected_at)
     };
     verify(&coverage).unwrap();
+    let coverage_bytes = coverage.encode().unwrap();
+    let coverage_digest = format!("{:x}", Sha256::digest(&coverage_bytes));
+    let dir = std::env::temp_dir().join(format!("apexes-sequence-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("sequence.json");
+    coverage.write_new(&path).unwrap();
+    assert!(coverage.write_new(&path).is_err());
+    assert_eq!(
+        RawTradeSequenceCoverage::read_verified(&path, &coverage_digest)
+            .unwrap()
+            .encode()
+            .unwrap(),
+        coverage_bytes
+    );
+    assert!(RawTradeSequenceCoverage::read_verified(&path, &"f".repeat(64)).is_err());
+    let mut noncanonical = coverage_bytes.clone();
+    noncanonical.push(b' ');
+    let digest = format!("{:x}", Sha256::digest(&noncanonical));
+    assert!(
+        RawTradeSequenceSelection {
+            bytes: &noncanonical,
+            sha256: &digest
+        }
+        .decode()
+        .is_err()
+    );
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
     let mut gap = coverage.clone();
     gap.brackets[0].after.trade_id = Some("103".into());
     assert!(verify(&gap).is_err());
