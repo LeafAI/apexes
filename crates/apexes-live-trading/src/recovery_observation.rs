@@ -1,15 +1,16 @@
 //! Independent offline observation evidence; no live capture or replay.
 use crate::strategy_recovery::{
-    MAX_RECEIPT_FILE_BYTES, StrategyRecoveryError, digest_valid, read_receipt_file,
-    write_receipt_file,
+    MAX_RECEIPT_FILE_BYTES, StrategyRecoveryError, digest_valid, read_bounded_receipt_file,
+    read_receipt_file, write_receipt_file,
 };
 use apexes_backtest::observation_receipt::{
-    CompletedObservation, ObservationError, ObservationReceipt,
+    CompletedObservation, ObservationError, ObservationReceipt, ObservationTimingExport,
 };
 use apexes_core::Venue;
 use apexes_oms::CoherentCheckpointReceipt;
 use apexes_strategy::checkpoint::CheckpointReceipt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +193,53 @@ impl OpeningObservationEvidence {
             return Err(ObservationError::Time.into());
         }
         Ok(())
+    }
+
+    /// Exclusively retain records matching the independently selected opening
+    /// evidence. Preserve the returned file digest independently. No claim of
+    /// actual source completeness or executable recovery state is made.
+    pub fn retain_selected_timing_export(
+        &self,
+        path: &Path,
+        owner: &str,
+        checkpoint: &CheckpointReceipt,
+        scope: &[(Venue, String)],
+        records: &[CompletedObservation],
+    ) -> Result<String, ObservationEvidenceError> {
+        self.verify_history(owner, checkpoint, scope, records)?;
+        let export = ObservationTimingExport::from_selected_records(&self.history, scope, records)?;
+        let bytes = export.encode(scope)?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        write_receipt_file(path, &bytes).map_err(|_| ObservationEvidenceError::Encoding)?;
+        Ok(digest)
+    }
+
+    /// Load timing-only evidence using an independently selected digest,
+    /// owner, checkpoint and scope. Does not instantiate a strategy or
+    /// establish upstream completeness or recovery authority.
+    pub fn read_selected_timing_export(
+        &self,
+        path: &Path,
+        sha256: &str,
+        owner: &str,
+        checkpoint: &CheckpointReceipt,
+        scope: &[(Venue, String)],
+    ) -> Result<ObservationTimingExport, ObservationEvidenceError> {
+        self.encode()
+            .map_err(|_| ObservationEvidenceError::Encoding)?;
+        if self.owner_fingerprint != owner || &self.checkpoint != checkpoint {
+            return Err(ObservationEvidenceError::Identity);
+        }
+        if !digest_valid(sha256) {
+            return Err(ObservationEvidenceError::Encoding);
+        }
+        let bytes = read_bounded_receipt_file(path, ObservationTimingExport::MAX_BYTES)
+            .map_err(|_| ObservationEvidenceError::Encoding)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != sha256 {
+            return Err(ObservationEvidenceError::Encoding);
+        }
+        let export = ObservationTimingExport::decode_verified(&bytes, &self.history, scope)?;
+        Ok(export)
     }
 
     pub(crate) fn history_receipt(&self) -> &ObservationReceipt {

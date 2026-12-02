@@ -194,7 +194,8 @@ pub struct ObservationTimingExport {
 }
 
 impl ObservationTimingExport {
-    const MAX_BYTES: usize = MAX_TOTAL_BYTES + 4096;
+    /// Maximum encoded timing-only export size.
+    pub const MAX_BYTES: usize = MAX_TOTAL_BYTES + 4096;
 
     pub fn from_capture(capture: &CapturedObservations) -> Result<Self, ObservationError> {
         capture.validate()?;
@@ -202,6 +203,21 @@ impl ObservationTimingExport {
             version: 1,
             receipt: capture.receipt.clone(),
             records: capture.records.clone(),
+        })
+    }
+
+    /// Construct an export only from records matching a caller-selected receipt.
+    /// No full account/risk capture or upstream completeness is implied.
+    pub fn from_selected_records(
+        expected: &ObservationReceipt,
+        scope: &[(Venue, String)],
+        records: &[CompletedObservation],
+    ) -> Result<Self, ObservationError> {
+        expected.verify(scope, records)?;
+        Ok(Self {
+            version: 1,
+            receipt: expected.clone(),
+            records: records.to_vec(),
         })
     }
 
@@ -1296,11 +1312,26 @@ mod tests {
             &records,
         )
         .unwrap();
-        let export = ObservationTimingExport {
-            version: 1,
-            receipt: receipt.clone(),
-            records: records.clone(),
-        };
+        let export =
+            ObservationTimingExport::from_selected_records(&receipt, &scope, &records).unwrap();
+        assert_eq!(export.records, records);
+        assert!(
+            ObservationTimingExport::from_selected_records(&receipt, &scope, &records[..1])
+                .is_err()
+        );
+        assert!(
+            ObservationTimingExport::from_selected_records(
+                &receipt,
+                &[(Venue::Binance, "ETHUSDT".into())],
+                &records
+            )
+            .is_err()
+        );
+        let mut reversed = records.clone();
+        reversed.reverse();
+        assert!(
+            ObservationTimingExport::from_selected_records(&receipt, &scope, &reversed).is_err()
+        );
         let bytes = export.encode(&scope).unwrap();
         assert_eq!(
             ObservationTimingExport::decode_verified(&bytes, &receipt, &scope).unwrap(),
