@@ -6,7 +6,7 @@ use crate::{
     SeededRiskSuccessorRun, StrategyRecoveryError, SuccessorInspectionError,
     inspect_reference_observation_sequence, inspect_reference_observation_successor,
     recovery_collection_receipt::digest,
-    strategy_recovery::{read_bounded_receipt_file, write_receipt_file},
+    strategy_recovery::{digest_valid, read_bounded_receipt_file, write_receipt_file},
 };
 use apexes_backtest::observation_receipt::ObservationReceipt;
 use apexes_strategy::{Strategy, checkpoint::StateCursor};
@@ -193,6 +193,9 @@ impl ReferenceCoverageReceipt {
         write_receipt_file(path, &self.encode()?)
     }
     pub fn read(path: &Path, selected: &str) -> Result<Self, StrategyRecoveryError> {
+        if !digest_valid(selected) {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
         let bytes = read_bounded_receipt_file(path, MAX_BYTES)?;
         let receipt: Self =
             serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
@@ -228,13 +231,15 @@ pub async fn requalify_reference_successor_coverage_receipt<S: Strategy, T: Stra
     reference: ReferenceObservationSelection<'_>,
     selected: ReferenceCoverageReceiptSelection<'_>,
 ) -> Result<(), SuccessorInspectionError> {
+    if !digest_valid(selected.sha256) || selected.sha256 != selected.receipt.sha256() {
+        return Err(StrategyRecoveryError::InvalidReceipt.into());
+    }
     selected.receipt.encode()?;
-    if selected.sha256 != selected.receipt.sha256()
-        || *selected.receipt
-            != Box::pin(inspect_reference_successor_coverage_receipt(
-                prior, next, source, reference,
-            ))
-            .await?
+    if *selected.receipt
+        != Box::pin(inspect_reference_successor_coverage_receipt(
+            prior, next, source, reference,
+        ))
+        .await?
     {
         return Err(StrategyRecoveryError::InvalidReceipt.into());
     }
@@ -268,13 +273,15 @@ pub async fn requalify_reference_sequence_coverage_receipt<S: Strategy>(
     reference: ReferenceObservationSelection<'_>,
     selected: ReferenceCoverageReceiptSelection<'_>,
 ) -> Result<(), SuccessorInspectionError> {
+    if !digest_valid(selected.sha256) || selected.sha256 != selected.receipt.sha256() {
+        return Err(StrategyRecoveryError::InvalidReceipt.into());
+    }
     selected.receipt.encode()?;
-    if selected.sha256 != selected.receipt.sha256()
-        || *selected.receipt
-            != Box::pin(inspect_reference_sequence_coverage_receipt(
-                runs, links, strategies, source, reference,
-            ))
-            .await?
+    if *selected.receipt
+        != Box::pin(inspect_reference_sequence_coverage_receipt(
+            runs, links, strategies, source, reference,
+        ))
+        .await?
     {
         return Err(StrategyRecoveryError::InvalidReceipt.into());
     }
