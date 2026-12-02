@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Offline internal post-trade export, never a regulatory filing or approval."""
+import argparse
+import csv
+from decimal import Decimal, localcontext
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import uuid
+
+MAX_BYTES = 16 * 1024 * 1024
+MAX_OPS = 10_000
+MAX_ASSETS = 1024
+AMOUNTS = ("opening", "closing", "gross_spent", "gross_received", "fees")
+COUNTS = ("unique_fills", "repeated_fills", "applied", "refused",
+          "frozen_operations", "working_orders")
+REPORT_FIELDS = set(AMOUNTS + COUNTS) | {
+    "schema_version", "account", "sequence", "journal_sha256",
+    "last_applied_reconciliation", "frozen", "exposure", "exceptions",
+}
+COMMANDS = {"reserve", "reserve_exposed", "reconcile", "fill", "request_cancel", "terminal"}
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_bytes(path, limit=MAX_BYTES):
+    path = Path(path)
+    require(path.is_file() and not path.is_symlink(), "expected a regular input file")
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    require(0 < len(data) <= limit, "input size outside bounds")
+    return data
+
+
+def unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def parse_json(data):
+    def reject_number(_):
+        raise ValueError("noninteger JSON number is not supported")
+    return json.loads(data, object_pairs_hook=unique_pairs,
+                      parse_float=reject_number, parse_constant=reject_number)
+
+
+def fields(value, expected):
+    require(type(value) is dict and set(value) == expected, "unexpected schema fields")
+
+
+def token(value):
+    # ASCII identifiers beginning with alphanumerics are also safe CSV cells.
+    require(type(value) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", value),
+            "invalid identifier")
+    return value
+
+
+def sha(value):
+    require(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value), "invalid SHA-256")
+    return value
+
+
+def count(value, maximum=MAX_OPS):
+    require(type(value) is int and 0 <= value <= maximum, "invalid count")
+    return value
+
+
+def amount(value):
+    # rust_decimal serde emits decimal strings. Reject floats, exponent,
+    # negative balances, and coefficients outside the 96-bit/28-scale domain.
+    require(type(value) is str and re.fullmatch(r"(0|[1-9][0-9]{0,28})(\.[0-9]{1,28})?", value),
+            "invalid native decimal")
+    require(int(value.replace(".", "")) <= 2**96 - 1, "decimal coefficient overflow")
+    return Decimal(value)
+
+
+def amount_maps(report):
+    maps = {}
+    assets = set()
+    for name in AMOUNTS:
+        values = report[name]
+        require(type(values) is dict and len(values) <= MAX_ASSETS, "invalid asset map")
+        maps[name] = {token(asset): amount(value) for asset, value in values.items()}
+        assets.update(values)
+    require(len(assets) <= MAX_ASSETS, "too many assets")
+    with localcontext() as ctx:
+        ctx.prec = 100
+        for asset in assets:
+            opening, closing, spent, received, fees = (
+                maps[name].get(asset, Decimal(0)) for name in AMOUNTS)
+            require(opening + received - spent - fees == closing, "native balances do not reconcile")
+    return maps
+
+
+def validate_report(report):
+    fields(report, REPORT_FIELDS)
+    require(type(report["schema_version"]) is int and report["schema_version"] == 1,
+            "unsupported report version")
+    token(report["account"])
+    sha(report["journal_sha256"])
+    seq = count(report["sequence"])
+    for name in COUNTS:
+        count(report[name], seq)
+    require(report["applied"] + report["refused"] + report["frozen_operations"] == seq,
+            "operation counts do not reconcile")
+    require(report["unique_fills"] + report["repeated_fills"] <= report["applied"],
+            "invalid fill counts")
+    require(type(report["frozen"]) is bool, "invalid frozen flag")
+    reconciliation = report["last_applied_reconciliation"]
+    if reconciliation is not None:
+        require(0 < count(reconciliation, seq) and report["applied"] > 0,
+                "invalid reconciliation sequence")
+    # Exposure remains opaque in the retained source; never export a risk conclusion.
+    require(report["exposure"] is None or type(report["exposure"]) is dict,
+            "invalid exposure container")
+    return amount_maps(report)
