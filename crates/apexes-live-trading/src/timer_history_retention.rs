@@ -6,8 +6,11 @@ use crate::{
     timer_attachment_retention::RetainedTimerAttachment,
     timer_checkpoint_attachment::{attachment_sha256, decode_attachment},
 };
-use apexes_backtest::timer_history::{TimerHistoryReceipt, TimerHistorySegment};
-use apexes_core::ApexesError;
+use apexes_backtest::{
+    supplemental_timer_evidence::{CapturedSupplementalTimers, SupplementalTimerReceipt},
+    timer_history::{TimerHistoryReceipt, TimerHistorySegment},
+};
+use apexes_core::{ApexesError, Venue};
 use std::path::Path;
 
 const MAX_RECEIPT: usize = 32 * 1024;
@@ -91,4 +94,24 @@ pub fn read_timer_history(
     }
     verify(&file.history, original, segments)?;
     Ok(file.history)
+}
+
+/// Read an independently selected segment payload. The expected file hash,
+/// receipt and scope come from the caller, not from the retained file.
+/// This does not qualify the segment's continuation or closing checkpoint.
+pub fn read_timer_segment_payload(
+    path: &Path,
+    sha256: &str,
+    expected: &SupplementalTimerReceipt,
+    scope: &[(Venue, String)],
+) -> Result<CapturedSupplementalTimers, ApexesError> {
+    if !digest_valid(sha256) {
+        return Err(refused("invalid selected segment digest"));
+    }
+    let bytes = read_bounded_receipt_file(path, CapturedSupplementalTimers::MAX_DURABLE_BYTES)
+        .map_err(refused)?;
+    if attachment_sha256(&bytes) != sha256 {
+        return Err(refused("selected segment digest mismatch"));
+    }
+    CapturedSupplementalTimers::decode_verified(&bytes, expected, scope).map_err(refused)
 }
