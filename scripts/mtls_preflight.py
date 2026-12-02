@@ -95,3 +95,53 @@ def verify_client_trust(root, margin):
     now = datetime.now(timezone.utc)
     require(start <= now and end > now + timedelta(seconds=margin))
     return end.isoformat()
+
+
+def preflight(bundle, server_ca, expected_server_ca, expected_client_ca, margin=3600):
+    require(type(margin) is int and 60 <= margin <= 86400)
+    for value in (expected_server_ca, expected_client_ca):
+        require(re.fullmatch(r'[0-9a-f]{64}', value) is not None)
+    bundle = Path(bundle)
+    inputs = {name: read_leaf(bundle / name, private=name == 'server.key')
+              for name in ('server.crt', 'server.key', 'client-ca.crt', 'client-ca.crl')}
+    inputs['server-ca.crt'] = read_leaf(server_ca)
+    require(sha(inputs['server-ca.crt']) == expected_server_ca
+            and sha(inputs['client-ca.crt']) == expected_client_ca)
+    for name in ('server.crt', 'server-ca.crt', 'client-ca.crt'):
+        pem_single(inputs[name], 'CERTIFICATE')
+    pem_single(inputs['client-ca.crl'], 'X509 CRL')
+    # Temporary private snapshot binds every OpenSSL check to identical bytes.
+    with tempfile.TemporaryDirectory(prefix='apexes-mtls-preflight-') as tmp:
+        root = Path(tmp)
+        for name, data in inputs.items():
+            with os.fdopen(os.open(root / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as out:
+                out.write(data)
+        public_key = verify_server(root, margin)
+        crl_end = verify_client_trust(root, margin)
+    return {'schema_version': 1, 'kind': 'offline_mtls_preflight',
+            'hostname': HOST, 'minimum_remaining_seconds': margin,
+            'server_public_key_sha256': public_key, 'crl_next_update': crl_end,
+            'sha256': {name: sha(data) for name, data in inputs.items() if name != 'server.key'},
+            'deployment_authorized': False}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bundle', required=True, type=Path)
+    parser.add_argument('--server-ca', required=True, type=Path)
+    parser.add_argument('--server-ca-sha256', required=True)
+    parser.add_argument('--client-ca-sha256', required=True)
+    parser.add_argument('--minimum-remaining-seconds', type=int, default=3600)
+    args = parser.parse_args()
+    try:
+        receipt = preflight(args.bundle, args.server_ca, args.server_ca_sha256,
+                            args.client_ca_sha256, args.minimum_remaining_seconds)
+    except (ValueError, OSError, subprocess.SubprocessError, IndexError, UnicodeError):
+        print('mTLS certificate preflight refused', file=sys.stderr)
+        return 2
+    print(json.dumps(receipt, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
