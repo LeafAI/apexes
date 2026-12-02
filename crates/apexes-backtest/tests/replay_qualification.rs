@@ -2225,12 +2225,14 @@ fn event_margin_observation_matches_actual_leveraged_ledger() {
     }
 }
 
-#[tokio::test]
-async fn cross_margin_context_shares_account_ratio_across_two_simulated_positions() {
-    use apexes_strategy::{MarginTier, MarginTierTable};
+#[test]
+fn cross_margin_context_shares_account_ratio_across_two_simulated_positions() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    use apexes_strategy::{MarginTier, MarginTierTable, drift_dsl::DriftScriptStrategy};
     use std::sync::atomic::{AtomicUsize, Ordering};
     const OTHER: &str = "ETHUSDT";
-    struct Probe(Arc<AtomicUsize>);
+    struct Probe(Arc<AtomicUsize>, DriftScriptStrategy);
     impl Strategy for Probe {
         fn on_market_event(
             &mut self,
@@ -2262,6 +2264,10 @@ async fn cross_margin_context_shares_account_ratio_across_two_simulated_position
                 // Maintenance: 0.5 + 0.5 = 1. No external valuation claim.
                 assert_eq!(ctx.balances["USDT"], dec!(9979.8));
                 assert_eq!(m.margin_ratio, Some(dec!(9979.8)));
+                let marker = self.1.on_market_event(event, ctx);
+                assert_eq!(marker.len(), 1);
+                assert_eq!(marker[0].symbol, t.symbol);
+                assert_eq!(marker[0].quantity, dec!(4));
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
             Vec::new()
@@ -2305,7 +2311,7 @@ async fn cross_margin_context_shares_account_ratio_across_two_simulated_position
         e
     };
     let count = Arc::new(AtomicUsize::new(0));
-    let report = run_backtest(
+    let report = futures::executor::block_on(run_backtest(
         config,
         &Registry::new(),
         InMemoryMarketDataSource::new(vec![
@@ -2318,9 +2324,15 @@ async fn cross_margin_context_shares_account_ratio_across_two_simulated_position
             trade(6, dec!(100), "probe"),
             other(trade(7, dec!(100), "probe")),
         ]),
-        Probe(count.clone()),
-    )
-    .await
+        Probe(
+            count.clone(),
+            DriftScriptStrategy::from_file(
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/replay_margin_context.drift"),
+            )
+            .unwrap(),
+        ),
+    ))
     .unwrap();
     assert_eq!(report.trades.len(), 2);
     assert_eq!(count.load(Ordering::SeqCst), 2);
