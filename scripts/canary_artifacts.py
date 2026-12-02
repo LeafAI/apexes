@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Offline shadow release byte verification; never deploy or execute artifacts."""
+import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
+import sys
 
-from canary_release import HEX, identity, release, require
+from canary_release import Journal, canonical, identity, read_document, release, require
 
 MAX_ARTIFACT = 1024 * 1024 * 1024
 MAX_CONFIG = 4 * 1024 * 1024
@@ -43,3 +47,55 @@ def verify_release(root_fd, value):
     finally:
         os.close(fd)
     return {'release_id': key, 'artifact': binary, 'config': config}
+
+
+def verify_snapshot(database, genesis, root):
+    state = Journal.inspect_existing(database, genesis)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        selections = {}
+        verified = {}
+        for role in ('stable', 'candidate', 'previous'):
+            value = state[role]
+            if value is None:
+                selections[role] = None
+                continue
+            key = identity(value)
+            if key not in verified:
+                verified[key] = verify_release(fd, value)
+            selections[role] = verified[key]
+    finally:
+        os.close(fd)
+    # A concurrent policy transition invalidates this observation. This is
+    # not a deployment lock: the head can change immediately after this read.
+    require(Journal.inspect_existing(database, genesis) == state, 'policy head changed')
+    return {
+        'schema_version': 1,
+        'kind': 'shadow_release_artifact_verification',
+        'generation': state['generation'],
+        'policy_state_sha256': hashlib.sha256(canonical(state).encode()).hexdigest(),
+        'selections': selections,
+        'artifact_bytes_verified': True,
+        'deployment_authorized': False,
+        'shadow_policy_only': True,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--database', type=Path, required=True)
+    parser.add_argument('--genesis-release', type=Path, required=True)
+    parser.add_argument('--artifact-root', type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        result = verify_snapshot(args.database, read_document(args.genesis_release),
+                                 args.artifact_root)
+    except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, RecursionError):
+        print('Shadow release artifact verification refused', file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
