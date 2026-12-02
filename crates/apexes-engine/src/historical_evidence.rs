@@ -71,3 +71,122 @@ pub(crate) fn prepare(config: &LaunchConfig) -> Result<Option<PreparedEvidence>,
         .transpose()?;
     Ok(Some(PreparedEvidence { manifest, rules }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::sample_launch_config;
+    use apexes_backtest::{
+        SimulatedExecution,
+        historical_dataset::{DatasetDefinition, DatasetStream, StreamKind, seal_dataset},
+    };
+    use apexes_core::{MarketEvent, SymbolRules, TradeEvent, Venue};
+    use apexes_engine::launch_config::HistoricalEvidenceSelection;
+    use chrono::{NaiveDate, TimeDelta, TimeZone, Utc};
+    use rust_decimal_macros::dec;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn prepares_independent_manifest_and_rules_without_network_and_refuses_alteration() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let end = start.succ_opt().unwrap();
+        let mut config = sample_launch_config(SessionMode::Backtest {
+            date_range: start..end,
+            clickhouse_url: "unused".into(),
+        });
+        config.instruments.truncate(1);
+        let at = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let event = MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            price: dec!(100),
+            quantity: dec!(1),
+            side: None,
+            trade_id: None,
+            timestamp: at,
+        });
+        let manifest = seal_dataset(
+            DatasetDefinition {
+                dataset_id: "engine-fixture".into(),
+                version: "v1".into(),
+                source_id: "synthetic".into(),
+                start_day: start,
+                end_day_exclusive: end,
+                streams: vec![DatasetStream {
+                    venue: Venue::Binance,
+                    symbol: "BTCUSDT".into(),
+                    kind: StreamKind::Trade,
+                }],
+            },
+            std::slice::from_ref(&event),
+        )
+        .unwrap();
+        let execution = SimulatedExecution::BoundedSpotIoc {
+            rules: BTreeMap::from([(
+                "BTCUSDT".into(),
+                SymbolRules {
+                    quantity_step: dec!(0.0001),
+                    min_quantity: dec!(0.0001),
+                    max_quantity: dec!(100),
+                    price_tick: dec!(0.01),
+                    min_notional: dec!(5),
+                },
+            )]),
+            max_reference_age_ms: 1000,
+        };
+        let evidence = HistoricalRuleEvidence {
+            source_id: "synthetic".into(),
+            published_at: at,
+            effective_from: at,
+            effective_until_exclusive: at + TimeDelta::days(1),
+            execution: execution.clone(),
+        };
+        config.simulated_execution = Some(execution.clone());
+        let manifest_bytes = manifest.encode_selected_manifest().unwrap();
+        let rule_bytes = evidence
+            .encode_durable(&config.instruments, &execution)
+            .unwrap();
+        let manifest_path = dir.path().join("manifest.json");
+        let rule_path = dir.path().join("rules.json");
+        std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+        std::fs::write(&rule_path, &rule_bytes).unwrap();
+        let selection = HistoricalEvidenceSelection {
+            manifest: EvidenceFileSelection {
+                path: manifest_path.clone(),
+                expected_sha256: manifest.selected_manifest_sha256().unwrap(),
+            },
+            rules: Some(EvidenceFileSelection {
+                path: rule_path.clone(),
+                expected_sha256: evidence
+                    .selected_sha256(&config.instruments, &execution)
+                    .unwrap(),
+            }),
+        };
+        config.historical_evidence = Some(selection.clone());
+        let prepared = prepare(&config).unwrap().unwrap();
+        assert_eq!(prepared.manifest, manifest);
+        assert_eq!(prepared.rules.unwrap().evidence, evidence);
+        assert!(
+            prepared
+                .manifest
+                .verify(std::slice::from_ref(&event))
+                .is_ok()
+        );
+        std::fs::write(&rule_path, b"{}").unwrap();
+        assert!(prepare(&config).is_err());
+        std::fs::write(&rule_path, &rule_bytes).unwrap();
+        config
+            .historical_evidence
+            .as_mut()
+            .unwrap()
+            .manifest
+            .expected_sha256 = "0".repeat(64);
+        assert!(prepare(&config).is_err());
+        config.historical_evidence = Some(selection);
+        config.historical_evidence.as_mut().unwrap().manifest.path = dir.path().to_owned();
+        assert!(prepare(&config).is_err());
+        config.historical_evidence = None;
+        assert!(prepare(&config).unwrap().is_none());
+    }
+}
