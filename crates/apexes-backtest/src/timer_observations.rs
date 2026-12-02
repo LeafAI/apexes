@@ -68,6 +68,17 @@ impl From<ApexesError> for TimerReplayError {
     }
 }
 
+fn encode_turn(turn: &TimerTurn, previous_bytes: usize) -> Result<Vec<u8>, TimerReplayError> {
+    crate::bounded_evidence_json::encode(
+        turn,
+        MAX_TURN_BYTES.min(MAX_BYTES.saturating_sub(previous_bytes)),
+    )
+    .map_err(|error| match error {
+        crate::bounded_evidence_json::EncodeError::Capacity => TimerReplayError::Capacity,
+        crate::bounded_evidence_json::EncodeError::Encoding => TimerReplayError::Encoding,
+    })
+}
+
 impl TimerReceipt {
     /// Scope, start time and capacity are committed along with exact turn order.
     pub fn build(
@@ -80,14 +91,16 @@ impl TimerReceipt {
         if capacity == 0 || capacity > MAX_TIMERS || turns.is_empty() || turns.len() > MAX_TURNS {
             return Err(E::Capacity);
         }
-        let allowed: HashSet<_> = scope.iter().map(|(v, s)| (*v, s.as_str())).collect();
-        if allowed.len() != scope.len()
-            || scope.is_empty()
+        if scope.is_empty()
             || scope.len() > 128
             || scope
                 .iter()
                 .any(|(_, s)| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
         {
+            return Err(E::Scope);
+        }
+        let allowed: HashSet<_> = scope.iter().map(|(v, s)| (*v, s.as_str())).collect();
+        if allowed.len() != scope.len() {
             return Err(E::Scope);
         }
         let mut sorted = scope.to_vec();
@@ -137,11 +150,8 @@ impl TimerReceipt {
                     return Err(E::Order);
                 }
             }
-            let bytes = serde_json::to_vec(turn).map_err(|_| E::Encoding)?;
+            let bytes = encode_turn(turn, total)?;
             total = total.checked_add(bytes.len()).ok_or(E::Capacity)?;
-            if bytes.len() > MAX_TURN_BYTES || total > MAX_BYTES {
-                return Err(E::Capacity);
-            }
             hash.update((bytes.len() as u64).to_be_bytes());
             hash.update(bytes);
             previous = turn.observed_at;
@@ -160,7 +170,14 @@ impl TimerReceipt {
         scope: &[(Venue, String)],
         turns: &[TimerTurn],
     ) -> Result<(), TimerReplayError> {
-        if self.version != 1 || &Self::build(self.started_at, self.capacity, scope, turns)? != self
+        if self.version != 1
+            || self.turns != turns.len()
+            || self.sha256.len() != 64
+            || !self
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || &Self::build(self.started_at, self.capacity, scope, turns)? != self
         {
             return Err(TimerReplayError::Receipt);
         }
@@ -446,16 +463,11 @@ impl TimerCapture {
             market,
         };
         // The completed turn is serialized once for the incremental bound.
-        let bytes = serde_json::to_vec(&turn)
-            .map_err(|_| TimerReplayError::Encoding)?
-            .len();
+        let bytes = encode_turn(&turn, self.bytes)?.len();
         let total = self
             .bytes
             .checked_add(bytes)
             .ok_or(TimerReplayError::Capacity)?;
-        if bytes > MAX_TURN_BYTES || total > MAX_BYTES {
-            return Err(TimerReplayError::Capacity);
-        }
         self.bytes = total;
         self.turns.push(turn);
         Ok(())
@@ -846,5 +858,75 @@ mod tests {
             TimerReceipt::build(at(0), 3, &scope(), &turns),
             Err(TimerReplayError::Order)
         ));
+    }
+    #[test]
+    fn timer_receipt_preflight_refuses_invalid_scope_and_selection_metadata() {
+        let turns = sample();
+        let receipt = TimerReceipt::build(at(0), 3, &scope(), &turns).unwrap();
+        let mut maximum = scope();
+        maximum.extend((0..127).map(|i| (Venue::Binance, format!("SYMBOL{i}"))));
+        assert!(TimerReceipt::build(at(0), 3, &maximum, &turns).is_ok());
+        maximum.push((Venue::Binance, "EXCESS".into()));
+        for invalid in [
+            maximum,
+            vec![],
+            vec![(Venue::Binance, "X".repeat(129))],
+            vec![(Venue::Binance, "X\n".into())],
+            vec![scope()[0].clone(), scope()[0].clone()],
+        ] {
+            assert!(matches!(
+                TimerReceipt::build(at(0), 3, &invalid, &turns),
+                Err(TimerReplayError::Scope)
+            ));
+        }
+        let mut invalid_turns = turns.clone();
+        invalid_turns[0].ordinal = 0;
+        for digest in [
+            String::new(),
+            "a".repeat(63),
+            "A".repeat(64),
+            "g".repeat(64),
+        ] {
+            let mut invalid = receipt.clone();
+            invalid.sha256 = digest;
+            assert!(matches!(
+                invalid.verify(&scope(), &invalid_turns),
+                Err(TimerReplayError::Receipt)
+            ));
+        }
+        let mut invalid = receipt.clone();
+        invalid.turns += 1;
+        assert!(matches!(
+            invalid.verify(&scope(), &invalid_turns),
+            Err(TimerReplayError::Receipt)
+        ));
+        assert!(receipt.verify(&scope(), &turns).is_ok());
+    }
+    #[test]
+    fn turn_encoding_preserves_canonical_bytes_and_refuses_exhausted_budget() {
+        let turn = sample().remove(0);
+        let canonical = serde_json::to_vec(&turn).unwrap();
+        assert_eq!(
+            encode_turn(&turn, MAX_BYTES - canonical.len()).unwrap(),
+            canonical
+        );
+        assert!(matches!(
+            encode_turn(&turn, MAX_BYTES - canonical.len() + 1),
+            Err(TimerReplayError::Capacity)
+        ));
+        let mut capture = TimerCapture::new(at(0), 3, scope());
+        capture.bytes = MAX_BYTES - canonical.len() + 1;
+        assert!(matches!(
+            capture.record(turn.observed_at, turn.due.clone(), turn.market.clone()),
+            Err(TimerReplayError::Capacity)
+        ));
+        assert_eq!(capture.completed_turns(), 0);
+        assert_eq!(capture.bytes, MAX_BYTES - canonical.len() + 1);
+        capture.bytes -= 1;
+        capture
+            .record(turn.observed_at, turn.due, turn.market)
+            .unwrap();
+        assert_eq!(capture.completed_turns(), 1);
+        assert_eq!(capture.bytes, MAX_BYTES);
     }
 }
