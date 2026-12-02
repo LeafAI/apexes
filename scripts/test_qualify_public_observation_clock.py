@@ -150,6 +150,24 @@ class ClockTest(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["status"], "failed")
         self.assertNotIn("PASS:", out.getvalue())
 
+    def test_datagram_size_boundary_and_receive_sentinel(self):
+        packet = self.packet()
+        packet.extend(bytes(clock.MAX_NTP_PACKET_BYTES - len(packet)))
+        self.assertEqual(self.validate(packet), self.validate(self.packet()))
+        with self.assertRaises(ValueError):
+            self.validate(packet + b"\x00")
+        endpoint = (0, 0, 0, "", ("192.0.2.1", 123))
+        for oversized in (False, True):
+            with self.subTest(oversized=oversized), patch.object(clock.socket, "socket") as factory, patch.object(clock.time, "time_ns", side_effect=[self.start, self.end]), patch.object(clock.time, "monotonic_ns", side_effect=[0, 100_000_000]):
+                sock = factory.return_value.__enter__.return_value
+                sock.recv.return_value = bytes(packet) + (b"\x00" if oversized else b"")
+                if oversized:
+                    with self.assertRaises(ValueError):
+                        clock.sample(endpoint)
+                else:
+                    self.assertEqual(clock.sample(endpoint)["response_hex"], packet.hex())
+                sock.recv.assert_called_once_with(clock.MAX_NTP_PACKET_BYTES + 1)
+
     def test_reject_invalid_evidence(self):
         mutations = [
             (0, bytes([0xe4])), (0, bytes([0x23])),
