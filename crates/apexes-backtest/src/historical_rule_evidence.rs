@@ -227,4 +227,47 @@ mod tests {
                 .is_err()
         );
     }
+    #[test]
+    fn independently_selected_digest_refuses_changed_evidence() {
+        let (instrument, evidence) = fixture();
+        let scope = [instrument];
+        let events = [event(evidence.effective_from)];
+        let selected = evidence
+            .selected_sha256(&scope, &evidence.execution)
+            .unwrap();
+        assert_eq!(selected.len(), 64);
+        assert!(
+            evidence
+                .verify_selected(&selected, &scope, &evidence.execution, &events)
+                .is_ok()
+        );
+        let mut changed = evidence.clone();
+        changed.source_id = "another-source".into();
+        let alternate = changed
+            .selected_sha256(&scope, &evidence.execution)
+            .unwrap();
+        assert_ne!(selected, alternate);
+        assert!(
+            changed
+                .verify_selected(&alternate, &scope, &evidence.execution, &events)
+                .is_ok()
+        );
+        assert!(
+            changed
+                .verify_selected(&selected, &scope, &evidence.execution, &events)
+                .is_err()
+        );
+        for invalid in [
+            String::new(),
+            selected.to_uppercase(),
+            "g".repeat(64),
+            "a".repeat(63),
+        ] {
+            assert!(
+                evidence
+                    .verify_selected(&invalid, &scope, &evidence.execution, &events)
+                    .is_err()
+            );
+        }
+    }
 }
