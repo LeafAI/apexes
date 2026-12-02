@@ -155,6 +155,7 @@ def qualify(binaries):
         archive = root / "synthetic.dump"
         with Cluster(root, binaries, "source") as source:
             source.sql(schema + SEED + catalog_seed + execution.SEED)
+            execution.qualify_relationships(source)
             before = source.snapshot()
             if {t: len(before[t]) for t in TABLES} != ROW_COUNTS:
                 raise RuntimeError("unexpected source fixture")
@@ -199,6 +200,7 @@ def qualify(binaries):
                 EXCEPTION WHEN foreign_key_violation THEN NULL; END $$;
             """)
             execution_checks = execution.qualify_constraints(restored)
+            execution_checks.update(execution.qualify_relationships(restored))
             if restored.snapshot() != before:
                 raise RuntimeError("constraint refusal mutated restored rows")
         return {

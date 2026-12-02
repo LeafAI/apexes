@@ -147,3 +147,34 @@ def qualify_constraints(cluster):
     for statement, condition in cases.values():
         cluster.sql(refusal(statement, condition))
     return dict.fromkeys(cases, True)
+
+
+def qualify_relationships(cluster):
+    """Check SQL-level links and contiguous journal head, not app replay."""
+    joined = cluster.sql("""
+        SELECT count(*) FROM parent_orders p
+        JOIN parent_order_children c ON c.parent_order_id=p.id
+        JOIN orders o ON o.id=c.child_order_id
+        JOIN fills f ON f.order_id=o.id
+        WHERE p.dispatch_pending AND p.pending_dispatch_id IS NOT NULL
+          AND p.pending_dispatch_id<>c.dispatch_id
+          AND p.intent_ordinal=18446744073709551615
+          AND p.filled_quantity=f.quantity
+          AND p.symbol=o.symbol AND p.venue=o.venue AND p.side=o.side;
+    """).strip()
+    if joined != "1":
+        raise RuntimeError("synthetic EMS/OMS relationship differs")
+    head = cluster.sql("""
+        SELECT count(*) FROM account_capital_state s
+        JOIN (
+            SELECT account_id,count(*) AS entries,min(sequence) AS first,
+                   max(sequence) AS last
+            FROM account_capital_journal GROUP BY account_id
+        ) j ON j.account_id=s.account_id
+        WHERE s.sequence=2 AND j.first=1 AND j.last=s.sequence
+          AND j.entries=s.sequence;
+    """).strip()
+    if head != "1":
+        raise RuntimeError("synthetic capital journal head differs")
+    return {"synthetic_ems_oms_relationship_verified": True,
+            "synthetic_capital_journal_head_verified": True}
