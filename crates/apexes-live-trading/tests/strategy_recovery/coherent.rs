@@ -1314,6 +1314,7 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
         &marks,
         false,
         vec![],
+        None,
     ))
     .await;
     coherent
@@ -1883,6 +1884,7 @@ async fn qualify_selected_fee_journal_fixture(
     marks: &apexes_live_trading::ClosingFeeMarkEvidence,
     consumer_clock: bool,
     rows: Vec<apexes_live_trading::recovery_fee_reference::FeeReferenceObservation>,
+    full_source: Option<apexes_live_trading::recovery_fee_reference::trade_source::FeeTradeSource>,
 ) {
     use apexes_live_trading::{
         FeeOwnershipSelection,
@@ -1934,6 +1936,18 @@ async fn qualify_selected_fee_journal_fixture(
     let result = result.unwrap();
     assert_eq!(result.symbols, marks.symbols);
     assert_eq!(result.rates, marks.rates);
+    if let Some(source) = full_source {
+        Box::pin(consumer_fee_journal::qualify_full_trade_source(
+            coherent,
+            store,
+            url,
+            instruments,
+            &selected,
+            marks,
+            source,
+        ))
+        .await;
+    }
     let mut changed = bytes.clone();
     changed.push(b' ');
     selected.source_bytes = &changed;
@@ -4287,6 +4301,7 @@ async fn exercise_consumer_timing_retention(existing: bool) {
         &marks,
         true,
         vec![],
+        None,
     ))
     .await;
     store.verify_coherent_boundary(&boundary).await.unwrap();
