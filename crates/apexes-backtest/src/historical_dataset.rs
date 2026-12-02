@@ -296,6 +296,32 @@ impl DatasetManifest {
         Ok(())
     }
 
+    /// Bounded canonical interchange for an independently selected manifest.
+    /// The digest covers the complete manifest, not just the ordered events.
+    pub const MAX_SELECTED_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
+
+    pub fn encode_selected_manifest(&self) -> Result<Vec<u8>, String> {
+        self.verify_manifest_shape()?;
+        crate::bounded_evidence_json::encode(self, Self::MAX_SELECTED_MANIFEST_BYTES).map_err(
+            |error| match error {
+                crate::bounded_evidence_json::EncodeError::Capacity => {
+                    "selected manifest exceeds encoding capacity".into()
+                }
+                crate::bounded_evidence_json::EncodeError::Encoding => {
+                    "selected manifest encoding failed".into()
+                }
+            },
+        )
+    }
+
+    pub fn selected_manifest_sha256(&self) -> Result<String, String> {
+        let bytes = self.encode_selected_manifest()?;
+        let mut hash = Sha256::new();
+        hash.update(b"apexes-selected-dataset-manifest-v1\0");
+        hash.update(bytes);
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
     /// Require the declared market universe and date range to match the
     /// actual backtest configuration. Asset class cannot be inferred from
     /// MarketEvent; ambiguous same-venue/symbol instruments are refused.
