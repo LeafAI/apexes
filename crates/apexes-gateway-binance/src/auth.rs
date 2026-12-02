@@ -125,3 +125,48 @@ impl<P> std::fmt::Debug for CustodySubscriptionSigner<P> {
         f.debug_struct("CustodySubscriptionSigner").finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+mod custody_tests {
+    use super::*;
+    use apexes_security::custody::{KeyBinding, Provider, Purpose, Refusal, VerifiedSigner};
+    use base64::Engine;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    struct MockProvider(Ed25519KeyPair);
+
+    impl Provider for MockProvider {
+        fn sign(&self, _: &KeyBinding, message: &[u8]) -> Result<[u8; 64], Refusal> {
+            Ok(self.0.sign(message).as_ref().try_into().unwrap())
+        }
+    }
+
+    #[test]
+    fn verified_custody_signature_matches_subscription_wire_payload() {
+        let key = Ed25519KeyPair::from_seed_unchecked(&[17; 32]).unwrap();
+        let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let binding = KeyBinding::new("subscription-v1".into(), public, Purpose::BinanceSubscription).unwrap();
+        let signer = CustodySubscriptionSigner::new(
+            "SyntheticApiKey".into(), VerifiedSigner::new(binding.clone(), MockProvider(key))
+        ).unwrap();
+        let request = crate::ws_user_stream::subscribe_request(&signer, 5000, 123, "request").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&request).unwrap();
+        let signature: [u8; 64] = base64::engine::general_purpose::STANDARD
+            .decode(parsed["params"]["signature"].as_str().unwrap()).unwrap().try_into().unwrap();
+        binding.verify(b"apiKey=SyntheticApiKey&recvWindow=5000&timestamp=123", &signature).unwrap();
+        assert!(!format!("{signer:?}").contains("SyntheticApiKey"));
+    }
+
+    #[test]
+    fn wrong_public_key_refuses_subscription_before_wire_request() {
+        let key = Ed25519KeyPair::from_seed_unchecked(&[17; 32]).unwrap();
+        let other = Ed25519KeyPair::from_seed_unchecked(&[18; 32]).unwrap();
+        let public: [u8; 32] = other.public_key().as_ref().try_into().unwrap();
+        let binding = KeyBinding::new("subscription-v1".into(), public, Purpose::BinanceSubscription).unwrap();
+        let signer = CustodySubscriptionSigner::new(
+            "SyntheticApiKey".into(), VerifiedSigner::new(binding, MockProvider(key))
+        ).unwrap();
+        assert_eq!(crate::ws_user_stream::subscribe_request(&signer, 5000, 123, "request").unwrap_err(),
+            "custody signature verification failed");
+    }
+}

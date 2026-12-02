@@ -438,6 +438,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "reqwest",
+ "ring",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
