@@ -87,6 +87,24 @@ fn book_value(book: &BookObservation) -> DriftValue {
         BookIntegrity::Contiguous => "contiguous",
         BookIntegrity::VerifiedRanges => "verified_ranges",
     };
+    let snapshot = book.clone();
+    let estimate: drift_script::NativeFn = Arc::new(move |args| {
+        let snapshot = snapshot.clone();
+        Box::pin(async move {
+            let [DriftValue::String(side), DriftValue::Number(quantity)] = args.as_slice() else {
+                return DriftValue::Undefined;
+            };
+            let side = match side.as_str() {
+                "buy" => apexes_core::Side::Buy,
+                "sell" => apexes_core::Side::Sell,
+                _ => return DriftValue::Undefined,
+            };
+            Decimal::try_from(*quantity)
+                .ok()
+                .and_then(|q| snapshot.estimate_top_of_book_slippage_bps(side, q))
+                .map_or(DriftValue::Null, number)
+        })
+    });
     object([
         ("symbol", string(&book.symbol)),
         ("venue", string(super::convert::venue_to_str(book.venue))),
@@ -111,6 +129,10 @@ fn book_value(book: &BookObservation) -> DriftValue {
             book.best_ask.map_or(DriftValue::Null, level_value),
         ),
         ("spread", book.spread().map_or(DriftValue::Null, number)),
+        (
+            "estimate_top_of_book_slippage_bps",
+            DriftValue::NativeFunction(estimate),
+        ),
     ])
 }
 

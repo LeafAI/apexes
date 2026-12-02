@@ -11,6 +11,15 @@ function on_market_event(event, ctx) {
         book.best_ask.price != 100 || book.spread != 1) {
         return [];
     }
+    let buy_cost = book.estimate_top_of_book_slippage_bps("buy", book.best_ask.quantity);
+    let sell_cost = book.estimate_top_of_book_slippage_bps("sell", book.best_bid.quantity);
+    if (buy_cost == null || sell_cost == null || buy_cost < 50.25 || buy_cost > 50.26 ||
+        sell_cost != buy_cost ||
+        book.estimate_top_of_book_slippage_bps("buy", book.best_ask.quantity + 1) != null ||
+        book.estimate_top_of_book_slippage_bps("sell", book.best_bid.quantity + 1) != null ||
+        book.estimate_top_of_book_slippage_bps("buy", 0) != null) {
+        return [];
+    }
     let qty = 0;
     if (event.type == "depth" && book.age_ms == 0 &&
         book.observed_at == event.timestamp && book.best_ask.quantity == 10) {
