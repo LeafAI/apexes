@@ -91,6 +91,7 @@ impl CollectorManifestSelection<'_> {
             .map_err(|_| E::FeeMismatch)?;
         let m = self.decode(&bytes)?;
         let mut remaining = MAX_WIRE;
+        let mut remaining_interior = super::super::MAX_ROWS;
         let mut outputs = Vec::with_capacity(m.entries.len());
         for entry in &m.entries {
             let child = directory.join(&entry.symbol);
@@ -99,17 +100,19 @@ impl CollectorManifestSelection<'_> {
             let wire = read_bounded_receipt_file(&child.join("trades.json"), remaining)
                 .map_err(|_| E::FeeMismatch)?;
             remaining = remaining.checked_sub(wire.len()).ok_or(E::FeeMismatch)?;
-            outputs.push(
-                CollectorSelection {
-                    receipt_sha256: &entry.completion_sha256,
-                    network: self.network,
-                    symbol: &entry.symbol,
-                    start: self.start,
-                    end: self.end,
-                    inspected_at: self.inspected_at,
-                }
-                .verify(&receipt, wire)?,
-            );
+            let output = CollectorSelection {
+                receipt_sha256: &entry.completion_sha256,
+                network: self.network,
+                symbol: &entry.symbol,
+                start: self.start,
+                end: self.end,
+                inspected_at: self.inspected_at,
+            }
+            .verify(&receipt, wire)?;
+            remaining_interior = remaining_interior
+                .checked_sub(output.interior_count)
+                .ok_or(E::FeeMismatch)?;
+            outputs.push(output);
         }
         Ok(outputs)
     }
