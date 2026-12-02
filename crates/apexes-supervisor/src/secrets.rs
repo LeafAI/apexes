@@ -183,6 +183,17 @@ mod tests {
     }
 
     #[test]
+    fn fifo_is_refused_without_waiting_for_a_peer() {
+        let dir = temp_dir("fifo");
+        let path = dir.join("fifo");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        assert!(read_trimmed(&path).is_none());
+        assert!(write_private(&path, "secret").is_err());
+        assert!(open_private_log(&path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn existing_logs_are_restricted_and_token_reads_are_bounded() {
         let dir = temp_dir("private-bounds");
         let log = dir.join("log");
