@@ -282,3 +282,36 @@ impl CoherentRecoverySelection {
         .await
     }
 }
+
+impl CoherentRecoverySelection {
+    /// Require independently verified collector receipts for the entire
+    /// selected instrument scope on one explicit network, then inspect the
+    /// exact committed fee journal. No startup authority or attestation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn inspect_collector_qualified_fee_journal(
+        &self,
+        store: &mut OrderStore,
+        connection: &str,
+        instruments: &[Instrument],
+        evidence: &SelectedFeeJournalEvidence<'_>,
+        trades: crate::recovery_fee_reference::trade_source::sequence::SequenceQualifiedTradeSelection<'_>,
+        network: apexes_core::binance_network::BinanceNetwork,
+        outputs: &[&crate::recovery_fee_reference::trade_source::collector::VerifiedCollectorOutput],
+    ) -> Result<ClosingFeeMarkEvidence, CoherentInspectionError> {
+        crate::recovery_fee_reference::trade_source::collector::verify_collector_set(
+            outputs,
+            network,
+            trades,
+            instruments,
+            evidence.inspected_at,
+        )?;
+        Box::pin(self.inspect_full_trade_source_fee_journal(
+            store,
+            connection,
+            instruments,
+            evidence,
+            trades.source,
+        ))
+        .await
+    }
+}
