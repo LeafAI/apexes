@@ -329,4 +329,27 @@ mod tests {
             close
         );
     }
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_timer_wait_preserves_clock_sample_watermark_without_consuming_timer() {
+        let start = time_at(10, 0, 0);
+        let later = time_at(10, 0, 2);
+        let regressed = time_at(10, 0, 1);
+        let deadline = time_at(10, 0, 10);
+        let mut samples = [start, later, regressed].into_iter();
+        let mut clock = BacktestClock::with_observation_source(move || samples.next().unwrap());
+        assert_eq!(clock.live_timer_start().unwrap(), start);
+        let mut schedule = apexes_strategy::timer::TimerSchedule::new(start, 1).unwrap();
+        schedule.schedule(deadline).unwrap();
+        assert!(
+            clock
+                .wait_for_strategy_timer(&schedule)
+                .now_or_never()
+                .is_none()
+        );
+        assert_eq!(clock.last_observation, Some(later));
+        assert!(clock.wait_for_strategy_timer(&schedule).await.is_err());
+        assert_eq!(clock.last_observation, Some(later));
+        assert_eq!(schedule.watermark(), start);
+        assert_eq!(schedule.next_deadline(), Some(deadline));
+    }
 }
