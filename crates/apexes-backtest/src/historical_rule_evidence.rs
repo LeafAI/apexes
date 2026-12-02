@@ -59,6 +59,36 @@ impl HistoricalRuleSelection {
         Ok(())
     }
 
+    /// Import canonical evidence against a separately selected commitment.
+    /// The replay runner must still qualify the original sealed observations.
+    pub fn decode_selected(
+        bytes: &[u8],
+        expected_sha256: &str,
+        instruments: &[Instrument],
+        execution: &SimulatedExecution,
+    ) -> Result<Self, String> {
+        if !valid_sha256(expected_sha256) {
+            return Err("invalid selected historical rule digest".into());
+        }
+        if bytes.is_empty() || bytes.len() > HistoricalRuleEvidence::MAX_DURABLE_BYTES {
+            return Err("historical rule evidence exceeds capacity or is empty".into());
+        }
+        let envelope: RuleEvidenceEnvelope<HistoricalRuleEvidence> = serde_json::from_slice(bytes)
+            .map_err(|_| "invalid historical rule evidence envelope")?;
+        if envelope.version != 1 {
+            return Err("unsupported historical rule evidence version".into());
+        }
+        let selection = Self {
+            evidence: envelope.evidence,
+            expected_sha256: expected_sha256.to_owned(),
+        };
+        selection.verify_selection_scope(instruments, execution)?;
+        if selection.evidence.encode_durable(instruments, execution)? != bytes {
+            return Err("noncanonical historical rule evidence envelope".into());
+        }
+        Ok(selection)
+    }
+
     /// Requalify the rule and dataset portions of a retained report against
     /// independently selected evidence and the original observations. This
     /// does not verify fills, performance or external source authenticity.
