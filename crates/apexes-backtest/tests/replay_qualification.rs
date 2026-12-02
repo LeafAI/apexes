@@ -2003,6 +2003,53 @@ fn selected_historical_rule_evidence_is_verified_before_callbacks_and_retained()
                         .verify_report_selection(&decoded, &manifest, &scope, &range, &events)
                         .is_ok()
                 );
+                let digest = canonical_report_sha256(&decoded).unwrap();
+                assert!(
+                    selection
+                        .verify_selected_report(
+                            &decoded, &digest, &manifest, &scope, &range, &events
+                        )
+                        .is_ok()
+                );
+                let mut changed_report = decoded.clone();
+                changed_report.overall.trade_count += 1;
+                assert!(
+                    selection
+                        .verify_report_selection(
+                            &changed_report,
+                            &manifest,
+                            &scope,
+                            &range,
+                            &events
+                        )
+                        .is_ok()
+                );
+                assert!(
+                    selection
+                        .verify_selected_report(
+                            &changed_report,
+                            &digest,
+                            &manifest,
+                            &scope,
+                            &range,
+                            &events
+                        )
+                        .is_err()
+                );
+                for invalid in [
+                    String::new(),
+                    digest.to_uppercase(),
+                    "g".repeat(64),
+                    "a".repeat(63),
+                ] {
+                    assert!(
+                        selection
+                            .verify_selected_report(
+                                &decoded, &invalid, &manifest, &scope, &range, &events
+                            )
+                            .is_err()
+                    );
+                }
                 let mut altered = decoded.clone();
                 altered.historical_rule_selection = None;
                 assert!(
