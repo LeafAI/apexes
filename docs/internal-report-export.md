@@ -58,7 +58,15 @@ It never replaces an existing directory. An interrupted bundle is not
 valid until it passes verification. The verifier reconstructs the
 expected exact inventory and bytes from the retained source and policy,
 checks both externally expected hashes and refuses extra files,
-missing files or symlinks. It is not a substitute for signed retention,
+missing files or symlinks. Reads use a pinned directory descriptor,
+nonblocking no-follow opens, regular singly linked files, and bounded
+size checks. Verification requires caller-owned mode-0700 directories
+and mode-0600 files; observed descriptor metadata or inventory changes
+and directory replacement cause refusal. Standalone input files must
+be regular and singly linked; their privacy is the caller's responsibility.
+This does not establish an atomic snapshot against hostile writers: keep
+all ancestors and inputs private and immutable throughout review.
+It is not a substitute for signed retention,
 crash-safe publication or protection from a privileged writer.
 
 Both commands produce only a manifest digest, integrity status and
