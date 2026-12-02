@@ -548,6 +548,110 @@ mod capacity_tests {
     use super::*;
 
     #[test]
+    fn indexed_partition_checks_leading_internal_and_trailing_gaps() {
+        use crate::SourceDepthMatch;
+        use apexes_backtest::{
+            collector_receipts::CollectorReport,
+            collector_segments::{CaptureGap, CaptureSegment, CaptureSegmentation},
+        };
+        let at = |index: usize| {
+            chrono::DateTime::from_timestamp(1_800_000_000 + index as i64, 0).unwrap()
+        };
+        let segment = |start, sequence| CaptureSegment {
+            start_index: start,
+            end_index_exclusive: start + 2,
+            first_observed_at: at(start),
+            last_observed_at: at(start + 1),
+            snapshot_sequence: sequence,
+            final_sequence: sequence + 1,
+            increments: 1,
+        };
+        let gap = |index, previous, next| CaptureGap {
+            first_invalidation_index: index,
+            end_index_exclusive: index + 1,
+            first_invalidation_at: at(index),
+            last_invalidation_at: at(index),
+            previous_valid_at: previous,
+            next_snapshot_at: next,
+        };
+        let run_id = "00000000-0000-4000-8000-000000000001";
+        let matches = (0..7)
+            .map(|index| {
+                let sequence = match index {
+                    1 => Some(100),
+                    2 => Some(101),
+                    4 => Some(200),
+                    5 => Some(201),
+                    _ => None,
+                };
+                let invalidation = sequence.is_none();
+                let snapshot = invalidation || index == 1 || index == 4;
+                SourceDepthMatch {
+                    cursor: StateCursor {
+                        ordinal: index as u64 + 1,
+                        observed_at: at(index),
+                    },
+                    source_event_index: index,
+                    sequence,
+                    snapshot,
+                    invalidation,
+                    source_range: sequence.filter(|_| !snapshot).map(|n| {
+                        apexes_core::DepthSourceRange {
+                            first: n,
+                            last: n,
+                            previous_final: None,
+                        }
+                    }),
+                }
+            })
+            .collect();
+        let source = SourceDepthEvidence {
+            collector: CollectorReport {
+                source_id: format!("binance-raw:spot:{run_id}"),
+                run_id: run_id.into(),
+                symbol: "BTCUSDT".into(),
+                market: CaptureMarket::Spot,
+                started_at: at(0),
+                journal_sha256: "a".repeat(64),
+                committed_batches: 1,
+                event_count: 7,
+                invalidations: 3,
+                segmentation: Some(CaptureSegmentation {
+                    segments: vec![segment(1, 100), segment(4, 200)],
+                    gaps: vec![
+                        gap(0, None, Some(at(1))),
+                        gap(3, Some(at(2)), Some(at(4))),
+                        gap(6, Some(at(5)), None),
+                    ],
+                }),
+                independently_attested: false,
+                upstream_completeness_verified: false,
+            },
+            manifest_sha256: "b".repeat(64),
+            replay_sha256: "c".repeat(64),
+            matches,
+        };
+        assert!(valid_source(&source));
+        let mut partial = source.clone();
+        partial.matches = source.matches[2..6].to_vec();
+        assert!(valid_source(&partial));
+        let mut bad = source.clone();
+        bad.collector.segmentation.as_mut().unwrap().gaps[1].next_snapshot_at = Some(at(5));
+        assert!(!valid_source(&bad));
+        let mut bad = source.clone();
+        bad.matches[3].invalidation = false;
+        assert!(!valid_source(&bad));
+        let mut bad = source.clone();
+        bad.collector
+            .segmentation
+            .as_mut()
+            .unwrap()
+            .segments
+            .swap(0, 1);
+        assert!(!valid_source(&bad));
+    }
+
+    #[test]
     fn aggregate_source_counts_require_nonempty_exact_bounded_capacity() {
         assert!(valid_event_capacity([MAX_EVENTS]));
         assert!(valid_event_capacity([MAX_EVENTS / 2, MAX_EVENTS / 2]));
