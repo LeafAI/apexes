@@ -58,7 +58,10 @@ where
         let started_at = Utc::now();
         let wire = capture(symbol.clone()).await?;
         let finished_at = Utc::now();
-        if started_at >= start || finished_at <= end || wire.is_empty() || wire.len() > MAX_BYTES {
+        if !valid_capture_clock(started_at, start, end, finished_at)
+            || wire.is_empty()
+            || wire.len() > MAX_BYTES
+        {
             return Err("invalid symbol capture result".to_string());
         }
         Ok(SymbolCapture {
@@ -75,6 +78,21 @@ where
         .map_err(|_| "raw trade set timed out".to_string())??;
     validate_returned_capacity(&results)?;
     Ok(results)
+}
+
+// Match the completion receipt's wall-clock bounds independently of the
+// monotonic transport timeout. A wall-clock jump must not publish a set
+// which the recovery reader would refuse.
+fn valid_capture_clock(
+    started_at: DateTime<Utc>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    finished_at: DateTime<Utc>,
+) -> bool {
+    started_at < start
+        && start < end
+        && end < finished_at
+        && finished_at - started_at <= chrono::TimeDelta::seconds(600)
 }
 
 // The normalized recovery source supports at most 8192 interior trades;
@@ -128,6 +146,15 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn capture_clock_matches_completion_receipt_bounds() {
+        let at = |s| DateTime::<Utc>::from_timestamp(s, 0).unwrap();
+        assert!(valid_capture_clock(at(0), at(1), at(2), at(600)));
+        assert!(!valid_capture_clock(at(0), at(1), at(2), at(601)));
+        assert!(!valid_capture_clock(at(1), at(1), at(2), at(3)));
+        assert!(!valid_capture_clock(at(0), at(1), at(2), at(2)));
+    }
 
     #[test]
     fn aggregate_interior_capacity_excludes_each_pair_of_brackets() {
