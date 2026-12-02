@@ -754,3 +754,5 @@ mod credential_identity_tests {
         assert!(set.identify("unrecognized").is_none());
     }
 }
+
+pub mod custody;
