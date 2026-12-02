@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Run the real timer recovery integration tests on disposable PostgreSQL.
+
+The exchange and market-data interfaces are mocks; this is not live
+exchange evidence. No existing database listener is used.
+"""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+from urllib.parse import urlencode
+
+from qualify_postgres_backup import Cluster
+
+ROOT = Path(__file__).resolve().parents[1]
+TESTS = (
+    "strategy_recovery::coherent::managed_timer_empty_execution_and_historical_continuation",
+    "strategy_recovery::coherent::committed_timer_continued_runtime_retention_and_history",
+)
+TEST_DATABASE = "APEXES_STRATEGY_RECOVERY_TEST_POSTGRES_URL"
+
+
+def test_environment(socket):
+    env = os.environ.copy()
+    env[TEST_DATABASE] = "postgres://qualification@localhost/postgres?" + urlencode(
+        {"host": str(socket)}
+    )
+    env["RUSTFLAGS"] = "-D warnings"
+    return env
+
+
+def require_exact_pass(output, name, returncode):
+    # Cargo --exact can return success even if a test was renamed or removed.
+    if (returncode != 0
+            or not re.search(r"^test " + re.escape(name) + r" \.\.\. ok$", output, re.M)
+            or not re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", output, re.M)):
+        raise RuntimeError(f"recovery qualification failed: {name}")
+
+
+def qualify(binaries):
+    if os.geteuid() == 0:
+        raise RuntimeError("run as an unprivileged user, never root")
+    for name in TESTS:
+        # Keep the Unix socket pathname short on platforms with small limits.
+        # Cluster configures no TCP listener and a private socket directory.
+        with tempfile.TemporaryDirectory(prefix="apx-r-", dir="/tmp") as directory:
+            with Cluster(Path(directory), binaries, "recovery") as cluster:
+                result = subprocess.run(
+                    ["cargo", "+1.99.0", "test", "--locked", "-p", "apexes-live-trading",
+                     "--test", "live_trading_integration", name, "--", "--ignored",
+                     "--exact", "--test-threads=1"],
+                    cwd=ROOT, env=test_environment(cluster.socket), text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240,
+                    check=False,
+                )
+                require_exact_pass(result.stdout, name, result.returncode)
+                # Do not echo connection strings or unrelated build output.
+                print(f"PASS {name}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pg-bindir", required=True, type=Path)
+    args = parser.parse_args()
+    qualify(args.pg_bindir.resolve())
+
+
+if __name__ == "__main__":
+    main()
