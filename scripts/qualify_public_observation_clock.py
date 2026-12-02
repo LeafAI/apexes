@@ -6,6 +6,7 @@ a continuous clock guarantee, or authority to start trading.
 """
 import argparse
 import hashlib
+import ipaddress
 import os
 import stat
 import json
@@ -122,6 +123,16 @@ def replay_sample(evidence):
 
 def replay_qualification(records, server, address, probe):
     """Verify selected sampled evidence; does not authenticate the probe or server."""
+    if (not isinstance(server, str) or not 1 <= len(server) <= 253
+            or any(not c.isascii() or c.isspace() or not c.isprintable() for c in server)):
+        raise ValueError("invalid selected clock server")
+    if (not isinstance(address, str) or not 1 <= len(address) <= 128
+            or any(not c.isascii() or c.isspace() or not c.isprintable() for c in address)):
+        raise ValueError("invalid selected clock address")
+    try:
+        ipaddress.ip_address(address)
+    except ValueError as error:
+        raise ValueError("selected clock address must be numeric") from error
     if probe not in ("observation", "testnet-trade-capture"):
         raise ValueError("unknown selected probe")
     if (not isinstance(records, list) or len(records) != 5

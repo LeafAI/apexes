@@ -168,6 +168,28 @@ class ClockTest(unittest.TestCase):
                     self.assertEqual(clock.sample(endpoint)["response_hex"], packet.hex())
                 sock.recv.assert_called_once_with(clock.MAX_NTP_PACKET_BYTES + 1)
 
+    def test_selected_clock_source_requires_bounded_text_and_numeric_address(self):
+        from copy import deepcopy
+        original = self.selected_records()
+        for server, address in [(None, "192.0.2.1"), ("", "192.0.2.1"),
+                                ("bad server", "192.0.2.1"), ("x" * 254, "192.0.2.1"),
+                                ("test", None), ("test", 123), ("test", "example.org"),
+                                ("test", "192.0.2.1\n"), ("test", "999.0.0.1")]:
+            with self.subTest(server=server, address=address):
+                records = deepcopy(original)
+                for record in records:
+                    if "server" in record:
+                        record["server"] = server
+                    if "address" in record:
+                        record["address"] = address
+                with self.assertRaises(ValueError):
+                    clock.encode_receipt(records, server, address, "observation")
+        records = deepcopy(original)
+        for record in records:
+            if "address" in record:
+                record["address"] = "2001:db8::1"
+        self.assertTrue(clock.encode_receipt(records, "test", "2001:db8::1", "observation"))
+
     def test_receipt_phase_schema_rejects_extra_fields_even_with_selected_digest(self):
         from copy import deepcopy
         records = self.selected_records()
