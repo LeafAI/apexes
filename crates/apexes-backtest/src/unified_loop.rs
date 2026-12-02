@@ -1495,7 +1495,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     health: executor.health_observation(),
                     capital: arrivals.as_ref().and_then(|q| q.capital_snapshot(&config.instruments, ledger.positions(), ledger.balances())),
                     market,
-                    costs: market.and_then(|m| executor.cost_observation(m.instrument())).filter(|costs| market.is_some_and(|m| costs.matches(&event, m.instrument()))),
+                    costs: market.and_then(|m| executor.cost_observation(m.instrument())).filter(|costs| market.is_some_and(|m| costs.matches(&event, m.instrument()))).map(|costs| costs.with_frozen_funding_rate(funding_cost_model.funding_rate_bps)),
                     book: market.and_then(|_| executor.book_observation(&event, timestamp)).filter(|book| book.matches_at(&event, timestamp)),
                     positions: ledger.positions(),
                     balances: ledger.balances(),

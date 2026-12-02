@@ -155,6 +155,19 @@ fn cost_value(costs: &crate::CostObservation) -> DriftValue {
                 .map_or(DriftValue::Null, number)
         })
     });
+    let funding_snapshot = costs.clone();
+    let estimate_funding: drift_script::NativeFn = Arc::new(move |args| {
+        let snapshot = funding_snapshot.clone();
+        Box::pin(async move {
+            let [DriftValue::Number(notional)] = args.as_slice() else {
+                return DriftValue::Undefined;
+            };
+            Decimal::try_from(*notional)
+                .ok()
+                .and_then(|n| snapshot.estimate_funding_payment(n))
+                .map_or(DriftValue::Null, number)
+        })
+    });
     object([
         ("symbol", string(costs.symbol())),
         ("venue", string(super::convert::venue_to_str(costs.venue()))),
@@ -163,6 +176,20 @@ fn cost_value(costs: &crate::CostObservation) -> DriftValue {
         ("maker_fee_bps", number(costs.maker_fee_bps())),
         ("taker_fee_bps", number(costs.taker_fee_bps())),
         ("estimate_fee", DriftValue::NativeFunction(estimate)),
+        (
+            "funding_source",
+            costs
+                .funding_rate_bps()
+                .map_or(DriftValue::Null, |_| string("fixed_modeled_funding")),
+        ),
+        (
+            "funding_rate_bps",
+            costs.funding_rate_bps().map_or(DriftValue::Null, number),
+        ),
+        (
+            "estimate_funding_payment",
+            DriftValue::NativeFunction(estimate_funding),
+        ),
     ])
 }
 
