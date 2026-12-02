@@ -73,11 +73,21 @@ pub fn open_private_log(path: &Path) -> Result<std::fs::File, SupervisorError> {
     Ok(file)
 }
 
+const MAX_TOKEN_BYTES: u64 = 4096;
+
 pub fn read_trimmed(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty())
+    let file = open_leaf(path, OFlags::RDONLY).ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.permissions().mode() & 0o7777 != 0o600 || meta.len() > MAX_TOKEN_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_TOKEN_BYTES + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > MAX_TOKEN_BYTES {
+        return None;
+    }
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 #[cfg(test)]
