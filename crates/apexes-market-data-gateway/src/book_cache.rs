@@ -7,11 +7,11 @@ use std::collections::{BTreeMap, HashMap};
 
 // Counts bound retained allocation, not exact allocator bytes. Never silently
 // truncate depth or evict an unrelated valid book to admit another.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CacheLimits {
-    pub(crate) books: usize,
-    pub(crate) levels_per_book: usize,
-    pub(crate) total_levels: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheLimits {
+    books: usize,
+    levels_per_book: usize,
+    total_levels: usize,
 }
 
 impl Default for CacheLimits {
@@ -21,6 +21,44 @@ impl Default for CacheLimits {
             levels_per_book: 20_000,
             total_levels: 200_000,
         }
+    }
+}
+
+impl CacheLimits {
+    /// Select smaller deployment budgets within the established safety ceilings.
+    /// All values must be positive; one book must fit the aggregate budget.
+    pub fn try_new(
+        books: usize,
+        levels_per_book: usize,
+        total_levels: usize,
+    ) -> Result<Self, &'static str> {
+        let maximum = Self::default();
+        if !(1..=maximum.books).contains(&books) {
+            return Err("cache books must be in 1..=128");
+        }
+        if !(1..=maximum.levels_per_book).contains(&levels_per_book) {
+            return Err("cache levels per book must be in 1..=20000");
+        }
+        if !(levels_per_book..=maximum.total_levels).contains(&total_levels) {
+            return Err("cache total levels must fit one book and be at most 200000");
+        }
+        Ok(Self {
+            books,
+            levels_per_book,
+            total_levels,
+        })
+    }
+
+    pub fn books(self) -> usize {
+        self.books
+    }
+
+    pub fn levels_per_book(self) -> usize {
+        self.levels_per_book
+    }
+
+    pub fn total_levels(self) -> usize {
+        self.total_levels
     }
 }
 
@@ -290,6 +328,35 @@ mod tests {
             &depth(20, true, vec![level(dec!(98), dec!(4))])
         ));
         assert_eq!(cache.snapshots().len(), 1);
+    }
+
+    #[test]
+    fn deployment_budgets_preserve_defaults_and_refuse_invalid_values() {
+        assert_eq!(
+            CacheLimits::try_new(128, 20_000, 200_000),
+            Ok(CacheLimits::default())
+        );
+        let limits = CacheLimits::try_new(2, 3, 5).unwrap();
+        assert_eq!(
+            (
+                limits.books(),
+                limits.levels_per_book(),
+                limits.total_levels()
+            ),
+            (2, 3, 5)
+        );
+        for (books, per_book, total) in [
+            (0, 1, 1),
+            (129, 1, 1),
+            (1, 0, 1),
+            (1, 20_001, 20_001),
+            (1, 2, 1),
+            (1, 1, 0),
+            (1, 1, 200_001),
+            (usize::MAX, 1, 1),
+        ] {
+            assert!(CacheLimits::try_new(books, per_book, total).is_err());
+        }
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub mod protocol;
 pub mod replay;
 pub mod server;
 
+pub use book_cache::CacheLimits;
 pub use gateway::Gateway;
 pub use persistence::PersistenceBuffer;
 pub use replay::replay_since;

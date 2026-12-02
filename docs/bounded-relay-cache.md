@@ -22,6 +22,20 @@ Default bounds per gateway:
 | Retained levels per book (both sides) | 20,000 |
 | Total retained price levels | 200,000 |
 
+Deployments can reduce these ceilings at startup with
+`--cache-books`, `--cache-levels-per-book`, and `--cache-total-levels`.
+For example, `--cache-books 8 --cache-levels-per-book 4000
+--cache-total-levels 16000` limits the shared relay to eight identities
+and 16,000 retained levels. Omitted options preserve the original defaults.
+Zero, values above the original ceilings, and aggregate limits smaller than
+one per-book limit are rejected before starting the runtime or connecting
+upstream. The aggregate can be smaller than the product of books and
+per-book levels: capacity is shared and existing invalidation semantics apply.
+Library callers can use `CacheLimits::try_new` and `Gateway::with_cache_limits`;
+`Gateway::new` retains the existing defaults. Budgets are immutable for the
+life of the process. Lower values can refuse exchange snapshots: tune against
+expected feed depth and monitor rejected updates and cache invalidations.
+
 These are cardinality limits, not byte-accurate heap limits. A candidate
 can transiently contain the old book plus one bounded update. The
 latest metadata does not retain a second copy of the last update.
@@ -80,8 +94,7 @@ snapshot-only recovery, existing versus newly subscribed clients and
 and final-state assertions. The churn test prints wall-clock elapsed
 time without claiming a portable latency SLA.
 
-Remaining: deployment-specific configurable budgets and measured
-RSS/latency under actual feed and subscriber load, distributed cache
+Remaining: measured RSS/latency under actual feed and subscriber load, distributed cache
 coherence/HA if a deployment needs multiple relays, and durable
 source recovery qualification. The authoritative feature status remains
 unchanged until full scope is qualified.

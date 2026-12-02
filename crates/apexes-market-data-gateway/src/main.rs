@@ -49,8 +49,8 @@
 
 use apexes_core::{AssetClass, Instrument, MarketType, Venue};
 use apexes_market_data::BinanceMarketDataProvider;
-use apexes_market_data_gateway::Gateway;
 use apexes_market_data_gateway::persistence::PersistenceBuffer;
+use apexes_market_data_gateway::{CacheLimits, Gateway};
 use apexes_storage::{StorageReader, StorageWriter};
 use clap::Parser;
 use std::path::PathBuf;
@@ -125,11 +125,33 @@ struct Cli {
     #[arg(long)]
     quiet_bars: bool,
 
+    /// Maximum cached book identities (venue + symbol).
+    #[arg(long)]
+    cache_books: Option<usize>,
+
+    /// Maximum input and retained levels per book.
+    #[arg(long)]
+    cache_levels_per_book: Option<usize>,
+
+    /// Maximum retained levels across all cached books.
+    #[arg(long)]
+    cache_total_levels: Option<usize>,
+
     /// Where to write the PID file (`<pid>\n<port>\n`). Default:
     /// `~/.apexes/market-data-gateway-<network>.pid`. A supervisor running
     /// several gateways for one network gives each its own file.
     #[arg(long, value_name = "PATH")]
     pid_file: Option<PathBuf>,
+}
+
+fn resolve_cache_limits(cli: &Cli) -> Result<CacheLimits, &'static str> {
+    let defaults = CacheLimits::default();
+    CacheLimits::try_new(
+        cli.cache_books.unwrap_or(defaults.books()),
+        cli.cache_levels_per_book
+            .unwrap_or(defaults.levels_per_book()),
+        cli.cache_total_levels.unwrap_or(defaults.total_levels()),
+    )
 }
 
 fn resolve_port(cli: &Cli) -> u16 {
@@ -343,6 +365,10 @@ fn main() {
 
     let cli = Cli::parse();
     let port = resolve_port(&cli);
+    let cache_limits = resolve_cache_limits(&cli).unwrap_or_else(|reason| {
+        eprintln!("gateway cache configuration refused: {reason}");
+        std::process::exit(2);
+    });
 
     let resolved_cores = Arc::new(resolve_requested_core_ids(
         cli.cpu_cores.as_deref().unwrap_or(&[]),
@@ -366,7 +392,7 @@ fn main() {
             apexes_telemetry::trace::Service::MarketGateway,
             runtime.handle(),
         );
-        run(cli, port).await;
+        run(cli, port, cache_limits).await;
     });
 }
 
@@ -398,7 +424,7 @@ fn load_access_audit(
     .transpose()
 }
 
-async fn run(cli: Cli, port: u16) {
+async fn run(cli: Cli, port: u16, cache_limits: CacheLimits) {
     let audit = match load_access_audit(std::env::var_os("APEXES_GATEWAY_AUDIT_LOG").as_deref()) {
         Ok(audit) => audit,
         Err(reason) => {
@@ -449,11 +475,12 @@ async fn run(cli: Cli, port: u16) {
     let instruments = instruments_from_symbols(&cli.instruments);
 
     tracing::info!(network = %cli.network, "apexes-market-data-gateway: upstream network");
-    let gateway = Arc::new(Gateway::new(
+    let gateway = Arc::new(Gateway::with_cache_limits(
         Box::new(
             BinanceMarketDataProvider::for_network(cli.network).with_quiet_bars(cli.quiet_bars),
         ),
         0,
+        cache_limits,
     ));
 
     // Design spec §3.2: subscribe once at startup and hold the
@@ -534,6 +561,42 @@ async fn run(cli: Cli, port: u16) {
 #[cfg(test)]
 mod quiet_bar_cli_tests {
     use super::*;
+
+    #[test]
+    fn cache_cli_preserves_defaults_and_validates_overrides() {
+        let base = [
+            "gateway",
+            "--network",
+            "testnet",
+            "--instruments",
+            "BTCUSDT",
+        ];
+        let default = Cli::try_parse_from(base).unwrap();
+        assert_eq!(resolve_cache_limits(&default), Ok(CacheLimits::default()));
+        let configured = Cli::try_parse_from(base.into_iter().chain([
+            "--cache-books",
+            "2",
+            "--cache-levels-per-book",
+            "5",
+            "--cache-total-levels",
+            "8",
+        ]))
+        .unwrap();
+        assert_eq!(
+            resolve_cache_limits(&configured),
+            CacheLimits::try_new(2, 5, 8)
+        );
+        for args in [
+            ["--cache-books", "0"],
+            ["--cache-books", "129"],
+            ["--cache-total-levels", "10"],
+            ["--cache-levels-per-book", "20001"],
+        ] {
+            let cli = Cli::try_parse_from(base.into_iter().chain(args)).unwrap();
+            assert!(resolve_cache_limits(&cli).is_err());
+        }
+        assert!(Cli::try_parse_from(base.into_iter().chain(["--cache-books", "abc"])).is_err());
+    }
 
     #[test]
     fn quiet_bars_cli_is_explicit_opt_in() {
