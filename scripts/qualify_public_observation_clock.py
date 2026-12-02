@@ -146,7 +146,16 @@ def sample_phase(phase, server, address):
     print(json.dumps({**context, "status": "passed", **result}), flush=True)
 
 
+def probe_name(probe):
+    if probe == PROBE:
+        return "observation"
+    if probe == TRADE_CAPTURE_PROBE:
+        return "testnet-trade-capture"
+    raise ValueError("unknown qualification probe")
+
+
 def run(server, probe=PROBE):
+    selected_probe = probe_name(probe)
     try:
         addresses = socket.getaddrinfo(server, 123, type=socket.SOCK_DGRAM)
         if not addresses:
@@ -164,11 +173,11 @@ def run(server, probe=PROBE):
     try:
         subprocess.run(probe, check=True, timeout=180)
     except (OSError, subprocess.SubprocessError) as error:
-        print(json.dumps({"phase": "probe", "status": "failed",
+        print(json.dumps({"phase": "probe", "status": "failed", "probe": selected_probe,
                           "error_type": type(error).__name__,
                           "returncode": getattr(error, "returncode", None)}), flush=True)
         raise
-    print(json.dumps({"phase": "probe", "status": "passed"}), flush=True)
+    print(json.dumps({"phase": "probe", "status": "passed", "probe": selected_probe}), flush=True)
     # Respect public NTP minimum spacing even if the probe finishes quickly.
     time.sleep(max(0, 4 - (time.monotonic_ns() - initial_mono) / NANO))
     sample_phase("after", server, address)
@@ -184,7 +193,7 @@ def run(server, probe=PROBE):
                       "local_start_ns": initial_wall, "local_end_ns": final_wall,
                       "elapsed_ns": elapsed}), flush=True)
     print(json.dumps({"phase": "qualification", "version": 1, "status": "passed",
-                      "server": server, "address": address[4][0],
+                      "server": server, "address": address[4][0], "probe": selected_probe,
                       "authenticated_utc_traceability": False,
                       "continuous_clock_verified": False}), flush=True)
     print("PASS: sampled independent NTP consistency; not authenticated UTC traceability",
