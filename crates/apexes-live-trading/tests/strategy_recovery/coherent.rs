@@ -5477,15 +5477,41 @@ async fn committed_timer_continued_runtime_retention_and_history() {
         read_timer_segment_payload(&second_path, &second_hash, &first.link.next, opening.scope)
             .is_err()
     );
+    use apexes_live_trading::timer_history_retention::{
+        TimerSegmentPayloadSelection, read_timer_segment_payloads,
+    };
+    let selected = [
+        TimerSegmentPayloadSelection {
+            path: &segment_path,
+            sha256: &segment_hash,
+            receipt: &first.link.next,
+        },
+        TimerSegmentPayloadSelection {
+            path: &second_path,
+            sha256: &second_hash,
+            receipt: &second.link.next,
+        },
+    ];
+    let payloads = read_timer_segment_payloads(&selected, previous, opening.scope).unwrap();
+    assert_eq!(payloads, vec![selected_first, selected_second]);
+    assert!(read_timer_segment_payloads(&[], previous, opening.scope).is_err());
+    let too_many: Vec<_> = (0..=apexes_backtest::timer_history::MAX_SEGMENTS)
+        .map(|_| TimerSegmentPayloadSelection {
+            path: &segment_path,
+            sha256: &segment_hash,
+            receipt: &first.link.next,
+        })
+        .collect();
+    assert!(read_timer_segment_payloads(&too_many, previous, opening.scope).is_err());
     let segments = [
         TimerHistorySegment {
             link: &first.link,
-            evidence: &selected_first,
+            evidence: &payloads[0],
             closing: &first.closing,
         },
         TimerHistorySegment {
             link: &second.link,
-            evidence: &selected_second,
+            evidence: &payloads[1],
             closing: &second.closing,
         },
     ];
