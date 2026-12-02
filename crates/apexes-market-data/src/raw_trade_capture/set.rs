@@ -98,3 +98,80 @@ pub async fn capture_set(
     })
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[tokio::test]
+    async fn starts_every_symbol_before_waiting_for_completion() {
+        let start = Utc::now() + chrono::TimeDelta::milliseconds(20);
+        let end = start + chrono::TimeDelta::milliseconds(20);
+        let symbols = vec!["BTCUSDT".into(), "ETHUSDT".into()];
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let result = acquire(&symbols, start, end, Duration::from_secs(2), |_| {
+            let barrier = barrier.clone();
+            async move {
+                barrier.wait().await;
+                while Utc::now() <= end {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok(b"[]".to_vec())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result.iter().map(|r| r.symbol.clone()).collect::<Vec<_>>(),
+            symbols
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_scope_before_acquisition_and_cancels_on_failure() {
+        let start = Utc::now() + chrono::TimeDelta::seconds(1);
+        let end = start + chrono::TimeDelta::seconds(1);
+        let calls = AtomicUsize::new(0);
+        for symbols in [
+            vec![],
+            vec!["BTCUSDT".into(); 2],
+            vec!["BTC/USDT".into()],
+            vec!["BTCUSDT".into(); MAX_SYMBOLS + 1],
+        ] {
+            assert!(
+                acquire(&symbols, start, end, Duration::from_secs(3), |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(vec![]) }
+                })
+                .await
+                .is_err()
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        struct DropMarker(Arc<AtomicUsize>);
+        impl Drop for DropMarker {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let symbols = vec!["BTCUSDT".into(), "ETHUSDT".into()];
+        let result = acquire(&symbols, start, end, Duration::from_secs(3), |symbol| {
+            let marker = DropMarker(dropped.clone());
+            async move {
+                let _marker = marker;
+                if symbol == "BTCUSDT" {
+                    std::future::pending::<()>().await;
+                }
+                Err("simulated failure".into())
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+    }
+}
