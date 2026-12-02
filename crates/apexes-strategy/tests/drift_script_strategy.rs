@@ -809,6 +809,19 @@ fn market_context_uses_unique_event_instrument_and_distinguishes_missing_balance
         let intents = strategy.on_market_event(&event, &ctx);
         assert_eq!(intents.len(), 1);
         assert_eq!(intents[0].quantity, dec!(0.02));
+        let mut modeled = rules["BTCUSDT"].clone();
+        modeled.min_quantity = dec!(1);
+        let preserved = ctx.market.unwrap().with_simulated_ioc_rules(&modeled);
+        assert_eq!(preserved.rules(), rules.get("BTCUSDT"));
+        assert_eq!(
+            preserved.rules_source(),
+            Some(apexes_strategy::RuleContextSource::SessionSupplied)
+        );
+        ctx.market = Some(preserved);
+        assert_eq!(
+            strategy.on_market_event(&event, &ctx)[0].quantity,
+            dec!(0.02)
+        );
         let empty_rules = HashMap::new();
         ctx.market = InstrumentContext::for_event(&event, &single, &empty_rules);
         assert!(ctx.market.unwrap().rules().is_none());
@@ -816,6 +829,12 @@ fn market_context_uses_unique_event_instrument_and_distinguishes_missing_balance
         assert!(strategy.on_market_event(&event, &ctx).is_empty());
         let mut other = instrument;
         other.asset_class = AssetClass::Perpetual;
+        let perpetual = [other.clone()];
+        let unsupported = InstrumentContext::for_event(&event, &perpetual, &empty_rules)
+            .unwrap()
+            .with_simulated_ioc_rules(&modeled);
+        assert!(unsupported.rules().is_none());
+        assert!(unsupported.rules_source().is_none());
         let ambiguous = [single[0].clone(), other];
         assert!(InstrumentContext::for_event(&event, &ambiguous, &rules).is_none());
         ctx.market = None;
