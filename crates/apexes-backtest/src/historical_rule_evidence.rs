@@ -92,6 +92,26 @@ impl HistoricalRuleEvidence {
         digest.update(serde_json::to_vec(self).map_err(|e| e.to_string())?);
         Ok(format!("{:x}", digest.finalize()))
     }
+    /// Verify an independently selected commitment before qualifying event coverage.
+    pub fn verify_selected(
+        &self,
+        expected_sha256: &str,
+        instruments: &[Instrument],
+        execution: &SimulatedExecution,
+        events: &[MarketEvent],
+    ) -> Result<(), String> {
+        if expected_sha256.len() != 64
+            || !expected_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("invalid selected historical rule digest".into());
+        }
+        if self.selected_sha256(instruments, execution)? != expected_sha256 {
+            return Err("selected historical rule digest mismatch".into());
+        }
+        self.verify_events(instruments, execution, events)
+    }
 }
 
 #[cfg(test)]
