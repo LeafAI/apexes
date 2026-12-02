@@ -178,3 +178,62 @@ def validate_policy(policy, report, source_hash):
             sha(policy["source_sha256"]) == source_hash and
             sha(policy["journal_sha256"]) == report["journal_sha256"],
             "policy does not bind exact source")
+
+
+def csv_bytes(header, rows):
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream, lineterminator="\n")
+    writer.writerow(header)
+    writer.writerows(rows)
+    return stream.getvalue().encode("utf-8")
+
+
+def canonical(value):
+    return (json.dumps(value, sort_keys=True, ensure_ascii=True,
+                       separators=(",", ":")) + "\n").encode("ascii")
+
+
+def build(source, policy_raw, expected_source, expected_policy):
+    require(digest(source) == sha(expected_source), "source digest mismatch")
+    require(digest(policy_raw) == sha(expected_policy), "policy digest mismatch")
+    report = parse_json(source)
+    policy = parse_json(policy_raw)
+    maps = validate_report(report)
+    validate_exceptions(report)
+    validate_policy(policy, report, expected_source)
+    assets = sorted(set().union(*(values.keys() for values in maps.values())))
+    balances = csv_bytes(("asset", *AMOUNTS), [
+        (asset, *(format(maps[name].get(asset, Decimal(0)), "f") for name in AMOUNTS))
+        for asset in assets
+    ])
+    exceptions = csv_bytes(("sequence", "operation", "command", "outcome", "newly_frozen"), [
+        (entry["sequence"], entry["operation"], entry["command"], entry["outcome"],
+         str(entry["newly_frozen"]).lower()) for entry in report["exceptions"]
+    ])
+    summary = {
+        "schema_version": 1, "kind": "internal_review_only",
+        "account": report["account"], "sequence": report["sequence"],
+        "journal_sha256": report["journal_sha256"], "source_sha256": expected_source,
+        "policy_sha256": expected_policy,
+        "jurisdiction": policy["jurisdiction"], "policy_id": policy["policy_id"],
+        "review_reference": policy["review_reference"],
+        "reviewer": policy["reviewer"], "prepared_by": policy["prepared_by"],
+        "scope": "genesis_to_head", "frozen": report["frozen"],
+        "last_applied_reconciliation": report["last_applied_reconciliation"],
+        "exposure_retained_in_source_only": report["exposure"] is not None,
+        "regulatory_approval": False, "submission_authorized": False,
+        **{name: report[name] for name in COUNTS},
+    }
+    payloads = {
+        "source.json": source, "policy.json": policy_raw,
+        "balances.csv": balances, "exceptions.csv": exceptions,
+        "summary.json": canonical(summary),
+    }
+    payloads["manifest.json"] = canonical({
+        "schema_version": 1, "kind": "internal_review_only",
+        "source_sha256": expected_source, "policy_sha256": expected_policy,
+        "files": {name: {"sha256": digest(data), "bytes": len(data)}
+                  for name, data in payloads.items()},
+        "submission_authorized": False,
+    })
+    return payloads
