@@ -4,7 +4,7 @@
 //! (an in-process-only broadcast wrapper) -- see this crate's own
 //! `lib.rs` docs and the design spec for the full rationale.
 
-use crate::book_cache::{BookCache, CacheOutcome, invalidation};
+use crate::book_cache::{BookCache, CacheLimits, CacheOutcome, invalidation};
 use crate::metrics::GatewayMetrics;
 use crate::persistence::PersistenceBuffer;
 use apexes_core::{ApexesError, Instrument, MarketDataProvider, MarketEvent};
@@ -53,6 +53,15 @@ impl Gateway {
     /// `DEFAULT_BROADCAST_CAPACITY`-sized broadcast channel and no
     /// persistence attached (see `attach_persistence`).
     pub fn new(provider: Box<dyn MarketDataProvider>, capacity: usize) -> Self {
+        Self::with_cache_limits(provider, capacity, CacheLimits::default())
+    }
+
+    /// Constructs a gateway with validated immutable depth-cache budgets.
+    pub fn with_cache_limits(
+        provider: Box<dyn MarketDataProvider>,
+        capacity: usize,
+        limits: CacheLimits,
+    ) -> Self {
         let capacity = if capacity == 0 {
             DEFAULT_BROADCAST_CAPACITY
         } else {
@@ -63,7 +72,7 @@ impl Gateway {
             provider,
             sender,
             state: Mutex::new(ConnectState::NotConnected),
-            books: Arc::new(Mutex::new(BookCache::default())),
+            books: Arc::new(Mutex::new(BookCache::new(limits))),
             metrics: Arc::new(GatewayMetrics::default()),
             persistence: Arc::new(Mutex::new(None)),
         }
@@ -394,17 +403,15 @@ mod tests {
 
     #[tokio::test]
     async fn subscribers_receive_capacity_and_stream_end_invalidations_before_recovery() {
-        use crate::book_cache::CacheLimits;
         use apexes_core::{DepthUpdate, PriceLevel};
 
         let mock = MockMarketDataProvider::new();
         let handle = mock.handle();
-        let gateway = Gateway::new(Box::new(mock), 16);
-        *gateway.books.lock().await = BookCache::new(CacheLimits {
-            books: 1,
-            levels_per_book: 2,
-            total_levels: 2,
-        });
+        let gateway = Gateway::with_cache_limits(
+            Box::new(mock),
+            16,
+            CacheLimits::try_new(1, 2, 2).unwrap(),
+        );
         let mut witness = gateway.subscribe();
         gateway.connect(&[sample_instrument()]).await.unwrap();
 
