@@ -291,4 +291,48 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn rule_interval_uses_bar_close_and_roundtrip_preserves_commitment() {
+        use apexes_core::{Bar, BarInterval};
+        let (instrument, evidence) = fixture();
+        let scope = [instrument];
+        let start = evidence.effective_from;
+        let end = evidence.effective_until_exclusive;
+        let bar = |close_time| {
+            MarketEvent::Bar(Bar {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                open: dec!(100),
+                high: dec!(100),
+                low: dec!(100),
+                close: dec!(100),
+                volume: Decimal::ONE,
+                interval: BarInterval::OneSecond,
+                open_time: close_time - TimeDelta::seconds(1),
+                close_time,
+            })
+        };
+        let digest = evidence
+            .selected_sha256(&scope, &evidence.execution)
+            .unwrap();
+        let decoded: HistoricalRuleEvidence =
+            serde_json::from_slice(&serde_json::to_vec(&evidence).unwrap()).unwrap();
+        assert_eq!(decoded, evidence);
+        assert_eq!(
+            decoded
+                .selected_sha256(&scope, &evidence.execution)
+                .unwrap(),
+            digest
+        );
+        assert!(
+            decoded
+                .verify_selected(&digest, &scope, &evidence.execution, &[bar(start)])
+                .is_ok()
+        );
+        assert!(
+            decoded
+                .verify_selected(&digest, &scope, &evidence.execution, &[bar(end)])
+                .is_err()
+        );
+    }
 }
