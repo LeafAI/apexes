@@ -18,8 +18,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
-const MAX_SEGMENTS: usize = 16;
-const MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum number of independently selected continuation segments.
+pub const MAX_SEGMENTS: usize = 16;
+/// Maximum durable evidence bytes, including the opening evidence.
+pub const MAX_BYTES: usize = 128 * 1024 * 1024;
 
 pub struct TimerHistorySegment<'a> {
     pub link: &'a TimerContinuationReceipt,
