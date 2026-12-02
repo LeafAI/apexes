@@ -528,7 +528,7 @@ mod tests {
         .unwrap()
     }
 
-    fn sample_backtest_config() -> LaunchConfig {
+    pub(super) fn sample_backtest_config() -> LaunchConfig {
         LaunchConfig {
             session_id: "test-session-backtest".to_string(),
             mode: SessionMode::Backtest {
@@ -965,5 +965,52 @@ mod tests {
             SessionMode::Backtest { date_range, .. } => date_range.clone(),
             _ => panic!("expected SessionMode::Backtest"),
         }
+    }
+}
+
+#[cfg(test)]
+mod historical_selection_tests {
+    use super::tests::sample_backtest_config;
+    use super::*;
+
+    #[test]
+    fn historical_evidence_is_opt_in_and_refuses_invalid_mode_or_commitment() {
+        let mut config = sample_backtest_config();
+        let original = serde_json::to_value(&config).unwrap();
+        assert!(original.get("historical_evidence").is_none());
+        let selected = HistoricalEvidenceSelection {
+            manifest: EvidenceFileSelection {
+                path: std::env::temp_dir().join("manifest.json"),
+                expected_sha256: "a".repeat(64),
+            },
+            rules: None,
+        };
+        config.historical_evidence = Some(selected.clone());
+        assert!(config.validate().is_ok());
+        let roundtrip: LaunchConfig =
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        assert_eq!(roundtrip.historical_evidence, Some(selected.clone()));
+        config
+            .historical_evidence
+            .as_mut()
+            .unwrap()
+            .manifest
+            .expected_sha256 = "A".repeat(64);
+        assert!(matches!(
+            config.validate(),
+            Err(LaunchConfigError::HistoricalEvidence(_))
+        ));
+        config.historical_evidence = Some(selected.clone());
+        config.historical_evidence.as_mut().unwrap().manifest.path = "relative.json".into();
+        assert!(config.validate().is_err());
+        config.historical_evidence = Some(selected.clone());
+        config.historical_evidence.as_mut().unwrap().rules = Some(selected.manifest.clone());
+        assert!(config.validate().is_err());
+        config.historical_evidence = Some(selected);
+        config.mode = SessionMode::Paper;
+        assert!(matches!(
+            config.validate(),
+            Err(LaunchConfigError::HistoricalEvidence(_))
+        ));
     }
 }
