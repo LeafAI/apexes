@@ -191,3 +191,57 @@ pub async fn capture_interval(
     .await
     .map_err(|_| "raw trade interval timed out".to_string())?
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(ms: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(ms).unwrap()
+    }
+    fn frame(id: u64, ms: i64) -> String {
+        format!(
+            r#"{{"e":"trade","E":{ms},"s":"BTCUSDT","t":{id},"p":"1.123456789","q":"0.01","T":{ms},"m":false}}"#
+        )
+    }
+    #[test]
+    fn retains_exact_adjacent_frames_including_both_boundaries() {
+        let mut capture = Interval::new("BTCUSDT", at(100), at(200)).unwrap();
+        for (id, ms) in [(8, 80), (9, 100), (10, 101), (11, 200)] {
+            assert!(!capture.push(&frame(id, ms), at(300)).unwrap());
+        }
+        assert!(capture.push(&frame(12, 201), at(300)).unwrap());
+        let expected = format!(
+            "[{},{},{},{}]",
+            frame(9, 100),
+            frame(10, 101),
+            frame(11, 200),
+            frame(12, 201)
+        );
+        assert_eq!(capture.finish().unwrap(), expected.into_bytes());
+    }
+    #[test]
+    fn quiet_interval_requires_two_adjacent_brackets() {
+        let mut capture = Interval::new("BTCUSDT", at(100), at(200)).unwrap();
+        assert!(!capture.push(&frame(9, 99), at(300)).unwrap());
+        assert!(capture.push(&frame(10, 201), at(300)).unwrap());
+        assert_eq!(
+            capture.finish().unwrap(),
+            format!("[{},{}]", frame(9, 99), frame(10, 201)).into_bytes()
+        );
+    }
+    #[test]
+    fn gaps_missing_brackets_and_future_messages_refuse() {
+        let mut capture = Interval::new("BTCUSDT", at(100), at(200)).unwrap();
+        assert!(capture.push(&frame(10, 101), at(300)).is_err());
+        for (id, ms) in [(11, 101), (9, 101), (10, 98), (10, 301)] {
+            let mut capture = Interval::new("BTCUSDT", at(100), at(200)).unwrap();
+            capture.push(&frame(9, 99), at(300)).unwrap();
+            assert!(capture.push(&frame(id, ms), at(300)).is_err());
+        }
+        let mut capture = Interval::new("BTCUSDT", at(100), at(200)).unwrap();
+        capture.push(&frame(9, 99), at(300)).unwrap();
+        assert!(capture.finish().is_err());
+        assert!(Interval::new("BTCUSDT/other", at(100), at(200)).is_err());
+    }
+}
