@@ -11,6 +11,19 @@ pub(crate) struct PreparedEvidence {
     pub rules: Option<HistoricalRuleSelection>,
 }
 
+impl PreparedEvidence {
+    pub(crate) fn register(
+        self,
+        registry: &apexes_core::registry::Registry,
+    ) -> Result<(), apexes_core::registry::RegistryError> {
+        registry.register::<_, ()>((), self.manifest)?;
+        if let Some(rules) = self.rules {
+            registry.register::<_, ()>((), rules)?;
+        }
+        Ok(())
+    }
+}
+
 fn read_selected(file: &EvidenceFileSelection, limit: usize) -> Result<Vec<u8>, String> {
     let metadata = std::fs::symlink_metadata(&file.path)
         .map_err(|_| "cannot inspect selected evidence file")?;
