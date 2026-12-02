@@ -1,3 +1,6 @@
+import contextlib
+import io
+import json
 import struct
 import unittest
 from unittest.mock import patch
@@ -57,9 +60,15 @@ class ClockTest(unittest.TestCase):
     @patch.object(clock, "sample", return_value={})
     @patch.object(clock.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("test", 123))])
     def test_failed_probe_never_qualifies(self, _resolve, sample, _run):
-        with self.assertRaises(clock.subprocess.CalledProcessError):
-            clock.run("test")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaises(clock.subprocess.CalledProcessError):
+                clock.run("test")
         sample.assert_called_once()
+        lines = output.getvalue().splitlines()
+        self.assertEqual(json.loads(lines[-1])["status"], "failed")
+        self.assertEqual(json.loads(lines[-1])["returncode"], 1)
+        self.assertNotIn("PASS:", output.getvalue())
 
 
     @patch.object(clock.time, "sleep")

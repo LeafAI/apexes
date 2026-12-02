@@ -114,7 +114,14 @@ def run(server, probe=PROBE):
     before = sample(address)
     print(json.dumps({"phase": "before", "server": server,
                       "address": address[4][0], **before}), flush=True)
-    subprocess.run(probe, check=True, timeout=180)
+    try:
+        subprocess.run(probe, check=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(json.dumps({"phase": "probe", "status": "failed",
+                          "error_type": type(error).__name__,
+                          "returncode": getattr(error, "returncode", None)}), flush=True)
+        raise
+    print(json.dumps({"phase": "probe", "status": "passed"}), flush=True)
     # Respect public NTP minimum spacing even if the probe finishes quickly.
     time.sleep(max(0, 4 - (time.monotonic_ns() - initial_mono) / NANO))
     after = sample(address)
