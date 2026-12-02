@@ -165,12 +165,7 @@ pub fn start_local_export(service: Service, runtime: &tokio::runtime::Handle) {
     if !std::env::var("APEXES_OTLP_LOCAL").is_ok_and(|value| value == "1") {
         return;
     }
-    let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(2))
-        .build()
-    else {
+    let Ok(client) = local_client() else {
         tracing::warn!("local trace exporter initialization failed");
         return;
     };
@@ -188,17 +183,34 @@ pub fn start_local_export(service: Service, runtime: &tokio::runtime::Handle) {
                     Err(_) => break,
                 }
             }
-            let delivered = client
-                .post(COLLECTOR)
-                .json(&payload(service, &batch))
-                .send()
-                .await
-                .is_ok_and(|response| response.status().is_success());
+            let delivered = send_batch(&client, COLLECTOR, service, &batch).await;
             if !delivered {
                 EXPORT_FAILED.fetch_add(batch.len() as u64, Ordering::Relaxed);
             }
         }
     });
+}
+
+fn local_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2))
+        .build()
+}
+
+async fn send_batch(
+    client: &reqwest::Client,
+    endpoint: &str,
+    service: Service,
+    batch: &[Record],
+) -> bool {
+    client
+        .post(endpoint)
+        .json(&payload(service, batch))
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
 }
 
 tokio::task_local! {
@@ -347,4 +359,43 @@ mod tests {
         assert!(!receiver.try_recv().unwrap().completed);
         assert_eq!(current(), None);
     }
+
+    #[tokio::test]
+    async fn otlp_http_delivery_and_failure_are_distinct() {
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let (sender, mut receiver) = mpsc::channel(1);
+        observe_with(&sender, Operation::GatewayStream, async {}).await;
+        let batch = [receiver.try_recv().unwrap()];
+        let collector = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/traces"))
+            .and(body_json(payload(Service::MarketGateway, &batch)))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&collector)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/unavailable"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&collector)
+            .await;
+        let client = local_client().unwrap();
+        assert!(send_batch(
+            &client,
+            &format!("{}/v1/traces", collector.uri()),
+            Service::MarketGateway,
+            &batch,
+        ).await);
+        assert!(!send_batch(
+            &client,
+            &format!("{}/unavailable", collector.uri()),
+            Service::MarketGateway,
+            &batch,
+        ).await);
+        collector.verify().await;
+    }
+
 }
