@@ -6,7 +6,7 @@ use crate::{
     SeededRiskSuccessorRun, StrategyRecoveryError, SuccessorInspectionError,
     inspect_reference_observation_sequence, inspect_reference_observation_successor,
     recovery_collection_receipt::digest,
-    strategy_recovery::{read_bounded_receipt_file, write_receipt_file},
+    strategy_recovery::{digest_valid, read_bounded_receipt_file, write_receipt_file},
 };
 use apexes_backtest::observation_receipt::ObservationReceipt;
 use apexes_strategy::{Strategy, checkpoint::StateCursor};
@@ -34,15 +34,16 @@ struct Coverage {
     anchors: BTreeMap<usize, StateCursor>,
 }
 impl Coverage {
-    fn new(reference: &ObservationReceipt) -> Self {
-        Self {
+    fn new(reference: &ObservationReceipt) -> Option<Self> {
+        reference.validate().ok()?;
+        Some(Self {
             reference: reference.clone(),
             covered: vec![false; reference.count],
             anchors: BTreeMap::from([
                 (0, reference.predecessor),
                 (reference.count, reference.through),
             ]),
-        }
+        })
     }
     fn index(&self, cursor: StateCursor) -> Option<usize> {
         let offset = usize::try_from(
@@ -56,14 +57,10 @@ impl Coverage {
             && cursor.observed_at <= self.reference.through.observed_at)
             .then_some(offset)
     }
-    fn anchor(&mut self, index: usize, cursor: StateCursor) -> bool {
-        match self.anchors.entry(index) {
-            std::collections::btree_map::Entry::Occupied(e) => *e.get() == cursor,
-            std::collections::btree_map::Entry::Vacant(e) => {
-                e.insert(cursor);
-                true
-            }
-        }
+    fn anchor_matches(&self, index: usize, cursor: StateCursor) -> bool {
+        self.anchors
+            .get(&index)
+            .is_none_or(|existing| *existing == cursor)
     }
     fn add(&mut self, receipt: &ObservationReceipt) -> Option<()> {
         receipt.validate().ok()?;
@@ -71,11 +68,13 @@ impl Coverage {
         let end = self.index(receipt.through)?;
         if receipt.clock != self.reference.clock
             || end.checked_sub(start) != Some(receipt.count)
-            || !self.anchor(start, receipt.predecessor)
-            || !self.anchor(end, receipt.through)
+            || !self.anchor_matches(start, receipt.predecessor)
+            || !self.anchor_matches(end, receipt.through)
         {
             return None;
         }
+        self.anchors.insert(start, receipt.predecessor);
+        self.anchors.insert(end, receipt.through);
         self.covered[start..end].fill(true);
         Some(())
     }
@@ -126,7 +125,9 @@ impl Body {
         }
         let contexts =
             std::iter::once(links[0].prior_context()).chain(links.iter().map(|l| l.next_context()));
-        let mut coverage = Coverage::new(reference);
+        let Some(mut coverage) = Coverage::new(reference) else {
+            return false;
+        };
         for ((row, context), history) in q.runs.iter().zip(contexts).zip(self.agreement.histories())
         {
             if row.boundary != context.boundary
@@ -193,6 +194,9 @@ impl ReferenceCoverageReceipt {
         write_receipt_file(path, &self.encode()?)
     }
     pub fn read(path: &Path, selected: &str) -> Result<Self, StrategyRecoveryError> {
+        if !digest_valid(selected) {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
         let bytes = read_bounded_receipt_file(path, MAX_BYTES)?;
         let receipt: Self =
             serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
@@ -228,13 +232,15 @@ pub async fn requalify_reference_successor_coverage_receipt<S: Strategy, T: Stra
     reference: ReferenceObservationSelection<'_>,
     selected: ReferenceCoverageReceiptSelection<'_>,
 ) -> Result<(), SuccessorInspectionError> {
+    if !digest_valid(selected.sha256) || selected.sha256 != selected.receipt.sha256() {
+        return Err(StrategyRecoveryError::InvalidReceipt.into());
+    }
     selected.receipt.encode()?;
-    if selected.sha256 != selected.receipt.sha256()
-        || *selected.receipt
-            != Box::pin(inspect_reference_successor_coverage_receipt(
-                prior, next, source, reference,
-            ))
-            .await?
+    if *selected.receipt
+        != Box::pin(inspect_reference_successor_coverage_receipt(
+            prior, next, source, reference,
+        ))
+        .await?
     {
         return Err(StrategyRecoveryError::InvalidReceipt.into());
     }
@@ -268,13 +274,15 @@ pub async fn requalify_reference_sequence_coverage_receipt<S: Strategy>(
     reference: ReferenceObservationSelection<'_>,
     selected: ReferenceCoverageReceiptSelection<'_>,
 ) -> Result<(), SuccessorInspectionError> {
+    if !digest_valid(selected.sha256) || selected.sha256 != selected.receipt.sha256() {
+        return Err(StrategyRecoveryError::InvalidReceipt.into());
+    }
     selected.receipt.encode()?;
-    if selected.sha256 != selected.receipt.sha256()
-        || *selected.receipt
-            != Box::pin(inspect_reference_sequence_coverage_receipt(
-                runs, links, strategies, source, reference,
-            ))
-            .await?
+    if *selected.receipt
+        != Box::pin(inspect_reference_sequence_coverage_receipt(
+            runs, links, strategies, source, reference,
+        ))
+        .await?
     {
         return Err(StrategyRecoveryError::InvalidReceipt.into());
     }
@@ -286,6 +294,68 @@ mod tests {
     use super::*;
     use apexes_backtest::observation_receipt::ObservationClock;
     use chrono::{TimeDelta, Utc};
+
+    #[test]
+    fn invalid_coverage_digest_refused_before_file_access() {
+        let absent = std::env::temp_dir()
+            .join(format!("apexes-coverage-{}", uuid::Uuid::new_v4()))
+            .join("absent.json");
+        for malformed in [
+            String::new(),
+            "a".repeat(63),
+            "A".repeat(64),
+            "g".repeat(64),
+            "a".repeat(65),
+        ] {
+            assert!(matches!(
+                ReferenceCoverageReceipt::read(&absent, &malformed),
+                Err(StrategyRecoveryError::InvalidReceipt)
+            ));
+        }
+        assert!(matches!(
+            ReferenceCoverageReceipt::read(&absent, &"a".repeat(64)),
+            Err(StrategyRecoveryError::ReceiptIo)
+        ));
+    }
+
+    #[test]
+    fn coverage_index_requires_valid_bounded_reference_metadata() {
+        let epoch = chrono::DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let reference = ObservationReceipt {
+            version: 1,
+            predecessor: StateCursor {
+                ordinal: 1,
+                observed_at: epoch,
+            },
+            through: StateCursor {
+                ordinal: 8193,
+                observed_at: epoch + TimeDelta::seconds(8192),
+            },
+            clock: ObservationClock::SourceAvailability,
+            count: 8192,
+            sha256: "a".repeat(64),
+        };
+        let coverage = Coverage::new(&reference).unwrap();
+        assert_eq!(coverage.covered.len(), 8192);
+        assert_eq!(coverage.complement().unwrap()[0].count, 8192);
+        let mut bad = reference.clone();
+        bad.count += 1;
+        bad.through.ordinal += 1;
+        assert!(Coverage::new(&bad).is_none());
+        let mut bad = reference.clone();
+        bad.count = usize::MAX;
+        assert!(Coverage::new(&bad).is_none());
+        let mut bad = reference.clone();
+        bad.through = bad.predecessor;
+        bad.count = 0;
+        assert!(Coverage::new(&bad).is_none());
+        let mut bad = reference.clone();
+        bad.sha256.make_ascii_uppercase();
+        assert!(Coverage::new(&bad).is_none());
+        let mut bad = reference.clone();
+        bad.through.observed_at = epoch - TimeDelta::seconds(1);
+        assert!(Coverage::new(&bad).is_none());
+    }
 
     #[test]
     fn coverage_counts_union_and_exact_maximal_complement() {
@@ -302,7 +372,7 @@ mod tests {
             count: (end - start) as usize,
             sha256: "a".repeat(64),
         };
-        let mut coverage = Coverage::new(&range(10, 25));
+        let mut coverage = Coverage::new(&range(10, 25)).unwrap();
         coverage.add(&range(12, 15)).unwrap();
         coverage.add(&range(13, 17)).unwrap();
         coverage.add(&range(19, 23)).unwrap();
@@ -325,7 +395,21 @@ mod tests {
         assert!(coverage.add(&range(9, 12)).is_none());
         assert!(coverage.add(&range(23, 26)).is_none());
 
-        let mut chronology = Coverage::new(&range(10, 25));
+        // A fresh start anchor followed by a conflicting known end must
+        // leave both the anchor map and the covered positions unchanged.
+        let mut atomic = Coverage::new(&range(10, 25)).unwrap();
+        atomic.add(&range(19, 23)).unwrap();
+        let before_anchors = atomic.anchors.clone();
+        let before_covered = atomic.covered.clone();
+        let mut conflicting = range(12, 19);
+        conflicting.through.observed_at += TimeDelta::microseconds(1);
+        assert!(atomic.add(&conflicting).is_none());
+        assert_eq!(atomic.anchors, before_anchors);
+        assert_eq!(atomic.covered, before_covered);
+        atomic.add(&range(12, 19)).unwrap();
+        assert_eq!(atomic.complement().unwrap(), vec![gap(10, 12), gap(23, 25)]);
+
+        let mut chronology = Coverage::new(&range(10, 25)).unwrap();
         let mut a = range(11, 15);
         a.through.observed_at = cursor(18).observed_at;
         chronology.add(&a).unwrap();
