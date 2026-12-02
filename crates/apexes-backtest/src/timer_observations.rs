@@ -902,4 +902,31 @@ mod tests {
         ));
         assert!(receipt.verify(&scope(), &turns).is_ok());
     }
+    #[test]
+    fn turn_encoding_preserves_canonical_bytes_and_refuses_exhausted_budget() {
+        let turn = sample().remove(0);
+        let canonical = serde_json::to_vec(&turn).unwrap();
+        assert_eq!(
+            encode_turn(&turn, MAX_BYTES - canonical.len()).unwrap(),
+            canonical
+        );
+        assert!(matches!(
+            encode_turn(&turn, MAX_BYTES - canonical.len() + 1),
+            Err(TimerReplayError::Capacity)
+        ));
+        let mut capture = TimerCapture::new(at(0), 3, scope());
+        capture.bytes = MAX_BYTES - canonical.len() + 1;
+        assert!(matches!(
+            capture.record(turn.observed_at, turn.due.clone(), turn.market.clone()),
+            Err(TimerReplayError::Capacity)
+        ));
+        assert_eq!(capture.completed_turns(), 0);
+        assert_eq!(capture.bytes, MAX_BYTES - canonical.len() + 1);
+        capture.bytes -= 1;
+        capture
+            .record(turn.observed_at, turn.due, turn.market)
+            .unwrap();
+        assert_eq!(capture.completed_turns(), 1);
+        assert_eq!(capture.bytes, MAX_BYTES);
+    }
 }
