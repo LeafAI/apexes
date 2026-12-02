@@ -12,7 +12,7 @@ use apexes_backtest::observation_receipt::{
 use apexes_core::{Fill, Instrument, MarketEvent, Venue};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 type Key<'a> = (Venue, &'a str, &'a str, DateTime<Utc>);
 type Source = (usize, DateTime<Utc>, Decimal);
@@ -54,6 +54,28 @@ impl<'a> ConsumerTrades<'a> {
                 .or_insert(Some(value));
         }
         Ok(Self(index))
+    }
+
+    /// Require every captured trade for each fee-bearing conversion pair,
+    /// not just the two rows selected at execution and closing. Unrelated
+    /// pairs may be omitted, but supplied rows are always checked separately.
+    fn compare_coverage(
+        &self,
+        rows: &[FeeReferenceObservation],
+        required: &HashSet<(Venue, &str, &str)>,
+    ) -> Result<(), E> {
+        let supplied: HashSet<_> = rows
+            .iter()
+            .map(|r| (r.venue, r.asset.as_str(), r.quote.as_str(), r.available_at))
+            .collect();
+        for (&(venue, base, quote, available), source) in &self.0 {
+            if required.contains(&(venue, base, quote))
+                && (source.is_none() || !supplied.contains(&(venue, base, quote, available)))
+            {
+                return Err(E::FeeMismatch);
+            }
+        }
+        Ok(())
     }
 
     fn source_time(
@@ -111,6 +133,19 @@ impl FeeReferenceReceipt {
             return Err(E::FeeMismatch);
         }
         let mut rates = self.execution_rates(selected, instruments, fills)?;
+        let mut required = HashSet::new();
+        for rate in &rates.rates {
+            required.insert((rate.venue, rate.asset.as_str(), rate.quote.as_str()));
+        }
+        let fees = ledger.fee_valuation.as_ref().ok_or(E::FeeMismatch)?;
+        for account in &fees.accounts {
+            for (asset, quantity) in &account.fees {
+                if !quantity.is_zero() && asset != &account.quote {
+                    required.insert((account.venue, asset.as_str(), account.quote.as_str()));
+                }
+            }
+        }
+        index.compare_coverage(&self.rows, &required)?;
         for rate in &mut rates.rates {
             let row = FeeReferenceObservation {
                 venue: rate.venue,
