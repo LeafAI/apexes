@@ -395,6 +395,20 @@ mod tests {
         assert!(coverage.add(&range(9, 12)).is_none());
         assert!(coverage.add(&range(23, 26)).is_none());
 
+        // A fresh start anchor followed by a conflicting known end must
+        // leave both the anchor map and the covered positions unchanged.
+        let mut atomic = Coverage::new(&range(10, 25)).unwrap();
+        atomic.add(&range(19, 23)).unwrap();
+        let before_anchors = atomic.anchors.clone();
+        let before_covered = atomic.covered.clone();
+        let mut conflicting = range(12, 19);
+        conflicting.through.observed_at += TimeDelta::microseconds(1);
+        assert!(atomic.add(&conflicting).is_none());
+        assert_eq!(atomic.anchors, before_anchors);
+        assert_eq!(atomic.covered, before_covered);
+        atomic.add(&range(12, 19)).unwrap();
+        assert_eq!(atomic.complement().unwrap(), vec![gap(10, 12), gap(23, 25)]);
+
         let mut chronology = Coverage::new(&range(10, 25)).unwrap();
         let mut a = range(11, 15);
         a.through.observed_at = cursor(18).observed_at;
