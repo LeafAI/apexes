@@ -167,16 +167,12 @@ impl CoherentRecoverySelection {
             &journal.capture.records,
             &journal.fills,
         )?;
-        let result = evidence
-            .reference
-            .compare_source_with_ownership_and_closing(
-                &evidence.selection,
-                evidence.source_bytes,
-                ledger,
-                instruments,
-                &journal.fills,
-                &evidence.ownership,
-            )?;
+        let result = evidence.reference.compare_consumer_journal(
+            evidence,
+            &journal.capture,
+            instruments,
+            &journal.fills,
+        )?;
         drop(journal);
         // Recheck the exact same selected committed boundary, not a new head.
         store
