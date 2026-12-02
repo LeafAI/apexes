@@ -341,6 +341,35 @@ impl LaunchConfig {
     /// positive, and every live instrument is a Binance Spot instrument.
     /// Backtest and paper configs are not constrained here.
     pub fn validate(&self) -> Result<(), LaunchConfigError> {
+        if let Some(selection) = &self.historical_evidence {
+            let invalid = |reason: &str| LaunchConfigError::HistoricalEvidence(reason.into());
+            if !matches!(self.mode, SessionMode::Backtest { .. }) {
+                return Err(invalid("historical evidence requires Backtest mode"));
+            }
+            for file in std::iter::once(&selection.manifest).chain(selection.rules.iter()) {
+                if !file.path.is_absolute()
+                    || file.expected_sha256.len() != 64
+                    || !file
+                        .expected_sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(invalid(
+                        "absolute evidence path and lowercase SHA-256 required",
+                    ));
+                }
+            }
+            if selection.rules.is_some()
+                && !self
+                    .simulated_execution
+                    .as_ref()
+                    .is_some_and(|p| p.bounded())
+            {
+                return Err(invalid(
+                    "historical rules require an explicit bounded execution policy",
+                ));
+            }
+        }
         if self.live_observation.is_some() && !matches!(self.mode, SessionMode::Live { .. }) {
             return Err(LaunchConfigError::LiveObservation);
         }
