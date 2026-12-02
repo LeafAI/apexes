@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 
+pub mod sequence;
+
 const MAX_ROWS: usize = 8192;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
