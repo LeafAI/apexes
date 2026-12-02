@@ -509,6 +509,49 @@ pub(super) async fn qualify_full_trade_source(
         sha256: &digest,
         source_id: &source.source_id,
     };
+    let dir = std::env::temp_dir().join(format!("apexes-trade-source-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("source.json");
+    source.write_new(&path).unwrap();
+    assert!(source.write_new(&path).is_err());
+    assert_eq!(
+        live::recovery_fee_reference::trade_source::FeeTradeSource::read_verified(
+            &path,
+            &digest,
+            &source.source_id
+        )
+        .unwrap()
+        .encode()
+        .unwrap(),
+        bytes
+    );
+    let mut noncanonical = bytes.clone();
+    noncanonical.push(b' ');
+    let noncanonical_digest = format!("{:x}", Sha256::digest(&noncanonical));
+    assert!(
+        FeeTradeSourceSelection {
+            bytes: &noncanonical,
+            sha256: &noncanonical_digest,
+            source_id: &source.source_id
+        }
+        .decode()
+        .is_err()
+    );
+    assert!(
+        FeeTradeSourceSelection {
+            source_id: "different-source",
+            ..selection
+        }
+        .decode()
+        .is_err()
+    );
+    let mut duplicate = source.clone();
+    duplicate.trades.insert(0, duplicate.trades[0].clone());
+    assert!(duplicate.encode().is_err());
+    let mut missing_id = source.clone();
+    missing_id.trades[0].trade_id = None;
+    assert!(missing_id.encode().is_err());
+    std::fs::remove_dir_all(dir).unwrap();
     let result = Box::pin(coherent.inspect_full_trade_source_fee_journal(
         store,
         url,
