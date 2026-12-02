@@ -165,3 +165,104 @@ fn frozen_cost_context_matches_actual_maker_and_taker_fills_including_zero_fees(
         assert_eq!((rates.maker_bps, rates.taker_bps), (maker, taker));
     }
 }
+
+#[test]
+fn fixed_funding_context_preserves_native_drift_parity_and_unavailable() {
+    struct FundingProbe {
+        inner: DriftScriptStrategy,
+        expected: Option<Decimal>,
+        callbacks: Arc<AtomicUsize>,
+    }
+    impl Strategy for FundingProbe {
+        fn on_market_event(
+            &mut self,
+            event: &MarketEvent,
+            ctx: &StrategyContext,
+        ) -> Vec<OrderIntent> {
+            let cost = ctx.costs.as_ref().expect("modeled fee context");
+            assert_eq!(cost.funding_rate_bps(), self.expected);
+            assert_eq!(
+                cost.estimate_funding_payment(dec!(1000)),
+                self.expected.map(|r| r / dec!(10))
+            );
+            assert_eq!(
+                cost.estimate_funding_payment(dec!(-1000)),
+                self.expected.map(|r| -r / dec!(10))
+            );
+            assert_eq!(self.inner.on_market_event(event, ctx).len(), 1);
+            self.callbacks.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let at = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/funding_context.drift");
+    for (asset, configured, expected) in [
+        (AssetClass::Perpetual, Some(dec!(10)), Some(dec!(10))),
+        (AssetClass::Perpetual, Some(dec!(-10)), Some(dec!(-10))),
+        (
+            AssetClass::Perpetual,
+            Some(Decimal::ZERO),
+            Some(Decimal::ZERO),
+        ),
+        (AssetClass::Perpetual, None, None),
+        (AssetClass::Spot, Some(dec!(10)), None),
+    ] {
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let config = BacktestConfig {
+            instruments: vec![
+                Instrument::new(
+                    "BTCUSDT",
+                    MarketType::Crypto,
+                    Venue::Binance,
+                    asset,
+                    Some("BTC".into()),
+                    Some("USDT".into()),
+                    dec!(0.01),
+                    dec!(0.001),
+                    Decimal::ONE,
+                )
+                .unwrap(),
+            ],
+            date_range: at.date_naive()..at.date_naive().succ_opt().unwrap(),
+            initial_balances: HashMap::from([("USDT".into(), dec!(1000))]),
+            cost_model: CostModel {
+                fee_schedule: Box::new(apexes_backtest::FlatFeeSchedule {
+                    maker_bps: dec!(5),
+                    taker_bps: dec!(10),
+                }),
+                funding_rate_bps: configured,
+            },
+            speed: ReplaySpeed::AsFastAsPossible,
+            queue_position_factor: Decimal::ZERO,
+            risk_free_return: Decimal::ZERO,
+            margin_tiers: HashMap::new(),
+            market_condition_config: None,
+            control: None,
+        };
+        let event = MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            price: dec!(100),
+            quantity: dec!(1),
+            side: Some(Side::Sell),
+            trade_id: Some("funding-context-probe".into()),
+            timestamp: at,
+        });
+        let report = futures::executor::block_on(run_backtest(
+            config,
+            &Registry::new(),
+            InMemoryMarketDataSource::new(vec![event]),
+            FundingProbe {
+                inner: DriftScriptStrategy::from_file(&path).unwrap(),
+                expected,
+                callbacks: callbacks.clone(),
+            },
+        ))
+        .unwrap();
+        assert_eq!(callbacks.load(Ordering::SeqCst), 1);
+        assert!(report.trades.is_empty());
+    }
+}

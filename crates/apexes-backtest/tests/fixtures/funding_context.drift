@@ -1,0 +1,16 @@
+function on_market_event(event, ctx) {
+    let cost = ctx.costs;
+    if (cost == null || cost.source != "frozen_simulated_fees") { return []; }
+    let rate = cost.funding_rate_bps;
+    let long = cost.estimate_funding_payment(1000);
+    let short = cost.estimate_funding_payment(-1000);
+    if (cost.estimate_funding_payment(0) != null) { return []; }
+    if (rate == null) {
+        if (cost.funding_source != null || long != null || short != null) { return []; }
+    } else {
+        if (cost.funding_source != "fixed_modeled_funding" || long == null || short == null || long != rate / 10 || short != -long) { return []; }
+    }
+    // Test marker: native probe checks this intent and does not submit it.
+    return [{symbol: event.symbol, venue: event.venue, asset_class: ctx.market.asset_class,
+        side: "buy", order_type: "market", quantity: 1}];
+}
