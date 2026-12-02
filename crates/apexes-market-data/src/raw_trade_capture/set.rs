@@ -290,6 +290,58 @@ mod tests {
     }
 
     #[test]
+    fn completed_byte_capacity_accepts_exact_limit_and_refuses_one_more() {
+        let mut wire = b"[null,null]".to_vec();
+        wire.resize(MAX_BYTES / 2, b' ');
+        let first = extend_capacity((0, 0), &wire).unwrap();
+        assert_eq!(extend_capacity(first, &wire).unwrap(), (MAX_BYTES, 0));
+        wire.push(b' ');
+        assert_eq!(
+            extend_capacity(first, &wire).unwrap_err(),
+            "aggregate raw trade bytes exceed limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_byte_overflow_cancels_pending_capture() {
+        let start = Utc::now() + chrono::TimeDelta::milliseconds(100);
+        let end = start + chrono::TimeDelta::milliseconds(20);
+        let symbols = vec!["BTCUSDT".into(), "ETHUSDT".into(), "SOLUSDT".into()];
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        struct PendingMarker(Arc<AtomicUsize>);
+        impl Drop for PendingMarker {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            acquire(&symbols, start, end, Duration::from_secs(10), |symbol| {
+                let cancelled = cancelled.clone();
+                async move {
+                    if symbol == "SOLUSDT" {
+                        let _marker = PendingMarker(cancelled);
+                        std::future::pending::<()>().await;
+                    }
+                    while Utc::now() <= end {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    let mut wire = b"[null,null]".to_vec();
+                    wire.resize(MAX_BYTES / 2 + 1, b' ');
+                    Ok(wire)
+                }
+            }),
+        )
+        .await
+        .expect("byte refusal must precede stalled deadline");
+        assert_eq!(
+            result.unwrap_err(),
+            "aggregate raw trade bytes exceed limit"
+        );
+        assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn public_set_capture_future_remains_send() {
         fn require_send<T: Send>(_: T) {}
         let start = Utc::now() + chrono::TimeDelta::seconds(1);
