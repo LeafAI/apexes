@@ -194,7 +194,8 @@ pub struct ObservationTimingExport {
 }
 
 impl ObservationTimingExport {
-    const MAX_BYTES: usize = MAX_TOTAL_BYTES + 4096;
+    /// Maximum encoded timing-only export size.
+    pub const MAX_BYTES: usize = MAX_TOTAL_BYTES + 4096;
 
     pub fn from_capture(capture: &CapturedObservations) -> Result<Self, ObservationError> {
         capture.validate()?;
@@ -202,6 +203,21 @@ impl ObservationTimingExport {
             version: 1,
             receipt: capture.receipt.clone(),
             records: capture.records.clone(),
+        })
+    }
+
+    /// Construct an export only from records matching a caller-selected receipt.
+    /// No full account/risk capture or upstream completeness is implied.
+    pub fn from_selected_records(
+        expected: &ObservationReceipt,
+        scope: &[(Venue, String)],
+        records: &[CompletedObservation],
+    ) -> Result<Self, ObservationError> {
+        expected.verify(scope, records)?;
+        Ok(Self {
+            version: 1,
+            receipt: expected.clone(),
+            records: records.to_vec(),
         })
     }
 
