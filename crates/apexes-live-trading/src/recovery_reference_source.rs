@@ -90,8 +90,9 @@ fn refuse() -> SuccessorInspectionError {
 }
 
 // Reject structural and aggregate encoded capacity failures before invoking
-// the original strategy recovery replay. Exact journal/manifest/event
-// verification still follows successful reference coverage qualification.
+// the original strategy recovery replay. Independently selected journal and
+// manifest digests are checked here; exact replay reconciliation follows
+// successful reference coverage qualification.
 fn preflight_sources(sources: &[DepthSourceSelection<'_>]) -> Result<(), SuccessorInspectionError> {
     preflight_sources_with_budget(sources, MAX_BYTES)
 }
@@ -146,6 +147,12 @@ fn preflight_sources_with_budget(
                 return Err(refuse());
             }
         }
+        if format!("{:x}", Sha256::digest(source.journal.journal.as_bytes()))
+            != source.journal_sha256
+            || depth_source_manifest_sha256(source.manifest)? != source.manifest_sha256
+        {
+            return Err(refuse());
+        }
     }
     Ok(())
 }
@@ -185,14 +192,8 @@ fn qualify(
     let mut supported = vec![false; history.count];
     let mut result = Vec::new();
     // Both public inspection paths have already checked the immutable
-    // source set's structural and encoded capacity bounds.
+    // source set's structural, encoded capacity and selected digest bounds.
     for source in sources {
-        if format!("{:x}", Sha256::digest(source.journal.journal.as_bytes()))
-            != source.journal_sha256
-            || depth_source_manifest_sha256(source.manifest)? != source.manifest_sha256
-        {
-            return Err(refuse());
-        }
         let stream = &source.manifest.definition.streams[0];
         let instrument = instruments
             .iter()
@@ -450,16 +451,20 @@ mod tests {
             timestamp,
         });
         let events = vec![event; MAX_EVENTS];
+        let journal_sha256 = format!("{:x}", Sha256::digest(journal.journal.as_bytes()));
+        let manifest_sha256 = depth_source_manifest_sha256(&manifest).unwrap();
+        let other_sha256 = depth_source_manifest_sha256(&other).unwrap();
         let a = DepthSourceSelection {
             journal: &journal,
-            journal_sha256: "",
+            journal_sha256: &journal_sha256,
             manifest: &manifest,
-            manifest_sha256: "",
+            manifest_sha256: &manifest_sha256,
             source_id: "one",
             events: &events,
         };
         let b = DepthSourceSelection {
             manifest: &other,
+            manifest_sha256: &other_sha256,
             source_id: "two",
             events: &events[..1],
             ..a
@@ -483,6 +488,20 @@ mod tests {
         assert!(preflight_sources_with_budget(&[first, b], bytes - 1).is_err());
         assert!(preflight_sources_with_budget(&[b, first], bytes - 1).is_err());
         assert!(preflight_sources_with_budget(&[first], 0).is_err());
+        assert!(
+            preflight_sources(&[DepthSourceSelection {
+                journal_sha256: &"0".repeat(64),
+                ..first
+            }])
+            .is_err()
+        );
+        assert!(
+            preflight_sources(&[DepthSourceSelection {
+                manifest_sha256: &"0".repeat(64),
+                ..first
+            }])
+            .is_err()
+        );
         assert!(preflight_sources(&[a]).is_ok());
         assert!(preflight_sources(&[a, b]).is_err());
         assert!(
