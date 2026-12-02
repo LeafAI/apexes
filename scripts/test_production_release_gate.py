@@ -122,6 +122,45 @@ class ReleaseGateTests(unittest.TestCase):
         with patch.object(gate, "MAX_EVIDENCE", 1):
             self.assertFalse(self.check()["dossier_complete"])
 
+    def test_manifest_commitment_and_cli(self):
+        path = self.root / "dossier.json"
+        raw = json.dumps(self.manifest).encode()
+        path.write_bytes(raw)
+        expected = hashlib.sha256(raw).hexdigest()
+        result = verify_manifest(path, COMMIT, RELEASE, expected)
+        self.assertTrue(result["dossier_complete"])
+        self.assertFalse(result["deployment_authorized"])
+        self.assertEqual(result["manifest_sha256"], expected)
+        command = [sys.executable, str(Path(gate.__file__)), str(path),
+                   "--commit", COMMIT, "--release-sha256", RELEASE,
+                   "--manifest-sha256", expected]
+        completed = subprocess.run(command, capture_output=True, check=True, timeout=5)
+        self.assertEqual(json.loads(completed.stdout), result)
+        path.write_bytes(raw + b" ")
+        completed = subprocess.run(command, capture_output=True, timeout=5)
+        self.assertEqual(completed.returncode, 2)
+        self.assertEqual(completed.stdout, b"")
+        self.assertNotIn(str(path).encode(), completed.stderr)
+        with self.assertRaises(ValueError):
+            verify_manifest(path, COMMIT, RELEASE, expected)
+
+    def test_manifest_unsafe_identity_and_size(self):
+        path = self.root / "dossier.json"
+        raw = json.dumps(self.manifest).encode()
+        path.write_bytes(raw)
+        expected = hashlib.sha256(raw).hexdigest()
+        alias = self.root / "alias.json"
+        alias.symlink_to(path)
+        with self.assertRaises(OSError):
+            verify_manifest(alias, COMMIT, RELEASE, expected)
+        alias.unlink()
+        os.link(path, alias)
+        with self.assertRaises(ValueError):
+            verify_manifest(path, COMMIT, RELEASE, expected)
+        alias.unlink()
+        with patch.object(gate, "MAX_MANIFEST", len(raw)-1), self.assertRaises(ValueError):
+            verify_manifest(path, COMMIT, RELEASE, expected)
+
     def test_duplicate_json_keys_refused(self):
         with self.assertRaises(ValueError):
             json.loads('{"status":"blocked","status":"passed"}',
