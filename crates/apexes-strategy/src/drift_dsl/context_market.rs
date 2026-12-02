@@ -71,6 +71,14 @@ fn market_value(market: InstrumentContext<'_>) -> DriftValue {
             "rules",
             market.rules().map_or(DriftValue::Null, rules_value),
         ),
+        (
+            "rules_source",
+            market
+                .rules_source()
+                .map_or(DriftValue::Null, |source| match source {
+                    crate::RuleContextSource::SessionSupplied => string("session_supplied"),
+                }),
+        ),
     ])
 }
 
