@@ -207,10 +207,19 @@ fn local_client() -> Result<reqwest::Client, reqwest::Error> {
 fn rejected_spans(body: &[u8], submitted: usize) -> Option<usize> {
     let value: Value = serde_json::from_slice(body).ok()?;
     let response = value.as_object()?;
+    if response.keys().any(|key| key != "partialSuccess") {
+        return None;
+    }
     let Some(partial) = response.get("partialSuccess") else {
         return Some(0);
     };
     let partial = partial.as_object()?;
+    if partial
+        .keys()
+        .any(|key| key != "rejectedSpans" && key != "errorMessage")
+    {
+        return None;
+    }
     let rejected = match partial.get("rejectedSpans") {
         None => 0,
         Some(Value::String(value)) => {
@@ -448,6 +457,8 @@ mod tests {
             (r#"{"partialSuccess":{"rejectedSpans":null}}"#, None),
             (r#"{"partialSuccess":{"errorMessage":42}}"#, None),
             (r#"{"partialSuccess":[]}"#, None),
+            (r#"{"partial_success":{"rejected_spans":1}}"#, None),
+            (r#"{"partialSuccess":{"rejected_spans":1}}"#, None),
             ("null", None),
             ("", None),
         ] {
