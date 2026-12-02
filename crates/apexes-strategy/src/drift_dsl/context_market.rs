@@ -244,6 +244,12 @@ fn health_value(health: &crate::HealthObservation) -> DriftValue {
         ("source", string("oms_submission_gate")),
         ("phase", phase),
         (
+            "managed_gate_ready",
+            health
+                .managed_gate_ready()
+                .map_or(DriftValue::Null, DriftValue::Bool),
+        ),
+        (
             "kill_switch_engaged",
             DriftValue::Bool(health.kill_switch_engaged),
         ),
