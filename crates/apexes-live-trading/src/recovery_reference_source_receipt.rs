@@ -604,6 +604,22 @@ mod capacity_tests {
     use super::*;
 
     #[test]
+    fn bounded_json_preserves_canonical_bytes_at_exact_limit() {
+        let value = serde_json::json!({"symbols": ["BTCUSDT", "é", "quoted\"value"], "count": 3});
+        let expected = serde_json::to_vec(&value).unwrap();
+        assert_eq!(bounded_json(&value, expected.len()).unwrap(), expected);
+        assert!(matches!(
+            bounded_json(&value, expected.len() - 1),
+            Err(StrategyRecoveryError::InvalidReceipt)
+        ));
+        assert!(matches!(
+            bounded_json(&value, 0),
+            Err(StrategyRecoveryError::InvalidReceipt)
+        ));
+        assert_eq!(bounded_json(&value, usize::MAX).unwrap(), expected);
+    }
+
+    #[test]
     fn malformed_selected_digest_is_refused_before_file_access() {
         let directory =
             std::env::temp_dir().join(format!("apexes-depth-receipt-{}", Uuid::new_v4()));
