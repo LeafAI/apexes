@@ -601,6 +601,8 @@ mod tests {
             ("/partial", ResponseTemplate::new(200).set_body_json(json!({"partialSuccess":{"rejectedSpans":"1","errorMessage":"private collector diagnostic"}})), 1),
             ("/warning", ResponseTemplate::new(200).set_body_json(json!({"partialSuccess":{"errorMessage":"warning"}})), 0),
             ("/malformed", ResponseTemplate::new(200).set_body_string("not JSON"), 3),
+            ("/duplicate", ResponseTemplate::new(200).set_body_string(r#"{"partialSuccess":{"rejectedSpans":3,"rejectedSpans":0}}"#), 3),
+            ("/array", ResponseTemplate::new(200).set_body_string(r#"{"partialSuccess":[0,"warning"]}"#), 3),
             ("/oversized", ResponseTemplate::new(200).set_body_string(" ".repeat(MAX_RESPONSE_BYTES + 1)), 3),
             ("/no-content", ResponseTemplate::new(204), 3),
             ("/redirect", ResponseTemplate::new(302).insert_header("location", "/partial"), 3),
