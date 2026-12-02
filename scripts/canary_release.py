@@ -170,6 +170,20 @@ class Journal:
             db.execute("BEGIN")
             return self.replay(db)
 
+    @classmethod
+    def inspect_existing(cls, path, stable):
+        """Read one coherent policy snapshot without creating or updating a journal."""
+        uri = Path(path).absolute().as_uri() + "?mode=ro"
+        db = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            row = db.execute("SELECT state FROM genesis WHERE singleton=1").fetchone()
+            require(row == (canonical(initial(stable)),), "genesis mismatch")
+            return cls.replay(db)
+        finally:
+            db.close()
+
     def apply(self, operation, command, now):
         require(isinstance(operation, str) and IDENT.fullmatch(operation), "invalid operation ID")
         encoded = canonical(command)
