@@ -3,7 +3,7 @@ use super::{Interval, MAX_BYTES, MAX_ROWS, capture_interval};
 use apexes_core::binance_network::BinanceNetwork;
 use chrono::{DateTime, Utc};
 use futures::future::try_join_all;
-use std::{collections::BTreeSet, future::Future, time::Duration};
+use std::{cell::Cell, collections::BTreeSet, future::Future, time::Duration};
 
 /// Limit simultaneous connections and worst-case in-memory data.
 pub const MAX_SYMBOLS: usize = 8;
@@ -54,6 +54,7 @@ where
     {
         return Err("invalid common acquisition deadline".into());
     }
+    let capacity = Cell::new((0usize, 0usize));
     let tasks = symbols.iter().map(|symbol| async {
         let started_at = Utc::now();
         let wire = capture(symbol.clone()).await?;
@@ -64,6 +65,7 @@ where
         {
             return Err("invalid symbol capture result".to_string());
         }
+        capacity.set(extend_capacity(capacity.get(), &wire)?);
         Ok(SymbolCapture {
             symbol: symbol.clone(),
             started_at,
@@ -76,7 +78,6 @@ where
     let results = tokio::time::timeout(wait, try_join_all(tasks))
         .await
         .map_err(|_| "raw trade set timed out".to_string())??;
-    validate_returned_capacity(&results)?;
     Ok(results)
 }
 
@@ -97,35 +98,35 @@ fn valid_capture_clock(
 
 // The normalized recovery source supports at most 8192 interior trades;
 // both exact sequence brackets are additional for each selected symbol.
-fn validate_returned_capacity(results: &[SymbolCapture]) -> Result<(), String> {
-    let mut bytes = 0usize;
-    let mut interior = 0usize;
-    for result in results {
-        bytes = bytes
-            .checked_add(result.wire.len())
-            .ok_or("raw trade set byte overflow")?;
-        if bytes > MAX_BYTES {
-            return Err("aggregate raw trade bytes exceed limit".into());
-        }
-        let rows: Vec<serde::de::IgnoredAny> =
-            serde_json::from_slice(&result.wire).map_err(|_| "invalid captured trade array")?;
-        let count = rows
-            .len()
-            .checked_sub(2)
-            .ok_or("missing captured brackets")?;
-        interior = interior
-            .checked_add(count)
-            .ok_or("raw trade set row overflow")?;
-        if interior > MAX_ROWS - 2 {
-            return Err("aggregate interior raw trades exceed limit".into());
-        }
+fn extend_capacity(
+    (bytes, interior): (usize, usize),
+    wire: &[u8],
+) -> Result<(usize, usize), String> {
+    let bytes = bytes
+        .checked_add(wire.len())
+        .ok_or("raw trade set byte overflow")?;
+    if bytes > MAX_BYTES {
+        return Err("aggregate raw trade bytes exceed limit".into());
     }
-    Ok(())
+    let rows: Vec<serde::de::IgnoredAny> =
+        serde_json::from_slice(wire).map_err(|_| "invalid captured trade array")?;
+    let count = rows
+        .len()
+        .checked_sub(2)
+        .ok_or("missing captured brackets")?;
+    let interior = interior
+        .checked_add(count)
+        .ok_or("raw trade set row overflow")?;
+    if interior > MAX_ROWS - 2 {
+        return Err("aggregate interior raw trades exceed limit".into());
+    }
+    Ok((bytes, interior))
 }
 
 /// Start independent connections concurrently with a common future interval
 /// and deadline. Every symbol must qualify before any result is returned.
-/// Up to eight individual 8 MiB buffers, with an 8 MiB returned set limit.
+/// Up to eight individual 8 MiB buffers. Completed captures reserve aggregate
+/// capacity immediately; overflow cancels unfinished captures.
 pub async fn capture_set(
     network: BinanceNetwork,
     symbols: &[String],
@@ -142,6 +143,12 @@ pub async fn capture_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn validate_returned_capacity(results: &[SymbolCapture]) -> Result<(usize, usize), String> {
+        results.iter().try_fold((0, 0), |capacity, result| {
+            extend_capacity(capacity, &result.wire)
+        })
+    }
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
