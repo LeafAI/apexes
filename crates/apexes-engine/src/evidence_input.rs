@@ -35,3 +35,22 @@ fn read_opened_regular(input: File, limit: usize) -> io::Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn opened_evidence_is_bound_to_descriptor_not_replaced_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("evidence.json");
+        let old_path = dir.path().join("old.json");
+        std::fs::write(&path, b"old").unwrap();
+        let input = std::fs::File::open(&path).unwrap();
+        std::fs::rename(&path, &old_path).unwrap();
+        std::fs::write(&path, b"new").unwrap();
+        assert_eq!(read_opened_regular(input, 3).unwrap(), b"old");
+        let input = std::fs::File::open(&old_path).unwrap();
+        std::fs::write(&old_path, b"oversized").unwrap();
+        assert!(read_opened_regular(input, 3).is_err());
+    }
+}

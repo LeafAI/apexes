@@ -4,7 +4,6 @@ use apexes_backtest::{
     historical_rule_evidence::{HistoricalRuleEvidence, HistoricalRuleSelection},
 };
 use apexes_engine::launch_config::{EvidenceFileSelection, LaunchConfig, SessionMode};
-use std::io::Read;
 
 pub(crate) struct PreparedEvidence {
     pub manifest: DatasetManifest,
@@ -25,34 +24,8 @@ impl PreparedEvidence {
 }
 
 fn read_selected(file: &EvidenceFileSelection, limit: usize) -> Result<Vec<u8>, String> {
-    use rustix::fs::{Mode, OFlags};
-    // Validate the opened descriptor, not a prior pathname observation.
-    // NONBLOCK prevents an unexpected FIFO from hanging engine startup.
-    let fd = rustix::fs::open(
-        &file.path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|_| "cannot open selected evidence file")?;
-    read_opened_evidence(std::fs::File::from(fd), limit)
-}
-
-fn read_opened_evidence(input: std::fs::File, limit: usize) -> Result<Vec<u8>, String> {
-    let metadata = input
-        .metadata()
-        .map_err(|_| "cannot inspect opened evidence file")?;
-    if !metadata.is_file() || metadata.len() > limit as u64 {
-        return Err("selected evidence must be a bounded regular file".into());
-    }
-    let mut bytes = Vec::new();
-    input
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "cannot read selected evidence file")?;
-    if bytes.len() > limit {
-        return Err("selected evidence exceeds capacity".into());
-    }
-    Ok(bytes)
+    apexes_engine::evidence_input::read_bounded_regular(&file.path, limit)
+        .map_err(|_| "cannot read bounded selected evidence file".into())
 }
 
 pub(crate) fn prepare(config: &LaunchConfig) -> Result<Option<PreparedEvidence>, String> {
@@ -334,21 +307,6 @@ mod tests {
         config.historical_evidence = None;
         assert!(prepare(&config).unwrap().is_none());
     }
-    #[test]
-    fn opened_evidence_is_bound_to_descriptor_not_replaced_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("evidence.json");
-        let old_path = dir.path().join("old.json");
-        std::fs::write(&path, b"old").unwrap();
-        let input = std::fs::File::open(&path).unwrap();
-        std::fs::rename(&path, &old_path).unwrap();
-        std::fs::write(&path, b"new").unwrap();
-        assert_eq!(read_opened_evidence(input, 3).unwrap(), b"old");
-        let input = std::fs::File::open(&old_path).unwrap();
-        std::fs::write(&old_path, b"oversized").unwrap();
-        assert!(read_opened_evidence(input, 3).is_err());
-    }
-
     #[test]
     fn selected_evidence_rejects_fifo_without_a_writer_and_unix_socket() {
         let dir = tempfile::tempdir().unwrap();
