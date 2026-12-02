@@ -22,6 +22,7 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent 10.3 increment (issue #273): [database fencing and frozen recovery](ha-fencing.md) qualifies single-primary epoch ownership, checkpoint compare-and-append, concurrent races and isolated frozen backup/restore. External execution fencing, replication and deployment RPO/RTO remain open.
 Independent 10.4 increment (issue #274): [shadow canary policy](canary-release.md) adds immutable release identities, deterministic shadow cohorts, generation-bound health gates and transactional exact-prior rollback selection. Deployment routing, authenticated evidence and real rollback qualification remain open.
 
 Independent 10.1 increment (issue #272): [scoped tracing and OTLP export](distributed-tracing.md) adds opt-in bounded local trace export and awaited EMS/OMS/exchange correlation, with engine command and gateway lifecycle spans. Cross-process propagation, collector retention and full-chain qualification remain open.
