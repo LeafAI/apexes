@@ -39,11 +39,13 @@ docker compose -f docker-compose.yml -f docker-compose.monitoring.yml -f docker-
 image=prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
 docker run --rm --network none --entrypoint /bin/promtool \
     -v "$root/deploy/monitoring/prometheus/prometheus.yml:/etc/prometheus/apexes.yml:ro" \
+    -v "$root/deploy/monitoring/wall/rules.yml:/etc/prometheus/wall-rules.yml:ro" \
     -v "$root/deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro" \
     -v "$tmp/token:/run/secrets/engine_metrics_token:ro" \
     "$image" check config /etc/prometheus/apexes.yml
 docker run --rm --network none --entrypoint /bin/promtool \
     -v "$root/deploy/monitoring/prometheus/prometheus.yml:/etc/prometheus/apexes.yml:ro" \
+    -v "$root/deploy/monitoring/wall/rules.yml:/etc/prometheus/wall-rules.yml:ro" \
     -v "$root/deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro" \
     -v "$root/deploy/monitoring/prometheus/scrape.d/gateway.yml:/etc/prometheus/scrape.d/gateway.yml:ro" \
     -v "$tmp/token:/run/secrets/engine_metrics_token:ro" \

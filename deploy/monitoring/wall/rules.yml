@@ -1,0 +1,41 @@
+# Per-instance wall signals. Unknown is never represented as zero errors.
+groups:
+  - name: apexes-wall
+    interval: 15s
+    rules:
+      - record: apexes_wall:scrape_fresh
+        expr: (up{job=~"apexes-engine|apexes-gateway"} == 1) and (time() - timestamp(up{job=~"apexes-engine|apexes-gateway"}) <= 45)
+      - record: apexes_wall:engine_feed_state
+        expr: |
+          (1 + ((apexes_market_data_idle_seconds{job="apexes-engine"} <= bool 15)
+            and (time() - timestamp(apexes_market_data_idle_seconds{job="apexes-engine"}) <= 45))
+            and on(job,instance) apexes_wall:scrape_fresh)
+          or (0 * up{job="apexes-engine"})
+          or (0 * absent(up{job="apexes-engine"}))
+      - record: apexes_wall:gateway_feed_state
+        expr: |
+          (1 + ((apexes_gateway_idle_seconds{job="apexes-gateway"} <= bool 15)
+            * on(job,instance) (apexes_gateway_stream_active{job="apexes-gateway"} == bool 1))
+            and on(job,instance) (time() - timestamp(apexes_gateway_idle_seconds{job="apexes-gateway"}) <= 45)
+            and on(job,instance) (time() - timestamp(apexes_gateway_stream_active{job="apexes-gateway"}) <= 45)
+            and on(job,instance) apexes_wall:scrape_fresh)
+          or (0 * up{job="apexes-gateway"})
+          or (0 * absent(up{job="apexes-gateway"}))
+      - record: apexes_wall:order_attempts_per_second
+        expr: sum by(job,instance) (rate(apexes_orders_submitted_total{job="apexes-engine"}[5m])) and on(job,instance) apexes_wall:scrape_fresh
+      - record: apexes_wall:order_nonaccepted_percent
+        expr: |
+          (100 * (
+            sum by(job,instance) (rate(apexes_orders_submitted_total{job="apexes-engine",result=~"rejected|uncertain|risk_rejected|halted"}[5m]))
+            or (0 * apexes_wall:order_attempts_per_second)
+          ) / (apexes_wall:order_attempts_per_second > 0))
+          and on(job,instance) apexes_wall:scrape_fresh
+      - record: apexes_wall:order_submit_p99_seconds
+        expr: |
+          histogram_quantile(0.99, sum by(job,instance,le) (rate(apexes_order_submit_latency_seconds_bucket{job="apexes-engine"}[5m])))
+          and on(job,instance) (rate(apexes_order_submit_latency_seconds_count{job="apexes-engine"}[5m]) > 0)
+          and on(job,instance) apexes_wall:scrape_fresh
+      - record: apexes_wall:gateway_received_per_second
+        expr: rate(apexes_gateway_events_received_total{job="apexes-gateway"}[5m]) and on(job,instance) apexes_wall:scrape_fresh
+      - record: apexes_wall:gateway_depth_rejected_per_second
+        expr: rate(apexes_gateway_depth_rejected_total{job="apexes-gateway"}[5m]) and on(job,instance) apexes_wall:scrape_fresh

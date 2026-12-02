@@ -14,6 +14,7 @@ services:
     volumes:
       - ./deploy/monitoring/prometheus/prometheus.yml:/etc/prometheus/apexes.yml:ro
       - ./deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ./deploy/monitoring/wall/rules.yml:/etc/prometheus/wall-rules.yml:ro
       - apexes-prometheus-data:/prometheus
     secrets:
       - engine_metrics_token
