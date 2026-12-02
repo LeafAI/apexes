@@ -50,6 +50,40 @@ fn historical_rules_value(evidence: &crate::HistoricalRuleContext) -> DriftValue
     ])
 }
 
+fn observed_funding_value(observation: &crate::ObservedFundingContext) -> DriftValue {
+    let snapshot = observation.clone();
+    let estimate: drift_script::NativeFn = Arc::new(move |args| {
+        let snapshot = snapshot.clone();
+        Box::pin(async move {
+            let [DriftValue::Number(quantity)] = args.as_slice() else {
+                return DriftValue::Undefined;
+            };
+            Decimal::try_from(*quantity)
+                .ok()
+                .and_then(|q| snapshot.estimate_payment(q))
+                .map_or(DriftValue::Null, number)
+        })
+    });
+    object([
+        ("source", string("historical_final_settlement")),
+        ("source_id", string(&observation.source_id)),
+        ("symbol", string(&observation.symbol)),
+        (
+            "venue",
+            string(super::convert::venue_to_str(observation.venue)),
+        ),
+        ("quote_currency", string(&observation.quote_currency)),
+        ("boundary", string(&observation.boundary.to_rfc3339())),
+        (
+            "published_at",
+            string(&observation.published_at.to_rfc3339()),
+        ),
+        ("rate_bps", number(observation.rate_bps)),
+        ("settlement_price", number(observation.settlement_price)),
+        ("estimate_payment", DriftValue::NativeFunction(estimate)),
+    ])
+}
+
 fn market_value(market: InstrumentContext<'_>) -> DriftValue {
     let instrument = market.instrument();
     let asset_class = match instrument.asset_class {
@@ -86,6 +120,12 @@ fn market_value(market: InstrumentContext<'_>) -> DriftValue {
         (
             "rules",
             market.rules().map_or(DriftValue::Null, rules_value),
+        ),
+        (
+            "observed_funding",
+            market
+                .observed_funding()
+                .map_or(DriftValue::Null, observed_funding_value),
         ),
         (
             "historical_rules",
