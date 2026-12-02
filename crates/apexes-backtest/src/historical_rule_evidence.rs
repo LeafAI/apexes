@@ -26,6 +26,13 @@ pub struct HistoricalRuleSelection {
     pub expected_sha256: String,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleEvidenceEnvelope<T> {
+    version: u32,
+    evidence: T,
+}
+
 impl HistoricalRuleSelection {
     pub fn verify(
         &self,
@@ -113,6 +120,32 @@ impl HistoricalRuleSelection {
 }
 
 impl HistoricalRuleEvidence {
+    /// Canonical evidence-only bytes; selection digest travels separately.
+    pub const MAX_DURABLE_BYTES: usize = 256 * 1024;
+
+    pub fn encode_durable(
+        &self,
+        instruments: &[Instrument],
+        execution: &SimulatedExecution,
+    ) -> Result<Vec<u8>, String> {
+        self.verify_scope(instruments, execution)?;
+        crate::bounded_evidence_json::encode(
+            &RuleEvidenceEnvelope {
+                version: 1,
+                evidence: self,
+            },
+            Self::MAX_DURABLE_BYTES,
+        )
+        .map_err(|error| match error {
+            crate::bounded_evidence_json::EncodeError::Capacity => {
+                "historical rule evidence exceeds capacity".into()
+            }
+            crate::bounded_evidence_json::EncodeError::Encoding => {
+                "historical rule evidence encoding failed".into()
+            }
+        })
+    }
+
     /// The selected policy must match exactly, not just the rule keys.
     pub fn verify_scope(
         &self,
