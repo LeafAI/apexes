@@ -82,7 +82,19 @@ async fn exercise_consumer_fee_journal(case: FeeCase) {
     let base_fee = case == FeeCase::Base;
     let third_fee = case == FeeCase::Third;
     let fixture = Fixture::new().await;
-    let predecessor = fixture.seed().await;
+    let predecessor = {
+        let mut store = fixture.store().await;
+        let cursor = StateCursor {
+            observed_at: Utc::now() - chrono::TimeDelta::seconds(5),
+            ..cursor()
+        };
+        let envelope = capture(&Probe::new(42), identity(), cursor).unwrap();
+        let receipt = store
+            .publish_strategy_checkpoint(None, &identity(), cursor, &envelope)
+            .await
+            .unwrap();
+        RecoverySelection::new(OWNER_SHA256.into(), receipt, HashMap::new()).unwrap()
+    };
     let gateway = Arc::new(MockExecutionGateway::new());
     let (market_tx, market_rx) = futures::channel::mpsc::unbounded();
     let registry = registry_with(
@@ -910,6 +922,89 @@ async fn qualify_wire_journal(
     .unwrap();
     assert_eq!(result.rates, marks.rates);
     assert_eq!(result.symbols, marks.symbols);
+    use apexes_core::binance_network::BinanceNetwork;
+    use live::recovery_fee_reference::trade_source::collector::{
+        CollectorCompletion, CollectorSelection,
+    };
+    let network = BinanceNetwork::Testnet;
+    let start = source.predecessor.cursor.observed_at;
+    let end = source.boundary.checkpoint.cursor.observed_at;
+    let mut outputs = Vec::new();
+    for instrument in instruments {
+        let mut scoped: Vec<_> = rows
+            .iter()
+            .filter(|r| r["s"].as_str() == Some(instrument.symbol.as_str()))
+            .cloned()
+            .collect();
+        scoped.sort_by_key(|r| r["t"].as_u64().unwrap());
+        let wire = serde_json::to_vec(&scoped).unwrap();
+        let receipt = CollectorCompletion {
+            version: 1,
+            network,
+            symbol: instrument.symbol.clone(),
+            start,
+            end,
+            started_at: start - chrono::TimeDelta::seconds(1),
+            finished_at: selected.inspected_at,
+            wire_sha256: format!("{:x}", Sha256::digest(&wire)),
+            wire_bytes: wire.len(),
+            upstream_completeness_verified: false,
+        };
+        let receipt_bytes = serde_json::to_vec(&receipt).unwrap();
+        let receipt_digest = format!("{:x}", Sha256::digest(&receipt_bytes));
+        outputs.push(
+            CollectorSelection {
+                receipt_sha256: &receipt_digest,
+                network,
+                symbol: &instrument.symbol,
+                start,
+                end,
+                inspected_at: selected.inspected_at,
+            }
+            .verify(&receipt_bytes, wire)
+            .unwrap(),
+        );
+    }
+    let refs: Vec<_> = outputs.iter().collect();
+    let qualified = Box::pin(coherent.inspect_collector_qualified_fee_journal(
+        store,
+        url,
+        instruments,
+        selected,
+        pair,
+        network,
+        &refs,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(qualified.rates, marks.rates);
+    assert_eq!(qualified.symbols, marks.symbols);
+    assert!(
+        Box::pin(coherent.inspect_collector_qualified_fee_journal(
+            store,
+            url,
+            instruments,
+            selected,
+            pair,
+            BinanceNetwork::Mainnet,
+            &refs
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        Box::pin(coherent.inspect_collector_qualified_fee_journal(
+            store,
+            url,
+            instruments,
+            selected,
+            pair,
+            network,
+            &refs[..refs.len() - 1]
+        ))
+        .await
+        .is_err()
+    );
     let mut changed = rows.clone();
     changed[0]["q"] = json!("999");
     let mut missing = rows.clone();
