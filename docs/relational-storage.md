@@ -64,9 +64,26 @@ corrupted payload and invalid migration refusal. The isolated recovery
 drill now applies the actual catalog migration files and restores the
 migration, identity and revision rows alongside synthetic OMS orders and
 fills. It checks exact rows and duplicate identity/orphan config SQLSTATE
-refusals. No real database or exchange is accessed by the drill.
+refusals. The #421 extension extracts EMS table DDL and the actual
+dispatch/scoped-intent migration statements, plus the account capital
+state and journal DDL. A single synthetic dump now preserves ten rows
+across nine tables, including an EMS parent with a pending dispatch, a
+prior child dispatch linked to the OMS order/fill, and a two-entry
+capital journal. The restored snapshot is compared exactly, including
+the high-precision scoped intent ordinal, decimal quantities and opaque
+journal text. Eight additional constraint refusals verify duplicate
+scoped intents, dispatch IDs, capital operations and journal sequences,
+invalid journal sequence/head values, and orphan parent/account
+references. Both source and target are checked for the fixture's
+EMS/OMS relationships and contiguous capital journal head.
+
+These checks use synthetic SQL fixtures, not Rust application replay.
+The journal payloads are deliberately opaque; codec compatibility,
+resuming an EMS algorithm, reconciling exchange state, crash consistency
+and full production recovery are not demonstrated. No production
+database or exchange is accessed by the drill.
 
 Remaining: supervisor/engine integration with independently approved
-configuration receipt, actual account reconciliation, full OMS/EMS and
+configuration receipt, actual account reconciliation, full application-level OMS/EMS and
 journal recovery, production migration upgrade policy, backup retention
 and role enforcement. Feature row 8.2 is not marked done.

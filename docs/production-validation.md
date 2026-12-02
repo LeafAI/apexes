@@ -62,9 +62,12 @@ Retain the checker output with the independently reviewed evidence.
 The standard CI runs an unprivileged local-only drill using actual OMS
 order/fill DDL extracted from the checked-out Rust source. Two independent
 temporary PostgreSQL clusters communicate only via private Unix sockets.
-The source is seeded with a synthetic order, fill and account catalog migration/identity/revision, dumped and stopped;
-the target restores transactionally, checks exact row values and confirms
-duplicate-trade, orphan-fill, duplicate-account and orphan-config SQLSTATE refusals. Temporary clusters and
+The source is seeded with synthetic OMS order/fill, account catalog,
+EMS parent/child dispatch and account capital state/journal rows, dumped
+and stopped. The target restores transactionally and checks exact values
+across nine tables, twelve SQL constraint refusals and two synthetic
+relationship checks. See [relational storage](relational-storage.md)
+for scope and limitations. Temporary clusters and
 dump are removed after the run. Only the sanitized result with backup and
 DDL hashes is uploaded by CI. The PostgreSQL version is recorded.
 
