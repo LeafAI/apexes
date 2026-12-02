@@ -126,6 +126,22 @@ pub async fn run_backtest(
             reason: format!("historical dataset verification failed: {reason}"),
         })?;
 
+    let historical_rule_selection = registry
+        .try_one::<crate::historical_rule_evidence::HistoricalRuleSelection>()
+        .map_err(|error| ApexesError::InvalidBacktestConfig {
+            reason: format!("historical rule selection lookup: {error}"),
+        })?;
+    if let Some(selection) = &historical_rule_selection {
+        if historical_dataset.is_none() {
+            return Err(ApexesError::InvalidBacktestConfig {
+                reason: "historical rule selection requires verified dataset".into(),
+            });
+        }
+        selection
+            .verify(&config.instruments, &execution, &events)
+            .map_err(|reason| ApexesError::InvalidBacktestConfig { reason })?;
+    }
+
     if let Some(policy) = &observed_funding {
         policy.prepare(
             &config,
@@ -426,6 +442,7 @@ pub async fn run_backtest(
     report.replay_identity = replay_identity;
     report.simulated_fees = Some(simulated_fees);
     report.simulated_execution = Some(execution);
+    report.historical_rule_selection = historical_rule_selection;
     report.simulated_depth = depth;
     if let Some(report) = &mut report.event_latency {
         report.child_orders = child_order_sink.finish_child_latency();

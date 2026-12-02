@@ -1914,3 +1914,100 @@ fn modeled_ioc_rule_context_matches_executor_policy_without_order_submission() {
         assert!(report.trades.is_empty());
     }
 }
+
+#[test]
+fn selected_historical_rule_evidence_is_verified_before_callbacks_and_retained() {
+    use apexes_backtest::historical_rule_evidence::{
+        HistoricalRuleEvidence, HistoricalRuleSelection,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Probe(Arc<AtomicUsize>);
+    impl Strategy for Probe {
+        fn on_market_event(&mut self, _: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let events = vec![trade(0, dec!(100), "historical-rule-probe")];
+    let execution = SimulatedExecution::BoundedSpotIoc {
+        rules: BTreeMap::from([(
+            SYMBOL.into(),
+            SymbolRules {
+                quantity_step: dec!(0.001),
+                min_quantity: dec!(0.001),
+                max_quantity: dec!(100),
+                price_tick: dec!(0.01),
+                min_notional: dec!(5),
+            },
+        )]),
+        max_reference_age_ms: 1000,
+    };
+    let evidence = HistoricalRuleEvidence {
+        source_id: "synthetic rule export".into(),
+        published_at: at(-1000),
+        effective_from: at(0),
+        effective_until_exclusive: at(1000),
+        execution: execution.clone(),
+    };
+    let scope = configuration(AssetClass::Spot, None).instruments;
+    let selection = HistoricalRuleSelection {
+        expected_sha256: evidence.selected_sha256(&scope, &execution).unwrap(),
+        evidence,
+    };
+    for case in 0..5 {
+        let registry = if case == 2 {
+            Registry::new()
+        } else {
+            registry(&events, "historical-rule-selection")
+        };
+        registry.register::<_, ()>((), execution.clone()).unwrap();
+        let mut selected = selection.clone();
+        if case == 1 {
+            selected.evidence.source_id = "alternate export".into();
+        }
+        if case == 3 {
+            selected.evidence.effective_from = at(1);
+            selected.expected_sha256 = selected
+                .evidence
+                .selected_sha256(&scope, &execution)
+                .unwrap();
+        }
+        if case != 4 {
+            registry.register::<_, ()>((), selected).unwrap();
+        }
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let result = futures::executor::block_on(run_backtest(
+            configuration(AssetClass::Spot, None),
+            &registry,
+            InMemoryMarketDataSource::new(events.clone()),
+            Probe(callbacks.clone()),
+        ));
+        if case == 0 || case == 4 {
+            let report = result.unwrap();
+            assert_eq!(callbacks.load(Ordering::SeqCst), 1);
+            assert!(report.trades.is_empty());
+            let json = serde_json::to_value(&report).unwrap();
+            let decoded: BacktestReport = serde_json::from_value(json.clone()).unwrap();
+            if case == 0 {
+                assert_eq!(report.historical_rule_selection.as_ref(), Some(&selection));
+                assert_eq!(decoded.historical_rule_selection.as_ref(), Some(&selection));
+                assert_eq!(
+                    json["historical_rule_selection"]["expected_sha256"],
+                    selection.expected_sha256
+                );
+            } else {
+                assert!(report.historical_rule_selection.is_none());
+                assert!(decoded.historical_rule_selection.is_none());
+                assert!(json.get("historical_rule_selection").is_none());
+            }
+        } else {
+            assert!(matches!(
+                result,
+                Err(apexes_core::ApexesError::InvalidBacktestConfig { .. })
+            ));
+            assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        }
+    }
+}

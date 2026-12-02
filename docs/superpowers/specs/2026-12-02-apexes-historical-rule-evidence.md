@@ -1,0 +1,9 @@
+# F04.03 — Selected historical rule evidence
+
+An opt-in `HistoricalRuleSelection` registry entry supplies caller-declared `HistoricalRuleEvidence` and an independently selected lowercase SHA-256 commitment. The commitment is SHA-256 over the domain prefix `apexes-historical-rule-evidence-v1` followed by a NUL byte and serde JSON encoding of the evidence. Rule entries are ordered by symbol in the policy's BTreeMap. Preserve the original Decimal representation when reproducing the commitment.
+
+The evidence must match the configured bounded Binance Spot IOC policy exactly. The selected scope must contain 1–128 distinct configured symbols with bounded nonempty identifiers. The declared publication time must be no later than the effective start, and the effective interval is half-open. Every loaded observation must belong to the selected scope and interval; bars use their close time. This qualifies the loaded observation timeline only, not delayed order arrivals, exchange rule changes between observations, or missing upstream data.
+
+The backtest runner requires a verified dataset manifest before accepting a selection. Invalid selections fail configuration before strategy callbacks. The report retains the selected evidence and expected digest, including in its canonical report commitment; legacy reports omit the optional field. This evidence does not modify execution rules, admission, strategy source labels, or live state.
+
+Verification covers interval endpoints, altered policy and source, malformed selected digests, serialization roundtrip, bar close-time semantics, missing dataset and pre-callback refusal. The source and publication time are caller-declared, not independently authenticated. This is one fixed simulated policy across the selected observation interval, not a historical rule-change engine or a claim of exchange authenticity.

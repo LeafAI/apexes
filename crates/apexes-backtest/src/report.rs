@@ -28,6 +28,9 @@ pub struct BacktestReport {
     pub simulated_fees: Option<crate::SimulatedFeeReport>,
     #[serde(default)]
     pub simulated_execution: Option<crate::SimulatedExecution>,
+    /// Optional caller-selected rule evidence, checked against loaded observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub historical_rule_selection: Option<crate::historical_rule_evidence::HistoricalRuleSelection>,
     #[serde(default)]
     pub simulated_depth: Option<crate::SimulatedDepthPolicy>,
     #[serde(default)]

@@ -1,0 +1,338 @@
+//! Caller-supplied rule evidence for a fixed simulated IOC policy.
+//! No assertion of exchange authenticity or upstream completeness.
+use crate::SimulatedExecution;
+use apexes_core::{Instrument, MarketEvent};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalRuleEvidence {
+    pub source_id: String,
+    /// Caller-declared publication time; not independently attested.
+    pub published_at: DateTime<Utc>,
+    pub effective_from: DateTime<Utc>,
+    pub effective_until_exclusive: DateTime<Utc>,
+    pub execution: SimulatedExecution,
+}
+
+/// Independently selected evidence and its expected domain-separated digest.
+/// A match proves consistency with supplied inputs, not external provenance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalRuleSelection {
+    pub evidence: HistoricalRuleEvidence,
+    pub expected_sha256: String,
+}
+
+impl HistoricalRuleSelection {
+    pub fn verify(
+        &self,
+        instruments: &[Instrument],
+        execution: &SimulatedExecution,
+        events: &[MarketEvent],
+    ) -> Result<(), String> {
+        self.evidence
+            .verify_selected(&self.expected_sha256, instruments, execution, events)
+    }
+}
+
+impl HistoricalRuleEvidence {
+    /// The selected policy must match exactly, not just the rule keys.
+    pub fn verify_scope(
+        &self,
+        instruments: &[Instrument],
+        execution: &SimulatedExecution,
+    ) -> Result<(), String> {
+        if self.source_id.is_empty()
+            || self.source_id.len() > 256
+            || self.source_id.trim() != self.source_id
+            || self.source_id.chars().any(char::is_control)
+        {
+            return Err("invalid historical rule source identifier".into());
+        }
+        if self.published_at > self.effective_from
+            || self.effective_from >= self.effective_until_exclusive
+        {
+            return Err("invalid historical rule publication or effective interval".into());
+        }
+        if instruments.is_empty()
+            || instruments.len() > 128
+            || !self.execution.bounded()
+            || &self.execution != execution
+        {
+            return Err("invalid or mismatched historical rule policy".into());
+        }
+        let mut symbols = std::collections::BTreeSet::new();
+        if instruments.iter().any(|i| {
+            i.symbol.is_empty()
+                || i.symbol.len() > 128
+                || i.symbol.chars().any(char::is_control)
+                || !symbols.insert(&i.symbol)
+        }) {
+            return Err("invalid or ambiguous historical rule instrument scope".into());
+        }
+        self.execution.validate(instruments)
+    }
+
+    /// Checks the supplied observation timeline, not the absence of upstream gaps.
+    pub fn verify_events(
+        &self,
+        instruments: &[Instrument],
+        execution: &SimulatedExecution,
+        events: &[MarketEvent],
+    ) -> Result<(), String> {
+        self.verify_scope(instruments, execution)?;
+        if events.is_empty() {
+            return Err("historical rule evidence requires nonempty event history".into());
+        }
+        for event in events {
+            let observed = crate::market_data_source::observation_timestamp(event);
+            if observed < self.effective_from
+                || observed >= self.effective_until_exclusive
+                || !instruments
+                    .iter()
+                    .any(|i| i.symbol == event.symbol() && i.venue == event.venue())
+            {
+                return Err("event outside historical rule scope or effective interval".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Stable commitment to this supplied evidence, not source authentication.
+    pub fn selected_sha256(
+        &self,
+        instruments: &[Instrument],
+        execution: &SimulatedExecution,
+    ) -> Result<String, String> {
+        self.verify_scope(instruments, execution)?;
+        let mut digest = Sha256::new();
+        digest.update(b"apexes-historical-rule-evidence-v1\0");
+        digest.update(serde_json::to_vec(self).map_err(|e| e.to_string())?);
+        Ok(format!("{:x}", digest.finalize()))
+    }
+    /// Verify an independently selected commitment before qualifying event coverage.
+    pub fn verify_selected(
+        &self,
+        expected_sha256: &str,
+        instruments: &[Instrument],
+        execution: &SimulatedExecution,
+        events: &[MarketEvent],
+    ) -> Result<(), String> {
+        if expected_sha256.len() != 64
+            || !expected_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("invalid selected historical rule digest".into());
+        }
+        if self.selected_sha256(instruments, execution)? != expected_sha256 {
+            return Err("selected historical rule digest mismatch".into());
+        }
+        self.verify_events(instruments, execution, events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apexes_core::{AssetClass, MarketType, SymbolRules, TradeEvent, Venue};
+    use chrono::{TimeDelta, TimeZone};
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+    use std::collections::BTreeMap;
+
+    fn fixture() -> (Instrument, HistoricalRuleEvidence) {
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let evidence = HistoricalRuleEvidence {
+            source_id: "caller-supplied-fixture".into(),
+            published_at: start - TimeDelta::seconds(1),
+            effective_from: start,
+            effective_until_exclusive: start + TimeDelta::seconds(10),
+            execution: SimulatedExecution::BoundedSpotIoc {
+                rules: BTreeMap::from([(
+                    instrument.symbol.clone(),
+                    SymbolRules {
+                        quantity_step: dec!(0.001),
+                        min_quantity: dec!(0.001),
+                        max_quantity: dec!(100),
+                        price_tick: dec!(0.01),
+                        min_notional: dec!(5),
+                    },
+                )]),
+                max_reference_age_ms: 1000,
+            },
+        };
+        (instrument, evidence)
+    }
+
+    fn event(timestamp: DateTime<Utc>) -> MarketEvent {
+        MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            price: dec!(100),
+            quantity: Decimal::ONE,
+            side: None,
+            trade_id: None,
+            timestamp,
+        })
+    }
+
+    #[test]
+    fn exact_effective_interval_and_policy_selection() {
+        let (instrument, evidence) = fixture();
+        let scope = [instrument.clone()];
+        let start = evidence.effective_from;
+        let end = evidence.effective_until_exclusive;
+        assert!(
+            evidence
+                .verify_events(
+                    &scope,
+                    &evidence.execution,
+                    &[event(start), event(end - TimeDelta::nanoseconds(1))]
+                )
+                .is_ok()
+        );
+        for invalid in [start - TimeDelta::nanoseconds(1), end] {
+            assert!(
+                evidence
+                    .verify_events(&scope, &evidence.execution, &[event(invalid)])
+                    .is_err()
+            );
+        }
+        assert!(
+            evidence
+                .verify_events(&scope, &evidence.execution, &[])
+                .is_err()
+        );
+        assert!(
+            evidence
+                .verify_scope(&scope, &SimulatedExecution::UnrestrictedMarket)
+                .is_err()
+        );
+        assert!(
+            evidence
+                .verify_scope(&[instrument.clone(), instrument], &evidence.execution)
+                .is_err()
+        );
+        let mut different = evidence.execution.clone();
+        let SimulatedExecution::BoundedSpotIoc { rules, .. } = &mut different else {
+            unreachable!()
+        };
+        rules.get_mut("BTCUSDT").unwrap().min_notional = dec!(6);
+        assert!(evidence.verify_scope(&scope, &different).is_err());
+        let mut changed = evidence.clone();
+        changed.published_at = start + TimeDelta::nanoseconds(1);
+        assert!(changed.verify_scope(&scope, &evidence.execution).is_err());
+        let mut wrong = event(start);
+        if let MarketEvent::Trade(t) = &mut wrong {
+            t.venue = Venue::Okx;
+        }
+        assert!(
+            evidence
+                .verify_events(&scope, &evidence.execution, &[wrong])
+                .is_err()
+        );
+    }
+    #[test]
+    fn independently_selected_digest_refuses_changed_evidence() {
+        let (instrument, evidence) = fixture();
+        let scope = [instrument];
+        let events = [event(evidence.effective_from)];
+        let selected = evidence
+            .selected_sha256(&scope, &evidence.execution)
+            .unwrap();
+        assert_eq!(selected.len(), 64);
+        assert!(
+            evidence
+                .verify_selected(&selected, &scope, &evidence.execution, &events)
+                .is_ok()
+        );
+        let mut changed = evidence.clone();
+        changed.source_id = "another-source".into();
+        let alternate = changed
+            .selected_sha256(&scope, &evidence.execution)
+            .unwrap();
+        assert_ne!(selected, alternate);
+        assert!(
+            changed
+                .verify_selected(&alternate, &scope, &evidence.execution, &events)
+                .is_ok()
+        );
+        assert!(
+            changed
+                .verify_selected(&selected, &scope, &evidence.execution, &events)
+                .is_err()
+        );
+        for invalid in [
+            String::new(),
+            selected.to_uppercase(),
+            "g".repeat(64),
+            "a".repeat(63),
+        ] {
+            assert!(
+                evidence
+                    .verify_selected(&invalid, &scope, &evidence.execution, &events)
+                    .is_err()
+            );
+        }
+    }
+    #[test]
+    fn rule_interval_uses_bar_close_and_roundtrip_preserves_commitment() {
+        use apexes_core::{Bar, BarInterval};
+        let (instrument, evidence) = fixture();
+        let scope = [instrument];
+        let start = evidence.effective_from;
+        let end = evidence.effective_until_exclusive;
+        let bar = |close_time| {
+            MarketEvent::Bar(Bar {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                open: dec!(100),
+                high: dec!(100),
+                low: dec!(100),
+                close: dec!(100),
+                volume: Decimal::ONE,
+                interval: BarInterval::OneSecond,
+                open_time: close_time - TimeDelta::seconds(1),
+                close_time,
+            })
+        };
+        let digest = evidence
+            .selected_sha256(&scope, &evidence.execution)
+            .unwrap();
+        let decoded: HistoricalRuleEvidence =
+            serde_json::from_slice(&serde_json::to_vec(&evidence).unwrap()).unwrap();
+        assert_eq!(decoded, evidence);
+        assert_eq!(
+            decoded
+                .selected_sha256(&scope, &evidence.execution)
+                .unwrap(),
+            digest
+        );
+        assert!(
+            decoded
+                .verify_selected(&digest, &scope, &evidence.execution, &[bar(start)])
+                .is_ok()
+        );
+        assert!(
+            decoded
+                .verify_selected(&digest, &scope, &evidence.execution, &[bar(end)])
+                .is_err()
+        );
+    }
+}
