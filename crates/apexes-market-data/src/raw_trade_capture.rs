@@ -324,4 +324,47 @@ mod tests {
         assert!(result.is_err());
         server.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn loopback_timeout_and_unexpected_binary_refuse() {
+        use futures::SinkExt;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+        for binary in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let start = Utc::now() + chrono::TimeDelta::seconds(2);
+            let end = start + chrono::TimeDelta::milliseconds(20);
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(tcp).await.unwrap();
+                ws.send(Message::Text(
+                    frame(1, Utc::now().timestamp_millis()).into(),
+                ))
+                .await
+                .unwrap();
+                if binary {
+                    ws.send(Message::Binary(vec![1, 2].into())).await.unwrap();
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            });
+            let result = capture_connection(
+                Interval::new("BTCUSDT", start, end).unwrap(),
+                &url,
+                Duration::from_millis(500),
+            )
+            .await;
+            assert_eq!(
+                result.unwrap_err(),
+                if binary {
+                    "raw trade connection interrupted"
+                } else {
+                    "raw trade interval timed out"
+                }
+            );
+            server.abort();
+            let _ = server.await;
+        }
+    }
 }
