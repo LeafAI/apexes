@@ -299,12 +299,16 @@ def verify_bundle(directory, expected_source, expected_policy):
                          read_bytes("policy.json", dir_fd=fd, private=True),
                          expected_source, expected_policy)
         require(set(os.listdir(fd)) == set(payloads), "bundle inventory mismatch")
+        # Refuse a directory replaced at the original path, even if its
+        # opened predecessor still contains the expected bytes.
         for name, data in payloads.items():
             require(read_bytes(name, len(data), dir_fd=fd, private=True) == data,
                     "bundle contents mismatch")
         require(set(os.listdir(fd)) == set(payloads) and
                 file_identity(os.fstat(fd)) == file_identity(before),
                 "bundle directory changed during verification")
+        require(file_identity(os.stat(directory, follow_symlinks=False)) == file_identity(before),
+                "bundle path changed during verification")
         return payloads
     finally:
         os.close(fd)

@@ -222,6 +222,24 @@ class ReportExportTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     export.verify_bundle(bundle, source_hash, policy_hash)
 
+    def test_directory_replacement_is_refused(self):
+        source, policy, source_hash, policy_hash = self.inputs()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            payloads = export.build(source, policy, source_hash, policy_hash)
+            export.export_bundle(bundle, payloads)
+            original = export.read_bytes
+            def replaced(path, *args, **kwargs):
+                result = original(path, *args, **kwargs)
+                if path == "manifest.json":
+                    bundle.rename(root / "old")
+                    export.export_bundle(bundle, payloads)
+                return result
+            with patch.object(export, "read_bytes", side_effect=replaced):
+                with self.assertRaises(ValueError):
+                    export.verify_bundle(bundle, source_hash, policy_hash)
+
     def test_cli_receipt_and_sanitized_failure(self):
         source, policy, source_hash, policy_hash = self.inputs()
         with tempfile.TemporaryDirectory() as tmp:
