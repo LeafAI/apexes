@@ -1,0 +1,178 @@
+"""Synthetic fixtures only: no customer balances or regulatory claims."""
+import copy
+import json
+from pathlib import Path
+import tempfile
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+import report_export as export
+
+
+class ReportExportTests(unittest.TestCase):
+    def setUp(self):
+        self.report = {
+            "schema_version": 1, "account": "fixture-account", "sequence": 5,
+            "journal_sha256": "a" * 64,
+            "opening": {"USD": "100.000", "BTC": "0"},
+            "closing": {"USD": "89.95", "BTC": "0.00000001"},
+            "gross_spent": {"USD": "10"}, "gross_received": {"BTC": "0.00000001"},
+            "fees": {"USD": "0.05"}, "unique_fills": 1, "repeated_fills": 0,
+            "applied": 3, "refused": 1, "frozen_operations": 1,
+            "last_applied_reconciliation": 3, "working_orders": 0,
+            "frozen": True, "exposure": None,
+            "exceptions": [
+                {"sequence": 2, "operation": "00000000-0000-0000-0000-000000000001",
+                 "command": "reserve", "outcome": "refused", "newly_frozen": False},
+                {"sequence": 5, "operation": "00000000-0000-0000-0000-000000000002",
+                 "command": "fill", "outcome": "frozen", "newly_frozen": True},
+            ],
+        }
+        self.policy = {
+            "schema_version": 1, "policy_id": "fixture-policy", "jurisdiction": "fixture-region",
+            "review_reference": "fixture-review", "reviewer": "reviewer-1", "prepared_by": "operator-1",
+            "account": self.report["account"], "purpose": "internal_review",
+            "scope": "genesis_to_head", "source_sha256": "",
+            "journal_sha256": self.report["journal_sha256"], "sequence": 5,
+        }
+
+    def inputs(self):
+        source = export.canonical(self.report)
+        self.policy["source_sha256"] = export.digest(source)
+        policy = export.canonical(self.policy)
+        return source, policy, export.digest(source), export.digest(policy)
+
+    def build(self):
+        return export.build(*self.inputs())
+
+    def test_deterministic_export_and_native_values(self):
+        first = self.build()
+        self.assertEqual(first, self.build())
+        self.assertEqual(first["balances.csv"].decode(),
+                         "asset,opening,closing,gross_spent,gross_received,fees\n"
+                         "BTC,0,0.00000001,0,0.00000001,0\n"
+                         "USD,100.000,89.95,10,0,0.05\n")
+        summary = json.loads(first["summary.json"])
+        self.assertTrue(summary["frozen"])
+        self.assertFalse(summary["regulatory_approval"])
+        self.assertFalse(summary["submission_authorized"])
+        self.assertIn(b"frozen,true\n", first["exceptions.csv"])
+
+    def test_strict_report_validation(self):
+        original = copy.deepcopy(self.report)
+        for field, value in (
+            ("sequence", True), ("sequence", 10001), ("applied", 2),
+            ("repeated_fills", 4), ("frozen", "false"),
+            ("closing", {"USD": "89.96", "BTC": "0.00000001"}),
+            ("fees", {"USD": "1e-2"}), ("fees", {"USD": 0.05}),
+            ("opening", {"=HYPERLINK": "1"}), ("last_applied_reconciliation", 0),
+            ("schema_version", 2),
+        ):
+            with self.subTest(field=field, value=value):
+                self.report = copy.deepcopy(original)
+                self.report[field] = value
+                with self.assertRaises(ValueError):
+                    self.build()
+
+    def test_strict_exception_validation(self):
+        original = copy.deepcopy(self.report)
+        for field, value in (
+            ("sequence", 2), ("sequence", 3), ("operation", original["exceptions"][0]["operation"]),
+            ("outcome", "applied"), ("command", "unknown"),
+            ("newly_frozen", "true"),
+        ):
+            with self.subTest(field=field):
+                self.report = copy.deepcopy(original)
+                self.report["exceptions"][1][field] = value
+                with self.assertRaises(ValueError):
+                    self.build()
+
+    def test_policy_independence_and_exact_source(self):
+        original = copy.deepcopy(self.policy)
+        for field, value in (
+            ("reviewer", self.policy["prepared_by"]), ("account", "other-account"),
+            ("scope", "daily"), ("purpose", "regulatory_submission"),
+            ("journal_sha256", "b" * 64), ("sequence", 4), ("jurisdiction", "=formula"),
+        ):
+            with self.subTest(field=field):
+                self.policy = copy.deepcopy(original)
+                self.policy[field] = value
+                with self.assertRaises(ValueError):
+                    self.build()
+        self.policy = original
+        source, policy, source_hash, policy_hash = self.inputs()
+        with self.assertRaises(ValueError):
+            export.build(source + b" ", policy, source_hash, policy_hash)
+        with self.assertRaises(ValueError):
+            export.build(source, policy + b" ", source_hash, policy_hash)
+
+    def test_duplicate_and_nonfinite_json(self):
+        for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', b'{"a":1.5}'):
+            with self.assertRaises(ValueError):
+                export.parse_json(raw)
+
+    def test_private_bundle_exact_verification_and_refusal(self):
+        source, policy, source_hash, policy_hash = self.inputs()
+        payloads = export.build(source, policy, source_hash, policy_hash)
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "bundle"
+            export.export_bundle(directory, payloads)
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            for file in directory.iterdir():
+                self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(export.verify_bundle(directory, source_hash, policy_hash), payloads)
+            with self.assertRaises(FileExistsError):
+                export.export_bundle(directory, payloads)
+            (directory / "extra").touch()
+            with self.assertRaises(ValueError):
+                export.verify_bundle(directory, source_hash, policy_hash)
+            (directory / "extra").unlink()
+            target = directory / "balances.csv"
+            target.write_bytes(b"tampered")
+            with self.assertRaises(ValueError):
+                export.verify_bundle(directory, source_hash, policy_hash)
+            target.unlink()
+            original = Path(tmp) / "balances.csv"
+            original.write_bytes(payloads["balances.csv"])
+            target.symlink_to(original)
+            with self.assertRaises(ValueError):
+                export.verify_bundle(directory, source_hash, policy_hash)
+
+    def test_cli_receipt_and_sanitized_failure(self):
+        source, policy, source_hash, policy_hash = self.inputs()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source_path, policy_path = root / "source.json", root / "policy.json"
+            source_path.write_bytes(source)
+            policy_path.write_bytes(policy)
+            shared = ["--directory", str(root / "bundle"),
+                      "--source-sha256", source_hash, "--policy-sha256", policy_hash]
+            command = [sys.executable, str(Path(export.__file__).resolve())]
+            result = subprocess.run(command + ["export", *shared, "--source", str(source_path),
+                                               "--policy", str(policy_path)],
+                                    capture_output=True, timeout=5, check=True)
+            receipt = json.loads(result.stdout)
+            self.assertFalse(receipt["submission_authorized"])
+            result = subprocess.run(command + ["verify", *shared],
+                                    capture_output=True, timeout=5, check=True)
+            self.assertEqual(json.loads(result.stdout), receipt)
+            (root / "bundle" / "summary.json").write_text("private-fixture-invalid")
+            result = subprocess.run(command + ["verify", *shared], capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn(b"private-fixture", result.stderr)
+            self.assertNotIn(str(root).encode(), result.stderr)
+            self.assertEqual(result.stdout, b"")
+
+    def test_interrupted_write_removes_own_incomplete_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "bundle"
+            with patch.object(export.os, "fsync", side_effect=OSError("fixture")):
+                with self.assertRaises(OSError):
+                    export.export_bundle(directory, self.build())
+            self.assertFalse(directory.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

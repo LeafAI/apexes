@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Offline internal post-trade export, never a regulatory filing or approval."""
+import argparse
+import csv
+from decimal import Decimal, localcontext
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import uuid
+
+MAX_BYTES = 16 * 1024 * 1024
+MAX_OPS = 10_000
+MAX_ASSETS = 1024
+AMOUNTS = ("opening", "closing", "gross_spent", "gross_received", "fees")
+COUNTS = ("unique_fills", "repeated_fills", "applied", "refused",
+          "frozen_operations", "working_orders")
+REPORT_FIELDS = set(AMOUNTS + COUNTS) | {
+    "schema_version", "account", "sequence", "journal_sha256",
+    "last_applied_reconciliation", "frozen", "exposure", "exceptions",
+}
+COMMANDS = {"reserve", "reserve_exposed", "reconcile", "fill", "request_cancel", "terminal"}
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_bytes(path, limit=MAX_BYTES):
+    path = Path(path)
+    require(path.is_file() and not path.is_symlink(), "expected a regular input file")
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    require(0 < len(data) <= limit, "input size outside bounds")
+    return data
+
+
+def unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def parse_json(data):
+    def reject_number(_):
+        raise ValueError("noninteger JSON number is not supported")
+    return json.loads(data, object_pairs_hook=unique_pairs,
+                      parse_float=reject_number, parse_constant=reject_number)
+
+
+def fields(value, expected):
+    require(type(value) is dict and set(value) == expected, "unexpected schema fields")
+
+
+def token(value):
+    # ASCII identifiers beginning with alphanumerics are also safe CSV cells.
+    require(type(value) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", value),
+            "invalid identifier")
+    return value
+
+
+def sha(value):
+    require(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value), "invalid SHA-256")
+    return value
+
+
+def count(value, maximum=MAX_OPS):
+    require(type(value) is int and 0 <= value <= maximum, "invalid count")
+    return value
+
+
+def amount(value):
+    # rust_decimal serde emits decimal strings. Reject floats, exponent,
+    # negative balances, and coefficients outside the 96-bit/28-scale domain.
+    require(type(value) is str and re.fullmatch(r"(0|[1-9][0-9]{0,28})(\.[0-9]{1,28})?", value),
+            "invalid native decimal")
+    require(int(value.replace(".", "")) <= 2**96 - 1, "decimal coefficient overflow")
+    return Decimal(value)
+
+
+def amount_maps(report):
+    maps = {}
+    assets = set()
+    for name in AMOUNTS:
+        values = report[name]
+        require(type(values) is dict and len(values) <= MAX_ASSETS, "invalid asset map")
+        maps[name] = {token(asset): amount(value) for asset, value in values.items()}
+        assets.update(values)
+    require(len(assets) <= MAX_ASSETS, "too many assets")
+    with localcontext() as ctx:
+        ctx.prec = 100
+        for asset in assets:
+            opening, closing, spent, received, fees = (
+                maps[name].get(asset, Decimal(0)) for name in AMOUNTS)
+            require(opening + received - spent - fees == closing, "native balances do not reconcile")
+    return maps
+
+
+def validate_report(report):
+    fields(report, REPORT_FIELDS)
+    require(type(report["schema_version"]) is int and report["schema_version"] == 1,
+            "unsupported report version")
+    token(report["account"])
+    sha(report["journal_sha256"])
+    seq = count(report["sequence"])
+    for name in COUNTS:
+        count(report[name], seq)
+    require(report["applied"] + report["refused"] + report["frozen_operations"] == seq,
+            "operation counts do not reconcile")
+    require(report["unique_fills"] + report["repeated_fills"] <= report["applied"],
+            "invalid fill counts")
+    require(type(report["frozen"]) is bool, "invalid frozen flag")
+    reconciliation = report["last_applied_reconciliation"]
+    if reconciliation is not None:
+        require(0 < count(reconciliation, seq) and report["applied"] > 0,
+                "invalid reconciliation sequence")
+    # Exposure remains opaque in the retained source; never export a risk conclusion.
+    require(report["exposure"] is None or type(report["exposure"]) is dict,
+            "invalid exposure container")
+    return amount_maps(report)
+
+
+def validate_exceptions(report):
+    exceptions = report["exceptions"]
+    require(type(exceptions) is list and len(exceptions) ==
+            report["refused"] + report["frozen_operations"], "exception count mismatch")
+    seen = set()
+    previous = 0
+    refused = frozen = transitions = 0
+    for entry in exceptions:
+        fields(entry, {"sequence", "operation", "command", "outcome", "newly_frozen"})
+        seq = count(entry["sequence"], report["sequence"])
+        require(seq > previous and seq != report["last_applied_reconciliation"],
+                "exception order or reconciliation mismatch")
+        previous = seq
+        op = token(entry["operation"])
+        require(str(uuid.UUID(op)) == op and op not in seen, "invalid or duplicate operation")
+        seen.add(op)
+        require(type(entry["command"]) is str and entry["command"] in COMMANDS,
+                "unknown command")
+        require(entry["outcome"] in ("refused", "frozen"), "invalid exception outcome")
+        require(type(entry["newly_frozen"]) is bool, "invalid freeze marker")
+        refused += entry["outcome"] == "refused"
+        frozen += entry["outcome"] == "frozen"
+        transitions += entry["newly_frozen"]
+    require(refused == report["refused"] and frozen == report["frozen_operations"],
+            "exception outcome counts mismatch")
+    require(transitions <= 1 and (not transitions or report["frozen"]),
+            "freeze transition inconsistent")
+
+
+POLICY_FIELDS = {"schema_version", "policy_id", "jurisdiction", "review_reference",
+                 "reviewer", "prepared_by", "account", "purpose", "scope",
+                 "source_sha256", "journal_sha256", "sequence"}
+
+
+def validate_policy(policy, report, source_hash):
+    fields(policy, POLICY_FIELDS)
+    require(type(policy["schema_version"]) is int and policy["schema_version"] == 1,
+            "unsupported policy version")
+    for name in ("policy_id", "jurisdiction", "review_reference", "reviewer",
+                 "prepared_by", "account"):
+        token(policy[name])
+    require(policy["reviewer"] != policy["prepared_by"], "independent reviewer required")
+    require(policy["purpose"] == "internal_review" and policy["scope"] == "genesis_to_head",
+            "unsupported export purpose or scope")
+    require(policy["account"] == report["account"] and
+            count(policy["sequence"]) == report["sequence"] and
+            sha(policy["source_sha256"]) == source_hash and
+            sha(policy["journal_sha256"]) == report["journal_sha256"],
+            "policy does not bind exact source")
+
+
+def csv_bytes(header, rows):
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream, lineterminator="\n")
+    writer.writerow(header)
+    writer.writerows(rows)
+    return stream.getvalue().encode("utf-8")
+
+
+def canonical(value):
+    return (json.dumps(value, sort_keys=True, ensure_ascii=True,
+                       separators=(",", ":")) + "\n").encode("ascii")
+
+
+def build(source, policy_raw, expected_source, expected_policy):
+    require(digest(source) == sha(expected_source), "source digest mismatch")
+    require(digest(policy_raw) == sha(expected_policy), "policy digest mismatch")
+    report = parse_json(source)
+    policy = parse_json(policy_raw)
+    maps = validate_report(report)
+    validate_exceptions(report)
+    validate_policy(policy, report, expected_source)
+    assets = sorted(set().union(*(values.keys() for values in maps.values())))
+    balances = csv_bytes(("asset", *AMOUNTS), [
+        (asset, *(format(maps[name].get(asset, Decimal(0)), "f") for name in AMOUNTS))
+        for asset in assets
+    ])
+    exceptions = csv_bytes(("sequence", "operation", "command", "outcome", "newly_frozen"), [
+        (entry["sequence"], entry["operation"], entry["command"], entry["outcome"],
+         str(entry["newly_frozen"]).lower()) for entry in report["exceptions"]
+    ])
+    summary = {
+        "schema_version": 1, "kind": "internal_review_only",
+        "account": report["account"], "sequence": report["sequence"],
+        "journal_sha256": report["journal_sha256"], "source_sha256": expected_source,
+        "policy_sha256": expected_policy,
+        "jurisdiction": policy["jurisdiction"], "policy_id": policy["policy_id"],
+        "review_reference": policy["review_reference"],
+        "reviewer": policy["reviewer"], "prepared_by": policy["prepared_by"],
+        "scope": "genesis_to_head", "frozen": report["frozen"],
+        "last_applied_reconciliation": report["last_applied_reconciliation"],
+        "exposure_retained_in_source_only": report["exposure"] is not None,
+        "regulatory_approval": False, "submission_authorized": False,
+        **{name: report[name] for name in COUNTS},
+    }
+    payloads = {
+        "source.json": source, "policy.json": policy_raw,
+        "balances.csv": balances, "exceptions.csv": exceptions,
+        "summary.json": canonical(summary),
+    }
+    payloads["manifest.json"] = canonical({
+        "schema_version": 1, "kind": "internal_review_only",
+        "source_sha256": expected_source, "policy_sha256": expected_policy,
+        "files": {name: {"sha256": digest(data), "bytes": len(data)}
+                  for name, data in payloads.items()},
+        "submission_authorized": False,
+    })
+    return payloads
+
+
+def export_bundle(directory, payloads):
+    directory = Path(directory)
+    # Exclusive directory creation prevents replacement of an existing bundle.
+    # Manifest written last; an interrupted directory is incomplete, not valid.
+    directory.mkdir(mode=0o700)
+    try:
+        for name, data in payloads.items():
+            with os.fdopen(os.open(directory / name, os.O_WRONLY | os.O_CREAT |
+                                   os.O_EXCL, 0o600), "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except BaseException:
+        shutil.rmtree(directory)
+        raise
+
+
+def verify_bundle(directory, expected_source, expected_policy):
+    directory = Path(directory)
+    require(directory.is_dir() and not directory.is_symlink(), "invalid bundle directory")
+    payloads = build(read_bytes(directory / "source.json"),
+                     read_bytes(directory / "policy.json"),
+                     expected_source, expected_policy)
+    require(set(p.name for p in directory.iterdir()) == set(payloads),
+            "bundle inventory mismatch")
+    for name, data in payloads.items():
+        require(read_bytes(directory / name, len(data)) == data, "bundle contents mismatch")
+    return payloads
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    for action in ("export", "verify"):
+        command = sub.add_parser(action)
+        command.add_argument("--directory", required=True, type=Path)
+        command.add_argument("--source-sha256", required=True)
+        command.add_argument("--policy-sha256", required=True)
+        if action == "export":
+            command.add_argument("--source", required=True, type=Path)
+            command.add_argument("--policy", required=True, type=Path)
+    args = parser.parse_args()
+    try:
+        if args.action == "export":
+            payloads = build(read_bytes(args.source), read_bytes(args.policy),
+                             args.source_sha256, args.policy_sha256)
+            export_bundle(args.directory, payloads)
+        else:
+            payloads = verify_bundle(args.directory, args.source_sha256, args.policy_sha256)
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+        # Never echo paths, identifiers, input text or balances.
+        print("Internal report export refused; verify inputs and private destination.", file=sys.stderr)
+        return 2
+    print(json.dumps({"manifest_sha256": digest(payloads["manifest.json"]),
+                      "integrity_validated": True, "submission_authorized": False},
+                     sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
