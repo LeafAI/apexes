@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent 10.3 increment (issue #273): [database fencing and frozen recovery](ha-fencing.md) qualifies single-primary epoch ownership, checkpoint compare-and-append, concurrent races and isolated frozen backup/restore. External execution fencing, replication and deployment RPO/RTO remain open.
+
 Independent 9.6 increment (issue #271): [monitoring wall](monitoring-wall.md) provisions separate execution and market-data screens with per-instance latency, throughput, nonacceptance and degraded/unknown feed states. Synthetic PromQL and layout checks are part of CI; actual display and deployment qualification remain open.
 
 Independent 9.5 increment (issue #270): [interactive retained backtest report](interactive-backtest-report.md) adds an offline receipt-selected equity/drawdown/fill viewer and guarded comparison, with exact sample inspection and headless rendering tests. Operator integration and real-run visualization qualification remain open.
