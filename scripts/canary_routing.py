@@ -43,3 +43,35 @@ def validate_manifest(value):
     require(all(isinstance(item, str) and IDENT.fullmatch(item) for item in workloads), 'invalid workload identifier')
     require(len(set(workloads)) == len(workloads), 'duplicate workload identifier')
     return value
+
+
+def assign(state, manifest):
+    validate_manifest(manifest)
+    state_digest = digest(canonical(state).encode())
+    require(manifest['generation'] == state['generation'] and
+            manifest['policy_state_sha256'] == state_digest, 'policy selection mismatch')
+    stable = identity(state['stable'])
+    candidate = identity(state['candidate']) if state['candidate'] is not None else None
+    assignments = []
+    selected = 0
+    for workload in sorted(manifest['workloads']):
+        use_candidate = candidate is not None and cohort(state['candidate'], workload, state['basis_points'])
+        selected += int(use_candidate)
+        assignments.append({'workload_id': workload, 'role': 'candidate' if use_candidate else 'stable',
+                            'release_id': candidate if use_candidate else stable})
+    return {'schema_version': 1, 'kind': 'offline_shadow_cohort_assignment',
+            'generation': state['generation'], 'policy_state_sha256': state_digest,
+            'stable_release_id': stable, 'candidate_release_id': candidate,
+            'basis_points': state['basis_points'], 'candidate_count': selected,
+            'stable_count': len(assignments) - selected, 'assignments': assignments,
+            'assignments_sha256': digest(canonical(assignments).encode()),
+            'shadow_only': True, 'deployment_authorized': False, 'execution_authorized': False}
+
+
+def route(database, genesis, manifest_path, manifest_sha256):
+    manifest = read_manifest(manifest_path, manifest_sha256)
+    state = Journal.inspect_existing(database, genesis)
+    result = assign(state, manifest)
+    require(Journal.inspect_existing(database, genesis) == state, 'policy head changed')
+    result['manifest_sha256'] = manifest_sha256
+    return result
