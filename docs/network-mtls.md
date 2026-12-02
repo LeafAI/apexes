@@ -1,0 +1,98 @@
+# 11.3 — Opt-in mTLS edge for local control and market data
+
+This standalone nginx template adds transport authentication without
+changing the default compose deployment, engine or gateway. It binds
+only to 127.0.0.1:9443 and forwards exactly GET /session/ws to local
+port 9100 and GET /market to local port 9001. All other paths, aliases,
+queries and methods are refused. Both upstreams must require their
+existing application bearer credentials; a certificate is an additional
+transport gate, not an operator role or trading permission.
+
+## Installation boundary
+
+Install a supported nginx and OpenSSL on a dedicated trusted host.
+Use a private prefix accessible to the unprivileged proxy identity.
+Copy both files from deploy/mtls into that directory. Supply separately
+approved certificates and CRL in prefix/tls:
+
+| File | Purpose |
+|---|---|
+| server.crt | Server certificate and any required chain, serverAuth, exact DNS SAN |
+| server.key | Restricted server key, never committed |
+| client-ca.crt | Dedicated trusted client issuing CA |
+| client-ca.crl | Current signed client revocation list |
+
+Use separate client and server trust roots and direct-issued client
+certificates (verify depth 1); do not trust a broad public CA for
+clients. Each client independently selects the server trust root and
+verifies the expected DNS SAN apexes-control.local. Never disable
+hostname or chain verification. The example assumes local name
+resolution to 127.0.0.1; do not change that on an existing production
+host without review. The server key must be readable only by the
+dedicated service identity. Keep issuing CA keys off the proxy.
+
+Validate and run in the foreground as the dedicated unprivileged
+service user (replace the private prefix with an absolute path):
+
+```sh
+nginx -p /private/apexes-mtls/ -c /private/apexes-mtls/nginx.conf -t
+nginx -p /private/apexes-mtls/ -c /private/apexes-mtls/nginx.conf -g 'daemon off;'
+```
+
+Check process ownership, listening sockets and upstream configuration
+before permitting access. The example proxy is loopback-only; remote
+clients require an independently approved VPN/private network design,
+firewall policy, DNS identity and explicit binding changes. Prevent
+bypass of TLS via direct access to the upstreams, including containers,
+local users and other network namespaces. Do not expose the default
+database ports or unrelated diagnostics. No network exposure is enabled
+automatically by this template.
+
+## Certificate lifecycle
+
+Maintain independently inventoried short-lived client and server
+identities, issuance approvals, expiry monitoring and a regularly
+refreshed signed CRL. Validate the replacement key/cert/chain, hostname,
+purpose, expiry and CRL before changing files. Stage the entire
+approved bundle in a private directory and use a controlled stop,
+replacement and start with fresh verification, not an uncontrolled
+graceful reload. Existing upgraded connections are not reauthenticated
+by changing a CRL; terminate old connections on revocation and
+reconcile the resulting disconnects. Refuse access if the trust
+configuration cannot be verified. CA rotation, overlap and withdrawal
+must be separately reviewed; do not restore a revoked trust bundle.
+
+TLS 1.2/1.3 are permitted; session cache and tickets are disabled.
+The proxy keeps application Authorization, strips the listed forwarded
+identity headers, and never maps caller-provided headers into operator
+authority. Upstream implementations must not trust any other caller
+identity headers. Request rate and concurrent request limits are per
+source IP (10 requests/s with burst 10, eight simultaneous requests),
+with finite worker connections and timeouts. They are not a DDoS
+mitigation guarantee: TLS handshakes and connections before HTTP
+limits need separate upstream protection, and VPN/NAT peers can share
+a limit. The 90-second upstream read timeout may interrupt silent
+WebSocket sessions; qualify heartbeat/reconnect behavior before use.
+Access logging is disabled to avoid URL/header retention; production
+audit, error-log review and redaction require separate qualification.
+
+## Qualification
+
+```sh
+python3 scripts/qualify_mtls.py
+```
+
+Run unprivileged. The fixture creates ephemeral local PKI and a
+standalone nginx with random loopback ports and two mock HTTP/WebSocket
+upstreams. It validates real TLS and upgraded frames, rejects missing,
+foreign, expired, revoked and wrong-purpose client certificates,
+rejects incorrect server trust and hostname, preserves bearer auth,
+strips identity headers, refuses unexpected routes/methods, throttles
+a synthetic request burst and checks a fresh proxy against an updated
+CRL. It leaves no production secrets or certificates. Hosted CI
+retains the result as synthetic-mtls.json.
+
+Remaining: actual gateway/engine TLS end-to-end integration, authenticated
+remote VPN and leased line, firewall and DDoS infrastructure, physical
+multi-host verification, certificate issuance/rotation automation and
+production audit. The feature row remains unchanged.

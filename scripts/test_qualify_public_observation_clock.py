@@ -71,14 +71,46 @@ class ClockTest(unittest.TestCase):
         self.assertNotIn("PASS:", output.getvalue())
 
 
+    def test_ntp_failure_phases_are_explicit_and_never_pass(self):
+        address = (0, 0, 0, "", ("test", 123))
+        for phase in ("resolve", "before", "after", "span"):
+            with self.subTest(phase=phase), contextlib.redirect_stdout(io.StringIO()) as output:
+                with patch.object(clock.socket, "getaddrinfo", return_value=[] if phase == "resolve" else [address]), \
+                     patch.object(clock, "sample", side_effect=[TimeoutError("sample timed out")] if phase == "before" else [{}, TimeoutError("sample timed out")] if phase == "after" else [{}, {}]) as sample, \
+                     patch.object(clock.subprocess, "run") as probe, \
+                     patch.object(clock.time, "sleep"), \
+                     patch.object(clock, "wall_check", side_effect=ValueError("wall step") if phase == "span" else None):
+                    with self.assertRaises((OSError, ValueError)):
+                        clock.run("test")
+                records = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertEqual(records[-1]["phase"], phase)
+                self.assertEqual(records[-1]["status"], "failed")
+                if phase in ("resolve", "before"):
+                    probe.assert_not_called()
+                if phase == "resolve":
+                    sample.assert_not_called()
+                self.assertNotIn("PASS:", output.getvalue())
+                self.assertFalse(any(r["phase"] == "qualification" for r in records))
+
     @patch.object(clock.time, "sleep")
     @patch.object(clock.subprocess, "run")
     @patch.object(clock, "sample", return_value={})
     @patch.object(clock.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("test", 123))])
     def test_explicit_trade_capture_probe_is_bracketed(self, _resolve, sample, run, _sleep):
-        clock.run("test", clock.TRADE_CAPTURE_PROBE)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            clock.run("test", clock.TRADE_CAPTURE_PROBE)
         run.assert_called_once_with(clock.TRADE_CAPTURE_PROBE, check=True, timeout=180)
         self.assertEqual(sample.call_count, 2)
+        lines = output.getvalue().splitlines()
+        records = [json.loads(line) for line in lines[:-1]]
+        self.assertEqual([r["phase"] for r in records], ["before", "probe", "after", "span", "qualification"])
+        self.assertTrue(all(r["status"] == "passed" for r in records))
+        self.assertEqual(records[0]["address"], records[2]["address"])
+        self.assertEqual(records[3]["server"], "test")
+        self.assertGreaterEqual(records[3]["elapsed_ns"], 0)
+        self.assertFalse(records[-1]["authenticated_utc_traceability"])
+        self.assertFalse(records[-1]["continuous_clock_verified"])
+        self.assertTrue(lines[-1].startswith("PASS:"))
 
 
 if __name__ == "__main__":

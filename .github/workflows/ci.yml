@@ -70,6 +70,16 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/qualify_ha_fencing.py --pg-bindir "$(pg_config --bindir)" | tee qualification-evidence/synthetic-ha-fencing.json
+      - name: Qualify isolated mTLS and WebSocket access policy
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v nginx >/dev/null || ! command -v openssl >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends nginx openssl
+          fi
+          python3 scripts/qualify_mtls.py | tee qualification-evidence/synthetic-mtls.json
       - name: Retain synthetic recovery evidence
         uses: actions/upload-artifact@v4
         with:
@@ -77,6 +87,7 @@ jobs:
           path: |
             qualification-evidence/synthetic-postgres-recovery.json
             qualification-evidence/synthetic-ha-fencing.json
+            qualification-evidence/synthetic-mtls.json
           if-no-files-found: error
           retention-days: 30
       - run: cargo fmt --all --check
