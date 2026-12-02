@@ -1494,6 +1494,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 let simulated_rules = market.filter(|m| m.rules().is_none()).and_then(|m| executor.simulated_ioc_rules(m.instrument()));
                 let market = market.map(|m| match simulated_rules.as_ref() { Some(rules) => m.with_simulated_ioc_rules(rules), None => m });
                 let market = market.map(|m| match executor.historical_ioc_rule_context() { Some(evidence) => m.with_historical_ioc_evidence(evidence, timestamp), None => m });
+                let market = market.map(|m| m.with_margin_input_coverage(ledger.margin_input_coverage(&m.instrument().symbol, &mark_prices, &config.margin_tiers)));
                 let ctx = StrategyContext {
                     health: executor.health_observation(),
                     capital: arrivals.as_ref().and_then(|q| q.capital_snapshot(&config.instruments, ledger.positions(), ledger.balances())),
