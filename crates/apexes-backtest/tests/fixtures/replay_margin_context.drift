@@ -7,6 +7,11 @@ function on_market_event(event, ctx) {
     if (m.mode == "isolated" && m.margin_ratio == 20 && m.liquidation_price > 0 && m.liquidation_price < 100) { q = 2; }
     if (m.mode == "cross" && m.margin_ratio == null && m.liquidation_price == null) { q = 3; }
     if (m.mode == "cross" && m.margin_ratio > 1000 && m.liquidation_price == null) { q = 4; }
+    if (m.mode == "cross" && m.input_coverage != null &&
+        m.input_coverage.scoped_positions == 2 && m.input_coverage.marks_complete == true) {
+        if (m.input_coverage.maintenance_requirements_known == 1 && m.input_coverage.maintenance_complete == false) { q = 5; }
+        else if (m.input_coverage.maintenance_requirements_known != 2 || m.input_coverage.maintenance_complete != true) { return []; }
+    }
     if (q == 0) { return []; }
     return [{symbol: event.symbol, venue: event.venue, asset_class: "perpetual", side: "buy", order_type: "market", quantity: q}];
 }

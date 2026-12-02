@@ -1,0 +1,5 @@
+# F04.03 — Local margin input coverage
+
+Native event margin and Drift `ctx.margin.input_coverage` expose counts of scoped leveraged positions, known nonnegative maintenance requirements, and positive prices present in the local mark map. Isolated scope is the event position; cross scope is every nonflat leveraged cross position in the local ledger. Completeness flags describe those inputs only. Missing coverage remains absent rather than a successful zero-position snapshot. A known maintenance requirement may use the ledger's entry-price fallback, so price presence is tracked separately.
+
+The two-position replay qualifies both complete and partial maintenance inputs: the existing local ratio is 9979.8 with both tiers and 19959.6 with only one tier, but the coverage counts distinguish the two. This is observation only, not validation of equity valuation, mark freshness, venue account coverage, liquidation thresholds, or order admission. The existing margin status, risk path, reports and recovery schemas are unchanged.

@@ -2285,7 +2285,7 @@ fn cross_margin_context_shares_account_ratio_across_two_simulated_positions() {
     use apexes_strategy::{MarginTier, MarginTierTable, drift_dsl::DriftScriptStrategy};
     use std::sync::atomic::{AtomicUsize, Ordering};
     const OTHER: &str = "ETHUSDT";
-    struct Probe(Arc<AtomicUsize>, DriftScriptStrategy);
+    struct Probe(Arc<AtomicUsize>, DriftScriptStrategy, bool);
     impl Strategy for Probe {
         fn on_market_event(
             &mut self,
@@ -2316,77 +2316,95 @@ fn cross_margin_context_shares_account_ratio_across_two_simulated_positions() {
                 // current local equity implementation sums cash balances.
                 // Maintenance: 0.5 + 0.5 = 1. No external valuation claim.
                 assert_eq!(ctx.balances["USDT"], dec!(9979.8));
-                assert_eq!(m.margin_ratio, Some(dec!(9979.8)));
+                assert_eq!(
+                    m.margin_ratio,
+                    Some(if self.2 { dec!(9979.8) } else { dec!(19959.6) })
+                );
+                let coverage = m.input_coverage.unwrap();
+                assert_eq!(coverage.scoped_positions, 2);
+                assert_eq!(
+                    coverage.maintenance_requirements_known,
+                    if self.2 { 2 } else { 1 }
+                );
+                assert_eq!(coverage.positive_marks_present, 2);
+                assert_eq!(coverage.maintenance_complete(), self.2);
+                assert!(coverage.marks_complete());
                 let marker = self.1.on_market_event(event, ctx);
                 assert_eq!(marker.len(), 1);
                 assert_eq!(marker[0].symbol, t.symbol);
-                assert_eq!(marker[0].quantity, dec!(4));
+                assert_eq!(marker[0].quantity, if self.2 { dec!(4) } else { dec!(5) });
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
             Vec::new()
         }
     }
-    let mut config = configuration(AssetClass::Perpetual, None);
-    config.instruments.push(
-        Instrument::new(
-            OTHER,
-            MarketType::Crypto,
-            Venue::Binance,
-            AssetClass::Perpetual,
-            Some("ETH".into()),
-            Some("USDT".into()),
-            dec!(0.01),
-            dec!(0.001),
-            dec!(1),
-        )
-        .unwrap(),
-    );
-    for symbol in [SYMBOL, OTHER] {
-        config.margin_tiers.insert(
-            symbol.into(),
-            MarginTierTable {
-                tiers: vec![MarginTier {
-                    notional_floor: Decimal::ZERO,
-                    max_leverage: dec!(20),
-                    maintenance_margin_rate: dec!(0.005),
-                    maintenance_amount: Decimal::ZERO,
-                }],
-            },
-        );
-    }
-    let other = |mut e: MarketEvent| {
-        match &mut e {
-            MarketEvent::Depth(d) => d.symbol = OTHER.into(),
-            MarketEvent::Trade(t) => t.symbol = OTHER.into(),
-            MarketEvent::MarkPrice(m) => m.symbol = OTHER.into(),
-            _ => unreachable!(),
-        }
-        e
-    };
-    let count = Arc::new(AtomicUsize::new(0));
-    let report = futures::executor::block_on(run_backtest(
-        config,
-        &Registry::new(),
-        InMemoryMarketDataSource::new(vec![
-            depth(0, 1, dec!(100)),
-            other(depth(1, 1, dec!(100))),
-            trade(2, dec!(100), "open"),
-            other(trade(3, dec!(100), "open")),
-            mark(4),
-            other(mark(5)),
-            trade(6, dec!(100), "probe"),
-            other(trade(7, dec!(100), "probe")),
-        ]),
-        Probe(
-            count.clone(),
-            DriftScriptStrategy::from_file(
-                &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("tests/fixtures/replay_margin_context.drift"),
+    for complete in [true, false] {
+        let mut config = configuration(AssetClass::Perpetual, None);
+        config.instruments.push(
+            Instrument::new(
+                OTHER,
+                MarketType::Crypto,
+                Venue::Binance,
+                AssetClass::Perpetual,
+                Some("ETH".into()),
+                Some("USDT".into()),
+                dec!(0.01),
+                dec!(0.001),
+                dec!(1),
             )
             .unwrap(),
-        ),
-    ))
-    .unwrap();
-    assert_eq!(report.trades.len(), 2);
-    assert_eq!(count.load(Ordering::SeqCst), 2);
+        );
+        for symbol in [SYMBOL, OTHER] {
+            if !complete && symbol == OTHER {
+                continue;
+            }
+            config.margin_tiers.insert(
+                symbol.into(),
+                MarginTierTable {
+                    tiers: vec![MarginTier {
+                        notional_floor: Decimal::ZERO,
+                        max_leverage: dec!(20),
+                        maintenance_margin_rate: dec!(0.005),
+                        maintenance_amount: Decimal::ZERO,
+                    }],
+                },
+            );
+        }
+        let other = |mut e: MarketEvent| {
+            match &mut e {
+                MarketEvent::Depth(d) => d.symbol = OTHER.into(),
+                MarketEvent::Trade(t) => t.symbol = OTHER.into(),
+                MarketEvent::MarkPrice(m) => m.symbol = OTHER.into(),
+                _ => unreachable!(),
+            }
+            e
+        };
+        let count = Arc::new(AtomicUsize::new(0));
+        let report = futures::executor::block_on(run_backtest(
+            config,
+            &Registry::new(),
+            InMemoryMarketDataSource::new(vec![
+                depth(0, 1, dec!(100)),
+                other(depth(1, 1, dec!(100))),
+                trade(2, dec!(100), "open"),
+                other(trade(3, dec!(100), "open")),
+                mark(4),
+                other(mark(5)),
+                trade(6, dec!(100), "probe"),
+                other(trade(7, dec!(100), "probe")),
+            ]),
+            Probe(
+                count.clone(),
+                DriftScriptStrategy::from_file(
+                    &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/fixtures/replay_margin_context.drift"),
+                )
+                .unwrap(),
+                complete,
+            ),
+        ))
+        .unwrap();
+        assert_eq!(report.trades.len(), 2);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
 }

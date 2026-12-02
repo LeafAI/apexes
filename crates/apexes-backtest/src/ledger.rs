@@ -780,6 +780,52 @@ impl PortfolioLedger {
         result
     }
 
+    /// Count the inputs of the same local maintenance scope as margin_status.
+    /// No claim about equity valuation, mark freshness or exchange validity.
+    pub(crate) fn margin_input_coverage(
+        &self,
+        symbol: &str,
+        mark_prices: &HashMap<String, Decimal>,
+        margin_tiers: &HashMap<String, MarginTierTable>,
+    ) -> Option<apexes_strategy::MarginInputCoverage> {
+        let target = self.positions.get(symbol)?;
+        if target.leverage.is_none() || target.quantity.is_zero() {
+            return None;
+        }
+        let mode = target.margin_mode?;
+        let mut coverage = apexes_strategy::MarginInputCoverage {
+            scoped_positions: 0,
+            maintenance_requirements_known: 0,
+            positive_marks_present: 0,
+        };
+        for (key, position) in &self.positions {
+            if position.leverage.is_none()
+                || position.quantity.is_zero()
+                || position.margin_mode != Some(mode)
+                || (mode == MarginMode::Isolated && key != symbol)
+            {
+                continue;
+            }
+            coverage.scoped_positions += 1;
+            if self
+                .maintenance_requirement(key, position, mark_prices, margin_tiers)
+                .is_some_and(|value| value >= Decimal::ZERO)
+            {
+                coverage.maintenance_requirements_known += 1;
+            }
+            if self
+                .instruments
+                .get(key)
+                .and_then(|i| i.base_currency.as_ref())
+                .and_then(|base| mark_prices.get(base))
+                .is_some_and(|mark| *mark > Decimal::ZERO)
+            {
+                coverage.positive_marks_present += 1;
+            }
+        }
+        Some(coverage)
+    }
+
     /// Returns this position's maintenance margin requirement (notional
     /// times the tier's `maintenance_margin_rate`, minus the tier's
     /// `maintenance_amount`, per its `MarginTierTable` bracket for its
@@ -2164,6 +2210,43 @@ mod tests {
             },
         );
         tiers
+    }
+
+    #[test]
+    fn margin_input_coverage_distinguishes_fallback_mark_from_present_mark() {
+        let mut ledger = ledger_with_10k_usdt();
+        ledger
+            .apply_fill(&leveraged_fill_for_symbol(
+                "BTCUSDT",
+                Side::Buy,
+                dec!(60000),
+                dec!(1),
+                dec!(20),
+            ))
+            .unwrap();
+        let tiers = sample_margin_tiers();
+        let missing = ledger
+            .margin_input_coverage("BTCUSDT", &HashMap::new(), &tiers)
+            .unwrap();
+        assert_eq!(missing.scoped_positions, 1);
+        assert!(missing.maintenance_complete());
+        assert!(!missing.marks_complete());
+        let marks = HashMap::from([("BTC".to_owned(), dec!(60000))]);
+        let present = ledger
+            .margin_input_coverage("BTCUSDT", &marks, &tiers)
+            .unwrap();
+        assert!(present.maintenance_complete());
+        assert!(present.marks_complete());
+        let no_tier = ledger
+            .margin_input_coverage("BTCUSDT", &marks, &HashMap::new())
+            .unwrap();
+        assert!(!no_tier.maintenance_complete());
+        assert!(no_tier.marks_complete());
+        assert!(
+            ledger
+                .margin_input_coverage("unknown", &marks, &tiers)
+                .is_none()
+        );
     }
 
     #[test]

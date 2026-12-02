@@ -260,9 +260,40 @@ fn capital_value(capital: &HashMap<String, crate::CapitalObservation>) -> DriftV
     ])
 }
 
+fn margin_coverage_value(coverage: crate::MarginInputCoverage) -> DriftValue {
+    object([
+        (
+            "scoped_positions",
+            DriftValue::Number(coverage.scoped_positions as f64),
+        ),
+        (
+            "maintenance_requirements_known",
+            DriftValue::Number(coverage.maintenance_requirements_known as f64),
+        ),
+        (
+            "positive_marks_present",
+            DriftValue::Number(coverage.positive_marks_present as f64),
+        ),
+        (
+            "maintenance_complete",
+            DriftValue::Bool(coverage.maintenance_complete()),
+        ),
+        (
+            "marks_complete",
+            DriftValue::Bool(coverage.marks_complete()),
+        ),
+    ])
+}
+
 fn margin_value(margin: crate::MarginObservation) -> DriftValue {
     object([
         ("source", string("local_ledger_margin")),
+        (
+            "input_coverage",
+            margin
+                .input_coverage
+                .map_or(DriftValue::Null, margin_coverage_value),
+        ),
         (
             "mode",
             string(match margin.mode {

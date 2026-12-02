@@ -37,6 +37,7 @@ pub struct InstrumentContext<'a> {
     rules: Option<&'a SymbolRules>,
     rules_source: Option<RuleContextSource>,
     historical_rules: Option<&'a HistoricalRuleContext>,
+    margin_input_coverage: Option<crate::MarginInputCoverage>,
 }
 
 impl<'a> InstrumentContext<'a> {
@@ -56,6 +57,7 @@ impl<'a> InstrumentContext<'a> {
         Some(Self {
             instrument,
             historical_rules: None,
+            margin_input_coverage: None,
             rules: rules.get(&instrument.symbol),
             rules_source: rules
                 .get(&instrument.symbol)
@@ -109,6 +111,19 @@ impl<'a> InstrumentContext<'a> {
 
     pub fn historical_rules(self) -> Option<&'a HistoricalRuleContext> {
         self.historical_rules
+    }
+
+    /// Attach coverage computed by the local ledger for this event instrument.
+    pub fn with_margin_input_coverage(
+        mut self,
+        coverage: Option<crate::MarginInputCoverage>,
+    ) -> Self {
+        self.margin_input_coverage = coverage;
+        self
+    }
+
+    pub fn margin_input_coverage(self) -> Option<crate::MarginInputCoverage> {
+        self.margin_input_coverage
     }
 
     pub fn matches(self, event: &MarketEvent) -> bool {
