@@ -297,6 +297,10 @@ mod tests {
                 }
             );
             assert_eq!(gate.blocks_submissions(), blocked);
+            assert_eq!(
+                gate.health_observation().managed_gate_ready(),
+                Some(!blocked)
+            );
         };
         assert_state(HealthPhase::Initializing, false, true);
         gate.begin_reconciliation();
@@ -311,6 +315,8 @@ mod tests {
         assert!(gate.try_release().is_err());
         assert_state(HealthPhase::Halted, true, true);
         assert!(!saved.blocks_submissions);
+        assert_eq!(saved.managed_gate_ready(), Some(true));
+        assert_eq!(gate.health_observation().managed_gate_ready(), Some(false));
         let legacy = KillSwitch::new();
         assert_eq!(
             legacy.health_observation(),
@@ -320,7 +326,9 @@ mod tests {
                 blocks_submissions: false
             }
         );
+        assert_eq!(legacy.health_observation().managed_gate_ready(), None);
         legacy.engage("legacy halt");
+        assert_eq!(legacy.health_observation().managed_gate_ready(), None);
         assert_eq!(
             legacy.health_observation(),
             HealthObservation {
