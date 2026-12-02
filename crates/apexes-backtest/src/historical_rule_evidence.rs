@@ -17,6 +17,27 @@ pub struct HistoricalRuleEvidence {
     pub execution: SimulatedExecution,
 }
 
+/// Independently selected evidence and its expected domain-separated digest.
+/// A match proves consistency with supplied inputs, not external provenance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalRuleSelection {
+    pub evidence: HistoricalRuleEvidence,
+    pub expected_sha256: String,
+}
+
+impl HistoricalRuleSelection {
+    pub fn verify(
+        &self,
+        instruments: &[Instrument],
+        execution: &SimulatedExecution,
+        events: &[MarketEvent],
+    ) -> Result<(), String> {
+        self.evidence
+            .verify_selected(&self.expected_sha256, instruments, execution, events)
+    }
+}
+
 impl HistoricalRuleEvidence {
     /// The selected policy must match exactly, not just the rule keys.
     pub fn verify_scope(
