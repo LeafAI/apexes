@@ -826,6 +826,21 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
     );
     let records = captured.records.clone();
     let history = captured.receipt.clone();
+    // Equal but malformed checkpoint identities must not be accepted simply
+    // because the selected cursors and envelope digests remain unchanged.
+    let mut invalid_predecessor = selection.receipt().clone();
+    let mut invalid_boundary = receipt.clone();
+    invalid_predecessor.identity.strategy.clear();
+    invalid_boundary.checkpoint.identity = invalid_predecessor.identity.clone();
+    assert!(
+        apexes_live_trading::ObservationBoundaryEvidence::new(
+            OWNER_SHA256.into(),
+            invalid_predecessor,
+            invalid_boundary,
+            history.clone(),
+        )
+        .is_err()
+    );
     let retained = apexes_live_trading::ObservationBoundaryEvidence::new(
         OWNER_SHA256.into(),
         selection.receipt().clone(),
