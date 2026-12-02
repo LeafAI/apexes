@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 const QUEUE: usize = 1024;
 const BATCH: usize = 64;
+const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 const COLLECTOR: &str = "http://127.0.0.1:4318/v1/traces";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +202,31 @@ fn local_client() -> Result<reqwest::Client, reqwest::Error> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()
+}
+
+/// OTLP JSON uses decimal strings for int64 fields; accept exact JSON
+/// integers as well. Never retain the collector's diagnostic message.
+fn rejected_spans(body: &[u8], submitted: usize) -> Option<usize> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let response = value.as_object()?;
+    let Some(partial) = response.get("partialSuccess") else {
+        return Some(0);
+    };
+    let partial = partial.as_object()?;
+    let rejected = match partial.get("rejectedSpans") {
+        None => 0,
+        Some(Value::String(value)) => {
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            value.parse::<usize>().ok()?
+        }
+        Some(value) => usize::try_from(value.as_u64()?).ok()?,
+    };
+    if partial.get("errorMessage").is_some_and(|value| !value.is_string()) {
+        return None;
+    }
+    (rejected <= submitted).then_some(rejected)
 }
 
 async fn send_batch(
