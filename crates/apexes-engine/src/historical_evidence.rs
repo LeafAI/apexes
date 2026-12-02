@@ -99,8 +99,8 @@ mod tests {
     use rust_decimal_macros::dec;
     use std::collections::BTreeMap;
 
-    #[test]
-    fn prepares_independent_manifest_and_rules_without_network_and_refuses_alteration() {
+    #[tokio::test]
+    async fn prepares_independent_manifest_and_rules_without_network_and_refuses_alteration() {
         let dir = tempfile::tempdir().unwrap();
         let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
         let end = start.succ_opt().unwrap();
@@ -186,6 +186,65 @@ mod tests {
                 .verify(std::slice::from_ref(&event))
                 .is_ok()
         );
+        // Use the same registry insertion path as engine launch and the actual
+        // offline runner. The selected evidence must survive in the report.
+        let registry = apexes_core::registry::Registry::new();
+        prepare(&config)
+            .unwrap()
+            .unwrap()
+            .register(&registry)
+            .unwrap();
+        registry.register::<_, ()>((), execution.clone()).unwrap();
+        struct Probe(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl apexes_strategy::Strategy for Probe {
+            fn on_market_event(
+                &mut self,
+                _: &MarketEvent,
+                _: &apexes_strategy::StrategyContext,
+            ) -> Vec<apexes_strategy::OrderIntent> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Vec::new()
+            }
+        }
+        let backtest = || apexes_backtest::BacktestConfig {
+            instruments: config.instruments.clone(),
+            date_range: start..end,
+            initial_balances: config.initial_balances.clone(),
+            cost_model: config.cost_model(),
+            speed: apexes_backtest::ReplaySpeed::AsFastAsPossible,
+            queue_position_factor: dec!(0),
+            risk_free_return: dec!(0),
+            margin_tiers: config.margin_tiers.clone(),
+            market_condition_config: None,
+            control: None,
+        };
+        let callbacks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let report = apexes_backtest::run_backtest(
+            backtest(),
+            &registry,
+            apexes_backtest::InMemoryMarketDataSource::new(vec![event.clone()]),
+            Probe(callbacks.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(callbacks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(report.historical_dataset.unwrap().manifest, manifest);
+        assert_eq!(report.historical_rule_selection.unwrap().evidence, evidence);
+        let mut changed = event.clone();
+        if let MarketEvent::Trade(t) = &mut changed {
+            t.price = dec!(101);
+        }
+        assert!(
+            apexes_backtest::run_backtest(
+                backtest(),
+                &registry,
+                apexes_backtest::InMemoryMarketDataSource::new(vec![changed]),
+                Probe(callbacks.clone())
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(callbacks.load(std::sync::atomic::Ordering::SeqCst), 1);
         std::fs::write(&rule_path, b"{}").unwrap();
         assert!(prepare(&config).is_err());
         std::fs::write(&rule_path, &rule_bytes).unwrap();
