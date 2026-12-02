@@ -3,7 +3,7 @@
 //! remains exchange-source time, not the later consumer callback time.
 use super::{E, FeeReferenceObservation, FeeReferenceReceipt};
 use crate::{
-    ClosingFeeMarkEvidence, ConversionScopeEvidence,
+    ClosingFeeMarkEvidence, EvidenceInstrumentScope,
     recovery_fee_journal::SelectedFeeJournalEvidence,
 };
 use apexes_backtest::observation_receipt::{
@@ -21,14 +21,13 @@ struct ConsumerTrades<'a>(HashMap<Key<'a>, Option<Source>>);
 
 impl<'a> ConsumerTrades<'a> {
     fn new(
-        scope: &'a ConversionScopeEvidence,
+        roles: &'a [EvidenceInstrumentScope],
         records: &[CompletedObservation],
     ) -> Result<Self, E> {
-        if records.len() > 8192 || scope.instruments.len() > 128 {
+        if records.len() > 8192 || roles.len() > 128 {
             return Err(E::Execution);
         }
-        let roles = scope
-            .instruments
+        let roles = roles
             .iter()
             .map(|role| (role.symbol.as_str(), role))
             .collect::<HashMap<_, _>>();
@@ -115,7 +114,7 @@ impl FeeReferenceReceipt {
         let selected = &evidence.selection;
         self.verify_source_bytes(selected, evidence.source_bytes)?;
         let ledger = capture.ledger.as_ref().ok_or(E::CapturedLedgerMismatch)?;
-        let index = ConsumerTrades::new(evidence.conversion_scope, &capture.records)?;
+        let index = ConsumerTrades::new(&evidence.conversion_scope.instruments, &capture.records)?;
         // Even unused rows are evidence: an independently rehashed artifact
         // must not assert trades absent from the selected capture.
         for row in &self.rows {
@@ -171,5 +170,102 @@ impl FeeReferenceReceipt {
         self.compare_closing_with_source_time(selected, ledger, instruments, |row| {
             index.source_time(row, capture.records.len())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apexes_core::TradeEvent;
+    use apexes_strategy::checkpoint::StateCursor;
+    use rust_decimal_macros::dec;
+
+    fn at(seconds: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
+    }
+
+    fn role() -> EvidenceInstrumentScope {
+        EvidenceInstrumentScope {
+            venue: Venue::Binance,
+            symbol: "BNBUSDT".into(),
+            base: "BNB".into(),
+            quote: "USDT".into(),
+            role: crate::EvidenceInstrumentRole::ConversionOnly,
+        }
+    }
+
+    fn trade(ordinal: u64, source: i64, available: i64, price: Decimal) -> CompletedObservation {
+        CompletedObservation {
+            cursor: StateCursor {
+                ordinal,
+                observed_at: at(available),
+            },
+            event: MarketEvent::Trade(TradeEvent {
+                symbol: "BNBUSDT".into(),
+                venue: Venue::Binance,
+                price,
+                quantity: dec!(1),
+                side: None,
+                trade_id: Some(ordinal.to_string()),
+                timestamp: at(source),
+            }),
+        }
+    }
+
+    fn row(available: i64, rate: Decimal) -> FeeReferenceObservation {
+        FeeReferenceObservation {
+            venue: Venue::Binance,
+            asset: "BNB".into(),
+            quote: "USDT".into(),
+            available_at: at(available),
+            rate,
+        }
+    }
+
+    #[test]
+    fn complete_history_refuses_omitted_intermediate_trade_and_later_prefix() {
+        let roles = [role()];
+        let records = [
+            trade(1, 1, 4, dec!(100)),
+            trade(2, 3, 5, dec!(200)),
+            trade(3, 2, 6, dec!(300)),
+        ];
+        let index = ConsumerTrades::new(&roles, &records).unwrap();
+        let required = HashSet::from([(Venue::Binance, "BNB", "USDT")]);
+        let rows = [row(4, dec!(100)), row(5, dec!(200)), row(6, dec!(300))];
+        index.compare_coverage(&rows, &required).unwrap();
+        assert!(matches!(
+            index.compare_coverage(&[rows[0].clone(), rows[2].clone()], &required),
+            Err(E::FeeMismatch)
+        ));
+        assert!(matches!(
+            index.source_time(&rows[2], 2),
+            Err(E::FeeMismatch)
+        ));
+        assert_eq!(index.source_time(&rows[2], 3).unwrap(), at(2));
+        assert!(matches!(
+            index.source_time(&row(6, dec!(200)), 3),
+            Err(E::FeeMismatch)
+        ));
+    }
+
+    #[test]
+    fn ambiguous_same_availability_and_future_source_fail_closed() {
+        let roles = [role()];
+        let records = [trade(1, 1, 4, dec!(100)), trade(2, 2, 4, dec!(100))];
+        let index = ConsumerTrades::new(&roles, &records).unwrap();
+        let required = HashSet::from([(Venue::Binance, "BNB", "USDT")]);
+        assert!(matches!(
+            index.source_time(&row(4, dec!(100)), 2),
+            Err(E::FeeMismatch)
+        ));
+        assert!(matches!(
+            index.compare_coverage(&[row(4, dec!(100))], &required),
+            Err(E::FeeMismatch)
+        ));
+        assert!(matches!(
+            ConsumerTrades::new(&roles, &[trade(1, 5, 4, dec!(100))]),
+            Err(E::Interval)
+        ));
     }
 }
