@@ -156,6 +156,23 @@ impl OrderExecutor for MatchingEngineOrderExecutor {
         self.lock_engine().cost_observation(instrument)
     }
 
+    fn simulated_ioc_rules(
+        &self,
+        instrument: &apexes_core::Instrument,
+    ) -> Option<apexes_core::SymbolRules> {
+        if instrument.venue != apexes_core::Venue::Binance
+            || instrument.asset_class != apexes_core::AssetClass::Spot
+        {
+            return None;
+        }
+        match self.lock_engine().execution_policy() {
+            crate::SimulatedExecution::BoundedSpotIoc { rules, .. } => {
+                rules.get(&instrument.symbol).cloned()
+            }
+            crate::SimulatedExecution::UnrestrictedMarket => None,
+        }
+    }
+
     fn cancel_simulated_working(&self) -> Result<Vec<OrderId>, ApexesError> {
         let mut engine = self.lock_engine();
         let ids = engine.cancel_all_working();
