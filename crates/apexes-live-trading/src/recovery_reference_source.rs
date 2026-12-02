@@ -89,10 +89,18 @@ fn refuse() -> SuccessorInspectionError {
     SuccessorContinuityError::SourceEvidence.into()
 }
 
-// Reject cheap structural and aggregate capacity failures before invoking
+// Reject structural and aggregate encoded capacity failures before invoking
 // the original strategy recovery replay. Exact journal/manifest/event
 // verification still follows successful reference coverage qualification.
 fn preflight_sources(sources: &[DepthSourceSelection<'_>]) -> Result<(), SuccessorInspectionError> {
+    preflight_sources_with_budget(sources, MAX_BYTES)
+}
+
+fn preflight_sources_with_budget(
+    sources: &[DepthSourceSelection<'_>],
+    budget: usize,
+) -> Result<(), SuccessorInspectionError> {
+    let budget = budget.min(MAX_BYTES);
     if sources.is_empty() || sources.len() > MAX_SOURCES {
         return Err(refuse());
     }
@@ -105,7 +113,7 @@ fn preflight_sources(sources: &[DepthSourceSelection<'_>]) -> Result<(), Success
             .checked_add(source.journal.journal.len())
             .ok_or_else(refuse)?;
         if total > MAX_EVENTS
-            || bytes > MAX_BYTES
+            || bytes > budget
             || source.events.is_empty()
             || source.manifest.partitions.len() > MAX_EVENTS
             || source.manifest.definition.streams.len() != 1
@@ -114,11 +122,27 @@ fn preflight_sources(sources: &[DepthSourceSelection<'_>]) -> Result<(), Success
         {
             return Err(refuse());
         }
+        bytes = bytes
+            .checked_add(
+                serde_json::to_vec(source.manifest)
+                    .map_err(|_| refuse())?
+                    .len(),
+            )
+            .ok_or_else(refuse)?;
+        if bytes > budget {
+            return Err(refuse());
+        }
         for event in source.events {
             let MarketEvent::Depth(depth) = event else {
                 return Err(refuse());
             };
             if depth.bids.len() > 4096 || depth.asks.len() > 4096 || depth.symbol.len() > 128 {
+                return Err(refuse());
+            }
+            bytes = bytes
+                .checked_add(serde_json::to_vec(event).map_err(|_| refuse())?.len())
+                .ok_or_else(refuse)?;
+            if bytes > budget {
                 return Err(refuse());
             }
         }
@@ -158,50 +182,11 @@ fn qualify(
     if expected.len() != sources.len() {
         return Err(refuse());
     }
-    let mut total = 0usize;
-    let mut bytes = 0usize;
-    let mut ids = HashSet::new();
     let mut supported = vec![false; history.count];
     let mut result = Vec::new();
+    // Both public inspection paths have already checked the immutable
+    // source set's structural and encoded capacity bounds.
     for source in sources {
-        total = total.checked_add(source.events.len()).ok_or_else(refuse)?;
-        bytes = bytes
-            .checked_add(source.journal.journal.len())
-            .ok_or_else(refuse)?;
-        if total > MAX_EVENTS
-            || bytes > MAX_BYTES
-            || source.events.is_empty()
-            || source.manifest.partitions.len() > MAX_EVENTS
-            || source.manifest.definition.streams.len() != 1
-            || !ids.insert(source.source_id)
-            || source.manifest.definition.source_id != source.source_id
-        {
-            return Err(refuse());
-        }
-        bytes = bytes
-            .checked_add(
-                serde_json::to_vec(source.manifest)
-                    .map_err(|_| refuse())?
-                    .len(),
-            )
-            .ok_or_else(refuse)?;
-        if bytes > MAX_BYTES {
-            return Err(refuse());
-        }
-        for e in source.events {
-            let MarketEvent::Depth(d) = e else {
-                return Err(refuse());
-            };
-            if d.bids.len() > 4096 || d.asks.len() > 4096 || d.symbol.len() > 128 {
-                return Err(refuse());
-            }
-            bytes = bytes
-                .checked_add(serde_json::to_vec(e).map_err(|_| refuse())?.len())
-                .ok_or_else(refuse)?;
-            if bytes > MAX_BYTES {
-                return Err(refuse());
-            }
-        }
         if format!("{:x}", Sha256::digest(source.journal.journal.as_bytes()))
             != source.journal_sha256
             || depth_source_manifest_sha256(source.manifest)? != source.manifest_sha256
