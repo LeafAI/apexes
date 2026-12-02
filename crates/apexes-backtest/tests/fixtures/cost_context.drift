@@ -8,9 +8,11 @@ function on_market_event(event, ctx) {
     let maker = cost.estimate_fee(99, "maker");
     if (cost.maker_fee_bps == 0 && cost.taker_fee_bps == 0) {
         if (taker != 0 || maker != 0) { return []; }
+        if (cost.estimate_fee(0.00000000000000000000000001, "maker") != 0) { return []; }
     } else {
         if (cost.maker_fee_bps != 5 || cost.taker_fee_bps != 10 ||
             taker != 0.1 || maker != 0.0495) { return []; }
+        if (cost.estimate_fee(0.00000000000000000000000001, "maker") != null) { return []; }
     }
     if (cost.estimate_fee(0, "maker") != null ||
         cost.estimate_fee(-1, "taker") != null) { return []; }
