@@ -4,7 +4,6 @@ import argparse
 import base64
 import contextlib
 import hashlib
-import http.client
 import json
 import os
 from pathlib import Path
@@ -204,10 +203,24 @@ def qualify():
                     time.sleep(0.12)
                 require(request(port, valid, method="POST") == 405, "non-GET accepted")
                 require(len(engine.seen) + len(market.seen) == count, "unintended route reached upstream")
+                # Saturate only the local mock endpoint; rate-limit refusal
+                # must happen before forwarding to either upstream.
+                time.sleep(1.2)
+                throttled = 0
+                accepted = 0
+                count = len(engine.seen)
+                for _ in range(40):
+                    status = request(port, valid)
+                    require(status in (101, 429), "unexpected burst result")
+                    throttled += status == 429
+                    accepted += status == 101
+                require(throttled > 0 and accepted > 0, "rate limit not exercised")
+                require(len(engine.seen) - count == accepted, "throttled request reached upstream")
+
     return {"kind": "synthetic_loopback_mtls", "valid_control_and_market_upgrade": True,
             "missing_foreign_expired_revoked_wrong_purpose_refused": True,
             "wrong_server_identity_refused": True, "bearer_forwarded": True,
-            "forwarded_identity_stripped": True, "unexpected_routes_refused": True,
+            "forwarded_identity_stripped": True, "unexpected_routes_refused": True, "request_rate_limit_verified": True,
             "deployment_qualified": False}
 
 
