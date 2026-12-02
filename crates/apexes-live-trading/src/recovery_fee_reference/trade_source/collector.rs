@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::Path};
 
+pub mod manifest;
+
 const MAX_COMPLETION: usize = 4096;
 const MAX_WIRE: usize = 8 * 1024 * 1024;
 

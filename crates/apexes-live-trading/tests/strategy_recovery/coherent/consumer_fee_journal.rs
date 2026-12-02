@@ -930,6 +930,10 @@ async fn qualify_wire_journal(
     let start = source.predecessor.cursor.observed_at;
     let end = source.boundary.checkpoint.cursor.observed_at;
     let mut outputs = Vec::new();
+    let retained_dir =
+        std::env::temp_dir().join(format!("apexes-manifest-journal-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&retained_dir).unwrap();
+    let mut entries = Vec::new();
     for instrument in instruments {
         let mut scoped: Vec<_> = rows
             .iter()
@@ -952,6 +956,11 @@ async fn qualify_wire_journal(
         };
         let receipt_bytes = serde_json::to_vec(&receipt).unwrap();
         let receipt_digest = format!("{:x}", Sha256::digest(&receipt_bytes));
+        let child = retained_dir.join(&instrument.symbol);
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("completion.json"), &receipt_bytes).unwrap();
+        std::fs::write(child.join("trades.json"), &wire).unwrap();
+        entries.push(json!({"symbol":instrument.symbol,"completion_sha256":receipt_digest}));
         outputs.push(
             CollectorSelection {
                 receipt_sha256: &receipt_digest,
@@ -1005,6 +1014,91 @@ async fn qualify_wire_journal(
         .await
         .is_err()
     );
+    if instruments.len() > 1 {
+        use live::recovery_fee_reference::trade_source::collector::manifest::CollectorManifestSelection;
+        // CLI field order is part of the canonical receipt contract.
+        #[derive(serde::Serialize)]
+        struct Entry {
+            symbol: String,
+            completion_sha256: String,
+        }
+        #[derive(serde::Serialize)]
+        struct Manifest {
+            version: u32,
+            network: BinanceNetwork,
+            start: chrono::DateTime<Utc>,
+            end: chrono::DateTime<Utc>,
+            entries: Vec<Entry>,
+            upstream_completeness_verified: bool,
+        }
+        let manifest_bytes = serde_json::to_vec(&Manifest {
+            version: 1,
+            network,
+            start,
+            end,
+            entries: entries
+                .iter()
+                .map(|e| Entry {
+                    symbol: e["symbol"].as_str().unwrap().into(),
+                    completion_sha256: e["completion_sha256"].as_str().unwrap().into(),
+                })
+                .collect(),
+            upstream_completeness_verified: false,
+        })
+        .unwrap();
+        let hash = format!("{:x}", Sha256::digest(&manifest_bytes));
+        let symbols: Vec<_> = instruments.iter().map(|i| i.symbol.clone()).collect();
+        let manifest = CollectorManifestSelection {
+            sha256: &hash,
+            network,
+            symbols: &symbols,
+            start,
+            end,
+            inspected_at: selected.inspected_at,
+        };
+        assert!(
+            Box::pin(coherent.inspect_manifest_qualified_fee_journal(
+                store,
+                url,
+                instruments,
+                selected,
+                pair,
+                &manifest,
+                &retained_dir
+            ))
+            .await
+            .is_err()
+        );
+        std::fs::write(retained_dir.join("set-completion.json"), &manifest_bytes).unwrap();
+        let qualified = Box::pin(coherent.inspect_manifest_qualified_fee_journal(
+            store,
+            url,
+            instruments,
+            selected,
+            pair,
+            &manifest,
+            &retained_dir,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(qualified.rates, marks.rates);
+        assert_eq!(qualified.symbols, marks.symbols);
+        std::fs::write(retained_dir.join(&symbols[0]).join("trades.json"), b"[]").unwrap();
+        assert!(
+            Box::pin(coherent.inspect_manifest_qualified_fee_journal(
+                store,
+                url,
+                instruments,
+                selected,
+                pair,
+                &manifest,
+                &retained_dir
+            ))
+            .await
+            .is_err()
+        );
+    }
+    std::fs::remove_dir_all(retained_dir).unwrap();
     let mut changed = rows.clone();
     changed[0]["q"] = json!("999");
     let mut missing = rows.clone();
