@@ -3,6 +3,13 @@
 use apexes_core::{Instrument, MarketEvent, SymbolRules};
 use std::collections::HashMap;
 
+/// Origin of the rules exposed to a callback. Session configuration is
+/// not evidence that the rules were effective at the event timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleContextSource {
+    SessionSupplied,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct InstrumentContext<'a> {
     instrument: &'a Instrument,
@@ -36,6 +43,11 @@ impl<'a> InstrumentContext<'a> {
     /// Session-supplied rules, not a claim of current exchange validity.
     pub fn rules(self) -> Option<&'a SymbolRules> {
         self.rules
+    }
+
+    /// No source is returned when the rule snapshot itself is absent.
+    pub fn rules_source(self) -> Option<RuleContextSource> {
+        self.rules.map(|_| RuleContextSource::SessionSupplied)
     }
 
     pub fn matches(self, event: &MarketEvent) -> bool {
