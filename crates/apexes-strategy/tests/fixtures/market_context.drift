@@ -6,7 +6,7 @@ function on_market_event(event, ctx) {
         ctx.market.lot_size != 0.001 || ctx.market.multiplier != 1) { return []; }
     if (ctx.ledger_balance("missing") != null || ctx.get_balance("missing") != 0) { return []; }
     if (ctx.ledger_balance("BTC") != 0 || ctx.ledger_balance("USDT") != 100) { return []; }
-    if (ctx.market.rules == null) { return []; }
+    if (ctx.market.rules == null || ctx.market.rules_source != "session_supplied") { return []; }
     if (ctx.market.rules.quantity_step != 0.01 ||
         ctx.market.rules.min_quantity != 0.02 ||
         ctx.market.rules.max_quantity != 10 ||

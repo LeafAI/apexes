@@ -800,6 +800,10 @@ fn market_context_uses_unique_event_instrument_and_distinguishes_missing_balance
             margin_status: &HashMap::new(),
             now: Utc::now(),
         };
+        assert_eq!(
+            ctx.market.unwrap().rules_source(),
+            Some(apexes_strategy::RuleContextSource::SessionSupplied)
+        );
         assert_eq!(ctx.ledger_balance("BTC"), Some(Decimal::ZERO));
         assert_eq!(ctx.ledger_balance("missing"), None);
         let intents = strategy.on_market_event(&event, &ctx);
@@ -808,6 +812,7 @@ fn market_context_uses_unique_event_instrument_and_distinguishes_missing_balance
         let empty_rules = HashMap::new();
         ctx.market = InstrumentContext::for_event(&event, &single, &empty_rules);
         assert!(ctx.market.unwrap().rules().is_none());
+        assert!(ctx.market.unwrap().rules_source().is_none());
         assert!(strategy.on_market_event(&event, &ctx).is_empty());
         let mut other = instrument;
         other.asset_class = AssetClass::Perpetual;
