@@ -149,6 +149,70 @@ mod tests {
     }
 
     #[test]
+    fn crossing_cost_scales_with_quantity_and_checks_precision_and_capacity() {
+        let mut b = book();
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Buy, dec!(3)),
+            Some(dec!(3))
+        );
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Sell, dec!(2)),
+            Some(dec!(2))
+        );
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Buy, dec!(0.25)),
+            Some(dec!(0.25))
+        );
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Buy, dec!(3.01)),
+            None
+        );
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Sell, Decimal::ZERO),
+            None
+        );
+        b.best_bid.as_mut().unwrap().price = dec!(1);
+        b.best_ask.as_mut().unwrap().price = dec!(2);
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Buy, Decimal::new(1, 28)),
+            None
+        );
+        b.best_ask.as_mut().unwrap().price = Decimal::MAX;
+        b.best_ask.as_mut().unwrap().quantity = Decimal::MAX;
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Buy, Decimal::MAX),
+            None
+        );
+    }
+
+    #[test]
+    fn invalid_snapshots_do_not_publish_spread_but_empty_depth_is_valid() {
+        let mut b = book();
+        assert!(b.is_fresh_and_valid());
+        assert_eq!(b.spread(), Some(dec!(2)));
+        b.best_ask = None;
+        assert!(b.is_fresh_and_valid());
+        assert_eq!(b.spread(), None);
+        b.best_bid = None;
+        assert!(b.is_fresh_and_valid());
+        b = book();
+        b.best_ask.as_mut().unwrap().price = dec!(98);
+        assert!(!b.is_fresh_and_valid());
+        assert_eq!(b.spread(), None);
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Buy, Decimal::ONE),
+            None
+        );
+        b = book();
+        b.best_bid.as_mut().unwrap().quantity = Decimal::ZERO;
+        assert!(!b.is_fresh_and_valid());
+        b = book();
+        b.decision_at += TimeDelta::nanoseconds(1);
+        assert!(!b.is_fresh_and_valid());
+        assert_eq!(b.spread(), None);
+    }
+
+    #[test]
     fn spread_crossing_estimate_requires_full_selected_level() {
         let b = book();
         assert_eq!(
