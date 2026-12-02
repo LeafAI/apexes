@@ -104,6 +104,16 @@ impl ContinuedTimerCapture {
         self.link
             .verify(opening.previous, &self.timers, opening.scope)
             .map_err(refused)?;
+        if opening.previous.pending.pending.watermark < opening.checkpoint.cursor.observed_at
+            || crate::timer_history::advance_market_cursor(
+                opening.checkpoint.cursor,
+                &self.timers.pending.capture.turns,
+            )
+            .map_err(refused)?
+                != self.closing.cursor
+        {
+            return Err(refused("continuation timer cursor mismatch"));
+        }
         let actual = apexes_strategy::checkpoint::verify_checkpoint(
             &self.envelope,
             &self.closing.identity,
