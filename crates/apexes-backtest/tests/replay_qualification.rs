@@ -2257,7 +2257,11 @@ async fn cross_margin_context_shares_account_ratio_across_two_simulated_position
                 let eth = &ctx.margin_status[OTHER];
                 assert_eq!(btc.margin_ratio, eth.margin_ratio);
                 assert_eq!(m.margin_ratio, btc.margin_ratio);
-                assert!(m.margin_ratio.is_some_and(|r| r > dec!(1000)));
+                // Two fills at 100, each with 10 allocated and 0.1 fee;
+                // current local equity implementation sums cash balances.
+                // Maintenance: 0.5 + 0.5 = 1. No external valuation claim.
+                assert_eq!(ctx.balances["USDT"], dec!(9979.8));
+                assert_eq!(m.margin_ratio, Some(dec!(9979.8)));
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
             Vec::new()
