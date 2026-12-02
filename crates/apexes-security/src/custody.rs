@@ -198,3 +198,106 @@ pub mod broker {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Fixture {
+        pair: Ed25519KeyPair,
+        calls: AtomicUsize,
+    }
+
+    impl Fixture {
+        fn new(seed: u8) -> Self {
+            Self {
+                pair: Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap(),
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn binding(&self, version: &str, purpose: Purpose) -> KeyBinding {
+            KeyBinding::new(version.into(), self.pair.public_key().as_ref().try_into().unwrap(), purpose).unwrap()
+        }
+    }
+
+    impl Provider for Fixture {
+        fn sign(&self, _: &KeyBinding, message: &[u8]) -> Result<[u8; 64], Refusal> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.pair.sign(message).as_ref().try_into().unwrap())
+        }
+    }
+
+    #[test]
+    fn signs_exact_bytes_and_refuses_wrong_purpose_and_key() {
+        let fixture = Fixture::new(7);
+        let binding = fixture.binding("wallet-v1", Purpose::SolanaMessage);
+        let wrong = Fixture::new(9);
+        let signer = VerifiedSigner::new(binding.clone(), fixture);
+        let message = b"synthetic Solana message bytes";
+        let signature = signer.sign(Purpose::SolanaMessage, message).unwrap();
+        assert!(binding.verify(message, &signature).is_ok());
+        assert_eq!(binding.verify(b"changed", &signature), Err(Refusal::InvalidSignature));
+        assert_eq!(signer.sign(Purpose::BinanceSubscription, message), Err(Refusal::InvalidMessage));
+        assert_eq!(signer.sign(Purpose::SolanaMessage, &[]), Err(Refusal::InvalidMessage));
+        assert_eq!(signer.sign(Purpose::SolanaMessage, &[0; MAX_MESSAGE_BYTES + 1]), Err(Refusal::InvalidMessage));
+        assert_eq!(signer.provider.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(VerifiedSigner::new(binding, wrong).sign(Purpose::SolanaMessage, message), Err(Refusal::InvalidSignature));
+    }
+
+    #[test]
+    fn rotation_requires_exact_prior_and_new_identity() {
+        let first = Fixture::new(7);
+        let second = Fixture::new(8);
+        let old = first.binding("v1", Purpose::SolanaMessage);
+        let next = second.binding("v2", Purpose::SolanaMessage);
+        assert_eq!(old.rotate(&old, next.clone()).unwrap(), next);
+        assert_eq!(old.rotate(&next, next.clone()), Err(Refusal::RotationConflict));
+        assert_eq!(old.rotate(&old, first.binding("v2", Purpose::SolanaMessage)), Err(Refusal::RotationConflict));
+        assert_eq!(old.rotate(&old, second.binding("v1", Purpose::SolanaMessage)), Err(Refusal::RotationConflict));
+        assert_eq!(old.rotate(&old, second.binding("v2", Purpose::BinanceSubscription)), Err(Refusal::RotationConflict));
+        assert!(!format!("{old:?}").contains("v1"));
+        assert!(KeyBinding::new("bad/version".into(), [7; 32], Purpose::SolanaMessage).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broker_protocol_and_refusal() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signer.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let fixture = Fixture::new(4);
+        let binding = fixture.binding("wallet-v1", Purpose::SolanaMessage);
+        let worker = std::thread::spawn(move || {
+            for refuse in [false, true] {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut header = [0; 10];
+                peer.read_exact(&mut header).unwrap();
+                assert_eq!(&header[..4], b"AXS1");
+                assert_eq!(header[4], Purpose::SolanaMessage.code());
+                assert_eq!(header[5], 9);
+                let size = u32::from_be_bytes(header[6..10].try_into().unwrap()) as usize;
+                let mut payload = vec![0; size + 9];
+                peer.read_exact(&mut payload).unwrap();
+                assert_eq!(&payload[..9], b"wallet-v1");
+                assert_eq!(&payload[9..], b"test-message");
+                if refuse {
+                    peer.write_all(&[1]).unwrap();
+                } else {
+                    peer.write_all(&[0]).unwrap();
+                    peer.write_all(fixture.pair.sign(&payload[9..]).as_ref()).unwrap();
+                }
+            }
+        });
+        let signer = VerifiedSigner::new(binding, broker::LocalBroker::new(path).unwrap());
+        assert!(signer.sign(Purpose::SolanaMessage, b"test-message").is_ok());
+        assert_eq!(signer.sign(Purpose::SolanaMessage, b"test-message"), Err(Refusal::Unavailable));
+        worker.join().unwrap();
+    }
+}
