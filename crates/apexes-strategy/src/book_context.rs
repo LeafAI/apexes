@@ -87,9 +87,15 @@ impl BookObservation {
             .checked_sub(bid.price)?
             .checked_div(Decimal::TWO)?;
         let midpoint = bid.price.checked_add(half_spread)?;
+        // Rounding must not collapse a genuinely positive spread into zero
+        // or move its midpoint onto either quoted level.
+        if half_spread <= Decimal::ZERO || midpoint <= bid.price || midpoint >= ask.price {
+            return None;
+        }
         half_spread
             .checked_div(midpoint)?
             .checked_mul(Decimal::from(10000))
+            .filter(|bps| *bps > Decimal::ZERO)
     }
 }
 
