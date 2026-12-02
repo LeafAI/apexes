@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent 11.3 increment (issue #276): [loopback mTLS edge](network-mtls.md) adds opt-in certificate-authenticated exact WebSocket routes, revocation and bearer preservation with real local TLS qualification. Remote network, production certificates and DDoS qualification remain open.
+
 Independent 11.1 increment (issue #275): [external Ed25519 custody](key-custody.md) adds pinned key-version/purpose bindings, exact-message verification, a bounded Unix broker, optional durable audit and a Binance subscription adapter. Actual hardware custody, broker authorization, wallet and REST execution integration remain open.
 
 Independent 10.3 increment (issue #273): [database fencing and frozen recovery](ha-fencing.md) qualifies single-primary epoch ownership, checkpoint compare-and-append, concurrent races and isolated frozen backup/restore. External execution fencing, replication and deployment RPO/RTO remain open.
