@@ -88,3 +88,22 @@ are required. Real KMS/HSM provisioning, hardware attestation, broker
 authorization, durable rotation orchestration, wallet transaction
 validation, REST signing and live end-to-end qualification remain open.
 Feature 11.1 remains unchanged in the authoritative feature table.
+
+## Supervisor local private files (#458)
+
+Supervisor token/config writes and child log opens validate the opened
+leaf descriptor: regular file, effective-user ownership, exactly one
+hard link, and no symlink traversal at the leaf. Opens are nonblocking
+so an unexpected FIFO does not wait for a peer. Existing file permissions
+are tightened to 0600 before truncation or append, using the descriptor
+rather than a separate path lookup. Token discovery refuses nonprivate
+files, invalid UTF-8, empty tokens and inputs larger than 4096 bytes.
+
+The supervisor home and all parent directories must still be private
+and controlled by its owner. This is not hostile-parent traversal defense,
+atomic crash-safe credential replacement, or recovery of previously exposed
+credentials. Rotate any token that may already have been disclosed.
+
+```sh
+cargo test --locked -p apexes-supervisor secrets::tests
+```
