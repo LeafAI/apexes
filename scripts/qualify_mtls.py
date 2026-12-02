@@ -16,7 +16,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from mtls_fixture import create_fixture
+from mtls_fixture import create_fixture, openssl
 
 ROOT = Path(__file__).resolve().parents[1]
 HOST = "apexes-control.local"
@@ -216,11 +216,21 @@ def qualify():
                     accepted += status == 101
                 require(throttled > 0 and accepted > 0, "rate limit not exercised")
                 require(len(engine.seen) - count == accepted, "throttled request reached upstream")
+            # Revoke the formerly valid certificate and start a fresh proxy.
+            # Restart, rather than graceful reload, is required to drop old tunnels.
+            openssl(tls, "ca", "-batch", "-config", "ca.cnf", "-revoke", "valid.crt")
+            openssl(tls, "ca", "-batch", "-config", "ca.cnf", "-gencrl", "-out", "client-ca.crl")
+            count = len(engine.seen) + len(market.seen)
+            with proxy(root) as process:
+                ready(port, process)
+                reject_client(port, context(tls, "valid"))
+                require(len(engine.seen) + len(market.seen) == count, "revoked identity reached upstream after restart")
+
 
     return {"kind": "synthetic_loopback_mtls", "valid_control_and_market_upgrade": True,
             "missing_foreign_expired_revoked_wrong_purpose_refused": True,
             "wrong_server_identity_refused": True, "bearer_forwarded": True,
-            "forwarded_identity_stripped": True, "unexpected_routes_refused": True, "request_rate_limit_verified": True,
+            "forwarded_identity_stripped": True, "unexpected_routes_refused": True, "request_rate_limit_verified": True, "updated_crl_enforced_after_restart": True,
             "deployment_qualified": False}
 
 
