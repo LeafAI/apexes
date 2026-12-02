@@ -111,3 +111,38 @@ lock, and it does not prevent files or policy from changing afterwards.
 It does not execute or switch binaries, establish health or authorize
 trading/deployment. Authenticated provenance, atomic live switching,
 reconciliation and fencing remain separate work.
+
+## Offline workload assignment (#473)
+
+Create an independently reviewed workload manifest with exactly these fields:
+`schema_version` (1), `generation`, `policy_state_sha256` (from the selected
+policy snapshot), `shadow_only` (true), and `workloads` (1–10,000 distinct
+stable identifiers using the existing cohort identifier grammar). Retain the
+exact manifest bytes and expected SHA-256 independently. Then run:
+
+```sh
+python3 scripts/canary_routing.py --database /private/canary.db \
+  --genesis-release /private/genesis.json --manifest /private/workloads.json \
+  --manifest-sha256 "$EXPECTED_MANIFEST_SHA256"
+```
+
+The read-only command refuses a missing journal, mismatched generation or
+state digest, duplicate identifiers/JSON fields, unsafe manifest leaves,
+and manifests over 1 MiB. It sorts the identifiers, assigns each exactly
+one stable or candidate release using the existing cohort hash, and emits
+counts, the manifest commitment and deterministic assignment digest. With
+no candidate, all workloads select stable. A subsequent observed policy
+change invalidates the receipt. The threshold is probabilistic over
+workload identities, not a hard cap on this manifest or execution volume.
+
+Keep all inputs and ancestors private and immutable during inspection.
+The receipt contains workload identifiers; retain it privately. It does not
+verify actual artifact bytes, authenticate workload eligibility, acquire
+health evidence, execute or dispatch workloads, or lock the policy for later
+use. Both execution_authorized and deployment_authorized are always false.
+Use the separate artifact verifier for selected release bytes. Real shadow
+execution, deployment fencing and live rollback remain unqualified.
+
+```sh
+python3 -m unittest discover -s scripts -p test_canary_routing.py -v
+```
