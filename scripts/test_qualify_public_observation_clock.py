@@ -32,6 +32,27 @@ class ClockTest(unittest.TestCase):
         for ns in (self.start, 2_200_000_000_123_456_789):
             self.assertLessEqual(abs(clock.decode(clock.encode(ns), ns) - ns), 1)
 
+    def test_retained_sample_replay_rejects_changed_calculations_and_packets(self):
+        packet = self.packet()
+        stamp = clock.encode(self.start)
+        result = self.validate(packet)
+        evidence = {**result, "request_stamp_hex": stamp.hex(), "response_hex": packet.hex()}
+        self.assertEqual(clock.replay_sample(evidence), result)
+        for key, value in (
+            ("offset_lower_ns", result["offset_lower_ns"] + 1),
+            ("stratum", True), ("rtt_ns", -1),
+            ("request_stamp_hex", "00" * 8),
+            ("response_hex", packet.hex().upper()),
+            ("response_hex", "00" * 513),
+            ("response_hex", packet[:47].hex()),
+            ("local_start_ns", self.start + 1000),
+        ):
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(ValueError):
+                    clock.replay_sample({**evidence, key: value})
+        with self.assertRaises(ValueError):
+            clock.replay_sample({})
+
     def test_reject_invalid_evidence(self):
         mutations = [
             (0, bytes([0xe4])), (0, bytes([0x23])),
