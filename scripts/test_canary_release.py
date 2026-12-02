@@ -1,5 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
+import subprocess
+import sys
 import sqlite3
 import tempfile
 import unittest
@@ -89,6 +92,20 @@ class CanaryTests(unittest.TestCase):
         self.assertLess(sum(first), 150)
         with self.assertRaises(ValueError):
             cohort(B, "worker", 1001)
+
+    def test_cli_inspect_and_apply_refuses_duplicate_keys(self):
+        genesis = self.path.parent / "genesis.json"
+        genesis.write_text(json.dumps(A))
+        cmd = self.path.parent / "command.json"
+        cmd.write_text('{"kind":"stage","kind":"rollback"}')
+        cli = [sys.executable, str(Path(__file__).with_name("canary_release.py")),
+               "--database", str(self.path), "--genesis-release", str(genesis)]
+        result = subprocess.run(cli + ["inspect"], capture_output=True, text=True, check=True)
+        self.assertFalse(json.loads(result.stdout)["deployment_authorized"])
+        result = subprocess.run(cli + ["apply", "--operation", "dup", "--command", str(cmd)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.j.read()["generation"], 0)
 
     def test_replay_rejects_changed_retained_state(self):
         self.stage()

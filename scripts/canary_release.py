@@ -185,3 +185,43 @@ class Journal:
             updated = transition(current, command, now)
             db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)", (updated["generation"], operation, encoded, now, canonical(updated)))
             return {"historical_retry": False, "decision_state": updated, "current_state": updated}
+
+
+def read_document(path):
+    from production_release_gate import unique_pairs
+
+    with Path(path).open("rb") as stream:
+        data = stream.read(8193)
+    require(len(data) <= 8192, "oversized document")
+    return json.loads(data, object_pairs_hook=unique_pairs)
+
+
+def main():
+    import argparse
+    import sys
+    import time
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--database", required=True, type=Path)
+    parser.add_argument("--genesis-release", required=True, type=Path)
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("inspect")
+    apply = sub.add_parser("apply")
+    apply.add_argument("--operation", required=True)
+    apply.add_argument("--command", required=True, type=Path)
+    args = parser.parse_args()
+    try:
+        journal = Journal(args.database, read_document(args.genesis_release))
+        if args.action == "inspect":
+            result = {"current_state": journal.read()}
+        else:
+            result = journal.apply(args.operation, read_document(args.command), int(time.time()))
+        print(canonical({"deployment_authorized": False, "shadow_policy_only": True, **result}))
+    except (ValueError, TypeError, KeyError, OSError, sqlite3.Error):
+        print("canary policy refused or unavailable", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
