@@ -195,6 +195,25 @@ impl OpeningObservationEvidence {
         Ok(())
     }
 
+    /// Exclusively retain records matching the independently selected opening
+    /// evidence. Preserve the returned file digest independently. No claim of
+    /// actual source completeness or executable recovery state is made.
+    pub fn retain_selected_timing_export(
+        &self,
+        path: &Path,
+        owner: &str,
+        checkpoint: &CheckpointReceipt,
+        scope: &[(Venue, String)],
+        records: &[CompletedObservation],
+    ) -> Result<String, ObservationEvidenceError> {
+        self.verify_history(owner, checkpoint, scope, records)?;
+        let export = ObservationTimingExport::from_selected_records(&self.history, scope, records)?;
+        let bytes = export.encode(scope)?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        write_receipt_file(path, &bytes).map_err(|_| ObservationEvidenceError::Encoding)?;
+        Ok(digest)
+    }
+
     /// Load timing-only evidence using an independently selected digest,
     /// owner, checkpoint and scope. Does not instantiate a strategy or
     /// establish upstream completeness or recovery authority.
