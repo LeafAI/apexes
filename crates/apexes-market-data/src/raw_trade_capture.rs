@@ -145,12 +145,7 @@ pub async fn capture_interval(
     end: DateTime<Utc>,
     max_wait: Duration,
 ) -> Result<Vec<u8>, String> {
-    use futures::{SinkExt, StreamExt};
-    use tokio_tungstenite::{
-        connect_async_with_config,
-        tungstenite::{Message, protocol::WebSocketConfig},
-    };
-    let mut interval = Interval::new(symbol, start, end)?;
+    let interval = Interval::new(symbol, start, end)?;
     let now = Utc::now();
     if start <= now
         || max_wait.is_zero()
@@ -164,14 +159,29 @@ pub async fn capture_interval(
         network.spot_public_capture_ws(),
         symbol.to_ascii_lowercase()
     );
+    capture_connection(interval, &url, max_wait).await
+}
+
+// Endpoint injection stays private; production callers can only choose the
+// centralized exchange network. Tests use a controlled loopback server.
+async fn capture_connection(
+    mut interval: Interval,
+    url: &str,
+    max_wait: Duration,
+) -> Result<Vec<u8>, String> {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        connect_async_with_config,
+        tungstenite::{Message, protocol::WebSocketConfig},
+    };
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME_BYTES))
         .max_frame_size(Some(MAX_FRAME_BYTES));
     tokio::time::timeout(max_wait, async {
-        let (mut socket, _) = connect_async_with_config(&url, Some(config), false)
+        let (mut socket, _) = connect_async_with_config(url, Some(config), false)
             .await
             .map_err(|_| "raw trade connection failed")?;
-        if Utc::now() >= start {
+        if Utc::now() >= interval.start {
             return Err("connection established after opening boundary".into());
         }
         loop {
