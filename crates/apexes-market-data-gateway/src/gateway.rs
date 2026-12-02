@@ -570,4 +570,41 @@ mod tests {
         assert_eq!(receive_bounded(&mut recovered).await, next);
         assert_eq!(gateway.books.lock().await.occupancy(), (2, 4));
     }
+
+    #[tokio::test]
+    async fn multi_book_stream_end_clears_all_snapshots_after_churn() {
+        let mock = MockMarketDataProvider::new();
+        let handle = mock.handle();
+        let gateway =
+            Gateway::with_cache_limits(Box::new(mock), 16, CacheLimits::try_new(8, 2, 16).unwrap());
+        let mut witness = gateway.subscribe();
+        gateway.connect(&[sample_instrument()]).await.unwrap();
+        for book in 0..8 {
+            let event = fixture_depth(book, 1, true);
+            handle.push_event(event.clone());
+            assert_eq!(receive_bounded(&mut witness).await, event);
+        }
+        let (snapshots, mut late) = gateway.subscribe_with_snapshots().await;
+        assert_eq!(snapshots.len(), 8);
+        handle.close_stream();
+        let mut invalidated = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let event = receive_bounded(&mut witness).await;
+            assert_eq!(receive_bounded(&mut late).await, event);
+            let MarketEvent::Depth(update) = event else {
+                panic!("expected invalidation")
+            };
+            assert!(update.is_invalidation());
+            assert!(invalidated.insert(update.symbol));
+        }
+        assert_eq!(invalidated.len(), 8);
+        assert!(gateway.subscribe_with_snapshots().await.0.is_empty());
+        assert_eq!(gateway.books.lock().await.occupancy(), (0, 0));
+        assert!(
+            gateway
+                .metrics()
+                .render()
+                .contains("apexes_gateway_cache_invalidations_total 8\n")
+        );
+    }
 }
