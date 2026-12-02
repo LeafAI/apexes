@@ -103,17 +103,33 @@ def sample(address):
         return validate(packet, stamp, start, end, elapsed)
 
 
+def sample_phase(phase, server, address):
+    context = {"phase": phase, "server": server, "address": address[4][0]}
+    try:
+        result = sample(address)
+    except (OSError, ValueError) as error:
+        print(json.dumps({**context, "status": "failed",
+                          "error_type": type(error).__name__,
+                          "reason": str(error)}), flush=True)
+        raise
+    print(json.dumps({**context, "status": "passed", **result}), flush=True)
+
+
 def run(server, probe=PROBE):
-    addresses = socket.getaddrinfo(server, 123, type=socket.SOCK_DGRAM)
-    if not addresses:
-        raise ValueError("no NTP address")
+    try:
+        addresses = socket.getaddrinfo(server, 123, type=socket.SOCK_DGRAM)
+        if not addresses:
+            raise ValueError("no NTP address")
+    except (OSError, ValueError) as error:
+        print(json.dumps({"phase": "resolve", "server": server,
+                          "status": "failed", "error_type": type(error).__name__,
+                          "reason": str(error)}), flush=True)
+        raise
     # Do not silently select a different source after failure.
     address = addresses[0]
     initial_mono = time.monotonic_ns()
     initial_wall = time.time_ns()
-    before = sample(address)
-    print(json.dumps({"phase": "before", "server": server,
-                      "address": address[4][0], **before}), flush=True)
+    sample_phase("before", server, address)
     try:
         subprocess.run(probe, check=True, timeout=180)
     except (OSError, subprocess.SubprocessError) as error:
@@ -124,10 +140,13 @@ def run(server, probe=PROBE):
     print(json.dumps({"phase": "probe", "status": "passed"}), flush=True)
     # Respect public NTP minimum spacing even if the probe finishes quickly.
     time.sleep(max(0, 4 - (time.monotonic_ns() - initial_mono) / NANO))
-    after = sample(address)
-    wall_check(initial_wall, time.time_ns(), time.monotonic_ns() - initial_mono)
-    print(json.dumps({"phase": "after", "server": server,
-                      "address": address[4][0], **after}), flush=True)
+    sample_phase("after", server, address)
+    try:
+        wall_check(initial_wall, time.time_ns(), time.monotonic_ns() - initial_mono)
+    except ValueError as error:
+        print(json.dumps({"phase": "span", "server": server,
+                          "status": "failed", "reason": str(error)}), flush=True)
+        raise
     print("PASS: sampled independent NTP consistency; not authenticated UTC traceability",
           flush=True)
 
