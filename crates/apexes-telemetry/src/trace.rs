@@ -209,7 +209,7 @@ fn local_client() -> Result<reqwest::Client, reqwest::Error> {
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ExportResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object_only")]
     partial_success: PartialSuccess,
 }
 
@@ -235,8 +235,32 @@ impl Default for RejectedCount {
     }
 }
 
+// Serde-derived structs also support positional sequences by default.
+// OTLP responses must be JSON objects, never positional arrays.
+fn object_only<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an OTLP response object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+}
+
 fn rejected_spans(body: &[u8], submitted: usize) -> Option<usize> {
-    let response: ExportResponse = serde_json::from_slice(body).ok()?;
+    let mut parser = serde_json::Deserializer::from_slice(body);
+    let response: ExportResponse = object_only(&mut parser).ok()?;
+    parser.end().ok()?;
     let rejected = match response.partial_success.rejected_spans {
         RejectedCount::Integer(value) => usize::try_from(value).ok()?,
         RejectedCount::Text(value) => {
