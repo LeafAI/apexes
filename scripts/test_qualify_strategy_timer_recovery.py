@@ -1,0 +1,40 @@
+"""Fail-closed qualification checks without requiring a running database."""
+import os
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+import qualify_strategy_timer_recovery as recovery
+
+
+class QualificationTests(unittest.TestCase):
+    def test_environment_replaces_database_selection_with_private_socket(self):
+        with patch.dict(os.environ, {recovery.TEST_DATABASE: "postgres://unrelated"}):
+            env = recovery.test_environment(Path("/tmp/apx-r-test/recovery-sock"))
+        url = urlsplit(env[recovery.TEST_DATABASE])
+        self.assertEqual(url.username, "qualification")
+        self.assertEqual(url.path, "/postgres")
+        self.assertEqual(parse_qs(url.query), {"host": ["/tmp/apx-r-test/recovery-sock"]})
+        self.assertEqual(env["RUSTFLAGS"], "-D warnings")
+
+    def test_exact_pass_required_not_empty_success_or_wrong_test(self):
+        name = recovery.TESTS[0]
+        summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;\n"
+        output = f"test {name} ... ok\n" + summary
+        recovery.require_exact_pass(output, name, 0)
+        for text, code in [
+            (output, 1),
+            (summary, 0),
+            (f"test {recovery.TESTS[1]} ... ok\n" + summary, 0),
+            (output.replace("1 passed", "0 passed"), 0),
+            (output.replace("0 ignored", "1 ignored"), 0),
+            (output.replace("... ok", "... FAILED"), 0),
+        ]:
+            with self.subTest(text=text, code=code):
+                with self.assertRaises(RuntimeError):
+                    recovery.require_exact_pass(text, name, code)
+
+
+if __name__ == "__main__":
+    unittest.main()
