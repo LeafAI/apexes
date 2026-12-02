@@ -26,6 +26,13 @@ pub struct HistoricalRuleSelection {
     pub expected_sha256: String,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleEvidenceEnvelope<T> {
+    version: u32,
+    evidence: T,
+}
+
 impl HistoricalRuleSelection {
     pub fn verify(
         &self,
@@ -36,6 +43,52 @@ impl HistoricalRuleSelection {
         self.evidence
             .verify_selected(&self.expected_sha256, instruments, execution, events)
     }
+    /// Verify the independently selected digest and configured scope without
+    /// claiming that any observations have been covered yet.
+    pub fn verify_selection_scope(
+        &self,
+        instruments: &[Instrument],
+        execution: &SimulatedExecution,
+    ) -> Result<(), String> {
+        if !valid_sha256(&self.expected_sha256) {
+            return Err("invalid selected historical rule digest".into());
+        }
+        if self.evidence.selected_sha256(instruments, execution)? != self.expected_sha256 {
+            return Err("selected historical rule digest mismatch".into());
+        }
+        Ok(())
+    }
+
+    /// Import canonical evidence against a separately selected commitment.
+    /// The replay runner must still qualify the original sealed observations.
+    pub fn decode_selected(
+        bytes: &[u8],
+        expected_sha256: &str,
+        instruments: &[Instrument],
+        execution: &SimulatedExecution,
+    ) -> Result<Self, String> {
+        if !valid_sha256(expected_sha256) {
+            return Err("invalid selected historical rule digest".into());
+        }
+        if bytes.is_empty() || bytes.len() > HistoricalRuleEvidence::MAX_DURABLE_BYTES {
+            return Err("historical rule evidence exceeds capacity or is empty".into());
+        }
+        let envelope: RuleEvidenceEnvelope<HistoricalRuleEvidence> = serde_json::from_slice(bytes)
+            .map_err(|_| "invalid historical rule evidence envelope")?;
+        if envelope.version != 1 {
+            return Err("unsupported historical rule evidence version".into());
+        }
+        let selection = Self {
+            evidence: envelope.evidence,
+            expected_sha256: expected_sha256.to_owned(),
+        };
+        selection.verify_selection_scope(instruments, execution)?;
+        if selection.evidence.encode_durable(instruments, execution)? != bytes {
+            return Err("noncanonical historical rule evidence envelope".into());
+        }
+        Ok(selection)
+    }
+
     /// Requalify the rule and dataset portions of a retained report against
     /// independently selected evidence and the original observations. This
     /// does not verify fills, performance or external source authenticity.
@@ -97,6 +150,32 @@ impl HistoricalRuleSelection {
 }
 
 impl HistoricalRuleEvidence {
+    /// Canonical evidence-only bytes; selection digest travels separately.
+    pub const MAX_DURABLE_BYTES: usize = 256 * 1024;
+
+    pub fn encode_durable(
+        &self,
+        instruments: &[Instrument],
+        execution: &SimulatedExecution,
+    ) -> Result<Vec<u8>, String> {
+        self.verify_scope(instruments, execution)?;
+        crate::bounded_evidence_json::encode(
+            &RuleEvidenceEnvelope {
+                version: 1,
+                evidence: self,
+            },
+            Self::MAX_DURABLE_BYTES,
+        )
+        .map_err(|error| match error {
+            crate::bounded_evidence_json::EncodeError::Capacity => {
+                "historical rule evidence exceeds capacity".into()
+            }
+            crate::bounded_evidence_json::EncodeError::Encoding => {
+                "historical rule evidence encoding failed".into()
+            }
+        })
+    }
+
     /// The selected policy must match exactly, not just the rule keys.
     pub fn verify_scope(
         &self,
@@ -394,6 +473,67 @@ mod tests {
             decoded
                 .verify_selected(&digest, &scope, &evidence.execution, &[bar(end)])
                 .is_err()
+        );
+    }
+    #[test]
+    fn durable_rule_evidence_requires_canonical_bytes_and_independent_selection() {
+        let (instrument, evidence) = fixture();
+        let scope = [instrument];
+        let execution = &evidence.execution;
+        let expected = evidence.selected_sha256(&scope, execution).unwrap();
+        let bytes = evidence.encode_durable(&scope, execution).unwrap();
+        let decoded =
+            HistoricalRuleSelection::decode_selected(&bytes, &expected, &scope, execution).unwrap();
+        assert_eq!(decoded.evidence, evidence);
+        assert_eq!(decoded.expected_sha256, expected);
+        assert!(
+            decoded
+                .verify(&scope, execution, &[event(evidence.effective_from)])
+                .is_ok()
+        );
+        let mut alternate = evidence.clone();
+        alternate.source_id = "alternate-source".into();
+        let alternate_bytes = alternate.encode_durable(&scope, execution).unwrap();
+        assert!(
+            HistoricalRuleSelection::decode_selected(
+                &alternate_bytes,
+                &expected,
+                &scope,
+                execution
+            )
+            .is_err()
+        );
+        let mut noncanonical = bytes.clone();
+        noncanonical.push(b' ');
+        assert!(
+            HistoricalRuleSelection::decode_selected(&noncanonical, &expected, &scope, execution)
+                .is_err()
+        );
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["version"] = serde_json::json!(2);
+        assert!(
+            HistoricalRuleSelection::decode_selected(
+                &serde_json::to_vec(&value).unwrap(),
+                &expected,
+                &scope,
+                execution
+            )
+            .is_err()
+        );
+        for invalid in [
+            Vec::new(),
+            vec![b' '; HistoricalRuleEvidence::MAX_DURABLE_BYTES + 1],
+        ] {
+            assert!(
+                HistoricalRuleSelection::decode_selected(&invalid, &expected, &scope, execution)
+                    .is_err()
+            );
+        }
+        assert!(
+            HistoricalRuleSelection::decode_selected(&bytes, "invalid", &scope, execution).is_err()
+        );
+        assert!(
+            HistoricalRuleSelection::decode_selected(&bytes, &expected, &[], execution).is_err()
         );
     }
 }
