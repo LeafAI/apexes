@@ -49,8 +49,13 @@ execution or order acceptance.
 Queue limit 1,024 completed spans, batch limit 64, one async HTTP worker
 per process, two-second request timeout, no retry or disk spool. A
 saturated or disconnected queue drops spans without blocking the
-trading path. Transport/non-2xx response drops the batch; HTTP success
-does not prove collector storage or complete acceptance. Best effort
+trading path. Transport errors, non-200 status, malformed/unsupported JSON and responses
+over 16 KiB count the whole batch as unconfirmed. A valid OTLP JSON
+response reports the exact rejected span count, including decimal-string
+int64 values. Zero rejected spans with a diagnostic warning is accepted;
+diagnostic text is never logged or retained. Only the canonical lower
+camel case response fields are supported; unknown fields are refused.
+HTTP success does not prove collector storage. Best effort
 only, with no guaranteed shutdown flush. Export uses fixed service and
 operation names, trace/span identifiers, times and a completion flag.
 No request/response, arbitrary tracing fields, errors, trade details,
@@ -72,7 +77,8 @@ cargo test --locked -p apexes-telemetry
 
 Tests exercise strict traceparent parsing, nested awaited scopes,
 cancellation, queue saturation, safe payload fields, HTTP delivery and
-collector failure using a mock local endpoint. Full workspace CI
+collector failure, partial rejection, invalid and oversized replies using
+a mock local endpoint. Full workspace CI
 compiles the production integration. Actual EMS/OMS/exchange and
 cross-process transport correlation, deployment collector retention,
 end-to-end log redaction audit and measured overhead remain open.
