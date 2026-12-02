@@ -147,18 +147,38 @@ def check(manifest, root, commit, release_sha256):
         os.close(fd)
 
 
+def verify_manifest(path, commit, release_sha256, expected_manifest):
+    require(isinstance(expected_manifest, str) and HEX.fullmatch(expected_manifest),
+            "invalid expected manifest digest")
+    path = Path(path)
+    root = open_directory(path.parent)
+    try:
+        leaf = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+        try:
+            raw = bytearray()
+            read_regular(leaf, MAX_MANIFEST, raw.extend)
+        finally:
+            os.close(leaf)
+        actual = hashlib.sha256(raw).hexdigest()
+        require(actual == expected_manifest, "manifest digest mismatch")
+        dossier = json.loads(raw, object_pairs_hook=unique_pairs)
+        result = check_open(dossier, root, commit, release_sha256)
+        result["manifest_sha256"] = actual
+        return result
+    finally:
+        os.close(root)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--release-sha256", required=True)
+    parser.add_argument("--manifest-sha256", required=True)
     args = parser.parse_args()
     try:
-        with args.manifest.open("rb") as stream:
-            raw = stream.read(MAX_MANIFEST + 1)
-        require(len(raw) <= MAX_MANIFEST, "manifest exceeds size limit")
-        dossier = json.loads(raw, object_pairs_hook=unique_pairs)
-        result = check(dossier, args.manifest.parent.resolve(), args.commit, args.release_sha256)
+        result = verify_manifest(args.manifest, args.commit, args.release_sha256,
+                                 args.manifest_sha256)
     except (ValueError, OSError, RecursionError):
         print("Invalid or unreadable release dossier", file=sys.stderr)
         return 2
