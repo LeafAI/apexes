@@ -137,14 +137,17 @@ fn valid_source(source: &SourceDepthEvidence) -> bool {
         return false;
     }
     for gap in &s.gaps {
+        // Partition validation above proves monotone, disjoint endpoints.
         let prev = s
             .segments
-            .iter()
-            .find(|seg| seg.end_index_exclusive == gap.first_invalidation_index);
+            .binary_search_by_key(&gap.first_invalidation_index, |seg| seg.end_index_exclusive)
+            .ok()
+            .map(|i| &s.segments[i]);
         let next = s
             .segments
-            .iter()
-            .find(|seg| seg.start_index == gap.end_index_exclusive);
+            .binary_search_by_key(&gap.end_index_exclusive, |seg| seg.start_index)
+            .ok()
+            .map(|i| &s.segments[i]);
         if gap.previous_valid_at != prev.map(|seg| seg.last_observed_at)
             || gap.next_snapshot_at != next.map(|seg| seg.first_observed_at)
         {
@@ -164,11 +167,18 @@ fn valid_source(source: &SourceDepthEvidence) -> bool {
         if index >= c.event_count {
             return false;
         }
-        if let Some(gap) = s
+        let gap = s
             .gaps
-            .iter()
-            .find(|g| g.first_invalidation_index <= index && index < g.end_index_exclusive)
-        {
+            .get(s.gaps.partition_point(|g| g.end_index_exclusive <= index))
+            .filter(|g| g.first_invalidation_index <= index);
+        let segment = s
+            .segments
+            .get(
+                s.segments
+                    .partition_point(|seg| seg.end_index_exclusive <= index),
+            )
+            .filter(|seg| seg.start_index <= index);
+        if let Some(gap) = gap {
             if !m.invalidation
                 || !m.snapshot
                 || m.sequence.is_some()
@@ -180,11 +190,7 @@ fn valid_source(source: &SourceDepthEvidence) -> bool {
             {
                 return false;
             }
-        } else if let Some(seg) = s
-            .segments
-            .iter()
-            .find(|s| s.start_index <= index && index < s.end_index_exclusive)
-        {
+        } else if let Some(seg) = segment {
             let Some(seq) = m.sequence else {
                 return false;
             };
