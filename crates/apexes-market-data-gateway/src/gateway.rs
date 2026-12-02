@@ -158,54 +158,54 @@ impl Gateway {
         tokio::spawn(apexes_telemetry::trace::observe(
             apexes_telemetry::trace::Operation::GatewayStream,
             async move {
-            let _stream_guard = guard;
-            while let Some(event) = stream.next().await {
-                metrics.received();
-                // Buffering into `persistence` only appends to an
-                // in-memory `Vec` and, at most, `tokio::spawn`s a
-                // flush task -- it never itself awaits a ClickHouse
-                // network round-trip, so this never slows down the
-                // broadcast send below.
-                if let Some(buffer) = persistence.lock().await.as_mut() {
-                    buffer.record(&event).await;
-                }
-                // A `send` error here means every receiver has been
-                // dropped -- nothing left to forward to, not a
-                // failure worth logging.
-                // The cache update and broadcast share the same critical
-                // section as subscribing with a snapshot. No network I/O
-                // takes place under this lock.
-                let mut cache = books.lock().await;
-                if let MarketEvent::Depth(update) = &event {
-                    let outcome = cache.apply(update);
-                    metrics.cache_occupancy(cache.occupancy());
-                    match outcome {
-                        CacheOutcome::Forward => {}
-                        CacheOutcome::Reject => {
-                            metrics.rejected_depth();
-                            continue;
-                        }
-                        CacheOutcome::Invalidate => {
-                            metrics.rejected_depth();
-                            metrics.cache_invalidated();
-                            let has_receivers = forward_sender
-                                .send(MarketEvent::Depth(invalidation(update)))
-                                .is_ok();
-                            metrics.forwarded(has_receivers);
-                            continue;
+                let _stream_guard = guard;
+                while let Some(event) = stream.next().await {
+                    metrics.received();
+                    // Buffering into `persistence` only appends to an
+                    // in-memory `Vec` and, at most, `tokio::spawn`s a
+                    // flush task -- it never itself awaits a ClickHouse
+                    // network round-trip, so this never slows down the
+                    // broadcast send below.
+                    if let Some(buffer) = persistence.lock().await.as_mut() {
+                        buffer.record(&event).await;
+                    }
+                    // A `send` error here means every receiver has been
+                    // dropped -- nothing left to forward to, not a
+                    // failure worth logging.
+                    // The cache update and broadcast share the same critical
+                    // section as subscribing with a snapshot. No network I/O
+                    // takes place under this lock.
+                    let mut cache = books.lock().await;
+                    if let MarketEvent::Depth(update) = &event {
+                        let outcome = cache.apply(update);
+                        metrics.cache_occupancy(cache.occupancy());
+                        match outcome {
+                            CacheOutcome::Forward => {}
+                            CacheOutcome::Reject => {
+                                metrics.rejected_depth();
+                                continue;
+                            }
+                            CacheOutcome::Invalidate => {
+                                metrics.rejected_depth();
+                                metrics.cache_invalidated();
+                                let has_receivers = forward_sender
+                                    .send(MarketEvent::Depth(invalidation(update)))
+                                    .is_ok();
+                                metrics.forwarded(has_receivers);
+                                continue;
+                            }
                         }
                     }
+                    let has_receivers = forward_sender.send(event).is_ok();
+                    metrics.forwarded(has_receivers);
                 }
-                let has_receivers = forward_sender.send(event).is_ok();
-                metrics.forwarded(has_receivers);
-            }
-            let mut cache = books.lock().await;
-            for event in cache.invalidate_all() {
-                metrics.cache_invalidated();
-                metrics.forwarded(forward_sender.send(event).is_ok());
-            }
-            metrics.cache_occupancy(cache.occupancy());
-            tracing::info!("Gateway: upstream provider stream ended, forwarding task exiting");
+                let mut cache = books.lock().await;
+                for event in cache.invalidate_all() {
+                    metrics.cache_invalidated();
+                    metrics.forwarded(forward_sender.send(event).is_ok());
+                }
+                metrics.cache_occupancy(cache.occupancy());
+                tracing::info!("Gateway: upstream provider stream ended, forwarding task exiting");
             },
         ));
         *state = ConnectState::Connected;

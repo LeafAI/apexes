@@ -1115,7 +1115,8 @@ impl OrderManager {
             };
             if exact_quantity && requested_quantity != intent.quantity {
                 return Err(OmsError::OrderRejected {
-                    reason: "EMS child quantity must already conform to current exchange rules".into(),
+                    reason: "EMS child quantity must already conform to current exchange rules"
+                        .into(),
                 });
             }
             if let Some(r) = &reservation {
@@ -1131,16 +1132,17 @@ impl OrderManager {
                 // snapshot (EMS children supply none). This quantity-only
                 // risk input is never published as a recovered cost basis.
                 if intent.side == Side::Buy {
-                    let position = risk_positions
-                        .entry(intent.symbol.clone())
-                        .or_insert(Position {
-                            symbol: intent.symbol.clone(),
-                            quantity: Decimal::ZERO,
-                            average_entry_price: Decimal::ZERO,
-                            leverage: None,
-                            margin_mode: None,
-                            allocated_margin: Decimal::ZERO,
-                        });
+                    let position =
+                        risk_positions
+                            .entry(intent.symbol.clone())
+                            .or_insert(Position {
+                                symbol: intent.symbol.clone(),
+                                quantity: Decimal::ZERO,
+                                average_entry_price: Decimal::ZERO,
+                                leverage: None,
+                                margin_mode: None,
+                                allocated_margin: Decimal::ZERO,
+                            });
                     position.quantity = evidence.owned_quantity;
                 }
             }
@@ -1170,7 +1172,8 @@ impl OrderManager {
                 self.report_health_fault("OMS submission persistence or reconciliation failed");
             }
             result
-        }).await
+        })
+        .await
     }
 
     pub fn report_health_fault(&self, reason: &'static str) {
@@ -1484,7 +1487,8 @@ impl OrderManager {
                     None => self.gateway.submit_order(&order).await,
                 }
             },
-        ).await;
+        )
+        .await;
         let telemetry = apexes_telemetry::metrics();
         telemetry.observe_submit_latency(submit_started.elapsed());
         telemetry

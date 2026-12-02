@@ -362,7 +362,10 @@ fn main() {
         });
 
     runtime.block_on(async {
-        apexes_telemetry::trace::start_local_export(apexes_telemetry::trace::Service::MarketGateway, runtime.handle());
+        apexes_telemetry::trace::start_local_export(
+            apexes_telemetry::trace::Service::MarketGateway,
+            runtime.handle(),
+        );
         run(cli, port).await;
     });
 }

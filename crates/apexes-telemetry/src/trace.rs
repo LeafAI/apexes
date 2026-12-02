@@ -66,7 +66,11 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn decode<const N: usize>(s: &str) -> Option<[u8; N]> {
-    if s.len() != N * 2 || !s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    if s.len() != N * 2
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return None;
     }
     let mut bytes = [0; N];
@@ -269,7 +273,10 @@ async fn observe_with<T>(
         context,
         parent,
         operation: operation.name(),
-        start_ns: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(),
+        start_ns: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
         started: Instant::now(),
         completed: false,
     };
@@ -278,7 +285,6 @@ async fn observe_with<T>(
     guard.completed = true;
     value
 }
-
 
 /// Fixed-name counters for the protected metrics endpoints.
 pub fn render_export_metrics() -> String {
@@ -322,10 +328,12 @@ mod tests {
                 tokio::task::yield_now().await;
                 assert_eq!(current().unwrap().trace, parent.trace);
                 observe_with(&sender, Operation::ExchangeSubmit, async { secret }).await
-            }).await;
+            })
+            .await;
             assert_eq!(current(), Some(parent));
             result
-        }).await;
+        })
+        .await;
         assert_eq!(result, secret);
         assert_eq!(current(), None);
         let exchange = receiver.try_recv().unwrap();
@@ -336,7 +344,9 @@ mod tests {
         assert_eq!(ems.parent, None);
         assert!(exchange.completed && oms.completed && ems.completed);
         let encoded = payload(Service::Engine, &[exchange, oms, ems]);
-        let spans = encoded["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array().unwrap();
+        let spans = encoded["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap();
         assert_eq!(spans.len(), 3);
         assert_eq!(spans[0]["traceId"], spans[2]["traceId"]);
         assert_eq!(spans[0]["parentSpanId"], spans[1]["spanId"]);
@@ -352,9 +362,15 @@ mod tests {
         assert_eq!(returned, 42);
         assert!(receiver.try_recv().unwrap().completed);
         assert!(receiver.try_recv().is_err());
-        let timed = tokio::time::timeout(Duration::from_millis(1),
-            observe_with(&sender, Operation::ExchangeSubmit, std::future::pending::<()>())
-        ).await;
+        let timed = tokio::time::timeout(
+            Duration::from_millis(1),
+            observe_with(
+                &sender,
+                Operation::ExchangeSubmit,
+                std::future::pending::<()>(),
+            ),
+        )
+        .await;
         assert!(timed.is_err());
         assert!(!receiver.try_recv().unwrap().completed);
         assert_eq!(current(), None);
@@ -383,19 +399,24 @@ mod tests {
             .mount(&collector)
             .await;
         let client = local_client().unwrap();
-        assert!(send_batch(
-            &client,
-            &format!("{}/v1/traces", collector.uri()),
-            Service::MarketGateway,
-            &batch,
-        ).await);
-        assert!(!send_batch(
-            &client,
-            &format!("{}/unavailable", collector.uri()),
-            Service::MarketGateway,
-            &batch,
-        ).await);
+        assert!(
+            send_batch(
+                &client,
+                &format!("{}/v1/traces", collector.uri()),
+                Service::MarketGateway,
+                &batch,
+            )
+            .await
+        );
+        assert!(
+            !send_batch(
+                &client,
+                &format!("{}/unavailable", collector.uri()),
+                Service::MarketGateway,
+                &batch,
+            )
+            .await
+        );
         collector.verify().await;
     }
-
 }
