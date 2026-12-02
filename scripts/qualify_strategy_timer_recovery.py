@@ -18,6 +18,10 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTS = (
     "strategy_recovery::coherent::managed_timer_empty_execution_and_historical_continuation",
     "strategy_recovery::coherent::committed_timer_continued_runtime_retention_and_history",
+    "strategy_recovery::coherent::completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary",
+    "strategy_recovery::coherent::commit_failure_rolls_back_both_head_and_boundary_receipt",
+    "strategy_recovery::coherent::combined_timer_attachment_rollback_preserves_claim_head_and_journal",
+    "strategy_recovery::coherent::combined_timer_attachment_commit_and_independent_readback",
 )
 TEST_DATABASE = "APEXES_STRATEGY_RECOVERY_TEST_POSTGRES_URL"
 
