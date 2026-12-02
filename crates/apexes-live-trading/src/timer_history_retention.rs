@@ -12,6 +12,14 @@ use std::path::Path;
 
 const MAX_RECEIPT: usize = 32 * 1024;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryFile {
+    version: u32,
+    original_proposal_sha256: String,
+    history: TimerHistoryReceipt,
+}
+
 fn refused(error: impl std::fmt::Display) -> ApexesError {
     ApexesError::InvalidBacktestConfig {
         reason: format!("timer history receipt: {error}"),
@@ -45,7 +53,12 @@ pub fn retain_timer_history(
     segments: &[TimerHistorySegment<'_>],
 ) -> Result<String, ApexesError> {
     verify(history, original, segments)?;
-    let bytes = serde_json::to_vec(history).map_err(refused)?;
+    let bytes = serde_json::to_vec(&HistoryFile {
+        version: 1,
+        original_proposal_sha256: original.file_sha256().to_owned(),
+        history: history.clone(),
+    })
+    .map_err(refused)?;
     if bytes.len() > MAX_RECEIPT {
         return Err(refused("capacity"));
     }
@@ -69,10 +82,13 @@ pub fn read_timer_history(
     if attachment_sha256(&bytes) != sha256 {
         return Err(refused("selected digest mismatch"));
     }
-    let history: TimerHistoryReceipt = serde_json::from_slice(&bytes).map_err(refused)?;
-    if serde_json::to_vec(&history).map_err(refused)? != bytes {
+    let file: HistoryFile = serde_json::from_slice(&bytes).map_err(refused)?;
+    if serde_json::to_vec(&file).map_err(refused)? != bytes {
         return Err(refused("noncanonical encoding"));
     }
-    verify(&history, original, segments)?;
-    Ok(history)
+    if file.version != 1 || file.original_proposal_sha256 != original.file_sha256() {
+        return Err(refused("original proposal selection mismatch"));
+    }
+    verify(&file.history, original, segments)?;
+    Ok(file.history)
 }
