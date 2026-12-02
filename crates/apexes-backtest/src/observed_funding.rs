@@ -131,6 +131,9 @@ impl ObservedFundingPolicy {
         instrument: &Instrument,
         now: DateTime<Utc>,
     ) -> Option<apexes_strategy::ObservedFundingContext> {
+        if now.timestamp().rem_euclid(28800) != 0 || now.timestamp_subsec_nanos() != 0 {
+            return None;
+        }
         let o = self.observation(&instrument.symbol, now).ok()?;
         let context = apexes_strategy::ObservedFundingContext {
             source_id: self.source_id.clone(),

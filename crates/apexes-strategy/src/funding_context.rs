@@ -57,3 +57,57 @@ impl ObservedFundingContext {
             .filter(|payment| !payment.is_zero() || self.rate_bps.is_zero())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apexes_core::MarketType;
+    use chrono::TimeDelta;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn final_funding_scope_and_arithmetic_fail_closed() {
+        let boundary = DateTime::from_timestamp(28800, 0).unwrap();
+        let mut context = ObservedFundingContext {
+            source_id: "fixture".into(),
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            quote_currency: "USDT".into(),
+            boundary,
+            published_at: boundary - TimeDelta::seconds(1),
+            rate_bps: dec!(10),
+            settlement_price: dec!(120),
+        };
+        let mut instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Perpetual,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        assert!(context.matches_at(&instrument, boundary));
+        assert!(!context.matches_at(&instrument, boundary - TimeDelta::nanoseconds(1)));
+        assert!(!context.matches_at(&instrument, boundary + TimeDelta::nanoseconds(1)));
+        instrument.multiplier = dec!(2);
+        assert!(!context.matches_at(&instrument, boundary));
+        instrument.multiplier = Decimal::ONE;
+        instrument.asset_class = AssetClass::Spot;
+        assert!(!context.matches_at(&instrument, boundary));
+        assert_eq!(context.estimate_payment(dec!(1)), Some(dec!(0.12)));
+        assert_eq!(context.estimate_payment(dec!(-1)), Some(dec!(-0.12)));
+        assert_eq!(context.estimate_payment(Decimal::MAX), None);
+        assert_eq!(context.estimate_payment(Decimal::ZERO), None);
+        context.settlement_price = dec!(0.01);
+        assert_eq!(context.estimate_payment(Decimal::new(1, 28)), None);
+        context.settlement_price = dec!(120);
+        context.rate_bps = Decimal::ZERO;
+        assert_eq!(context.estimate_payment(Decimal::ONE), Some(Decimal::ZERO));
+        context.published_at = boundary + TimeDelta::nanoseconds(1);
+        assert_eq!(context.estimate_payment(Decimal::ONE), None);
+    }
+}
