@@ -5,6 +5,7 @@ use apexes_backtest::observation_receipt::{
 use apexes_core::{AssetClass, Instrument, MarketEvent, MarketType, TradeEvent, Venue};
 use apexes_live_trading::{
     OpeningObservationEvidence, RecoverySelection, WarmupInspectionError, inspect_no_order_warmup,
+    inspect_source_pinned_warmup,
 };
 use apexes_strategy::{
     Strategy, StrategyContext,
@@ -237,6 +238,43 @@ fn independently_selected_warmup_matches_reference_and_refuses_changed_history()
         inspect_no_order_warmup(&wrong_params, &script(), &instruments, &evidence, &records),
         Err(WarmupInspectionError::Mismatch)
     ));
+}
+
+#[test]
+fn pinned_warmup_refuses_legacy_source_selection_before_script_loading() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = runtime.enter();
+    let instruments = instruments();
+    let records = [record(2, dec!(100), "BTCUSDT")];
+    let (selection, evidence) = receipt(&records, &instruments, &script());
+    let legacy = RecoverySelection::new(
+        "b".repeat(64),
+        selection.receipt().clone(),
+        selection.initial_params(),
+    )
+    .unwrap();
+    assert!(matches!(
+        inspect_source_pinned_warmup(
+            &legacy,
+            Path::new("absent-script"),
+            &instruments,
+            &evidence,
+            &records
+        ),
+        Err(WarmupInspectionError::SourceNotPinned)
+    ));
+    assert_eq!(
+        inspect_source_pinned_warmup(&selection, &script(), &instruments, &evidence, &records)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        inspect_no_order_warmup(&legacy, &script(), &instruments, &evidence, &records).unwrap(),
+        1
+    );
 }
 
 #[test]
