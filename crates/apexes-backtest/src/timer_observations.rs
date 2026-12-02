@@ -463,16 +463,11 @@ impl TimerCapture {
             market,
         };
         // The completed turn is serialized once for the incremental bound.
-        let bytes = serde_json::to_vec(&turn)
-            .map_err(|_| TimerReplayError::Encoding)?
-            .len();
+        let bytes = encode_turn(&turn, self.bytes)?.len();
         let total = self
             .bytes
             .checked_add(bytes)
             .ok_or(TimerReplayError::Capacity)?;
-        if bytes > MAX_TURN_BYTES || total > MAX_BYTES {
-            return Err(TimerReplayError::Capacity);
-        }
         self.bytes = total;
         self.turns.push(turn);
         Ok(())
