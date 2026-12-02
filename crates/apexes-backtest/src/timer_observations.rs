@@ -162,7 +162,14 @@ impl TimerReceipt {
         scope: &[(Venue, String)],
         turns: &[TimerTurn],
     ) -> Result<(), TimerReplayError> {
-        if self.version != 1 || &Self::build(self.started_at, self.capacity, scope, turns)? != self
+        if self.version != 1
+            || self.turns != turns.len()
+            || self.sha256.len() != 64
+            || !self
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || &Self::build(self.started_at, self.capacity, scope, turns)? != self
         {
             return Err(TimerReplayError::Receipt);
         }
