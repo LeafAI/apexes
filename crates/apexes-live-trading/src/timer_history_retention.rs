@@ -8,7 +8,7 @@ use crate::{
 };
 use apexes_backtest::{
     supplemental_timer_evidence::{CapturedSupplementalTimers, SupplementalTimerReceipt},
-    timer_history::{TimerHistoryReceipt, TimerHistorySegment},
+    timer_history::{MAX_BYTES, MAX_SEGMENTS, TimerHistoryReceipt, TimerHistorySegment},
 };
 use apexes_core::{ApexesError, Venue};
 use std::path::Path;
@@ -105,13 +105,62 @@ pub fn read_timer_segment_payload(
     expected: &SupplementalTimerReceipt,
     scope: &[(Venue, String)],
 ) -> Result<CapturedSupplementalTimers, ApexesError> {
+    read_bounded_segment(path, sha256, expected, scope, MAX_BYTES).map(|(payload, _)| payload)
+}
+
+fn read_bounded_segment(
+    path: &Path,
+    sha256: &str,
+    expected: &SupplementalTimerReceipt,
+    scope: &[(Venue, String)],
+    remaining: usize,
+) -> Result<(CapturedSupplementalTimers, usize), ApexesError> {
     if !digest_valid(sha256) {
         return Err(refused("invalid selected segment digest"));
     }
-    let bytes = read_bounded_receipt_file(path, CapturedSupplementalTimers::MAX_DURABLE_BYTES)
-        .map_err(refused)?;
+    let bytes = read_bounded_receipt_file(
+        path,
+        remaining.min(CapturedSupplementalTimers::MAX_DURABLE_BYTES),
+    )
+    .map_err(refused)?;
     if attachment_sha256(&bytes) != sha256 {
         return Err(refused("selected segment digest mismatch"));
     }
-    CapturedSupplementalTimers::decode_verified(&bytes, expected, scope).map_err(refused)
+    let payload =
+        CapturedSupplementalTimers::decode_verified(&bytes, expected, scope).map_err(refused)?;
+    Ok((payload, bytes.len()))
+}
+
+/// Explicit selection of one durable segment, independent of its file contents.
+pub struct TimerSegmentPayloadSelection<'a> {
+    pub path: &'a Path,
+    pub sha256: &'a str,
+    pub receipt: &'a SupplementalTimerReceipt,
+}
+
+/// Read the ordered selected payloads within the shared history byte and
+/// count limits. The original evidence is included in the byte budget;
+/// the caller must still verify links, closing checkpoints and history.
+pub fn read_timer_segment_payloads(
+    selected: &[TimerSegmentPayloadSelection<'_>],
+    opening: &CapturedSupplementalTimers,
+    scope: &[(Venue, String)],
+) -> Result<Vec<CapturedSupplementalTimers>, ApexesError> {
+    if selected.is_empty() || selected.len() > MAX_SEGMENTS {
+        return Err(refused("segment count capacity"));
+    }
+    let opening_len = opening.encode_durable(scope).map_err(refused)?.len();
+    let mut remaining = MAX_BYTES
+        .checked_sub(opening_len)
+        .ok_or_else(|| refused("segment byte capacity"))?;
+    let mut payloads = Vec::with_capacity(selected.len());
+    for entry in selected {
+        let (payload, len) =
+            read_bounded_segment(entry.path, entry.sha256, entry.receipt, scope, remaining)?;
+        remaining = remaining
+            .checked_sub(len)
+            .ok_or_else(|| refused("segment byte capacity"))?;
+        payloads.push(payload);
+    }
+    Ok(payloads)
 }
