@@ -39,7 +39,7 @@ pub struct TimerHistoryReceipt {
 
 // Even timer-only turns must not precede the independently selected
 // opening checkpoint. Only actual market observations advance its cursor.
-fn advance_market_cursor(
+pub(crate) fn advance_market_cursor(
     mut cursor: StateCursor,
     turns: &[crate::timer_observations::TimerTurn],
 ) -> Result<StateCursor, TimerReplayError> {
