@@ -124,6 +124,32 @@ class ClockTest(unittest.TestCase):
                 clock.retain_receipt(refused, records[:-1], *scope)
             self.assertFalse(refused.exists())
 
+    def test_offline_receipt_cli_never_accesses_network_or_runs_probe(self):
+        records = self.selected_records()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "clock.json"
+            digest = clock.retain_receipt(path, records, "test", "192.0.2.1", "observation")
+            args = ["clock", "--server", "test", "--read-receipt", str(path), "--sha256", digest, "--address", "192.0.2.1"]
+            with patch("sys.argv", args), patch.object(clock, "run") as run, contextlib.redirect_stdout(io.StringIO()) as out:
+                clock.main()
+                run.assert_not_called()
+            self.assertEqual(json.loads(out.getvalue())["phase"], "offline-verification")
+            for bad in (args[:-2], args[:-1] + ["192.0.2.2"], args + ["--receipt", str(path)]):
+                with patch("sys.argv", bad), patch.object(clock, "run") as run, contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as error:
+                        clock.main()
+                    self.assertNotEqual(error.exception.code, 0)
+                    run.assert_not_called()
+
+    def test_requested_retention_failure_prevents_overall_pass(self):
+        records = self.selected_records()
+        endpoint = [(0, 0, 0, "", ("192.0.2.1", 123))]
+        with patch.object(clock.socket, "getaddrinfo", return_value=endpoint), patch.object(clock, "sample_phase", side_effect=[records[0], records[2]]), patch.object(clock.subprocess, "run"), patch.object(clock.time, "sleep"), patch.object(clock.time, "time_ns", side_effect=[self.start, self.end + 5 * clock.NANO]), patch.object(clock.time, "monotonic_ns", side_effect=[0, 4 * clock.NANO, 5 * clock.NANO + 100_000_000]), patch.object(clock, "retain_receipt", side_effect=FileExistsError("already exists")), contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(FileExistsError):
+                clock.run("test", receipt_path="unused.json")
+        self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["status"], "failed")
+        self.assertNotIn("PASS:", out.getvalue())
+
     def test_reject_invalid_evidence(self):
         mutations = [
             (0, bytes([0xe4])), (0, bytes([0x23])),
