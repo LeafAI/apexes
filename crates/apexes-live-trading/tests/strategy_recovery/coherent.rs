@@ -5493,6 +5493,56 @@ async fn committed_timer_continued_runtime_retention_and_history() {
         },
     ];
     use apexes_live_trading::timer_history_retention::read_timer_segment_payloads_with_budget;
+    // A later malformed selection must be refused before trying to read
+    // even the first segment, whose path is deliberately absent.
+    let mut malformed = second.link.next.clone();
+    malformed.sha256 = "A".repeat(64);
+    let absent = directory.join("absent-segment.json");
+    let invalid_set = [
+        TimerSegmentPayloadSelection {
+            path: &absent,
+            sha256: &segment_hash,
+            receipt: &first.link.next,
+        },
+        TimerSegmentPayloadSelection {
+            path: &second_path,
+            sha256: &second_hash,
+            receipt: &malformed,
+        },
+    ];
+    let refusal = read_timer_segment_payloads(&invalid_set, previous, opening.scope)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.contains("timer transcript does not match the selected receipt"),
+        "{refusal}"
+    );
+    let refusal = read_timer_segment_payload(&absent, &second_hash, &malformed, opening.scope)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.contains("timer transcript does not match the selected receipt"),
+        "{refusal}"
+    );
+    let invalid_file_digest = [
+        TimerSegmentPayloadSelection {
+            path: &absent,
+            sha256: &segment_hash,
+            receipt: &first.link.next,
+        },
+        TimerSegmentPayloadSelection {
+            path: &second_path,
+            sha256: "bad",
+            receipt: &second.link.next,
+        },
+    ];
+    let refusal = read_timer_segment_payloads(&invalid_file_digest, previous, opening.scope)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.contains("invalid selected segment digest"),
+        "{refusal}"
+    );
     let exact_budget = previous.encode_durable(opening.scope).unwrap().len()
         + std::fs::metadata(&segment_path).unwrap().len() as usize
         + std::fs::metadata(&second_path).unwrap().len() as usize;

@@ -118,6 +118,7 @@ fn read_bounded_segment(
     if !digest_valid(sha256) {
         return Err(refused("invalid selected segment digest"));
     }
+    expected.validate_metadata().map_err(refused)?;
     let bytes = read_bounded_receipt_file(
         path,
         remaining.min(CapturedSupplementalTimers::MAX_DURABLE_BYTES),
@@ -159,6 +160,14 @@ pub fn read_timer_segment_payloads_with_budget(
 ) -> Result<Vec<CapturedSupplementalTimers>, ApexesError> {
     if selected.is_empty() || selected.len() > MAX_SEGMENTS {
         return Err(refused("segment count capacity"));
+    }
+    // Validate every independently selected receipt and file digest before
+    // encoding opening evidence or opening any segment file.
+    for entry in selected {
+        if !digest_valid(entry.sha256) {
+            return Err(refused("invalid selected segment digest"));
+        }
+        entry.receipt.validate_metadata().map_err(refused)?;
     }
     let opening_len = opening.encode_durable(scope).map_err(refused)?.len();
     let mut remaining = byte_budget
