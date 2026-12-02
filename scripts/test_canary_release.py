@@ -1,0 +1,119 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import subprocess
+import sys
+import sqlite3
+import tempfile
+import unittest
+
+from canary_release import Journal, cohort, identity
+
+A = {"commit": "a"*40, "artifact_sha256": "a"*64, "config_sha256": "b"*64}
+B = {"commit": "b"*40, "artifact_sha256": "c"*64, "config_sha256": "d"*64}
+C = {"commit": "c"*40, "artifact_sha256": "e"*64, "config_sha256": "f"*64}
+
+
+class CanaryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "policy.db"
+        self.j = Journal(self.path, A)
+
+    def stage(self):
+        return self.j.apply("stage", {"kind": "stage", "generation": 0, "actor": "operator", "release": B, "basis_points": 500}, 100)
+
+    def promote_command(self):
+        return {"kind": "promote", "generation": 1, "actor": "operator", "reviewer": "reviewer",
+                "health": {"release_id": identity(B), "generation": 1, "start": 100, "end": 140,
+                           "samples": 100, "errors": 1, "p99_ms": 1000, "feed_fresh": True,
+                           "reconciled": True, "shadow_only": True}}
+
+    def test_stage_promote_and_exact_rollback_restart(self):
+        self.stage()
+        command = self.promote_command()
+        self.j.apply("promote", command, 141)
+        reopened = Journal(self.path, A)
+        self.assertEqual(reopened.read()["stable"], B)
+        self.assertEqual(reopened.read()["previous"], A)
+        rollback = {"kind": "rollback", "generation": 2, "actor": "operator", "reviewer": "reviewer", "target": A}
+        reopened.apply("rollback", rollback, 142)
+        self.assertEqual(reopened.read()["stable"], A)
+        self.assertIsNone(reopened.read()["previous"])
+        retry = reopened.apply("promote", command, 150)
+        self.assertTrue(retry["historical_retry"])
+        self.assertEqual(retry["decision_state"]["stable"], B)
+        self.assertEqual(retry["current_state"]["stable"], A)
+        with self.assertRaises(ValueError):
+            reopened.apply("rollback", dict(rollback, target=C), 151)
+        with self.assertRaises(ValueError):
+            Journal(self.path, C)
+
+    def test_bad_health_fails_closed_without_consuming_generation(self):
+        self.stage()
+        for key, value in [("release_id", identity(C)), ("generation", 0), ("start", 99),
+                           ("end", 125), ("samples", 99), ("errors", 2), ("p99_ms", 1001),
+                           ("feed_fresh", False), ("reconciled", False), ("shadow_only", False),
+                           ("samples", True), ("end", 200)]:
+            with self.subTest(key=key, value=value):
+                cmd = self.promote_command()
+                cmd["health"][key] = value
+                with self.assertRaises(ValueError):
+                    self.j.apply("bad", cmd, 141)
+                self.assertEqual(self.j.read()["generation"], 1)
+        with self.assertRaises(ValueError):
+            self.j.apply("stale", self.promote_command(), 201)
+        with self.assertRaises(ValueError):
+            self.j.apply("same", dict(self.promote_command(), reviewer="operator"), 141)
+
+    def test_canary_abort_preserves_stable(self):
+        self.stage()
+        cmd = {"kind": "rollback", "generation": 1, "actor": "a", "reviewer": "b", "target": C}
+        with self.assertRaises(ValueError):
+            self.j.apply("abort", cmd, 101)
+        self.j.apply("abort", dict(cmd, target=A), 101)
+        self.assertEqual(self.j.read()["stable"], A)
+        self.assertIsNone(self.j.read()["candidate"])
+
+    def test_generation_race_and_cohort(self):
+        def attempt(candidate):
+            try:
+                self.j.apply(identity(candidate), {"kind": "stage", "generation": 0, "actor": "a",
+                                                   "release": candidate, "basis_points": 1000}, 1)
+                return True
+            except ValueError:
+                return False
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sum(pool.map(attempt, [B, C])), 1)
+        first = [cohort(B, f"worker-{i}", 1000) for i in range(1000)]
+        self.assertEqual(first, [cohort(B, f"worker-{i}", 1000) for i in range(1000)])
+        self.assertGreater(sum(first), 50)
+        self.assertLess(sum(first), 150)
+        with self.assertRaises(ValueError):
+            cohort(B, "worker", 1001)
+
+    def test_cli_inspect_and_apply_refuses_duplicate_keys(self):
+        genesis = self.path.parent / "genesis.json"
+        genesis.write_text(json.dumps(A))
+        cmd = self.path.parent / "command.json"
+        cmd.write_text('{"kind":"stage","kind":"rollback"}')
+        cli = [sys.executable, str(Path(__file__).with_name("canary_release.py")),
+               "--database", str(self.path), "--genesis-release", str(genesis)]
+        result = subprocess.run(cli + ["inspect"], capture_output=True, text=True, check=True)
+        self.assertFalse(json.loads(result.stdout)["deployment_authorized"])
+        result = subprocess.run(cli + ["apply", "--operation", "dup", "--command", str(cmd)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.j.read()["generation"], 0)
+
+    def test_replay_rejects_changed_retained_state(self):
+        self.stage()
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE events SET state='{}'")
+        with self.assertRaises(ValueError):
+            self.j.read()
+
+
+if __name__ == "__main__":
+    unittest.main()
