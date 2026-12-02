@@ -79,3 +79,214 @@ fn retain(cli: Cli) -> io::Result<()> {
 fn main() -> io::Result<()> {
     retain(Cli::parse())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apexes_backtest::{
+        observation_receipt::{
+            CapturedObservations, CompletedObservation, ObservationClock, ObservationReceipt,
+        },
+        timer_continuation::TimerContinuationReceipt,
+        timer_observations::{
+            CapturedPendingTimers, CapturedTimerTurns, PendingTimerReceipt, TimerReceipt, TimerTurn,
+        },
+    };
+    use apexes_core::{MarketEvent, TradeEvent, Venue};
+    use apexes_strategy::{
+        OrderIntent, Strategy, StrategyContext,
+        checkpoint::{self, CheckpointError, StateCursor, StateIdentity},
+        timer::TimerSchedule,
+    };
+    use chrono::{DateTime, Utc};
+    use rust_decimal::Decimal;
+    use sha2::{Digest, Sha256};
+    use std::path::Path;
+
+    fn at(s: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(s, 0).unwrap()
+    }
+    fn scope() -> Vec<(Venue, String)> {
+        vec![(Venue::Binance, "BTCUSDT".into())]
+    }
+    fn event(s: i64) -> MarketEvent {
+        MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            price: Decimal::ONE,
+            quantity: Decimal::ONE,
+            side: None,
+            trade_id: None,
+            timestamp: at(s),
+        })
+    }
+    struct Fixture;
+    impl Strategy for Fixture {
+        fn on_market_event(&mut self, _: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
+            vec![]
+        }
+        fn checkpoint_schema_version(&self) -> Option<u32> {
+            Some(1)
+        }
+        fn checkpoint_payload(&self) -> Result<String, CheckpointError> {
+            Ok("{}".into())
+        }
+    }
+    fn checkpoint_at(ordinal: u64, seconds: i64) -> (CheckpointReceipt, Vec<u8>) {
+        let identity = StateIdentity {
+            strategy: "fixture".into(),
+            revision: "v1".into(),
+            config_sha256: "a".repeat(64),
+            scope: "offline".into(),
+            payload_version: 1,
+        };
+        let cursor = StateCursor {
+            ordinal,
+            observed_at: at(seconds),
+        };
+        let bytes = checkpoint::capture(&Fixture, identity.clone(), cursor).unwrap();
+        (
+            checkpoint::verify_checkpoint(&bytes, &identity, cursor).unwrap(),
+            bytes,
+        )
+    }
+    fn segment(schedule: &mut TimerSchedule, start: i64, end: i64) -> CapturedSupplementalTimers {
+        let turns = vec![TimerTurn {
+            ordinal: 1,
+            observed_at: at(end),
+            due: schedule.advance(at(end)).unwrap(),
+            market: Some(event(end)),
+        }];
+        let receipt = TimerReceipt::build(at(start), 4, &scope(), &turns).unwrap();
+        let pending = schedule.snapshot().unwrap();
+        let selected = PendingTimerReceipt::build(&receipt, &scope(), &turns, &pending).unwrap();
+        let pending = CapturedPendingTimers {
+            version: 1,
+            capture: CapturedTimerTurns { receipt, turns },
+            pending,
+            receipt: selected,
+        };
+        let receipt = SupplementalTimerReceipt::build(&pending, &scope(), &[]).unwrap();
+        CapturedSupplementalTimers {
+            version: receipt.version,
+            pending,
+            rows: vec![],
+            receipt,
+        }
+    }
+    fn fixture() -> (CapturedSupplementalTimers, ContinuedTimerCapture) {
+        let mut schedule = TimerSchedule::new(at(0), 4).unwrap();
+        schedule.schedule(at(3)).unwrap();
+        let previous = segment(&mut schedule, 0, 2);
+        let timers = segment(&mut schedule, 2, 4);
+        let (predecessor, _) = checkpoint_at(1, 2);
+        let (closing, envelope) = checkpoint_at(2, 4);
+        let records = vec![CompletedObservation {
+            cursor: closing.cursor,
+            event: event(4),
+        }];
+        let receipt = ObservationReceipt::build(
+            predecessor.cursor,
+            closing.cursor,
+            ObservationClock::ConsumerUtc,
+            &scope(),
+            &records,
+        )
+        .unwrap();
+        let market = CapturedObservations {
+            receipt,
+            scope: scope(),
+            records,
+            registered_risk: None,
+            market_monitor_unqualified: false,
+            margin_monitor_unqualified: false,
+            market_monitor: None,
+            margin_tiers: None,
+            ledger: Some(apexes_backtest::ledger_evidence::LedgerEvidence {
+                version: 1,
+                scope: scope(),
+                balances: vec![],
+                positions: vec![],
+                realized_pnl: vec![],
+                fee_valuation: Some(apexes_backtest::fee_evidence::FeeValuationEvidence {
+                    version: 1,
+                    accounts: vec![],
+                    prices: vec![],
+                    decisions: Some(vec![]),
+                }),
+            }),
+            fill_observation_prefixes: Some(vec![]),
+            opening_risk: None,
+            closing_risk_captured_at: None,
+            equity_observations: None,
+            order_acceptances: None,
+            risk_fill_observations: None,
+            margin_ticks: None,
+        };
+        let link = TimerContinuationReceipt::build(&previous, &timers, &scope()).unwrap();
+        (
+            previous,
+            ContinuedTimerCapture {
+                predecessor,
+                closing,
+                envelope,
+                market,
+                timers,
+                link,
+            },
+        )
+    }
+    fn args(dir: &Path, digest: &str) -> Cli {
+        Cli {
+            predecessor: dir.join("predecessor"),
+            previous_receipt: dir.join("receipt"),
+            previous: dir.join("previous"),
+            scope: dir.join("scope"),
+            capture: dir.join("capture"),
+            expected_sha256: digest.into(),
+            output: dir.join("output"),
+        }
+    }
+    fn write_fixture(dir: &Path) -> (Vec<u8>, String) {
+        let (previous, capture) = fixture();
+        let scope = scope();
+        let opening = ContinuedTimerOpening {
+            checkpoint: &capture.predecessor,
+            expected: &previous.receipt,
+            previous: &previous,
+            scope: &scope,
+        };
+        let bytes = capture.encode_durable(&opening).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let cli = args(dir, &digest);
+        std::fs::write(
+            cli.predecessor,
+            serde_json::to_vec(&capture.predecessor).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            cli.previous_receipt,
+            serde_json::to_vec(&previous.receipt).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(cli.previous, previous.encode_durable(&scope).unwrap()).unwrap();
+        std::fs::write(cli.scope, serde_json::to_vec(&scope).unwrap()).unwrap();
+        std::fs::write(cli.capture, &bytes).unwrap();
+        (bytes, digest)
+    }
+    #[test]
+    fn exports_exact_continuation_without_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bytes, digest) = write_fixture(dir.path());
+        retain(args(dir.path(), &digest)).unwrap();
+        assert_eq!(
+            std::fs::read(args(dir.path(), &digest).output).unwrap(),
+            bytes
+        );
+        assert!(retain(args(dir.path(), &digest)).is_err());
+        assert_eq!(
+            std::fs::read(args(dir.path(), &digest).capture).unwrap(),
+            bytes
+        );
+    }
+}
