@@ -316,4 +316,34 @@ mod tests {
         assert!(retain(cli()).is_err());
         assert!(!cli().output.exists());
     }
+    #[test]
+    fn continuation_export_rejects_noncanonical_and_unsafe_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut bytes, digest) = write_fixture(dir.path());
+        let cli = || args(dir.path(), &digest);
+        bytes.push(b' ');
+        std::fs::write(cli().capture, &bytes).unwrap();
+        let changed_digest = format!("{:x}", Sha256::digest(&bytes));
+        assert!(retain(args(dir.path(), &changed_digest)).is_err());
+        assert!(!cli().output.exists());
+        std::fs::remove_file(cli().capture).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(cli().capture)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(retain(cli()).is_err());
+        std::fs::remove_file(cli().capture).unwrap();
+        std::os::unix::fs::symlink(cli().previous, cli().capture).unwrap();
+        assert!(retain(cli()).is_err());
+        assert!(!cli().output.exists());
+        assert!(
+            retain(args(dir.path(), "invalid"))
+                .unwrap_err()
+                .to_string()
+                .contains("digest")
+        );
+    }
 }
