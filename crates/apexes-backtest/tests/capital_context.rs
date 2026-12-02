@@ -36,6 +36,7 @@ impl Strategy for Probe {
                 (cash.ledger_balance, cash.reserved, cash.unreserved),
                 (balance, reserved, unreserved)
             );
+            assert_eq!(cash.reservation_shortfall(), Some(Decimal::ZERO));
             assert!(!capital.contains_key("UNKNOWN"));
             assert!(!capital.contains_key("ETH"));
             if ms == 600 {
