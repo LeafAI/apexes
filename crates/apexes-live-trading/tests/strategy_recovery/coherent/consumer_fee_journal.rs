@@ -469,6 +469,7 @@ async fn exercise_consumer_fee_journal(case: FeeCase) {
         boundary: boundary.clone(),
         trades: source_trades,
     };
+    qualify_raw_trade_sequence(&full_source, &instruments, inspected);
     let mut store = fixture.store().await;
     Box::pin(qualify_selected_fee_journal_fixture(
         &coherent,
@@ -595,4 +596,106 @@ pub(super) async fn qualify_full_trade_source(
             .is_err()
         );
     }
+}
+
+fn qualify_raw_trade_sequence(
+    source: &live::recovery_fee_reference::trade_source::FeeTradeSource,
+    instruments: &[Instrument],
+    inspected_at: chrono::DateTime<Utc>,
+) {
+    use live::recovery_fee_reference::trade_source::{
+        FeeTradeSourceSelection,
+        sequence::{RawTradeBracket, RawTradeSequenceCoverage, RawTradeSequenceSelection},
+    };
+    use sha2::{Digest, Sha256};
+    let bytes = source.encode().unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let selection = FeeTradeSourceSelection {
+        bytes: &bytes,
+        sha256: &digest,
+        source_id: &source.source_id,
+    };
+    let mut brackets = Vec::new();
+    for i in instruments {
+        let mut before = source
+            .trades
+            .iter()
+            .find(|t| t.symbol == i.symbol)
+            .unwrap()
+            .clone();
+        let mut after = before.clone();
+        before.trade_id = Some("99".into());
+        before.timestamp = source.predecessor.cursor.observed_at;
+        after.trade_id = Some("102".into());
+        after.timestamp =
+            source.boundary.checkpoint.cursor.observed_at + chrono::TimeDelta::nanoseconds(1);
+        brackets.push(RawTradeBracket { before, after });
+    }
+    brackets.sort_by(|a, b| a.before.symbol.cmp(&b.before.symbol));
+    let coverage = RawTradeSequenceCoverage {
+        version: 1,
+        source_sha256: digest.clone(),
+        source_id: source.source_id.clone(),
+        brackets,
+    };
+    let verify = |c: &RawTradeSequenceCoverage| {
+        let bytes = c.encode().unwrap();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        RawTradeSequenceSelection {
+            bytes: &bytes,
+            sha256: &digest,
+        }
+        .verify_source(selection, instruments, inspected_at)
+    };
+    verify(&coverage).unwrap();
+    let mut gap = coverage.clone();
+    gap.brackets[0].after.trade_id = Some("103".into());
+    assert!(verify(&gap).is_err());
+    let mut early = coverage.clone();
+    early.brackets[0].after.timestamp = source.boundary.checkpoint.cursor.observed_at;
+    assert!(verify(&early).is_err());
+    let mut future = coverage.clone();
+    future.brackets[0].after.timestamp = inspected_at + chrono::TimeDelta::seconds(1);
+    assert!(verify(&future).is_err());
+    let mut wrong = coverage.clone();
+    wrong.source_sha256 = "a".repeat(64);
+    assert!(verify(&wrong).is_err());
+    let mut invalid = coverage.clone();
+    invalid.brackets[0].before.trade_id = Some("099".into());
+    assert!(invalid.encode().is_err());
+    let mut omitted = source.clone();
+    omitted.trades.remove(0);
+    let omitted_bytes = omitted.encode().unwrap();
+    let omitted_digest = format!("{:x}", Sha256::digest(&omitted_bytes));
+    let mut rebuilt = coverage.clone();
+    rebuilt.source_sha256 = omitted_digest.clone();
+    assert!(
+        rebuilt
+            .compare(
+                FeeTradeSourceSelection {
+                    bytes: &omitted_bytes,
+                    sha256: &omitted_digest,
+                    source_id: &source.source_id
+                },
+                instruments,
+                inspected_at
+            )
+            .is_err()
+    );
+    let mut quiet = instruments[0].clone();
+    quiet.symbol = "ETHUSDT".into();
+    quiet.base_currency = Some("ETH".into());
+    let mut scope = instruments.to_vec();
+    scope.push(quiet);
+    assert!(coverage.compare(selection, &scope, inspected_at).is_err());
+    let mut quiet_bracket = coverage.brackets[0].clone();
+    quiet_bracket.before.symbol = "ETHUSDT".into();
+    quiet_bracket.after.symbol = "ETHUSDT".into();
+    quiet_bracket.after.trade_id = Some("100".into());
+    let mut complete = coverage.clone();
+    complete.brackets.push(quiet_bracket);
+    complete
+        .brackets
+        .sort_by(|a, b| a.before.symbol.cmp(&b.before.symbol));
+    complete.compare(selection, &scope, inspected_at).unwrap();
 }
