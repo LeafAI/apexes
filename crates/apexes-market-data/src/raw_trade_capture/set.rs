@@ -109,7 +109,7 @@ mod tests {
 
     #[tokio::test]
     async fn starts_every_symbol_before_waiting_for_completion() {
-        let start = Utc::now() + chrono::TimeDelta::milliseconds(20);
+        let start = Utc::now() + chrono::TimeDelta::milliseconds(100);
         let end = start + chrono::TimeDelta::milliseconds(20);
         let symbols = vec!["BTCUSDT".into(), "ETHUSDT".into()];
         let barrier = Arc::new(tokio::sync::Barrier::new(2));

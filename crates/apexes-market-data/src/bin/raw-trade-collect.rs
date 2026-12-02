@@ -283,4 +283,49 @@ mod tests {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn set_manifest_commits_every_symbol_receipt_and_refuses_replacement() {
+        let root = std::env::temp_dir().join(format!("apexes-trade-set-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let output = root.join("capture");
+        let start = DateTime::<Utc>::from_timestamp_millis(1800000000000).unwrap();
+        let args = Args {
+            network: BinanceNetwork::Testnet,
+            symbol: vec!["BTCUSDT".into(), "ETHUSDT".into()],
+            start,
+            end: start + chrono::TimeDelta::seconds(1),
+            max_wait_seconds: 10,
+            output: output.clone(),
+        };
+        let results = args
+            .symbol
+            .iter()
+            .map(|symbol| raw_trade_capture::set::SymbolCapture {
+                symbol: symbol.clone(),
+                started_at: start - chrono::TimeDelta::seconds(1),
+                finished_at: start + chrono::TimeDelta::seconds(2),
+                wire: format!("[{{\"s\":\"{symbol}\"}}]").into_bytes(),
+            })
+            .collect::<Vec<_>>();
+        assert!(retain_set(&args, &results[..1]).is_err());
+        assert!(!output.exists());
+        let completion = retain_set(&args, &results).unwrap();
+        assert_eq!(completion.entries.len(), 2);
+        assert_eq!(
+            std::fs::read(output.join("set-completion.json")).unwrap(),
+            serde_json::to_vec(&completion).unwrap()
+        );
+        for (entry, result) in completion.entries.iter().zip(&results) {
+            let dir = output.join(entry.symbol);
+            let receipt = std::fs::read(dir.join("completion.json")).unwrap();
+            assert_eq!(
+                entry.completion_sha256,
+                format!("{:x}", Sha256::digest(&receipt))
+            );
+            assert_eq!(std::fs::read(dir.join("trades.json")).unwrap(), result.wire);
+        }
+        assert!(retain_set(&args, &results).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
