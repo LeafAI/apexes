@@ -253,3 +253,5 @@ mod tests {
         init_tracing();
     }
 }
+
+pub mod trace;
