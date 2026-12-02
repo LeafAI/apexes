@@ -69,7 +69,7 @@ CREATE FUNCTION apexes_ha.append(
     p_prior text, p_digest text, p_operation uuid
 ) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE h apexes_ha.head%ROWTYPE;
-DECLARE e apexes_ha.entries%ROWTYPE;
+    e apexes_ha.entries%ROWTYPE;
 BEGIN
     SELECT * INTO STRICT h FROM apexes_ha.head WHERE scope = p_scope FOR UPDATE;
     IF NOT h.active OR p_epoch IS DISTINCT FROM h.epoch OR p_owner IS DISTINCT FROM h.owner THEN
