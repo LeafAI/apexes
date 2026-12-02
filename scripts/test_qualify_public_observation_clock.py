@@ -152,11 +152,12 @@ class ClockTest(unittest.TestCase):
     @patch.object(clock.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("test", 123))])
     def test_explicit_trade_capture_probe_is_bracketed(self, _resolve, sample, run, _sleep):
         with contextlib.redirect_stdout(io.StringIO()) as output:
-            clock.run("test", clock.TRADE_CAPTURE_PROBE)
+            returned = clock.run("test", clock.TRADE_CAPTURE_PROBE)
         run.assert_called_once_with(clock.TRADE_CAPTURE_PROBE, check=True, timeout=180)
         self.assertEqual(sample.call_count, 2)
         lines = output.getvalue().splitlines()
         records = [json.loads(line) for line in lines[:-1]]
+        self.assertEqual(returned, records)
         self.assertEqual([r["phase"] for r in records], ["before", "probe", "after", "span", "qualification"])
         self.assertTrue(all(r["status"] == "passed" for r in records))
         self.assertEqual(records[0]["address"], records[2]["address"])

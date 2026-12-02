@@ -175,7 +175,9 @@ def sample_phase(phase, server, address):
                           "error_type": type(error).__name__,
                           "reason": str(error)}), flush=True)
         raise
-    print(json.dumps({**context, "status": "passed", **result}), flush=True)
+    record = {**context, "status": "passed", **result}
+    print(json.dumps(record), flush=True)
+    return record
 
 
 def probe_name(probe):
@@ -201,7 +203,7 @@ def run(server, probe=PROBE):
     address = addresses[0]
     initial_mono = time.monotonic_ns()
     initial_wall = time.time_ns()
-    sample_phase("before", server, address)
+    records = [sample_phase("before", server, address)]
     try:
         subprocess.run(probe, check=True, timeout=180)
     except (OSError, subprocess.SubprocessError) as error:
@@ -209,10 +211,11 @@ def run(server, probe=PROBE):
                           "error_type": type(error).__name__,
                           "returncode": getattr(error, "returncode", None)}), flush=True)
         raise
-    print(json.dumps({"phase": "probe", "status": "passed", "probe": selected_probe}), flush=True)
+    records.append({"phase": "probe", "status": "passed", "probe": selected_probe})
+    print(json.dumps(records[-1]), flush=True)
     # Respect public NTP minimum spacing even if the probe finishes quickly.
     time.sleep(max(0, 4 - (time.monotonic_ns() - initial_mono) / NANO))
-    sample_phase("after", server, address)
+    records.append(sample_phase("after", server, address))
     final_wall = time.time_ns()
     elapsed = time.monotonic_ns() - initial_mono
     try:
@@ -221,15 +224,18 @@ def run(server, probe=PROBE):
         print(json.dumps({"phase": "span", "server": server,
                           "status": "failed", "reason": str(error)}), flush=True)
         raise
-    print(json.dumps({"phase": "span", "server": server, "status": "passed",
-                      "local_start_ns": initial_wall, "local_end_ns": final_wall,
-                      "elapsed_ns": elapsed}), flush=True)
-    print(json.dumps({"phase": "qualification", "version": 1, "status": "passed",
-                      "server": server, "address": address[4][0], "probe": selected_probe,
-                      "authenticated_utc_traceability": False,
-                      "continuous_clock_verified": False}), flush=True)
+    records.append({"phase": "span", "server": server, "status": "passed",
+                    "local_start_ns": initial_wall, "local_end_ns": final_wall,
+                    "elapsed_ns": elapsed})
+    print(json.dumps(records[-1]), flush=True)
+    records.append({"phase": "qualification", "version": 1, "status": "passed",
+                    "server": server, "address": address[4][0], "probe": selected_probe,
+                    "authenticated_utc_traceability": False,
+                    "continuous_clock_verified": False})
+    print(json.dumps(records[-1]), flush=True)
     print("PASS: sampled independent NTP consistency; not authenticated UTC traceability",
           flush=True)
+    return records
 
 
 def main():
