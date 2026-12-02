@@ -315,3 +315,36 @@ impl CoherentRecoverySelection {
         .await
     }
 }
+
+impl CoherentRecoverySelection {
+    /// Require a selected terminal manifest and every retained child capture
+    /// before inspecting the same committed journal. Never discover a newer
+    /// manifest or substitute an incomplete set. No acquisition attestation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn inspect_manifest_qualified_fee_journal(
+        &self,
+        store: &mut OrderStore,
+        connection: &str,
+        instruments: &[Instrument],
+        evidence: &SelectedFeeJournalEvidence<'_>,
+        trades: crate::recovery_fee_reference::trade_source::sequence::SequenceQualifiedTradeSelection<'_>,
+        manifest: &crate::recovery_fee_reference::trade_source::collector::manifest::CollectorManifestSelection<'_>,
+        directory: &std::path::Path,
+    ) -> Result<ClosingFeeMarkEvidence, CoherentInspectionError> {
+        if manifest.inspected_at != evidence.inspected_at {
+            return Err(LedgerContinuityError::Identity.into());
+        }
+        let outputs = manifest.read(directory)?;
+        let refs: Vec<_> = outputs.iter().collect();
+        Box::pin(self.inspect_collector_qualified_fee_journal(
+            store,
+            connection,
+            instruments,
+            evidence,
+            trades,
+            manifest.network,
+            &refs,
+        ))
+        .await
+    }
+}
