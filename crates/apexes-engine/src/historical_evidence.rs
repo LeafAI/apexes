@@ -34,7 +34,10 @@ fn read_selected(file: &EvidenceFileSelection, limit: usize) -> Result<Vec<u8>, 
         Mode::empty(),
     )
     .map_err(|_| "cannot open selected evidence file")?;
-    let input = std::fs::File::from(fd);
+    read_opened_evidence(std::fs::File::from(fd), limit)
+}
+
+fn read_opened_evidence(input: std::fs::File, limit: usize) -> Result<Vec<u8>, String> {
     let metadata = input
         .metadata()
         .map_err(|_| "cannot inspect opened evidence file")?;
@@ -331,6 +334,21 @@ mod tests {
         config.historical_evidence = None;
         assert!(prepare(&config).unwrap().is_none());
     }
+    #[test]
+    fn opened_evidence_is_bound_to_descriptor_not_replaced_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("evidence.json");
+        let old_path = dir.path().join("old.json");
+        std::fs::write(&path, b"old").unwrap();
+        let input = std::fs::File::open(&path).unwrap();
+        std::fs::rename(&path, &old_path).unwrap();
+        std::fs::write(&path, b"new").unwrap();
+        assert_eq!(read_opened_evidence(input, 3).unwrap(), b"old");
+        let input = std::fs::File::open(&old_path).unwrap();
+        std::fs::write(&old_path, b"oversized").unwrap();
+        assert!(read_opened_evidence(input, 3).is_err());
+    }
+
     #[test]
     fn selected_evidence_rejects_fifo_without_a_writer_and_unix_socket() {
         let dir = tempfile::tempdir().unwrap();
