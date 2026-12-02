@@ -304,9 +304,25 @@ def main():
     parser.add_argument("--server", required=True, help="independently selected NTP server")
     parser.add_argument("--probe", choices=("observation", "testnet-trade-capture"),
                         default="observation", help="explicit read-only probe to bracket")
-    parser.add_argument("--receipt", help="exclusive new canonical receipt path; preserve returned SHA-256 independently")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--receipt", help="exclusive new canonical receipt path; preserve returned SHA-256 independently")
+    mode.add_argument("--read-receipt", help="offline verification of an independently selected canonical receipt")
+    parser.add_argument("--sha256", help="independently selected digest for offline verification")
+    parser.add_argument("--address", help="independently selected NTP address for offline verification")
     args = parser.parse_args()
+    if args.read_receipt is not None:
+        if not args.sha256 or not args.address:
+            parser.error("--read-receipt requires --sha256 and --address")
+    elif args.sha256 is not None or args.address is not None:
+        parser.error("--sha256 and --address require --read-receipt")
     try:
+        if args.read_receipt is not None:
+            read_receipt(args.read_receipt, args.sha256, args.server, args.address, args.probe)
+            print(json.dumps({"phase": "offline-verification", "status": "passed",
+                              "sha256": args.sha256, "probe": args.probe,
+                              "authenticated_utc_traceability": False,
+                              "continuous_clock_verified": False}), flush=True)
+            return
         run(args.server, TRADE_CAPTURE_PROBE if args.probe == "testnet-trade-capture" else PROBE,
             receipt_path=args.receipt)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
