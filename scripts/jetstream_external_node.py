@@ -8,6 +8,7 @@ import pathlib
 import re
 import stat
 import subprocess
+import tempfile
 
 from jetstream_external_bundle import NODES, ROLES, node_config, private_write, validate_manifest
 from jetstream_tls_cluster import ACCOUNTS
@@ -46,10 +47,19 @@ def private_file(path, limit=65536):
     return read_file(path, limit)
 
 
+def unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate qualification JSON field")
+        result[key] = value
+    return result
+
+
 def load_bundle(root):
     private_directory(root)
-    manifest = validate_manifest(json.loads(private_file(root / "manifest.json")))
-    credentials = json.loads(private_file(root / "credentials.json"))
+    manifest = validate_manifest(json.loads(private_file(root / "manifest.json"), object_pairs_hook=unique_pairs))
+    credentials = json.loads(private_file(root / "credentials.json"), object_pairs_hook=unique_pairs)
     if (not isinstance(credentials, dict) or set(credentials) != set(ROLES)
             or any(not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value)
                    for value in credentials.values())
@@ -93,7 +103,7 @@ def launch(root, name, binary, restart, check):
         store = root / "store"
         identity = {"run": manifest["run"], "node": name}
         if restart:
-            if json.loads(private_file(marker)) != identity:
+            if json.loads(private_file(marker), object_pairs_hook=unique_pairs) != identity:
                 raise ValueError("restart requires matching started marker")
             private_directory(store)
         else:
