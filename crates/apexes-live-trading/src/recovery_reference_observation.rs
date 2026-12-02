@@ -410,6 +410,44 @@ mod scope_preflight_tests {
     use super::*;
 
     #[test]
+    fn scope_comparison_is_order_independent_and_bounded() {
+        use apexes_core::{AssetClass, MarketType};
+        use rust_decimal::Decimal;
+        let expected = vec![
+            (Venue::Binance, "BTCUSDT".into()),
+            (Venue::Binance, "ETHUSDT".into()),
+        ];
+        let reversed = vec![expected[1].clone(), expected[0].clone()];
+        assert!(capture_scope_matches(&reversed, &expected));
+        assert!(!capture_scope_matches(&reversed[..1], &expected));
+        let duplicate = vec![expected[0].clone(), expected[0].clone()];
+        assert!(!capture_scope_matches(&duplicate, &expected));
+        let oversized = vec![expected[0].clone(), (Venue::Binance, "X".repeat(129))];
+        assert!(!capture_scope_matches(&oversized, &expected));
+        let instrument = |symbol: &str| {
+            Instrument::new(
+                symbol,
+                MarketType::Crypto,
+                Venue::Binance,
+                AssetClass::Spot,
+                None,
+                None,
+                Decimal::ONE,
+                Decimal::ONE,
+                Decimal::ONE,
+            )
+            .unwrap()
+        };
+        let mut instruments = vec![instrument("ETHUSDT"), instrument("BTCUSDT")];
+        assert!(instrument_scope_matches(&instruments, &expected));
+        assert!(!instrument_scope_matches(&instruments[..1], &expected));
+        instruments[0].symbol = "X".repeat(129);
+        assert!(!instrument_scope_matches(&instruments, &expected));
+        instruments[0].symbol = "BTCUSDT".into();
+        assert!(!instrument_scope_matches(&instruments, &expected));
+    }
+
+    #[test]
     fn scope_member_capacity_and_symbol_bounds_are_exact() {
         let scope: Scope = (0..128)
             .map(|n| (Venue::Binance, format!("SYMBOL{n}")))
