@@ -188,10 +188,8 @@ pub fn start_local_export(service: Service, runtime: &tokio::runtime::Handle) {
                     Err(_) => break,
                 }
             }
-            let delivered = send_batch(&client, COLLECTOR, service, &batch).await;
-            if !delivered {
-                EXPORT_FAILED.fetch_add(batch.len() as u64, Ordering::Relaxed);
-            }
+            let failed = send_batch(&client, COLLECTOR, service, &batch).await;
+            EXPORT_FAILED.fetch_add(failed as u64, Ordering::Relaxed);
         }
     });
 }
@@ -234,13 +232,27 @@ async fn send_batch(
     endpoint: &str,
     service: Service,
     batch: &[Record],
-) -> bool {
-    client
-        .post(endpoint)
-        .json(&payload(service, batch))
-        .send()
-        .await
-        .is_ok_and(|response| response.status().is_success())
+) -> usize {
+    let Ok(mut response) = client.post(endpoint).json(&payload(service, batch)).send().await else {
+        return batch.len();
+    };
+    if response.status() != reqwest::StatusCode::OK {
+        return batch.len();
+    }
+    if response.content_length().is_some_and(|size| size > MAX_RESPONSE_BYTES as u64) {
+        return batch.len();
+    }
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= MAX_RESPONSE_BYTES - body.len() => {
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            _ => return batch.len(),
+        }
+    }
+    rejected_spans(&body, batch.len()).unwrap_or(batch.len())
 }
 
 tokio::task_local! {
