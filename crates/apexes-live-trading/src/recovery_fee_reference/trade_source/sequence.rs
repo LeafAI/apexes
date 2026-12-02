@@ -162,6 +162,17 @@ impl RawTradeSequenceCoverage {
 }
 
 impl RawTradeSequenceSelection<'_> {
+    /// Verify both independent artifact selections before inspecting the same
+    /// immutable source bytes with the read-only fee journal inspector.
+    pub fn verify_source(
+        &self,
+        source: FeeTradeSourceSelection<'_>,
+        instruments: &[Instrument],
+        inspected_at: DateTime<Utc>,
+    ) -> Result<(), E> {
+        self.decode()?.compare(source, instruments, inspected_at)
+    }
+
     pub fn decode(&self) -> Result<RawTradeSequenceCoverage, E> {
         if self.bytes.is_empty()
             || self.bytes.len() > MAX_BYTES
