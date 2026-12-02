@@ -13,6 +13,7 @@ mod public_spot_depth;
 pub mod raw_depth;
 pub mod raw_depth_capture;
 pub mod raw_depth_collector;
+pub mod raw_trade_capture;
 pub mod supervised;
 pub mod symbol;
 pub mod testnet;
