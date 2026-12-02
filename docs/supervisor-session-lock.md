@@ -15,8 +15,9 @@ operation. Different session IDs have independent locks.
 
 Lock files are empty, private regular files (0600). The inode is retained
 even after forget: unlinking it while another descriptor may still hold
-the lock could admit a second writer. Dropping the descriptor releases
-the advisory lock on all ordinary return paths. Read-only preflight
+the lock could admit a second writer. The operation guard explicitly unlocks before closing the descriptor on
+all ordinary return paths and unwind, including when a concurrent fork
+has temporarily inherited the open file description. Read-only preflight
 and discovery remain hints; they do not reserve a session.
 
 This requires a trusted owner-controlled supervisor home on a local

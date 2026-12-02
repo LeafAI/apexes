@@ -927,6 +927,7 @@ fn a_held_session_lock_refuses_mutation_before_process_or_secret_side_effects() 
     assert!(!paths.session_token(&id).exists());
     assert!(!paths.session_pid(&id).exists());
 
+    lock.unlock().unwrap();
     drop(lock);
     f.supervisor.forget(&id).unwrap();
     assert!(paths.session_lock(&id).exists());

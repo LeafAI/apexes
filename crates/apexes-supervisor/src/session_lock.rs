@@ -7,10 +7,23 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use crate::{SessionId, Supervisor, SupervisorError};
 
+/// Release explicitly before closing: a concurrent fork can briefly retain
+/// a duplicate of the open file description even with close-on-exec set.
+#[derive(Debug)]
+pub(crate) struct SessionLock(File);
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "could not explicitly unlock session operation");
+        }
+    }
+}
+
 impl Supervisor {
-    /// A distinct file descriptor for every operation. Closing the file
-    /// releases its lock, including on early errors or unwind.
-    pub(crate) fn lock_session(&self, id: &SessionId) -> Result<File, SupervisorError> {
+    /// A distinct file descriptor for every operation, with explicit RAII
+    /// unlock on ordinary returns and unwind.
+    pub(crate) fn lock_session(&self, id: &SessionId) -> Result<SessionLock, SupervisorError> {
         let path = self.paths.session_lock(id);
         let io = |source| SupervisorError::Io {
             action: "lock session",
@@ -46,7 +59,7 @@ impl Supervisor {
             )));
         }
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(SessionLock(file)),
             Err(TryLockError::WouldBlock) => Err(SupervisorError::SessionBusy {
                 session_id: id.to_string(),
             }),
@@ -72,13 +85,16 @@ mod tests {
             SupervisorError::SessionBusy { .. }
         ));
         let other = second.lock_session(&b).unwrap();
+        // Model a fork that has not yet exec'd: a duplicate description
+        // remains open, but dropping the operation guard must unlock it.
+        let inherited = guard.0.try_clone().unwrap();
         drop(guard);
         let again = second.lock_session(&a).unwrap();
         assert_eq!(
-            again.metadata().unwrap().permissions().mode() & 0o777,
+            again.0.metadata().unwrap().permissions().mode() & 0o777,
             0o600
         );
-        drop((again, other));
+        drop((again, other, inherited));
         std::fs::remove_dir_all(home).unwrap();
     }
 
