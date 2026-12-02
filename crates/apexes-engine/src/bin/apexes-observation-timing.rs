@@ -3,11 +3,10 @@
 use apexes_backtest::observation_receipt::{
     CapturedObservations, ObservationReceipt, ObservationTimingExport,
 };
-use apexes_core::Venue;
+use apexes_engine::evidence_input::{read_bounded_regular, read_observation_scope};
 use clap::Parser;
-use std::fs::File;
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 
 #[derive(Parser)]
 struct Cli {
@@ -25,25 +24,14 @@ struct Cli {
     output: PathBuf,
 }
 
-fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take((limit + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(io::Error::other("observation input exceeds size limit"));
-    }
-    Ok(bytes)
-}
-
 fn retain(cli: Cli) -> io::Result<()> {
     let expected: ObservationReceipt =
-        serde_json::from_slice(&read_bounded(&cli.receipt, 4096)?).map_err(io::Error::other)?;
-    let scope: Vec<(Venue, String)> =
-        serde_json::from_slice(&read_bounded(&cli.scope, 128 * 1024)?).map_err(io::Error::other)?;
+        serde_json::from_slice(&read_bounded_regular(&cli.receipt, 4096)?)
+            .map_err(io::Error::other)?;
+    let scope = read_observation_scope(&cli.scope)?;
     expected.validate().map_err(io::Error::other)?;
     let capture = CapturedObservations::decode_durable(
-        &read_bounded(&cli.capture, 68 * 1024 * 1024)?,
+        &read_bounded_regular(&cli.capture, 68 * 1024 * 1024)?,
         expected.predecessor,
         expected.through,
     )
@@ -60,7 +48,7 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use apexes_backtest::observation_receipt::{CompletedObservation, ObservationClock};
-    use apexes_core::{MarketEvent, TradeEvent};
+    use apexes_core::{MarketEvent, TradeEvent, Venue};
     use apexes_strategy::checkpoint::StateCursor;
     use chrono::DateTime;
     use rust_decimal::Decimal;

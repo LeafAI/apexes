@@ -36,6 +36,24 @@ fn read_opened_regular(input: File, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Read and validate the independently chosen market scope before opening
+/// a potentially large capture. Both timing evidence formats use this scope.
+pub fn read_observation_scope(path: &Path) -> io::Result<Vec<(apexes_core::Venue, String)>> {
+    let scope: Vec<(apexes_core::Venue, String)> =
+        serde_json::from_slice(&read_bounded_regular(path, 128 * 1024)?)
+            .map_err(io::Error::other)?;
+    if scope.is_empty()
+        || scope.len() > 128
+        || scope.iter().any(|(_, symbol)| {
+            symbol.is_empty() || symbol.len() > 128 || symbol.chars().any(char::is_control)
+        })
+        || scope.iter().collect::<std::collections::HashSet<_>>().len() != scope.len()
+    {
+        return Err(io::Error::other("invalid selected observation scope"));
+    }
+    Ok(scope)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
