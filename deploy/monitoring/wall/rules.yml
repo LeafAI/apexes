@@ -22,11 +22,11 @@ groups:
           or (0 * up{job="apexes-gateway"})
           or (0 * absent(up{job="apexes-gateway"}))
       - record: apexes_wall:order_attempts_per_second
-        expr: sum by(job,instance) (rate(apexes_orders_submitted_total{job="apexes-engine"}[5m])) and on(job,instance) apexes_wall:scrape_fresh
+        expr: sum by(job,instance) (rate(apexes_orders_submitted_total{job="apexes-engine"}[5m]) and (time() - timestamp(apexes_orders_submitted_total{job="apexes-engine"}) <= 45)) and on(job,instance) apexes_wall:scrape_fresh
       - record: apexes_wall:order_nonaccepted_percent
         expr: |
           (100 * (
-            sum by(job,instance) (rate(apexes_orders_submitted_total{job="apexes-engine",result=~"rejected|uncertain|risk_rejected|halted"}[5m]))
+            sum by(job,instance) (rate(apexes_orders_submitted_total{job="apexes-engine",result=~"rejected|uncertain|risk_rejected|halted"}[5m]) and (time() - timestamp(apexes_orders_submitted_total{job="apexes-engine",result=~"rejected|uncertain|risk_rejected|halted"}) <= 45))
             or (0 * apexes_wall:order_attempts_per_second)
           ) / (apexes_wall:order_attempts_per_second > 0))
           and on(job,instance) apexes_wall:scrape_fresh
@@ -34,8 +34,9 @@ groups:
         expr: |
           histogram_quantile(0.99, sum by(job,instance,le) (rate(apexes_order_submit_latency_seconds_bucket{job="apexes-engine"}[5m])))
           and on(job,instance) (rate(apexes_order_submit_latency_seconds_count{job="apexes-engine"}[5m]) > 0)
+          and on(job,instance) (time() - timestamp(apexes_order_submit_latency_seconds_count{job="apexes-engine"}) <= 45)
           and on(job,instance) apexes_wall:scrape_fresh
       - record: apexes_wall:gateway_received_per_second
-        expr: rate(apexes_gateway_events_received_total{job="apexes-gateway"}[5m]) and on(job,instance) apexes_wall:scrape_fresh
+        expr: rate(apexes_gateway_events_received_total{job="apexes-gateway"}[5m]) and (time() - timestamp(apexes_gateway_events_received_total{job="apexes-gateway"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh
       - record: apexes_wall:gateway_depth_rejected_per_second
-        expr: rate(apexes_gateway_depth_rejected_total{job="apexes-gateway"}[5m]) and on(job,instance) apexes_wall:scrape_fresh
+        expr: rate(apexes_gateway_depth_rejected_total{job="apexes-gateway"}[5m]) and (time() - timestamp(apexes_gateway_depth_rejected_total{job="apexes-gateway"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh

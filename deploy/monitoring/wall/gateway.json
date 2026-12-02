@@ -65,7 +65,7 @@
                   "color": "orange"
                 },
                 "2": {
-                  "text": "FEED ACTIVE",
+                  "text": "WITHIN FEED THRESHOLD",
                   "color": "green"
                 }
               }
@@ -216,7 +216,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(rate(apexes_gateway_events_forwarded_total{job=\"apexes-gateway\"}[5m])) and on(job,instance) apexes_wall:scrape_fresh",
+          "expr": "(rate(apexes_gateway_events_forwarded_total{job=\"apexes-gateway\"}[5m])) and (time() - timestamp(apexes_gateway_events_forwarded_total{job=\"apexes-gateway\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh",
           "legendFormat": "{{instance}}",
           "datasource": {
             "type": "prometheus",
@@ -264,7 +264,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(apexes_gateway_idle_seconds{job=\"apexes-gateway\"}) and on(job,instance) apexes_wall:scrape_fresh",
+          "expr": "(apexes_gateway_idle_seconds{job=\"apexes-gateway\"}) and (time() - timestamp(apexes_gateway_idle_seconds{job=\"apexes-gateway\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh",
           "legendFormat": "{{instance}}",
           "datasource": {
             "type": "prometheus",
@@ -312,7 +312,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(apexes_gateway_cached_levels{job=\"apexes-gateway\"}) and on(job,instance) apexes_wall:scrape_fresh",
+          "expr": "(apexes_gateway_cached_levels{job=\"apexes-gateway\"}) and (time() - timestamp(apexes_gateway_cached_levels{job=\"apexes-gateway\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh",
           "legendFormat": "{{instance}}",
           "datasource": {
             "type": "prometheus",
@@ -360,7 +360,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(rate(apexes_gateway_lagged_clients_total{job=\"apexes-gateway\"}[5m])) and on(job,instance) apexes_wall:scrape_fresh",
+          "expr": "(rate(apexes_gateway_lagged_clients_total{job=\"apexes-gateway\"}[5m])) and (time() - timestamp(apexes_gateway_lagged_clients_total{job=\"apexes-gateway\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh",
           "legendFormat": "{{instance}}",
           "datasource": {
             "type": "prometheus",

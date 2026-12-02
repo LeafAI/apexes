@@ -65,7 +65,7 @@
                   "color": "orange"
                 },
                 "2": {
-                  "text": "FEED ACTIVE",
+                  "text": "WITHIN FEED THRESHOLD",
                   "color": "green"
                 }
               }
@@ -264,7 +264,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(rate(apexes_rest_requests_total{job=\"apexes-engine\"}[5m])) and on(job,instance) apexes_wall:scrape_fresh",
+          "expr": "(rate(apexes_rest_requests_total{job=\"apexes-engine\"}[5m])) and (time() - timestamp(apexes_rest_requests_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh",
           "legendFormat": "{{instance}} {{class}}",
           "datasource": {
             "type": "prometheus",
@@ -312,7 +312,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(apexes_market_data_idle_seconds{job=\"apexes-engine\"}) and on(job,instance) apexes_wall:scrape_fresh",
+          "expr": "(apexes_market_data_idle_seconds{job=\"apexes-engine\"}) and (time() - timestamp(apexes_market_data_idle_seconds{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh",
           "legendFormat": "{{instance}}",
           "datasource": {
             "type": "prometheus",
@@ -360,7 +360,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(rate(apexes_operator_status_frames_total{job=\"apexes-engine\"}[5m])) and on(job,instance) apexes_wall:scrape_fresh",
+          "expr": "(rate(apexes_operator_status_frames_total{job=\"apexes-engine\"}[5m])) and (time() - timestamp(apexes_operator_status_frames_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh",
           "legendFormat": "{{instance}}",
           "datasource": {
             "type": "prometheus",

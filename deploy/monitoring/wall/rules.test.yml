@@ -1,0 +1,103 @@
+rule_files:
+  - rules.yml
+evaluation_interval: 15s
+fuzzy_compare: true
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'up{job="apexes-engine",instance="a"}'
+        values: '1 1 1 1 1 0 1 1 1 1 1'
+      - series: 'up{job="apexes-engine",instance="b"}'
+        values: '1+0x10'
+      - series: 'apexes_market_data_idle_seconds{job="apexes-engine",instance="a"}'
+        values: '0 3 18 20 0 _ 3 _ _ _ _'
+      - series: 'apexes_orders_submitted_total{job="apexes-engine",instance="a",result="accepted"}'
+        values: '0+15x4 _ 0+15x4'
+      - series: 'apexes_orders_submitted_total{job="apexes-engine",instance="a",result="rejected"}'
+        values: '0+5x4 _ 0+5x4'
+      - series: 'apexes_orders_submitted_total{job="apexes-engine",instance="b",result="accepted"}'
+        values: '0+0x10'
+      - series: 'apexes_order_submit_latency_seconds_count{job="apexes-engine",instance="b"}'
+        values: '0+0x10'
+      - series: 'apexes_order_submit_latency_seconds_bucket{job="apexes-engine",instance="b",le="0.1"}'
+        values: '0+0x10'
+      - series: 'apexes_order_submit_latency_seconds_bucket{job="apexes-engine",instance="b",le="+Inf"}'
+        values: '0+0x10'
+    promql_expr_test:
+      - expr: apexes_wall:engine_feed_state
+        eval_time: 30s
+        exp_samples:
+          - labels: 'apexes_wall:engine_feed_state{job="apexes-engine",instance="a"}'
+            value: 1
+          - labels: 'apexes_wall:engine_feed_state{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: apexes_wall:engine_feed_state{instance="a"}
+        eval_time: 1m
+        exp_samples:
+          - labels: 'apexes_wall:engine_feed_state{job="apexes-engine",instance="a"}'
+            value: 2
+      - expr: apexes_wall:engine_feed_state{instance="a"}
+        eval_time: 1m15s
+        exp_samples:
+          - labels: 'apexes_wall:engine_feed_state{job="apexes-engine",instance="a"}'
+            value: 0
+      - expr: apexes_wall:engine_feed_state{instance="a"}
+        eval_time: 2m30s
+        exp_samples:
+          - labels: 'apexes_wall:engine_feed_state{job="apexes-engine",instance="a"}'
+            value: 0
+      - expr: apexes_wall:gateway_feed_state
+        eval_time: 1m
+        exp_samples:
+          - labels: 'apexes_wall:gateway_feed_state{job="apexes-gateway"}'
+            value: 0
+      - expr: apexes_wall:order_attempts_per_second{instance="a"} > 0
+        eval_time: 1m
+        exp_samples:
+          - labels: 'apexes_wall:order_attempts_per_second{job="apexes-engine",instance="a"}'
+            value: 1.3333333333333333
+      - expr: apexes_wall:order_nonaccepted_percent
+        eval_time: 1m
+        exp_samples:
+          - labels: 'apexes_wall:order_nonaccepted_percent{job="apexes-engine",instance="a"}'
+            value: 25
+      - expr: apexes_wall:order_nonaccepted_percent
+        eval_time: 1m15s
+        exp_samples: []
+      - expr: apexes_wall:order_submit_p99_seconds{instance="b"}
+        eval_time: 1m
+        exp_samples: []
+  - interval: 15s
+    input_series:
+      - series: 'up{job="apexes-gateway",instance="g"}'
+        values: '1 1 1 0 1'
+      - series: 'apexes_gateway_idle_seconds{job="apexes-gateway",instance="g"}'
+        values: '0 18 0 _ 0'
+      - series: 'apexes_gateway_stream_active{job="apexes-gateway",instance="g"}'
+        values: '1 1 0 _ 1'
+    promql_expr_test:
+      - expr: apexes_wall:gateway_feed_state
+        eval_time: 0s
+        exp_samples:
+          - labels: 'apexes_wall:gateway_feed_state{job="apexes-gateway",instance="g"}'
+            value: 2
+      - expr: apexes_wall:gateway_feed_state
+        eval_time: 15s
+        exp_samples:
+          - labels: 'apexes_wall:gateway_feed_state{job="apexes-gateway",instance="g"}'
+            value: 1
+      - expr: apexes_wall:gateway_feed_state
+        eval_time: 30s
+        exp_samples:
+          - labels: 'apexes_wall:gateway_feed_state{job="apexes-gateway",instance="g"}'
+            value: 1
+      - expr: apexes_wall:gateway_feed_state
+        eval_time: 45s
+        exp_samples:
+          - labels: 'apexes_wall:gateway_feed_state{job="apexes-gateway",instance="g"}'
+            value: 0
+      - expr: apexes_wall:gateway_feed_state
+        eval_time: 1m
+        exp_samples:
+          - labels: 'apexes_wall:gateway_feed_state{job="apexes-gateway",instance="g"}'
+            value: 2
