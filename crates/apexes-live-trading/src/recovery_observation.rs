@@ -350,6 +350,41 @@ mod opening_tests {
             OpeningObservationEvidence::new(owner.clone(), checkpoint.clone(), receipt).unwrap()
         };
         let evidence = make(301);
+        let directory =
+            std::env::temp_dir().join(format!("apexes-opening-envelope-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("opening.json");
+        let digest = evidence.retain_selected_envelope(&path).unwrap();
+        assert_eq!(
+            OpeningObservationEvidence::read_selected_envelope(&path, &digest).unwrap(),
+            evidence
+        );
+        assert!(evidence.retain_selected_envelope(&path).is_err());
+        let alternative = directory.join("alternative.json");
+        let other = make(302);
+        let other_digest = other.retain_selected_envelope(&alternative).unwrap();
+        assert_ne!(digest, other_digest);
+        assert_eq!(
+            OpeningObservationEvidence::read_selected_envelope(&alternative, &other_digest)
+                .unwrap(),
+            other
+        );
+        assert!(OpeningObservationEvidence::read_selected_envelope(&alternative, &digest).is_err());
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.push(b' ');
+        let noncanonical = directory.join("noncanonical.json");
+        std::fs::write(&noncanonical, &bytes).unwrap();
+        let changed_digest = format!("{:x}", Sha256::digest(&bytes));
+        assert!(
+            OpeningObservationEvidence::read_selected_envelope(&noncanonical, &changed_digest)
+                .is_err()
+        );
+        assert!(
+            OpeningObservationEvidence::read_selected_envelope(&path, &digest.to_uppercase())
+                .is_err()
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+
         evidence
             .compare(&owner, &checkpoint, &scope, &records, None)
             .unwrap();
