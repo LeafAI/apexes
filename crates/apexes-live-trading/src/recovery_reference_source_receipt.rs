@@ -668,6 +668,21 @@ mod capacity_tests {
             matches,
         };
         assert!(valid_source(&source));
+        // Inverted, empty, oversized and overflowing partition metadata
+        // must fail before interval indexing or arithmetic.
+        for (start, end, increments) in
+            [(2, 1, usize::MAX), (1, 1, 1), (1, 8, 6), (1, 3, usize::MAX)]
+        {
+            let mut bad = source.clone();
+            let segment = &mut bad.collector.segmentation.as_mut().unwrap().segments[0];
+            segment.start_index = start;
+            segment.end_index_exclusive = end;
+            segment.increments = increments;
+            assert!(!valid_source(&bad));
+        }
+        let mut bad = source.clone();
+        bad.collector.segmentation.as_mut().unwrap().gaps[2].end_index_exclusive = usize::MAX;
+        assert!(!valid_source(&bad));
         let mut partial = source.clone();
         partial.matches = source.matches[2..6].to_vec();
         assert!(valid_source(&partial));
