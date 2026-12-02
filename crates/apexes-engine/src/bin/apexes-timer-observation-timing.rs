@@ -2,9 +2,9 @@
 //! or grants recovery authority.
 use apexes_backtest::timer_observations::{CapturedTimerTurns, TimerReceipt};
 use apexes_core::Venue;
+use apexes_engine::evidence_input::read_bounded_regular;
 use clap::Parser;
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -24,16 +24,8 @@ struct Cli {
 }
 
 fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take((limit + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(io::Error::other(
-            "timer observation input exceeds size limit",
-        ));
-    }
-    Ok(bytes)
+    read_bounded_regular(path, limit)
+        .map_err(|_| io::Error::other("cannot read bounded timer observation input"))
 }
 
 fn retain(cli: Cli) -> io::Result<()> {
