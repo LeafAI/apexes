@@ -36,6 +36,22 @@ impl HistoricalRuleSelection {
         self.evidence
             .verify_selected(&self.expected_sha256, instruments, execution, events)
     }
+    /// Verify the independently selected digest and configured scope without
+    /// claiming that any observations have been covered yet.
+    pub fn verify_selection_scope(
+        &self,
+        instruments: &[Instrument],
+        execution: &SimulatedExecution,
+    ) -> Result<(), String> {
+        if !valid_sha256(&self.expected_sha256) {
+            return Err("invalid selected historical rule digest".into());
+        }
+        if self.evidence.selected_sha256(instruments, execution)? != self.expected_sha256 {
+            return Err("selected historical rule digest mismatch".into());
+        }
+        Ok(())
+    }
+
     /// Requalify the rule and dataset portions of a retained report against
     /// independently selected evidence and the original observations. This
     /// does not verify fills, performance or external source authenticity.
