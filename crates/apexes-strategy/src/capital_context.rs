@@ -22,6 +22,18 @@ impl CapitalObservation {
             unreserved: ledger_balance.checked_sub(reserved)?.max(Decimal::ZERO),
         })
     }
+    /// Outstanding reservation deficit in the same asset. A valid, fully
+    /// covered wallet has an explicit zero; inconsistent snapshots are unknown.
+    pub fn reservation_shortfall(&self) -> Option<Decimal> {
+        if Self::from_balances(self.ledger_balance, self.reserved)? != *self {
+            return None;
+        }
+        Some(
+            self.reserved
+                .checked_sub(self.ledger_balance)?
+                .max(Decimal::ZERO),
+        )
+    }
 }
 
 #[cfg(test)]
