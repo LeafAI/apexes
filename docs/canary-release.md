@@ -1,0 +1,85 @@
+# 10.4 — Versioned shadow canary policy
+
+This opt-in, local SQLite policy journal is separate from strategy
+promotion authorization (F07.01) and the production release dossier
+(F07.03). It never launches a process, routes orders or changes the
+live configuration. Its CLI always reports deployment_authorized=false.
+
+## Release and health binding
+
+Supply immutable genesis and candidate release JSON objects with exactly
+commit (40 lowercase hex digits), artifact_sha256 and config_sha256
+(64 lowercase hex digits each). The release ID is SHA-256 of the sorted
+compact JSON bytes. Select these independently from actual retained
+release artifacts; the policy does not verify artifact bytes or
+authenticate release provenance.
+
+A stage command records the candidate and deterministic shadow cohort
+threshold (1–1000 basis points). The cohort helper hashes the exact
+release identity and stable workload ID into 10,000 buckets. This is
+a deterministic selection rule, not a hard cap on actual workload
+volume, and never selects real-money orders. Use only isolated shadow
+workloads.
+
+A promote command binds the current generation and exact candidate
+release ID to a complete observation window: 30–600 seconds beginning
+no earlier than staging, ending within 60 seconds of review, at least
+100 samples, at most 1% errors, p99 at most 1000 ms, fresh feed,
+reconciled state and shadow-only evidence. The independent reviewer
+label must differ from the actor. Unknown, stale, invalid or failing
+evidence refuses promotion. These are synthetic conservative defaults,
+not deployment-specific SLOs. The caller must collect trustworthy
+evidence, authenticate both actors and retain the original measurements;
+this module does not prove the health claims.
+
+## Transaction and rollback
+
+Use a trusted local coordinator and private directory. SQLite
+BEGIN IMMEDIATE serializes updates and reads are transactional. Every
+accepted transition advances a generation; commands compare it exactly.
+The journal retains canonical commands, evaluation times and resulting
+states and replays them on each operation, bounded to 10,000 entries.
+An exact operation ID retry returns both the historical decision and
+current state; a changed retry is refused. The genesis selection must
+match on restart. No rejected command changes the head. Do not interpret
+this as a tamper-proof log; administrators can rewrite or restore a
+coherently altered history. Independently retain accepted receipts.
+
+Use the CLI to inspect the policy and submit a single reviewed command:
+
+```sh
+python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json inspect
+python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json apply --operation rollback-42 --command /private/rollback.json
+```
+
+Example rollback command (replace the target digests and generation with
+the exact independently reviewed values):
+
+```json
+{"kind":"rollback","generation":2,"actor":"operator-a","reviewer":"operator-b","target":{"commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","artifact_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","config_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+```
+
+A rollback during a canary discards the candidate and preserves stable.
+After promotion it selects exactly the immediately previous release and
+clears the rollback slot; no arbitrary target or repeated toggle.
+The command is a policy selection, not an executable rollback of a live
+engine. Actual deployment needs separate authenticated approval, artifact
+verification, shutdown and reconciliation, and independently qualified
+execution fencing. Do not infer authorization from a successful retry.
+
+## Qualification
+
+```sh
+python3 -m unittest discover -s scripts -p test_canary_release.py -v
+```
+
+The six tests cover deterministic cohort selection, concurrent
+generation races, stale/wrong/failed health, exact rollback, restart,
+idempotency, tampered retained state and duplicate-key CLI refusal.
+CI runs them without production credentials.
+
+Remaining scope: actual shadow executor/cohort routing, authenticated
+health acquisition, deployment supervisor, safe binary/config switch
+and verified prior artifact, external durable audit, service restart
+and live rollback/reconciliation drills. The authoritative 10.4 row
+remains unchanged.
