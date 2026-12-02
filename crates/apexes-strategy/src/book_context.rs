@@ -92,3 +92,101 @@ impl BookObservation {
             .checked_mul(Decimal::from(10000))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    fn book() -> BookObservation {
+        let at = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        BookObservation {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            observed_at: at,
+            decision_at: at + TimeDelta::milliseconds(100),
+            max_age_ms: 100,
+            integrity: BookIntegrity::VerifiedRanges,
+            sequence: Some(10),
+            best_bid: Some(PriceLevel {
+                price: dec!(99),
+                quantity: dec!(2),
+            }),
+            best_ask: Some(PriceLevel {
+                price: dec!(101),
+                quantity: dec!(3),
+            }),
+        }
+    }
+
+    #[test]
+    fn spread_crossing_estimate_requires_full_selected_level() {
+        let b = book();
+        assert_eq!(
+            b.estimate_top_of_book_slippage_bps(Side::Buy, dec!(3)),
+            Some(dec!(100))
+        );
+        assert_eq!(
+            b.estimate_top_of_book_slippage_bps(Side::Sell, dec!(2)),
+            Some(dec!(100))
+        );
+        assert_eq!(
+            b.estimate_top_of_book_slippage_bps(Side::Buy, dec!(3.001)),
+            None
+        );
+        assert_eq!(
+            b.estimate_top_of_book_slippage_bps(Side::Sell, dec!(2.001)),
+            None
+        );
+        assert_eq!(
+            b.estimate_top_of_book_slippage_bps(Side::Buy, Decimal::ZERO),
+            None
+        );
+        assert_eq!(
+            b.estimate_top_of_book_slippage_bps(Side::Sell, dec!(-1)),
+            None
+        );
+    }
+
+    #[test]
+    fn spread_crossing_estimate_refuses_invalid_or_stale_book() {
+        let mut b = book();
+        b.decision_at += TimeDelta::nanoseconds(1);
+        assert_eq!(
+            b.estimate_top_of_book_slippage_bps(Side::Buy, Decimal::ONE),
+            None
+        );
+        b = book();
+        b.observed_at = b.decision_at + TimeDelta::nanoseconds(1);
+        assert_eq!(
+            b.estimate_top_of_book_slippage_bps(Side::Buy, Decimal::ONE),
+            None
+        );
+        b = book();
+        b.max_age_ms = 0;
+        assert_eq!(
+            b.estimate_top_of_book_slippage_bps(Side::Buy, Decimal::ONE),
+            None
+        );
+        b = book();
+        b.best_ask = None;
+        assert_eq!(
+            b.estimate_top_of_book_slippage_bps(Side::Buy, Decimal::ONE),
+            None
+        );
+        b = book();
+        for price in [dec!(0), dec!(98), dec!(99)] {
+            b.best_ask.as_mut().unwrap().price = price;
+            assert_eq!(
+                b.estimate_top_of_book_slippage_bps(Side::Buy, Decimal::ONE),
+                None
+            );
+        }
+        b = book();
+        b.best_bid.as_mut().unwrap().quantity = Decimal::ZERO;
+        assert_eq!(
+            b.estimate_top_of_book_slippage_bps(Side::Buy, Decimal::ONE),
+            None
+        );
+    }
+}
