@@ -50,3 +50,32 @@ def schema():
         query(capital, "CREATE TABLE IF NOT EXISTS account_capital_journal ("),
     ]
     return ";\n".join(statements) + ";\n"
+
+# SQL-only synthetic payloads, intentionally not claiming Rust codec
+# compatibility or replay validation. Distinct pending and completed
+# dispatch identities model a partially filled parent at backup time.
+SEED = """
+INSERT INTO parent_orders(id,symbol,venue,side,total_quantity,filled_quantity,
+    algo_spec,routing,status,dispatch_pending,created_at,updated_at,
+    intent_scope,intent_ordinal,pending_dispatch_id)
+VALUES ('00000000-0000-0000-0000-000000000021','BTCUSDT','Binance','Buy',
+    4.0000000001,1.0000000000,'{"kind":"Twap","duration_secs":60,"slices":4}',
+    '{"kind":"Fixed"}','Scheduling',true,'2026-01-01Z','2026-01-01Z',
+    '00000000-0000-0000-0000-000000000022',18446744073709551615,
+    '00000000-0000-0000-0000-000000000023');
+INSERT INTO parent_order_children(parent_order_id,child_order_id,sequence_number,
+    created_at,dispatch_id)
+VALUES ('00000000-0000-0000-0000-000000000021',
+    '00000000-0000-0000-0000-000000000001',1,'2026-01-01Z',
+    '00000000-0000-0000-0000-000000000024');
+INSERT INTO account_capital_state(account_id,genesis,state,sequence)
+VALUES ('synthetic-capital','{"fixture":"genesis","balance":"500.0000000001"}',
+    '{"fixture":"head","balance":"399.9900000001"}',2);
+INSERT INTO account_capital_journal(account_id,sequence,operation,command,outcome)
+VALUES ('synthetic-capital',1,'00000000-0000-0000-0000-000000000025',
+    '{"fixture":"reserve","quantity":"1.0000000000"}','{"fixture":"applied"}'),
+    ('synthetic-capital',2,'00000000-0000-0000-0000-000000000026',
+    '{"fixture":"fill","fee":"0.01"}','{"fixture":"applied"}');
+"""
+
+ROW_COUNTS = {**dict.fromkeys(TABLES, 1), "account_capital_journal": 2}
