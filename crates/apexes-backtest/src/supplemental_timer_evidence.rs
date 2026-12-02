@@ -70,6 +70,27 @@ fn terminal_status(order: &Order) -> Option<LiveTerminalStatus> {
 }
 
 impl SupplementalTimerReceipt {
+    /// Check the independently selected receipt's shape without opening or
+    /// replaying its payload. This does not establish receipt authenticity.
+    pub fn validate_metadata(&self) -> Result<(), TimerReplayError> {
+        let digest_valid = |digest: &str| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        if self.callbacks > MAX_CALLBACKS {
+            return Err(TimerReplayError::Capacity);
+        }
+        if self.version != if self.callbacks == 0 { 2 } else { 1 }
+            || !digest_valid(&self.pending_sha256)
+            || !digest_valid(&self.sha256)
+        {
+            return Err(TimerReplayError::Receipt);
+        }
+        Ok(())
+    }
+
     /// Commit exact notification payloads and placement relative to the
     /// independently selected pending/timing evidence. No raw execution
     /// source completeness or batch acknowledgement is asserted.
@@ -200,6 +221,7 @@ impl SupplementalTimerReceipt {
         scope: &[(Venue, String)],
         rows: &[SupplementalCallbackRow],
     ) -> Result<(), TimerReplayError> {
+        self.validate_metadata()?;
         if &Self::build(evidence, scope, rows)? != self {
             return Err(TimerReplayError::Receipt);
         }
@@ -694,6 +716,55 @@ mod tests {
     fn market(s: &mut Fixture, _: &MarketEvent, at: DateTime<Utc>) -> Result<(), ApexesError> {
         s.trace.push(("market", at));
         Ok(())
+    }
+
+    #[test]
+    fn supplemental_receipt_metadata_requires_exact_version_count_and_hashes() {
+        let empty = SupplementalTimerReceipt {
+            version: 2,
+            pending_sha256: "a".repeat(64),
+            callbacks: 0,
+            sha256: "b".repeat(64),
+        };
+        assert!(empty.validate_metadata().is_ok());
+        let full = SupplementalTimerReceipt {
+            version: 1,
+            callbacks: MAX_CALLBACKS,
+            ..empty.clone()
+        };
+        assert!(full.validate_metadata().is_ok());
+        for invalid in [
+            SupplementalTimerReceipt {
+                version: 1,
+                ..empty.clone()
+            },
+            SupplementalTimerReceipt {
+                version: 2,
+                ..full.clone()
+            },
+            SupplementalTimerReceipt {
+                version: 3,
+                ..empty.clone()
+            },
+            SupplementalTimerReceipt {
+                callbacks: MAX_CALLBACKS + 1,
+                ..full.clone()
+            },
+            SupplementalTimerReceipt {
+                pending_sha256: "A".repeat(64),
+                ..empty.clone()
+            },
+            SupplementalTimerReceipt {
+                sha256: "b".repeat(63),
+                ..empty.clone()
+            },
+            SupplementalTimerReceipt {
+                sha256: "g".repeat(64),
+                ..empty.clone()
+            },
+        ] {
+            assert!(invalid.validate_metadata().is_err());
+        }
     }
 
     #[test]
