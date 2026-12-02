@@ -346,4 +346,71 @@ mod tests {
                 .contains("digest")
         );
     }
+    #[test]
+    fn detached_verifier_refuses_execution_bearing_opening_even_with_valid_link() {
+        use apexes_backtest::supplemental_timer_evidence::{
+            SupplementalCallback, SupplementalCallbackRow,
+        };
+        use apexes_core::{Fill, FillId, OrderId, Side};
+        let (mut previous, mut capture) = fixture();
+        let scope = scope();
+        previous.rows = vec![SupplementalCallbackRow {
+            ordinal: 1,
+            after_turn: 0,
+            at: at(1),
+            callback: SupplementalCallback::Fill {
+                fill: Fill {
+                    id: FillId(uuid::Uuid::from_u128(2)),
+                    order_id: OrderId(uuid::Uuid::from_u128(1)),
+                    symbol: "BTCUSDT".into(),
+                    venue: Venue::Binance,
+                    side: Side::Buy,
+                    price: Decimal::ONE,
+                    quantity: Decimal::ONE,
+                    fee: Decimal::ZERO,
+                    fee_currency: None,
+                    filled_at: at(0),
+                    leverage: None,
+                    margin_mode: None,
+                },
+                intent_id: Some(1),
+                parent_id: None,
+                parent_executed_quantity: None,
+            },
+        }];
+        previous.receipt =
+            SupplementalTimerReceipt::build(&previous.pending, &scope, &previous.rows).unwrap();
+        previous.version = previous.receipt.version;
+        capture.link = TimerContinuationReceipt::build(&previous, &capture.timers, &scope).unwrap();
+        let opening = ContinuedTimerOpening {
+            checkpoint: &capture.predecessor,
+            expected: &previous.receipt,
+            previous: &previous,
+            scope: &scope,
+        };
+        assert!(
+            capture
+                .verify(&opening)
+                .unwrap_err()
+                .to_string()
+                .contains("execution-bearing opening")
+        );
+        let bytes = serde_json::to_vec(&capture).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        assert!(ContinuedTimerCapture::decode_verified(&bytes, &digest, &opening).is_err());
+    }
+
+    #[test]
+    fn detached_verifier_rejects_malformed_predecessor_even_when_both_receipts_agree() {
+        let (previous, mut capture) = fixture();
+        let scope = scope();
+        capture.predecessor.envelope_sha256 = "not-a-digest".into();
+        let opening = ContinuedTimerOpening {
+            checkpoint: &capture.predecessor,
+            expected: &previous.receipt,
+            previous: &previous,
+            scope: &scope,
+        };
+        assert!(capture.verify(&opening).is_err());
+    }
 }
