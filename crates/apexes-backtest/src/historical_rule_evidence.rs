@@ -36,6 +36,42 @@ impl HistoricalRuleSelection {
         self.evidence
             .verify_selected(&self.expected_sha256, instruments, execution, events)
     }
+    /// Requalify the rule and dataset portions of a retained report against
+    /// independently selected evidence and the original observations. This
+    /// does not verify fills, performance or external source authenticity.
+    pub fn verify_report_selection(
+        &self,
+        report: &crate::BacktestReport,
+        manifest: &crate::historical_dataset::DatasetManifest,
+        instruments: &[Instrument],
+        range: &std::ops::Range<chrono::NaiveDate>,
+        events: &[MarketEvent],
+    ) -> Result<(), String> {
+        if report.historical_rule_selection.as_ref() != Some(self) {
+            return Err("report historical rule selection mismatch".into());
+        }
+        let execution = report
+            .simulated_execution
+            .as_ref()
+            .ok_or("missing report execution policy")?;
+        self.verify(instruments, execution, events)?;
+        let retained = report
+            .historical_dataset
+            .as_ref()
+            .ok_or("missing report historical dataset")?;
+        if &retained.manifest != manifest {
+            return Err("report historical dataset selection mismatch".into());
+        }
+        manifest.verify_scope(instruments, range)?;
+        let actual = manifest.verify(events)?;
+        if retained.event_count != actual.event_count
+            || retained.empty_partitions != actual.empty_partitions
+            || retained.upstream_completeness_verified
+        {
+            return Err("report historical dataset count or completeness mismatch".into());
+        }
+        Ok(())
+    }
 }
 
 impl HistoricalRuleEvidence {
