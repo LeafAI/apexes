@@ -232,4 +232,15 @@ mod tests {
         i.quote_currency = None;
         assert!(CostObservation::from_frozen_rates(&i, dec!(5), dec!(10)).is_none());
     }
+    #[test]
+    fn fee_estimate_refuses_underflow_but_preserves_explicit_zero() {
+        let instrument = instrument();
+        let c = CostObservation::from_frozen_rates(&instrument, dec!(5), Decimal::ZERO).unwrap();
+        let smallest = Decimal::new(1, 28);
+        assert_eq!(c.estimate_fee(smallest, FeeRole::Maker), None);
+        assert_eq!(
+            c.estimate_fee(smallest, FeeRole::Taker),
+            Some(Decimal::ZERO)
+        );
+    }
 }
