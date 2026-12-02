@@ -102,13 +102,19 @@ impl BacktestClock {
                 .ok_or_else(|| ApexesError::InvalidBacktestConfig {
                     reason: "strategy timers require the live consumer observation clock".into(),
                 })?;
-        let observed = crate::timer_wake::wait_for_timer(schedule, source)
-            .await
-            .map_err(crate::timer_dispatch::timer_error)?;
-        if let Some(now) = observed {
-            self.accept_timer_time(now)?;
-        }
-        Ok(observed)
+        let last = &mut self.last_observation;
+        crate::timer_wake::wait_for_timer_checked(schedule, || {
+            let now = source();
+            if now < schedule.watermark() || last.is_some_and(|previous| now < previous) {
+                return Err(apexes_strategy::timer::TimerError::Regression);
+            }
+            // Preserve sampled time even when select cancels this wake.
+            // This is a clock watermark, not a completed timer observation.
+            *last = Some(now);
+            Ok(now)
+        })
+        .await
+        .map_err(crate::timer_dispatch::timer_error)
     }
 
     pub(crate) fn logical_timestamp(
@@ -322,5 +328,66 @@ mod tests {
                 .unwrap(),
             close
         );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_timer_wait_preserves_clock_sample_watermark_without_consuming_timer() {
+        let start = time_at(10, 0, 0);
+        let later = time_at(10, 0, 2);
+        let regressed = time_at(10, 0, 1);
+        let deadline = time_at(10, 0, 10);
+        let mut samples = [start, later, regressed].into_iter();
+        let mut clock = BacktestClock::with_observation_source(move || samples.next().unwrap());
+        assert_eq!(clock.live_timer_start().unwrap(), start);
+        let mut schedule = apexes_strategy::timer::TimerSchedule::new(start, 1).unwrap();
+        schedule.schedule(deadline).unwrap();
+        assert!(
+            clock
+                .wait_for_strategy_timer(&schedule)
+                .now_or_never()
+                .is_none()
+        );
+        assert_eq!(clock.last_observation, Some(later));
+        assert!(clock.wait_for_strategy_timer(&schedule).await.is_err());
+        assert_eq!(clock.last_observation, Some(later));
+        assert_eq!(schedule.watermark(), start);
+        assert_eq!(schedule.next_deadline(), Some(deadline));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_wait_then_market_uses_same_clock_watermark() {
+        use apexes_core::{TradeEvent, Venue};
+        use rust_decimal::Decimal;
+        let start = time_at(10, 0, 0);
+        let later = time_at(10, 0, 2);
+        let mut samples = [start, later, time_at(10, 0, 1), later, time_at(10, 0, 11)].into_iter();
+        let mut clock = BacktestClock::with_observation_source(move || samples.next().unwrap());
+        assert_eq!(clock.live_timer_start().unwrap(), start);
+        let mut schedule = apexes_strategy::timer::TimerSchedule::new(start, 1).unwrap();
+        let id = schedule.schedule(time_at(10, 0, 10)).unwrap();
+        assert!(
+            clock
+                .wait_for_strategy_timer(&schedule)
+                .now_or_never()
+                .is_none()
+        );
+        let event = MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            price: Decimal::ONE,
+            quantity: Decimal::ONE,
+            side: None,
+            trade_id: None,
+            timestamp: start,
+        });
+        assert!(clock.logical_timestamp(&event, true).is_err());
+        assert_eq!(clock.logical_timestamp(&event, true).unwrap(), later);
+        assert!(schedule.advance(later).unwrap().is_empty());
+        let wake = clock
+            .wait_for_strategy_timer(&schedule)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wake, time_at(10, 0, 11));
+        assert_eq!(schedule.advance(wake).unwrap()[0].id, id);
+        assert!(schedule.advance(wake).unwrap().is_empty());
     }
 }

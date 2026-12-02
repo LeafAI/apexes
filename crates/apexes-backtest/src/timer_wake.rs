@@ -15,12 +15,21 @@ pub async fn wait_for_timer(
     schedule: &TimerSchedule,
     mut now: impl FnMut() -> DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>, TimerError> {
+    wait_for_timer_checked(schedule, || Ok(now())).await
+}
+
+/// Allow a caller to validate each clock sample, including samples from a
+/// wait that is subsequently cancelled. No schedule mutation is performed.
+pub(crate) async fn wait_for_timer_checked(
+    schedule: &TimerSchedule,
+    mut now: impl FnMut() -> Result<DateTime<Utc>, TimerError>,
+) -> Result<Option<DateTime<Utc>>, TimerError> {
     let Some(deadline) = schedule.next_deadline() else {
         return Ok(None);
     };
     let mut previous = schedule.watermark();
     loop {
-        let observed = now();
+        let observed = now()?;
         if observed < previous {
             return Err(TimerError::Regression);
         }
