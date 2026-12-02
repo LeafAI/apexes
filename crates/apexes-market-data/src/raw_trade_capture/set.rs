@@ -341,6 +341,38 @@ mod tests {
         assert_eq!(cancelled.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test]
+    async fn completion_order_preserves_selected_symbol_order_at_exact_row_capacity() {
+        let start = Utc::now() + chrono::TimeDelta::milliseconds(100);
+        let end = start + chrono::TimeDelta::milliseconds(20);
+        let symbols = vec!["BTCUSDT".into(), "ETHUSDT".into()];
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let results = acquire(&symbols, start, end, Duration::from_secs(3), |symbol| {
+            let completed = completed.clone();
+            async move {
+                while Utc::now() <= end {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if symbol == "BTCUSDT" {
+                    completed.notified().await;
+                } else {
+                    completed.notify_one();
+                }
+                Ok(format!("[{}null]", "null,".repeat(4097)).into_bytes())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            results.iter().map(|r| &r.symbol).collect::<Vec<_>>(),
+            symbols.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            validate_returned_capacity(&results).unwrap().1,
+            MAX_ROWS - 2
+        );
+    }
+
     #[test]
     fn public_set_capture_future_remains_send() {
         fn require_send<T: Send>(_: T) {}
