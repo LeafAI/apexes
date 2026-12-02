@@ -1,0 +1,59 @@
+//! Exact-boundary historical final funding observation, not a forecast.
+use apexes_core::{AssetClass, Instrument, Venue};
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedFundingContext {
+    pub source_id: String,
+    pub symbol: String,
+    pub venue: Venue,
+    pub quote_currency: String,
+    pub boundary: DateTime<Utc>,
+    pub published_at: DateTime<Utc>,
+    pub rate_bps: Decimal,
+    pub settlement_price: Decimal,
+}
+
+impl ObservedFundingContext {
+    fn valid(&self) -> bool {
+        !self.source_id.trim().is_empty()
+            && self.source_id.len() <= 256
+            && !self.symbol.is_empty()
+            && !self.quote_currency.is_empty()
+            && self.boundary.timestamp().rem_euclid(28800) == 0
+            && self.boundary.timestamp_subsec_nanos() == 0
+            && self.published_at <= self.boundary
+            && self.settlement_price > Decimal::ZERO
+            && self.rate_bps >= Decimal::from(-10000)
+            && self.rate_bps <= Decimal::from(10000)
+    }
+
+    /// No forward fill or lookahead: final rates belong to one boundary.
+    pub fn matches_at(&self, instrument: &Instrument, now: DateTime<Utc>) -> bool {
+        self.valid()
+            && now == self.boundary
+            && instrument.symbol == self.symbol
+            && instrument.venue == self.venue
+            && instrument.asset_class == AssetClass::Perpetual
+            && instrument.multiplier == Decimal::ONE
+            && instrument.quote_currency.as_deref() == Some(self.quote_currency.as_str())
+    }
+
+    /// Hypothetical payment for signed position quantity at this historical
+    /// settlement only. Positive is paid, negative received, in quote units.
+    /// Not the actual ledger movement and not the next funding estimate.
+    pub fn estimate_payment(&self, signed_quantity: Decimal) -> Option<Decimal> {
+        if !self.valid() || signed_quantity.is_zero() {
+            return None;
+        }
+        let notional = signed_quantity.checked_mul(self.settlement_price)?;
+        if notional.is_zero() {
+            return None;
+        }
+        notional
+            .checked_mul(self.rate_bps)?
+            .checked_div(Decimal::from(10000))
+            .filter(|payment| !payment.is_zero() || self.rate_bps.is_zero())
+    }
+}

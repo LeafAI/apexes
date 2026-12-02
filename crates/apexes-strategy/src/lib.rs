@@ -40,6 +40,9 @@ pub use context_market::{HistoricalRuleContext, InstrumentContext, RuleContextSo
 pub mod book_context;
 pub use book_context::{BookIntegrity, BookObservation};
 
+pub mod funding_context;
+pub use funding_context::ObservedFundingContext;
+
 pub mod cost_context;
 pub use cost_context::{CostObservation, FeeRole};
 
