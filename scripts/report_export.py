@@ -284,16 +284,27 @@ def export_bundle(directory, payloads):
 
 
 def verify_bundle(directory, expected_source, expected_policy):
-    directory = Path(directory)
-    require(directory.is_dir() and not directory.is_symlink(), "invalid bundle directory")
-    payloads = build(read_bytes(directory / "source.json"),
-                     read_bytes(directory / "policy.json"),
-                     expected_source, expected_policy)
-    require(set(p.name for p in directory.iterdir()) == set(payloads),
-            "bundle inventory mismatch")
-    for name, data in payloads.items():
-        require(read_bytes(directory / name, len(data)) == data, "bundle contents mismatch")
-    return payloads
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise ValueError("invalid bundle directory") from exc
+    try:
+        before = os.fstat(fd)
+        require(before.st_uid == os.geteuid() and stat.S_IMODE(before.st_mode) == 0o700,
+                "bundle directory must be private and owned by caller")
+        payloads = build(read_bytes("source.json", dir_fd=fd, private=True),
+                         read_bytes("policy.json", dir_fd=fd, private=True),
+                         expected_source, expected_policy)
+        require(set(os.listdir(fd)) == set(payloads), "bundle inventory mismatch")
+        for name, data in payloads.items():
+            require(read_bytes(name, len(data), dir_fd=fd, private=True) == data,
+                    "bundle contents mismatch")
+        require(set(os.listdir(fd)) == set(payloads) and
+                file_identity(os.fstat(fd)) == file_identity(before),
+                "bundle directory changed during verification")
+        return payloads
+    finally:
+        os.close(fd)
 
 
 def main():
