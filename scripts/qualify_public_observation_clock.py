@@ -88,6 +88,33 @@ def validate(packet, request_stamp, start, end, elapsed):
             "root_dispersion_fixed": dispersion}
 
 
+def replay_sample(evidence):
+    """Check an independently selected retained sample, not its provenance."""
+    try:
+        stamp_hex = evidence["request_stamp_hex"]
+        packet_hex = evidence["response_hex"]
+        if not isinstance(stamp_hex, str) or len(stamp_hex) != 16:
+            raise ValueError("invalid retained request timestamp")
+        if not isinstance(packet_hex, str) or not 96 <= len(packet_hex) <= 1024:
+            raise ValueError("invalid retained response size")
+        stamp, packet = bytes.fromhex(stamp_hex), bytes.fromhex(packet_hex)
+        if stamp.hex() != stamp_hex or packet.hex() != packet_hex:
+            raise ValueError("noncanonical retained packet encoding")
+        start, end, elapsed = (evidence[key] for key in
+                               ("local_start_ns", "local_end_ns", "rtt_ns"))
+        if any(type(value) is not int for value in (start, end, elapsed)):
+            raise ValueError("invalid retained local time")
+        if stamp != encode(start):
+            raise ValueError("retained request does not match local start")
+        calculated = validate(packet, stamp, start, end, elapsed)
+        if any(type(evidence[key]) is not int or evidence[key] != value
+               for key, value in calculated.items()):
+            raise ValueError("retained clock calculation mismatch")
+        return calculated
+    except (KeyError, TypeError, OverflowError, struct.error) as error:
+        raise ValueError("invalid retained NTP evidence") from error
+
+
 def sample(address):
     family, kind, proto, _, endpoint = address
     with socket.socket(family, kind, proto) as sock:
