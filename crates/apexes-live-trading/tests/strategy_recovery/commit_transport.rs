@@ -81,7 +81,25 @@ impl Relay {
             let (_, suffix) = url.split_once("?host=").unwrap();
             let (_, query) = suffix.split_once('&').unwrap();
             assert!(query.starts_with("options[search_path]=strategy_restore_test_"));
-            assert!(!query.contains('&'));
+            // The atomic publication cases deliberately select transaction
+            // snapshot defaults. Keep those exact options, never an extra
+            // host/port override or arbitrary connection parameter.
+            let mut parts = query.split('&');
+            let schema = parts.next().unwrap();
+            assert!(
+                schema
+                    .strip_prefix("options[search_path]=strategy_restore_test_")
+                    .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            );
+            let isolation = parts.next();
+            assert!(matches!(
+                isolation,
+                None | Some(
+                    "options[default_transaction_isolation]=repeatable%20read"
+                        | "options[default_transaction_isolation]=serializable"
+                )
+            ));
+            assert!(parts.next().is_none());
             let directory = socket.parent().unwrap().join(format!(
                 "r-{}",
                 &uuid::Uuid::new_v4().simple().to_string()[..12]
