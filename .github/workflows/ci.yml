@@ -60,11 +60,19 @@ jobs:
           fi
           mkdir -p qualification-evidence
           python3 scripts/qualify_postgres_backup.py --pg-bindir "$(pg_config --bindir)" | tee qualification-evidence/synthetic-postgres-recovery.json
+      - name: Qualify synthetic concurrent fencing and frozen handoff
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/qualify_ha_fencing.py --pg-bindir "$(pg_config --bindir)" | tee qualification-evidence/synthetic-ha-fencing.json
       - name: Retain synthetic recovery evidence
         uses: actions/upload-artifact@v4
         with:
           name: synthetic-postgres-recovery-${{ github.run_id }}-${{ github.run_attempt }}
-          path: qualification-evidence/synthetic-postgres-recovery.json
+          path: |
+            qualification-evidence/synthetic-postgres-recovery.json
+            qualification-evidence/synthetic-ha-fencing.json
           if-no-files-found: error
           retention-days: 30
       - run: cargo fmt --all --check
