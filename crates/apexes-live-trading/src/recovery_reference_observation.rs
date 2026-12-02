@@ -91,7 +91,7 @@ impl ReferenceObservationReceipt {
         history: ObservationReceipt,
         records: &[CompletedObservation],
     ) -> Result<Self, StrategyRecoveryError> {
-        if !valid_scope_members(scope) {
+        if !digest_valid(&owner_fingerprint) || !valid_scope_members(scope) {
             return Err(StrategyRecoveryError::InvalidReceipt);
         }
         let canonical = canonical_scope(scope.to_vec());
@@ -146,6 +146,9 @@ impl ReferenceObservationReceipt {
         write_receipt_file(path, &self.encode()?)
     }
     pub fn read(path: &Path, selected: &str) -> Result<Self, StrategyRecoveryError> {
+        if !digest_valid(selected) {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
         let bytes = read_bounded_receipt_file(path, MAX_BYTES)?;
         let receipt: Self =
             serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
@@ -204,11 +207,12 @@ struct Comparator<'a> {
 }
 impl<'a> Comparator<'a> {
     fn new(reference: ReferenceObservationSelection<'a>) -> Result<Self, SuccessorInspectionError> {
+        if !digest_valid(reference.sha256) || reference.sha256 != reference.receipt.sha256() {
+            return Err(StrategyRecoveryError::InvalidReceipt.into());
+        }
         reference.receipt.encode()?;
         let b = &reference.receipt.body;
-        if reference.sha256 != reference.receipt.sha256()
-            || b.history.verify(&b.scope, reference.records).is_err()
-        {
+        if b.history.verify(&b.scope, reference.records).is_err() {
             return Err(StrategyRecoveryError::InvalidReceipt.into());
         }
         Ok(Self {
