@@ -1978,6 +1978,59 @@ async fn qualify_selected_fee_journal_fixture(
             .await
             .is_ok()
     );
+    // A plausible but unrelated unused rate must not be accepted even if
+    // the source and receipt are independently rebuilt and reselected.
+    let mut extra = rows.clone();
+    extra.push(
+        apexes_live_trading::recovery_fee_reference::FeeReferenceObservation {
+            venue: Venue::Binance,
+            asset: "ZZZ".into(),
+            quote: "USDT".into(),
+            available_at: coherent.receipt().checkpoint.cursor.observed_at,
+            rate: dec!(1),
+        },
+    );
+    let extra_bytes = serde_json::to_vec(&FeeReferenceSource {
+        version: 1,
+        rows: extra,
+    })
+    .unwrap();
+    let extra_digest = format!("{:x}", Sha256::digest(&extra_bytes));
+    let extra_reference = FeeReferenceReceipt::from_source_bytes(
+        coherent.receipt(),
+        owner,
+        &extra_digest,
+        &extra_bytes,
+    )
+    .unwrap();
+    let extra_selection = SelectedFeeJournalEvidence {
+        reference: &extra_reference,
+        selection: FeeReferenceSelection {
+            boundary: coherent.receipt(),
+            owner_sha256: owner,
+            source_sha256: &extra_digest,
+            receipt_sha256: extra_reference.sha256(),
+        },
+        source_bytes: &extra_bytes,
+        ownership: FeeOwnershipSelection {
+            predecessor: &wallets.0.predecessor,
+            opening: wallets.0,
+            closing: wallets.1,
+            allocation: wallets.2,
+        },
+        conversion_scope: evidence.0,
+        observations: evidence.1,
+        window: evidence.2,
+        inspected_at: evidence.3,
+    };
+    assert!(matches!(
+        coherent
+            .inspect_source_bound_fee_journal(store, url, instruments, &extra_selection)
+            .await,
+        Err(apexes_live_trading::CoherentInspectionError::Ledger(
+            apexes_live_trading::LedgerContinuityError::FeeMismatch
+        ))
+    ));
     if !rows.is_empty() {
         // Recompute each independent selection rather than merely damaging
         // its digest. Missing rates, wrong values and invented availability
