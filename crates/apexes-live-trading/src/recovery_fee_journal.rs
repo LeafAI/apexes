@@ -2,7 +2,10 @@
 use crate::{
     ClosingFeeMarkEvidence, CoherentInspectionError, CoherentRecoverySelection,
     FeeOwnershipSelection, LedgerContinuityError, ObservationEvidenceError,
-    recovery_fee_reference::{FeeReferenceReceipt, FeeReferenceSelection},
+    recovery_fee_reference::{
+        FeeReferenceReceipt, FeeReferenceSelection,
+        trade_source::{FeeTradeSource, FeeTradeSourceSelection},
+    },
 };
 use apexes_backtest::observation_receipt::CapturedObservations;
 use apexes_core::{Fill, Instrument};
@@ -78,6 +81,41 @@ impl CoherentRecoverySelection {
         instruments: &[Instrument],
         evidence: &SelectedFeeJournalEvidence<'_>,
     ) -> Result<ClosingFeeMarkEvidence, CoherentInspectionError> {
+        Box::pin(self.inspect_fee_journal(store, ems_postgres_url, instruments, evidence, None))
+            .await
+    }
+
+    /// Additionally verify independently retained normalized trade payloads,
+    /// including native IDs, quantities and source timestamps. This compares
+    /// the same committed capture, not a second caller-provided history.
+    /// It does not authenticate the upstream producer or authorize recovery.
+    pub async fn inspect_full_trade_source_fee_journal(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        instruments: &[Instrument],
+        evidence: &SelectedFeeJournalEvidence<'_>,
+        source: FeeTradeSourceSelection<'_>,
+    ) -> Result<ClosingFeeMarkEvidence, CoherentInspectionError> {
+        let source = source.decode()?;
+        Box::pin(self.inspect_fee_journal(
+            store,
+            ems_postgres_url,
+            instruments,
+            evidence,
+            Some(&source),
+        ))
+        .await
+    }
+
+    async fn inspect_fee_journal(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+        instruments: &[Instrument],
+        evidence: &SelectedFeeJournalEvidence<'_>,
+        source: Option<&FeeTradeSource>,
+    ) -> Result<ClosingFeeMarkEvidence, CoherentInspectionError> {
         use LedgerContinuityError as E;
         if evidence.selection.boundary != self.receipt()
             || evidence.selection.owner_sha256 != self.predecessor.owner_fingerprint()
@@ -146,6 +184,14 @@ impl CoherentRecoverySelection {
             &journal.capture.scope,
             &journal.capture.records,
         )?;
+        if let Some(source) = source {
+            source.compare_capture(
+                self.predecessor.owner_fingerprint(),
+                self.predecessor.receipt(),
+                self.receipt(),
+                &journal.capture.records,
+            )?;
+        }
         evidence
             .conversion_scope
             .compare_prices(ledger, &journal.capture.records)?;
