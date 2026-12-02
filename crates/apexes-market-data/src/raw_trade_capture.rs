@@ -53,6 +53,7 @@ struct Interval {
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     previous: Option<(u64, i64)>,
+    last_received: Option<DateTime<Utc>>,
     rows: Vec<String>,
     bytes: usize,
     seen: usize,
@@ -76,6 +77,7 @@ impl Interval {
             start,
             end,
             previous: None,
+            last_received: None,
             rows: vec![],
             bytes: 2,
             seen: 0,
@@ -86,6 +88,9 @@ impl Interval {
     fn push(&mut self, raw: &str, received: DateTime<Utc>) -> Result<bool, String> {
         if self.complete || raw.len() > MAX_FRAME_BYTES || self.seen >= MAX_ROWS {
             return Err("raw trade capture limit or terminal state".into());
+        }
+        if self.last_received.is_some_and(|last| received < last) {
+            return Err("raw trade receipt clock regressed".into());
         }
         self.seen += 1;
         let h: Header =
@@ -109,6 +114,7 @@ impl Interval {
             return Err("noncontiguous raw trade IDs or timestamps".into());
         }
         self.previous = Some((h.id, h.time));
+        self.last_received = Some(received);
         if at <= self.start {
             self.rows.clear();
             self.bytes = 2;
@@ -145,12 +151,7 @@ pub async fn capture_interval(
     end: DateTime<Utc>,
     max_wait: Duration,
 ) -> Result<Vec<u8>, String> {
-    use futures::{SinkExt, StreamExt};
-    use tokio_tungstenite::{
-        connect_async_with_config,
-        tungstenite::{Message, protocol::WebSocketConfig},
-    };
-    let mut interval = Interval::new(symbol, start, end)?;
+    let interval = Interval::new(symbol, start, end)?;
     let now = Utc::now();
     if start <= now
         || max_wait.is_zero()
@@ -164,14 +165,29 @@ pub async fn capture_interval(
         network.spot_public_capture_ws(),
         symbol.to_ascii_lowercase()
     );
+    capture_connection(interval, &url, max_wait).await
+}
+
+// Endpoint injection stays private; production callers can only choose the
+// centralized exchange network. Tests use a controlled loopback server.
+async fn capture_connection(
+    mut interval: Interval,
+    url: &str,
+    max_wait: Duration,
+) -> Result<Vec<u8>, String> {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        connect_async_with_config,
+        tungstenite::{Message, protocol::WebSocketConfig},
+    };
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME_BYTES))
         .max_frame_size(Some(MAX_FRAME_BYTES));
     tokio::time::timeout(max_wait, async {
-        let (mut socket, _) = connect_async_with_config(&url, Some(config), false)
+        let (mut socket, _) = connect_async_with_config(url, Some(config), false)
             .await
             .map_err(|_| "raw trade connection failed")?;
-        if Utc::now() >= start {
+        if Utc::now() >= interval.start {
             return Err("connection established after opening boundary".into());
         }
         loop {
@@ -245,5 +261,132 @@ mod tests {
         capture.push(&frame(9, 99), at(300)).unwrap();
         assert!(capture.finish().is_err());
         assert!(Interval::new("BTCUSDT/other", at(100), at(200)).is_err());
+    }
+
+    #[tokio::test]
+    async fn loopback_retains_exact_frames_and_answers_ping() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let start = Utc::now() + chrono::TimeDelta::milliseconds(500);
+        let end = start + chrono::TimeDelta::milliseconds(20);
+        let before = frame(1, Utc::now().timestamp_millis());
+        let after = frame(2, end.timestamp_millis() + 1);
+        let expected = format!("[{before},{after}]").into_bytes();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            ws.send(Message::Text(before.into())).await.unwrap();
+            ws.send(Message::Ping(vec![7, 8].into())).await.unwrap();
+            let pong = tokio::time::timeout(Duration::from_secs(1), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(pong, Message::Pong(vec![7, 8].into()));
+            while Utc::now().timestamp_millis() <= end.timestamp_millis() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            ws.send(Message::Text(after.into())).await.unwrap();
+        });
+        let captured = capture_connection(
+            Interval::new("BTCUSDT", start, end).unwrap(),
+            &url,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(captured, expected);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_disconnect_refuses_partial_capture() {
+        use futures::SinkExt;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let start = Utc::now() + chrono::TimeDelta::seconds(1);
+        let end = start + chrono::TimeDelta::milliseconds(100);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            ws.send(Message::Text(
+                frame(1, Utc::now().timestamp_millis()).into(),
+            ))
+            .await
+            .unwrap();
+            ws.close(None).await.unwrap();
+        });
+        let result = capture_connection(
+            Interval::new("BTCUSDT", start, end).unwrap(),
+            &url,
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(result.is_err());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_timeout_and_unexpected_binary_refuse() {
+        use futures::SinkExt;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+        for binary in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let start = Utc::now() + chrono::TimeDelta::seconds(2);
+            let end = start + chrono::TimeDelta::milliseconds(20);
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(tcp).await.unwrap();
+                ws.send(Message::Text(
+                    frame(1, Utc::now().timestamp_millis()).into(),
+                ))
+                .await
+                .unwrap();
+                if binary {
+                    ws.send(Message::Binary(vec![1, 2].into())).await.unwrap();
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            });
+            let result = capture_connection(
+                Interval::new("BTCUSDT", start, end).unwrap(),
+                &url,
+                Duration::from_millis(500),
+            )
+            .await;
+            assert_eq!(
+                result.unwrap_err(),
+                if binary {
+                    "raw trade connection interrupted"
+                } else {
+                    "raw trade interval timed out"
+                }
+            );
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[test]
+    fn refuses_regressing_receipt_clock_and_oversized_frames() {
+        let mut capture = Interval::new("BTCUSDT", at(100), at(200)).unwrap();
+        capture.push(&frame(1, 100), at(150)).unwrap();
+        assert_eq!(
+            capture.push(&frame(2, 101), at(149)).unwrap_err(),
+            "raw trade receipt clock regressed"
+        );
+        let mut capture = Interval::new("BTCUSDT", at(100), at(200)).unwrap();
+        assert!(
+            capture
+                .push(&" ".repeat(MAX_FRAME_BYTES + 1), at(150))
+                .is_err()
+        );
     }
 }
