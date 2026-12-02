@@ -19,8 +19,9 @@ use std::{
 struct Args {
     #[arg(long)]
     network: BinanceNetwork,
-    #[arg(long)]
-    symbol: String,
+    /// Repeat for each independently captured symbol (maximum eight).
+    #[arg(long, required = true)]
+    symbol: Vec<String>,
     #[arg(long)]
     start: DateTime<Utc>,
     #[arg(long)]
@@ -59,7 +60,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-fn retain(output: &Path, wire: &[u8], completion: &Completion<'_>) -> Result<(), String> {
+fn create_directory(output: &Path) -> Result<(), String> {
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -74,6 +75,11 @@ fn retain(output: &Path, wire: &[u8], completion: &Completion<'_>) -> Result<(),
     File::open(parent)
         .and_then(|f| f.sync_all())
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn retain(output: &Path, wire: &[u8], completion: &Completion<'_>) -> Result<(), String> {
+    create_directory(output)?;
     write_new(&output.join("trades.json"), wire).map_err(|e| e.to_string())?;
     File::open(output)
         .and_then(|f| f.sync_all())
@@ -87,12 +93,86 @@ fn retain(output: &Path, wire: &[u8], completion: &Completion<'_>) -> Result<(),
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+struct SetEntry<'a> {
+    symbol: &'a str,
+    completion_sha256: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SetCompletion<'a> {
+    version: u32,
+    network: BinanceNetwork,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    entries: Vec<SetEntry<'a>>,
+    upstream_completeness_verified: bool,
+}
+
+fn retain_set<'a>(
+    args: &Args,
+    results: &'a [raw_trade_capture::set::SymbolCapture],
+) -> Result<SetCompletion<'a>, String> {
+    if results.len() != args.symbol.len()
+        || results.is_empty()
+        || results
+            .iter()
+            .zip(&args.symbol)
+            .any(|(r, s)| &r.symbol != s)
+    {
+        return Err("collector set does not match requested symbols".into());
+    }
+    create_directory(&args.output)?;
+    let mut entries = Vec::with_capacity(results.len());
+    for result in results {
+        let completion = completion(args, result);
+        let receipt = serde_json::to_vec(&completion).map_err(|e| e.to_string())?;
+        retain(&args.output.join(&result.symbol), &result.wire, &completion)?;
+        entries.push(SetEntry {
+            symbol: &result.symbol,
+            completion_sha256: format!("{:x}", Sha256::digest(&receipt)),
+        });
+    }
+    let manifest = SetCompletion {
+        version: 1,
+        network: args.network,
+        start: args.start,
+        end: args.end,
+        entries,
+        upstream_completeness_verified: false,
+    };
+    let bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+    // This terminal manifest is written only after every symbol is synced.
+    write_new(&args.output.join("set-completion.json"), &bytes).map_err(|e| e.to_string())?;
+    File::open(&args.output)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| e.to_string())?;
+    Ok(manifest)
+}
+
+fn completion<'a>(
+    args: &Args,
+    result: &'a raw_trade_capture::set::SymbolCapture,
+) -> Completion<'a> {
+    Completion {
+        version: 1,
+        network: args.network,
+        symbol: &result.symbol,
+        start: args.start,
+        end: args.end,
+        started_at: result.started_at,
+        finished_at: result.finished_at,
+        wire_sha256: format!("{:x}", Sha256::digest(&result.wire)),
+        wire_bytes: result.wire.len(),
+        upstream_completeness_verified: false,
+    }
+}
+
 async fn run(args: Args) -> Result<(), String> {
     if args.output.exists() {
         return Err("output directory already exists".into());
     }
-    let started_at = Utc::now();
-    let wire = raw_trade_capture::capture_interval(
+    let results = raw_trade_capture::set::capture_set(
         args.network,
         &args.symbol,
         args.start,
@@ -100,23 +180,15 @@ async fn run(args: Args) -> Result<(), String> {
         Duration::from_secs(args.max_wait_seconds),
     )
     .await?;
-    let completion = Completion {
-        version: 1,
-        network: args.network,
-        symbol: &args.symbol,
-        start: args.start,
-        end: args.end,
-        started_at,
-        finished_at: Utc::now(),
-        wire_sha256: format!("{:x}", Sha256::digest(&wire)),
-        wire_bytes: wire.len(),
-        upstream_completeness_verified: false,
-    };
-    retain(&args.output, &wire, &completion)?;
-    println!(
-        "{}",
-        serde_json::to_string(&completion).map_err(|e| e.to_string())?
-    );
+    let report = if let [result] = results.as_slice() {
+        let completion = completion(&args, result);
+        retain(&args.output, &result.wire, &completion)?;
+        serde_json::to_string(&completion)
+    } else {
+        serde_json::to_string(&retain_set(&args, &results)?)
+    }
+    .map_err(|e| e.to_string())?;
+    println!("{report}");
     Ok(())
 }
 
