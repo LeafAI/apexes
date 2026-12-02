@@ -118,7 +118,7 @@ impl CostObservation {
 
     /// One hypothetical fill's fee, in quote currency, at a supplied
     /// positive quote notional. Match the simulator's multiplication order;
-    /// return unavailable on arithmetic overflow instead of fabricating zero.
+    /// return unavailable on arithmetic overflow or nonzero underflow instead of fabricating zero.
     pub fn estimate_fee(&self, quote_notional: Decimal, role: FeeRole) -> Option<Decimal> {
         if quote_notional <= Decimal::ZERO {
             return None;
@@ -130,6 +130,7 @@ impl CostObservation {
         quote_notional
             .checked_mul(rate)?
             .checked_div(Decimal::from(10000))
+            .filter(|fee| !fee.is_zero() || rate.is_zero())
     }
 }
 
@@ -230,5 +231,16 @@ mod tests {
         i.multiplier = Decimal::ONE;
         i.quote_currency = None;
         assert!(CostObservation::from_frozen_rates(&i, dec!(5), dec!(10)).is_none());
+    }
+    #[test]
+    fn fee_estimate_refuses_underflow_but_preserves_explicit_zero() {
+        let instrument = instrument();
+        let c = CostObservation::from_frozen_rates(&instrument, dec!(5), Decimal::ZERO).unwrap();
+        let smallest = Decimal::new(1, 28);
+        assert_eq!(c.estimate_fee(smallest, FeeRole::Maker), None);
+        assert_eq!(
+            c.estimate_fee(smallest, FeeRole::Taker),
+            Some(Decimal::ZERO)
+        );
     }
 }

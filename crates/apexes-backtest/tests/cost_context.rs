@@ -52,6 +52,10 @@ impl Strategy for Probe {
             cost.estimate_fee(dec!(100), FeeRole::Taker),
             Some(self.taker / dec!(100))
         );
+        assert_eq!(
+            cost.estimate_fee(dec!(0.00000000000000000000000001), FeeRole::Maker),
+            self.maker.is_zero().then_some(Decimal::ZERO)
+        );
         self.inner.on_market_event(event, ctx)
     }
 }
