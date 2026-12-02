@@ -198,6 +198,7 @@ def qualify(binaries):
                     RAISE EXCEPTION 'orphan config unexpectedly accepted';
                 EXCEPTION WHEN foreign_key_violation THEN NULL; END $$;
             """)
+            execution_checks = execution.qualify_constraints(restored)
             if restored.snapshot() != before:
                 raise RuntimeError("constraint refusal mutated restored rows")
         return {
@@ -211,6 +212,7 @@ def qualify(binaries):
             "orphan_fill_refused": True,
             "duplicate_catalog_identity_refused": True,
             "orphan_config_refused": True,
+            **execution_checks,
             "deployment_recovery_qualified": False,
         }
 

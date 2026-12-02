@@ -79,3 +79,71 @@ VALUES ('synthetic-capital',1,'00000000-0000-0000-0000-000000000025',
 """
 
 ROW_COUNTS = {**dict.fromkeys(TABLES, 1), "account_capital_journal": 2}
+
+
+def refusal(statement, condition):
+    return (
+        "DO $$ BEGIN " + statement + "; "
+        "RAISE EXCEPTION 'unexpected acceptance'; "
+        "EXCEPTION WHEN " + condition + " THEN NULL; END $$;"
+    )
+
+
+def qualify_constraints(cluster):
+    """Each attempted invalid write must fail at the expected SQL constraint."""
+    cases = {
+        "duplicate_scoped_intent_refused": (
+            """INSERT INTO parent_orders(id,symbol,venue,side,total_quantity,
+                filled_quantity,algo_spec,routing,status,created_at,updated_at,
+                intent_scope,intent_ordinal)
+                SELECT '00000000-0000-0000-0000-000000000031',symbol,venue,side,
+                total_quantity,filled_quantity,algo_spec,routing,status,
+                created_at,updated_at,intent_scope,intent_ordinal FROM parent_orders""",
+            "unique_violation",
+        ),
+        "duplicate_dispatch_refused": (
+            """INSERT INTO parent_order_children(parent_order_id,child_order_id,
+                sequence_number,created_at,dispatch_id)
+                SELECT parent_order_id,'00000000-0000-0000-0000-000000000032',
+                2,created_at,dispatch_id FROM parent_order_children""",
+            "unique_violation",
+        ),
+        "orphan_parent_child_refused": (
+            """INSERT INTO parent_order_children(parent_order_id,child_order_id,
+                sequence_number,created_at)
+                VALUES ('00000000-0000-0000-0000-000000000033',
+                '00000000-0000-0000-0000-000000000034',1,'2026-01-01Z')""",
+            "foreign_key_violation",
+        ),
+        "duplicate_capital_operation_refused": (
+            """INSERT INTO account_capital_journal
+                SELECT account_id,3,operation,command,outcome
+                FROM account_capital_journal WHERE sequence=1""",
+            "unique_violation",
+        ),
+        "duplicate_capital_sequence_refused": (
+            """INSERT INTO account_capital_journal
+                SELECT account_id,sequence,'00000000-0000-0000-0000-000000000035',
+                command,outcome FROM account_capital_journal WHERE sequence=1""",
+            "unique_violation",
+        ),
+        "invalid_capital_sequence_refused": (
+            """INSERT INTO account_capital_journal
+                SELECT account_id,0,'00000000-0000-0000-0000-000000000036',
+                command,outcome FROM account_capital_journal WHERE sequence=1""",
+            "check_violation",
+        ),
+        "negative_capital_head_refused": (
+            "UPDATE account_capital_state SET sequence=-1",
+            "check_violation",
+        ),
+        "orphan_capital_journal_refused": (
+            """INSERT INTO account_capital_journal
+                SELECT 'absent-account',sequence,operation,command,outcome
+                FROM account_capital_journal WHERE sequence=1""",
+            "foreign_key_violation",
+        ),
+    }
+    for statement, condition in cases.values():
+        cluster.sql(refusal(statement, condition))
+    return dict.fromkeys(cases, True)
