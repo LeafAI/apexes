@@ -2121,6 +2121,7 @@ fn event_margin_observation_matches_actual_leveraged_ledger() {
     struct Probe {
         inner: DriftScriptStrategy,
         with_tiers: bool,
+        mode: MarginMode,
         observed: Arc<AtomicUsize>,
     }
     impl Strategy for Probe {
@@ -2132,27 +2133,44 @@ fn event_margin_observation_matches_actual_leveraged_ledger() {
             if let MarketEvent::Trade(trade) = event {
                 if trade.trade_id.as_deref() == Some("open") {
                     assert!(ctx.event_margin(event).is_none());
-                    return Perpetual.on_market_event(event, ctx);
+                    let mut intents = Perpetual.on_market_event(event, ctx);
+                    intents[0].margin_mode = Some(self.mode);
+                    return intents;
                 }
                 if trade.trade_id.as_deref() == Some("probe") {
                     let observation = ctx.event_margin(event).expect("ledger margin observation");
                     let position = &ctx.positions[SYMBOL];
                     let status = &ctx.margin_status[SYMBOL];
-                    assert_eq!(observation.mode, MarginMode::Isolated);
+                    assert_eq!(observation.mode, self.mode);
                     assert_eq!(observation.leverage, dec!(10));
                     assert_eq!(observation.allocated_margin, position.allocated_margin);
                     assert_eq!(observation.allocated_margin, dec!(10));
                     assert_eq!(observation.margin_ratio, status.margin_ratio);
                     assert_eq!(observation.liquidation_price, status.liquidation_price);
-                    assert_eq!(
-                        observation.margin_ratio,
-                        self.with_tiers.then_some(dec!(20))
-                    );
+                    match self.mode {
+                        MarginMode::Isolated => assert_eq!(
+                            observation.margin_ratio,
+                            self.with_tiers.then_some(dec!(20))
+                        ),
+                        MarginMode::Cross => {
+                            assert!(observation.liquidation_price.is_none());
+                            if self.with_tiers {
+                                assert!(observation.margin_ratio.is_some_and(|r| r > dec!(1000)));
+                            } else {
+                                assert!(observation.margin_ratio.is_none());
+                            }
+                        }
+                    }
                     let marker = self.inner.on_market_event(event, ctx);
                     assert_eq!(marker.len(), 1);
                     assert_eq!(
                         marker[0].quantity,
-                        if self.with_tiers { dec!(2) } else { dec!(1) }
+                        match (self.mode, self.with_tiers) {
+                            (MarginMode::Isolated, false) => dec!(1),
+                            (MarginMode::Isolated, true) => dec!(2),
+                            (MarginMode::Cross, false) => dec!(3),
+                            (MarginMode::Cross, true) => dec!(4),
+                        }
                     );
                     self.observed.fetch_add(1, Ordering::SeqCst);
                 }
@@ -2164,7 +2182,12 @@ fn event_margin_observation_matches_actual_leveraged_ledger() {
     let _guard = rt.enter();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/replay_margin_context.drift");
-    for with_tiers in [false, true] {
+    for (mode, with_tiers) in [
+        (MarginMode::Isolated, false),
+        (MarginMode::Isolated, true),
+        (MarginMode::Cross, false),
+        (MarginMode::Cross, true),
+    ] {
         let mut config = configuration(AssetClass::Perpetual, None);
         if with_tiers {
             config.margin_tiers.insert(
@@ -2192,6 +2215,7 @@ fn event_margin_observation_matches_actual_leveraged_ledger() {
             Probe {
                 inner: DriftScriptStrategy::from_file(&path).unwrap(),
                 with_tiers,
+                mode,
                 observed: observed.clone(),
             },
         ))
@@ -2199,4 +2223,117 @@ fn event_margin_observation_matches_actual_leveraged_ledger() {
         assert_eq!(report.trades.len(), 1);
         assert_eq!(observed.load(Ordering::SeqCst), 1);
     }
+}
+
+#[test]
+fn cross_margin_context_shares_account_ratio_across_two_simulated_positions() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    use apexes_strategy::{MarginTier, MarginTierTable, drift_dsl::DriftScriptStrategy};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const OTHER: &str = "ETHUSDT";
+    struct Probe(Arc<AtomicUsize>, DriftScriptStrategy);
+    impl Strategy for Probe {
+        fn on_market_event(
+            &mut self,
+            event: &MarketEvent,
+            ctx: &StrategyContext,
+        ) -> Vec<OrderIntent> {
+            let MarketEvent::Trade(t) = event else {
+                return Vec::new();
+            };
+            if t.trade_id.as_deref() == Some("open") {
+                assert!(ctx.event_margin(event).is_none());
+                let mut i = intent(AssetClass::Perpetual, Side::Buy, dec!(1), None);
+                i.symbol = t.symbol.clone();
+                i.leverage = Some(dec!(10));
+                i.margin_mode = Some(MarginMode::Cross);
+                return vec![i];
+            }
+            if t.trade_id.as_deref() == Some("probe") {
+                let m = ctx.event_margin(event).unwrap();
+                assert_eq!(m.mode, MarginMode::Cross);
+                assert_eq!(m.allocated_margin, dec!(10));
+                assert_eq!(m.liquidation_price, None);
+                let btc = &ctx.margin_status[SYMBOL];
+                let eth = &ctx.margin_status[OTHER];
+                assert_eq!(btc.margin_ratio, eth.margin_ratio);
+                assert_eq!(m.margin_ratio, btc.margin_ratio);
+                // Two fills at 100, each with 10 allocated and 0.1 fee;
+                // current local equity implementation sums cash balances.
+                // Maintenance: 0.5 + 0.5 = 1. No external valuation claim.
+                assert_eq!(ctx.balances["USDT"], dec!(9979.8));
+                assert_eq!(m.margin_ratio, Some(dec!(9979.8)));
+                let marker = self.1.on_market_event(event, ctx);
+                assert_eq!(marker.len(), 1);
+                assert_eq!(marker[0].symbol, t.symbol);
+                assert_eq!(marker[0].quantity, dec!(4));
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            Vec::new()
+        }
+    }
+    let mut config = configuration(AssetClass::Perpetual, None);
+    config.instruments.push(
+        Instrument::new(
+            OTHER,
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Perpetual,
+            Some("ETH".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            dec!(1),
+        )
+        .unwrap(),
+    );
+    for symbol in [SYMBOL, OTHER] {
+        config.margin_tiers.insert(
+            symbol.into(),
+            MarginTierTable {
+                tiers: vec![MarginTier {
+                    notional_floor: Decimal::ZERO,
+                    max_leverage: dec!(20),
+                    maintenance_margin_rate: dec!(0.005),
+                    maintenance_amount: Decimal::ZERO,
+                }],
+            },
+        );
+    }
+    let other = |mut e: MarketEvent| {
+        match &mut e {
+            MarketEvent::Depth(d) => d.symbol = OTHER.into(),
+            MarketEvent::Trade(t) => t.symbol = OTHER.into(),
+            MarketEvent::MarkPrice(m) => m.symbol = OTHER.into(),
+            _ => unreachable!(),
+        }
+        e
+    };
+    let count = Arc::new(AtomicUsize::new(0));
+    let report = futures::executor::block_on(run_backtest(
+        config,
+        &Registry::new(),
+        InMemoryMarketDataSource::new(vec![
+            depth(0, 1, dec!(100)),
+            other(depth(1, 1, dec!(100))),
+            trade(2, dec!(100), "open"),
+            other(trade(3, dec!(100), "open")),
+            mark(4),
+            other(mark(5)),
+            trade(6, dec!(100), "probe"),
+            other(trade(7, dec!(100), "probe")),
+        ]),
+        Probe(
+            count.clone(),
+            DriftScriptStrategy::from_file(
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/replay_margin_context.drift"),
+            )
+            .unwrap(),
+        ),
+    ))
+    .unwrap();
+    assert_eq!(report.trades.len(), 2);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
 }

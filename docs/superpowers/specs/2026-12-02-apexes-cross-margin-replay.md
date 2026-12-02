@@ -1,0 +1,5 @@
+# F04.03 — Cross-margin context replay qualification
+
+The actual simulated-fill replay now exercises both isolated and cross margin with and without configured maintenance tiers. A second fixture opens two cross positions at 100, each reserving 10 with a 0.1 fee. At unchanged marks with maintenance rates of 0.005, the local ledger reports the same ratio of 9979.8 for both positions, reflecting its current cash-balance equity implementation divided by total modeled maintenance of 1. Native and Drift observations are checked on both event symbols; marker intents from the Drift probe are not dispatched. Cross liquidation prices remain unavailable.
+
+These fixtures qualify observation parity with the existing ledger, not economic correctness of exchange account equity. The current ledger can sum partial maintenance requirements when a position lacks a tier, and can fall back to entry price when a mark is missing. Neither full account coverage nor independently validated live margin is established. This slice changes no margin computation, liquidation or order admission logic.
