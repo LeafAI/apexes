@@ -37,13 +37,28 @@ fn valid_scope_members(scope: &[(Venue, String)]) -> bool {
             !symbol.is_empty() && symbol.len() <= 128 && !symbol.chars().any(char::is_control)
         })
 }
-fn instrument_scope(instruments: &[Instrument]) -> Scope {
+fn instrument_scope_matches(instruments: &[Instrument], expected: &[(Venue, String)]) -> bool {
+    if instruments.len() != expected.len() || !valid_scope_members(expected) {
+        return false;
+    }
+    // Bound every caller-supplied symbol before cloning it.
+    if instruments.iter().any(|i| {
+        i.symbol.is_empty() || i.symbol.len() > 128 || i.symbol.chars().any(char::is_control)
+    }) {
+        return false;
+    }
     canonical_scope(
         instruments
             .iter()
             .map(|i| (i.venue, i.symbol.clone()))
             .collect(),
-    )
+    ) == expected
+}
+
+fn capture_scope_matches(scope: &[(Venue, String)], expected: &[(Venue, String)]) -> bool {
+    scope.len() == expected.len()
+        && valid_scope_members(scope)
+        && canonical_scope(scope.to_vec()) == expected
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,8 +269,8 @@ impl<'a> Comparator<'a> {
         use SuccessorContinuityError::OpeningHistory as E;
         let b = &self.reference.receipt.body;
         if owner != b.owner_fingerprint
-            || instrument_scope(instruments) != b.scope
-            || canonical_scope(capture.scope.clone()) != b.scope
+            || !instrument_scope_matches(instruments, &b.scope)
+            || !capture_scope_matches(&capture.scope, &b.scope)
             || capture.receipt.through != boundary.checkpoint.cursor
         {
             return Err(E.into());
