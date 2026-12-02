@@ -79,7 +79,28 @@ fn encode_turn(turn: &TimerTurn, previous_bytes: usize) -> Result<Vec<u8>, Timer
     })
 }
 
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 impl TimerReceipt {
+    /// Cheap independent receipt preflight before loading the capture.
+    pub fn validate_metadata(&self) -> Result<(), TimerReplayError> {
+        if self.version != 1
+            || self.capacity == 0
+            || self.capacity > MAX_TIMERS
+            || self.turns == 0
+            || self.turns > MAX_TURNS
+            || !valid_sha256(&self.sha256)
+        {
+            return Err(TimerReplayError::Receipt);
+        }
+        Ok(())
+    }
+
     /// Scope, start time and capacity are committed along with exact turn order.
     pub fn build(
         started_at: DateTime<Utc>,
@@ -170,13 +191,8 @@ impl TimerReceipt {
         scope: &[(Venue, String)],
         turns: &[TimerTurn],
     ) -> Result<(), TimerReplayError> {
-        if self.version != 1
-            || self.turns != turns.len()
-            || self.sha256.len() != 64
-            || !self
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        self.validate_metadata()?;
+        if self.turns != turns.len()
             || &Self::build(self.started_at, self.capacity, scope, turns)? != self
         {
             return Err(TimerReplayError::Receipt);
@@ -198,6 +214,17 @@ pub struct PendingTimerReceipt {
 }
 
 impl PendingTimerReceipt {
+    /// Cheap structural check; the actual state and receipt still need verification.
+    pub fn validate_metadata(&self) -> Result<(), TimerReplayError> {
+        if self.version != 1
+            || !valid_sha256(&self.transcript_sha256)
+            || !valid_sha256(&self.sha256)
+        {
+            return Err(TimerReplayError::Receipt);
+        }
+        Ok(())
+    }
+
     pub fn build(
         receipt: &TimerReceipt,
         scope: &[(Venue, String)],
@@ -238,7 +265,8 @@ impl PendingTimerReceipt {
         turns: &[TimerTurn],
         state: &TimerScheduleState,
     ) -> Result<(), TimerReplayError> {
-        if self.version != 1 || &Self::build(receipt, scope, turns, state)? != self {
+        self.validate_metadata()?;
+        if &Self::build(receipt, scope, turns, state)? != self {
             return Err(TimerReplayError::Receipt);
         }
         Ok(())

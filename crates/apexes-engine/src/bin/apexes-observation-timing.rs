@@ -3,11 +3,10 @@
 use apexes_backtest::observation_receipt::{
     CapturedObservations, ObservationReceipt, ObservationTimingExport,
 };
-use apexes_core::Venue;
+use apexes_engine::evidence_input::{read_bounded_regular, read_observation_scope};
 use clap::Parser;
-use std::fs::File;
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 
 #[derive(Parser)]
 struct Cli {
@@ -25,25 +24,14 @@ struct Cli {
     output: PathBuf,
 }
 
-fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take((limit + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(io::Error::other("observation input exceeds size limit"));
-    }
-    Ok(bytes)
-}
-
 fn retain(cli: Cli) -> io::Result<()> {
     let expected: ObservationReceipt =
-        serde_json::from_slice(&read_bounded(&cli.receipt, 4096)?).map_err(io::Error::other)?;
-    let scope: Vec<(Venue, String)> =
-        serde_json::from_slice(&read_bounded(&cli.scope, 128 * 1024)?).map_err(io::Error::other)?;
+        serde_json::from_slice(&read_bounded_regular(&cli.receipt, 4096)?)
+            .map_err(io::Error::other)?;
+    let scope = read_observation_scope(&cli.scope)?;
     expected.validate().map_err(io::Error::other)?;
     let capture = CapturedObservations::decode_durable(
-        &read_bounded(&cli.capture, 68 * 1024 * 1024)?,
+        &read_bounded_regular(&cli.capture, 68 * 1024 * 1024)?,
         expected.predecessor,
         expected.through,
     )
@@ -60,10 +48,60 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use apexes_backtest::observation_receipt::{CompletedObservation, ObservationClock};
-    use apexes_core::{MarketEvent, TradeEvent};
+    use apexes_core::{MarketEvent, TradeEvent, Venue};
     use apexes_strategy::checkpoint::StateCursor;
     use chrono::DateTime;
     use rust_decimal::Decimal;
+
+    #[test]
+    fn refuses_unsafe_capture_and_invalid_scope_without_output() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let args = || Cli {
+            capture: dir.path().join("capture"),
+            receipt: dir.path().join("receipt"),
+            scope: dir.path().join("scope"),
+            output: dir.path().join("output"),
+        };
+        let at = |s| DateTime::from_timestamp(s, 0).unwrap();
+        let receipt = ObservationReceipt {
+            version: 1,
+            predecessor: StateCursor {
+                ordinal: 1,
+                observed_at: at(1),
+            },
+            through: StateCursor {
+                ordinal: 2,
+                observed_at: at(2),
+            },
+            clock: ObservationClock::ConsumerUtc,
+            count: 1,
+            sha256: "a".repeat(64),
+        };
+        std::fs::write(args().receipt, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        std::fs::write(args().scope, b"[]").unwrap();
+        let error = retain(args()).unwrap_err();
+        assert!(error.to_string().contains("scope"));
+        assert!(!args().output.exists());
+        std::fs::write(
+            args().scope,
+            serde_json::to_vec(&vec![(Venue::Binance, "BTCUSDT")]).unwrap(),
+        )
+        .unwrap();
+        let fifo = args().capture;
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(retain(args()).is_err());
+        std::fs::remove_file(&fifo).unwrap();
+        symlink(args().receipt, &fifo).unwrap();
+        assert!(retain(args()).is_err());
+        assert!(!args().output.exists());
+    }
 
     #[test]
     fn retains_exact_timing_and_refuses_wrong_receipt_or_existing_output() {

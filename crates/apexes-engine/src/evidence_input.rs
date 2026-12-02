@@ -36,9 +36,50 @@ fn read_opened_regular(input: File, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Read and validate the independently chosen market scope before opening
+/// a potentially large capture. Both timing evidence formats use this scope.
+pub fn read_observation_scope(path: &Path) -> io::Result<Vec<(apexes_core::Venue, String)>> {
+    let scope: Vec<(apexes_core::Venue, String)> =
+        serde_json::from_slice(&read_bounded_regular(path, 128 * 1024)?)
+            .map_err(io::Error::other)?;
+    if scope.is_empty()
+        || scope.len() > 128
+        || scope.iter().any(|(_, symbol)| {
+            symbol.is_empty() || symbol.len() > 128 || symbol.chars().any(char::is_control)
+        })
+        || scope.iter().collect::<std::collections::HashSet<_>>().len() != scope.len()
+    {
+        return Err(io::Error::other("invalid selected observation scope"));
+    }
+    Ok(scope)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scope_preflight_rejects_empty_duplicate_control_and_oversize_symbols() {
+        use apexes_core::Venue;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scope.json");
+        let valid = vec![(Venue::Binance, "BTCUSDT".to_owned())];
+        std::fs::write(&path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        assert_eq!(read_observation_scope(&path).unwrap(), valid);
+        for invalid in [
+            vec![],
+            vec![valid[0].clone(), valid[0].clone()],
+            vec![(Venue::Binance, "".into())],
+            vec![(Venue::Binance, "BTC\nUSDT".into())],
+            vec![(Venue::Binance, "x".repeat(129))],
+            (0..129)
+                .map(|i| (Venue::Binance, format!("S{i}")))
+                .collect(),
+        ] {
+            std::fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            assert!(read_observation_scope(&path).is_err());
+        }
+    }
+
     #[test]
     fn opened_evidence_is_bound_to_descriptor_not_replaced_path() {
         let dir = tempfile::tempdir().unwrap();
