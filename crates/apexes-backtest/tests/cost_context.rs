@@ -208,6 +208,8 @@ fn fixed_funding_context_preserves_native_drift_parity_and_unavailable() {
             Some(Decimal::ZERO),
         ),
         (AssetClass::Perpetual, None, None),
+        (AssetClass::Perpetual, Some(dec!(10000)), None),
+        (AssetClass::Perpetual, Some(dec!(-10000)), None),
         (AssetClass::Spot, Some(dec!(10)), None),
     ] {
         let callbacks = Arc::new(AtomicUsize::new(0));

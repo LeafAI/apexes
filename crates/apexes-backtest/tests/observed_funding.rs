@@ -54,7 +54,12 @@ fn depth(seconds: i64, price: Decimal) -> MarketEvent {
 }
 struct RoundTrip(Side);
 impl Strategy for RoundTrip {
-    fn on_market_event(&mut self, event: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
+    fn on_market_event(&mut self, event: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
+        let costs = ctx.costs.as_ref().expect("frozen simulated fee context");
+        // Even at a settlement boundary, a final observed historical rate
+        // is not a fixed assumption or a prediction for the next interval.
+        assert_eq!(costs.funding_rate_bps(), None);
+        assert_eq!(costs.estimate_funding_payment(dec!(1000)), None);
         let MarketEvent::Trade(t) = event else {
             return vec![];
         };
