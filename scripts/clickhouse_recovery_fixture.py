@@ -39,3 +39,29 @@ def schema():
         table: extract((STORAGE / filename).read_text(), constant, table)
         for table, (filename, constant) in SOURCES.items()
     }
+
+
+# Intentionally SQL-only: opaque raw JSON bytes are not claimed to pass
+# Rust application codecs or exchange provenance checks.
+SEED = {
+    "trades": """('BTCUSDT','Binance',123456789012345678.1234567890,0.0000000001,NULL,NULL,'2026-01-01 00:00:00.123'),
+        ('BTCUSDT','Binance',1.0000000001,2.0000000000,'Buy','synthetic-trade','2026-01-02 00:00:00.456')""",
+    "ticks": "('BTCUSDT','Binance',1.0000000001,2,1.0000000002,3,'2026-01-01 00:00:00.123')",
+    "depth_updates": """('BTCUSDT','Binance',[(1.0000000001,2.0000000001)],[(1.0000000002,3.0000000001)],
+        18446744073709551615,18446744073709551614,18446744073709551615,NULL,true,'2026-01-01 00:00:00.123'),
+        ('BTCUSDT','Binance',[],[],NULL,NULL,NULL,NULL,false,'2026-01-02 00:00:00.456')""",
+    "bars": "('BTCUSDT','Binance',1,3,0.5,2,4.0000000001,'1m','2026-01-01 00:00:00.000','2026-01-01 00:01:00.000')",
+    "mark_prices": "('BTCUSDT','Binance',1.0000000001,'2026-01-01 00:00:00.123')",
+    "raw_depth_batches": """('synthetic-depth',0,'{"fixture":"raw","quantity":"0.0000000001"}'),
+        ('synthetic-depth',1,'{"fixture":"raw","quantity":"0.0000000002"}')""",
+    "finalized_dex_batches": """('synthetic-dex',0,'{"fixture":"finalized","ordinal":"0"}'),
+        ('synthetic-dex',1,'{"fixture":"finalized","ordinal":"1"}')""",
+}
+COUNTS = dict(zip(SOURCES, (2, 1, 2, 1, 1, 2, 2)))
+
+
+def initialize(server):
+    server.sql("CREATE DATABASE synthetic")
+    for table, ddl in schema().items():
+        server.sql(ddl, database="synthetic")
+        server.sql(f"INSERT INTO {table} VALUES {SEED[table]}", database="synthetic")
