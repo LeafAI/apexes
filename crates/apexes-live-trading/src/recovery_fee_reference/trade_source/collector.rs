@@ -302,4 +302,118 @@ mod tests {
         assert!(selection(&hash).read(&dir).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn multi_symbol_set_requires_exact_scope_and_network() {
+        use super::super::{
+            FeeTradeSource, FeeTradeSourceSelection,
+            sequence::{RawTradeBracket, RawTradeSequenceCoverage, RawTradeSequenceSelection},
+        };
+        use apexes_core::{AssetClass, MarketType, Venue};
+        use rust_decimal_macros::dec;
+        let (c, wire) = fixture();
+        let btc = verify(&c, wire).unwrap();
+        let quiet = |network| {
+            let mut before = row(20, 100);
+            before["s"] = json!("ETHUSDT");
+            let mut after = row(21, 201);
+            after["s"] = json!("ETHUSDT");
+            let wire = serde_json::to_vec(&[before, after]).unwrap();
+            let c = CollectorCompletion {
+                network,
+                symbol: "ETHUSDT".into(),
+                wire_sha256: format!("{:x}", Sha256::digest(&wire)),
+                wire_bytes: wire.len(),
+                ..c.clone()
+            };
+            let receipt = serde_json::to_vec(&c).unwrap();
+            let hash = format!("{:x}", Sha256::digest(&receipt));
+            CollectorSelection {
+                network,
+                symbol: "ETHUSDT",
+                ..selection(&hash)
+            }
+            .verify(&receipt, wire)
+            .unwrap()
+        };
+        let eth = quiet(BinanceNetwork::Testnet);
+        let other = quiet(BinanceNetwork::Mainnet);
+        let btc_rows = btc.wire_selection().decode().unwrap();
+        let eth_rows = eth.wire_selection().decode().unwrap();
+        let mut boundary = super::super::super::tests::boundary();
+        boundary.checkpoint.cursor.observed_at = at(200);
+        let mut predecessor = boundary.checkpoint.clone();
+        predecessor.cursor.ordinal = 1;
+        predecessor.cursor.observed_at = at(100);
+        let source = FeeTradeSource {
+            version: 1,
+            source_id: "collector-fixture".into(),
+            owner_sha256: "e".repeat(64),
+            predecessor,
+            boundary,
+            trades: vec![btc_rows[1].clone()],
+        };
+        let source_bytes = source.encode().unwrap();
+        let source_hash = format!("{:x}", Sha256::digest(&source_bytes));
+        let coverage = RawTradeSequenceCoverage {
+            version: 1,
+            source_sha256: source_hash.clone(),
+            source_id: source.source_id.clone(),
+            brackets: vec![
+                RawTradeBracket {
+                    before: btc_rows[0].clone(),
+                    after: btc_rows[2].clone(),
+                },
+                RawTradeBracket {
+                    before: eth_rows[0].clone(),
+                    after: eth_rows[1].clone(),
+                },
+            ],
+        };
+        let coverage_bytes = coverage.encode().unwrap();
+        let coverage_hash = format!("{:x}", Sha256::digest(&coverage_bytes));
+        let pair = SequenceQualifiedTradeSelection {
+            source: FeeTradeSourceSelection {
+                bytes: &source_bytes,
+                sha256: &source_hash,
+                source_id: &source.source_id,
+            },
+            coverage: RawTradeSequenceSelection {
+                bytes: &coverage_bytes,
+                sha256: &coverage_hash,
+            },
+        };
+        let instrument = |symbol, base: &str| {
+            Instrument::new(
+                symbol,
+                MarketType::Crypto,
+                Venue::Binance,
+                AssetClass::Spot,
+                Some(base.into()),
+                Some("USDT".into()),
+                dec!(0.01),
+                dec!(0.001),
+                dec!(1),
+            )
+            .unwrap()
+        };
+        let scope = [instrument("BTCUSDT", "BTC"), instrument("ETHUSDT", "ETH")];
+        let check = |outputs: &[&VerifiedCollectorOutput]| {
+            verify_collector_set(outputs, BinanceNetwork::Testnet, pair, &scope, at(300))
+        };
+        check(&[&eth, &btc]).unwrap();
+        assert!(check(&[&btc]).is_err());
+        assert!(check(&[&btc, &btc]).is_err());
+        assert!(check(&[&btc, &other]).is_err());
+        assert!(
+            verify_collector_set(
+                &[&btc, &eth],
+                BinanceNetwork::Testnet,
+                pair,
+                &scope,
+                at(249)
+            )
+            .is_err()
+        );
+    }
 }
