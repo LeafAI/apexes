@@ -500,6 +500,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn duplicate_response_fields_never_hide_rejected_spans() {
+        for body in [
+            r#"{"partialSuccess":{"rejectedSpans":3},"partialSuccess":{}}"#,
+            r#"{"partialSuccess":{"rejectedSpans":3,"rejectedSpans":0}}"#,
+            r#"{"partialSuccess":{"rejectedSpans":3,"rejected\u0053pans":0}}"#,
+            r#"{"partialSuccess":{"errorMessage":"a","errorMessage":"b"}}"#,
+            r#"{"partialSuccess":{},"partial\u0053uccess":{}}"#,
+        ] {
+            assert_eq!(rejected_spans(body.as_bytes(), 3), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn response_requires_objects_and_strict_field_types() {
+        for body in [
+            "[]",
+            "[{}]",
+            r#"{"partialSuccess":[0,"warning"]}"#,
+            r#"{"partialSuccess":null}"#,
+            r#"{"partialSuccess":{"errorMessage":null}}"#,
+            r#"{"partialSuccess":{"rejectedSpans":0.0}}"#,
+            r#"{"partialSuccess":{"rejectedSpans":""}}"#,
+            r#"{"partialSuccess":{"rejectedSpans":" 0"}}"#,
+            "{} {}",
+            "{} null",
+        ] {
+            assert_eq!(rejected_spans(body.as_bytes(), 3), None, "{body}");
+        }
+        assert_eq!(
+            rejected_spans(br#"{"partialSuccess":{"rejected\u0053pans":"2"}}"#, 3),
+            Some(2)
+        );
+    }
+
     #[tokio::test]
     async fn otlp_http_delivery_and_failure_are_distinct() {
         use wiremock::matchers::{body_json, method, path};
