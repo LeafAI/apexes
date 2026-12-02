@@ -77,7 +77,10 @@ fn valid_source(source: &SourceDepthEvidence) -> bool {
     let mut parts = Vec::new();
     for seg in &s.segments {
         if seg.increments == 0
-            || seg.end_index_exclusive.checked_sub(seg.start_index) != seg.increments.checked_add(1)
+            || seg.start_index >= seg.end_index_exclusive
+            || seg.end_index_exclusive > c.event_count
+            || seg.increments >= c.event_count
+            || seg.end_index_exclusive - seg.start_index != seg.increments + 1
             || seg.final_sequence <= seg.snapshot_sequence
             || seg.first_observed_at > seg.last_observed_at
         {
@@ -93,6 +96,9 @@ fn valid_source(source: &SourceDepthEvidence) -> bool {
     }
     let mut invalidations = 0usize;
     for gap in &s.gaps {
+        if gap.end_index_exclusive > c.event_count {
+            return false;
+        }
         let Some(n) = gap
             .end_index_exclusive
             .checked_sub(gap.first_invalidation_index)
@@ -137,14 +143,17 @@ fn valid_source(source: &SourceDepthEvidence) -> bool {
         return false;
     }
     for gap in &s.gaps {
+        // Partition validation above proves monotone, disjoint endpoints.
         let prev = s
             .segments
-            .iter()
-            .find(|seg| seg.end_index_exclusive == gap.first_invalidation_index);
+            .binary_search_by_key(&gap.first_invalidation_index, |seg| seg.end_index_exclusive)
+            .ok()
+            .map(|i| &s.segments[i]);
         let next = s
             .segments
-            .iter()
-            .find(|seg| seg.start_index == gap.end_index_exclusive);
+            .binary_search_by_key(&gap.end_index_exclusive, |seg| seg.start_index)
+            .ok()
+            .map(|i| &s.segments[i]);
         if gap.previous_valid_at != prev.map(|seg| seg.last_observed_at)
             || gap.next_snapshot_at != next.map(|seg| seg.first_observed_at)
         {
@@ -164,11 +173,18 @@ fn valid_source(source: &SourceDepthEvidence) -> bool {
         if index >= c.event_count {
             return false;
         }
-        if let Some(gap) = s
+        let gap = s
             .gaps
-            .iter()
-            .find(|g| g.first_invalidation_index <= index && index < g.end_index_exclusive)
-        {
+            .get(s.gaps.partition_point(|g| g.end_index_exclusive <= index))
+            .filter(|g| g.first_invalidation_index <= index);
+        let segment = s
+            .segments
+            .get(
+                s.segments
+                    .partition_point(|seg| seg.end_index_exclusive <= index),
+            )
+            .filter(|seg| seg.start_index <= index);
+        if let Some(gap) = gap {
             if !m.invalidation
                 || !m.snapshot
                 || m.sequence.is_some()
@@ -180,11 +196,7 @@ fn valid_source(source: &SourceDepthEvidence) -> bool {
             {
                 return false;
             }
-        } else if let Some(seg) = s
-            .segments
-            .iter()
-            .find(|s| s.start_index <= index && index < s.end_index_exclusive)
-        {
+        } else if let Some(seg) = segment {
             let Some(seq) = m.sequence else {
                 return false;
             };
@@ -237,6 +249,18 @@ fn valid_source(source: &SourceDepthEvidence) -> bool {
     true
 }
 
+fn valid_event_capacity(counts: impl IntoIterator<Item = usize>) -> bool {
+    counts
+        .into_iter()
+        .try_fold(0usize, |total, count| {
+            if !(1..=MAX_EVENTS).contains(&count) {
+                return None;
+            }
+            total.checked_add(count).filter(|n| *n <= MAX_EVENTS)
+        })
+        .is_some_and(|total| total > 0)
+}
+
 impl Body {
     fn valid(&self) -> bool {
         let q = &self.qualification;
@@ -256,6 +280,11 @@ impl Body {
             || q.ranges.is_empty()
             || q.ranges.len() > h.count
         {
+            return false;
+        }
+        // Reject aggregate source capacity before allocating the coverage
+        // index or traversing individual source segment/gap reports.
+        if !valid_event_capacity(q.sources.iter().map(|source| source.collector.event_count)) {
             return false;
         }
         let index = |cursor: StateCursor| {
@@ -299,7 +328,6 @@ impl Body {
         }
         let mut supported = vec![false; h.count];
         let mut ids = HashSet::new();
-        let mut total = 0usize;
         for source in &q.sources {
             if !valid_source(source)
                 || !ids.insert(&source.collector.source_id)
@@ -340,10 +368,6 @@ impl Body {
                 {
                     return false;
                 }
-            }
-            total += source.collector.event_count;
-            if total > MAX_EVENTS {
-                return false;
             }
             for m in &source.matches {
                 let Some(n) = index(m.cursor).filter(|n| *n > 0) else {
@@ -431,6 +455,9 @@ impl ReferenceDepthSourceReceipt {
         write_receipt_file(path, &self.encode()?)
     }
     pub fn read(path: &Path, selected: &str) -> Result<Self, StrategyRecoveryError> {
+        if !digest_valid(selected) {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
         let bytes = read_bounded_receipt_file(path, MAX_BYTES)?;
         let receipt: Self =
             serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
@@ -469,13 +496,15 @@ pub async fn requalify_reference_successor_depth_source_receipt<S: Strategy, T: 
     source: ReferenceDepthSourceSelection<'_>,
     selected: ReferenceDepthSourceReceiptSelection<'_>,
 ) -> Result<(), SuccessorInspectionError> {
+    if !digest_valid(selected.sha256) || selected.sha256 != selected.receipt.sha256() {
+        return Err(StrategyRecoveryError::InvalidReceipt.into());
+    }
     selected.receipt.encode()?;
-    if selected.sha256 != selected.receipt.sha256()
-        || *selected.receipt
-            != Box::pin(inspect_reference_successor_depth_source_receipt(
-                prior, next, original, source,
-            ))
-            .await?
+    if *selected.receipt
+        != Box::pin(inspect_reference_successor_depth_source_receipt(
+            prior, next, original, source,
+        ))
+        .await?
     {
         return Err(StrategyRecoveryError::InvalidReceipt.into());
     }
@@ -512,15 +541,183 @@ pub async fn requalify_reference_sequence_depth_source_receipt<S: Strategy>(
     source: ReferenceDepthSourceSelection<'_>,
     selected: ReferenceDepthSourceReceiptSelection<'_>,
 ) -> Result<(), SuccessorInspectionError> {
+    if !digest_valid(selected.sha256) || selected.sha256 != selected.receipt.sha256() {
+        return Err(StrategyRecoveryError::InvalidReceipt.into());
+    }
     selected.receipt.encode()?;
-    if selected.sha256 != selected.receipt.sha256()
-        || *selected.receipt
-            != Box::pin(inspect_reference_sequence_depth_source_receipt(
-                runs, links, strategies, original, source,
-            ))
-            .await?
+    if *selected.receipt
+        != Box::pin(inspect_reference_sequence_depth_source_receipt(
+            runs, links, strategies, original, source,
+        ))
+        .await?
     {
         return Err(StrategyRecoveryError::InvalidReceipt.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_selected_digest_is_refused_before_file_access() {
+        let directory =
+            std::env::temp_dir().join(format!("apexes-depth-receipt-{}", Uuid::new_v4()));
+        let absent = directory.join("absent.json");
+        for malformed in [
+            String::new(),
+            "a".repeat(63),
+            "A".repeat(64),
+            "g".repeat(64),
+            "a".repeat(65),
+        ] {
+            assert!(matches!(
+                ReferenceDepthSourceReceipt::read(&absent, &malformed),
+                Err(StrategyRecoveryError::InvalidReceipt)
+            ));
+        }
+        assert!(matches!(
+            ReferenceDepthSourceReceipt::read(&absent, &"a".repeat(64)),
+            Err(StrategyRecoveryError::ReceiptIo)
+        ));
+    }
+
+    #[test]
+    fn indexed_partition_checks_leading_internal_and_trailing_gaps() {
+        use crate::SourceDepthMatch;
+        use apexes_backtest::{
+            collector_receipts::CollectorReport,
+            collector_segments::{CaptureGap, CaptureSegment, CaptureSegmentation},
+        };
+        let at = |index: usize| {
+            chrono::DateTime::from_timestamp(1_800_000_000 + index as i64, 0).unwrap()
+        };
+        let segment = |start, sequence| CaptureSegment {
+            start_index: start,
+            end_index_exclusive: start + 2,
+            first_observed_at: at(start),
+            last_observed_at: at(start + 1),
+            snapshot_sequence: sequence,
+            final_sequence: sequence + 1,
+            increments: 1,
+        };
+        let gap = |index, previous, next| CaptureGap {
+            first_invalidation_index: index,
+            end_index_exclusive: index + 1,
+            first_invalidation_at: at(index),
+            last_invalidation_at: at(index),
+            previous_valid_at: previous,
+            next_snapshot_at: next,
+        };
+        let run_id = "00000000-0000-4000-8000-000000000001";
+        let matches = (0..7)
+            .map(|index| {
+                let sequence = match index {
+                    1 => Some(100),
+                    2 => Some(101),
+                    4 => Some(200),
+                    5 => Some(201),
+                    _ => None,
+                };
+                let invalidation = sequence.is_none();
+                let snapshot = invalidation || index == 1 || index == 4;
+                SourceDepthMatch {
+                    cursor: StateCursor {
+                        ordinal: index as u64 + 1,
+                        observed_at: at(index),
+                    },
+                    source_event_index: index,
+                    sequence,
+                    snapshot,
+                    invalidation,
+                    source_range: sequence.filter(|_| !snapshot).map(|n| {
+                        apexes_core::DepthSourceRange {
+                            first: n,
+                            last: n,
+                            previous_final: None,
+                        }
+                    }),
+                }
+            })
+            .collect();
+        let source = SourceDepthEvidence {
+            collector: CollectorReport {
+                source_id: format!("binance-raw:spot:{run_id}"),
+                run_id: run_id.into(),
+                symbol: "BTCUSDT".into(),
+                market: CaptureMarket::Spot,
+                started_at: at(0),
+                journal_sha256: "a".repeat(64),
+                committed_batches: 1,
+                event_count: 7,
+                invalidations: 3,
+                segmentation: Some(CaptureSegmentation {
+                    segments: vec![segment(1, 100), segment(4, 200)],
+                    gaps: vec![
+                        gap(0, None, Some(at(1))),
+                        gap(3, Some(at(2)), Some(at(4))),
+                        gap(6, Some(at(5)), None),
+                    ],
+                }),
+                independently_attested: false,
+                upstream_completeness_verified: false,
+            },
+            manifest_sha256: "b".repeat(64),
+            replay_sha256: "c".repeat(64),
+            matches,
+        };
+        assert!(valid_source(&source));
+        // Inverted, empty, oversized and overflowing partition metadata
+        // must fail before interval indexing or arithmetic.
+        for (start, end, increments) in
+            [(2, 1, usize::MAX), (1, 1, 1), (1, 8, 6), (1, 3, usize::MAX)]
+        {
+            let mut bad = source.clone();
+            let segment = &mut bad.collector.segmentation.as_mut().unwrap().segments[0];
+            segment.start_index = start;
+            segment.end_index_exclusive = end;
+            segment.increments = increments;
+            assert!(!valid_source(&bad));
+        }
+        let mut bad = source.clone();
+        bad.collector.segmentation.as_mut().unwrap().gaps[2].end_index_exclusive = usize::MAX;
+        assert!(!valid_source(&bad));
+        let mut partial = source.clone();
+        partial.matches = source.matches[2..6].to_vec();
+        assert!(valid_source(&partial));
+        let mut bad = source.clone();
+        bad.collector.segmentation.as_mut().unwrap().gaps[1].next_snapshot_at = Some(at(5));
+        assert!(!valid_source(&bad));
+        let mut bad = source.clone();
+        bad.matches[3].invalidation = false;
+        assert!(!valid_source(&bad));
+        let mut bad = source.clone();
+        bad.collector
+            .segmentation
+            .as_mut()
+            .unwrap()
+            .segments
+            .swap(0, 1);
+        assert!(!valid_source(&bad));
+    }
+
+    #[test]
+    fn aggregate_source_counts_require_nonempty_exact_bounded_capacity() {
+        assert!(valid_event_capacity([MAX_EVENTS]));
+        assert!(valid_event_capacity([MAX_EVENTS / 2, MAX_EVENTS / 2]));
+        assert!(valid_event_capacity([1, MAX_EVENTS - 1]));
+        assert!(!valid_event_capacity([]));
+        assert!(!valid_event_capacity([0]));
+        assert!(!valid_event_capacity([0, 1]));
+        assert!(!valid_event_capacity([MAX_EVENTS + 1]));
+        assert!(!valid_event_capacity([MAX_EVENTS, 1]));
+        assert!(!valid_event_capacity([1, MAX_EVENTS]));
+        assert!(!valid_event_capacity([usize::MAX]));
+        let mut consumed = 0;
+        assert!(!valid_event_capacity(
+            [MAX_EVENTS, 1, 1].into_iter().inspect(|_| consumed += 1)
+        ));
+        assert_eq!(consumed, 2);
+    }
 }
