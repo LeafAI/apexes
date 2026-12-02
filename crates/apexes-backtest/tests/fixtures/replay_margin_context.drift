@@ -1,0 +1,10 @@
+function on_market_event(event, ctx) {
+    let m = ctx.margin;
+    if (m == null || m.source != "local_ledger_margin" || m.mode != "isolated" ||
+        m.leverage != 10 || m.allocated_margin != 10) { return []; }
+    let q = 0;
+    if (m.margin_ratio == null && m.liquidation_price == null) { q = 1; }
+    if (m.margin_ratio == 20 && m.liquidation_price > 0 && m.liquidation_price < 100) { q = 2; }
+    if (q == 0) { return []; }
+    return [{symbol: event.symbol, venue: event.venue, asset_class: "perpetual", side: "buy", order_type: "market", quantity: q}];
+}

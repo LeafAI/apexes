@@ -1017,3 +1017,122 @@ fn parent_callback_distinguishes_submission_status_failure_and_missing() {
 
 #[path = "checkpoint_scoped/mod.rs"]
 mod checkpoint_scoped;
+
+#[test]
+fn event_margin_context_preserves_scope_and_optional_ledger_status() {
+    use apexes_core::{AssetClass, Instrument, MarginMode, MarketType};
+    use apexes_strategy::{InstrumentContext, Position, PositionMarginStatus};
+    with_runtime(|| {
+        let mut strategy =
+            DriftScriptStrategy::from_file(&fixture_path("event_margin_context.drift")).unwrap();
+        let event = sample_trade_event();
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Perpetual,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            dec!(1),
+        )
+        .unwrap();
+        let scope = [instrument.clone()];
+        let rules = HashMap::new();
+        let position = Position {
+            symbol: "BTCUSDT".into(),
+            quantity: dec!(1),
+            average_entry_price: dec!(100),
+            leverage: Some(dec!(5)),
+            margin_mode: Some(MarginMode::Isolated),
+            allocated_margin: dec!(20),
+        };
+        let positions = HashMap::from([(position.symbol.clone(), position.clone())]);
+        let statuses = HashMap::from([(
+            position.symbol.clone(),
+            PositionMarginStatus {
+                margin_ratio: Some(dec!(2)),
+                liquidation_price: Some(dec!(80)),
+            },
+        )]);
+        let mut ctx = StrategyContext {
+            health: None,
+            capital: None,
+            costs: None,
+            book: None,
+            market: InstrumentContext::for_event(&event, &scope, &rules),
+            positions: &positions,
+            balances: &HashMap::new(),
+            open_orders: &HashMap::new(),
+            open_parent_orders: &HashMap::new(),
+            margin_status: &statuses,
+            now: Utc::now(),
+        };
+        let isolated = ctx.event_margin(&event).unwrap();
+        assert_eq!(isolated.margin_ratio, Some(dec!(2)));
+        assert_eq!(isolated.liquidation_price, Some(dec!(80)));
+        assert_eq!(strategy.on_market_event(&event, &ctx)[0].quantity, dec!(1));
+        let mut cross = position.clone();
+        cross.margin_mode = Some(MarginMode::Cross);
+        let cross_positions = HashMap::from([(cross.symbol.clone(), cross)]);
+        let cross_status = HashMap::from([(
+            position.symbol.clone(),
+            PositionMarginStatus {
+                margin_ratio: None,
+                liquidation_price: Some(dec!(80)),
+            },
+        )]);
+        ctx.positions = &cross_positions;
+        ctx.margin_status = &cross_status;
+        let observed = ctx.event_margin(&event).unwrap();
+        assert_eq!(observed.margin_ratio, None);
+        assert_eq!(observed.liquidation_price, None);
+        assert_eq!(strategy.on_market_event(&event, &ctx)[0].quantity, dec!(2));
+        let empty = HashMap::new();
+        ctx.margin_status = &empty;
+        assert!(ctx.event_margin(&event).is_none());
+        assert!(strategy.on_market_event(&event, &ctx).is_empty());
+        ctx.margin_status = &statuses;
+        let mut flat = position.clone();
+        flat.quantity = Decimal::ZERO;
+        let mut invalid_leverage = position.clone();
+        invalid_leverage.leverage = Some(Decimal::ZERO);
+        let mut invalid_allocation = position.clone();
+        invalid_allocation.allocated_margin = dec!(-1);
+        let mut wrong_symbol = position.clone();
+        wrong_symbol.symbol = "OTHER".into();
+        let mut missing_mode = position.clone();
+        missing_mode.margin_mode = None;
+        let invalid_positions = [
+            flat,
+            invalid_leverage,
+            invalid_allocation,
+            wrong_symbol,
+            missing_mode,
+        ]
+        .map(|p| HashMap::from([("BTCUSDT".into(), p)]));
+        for invalid in &invalid_positions {
+            ctx.positions = invalid;
+            assert!(ctx.event_margin(&event).is_none());
+            assert!(strategy.on_market_event(&event, &ctx).is_empty());
+        }
+        ctx.positions = &positions;
+        let MarketEvent::Trade(mut wrong_venue) = event.clone() else {
+            panic!("trade fixture")
+        };
+        wrong_venue.venue = Venue::Okx;
+        let wrong_venue = MarketEvent::Trade(wrong_venue);
+        assert!(ctx.event_margin(&wrong_venue).is_none());
+        assert!(strategy.on_market_event(&wrong_venue, &ctx).is_empty());
+        let mut spot = instrument.clone();
+        spot.asset_class = AssetClass::Spot;
+        let spot_scope = [spot.clone()];
+        ctx.market = InstrumentContext::for_event(&event, &spot_scope, &rules);
+        assert!(ctx.event_margin(&event).is_none());
+        let ambiguous = [instrument, spot];
+        ctx.market = InstrumentContext::for_event(&event, &ambiguous, &rules);
+        assert!(ctx.event_margin(&event).is_none());
+        assert!(strategy.on_market_event(&event, &ctx).is_empty());
+    });
+}
