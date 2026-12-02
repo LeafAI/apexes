@@ -88,6 +88,65 @@ def validate(packet, request_stamp, start, end, elapsed):
             "root_dispersion_fixed": dispersion}
 
 
+def replay_sample(evidence):
+    """Check an independently selected retained sample, not its provenance."""
+    try:
+        stamp_hex = evidence["request_stamp_hex"]
+        packet_hex = evidence["response_hex"]
+        if not isinstance(stamp_hex, str) or len(stamp_hex) != 16:
+            raise ValueError("invalid retained request timestamp")
+        if not isinstance(packet_hex, str) or not 96 <= len(packet_hex) <= 1024:
+            raise ValueError("invalid retained response size")
+        stamp, packet = bytes.fromhex(stamp_hex), bytes.fromhex(packet_hex)
+        if stamp.hex() != stamp_hex or packet.hex() != packet_hex:
+            raise ValueError("noncanonical retained packet encoding")
+        start, end, elapsed = (evidence[key] for key in
+                               ("local_start_ns", "local_end_ns", "rtt_ns"))
+        if any(type(value) is not int for value in (start, end, elapsed)):
+            raise ValueError("invalid retained local time")
+        if stamp != encode(start):
+            raise ValueError("retained request does not match local start")
+        calculated = validate(packet, stamp, start, end, elapsed)
+        if any(type(evidence[key]) is not int or evidence[key] != value
+               for key, value in calculated.items()):
+            raise ValueError("retained clock calculation mismatch")
+        return calculated
+    except (KeyError, TypeError, OverflowError, struct.error) as error:
+        raise ValueError("invalid retained NTP evidence") from error
+
+
+def replay_qualification(records, server, address, probe):
+    """Verify selected sampled evidence; does not authenticate the probe or server."""
+    if probe not in ("observation", "testnet-trade-capture"):
+        raise ValueError("unknown selected probe")
+    if (not isinstance(records, list) or len(records) != 5
+            or any(not isinstance(record, dict) for record in records)):
+        raise ValueError("invalid qualification record set")
+    if [r.get("phase") for r in records] != ["before", "probe", "after", "span", "qualification"]:
+        raise ValueError("invalid qualification phase ordering")
+    if any(r.get("status") != "passed" for r in records):
+        raise ValueError("qualification contains unsuccessful phase")
+    before, selected, after, span, terminal = records
+    for record in (before, after, terminal):
+        if record.get("server") != server or record.get("address") != address:
+            raise ValueError("selected clock source mismatch")
+    if (selected.get("probe") != probe or terminal.get("probe") != probe
+            or span.get("server") != server
+            or type(terminal.get("version")) is not int or terminal["version"] != 1
+            or terminal.get("authenticated_utc_traceability") is not False
+            or terminal.get("continuous_clock_verified") is not False):
+        raise ValueError("selected scope or assurance mismatch")
+    first, last = replay_sample(before), replay_sample(after)
+    start, end, elapsed = (span.get(k) for k in ("local_start_ns", "local_end_ns", "elapsed_ns"))
+    if any(type(v) is not int for v in (start, end, elapsed)):
+        raise ValueError("invalid retained span")
+    wall_check(start, end, elapsed)
+    if not (start <= first["local_start_ns"] <= first["local_end_ns"]
+            <= last["local_start_ns"] <= last["local_end_ns"] <= end):
+        raise ValueError("samples outside selected span")
+    return {"before": first, "after": last}
+
+
 def sample(address):
     family, kind, proto, _, endpoint = address
     with socket.socket(family, kind, proto) as sock:
@@ -100,7 +159,11 @@ def sample(address):
         packet = sock.recv(512)
         end = time.time_ns()
         elapsed = time.monotonic_ns() - start_mono
-        return validate(packet, stamp, start, end, elapsed)
+        evidence = validate(packet, stamp, start, end, elapsed)
+    # Preserve the exact bounded response and request timestamp for offline
+    # revalidation. These unauthenticated bytes do not attest network origin.
+    return {**evidence, "request_stamp_hex": stamp.hex(),
+            "response_hex": packet.hex()}
 
 
 def sample_phase(phase, server, address):
@@ -115,7 +178,16 @@ def sample_phase(phase, server, address):
     print(json.dumps({**context, "status": "passed", **result}), flush=True)
 
 
+def probe_name(probe):
+    if probe == PROBE:
+        return "observation"
+    if probe == TRADE_CAPTURE_PROBE:
+        return "testnet-trade-capture"
+    raise ValueError("unknown qualification probe")
+
+
 def run(server, probe=PROBE):
+    selected_probe = probe_name(probe)
     try:
         addresses = socket.getaddrinfo(server, 123, type=socket.SOCK_DGRAM)
         if not addresses:
@@ -133,11 +205,11 @@ def run(server, probe=PROBE):
     try:
         subprocess.run(probe, check=True, timeout=180)
     except (OSError, subprocess.SubprocessError) as error:
-        print(json.dumps({"phase": "probe", "status": "failed",
+        print(json.dumps({"phase": "probe", "status": "failed", "probe": selected_probe,
                           "error_type": type(error).__name__,
                           "returncode": getattr(error, "returncode", None)}), flush=True)
         raise
-    print(json.dumps({"phase": "probe", "status": "passed"}), flush=True)
+    print(json.dumps({"phase": "probe", "status": "passed", "probe": selected_probe}), flush=True)
     # Respect public NTP minimum spacing even if the probe finishes quickly.
     time.sleep(max(0, 4 - (time.monotonic_ns() - initial_mono) / NANO))
     sample_phase("after", server, address)
@@ -153,7 +225,7 @@ def run(server, probe=PROBE):
                       "local_start_ns": initial_wall, "local_end_ns": final_wall,
                       "elapsed_ns": elapsed}), flush=True)
     print(json.dumps({"phase": "qualification", "version": 1, "status": "passed",
-                      "server": server, "address": address[4][0],
+                      "server": server, "address": address[4][0], "probe": selected_probe,
                       "authenticated_utc_traceability": False,
                       "continuous_clock_verified": False}), flush=True)
     print("PASS: sampled independent NTP consistency; not authenticated UTC traceability",

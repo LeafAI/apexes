@@ -32,6 +32,60 @@ class ClockTest(unittest.TestCase):
         for ns in (self.start, 2_200_000_000_123_456_789):
             self.assertLessEqual(abs(clock.decode(clock.encode(ns), ns) - ns), 1)
 
+    def test_retained_sample_replay_rejects_changed_calculations_and_packets(self):
+        packet = self.packet()
+        stamp = clock.encode(self.start)
+        result = self.validate(packet)
+        evidence = {**result, "request_stamp_hex": stamp.hex(), "response_hex": packet.hex()}
+        self.assertEqual(clock.replay_sample(evidence), result)
+        for key, value in (
+            ("offset_lower_ns", result["offset_lower_ns"] + 1),
+            ("stratum", True), ("rtt_ns", -1),
+            ("request_stamp_hex", "00" * 8),
+            ("response_hex", packet.hex().upper()),
+            ("response_hex", "00" * 513),
+            ("response_hex", packet[:47].hex()),
+            ("local_start_ns", self.start + 1000),
+        ):
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(ValueError):
+                    clock.replay_sample({**evidence, key: value})
+        with self.assertRaises(ValueError):
+            clock.replay_sample({})
+
+    def test_selected_qualification_replay(self):
+        from copy import deepcopy
+        def sample(phase, shift):
+            start = self.start + shift
+            packet = bytearray(self.packet())
+            for offset in (16, 24, 32, 40):
+                packet[offset:offset+8] = clock.encode(clock.decode(packet[offset:offset+8], self.start) + shift)
+            stamp = clock.encode(start)
+            return {"phase": phase, "status": "passed", "server": "test", "address": "192.0.2.1",
+                    **clock.validate(packet, stamp, start, start + 100_000_000, 100_000_000),
+                    "request_stamp_hex": stamp.hex(), "response_hex": packet.hex()}
+        records = [sample("before", 0), {"phase": "probe", "status": "passed", "probe": "observation"},
+                   sample("after", 5 * clock.NANO),
+                   {"phase": "span", "status": "passed", "server": "test", "local_start_ns": self.start,
+                    "local_end_ns": self.end + 5 * clock.NANO, "elapsed_ns": 5 * clock.NANO + 100_000_000},
+                   {"phase": "qualification", "version": 1, "status": "passed", "server": "test",
+                    "address": "192.0.2.1", "probe": "observation", "authenticated_utc_traceability": False,
+                    "continuous_clock_verified": False}]
+        def replay(r):
+            return clock.replay_qualification(r, "test", "192.0.2.1", "observation")
+        self.assertEqual(replay(records)["before"], clock.replay_sample(records[0]))
+        for idx, key, value in ((0, "address", "192.0.2.2"), (1, "probe", "testnet-trade-capture"),
+                                (2, "status", "failed"), (3, "local_end_ns", self.end),
+                                (4, "authenticated_utc_traceability", True), (4, "version", True)):
+            with self.subTest(idx=idx, key=key):
+                changed = deepcopy(records)
+                changed[idx][key] = value
+                with self.assertRaises(ValueError):
+                    replay(changed)
+        for changed in (records[:-1], [records[2], *records[1:2], records[0], *records[3:]]):
+            with self.assertRaises(ValueError):
+                replay(changed)
+
     def test_reject_invalid_evidence(self):
         mutations = [
             (0, bytes([0xe4])), (0, bytes([0x23])),
