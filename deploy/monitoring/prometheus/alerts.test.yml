@@ -207,3 +207,29 @@ tests:
       - eval_time: 3m
         alertname: ApexesGatewayHealthTelemetryMissing
         exp_alerts: []
+
+  # No configured optional gateway must not page. A failed engine scrape
+  # is different from a missing target or successful scrape with missing data.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="apexes-engine",instance="engine:9100"}'
+        values: '0+0x8'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ApexesEngineTargetMissing
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ApexesEngineHealthTelemetryMissing
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ApexesGatewayHealthTelemetryMissing
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ApexesGatewayDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ApexesEngineDown
+        exp_alerts:
+          - exp_labels: {job: apexes-engine, instance: 'engine:9100', severity: page}
+            exp_annotations:
+              summary: "Apexes engine is not being scraped (down or auth failing)"
