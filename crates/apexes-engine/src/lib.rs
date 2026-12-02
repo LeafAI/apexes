@@ -10,6 +10,7 @@
 
 pub mod account_catalog;
 pub mod credentials;
+pub mod evidence_input;
 pub mod gateway_client;
 pub mod launch_config;
 pub mod protocol;

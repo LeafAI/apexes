@@ -1,0 +1,56 @@
+//! Bounded local evidence input. The final path component must be a regular
+//! file; parent directories remain trusted. Independent receipt verification
+//! is required after reading. This is not a filesystem sandbox.
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
+
+/// Open without following the final symlink or waiting for a FIFO writer.
+/// Inspect the opened descriptor, not a prior pathname lookup.
+pub fn read_bounded_regular(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags};
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    read_opened_regular(File::from(fd), limit)
+}
+
+fn read_opened_regular(input: File, limit: usize) -> io::Result<Vec<u8>> {
+    let max = u64::try_from(limit).map_err(io::Error::other)?;
+    let cap = max
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("invalid evidence input capacity"))?;
+    let metadata = input.metadata()?;
+    if !metadata.is_file() || metadata.len() > max {
+        return Err(io::Error::other(
+            "evidence input must be a bounded regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    input.take(cap).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::other("evidence input exceeds capacity"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn opened_evidence_is_bound_to_descriptor_not_replaced_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("evidence.json");
+        let old_path = dir.path().join("old.json");
+        std::fs::write(&path, b"old").unwrap();
+        let input = std::fs::File::open(&path).unwrap();
+        std::fs::rename(&path, &old_path).unwrap();
+        std::fs::write(&path, b"new").unwrap();
+        assert_eq!(read_opened_regular(input, 3).unwrap(), b"old");
+        let input = std::fs::File::open(&old_path).unwrap();
+        std::fs::write(&old_path, b"oversized").unwrap();
+        assert!(read_opened_regular(input, 3).is_err());
+    }
+}
