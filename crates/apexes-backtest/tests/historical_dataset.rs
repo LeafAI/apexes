@@ -2152,3 +2152,45 @@ fn selected_manifest_commits_metadata_and_refuses_noncanonical_or_invalid_shape(
         assert!(bad.encode_selected_manifest().is_err());
     }
 }
+
+#[tokio::test]
+async fn selected_manifest_import_still_requires_original_events_and_configured_scope() {
+    let manifest = seal_dataset(definition(), &events()).unwrap();
+    let bytes = manifest.encode_selected_manifest().unwrap();
+    let digest = manifest.selected_manifest_sha256().unwrap();
+    let selected = DatasetManifest::decode_selected_manifest(&bytes, &digest).unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let report = run_backtest(
+        config(),
+        &registry(selected.clone()),
+        InMemoryMarketDataSource::new(events()),
+        CountEvents(count.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+    let verified = report.historical_dataset.unwrap();
+    assert_eq!(verified.manifest, selected);
+    assert!(!verified.upstream_completeness_verified);
+    let mut altered_events = events();
+    altered_events.pop();
+    let result = run_backtest(
+        config(),
+        &registry(selected.clone()),
+        InMemoryMarketDataSource::new(altered_events),
+        CountEvents(count.clone()),
+    )
+    .await;
+    assert!(result.is_err());
+    let mut altered_config = config();
+    altered_config.date_range.end = day(3);
+    let result = run_backtest(
+        altered_config,
+        &registry(selected),
+        InMemoryMarketDataSource::new(events()),
+        CountEvents(count.clone()),
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+}
