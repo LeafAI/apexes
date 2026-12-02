@@ -49,6 +49,8 @@ pub enum SupervisorError {
         seconds: u64,
         log_tail: String,
     },
+    #[error("another supervisor is operating on session {session_id:?}; retry after it finishes")]
+    SessionBusy { session_id: String },
     #[error("session {session_id:?} is already running; pick a different id or stop it first")]
     SessionAlreadyRunning { session_id: String },
     #[error(

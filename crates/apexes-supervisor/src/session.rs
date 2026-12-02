@@ -84,6 +84,11 @@ impl Supervisor {
     /// launcher can show the problem before the operator presses go.
     pub fn preflight(&self, request: LaunchRequest) -> Result<ValidRequest, SupervisorError> {
         let valid = request.validate()?;
+        self.preflight_valid(&valid)?;
+        Ok(valid)
+    }
+
+    fn preflight_valid(&self, valid: &ValidRequest) -> Result<(), SupervisorError> {
         self.credentials_for(&valid.request.credentials_ref, valid.request.network)?;
         self.resolve_binary(&self.gateway_binary, crate::supervisor::GATEWAY_BINARY)?;
         self.resolve_binary(&self.engine_binary, ENGINE_BINARY)?;
@@ -92,7 +97,7 @@ impl Supervisor {
                 session_id: valid.session_id.to_string(),
             });
         }
-        Ok(valid)
+        Ok(())
     }
 
     fn session_alive(&self, id: &SessionId) -> bool {
@@ -103,6 +108,10 @@ impl Supervisor {
     /// engine is serving and has survived its settle period.
     pub fn launch(&self, request: LaunchRequest) -> Result<LaunchedSession, SupervisorError> {
         let valid = self.preflight(request)?;
+        let _operation = self.lock_session(&valid.session_id)?;
+        // Preflight is a read-only hint. Recheck under the operation lock
+        // before any gateway, config, token, PID or process side effects.
+        self.preflight_valid(&valid)?;
         let request = &valid.request;
         let network = request.network;
         let id = valid.session_id.clone();
@@ -239,6 +248,7 @@ impl Supervisor {
         wait: std::time::Duration,
         force_after_timeout: bool,
     ) -> Result<(), SupervisorError> {
+        let _operation = self.lock_session(id)?;
         let info = self
             .discover()
             .into_iter()
@@ -269,6 +279,7 @@ impl Supervisor {
     /// Deletes a *stopped* session's files (config, token, PID, log).
     /// Refuses while it is running.
     pub fn forget(&self, id: &SessionId) -> Result<(), SupervisorError> {
+        let _operation = self.lock_session(id)?;
         if self.session_alive(id) {
             return Err(SupervisorError::SessionStillRunning {
                 session_id: id.to_string(),

@@ -153,6 +153,11 @@ impl SupervisorPaths {
         self.sessions_dir().join(format!("{id}.{extension}"))
     }
 
+    /// Stable advisory lock inode; never remove it during session lifecycle operations.
+    pub fn session_lock(&self, id: &SessionId) -> PathBuf {
+        self.session_file(id, "lock")
+    }
+
     pub fn session_pid(&self, id: &SessionId) -> PathBuf {
         self.session_file(id, "pid")
     }
