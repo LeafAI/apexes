@@ -94,6 +94,24 @@ groups:
         annotations:
           summary: "Apexes engine is not being scraped (down or auth failing)"
 
+      - alert: ApexesEngineTargetMissing
+        expr: absent(up{job="apexes-engine"})
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: "No Apexes engine scrape target is observed"
+
+      - alert: ApexesEngineHealthTelemetryMissing
+        expr: |
+          (up{job="apexes-engine"} == 1)
+          unless on(job,instance)
+          (apexes_market_data_idle_seconds{job="apexes-engine"}
+            and (time() - timestamp(apexes_market_data_idle_seconds{job="apexes-engine"}) <= 45))
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: "Apexes engine scrape succeeds but feed health telemetry is missing or stale"
+
   - name: apexes-gateway
     rules:
       - alert: ApexesGatewayDown
@@ -123,3 +141,18 @@ groups:
         labels: { severity: warn }
         annotations:
           summary: "Apexes gateway closed a lagged market client"
+
+      # Gateway is opt-in: no absent(up) alert for this job.
+      - alert: ApexesGatewayHealthTelemetryMissing
+        expr: |
+          (up{job="apexes-gateway"} == 1)
+          unless on(job,instance)
+          ((apexes_gateway_idle_seconds{job="apexes-gateway"}
+            and (time() - timestamp(apexes_gateway_idle_seconds{job="apexes-gateway"}) <= 45))
+            and on(job,instance)
+            (apexes_gateway_stream_active{job="apexes-gateway"}
+              and (time() - timestamp(apexes_gateway_stream_active{job="apexes-gateway"}) <= 45)))
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: "Apexes gateway scrape succeeds but feed health telemetry is missing or stale"

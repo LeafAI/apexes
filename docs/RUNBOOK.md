@@ -264,6 +264,26 @@ Alert rules evaluate locally; this overlay does **not** deliver notifications
 to an external pager. External alert routing and production degraded-service drills remain open. Run `bash scripts/check_monitoring.sh` for configuration,
 dashboard transformation and synthetic alert tests (no trading services are started).
 
+### Missing monitoring telemetry
+
+The required engine job pages after one minute without any observed `up`
+series (`ApexesEngineTargetMissing`). A present target with `up=0` instead
+uses the existing scrape-failure alert. For successful scrapes, the engine
+feed idle gauge and both gateway feed idle/stream-active gauges must be
+present with samples no older than 45 seconds. Missing or stale required
+metrics for one minute page per instance, not across an aggregate.
+Recovery clears the alert at the next evaluation. The optional gateway
+job does not page solely because it is absent; once configured and observed,
+its failed scrape or incomplete feed metrics are actionable.
+
+Prometheus lookback and stale-marker behavior affect when a removed target
+becomes absent. These rules do not establish exchange connectivity, detect
+all missing metrics, or monitor Prometheus itself. Inspect scrape discovery,
+credentials, exporter logs and metric freshness before interpreting a healthy
+scrape as healthy service. Synthetic `promtool` tests cover absence, failed
+scrapes, stale telemetry, recovery and independent instances; external alert
+delivery and production degraded-service drills remain unqualified.
+
 ### Optional gateway metrics
 
 The gateway's `/metrics` route is absent by default. Configure
