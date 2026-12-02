@@ -111,19 +111,59 @@ fn extend_capacity(
     if bytes > MAX_BYTES {
         return Err("aggregate raw trade bytes exceed limit".into());
     }
-    let rows: Vec<serde::de::IgnoredAny> =
-        serde_json::from_slice(wire).map_err(|_| "invalid captured trade array")?;
-    let count = rows
-        .len()
+    let remaining = (MAX_ROWS - 2)
+        .checked_sub(interior)
+        .ok_or("aggregate interior raw trades exceed limit")?;
+    let count = count_bounded_rows(wire, remaining + 2)?
         .checked_sub(2)
         .ok_or("missing captured brackets")?;
     let interior = interior
         .checked_add(count)
         .ok_or("raw trade set row overflow")?;
-    if interior > MAX_ROWS - 2 {
-        return Err("aggregate interior raw trades exceed limit".into());
-    }
     Ok((bytes, interior))
+}
+
+// Count array entries without materializing an intermediate collection or
+// scanning a potentially huge suffix once the remaining capacity is exceeded.
+fn count_bounded_rows(wire: &[u8], limit: usize) -> Result<usize, String> {
+    use serde::de::{Deserializer, Error, IgnoredAny, SeqAccess, Visitor};
+    struct Count<'a> {
+        limit: usize,
+        exceeded: &'a mut bool,
+    }
+    impl<'de> Visitor<'de> for Count<'_> {
+        type Value = usize;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a bounded captured trade array")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+            let mut count = 0;
+            while seq.next_element::<IgnoredAny>()?.is_some() {
+                if count == self.limit {
+                    *self.exceeded = true;
+                    return Err(A::Error::custom("captured trade row budget exceeded"));
+                }
+                count += 1;
+            }
+            Ok(count)
+        }
+    }
+    let mut exceeded = false;
+    let mut decoder = serde_json::Deserializer::from_slice(wire);
+    let count = decoder
+        .deserialize_seq(Count {
+            limit,
+            exceeded: &mut exceeded,
+        })
+        .map_err(|_| {
+            if exceeded {
+                "aggregate interior raw trades exceed limit"
+            } else {
+                "invalid captured trade array"
+            }
+        })?;
+    decoder.end().map_err(|_| "invalid captured trade array")?;
+    Ok(count)
 }
 
 /// Start independent connections concurrently with a common future interval
@@ -181,6 +221,21 @@ mod tests {
         let mut broken = make(0);
         broken.wire = b"[]".to_vec();
         assert!(validate_returned_capacity(&[broken]).is_err());
+    }
+
+    #[test]
+    fn bounded_row_counter_refuses_overflow_without_parsing_suffix() {
+        assert_eq!(count_bounded_rows(b"[null,null]", 2).unwrap(), 2);
+        assert_eq!(
+            count_bounded_rows(b"[null,null,null, invalid suffix", 2).unwrap_err(),
+            "aggregate interior raw trades exceed limit"
+        );
+        assert_eq!(
+            count_bounded_rows(b"[null,null] trailing", 2).unwrap_err(),
+            "invalid captured trade array"
+        );
+        assert!(count_bounded_rows(b"{}", 2).is_err());
+        assert!(count_bounded_rows(b"[null,", 2).is_err());
     }
 
     #[tokio::test]
