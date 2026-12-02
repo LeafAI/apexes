@@ -272,6 +272,30 @@ fn valid_hash(hash: &str) -> bool {
 }
 
 impl DatasetManifest {
+    /// Validate sealed manifest structure without claiming event coverage.
+    pub fn verify_manifest_shape(&self) -> Result<(), String> {
+        if !matches!(self.schema_version, SCHEMA | OBSERVATION_SCHEMA)
+            || !valid_hash(&self.replay_sha256)
+        {
+            return Err("unsupported manifest schema or invalid replay digest".into());
+        }
+        if self.partitions.len() > MAX_PARTITIONS || self.definition.streams.len() > MAX_PARTITIONS
+        {
+            return Err("dataset exceeds partition limit".into());
+        }
+        let keys = declared_keys(&self.definition)?;
+        if self.partitions.len() != keys.len() {
+            return Err("missing or excess stream/day partition".into());
+        }
+        let mut expected: HashSet<_> = keys.into_iter().collect();
+        for p in &self.partitions {
+            if !valid_hash(&p.sha256) || !expected.remove(&(p.stream.clone(), p.day)) {
+                return Err("invalid digest or unexpected or duplicate partition".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Require the declared market universe and date range to match the
     /// actual backtest configuration. Asset class cannot be inferred from
     /// MarketEvent; ambiguous same-venue/symbol instruments are refused.
