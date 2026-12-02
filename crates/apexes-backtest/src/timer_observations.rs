@@ -80,14 +80,16 @@ impl TimerReceipt {
         if capacity == 0 || capacity > MAX_TIMERS || turns.is_empty() || turns.len() > MAX_TURNS {
             return Err(E::Capacity);
         }
-        let allowed: HashSet<_> = scope.iter().map(|(v, s)| (*v, s.as_str())).collect();
-        if allowed.len() != scope.len()
-            || scope.is_empty()
+        if scope.is_empty()
             || scope.len() > 128
             || scope
                 .iter()
                 .any(|(_, s)| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
         {
+            return Err(E::Scope);
+        }
+        let allowed: HashSet<_> = scope.iter().map(|(v, s)| (*v, s.as_str())).collect();
+        if allowed.len() != scope.len() {
             return Err(E::Scope);
         }
         let mut sorted = scope.to_vec();
