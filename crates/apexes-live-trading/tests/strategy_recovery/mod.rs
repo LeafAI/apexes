@@ -101,13 +101,21 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        let admin = sqlx::PgPool::connect(POSTGRES_URL).await.unwrap();
+        // A disposable, independently provisioned test database may be
+        // selected without touching the default CI/development service.
+        let database = match std::env::var("APEXES_STRATEGY_RECOVERY_TEST_POSTGRES_URL") {
+            Ok(url) => url,
+            Err(std::env::VarError::NotPresent) => POSTGRES_URL.to_owned(),
+            Err(error) => panic!("invalid strategy recovery test database selection: {error}"),
+        };
+        let admin = sqlx::PgPool::connect(&database).await.unwrap();
         let schema = format!("strategy_restore_test_{}", uuid::Uuid::new_v4().simple());
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
-        let url = format!("{POSTGRES_URL}?options[search_path]={schema}");
+        let separator = if database.contains('?') { '&' } else { '?' };
+        let url = format!("{database}{separator}options[search_path]={schema}");
         Self { admin, schema, url }
     }
 
