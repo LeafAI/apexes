@@ -887,3 +887,79 @@ fn a_gateway_that_loses_the_race_for_its_port_is_retried_on_a_fresh_port() {
     let marker = f.home.join(".apexes/bindfailonce.marker");
     assert!(marker.exists(), "the first attempt really did fail");
 }
+
+#[test]
+fn a_held_session_lock_refuses_mutation_before_process_or_secret_side_effects() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let f = fixture(&testnet_vars());
+    let _cleanup = Cleanup(&f);
+    let id = SessionId::parse("t-held-lock").unwrap();
+    let paths = f.supervisor.paths();
+    std::fs::create_dir_all(paths.sessions_dir()).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(paths.session_lock(&id))
+        .unwrap();
+    lock.try_lock().unwrap();
+
+    assert!(matches!(
+        f.supervisor
+            .launch(request(BinanceNetwork::Testnet, id.as_str(), &["BTCUSDT"]))
+            .unwrap_err(),
+        SupervisorError::SessionBusy { .. }
+    ));
+    assert!(matches!(
+        f.supervisor
+            .request_stop(&id, Duration::from_secs(1), true)
+            .unwrap_err(),
+        SupervisorError::SessionBusy { .. }
+    ));
+    assert!(matches!(
+        f.supervisor.forget(&id).unwrap_err(),
+        SupervisorError::SessionBusy { .. }
+    ));
+    assert!(gateway_files(&f, "pid").is_empty());
+    assert!(!paths.session_config(&id).exists());
+    assert!(!paths.session_token(&id).exists());
+    assert!(!paths.session_pid(&id).exists());
+
+    drop(lock);
+    f.supervisor.forget(&id).unwrap();
+    assert!(paths.session_lock(&id).exists());
+}
+
+#[test]
+fn concurrent_launches_of_one_session_id_have_only_one_winner() {
+    let f = fixture(&testnet_vars());
+    let _cleanup = Cleanup(&f);
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let (first, second) = std::thread::scope(|scope| {
+        let start_a = Arc::clone(&start);
+        let start_b = Arc::clone(&start);
+        let supervisor_a = f.supervisor.clone();
+        let supervisor_b = f.supervisor.clone();
+        let a = scope.spawn(move || {
+            start_a.wait();
+            supervisor_a.launch(request(BinanceNetwork::Testnet, "t-concurrent", &["BTCUSDT"]))
+        });
+        let b = scope.spawn(move || {
+            start_b.wait();
+            supervisor_b.launch(request(BinanceNetwork::Testnet, "t-concurrent", &["BTCUSDT"]))
+        });
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let loser = match (first, second) {
+        (Ok(_), Err(error)) | (Err(error), Ok(_)) => error,
+        other => panic!("expected exactly one successful launch: {other:?}"),
+    };
+    assert!(matches!(
+        loser,
+        SupervisorError::SessionBusy { .. } | SupervisorError::SessionAlreadyRunning { .. }
+    ));
+    assert_eq!(alive_sessions(&f), 1);
+    assert_eq!(gateway_files(&f, "pid").len(), 1);
+}
