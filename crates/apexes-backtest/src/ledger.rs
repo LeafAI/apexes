@@ -2213,6 +2213,43 @@ mod tests {
     }
 
     #[test]
+    fn margin_input_coverage_distinguishes_fallback_mark_from_present_mark() {
+        let mut ledger = ledger_with_10k_usdt();
+        ledger
+            .apply_fill(&leveraged_fill_for_symbol(
+                "BTCUSDT",
+                Side::Buy,
+                dec!(60000),
+                dec!(1),
+                dec!(20),
+            ))
+            .unwrap();
+        let tiers = sample_margin_tiers();
+        let missing = ledger
+            .margin_input_coverage("BTCUSDT", &HashMap::new(), &tiers)
+            .unwrap();
+        assert_eq!(missing.scoped_positions, 1);
+        assert!(missing.maintenance_complete());
+        assert!(!missing.marks_complete());
+        let marks = HashMap::from([("BTC".to_owned(), dec!(60000))]);
+        let present = ledger
+            .margin_input_coverage("BTCUSDT", &marks, &tiers)
+            .unwrap();
+        assert!(present.maintenance_complete());
+        assert!(present.marks_complete());
+        let no_tier = ledger
+            .margin_input_coverage("BTCUSDT", &marks, &HashMap::new())
+            .unwrap();
+        assert!(!no_tier.maintenance_complete());
+        assert!(no_tier.marks_complete());
+        assert!(
+            ledger
+                .margin_input_coverage("unknown", &marks, &tiers)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn margin_status_returns_none_ratio_for_spot_positions() {
         let mut ledger = ledger_with_10k_usdt();
         ledger
