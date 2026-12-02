@@ -428,6 +428,118 @@ mod tests {
     use rust_decimal_macros::dec;
 
     #[test]
+    fn source_preflight_refuses_invalid_structure_and_aggregate_event_counts() {
+        use apexes_backtest::historical_dataset::{DatasetDefinition, DatasetStream, StreamKind};
+        let timestamp = chrono::DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let make_manifest = |id: &str| DatasetManifest {
+            schema_version: 1,
+            definition: DatasetDefinition {
+                dataset_id: "test".into(),
+                version: "1".into(),
+                source_id: id.into(),
+                start_day: timestamp.date_naive(),
+                end_day_exclusive: timestamp.date_naive().succ_opt().unwrap(),
+                streams: vec![DatasetStream {
+                    venue: Venue::Binance,
+                    symbol: "BTCUSDT".into(),
+                    kind: StreamKind::Depth,
+                }],
+            },
+            partitions: vec![],
+            replay_sha256: "a".repeat(64),
+            identity_policy: None,
+        };
+        let manifest = make_manifest("one");
+        let other = make_manifest("two");
+        let journal = CollectorEvidence {
+            journal: "{}".into(),
+        };
+        let event = MarketEvent::Depth(DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids: vec![],
+            asks: vec![],
+            sequence: Some(100),
+            source_range: None,
+            is_snapshot: true,
+            timestamp,
+        });
+        let events = vec![event; MAX_EVENTS];
+        let a = DepthSourceSelection {
+            journal: &journal,
+            journal_sha256: "",
+            manifest: &manifest,
+            manifest_sha256: "",
+            source_id: "one",
+            events: &events,
+        };
+        let b = DepthSourceSelection {
+            manifest: &other,
+            source_id: "two",
+            events: &events[..1],
+            ..a
+        };
+        assert!(preflight_sources(&[a]).is_ok());
+        assert!(preflight_sources(&[a, b]).is_err());
+        assert!(
+            preflight_sources(&[
+                DepthSourceSelection {
+                    events: &events[..1],
+                    ..a
+                },
+                b
+            ])
+            .is_ok()
+        );
+        assert!(preflight_sources(&[]).is_err());
+        assert!(preflight_sources(&[a; MAX_SOURCES + 1]).is_err());
+        assert!(preflight_sources(&[DepthSourceSelection { events: &[], ..a }]).is_err());
+        assert!(
+            preflight_sources(
+                &[DepthSourceSelection {
+                    events: &events[..1],
+                    ..a
+                }; 2]
+            )
+            .is_err()
+        );
+        assert!(
+            preflight_sources(&[DepthSourceSelection {
+                source_id: "wrong",
+                ..a
+            }])
+            .is_err()
+        );
+        let mut malformed = manifest.clone();
+        malformed.definition.streams.clear();
+        assert!(
+            preflight_sources(&[DepthSourceSelection {
+                manifest: &malformed,
+                ..a
+            }])
+            .is_err()
+        );
+        let mut large = events[0].clone();
+        let MarketEvent::Depth(depth) = &mut large else {
+            unreachable!()
+        };
+        depth.bids = vec![
+            PriceLevel {
+                price: dec!(1),
+                quantity: dec!(1)
+            };
+            4097
+        ];
+        assert!(
+            preflight_sources(&[DepthSourceSelection {
+                events: &[large],
+                ..a
+            }])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn exact_depth_window_preserves_ties_native_identity_and_invalidations() {
         let epoch = chrono::DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
         let cursor = |ordinal, seconds| StateCursor {
