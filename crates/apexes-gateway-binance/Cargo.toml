@@ -5,6 +5,8 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+apexes-security = { path = "../apexes-security" }
+base64 = "0.22"
 apexes-telemetry = { path = "../apexes-telemetry" }
 apexes-core = { path = "../apexes-core" }
 apexes-oms = { path = "../apexes-oms" }
@@ -26,6 +28,7 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+ring = "0.17"
 wiremock = "0.6"
 rust_decimal_macros = "1.40"
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }

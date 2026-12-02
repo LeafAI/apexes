@@ -1,0 +1,90 @@
+# 11.1 — External Ed25519 custody boundary
+
+The opt-in custody library in apexes-security separates signing from key
+storage. It never loads a private key. The Binance adapter implements
+the existing WebSocket subscription signer trait. It does not replace the
+REST HMAC signer, engine credential resolution or any live order authority.
+The Solana purpose is an exact-message signing primitive for a future
+wallet integration, not a wallet, transaction parser or approval engine.
+
+## Immutable identity and rotation
+
+Select the exact 32-byte Ed25519 public key, immutable provider key-version
+identifier (1–64 ASCII letters/digits/dash/underscore/dot) and purpose
+independently of the signer endpoint. A VerifiedSigner rejects empty,
+oversized (over 4,096 bytes) or wrong-purpose messages before requesting
+a signature and verifies every returned 64-byte signature against the
+pinned public key and exact message using ring. A returned signature
+for a different key or different bytes is never accepted. No hash
+substitution or Ed25519ph is used.
+
+Rotate by comparing the independently approved previous KeyBinding,
+then selecting a new version and different public key for the same
+purpose. This only constructs a new binding: it does not revoke an old
+provider key or update a live signer. Quiesce the old consumer, verify
+the new public identity and provider policy, reconcile venue or wallet
+authority, explicitly activate the new binding and revoke old access.
+For a Solana account, changing the public key changes the address:
+asset and authority migration is a separate reviewed operation.
+
+## Local broker integration
+
+On Unix, LocalBroker accepts an explicit absolute Unix-domain socket
+path. Use a private, operator-controlled directory, restrictive socket
+permissions and a broker that authenticates peers, enforces the allowed
+key version and purpose, validates transaction intent and rate limits
+requests. Do not expose the socket to an untrusted process. The protocol
+is intentionally small:
+
+| Field | Encoding |
+|---|---|
+| Magic | 4 bytes ASCII AXS1 |
+| Purpose | u8: 1 Binance subscription, 2 Solana message |
+| Key version length | u8 |
+| Message length | u32 big endian |
+| Key version | ASCII bytes |
+| Message | Exact raw bytes |
+| Success response | 0 status byte followed by 64 Ed25519 signature bytes |
+| Refusal | Nonzero status byte or closed connection |
+
+One connection per request; no fallback to local private keys, retries
+or provider-controlled diagnostic text. Connect/read/write use a shared
+two-second monotonic I/O deadline. Signature verification, local audit
+sync and application scheduling are outside that I/O deadline. The
+synchronous adapter must not be used on a latency-critical async
+executor without appropriate isolation and qualification.
+
+An actual HSM/KMS-backed broker must be implemented and independently
+verified before production use. The provider trait itself does not
+attest to hardware custody. The local transport protects neither
+message confidentiality against an authorized socket peer nor a broker
+from unauthorized callers: the deployment must establish those
+boundaries. Purpose tags are routing metadata, not cryptographic domain
+separation; use distinct keys and enforce message semantics at the broker.
+
+## Audit
+
+An optional existing AuditLog records fixed purpose code and outcome
+only. It records the request before provider invocation and the result
+before returning a signature. Audit failure refuses delivery, but
+cannot undo a provider-side signature. No key version, API key, socket
+path, message bytes, signatures or provider diagnostic strings enter the
+custody audit. Secure file permissions, retention, authenticated actor
+identity, correlation and external audit integrity remain operational
+responsibilities.
+
+## Verification
+
+```sh
+cargo test --locked -p apexes-security custody
+cargo test --locked -p apexes-gateway-binance custody_tests
+```
+
+Synthetic Ed25519 keys and a mock Unix broker exercise exact message
+verification, wrong purpose and public key refusal, rotation, audit
+allowlist, framed transport and Binance subscription serialization.
+No production keys, wallet funds, exchange credentials or hardware
+are required. Real KMS/HSM provisioning, hardware attestation, broker
+authorization, durable rotation orchestration, wallet transaction
+validation, REST signing and live end-to-end qualification remain open.
+Feature 11.1 remains unchanged in the authoritative feature table.
