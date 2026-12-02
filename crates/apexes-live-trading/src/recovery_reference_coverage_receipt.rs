@@ -57,14 +57,10 @@ impl Coverage {
             && cursor.observed_at <= self.reference.through.observed_at)
             .then_some(offset)
     }
-    fn anchor(&mut self, index: usize, cursor: StateCursor) -> bool {
-        match self.anchors.entry(index) {
-            std::collections::btree_map::Entry::Occupied(e) => *e.get() == cursor,
-            std::collections::btree_map::Entry::Vacant(e) => {
-                e.insert(cursor);
-                true
-            }
-        }
+    fn anchor_matches(&self, index: usize, cursor: StateCursor) -> bool {
+        self.anchors
+            .get(&index)
+            .is_none_or(|existing| *existing == cursor)
     }
     fn add(&mut self, receipt: &ObservationReceipt) -> Option<()> {
         receipt.validate().ok()?;
@@ -72,11 +68,13 @@ impl Coverage {
         let end = self.index(receipt.through)?;
         if receipt.clock != self.reference.clock
             || end.checked_sub(start) != Some(receipt.count)
-            || !self.anchor(start, receipt.predecessor)
-            || !self.anchor(end, receipt.through)
+            || !self.anchor_matches(start, receipt.predecessor)
+            || !self.anchor_matches(end, receipt.through)
         {
             return None;
         }
+        self.anchors.insert(start, receipt.predecessor);
+        self.anchors.insert(end, receipt.through);
         self.covered[start..end].fill(true);
         Some(())
     }
