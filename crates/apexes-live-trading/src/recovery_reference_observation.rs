@@ -414,6 +414,29 @@ mod scope_preflight_tests {
     use super::*;
 
     #[test]
+    fn malformed_reference_selection_is_refused_before_file_access() {
+        let absent = std::env::temp_dir()
+            .join(format!("apexes-reference-{}", uuid::Uuid::new_v4()))
+            .join("absent.json");
+        for malformed in [
+            String::new(),
+            "a".repeat(63),
+            "A".repeat(64),
+            "g".repeat(64),
+            "a".repeat(65),
+        ] {
+            assert!(matches!(
+                ReferenceObservationReceipt::read(&absent, &malformed),
+                Err(StrategyRecoveryError::InvalidReceipt)
+            ));
+        }
+        assert!(matches!(
+            ReferenceObservationReceipt::read(&absent, &"a".repeat(64)),
+            Err(StrategyRecoveryError::ReceiptIo)
+        ));
+    }
+
+    #[test]
     fn scope_comparison_is_order_independent_and_bounded() {
         use apexes_core::{AssetClass, MarketType};
         use rust_decimal::Decimal;
