@@ -2224,3 +2224,100 @@ fn event_margin_observation_matches_actual_leveraged_ledger() {
         assert_eq!(observed.load(Ordering::SeqCst), 1);
     }
 }
+
+#[tokio::test]
+async fn cross_margin_context_shares_account_ratio_across_two_simulated_positions() {
+    use apexes_strategy::{MarginTier, MarginTierTable};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const OTHER: &str = "ETHUSDT";
+    struct Probe(Arc<AtomicUsize>);
+    impl Strategy for Probe {
+        fn on_market_event(
+            &mut self,
+            event: &MarketEvent,
+            ctx: &StrategyContext,
+        ) -> Vec<OrderIntent> {
+            let MarketEvent::Trade(t) = event else {
+                return Vec::new();
+            };
+            if t.trade_id.as_deref() == Some("open") {
+                assert!(ctx.event_margin(event).is_none());
+                let mut i = intent(AssetClass::Perpetual, Side::Buy, dec!(1), None);
+                i.symbol = t.symbol.clone();
+                i.leverage = Some(dec!(10));
+                i.margin_mode = Some(MarginMode::Cross);
+                return vec![i];
+            }
+            if t.trade_id.as_deref() == Some("probe") {
+                let m = ctx.event_margin(event).unwrap();
+                assert_eq!(m.mode, MarginMode::Cross);
+                assert_eq!(m.allocated_margin, dec!(10));
+                assert_eq!(m.liquidation_price, None);
+                let btc = &ctx.margin_status[SYMBOL];
+                let eth = &ctx.margin_status[OTHER];
+                assert_eq!(btc.margin_ratio, eth.margin_ratio);
+                assert_eq!(m.margin_ratio, btc.margin_ratio);
+                assert!(m.margin_ratio.is_some_and(|r| r > dec!(1000)));
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            Vec::new()
+        }
+    }
+    let mut config = configuration(AssetClass::Perpetual, None);
+    config.instruments.push(
+        Instrument::new(
+            OTHER,
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Perpetual,
+            Some("ETH".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            dec!(1),
+        )
+        .unwrap(),
+    );
+    for symbol in [SYMBOL, OTHER] {
+        config.margin_tiers.insert(
+            symbol.into(),
+            MarginTierTable {
+                tiers: vec![MarginTier {
+                    notional_floor: Decimal::ZERO,
+                    max_leverage: dec!(20),
+                    maintenance_margin_rate: dec!(0.005),
+                    maintenance_amount: Decimal::ZERO,
+                }],
+            },
+        );
+    }
+    let other = |mut e: MarketEvent| {
+        match &mut e {
+            MarketEvent::Depth(d) => d.symbol = OTHER.into(),
+            MarketEvent::Trade(t) => t.symbol = OTHER.into(),
+            MarketEvent::MarkPrice(m) => m.symbol = OTHER.into(),
+            _ => unreachable!(),
+        }
+        e
+    };
+    let count = Arc::new(AtomicUsize::new(0));
+    let report = run_backtest(
+        config,
+        &Registry::new(),
+        InMemoryMarketDataSource::new(vec![
+            depth(0, 1, dec!(100)),
+            other(depth(1, 1, dec!(100))),
+            trade(2, dec!(100), "open"),
+            other(trade(3, dec!(100), "open")),
+            mark(4),
+            other(mark(5)),
+            trade(6, dec!(100), "probe"),
+            other(trade(7, dec!(100), "probe")),
+        ]),
+        Probe(count.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.trades.len(), 2);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
