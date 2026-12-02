@@ -245,6 +245,32 @@ mod tests {
             .is_err()
         );
         assert_eq!(callbacks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let mut manifest_only = config.clone();
+        manifest_only.historical_evidence.as_mut().unwrap().rules = None;
+        let manifest_registry = apexes_core::registry::Registry::new();
+        prepare(&manifest_only)
+            .unwrap()
+            .unwrap()
+            .register(&manifest_registry)
+            .unwrap();
+        manifest_registry
+            .register::<_, ()>((), execution.clone())
+            .unwrap();
+        let manifest_callbacks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let report = apexes_backtest::run_backtest(
+            backtest(),
+            &manifest_registry,
+            apexes_backtest::InMemoryMarketDataSource::new(vec![event.clone()]),
+            Probe(manifest_callbacks.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            manifest_callbacks.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(report.historical_dataset.unwrap().manifest, manifest);
+        assert!(report.historical_rule_selection.is_none());
         // A new commitment for a structurally valid rule file does not
         // establish coverage of the selected observation timeline.
         let mut later_rules = evidence.clone();
