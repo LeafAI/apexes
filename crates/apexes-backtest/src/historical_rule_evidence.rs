@@ -475,4 +475,65 @@ mod tests {
                 .is_err()
         );
     }
+    #[test]
+    fn durable_rule_evidence_requires_canonical_bytes_and_independent_selection() {
+        let (instrument, evidence) = fixture();
+        let scope = [instrument];
+        let execution = &evidence.execution;
+        let expected = evidence.selected_sha256(&scope, execution).unwrap();
+        let bytes = evidence.encode_durable(&scope, execution).unwrap();
+        let decoded =
+            HistoricalRuleSelection::decode_selected(&bytes, &expected, &scope, execution).unwrap();
+        assert_eq!(decoded.evidence, evidence);
+        assert_eq!(decoded.expected_sha256, expected);
+        assert!(
+            decoded
+                .verify(&scope, execution, &[event(evidence.effective_from)])
+                .is_ok()
+        );
+        let mut alternate = evidence.clone();
+        alternate.source_id = "alternate-source".into();
+        let alternate_bytes = alternate.encode_durable(&scope, execution).unwrap();
+        assert!(
+            HistoricalRuleSelection::decode_selected(
+                &alternate_bytes,
+                &expected,
+                &scope,
+                execution
+            )
+            .is_err()
+        );
+        let mut noncanonical = bytes.clone();
+        noncanonical.push(b' ');
+        assert!(
+            HistoricalRuleSelection::decode_selected(&noncanonical, &expected, &scope, execution)
+                .is_err()
+        );
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["version"] = serde_json::json!(2);
+        assert!(
+            HistoricalRuleSelection::decode_selected(
+                &serde_json::to_vec(&value).unwrap(),
+                &expected,
+                &scope,
+                execution
+            )
+            .is_err()
+        );
+        for invalid in [
+            Vec::new(),
+            vec![b' '; HistoricalRuleEvidence::MAX_DURABLE_BYTES + 1],
+        ] {
+            assert!(
+                HistoricalRuleSelection::decode_selected(&invalid, &expected, &scope, execution)
+                    .is_err()
+            );
+        }
+        assert!(
+            HistoricalRuleSelection::decode_selected(&bytes, "invalid", &scope, execution).is_err()
+        );
+        assert!(
+            HistoricalRuleSelection::decode_selected(&bytes, &expected, &[], execution).is_err()
+        );
+    }
 }
