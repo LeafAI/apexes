@@ -68,6 +68,17 @@ impl From<ApexesError> for TimerReplayError {
     }
 }
 
+fn encode_turn(turn: &TimerTurn, previous_bytes: usize) -> Result<Vec<u8>, TimerReplayError> {
+    crate::bounded_evidence_json::encode(
+        turn,
+        MAX_TURN_BYTES.min(MAX_BYTES.saturating_sub(previous_bytes)),
+    )
+    .map_err(|error| match error {
+        crate::bounded_evidence_json::EncodeError::Capacity => TimerReplayError::Capacity,
+        crate::bounded_evidence_json::EncodeError::Encoding => TimerReplayError::Encoding,
+    })
+}
+
 impl TimerReceipt {
     /// Scope, start time and capacity are committed along with exact turn order.
     pub fn build(
@@ -139,11 +150,8 @@ impl TimerReceipt {
                     return Err(E::Order);
                 }
             }
-            let bytes = serde_json::to_vec(turn).map_err(|_| E::Encoding)?;
+            let bytes = encode_turn(turn, total)?;
             total = total.checked_add(bytes.len()).ok_or(E::Capacity)?;
-            if bytes.len() > MAX_TURN_BYTES || total > MAX_BYTES {
-                return Err(E::Capacity);
-            }
             hash.update((bytes.len() as u64).to_be_bytes());
             hash.update(bytes);
             previous = turn.observed_at;
