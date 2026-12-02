@@ -66,8 +66,11 @@ pub fn open_private_log(path: &Path) -> Result<std::fs::File, SupervisorError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io_error("create directory", parent, e))?;
     }
-    open_leaf(path, OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND)
-        .map_err(|e| io_error("open log", path, e))
+    let file = open_leaf(path, OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND)
+        .map_err(|e| io_error("open log", path, e))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| io_error("restrict permissions of", path, e))?;
+    Ok(file)
 }
 
 pub fn read_trimmed(path: &Path) -> Option<String> {
