@@ -719,6 +719,55 @@ mod tests {
     }
 
     #[test]
+    fn supplemental_receipt_metadata_requires_exact_version_count_and_hashes() {
+        let empty = SupplementalTimerReceipt {
+            version: 2,
+            pending_sha256: "a".repeat(64),
+            callbacks: 0,
+            sha256: "b".repeat(64),
+        };
+        assert!(empty.validate_metadata().is_ok());
+        let full = SupplementalTimerReceipt {
+            version: 1,
+            callbacks: MAX_CALLBACKS,
+            ..empty.clone()
+        };
+        assert!(full.validate_metadata().is_ok());
+        for invalid in [
+            SupplementalTimerReceipt {
+                version: 1,
+                ..empty.clone()
+            },
+            SupplementalTimerReceipt {
+                version: 2,
+                ..full.clone()
+            },
+            SupplementalTimerReceipt {
+                version: 3,
+                ..empty.clone()
+            },
+            SupplementalTimerReceipt {
+                callbacks: MAX_CALLBACKS + 1,
+                ..full.clone()
+            },
+            SupplementalTimerReceipt {
+                pending_sha256: "A".repeat(64),
+                ..empty.clone()
+            },
+            SupplementalTimerReceipt {
+                sha256: "b".repeat(63),
+                ..empty.clone()
+            },
+            SupplementalTimerReceipt {
+                sha256: "g".repeat(64),
+                ..empty.clone()
+            },
+        ] {
+            assert!(invalid.validate_metadata().is_err());
+        }
+    }
+
+    #[test]
     fn inter_turn_replay_keeps_callback_payload_and_order_without_advancing_timer_clock() {
         let (evidence, rows) = sample();
         let receipt = SupplementalTimerReceipt::build(&evidence, &scope(), &rows).unwrap();
