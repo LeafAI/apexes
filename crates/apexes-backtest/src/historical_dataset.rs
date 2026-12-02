@@ -322,6 +322,29 @@ impl DatasetManifest {
         Ok(format!("{:x}", hash.finalize()))
     }
 
+    /// Select exact canonical manifest bytes before any event replay.
+    /// Event integrity and actual configured scope still require verification.
+    pub fn decode_selected_manifest(bytes: &[u8], expected_sha256: &str) -> Result<Self, String> {
+        if !valid_hash(expected_sha256) {
+            return Err("invalid selected manifest digest".into());
+        }
+        if bytes.is_empty() || bytes.len() > Self::MAX_SELECTED_MANIFEST_BYTES {
+            return Err("selected manifest empty or exceeds capacity".into());
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"apexes-selected-dataset-manifest-v1\0");
+        hash.update(bytes);
+        if format!("{:x}", hash.finalize()) != expected_sha256 {
+            return Err("selected manifest digest mismatch".into());
+        }
+        let manifest: Self =
+            serde_json::from_slice(bytes).map_err(|_| "invalid selected manifest JSON")?;
+        if manifest.encode_selected_manifest()? != bytes {
+            return Err("noncanonical selected manifest bytes".into());
+        }
+        Ok(manifest)
+    }
+
     /// Require the declared market universe and date range to match the
     /// actual backtest configuration. Asset class cannot be inferred from
     /// MarketEvent; ambiguous same-venue/symbol instruments are refused.
