@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent 11.4 increment (issue #277): [internal report export](internal-report-export.md) binds a retained post-trade report to reviewed policy references, validates native totals and produces a private deterministic export with exact verification. Jurisdiction-specific requirements, authoritative reporting data and regulatory submission remain open.
+
 Independent 11.3 increment (issue #276): [loopback mTLS edge](network-mtls.md) adds opt-in certificate-authenticated exact WebSocket routes, revocation and bearer preservation with real local TLS qualification. Remote network, production certificates and DDoS qualification remain open.
 
 Independent 11.1 increment (issue #275): [external Ed25519 custody](key-custody.md) adds pinned key-version/purpose bindings, exact-message verification, a bounded Unix broker, optional durable audit and a Binance subscription adapter. Actual hardware custody, broker authorization, wallet and REST execution integration remain open.
