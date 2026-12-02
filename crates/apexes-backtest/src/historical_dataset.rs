@@ -283,6 +283,21 @@ impl DatasetManifest {
         {
             return Err("dataset exceeds partition limit".into());
         }
+        // Bound caller-owned strings before cloning stream/day keys. The
+        // selected interchange format is intentionally narrower than legacy
+        // in-memory manifest verification.
+        if [
+            &self.definition.dataset_id,
+            &self.definition.version,
+            &self.definition.source_id,
+        ]
+        .iter()
+        .any(|s| s.len() > 256)
+            || self.definition.streams.iter().any(|s| s.symbol.len() > 128)
+            || self.partitions.iter().any(|p| p.stream.symbol.len() > 128)
+        {
+            return Err("selected manifest identifier exceeds capacity".into());
+        }
         let keys = declared_keys(&self.definition)?;
         if self.partitions.len() != keys.len() {
             return Err("missing or excess stream/day partition".into());
