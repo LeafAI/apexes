@@ -121,7 +121,8 @@ async def exercise(t, processes, urls):
         replay = await majority_js.pull_subscribe_bind(consumer=REPLAY_DURABLE, stream=STREAM)
         observed = []
         for _ in range(3):
-            msg = await retry_unavailable(lambda: next_message(replay), on_retry=count_retry)
+            msg = await retry_unavailable(lambda: next_message(replay), on_retry=count_retry,
+                                          pull_status=True)
             observed.append((msg.metadata.sequence.stream, msg.data.decode()))
             await msg.ack_sync(timeout=5)
         assert observed == [(1, "market-1"), (2, "market-2"), (3, "market-3")]

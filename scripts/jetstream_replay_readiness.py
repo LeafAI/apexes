@@ -2,13 +2,13 @@
 import asyncio
 import time
 
-from nats.js.errors import APIError
+from nats.js.errors import APIError, ServiceUnavailableError
 
 REPLAY_DURABLE = "partition-replay"
 
 
-async def retry_unavailable(operation, *, seconds=15, attempts=8, on_retry=None):
-    """Retry only explicit 503/10008; never retry an ambiguous timeout.
+async def retry_unavailable(operation, *, seconds=15, attempts=8, on_retry=None, pull_status=False):
+    """Retry explicit 503/10008 or, for pull only, the explicit 503 status.
 
     Each caller retains its own API request timeout. The shared deadline
     also bounds in-flight requests. No retry of publish or ack operations.
@@ -21,8 +21,12 @@ async def retry_unavailable(operation, *, seconds=15, attempts=8, on_retry=None)
         try:
             return await asyncio.wait_for(operation(), timeout=remaining)
         except APIError as error:
-            if (error.code != 503 or error.err_code != 10008
-                    or index + 1 == attempts):
+            rejected = error.code == 503 and error.err_code == 10008
+            # nats-py 2.17.0 converts a pull status 503 into this typed
+            # exception without copying code/description from the header.
+            pull_rejected = (pull_status and type(error) is ServiceUnavailableError
+                             and error.code is None and error.err_code is None)
+            if not (rejected or pull_rejected) or index + 1 == attempts:
                 raise
             delay = min(0.25 * (2 ** index), 2)
             if time.monotonic() + delay >= deadline:
