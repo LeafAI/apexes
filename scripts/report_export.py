@@ -49,19 +49,22 @@ def read_bytes(path, limit=MAX_BYTES, *, dir_fd=None, private=False):
                      dir_fd=dir_fd)
     except OSError as exc:
         raise ValueError("cannot open regular input file") from exc
-    with os.fdopen(fd, "rb") as stream:
-        before = os.fstat(stream.fileno())
+    try:
+        before = os.fstat(fd)
         require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1,
                 "expected singly linked regular input file")
         if private:
             require(before.st_uid == os.geteuid() and stat.S_IMODE(before.st_mode) == 0o600,
                     "bundle file must be private and owned by caller")
         require(0 < before.st_size <= limit, "input size outside bounds")
-        data = stream.read(limit + 1)
-        after = os.fstat(stream.fileno())
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(limit + 1)
+        after = os.fstat(fd)
         require(len(data) == before.st_size and file_identity(before) == file_identity(after),
                 "input changed during read")
         return data
+    finally:
+        os.close(fd)
 
 
 def unique_pairs(pairs):

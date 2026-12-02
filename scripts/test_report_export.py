@@ -1,6 +1,7 @@
 """Synthetic fixtures only: no customer balances or regulatory claims."""
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import subprocess
@@ -139,6 +140,56 @@ class ReportExportTests(unittest.TestCase):
             target.symlink_to(original)
             with self.assertRaises(ValueError):
                 export.verify_bundle(directory, source_hash, policy_hash)
+
+    def test_unsafe_inputs_and_size_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            target.write_bytes(b"abc")
+            self.assertEqual(export.read_bytes(target, 3), b"abc")
+            with self.assertRaises(ValueError):
+                export.read_bytes(target, 2)
+            leaf = root / "leaf"
+            leaf.symlink_to(target)
+            with self.assertRaises(ValueError):
+                export.read_bytes(leaf)
+            leaf.unlink()
+            os.link(target, leaf)
+            with self.assertRaises(ValueError):
+                export.read_bytes(leaf)
+            leaf.unlink()
+            os.mkfifo(leaf)
+            with self.assertRaises(ValueError):
+                export.read_bytes(leaf)
+            with self.assertRaises(ValueError):
+                export.read_bytes(root)
+            self.assertEqual(target.read_bytes(), b"abc")
+
+    def test_bundle_refuses_wide_permissions_and_aliased_files(self):
+        source, policy, source_hash, policy_hash = self.inputs()
+        payloads = export.build(source, policy, source_hash, policy_hash)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            export.export_bundle(bundle, payloads)
+            bundle.chmod(0o755)
+            with self.assertRaises(ValueError):
+                export.verify_bundle(bundle, source_hash, policy_hash)
+            bundle.chmod(0o700)
+            file = bundle / "source.json"
+            file.chmod(0o644)
+            with self.assertRaises(ValueError):
+                export.verify_bundle(bundle, source_hash, policy_hash)
+            file.chmod(0o600)
+            alias = root / "alias"
+            os.link(file, alias)
+            with self.assertRaises(ValueError):
+                export.verify_bundle(bundle, source_hash, policy_hash)
+            alias.unlink()
+            alias.symlink_to(bundle, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                export.verify_bundle(alias, source_hash, policy_hash)
+            self.assertEqual(export.verify_bundle(bundle, source_hash, policy_hash), payloads)
 
     def test_cli_receipt_and_sanitized_failure(self):
         source, policy, source_hash, policy_hash = self.inputs()
