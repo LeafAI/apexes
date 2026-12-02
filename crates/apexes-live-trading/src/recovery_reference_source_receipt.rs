@@ -428,17 +428,28 @@ pub struct ReferenceDepthSourceReceiptSelection<'a> {
     pub sha256: &'a str,
 }
 impl ReferenceDepthSourceReceipt {
+    fn validate_body(body: &Body) -> Result<(), StrategyRecoveryError> {
+        body.coverage.encode()?;
+        if !body.valid() {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Ok(())
+    }
     fn issue(body: Body) -> Result<Self, StrategyRecoveryError> {
+        Self::validate_body(&body)?;
         let sha256 = digest(DOMAIN, &body)?;
         let receipt = Self { body, sha256 };
-        receipt.encode()?;
+        receipt.encode_envelope()?;
         Ok(receipt)
     }
     fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
-        self.body.coverage.encode()?;
-        if !self.body.valid() || self.sha256 != digest(DOMAIN, &self.body)? {
+        Self::validate_body(&self.body)?;
+        if self.sha256 != digest(DOMAIN, &self.body)? {
             return Err(StrategyRecoveryError::InvalidReceipt);
         }
+        self.encode_envelope()
+    }
+    fn encode_envelope(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
         let bytes = serde_json::to_vec(self).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
         if bytes.len() > MAX_BYTES {
             return Err(StrategyRecoveryError::InvalidReceipt);
