@@ -115,6 +115,38 @@ def replay_sample(evidence):
         raise ValueError("invalid retained NTP evidence") from error
 
 
+def replay_qualification(records, server, address, probe):
+    """Verify selected sampled evidence; does not authenticate the probe or server."""
+    if probe not in ("observation", "testnet-trade-capture"):
+        raise ValueError("unknown selected probe")
+    if (not isinstance(records, list) or len(records) != 5
+            or any(not isinstance(record, dict) for record in records)):
+        raise ValueError("invalid qualification record set")
+    if [r.get("phase") for r in records] != ["before", "probe", "after", "span", "qualification"]:
+        raise ValueError("invalid qualification phase ordering")
+    if any(r.get("status") != "passed" for r in records):
+        raise ValueError("qualification contains unsuccessful phase")
+    before, selected, after, span, terminal = records
+    for record in (before, after, terminal):
+        if record.get("server") != server or record.get("address") != address:
+            raise ValueError("selected clock source mismatch")
+    if (selected.get("probe") != probe or terminal.get("probe") != probe
+            or span.get("server") != server
+            or type(terminal.get("version")) is not int or terminal["version"] != 1
+            or terminal.get("authenticated_utc_traceability") is not False
+            or terminal.get("continuous_clock_verified") is not False):
+        raise ValueError("selected scope or assurance mismatch")
+    first, last = replay_sample(before), replay_sample(after)
+    start, end, elapsed = (span.get(k) for k in ("local_start_ns", "local_end_ns", "elapsed_ns"))
+    if any(type(v) is not int for v in (start, end, elapsed)):
+        raise ValueError("invalid retained span")
+    wall_check(start, end, elapsed)
+    if not (start <= first["local_start_ns"] <= first["local_end_ns"]
+            <= last["local_start_ns"] <= last["local_end_ns"] <= end):
+        raise ValueError("samples outside selected span")
+    return {"before": first, "after": last}
+
+
 def sample(address):
     family, kind, proto, _, endpoint = address
     with socket.socket(family, kind, proto) as sock:
