@@ -75,3 +75,24 @@ def route(database, genesis, manifest_path, manifest_sha256):
     require(Journal.inspect_existing(database, genesis) == state, 'policy head changed')
     result['manifest_sha256'] = manifest_sha256
     return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--database', required=True, type=Path)
+    parser.add_argument('--genesis-release', required=True, type=Path)
+    parser.add_argument('--manifest', required=True, type=Path)
+    parser.add_argument('--manifest-sha256', required=True)
+    args = parser.parse_args()
+    try:
+        result = route(args.database, read_document(args.genesis_release),
+                       args.manifest, args.manifest_sha256)
+    except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, RecursionError):
+        print('Shadow cohort assignment refused', file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
