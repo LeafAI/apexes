@@ -2,6 +2,7 @@
 //! recorded callback times and exchange execution evidence.
 use super::*;
 use apexes_live_trading as live;
+use live::recovery_fee_reference::FeeReferenceObservation;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 struct FeeProbe {
@@ -25,7 +26,11 @@ impl FeeProbe {
 
 impl Strategy for FeeProbe {
     fn on_market_event(&mut self, event: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
-        self.inner.on_market_event(event, ctx)
+        if matches!(event, MarketEvent::Trade(t) if t.symbol != "BTCUSDT") {
+            self.inner.state.on_market_event(event, ctx)
+        } else {
+            self.inner.on_market_event(event, ctx)
+        }
     }
     fn on_order_outcome(&mut self, outcome: &OrderOutcome<'_>) {
         self.inner.on_order_outcome(outcome);
@@ -51,6 +56,31 @@ impl Strategy for FeeProbe {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn consumer_clock_quote_fee_qualifies_selected_durable_journal() {
+    exercise_consumer_fee_journal(FeeCase::Quote).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn consumer_clock_base_fee_qualifies_selected_durable_journal() {
+    exercise_consumer_fee_journal(FeeCase::Base).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn consumer_clock_third_asset_fee_qualifies_selected_durable_journal() {
+    exercise_consumer_fee_journal(FeeCase::Third).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FeeCase {
+    Quote,
+    Base,
+    Third,
+}
+
+async fn exercise_consumer_fee_journal(case: FeeCase) {
+    let base_fee = case == FeeCase::Base;
+    let third_fee = case == FeeCase::Third;
     let fixture = Fixture::new().await;
     let predecessor = fixture.seed().await;
     let gateway = Arc::new(MockExecutionGateway::new());
@@ -65,10 +95,19 @@ async fn consumer_clock_quote_fee_qualifies_selected_durable_journal() {
             apexes_backtest::clock::LiveObservationPolicy::ConsumerUtc,
         )
         .unwrap();
-    let (manager, mut config, health) = fixture.manager(&registry).await;
+    let (manager, mut config, health) = if third_fee {
+        fixture
+            .manager_with_instruments(&registry, multi_asset_instruments())
+            .await
+    } else {
+        fixture.manager(&registry).await
+    };
     config.initial_balances.insert("BTC".into(), dec!(0));
     let instruments = config.instruments.clone();
-    let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+    let scope = instruments
+        .iter()
+        .map(|i| (i.venue, i.symbol.clone()))
+        .collect::<Vec<_>>();
     let candidate = FeeProbe::new();
     let times = candidate.inner.state.observed_at.clone();
     let callback_times = times.clone();
@@ -84,6 +123,18 @@ async fn consumer_clock_quote_fee_qualifies_selected_durable_journal() {
     };
     trade.timestamp = at;
     let first = events[1].clone();
+    let mut initial_records = vec![first.clone()];
+    if third_fee {
+        let mut bnb = first.clone();
+        let MarketEvent::Trade(t) = &mut bnb else {
+            unreachable!()
+        };
+        t.symbol = "BNBUSDT".into();
+        t.price = dec!(300);
+        t.timestamp -= chrono::TimeDelta::milliseconds(100);
+        events.insert(1, bnb.clone());
+        initial_records.insert(0, bnb);
+    }
     for event in events {
         market_tx.unbounded_send(event).unwrap();
     }
@@ -94,8 +145,19 @@ async fn consumer_clock_quote_fee_qualifies_selected_durable_journal() {
             exchange_trade_id: "consumer-quote-fee".into(),
             price: dec!(100),
             quantity: dec!(1),
-            fee: dec!(0.1),
-            fee_currency: Some("USDT".into()),
+            fee: if base_fee || third_fee {
+                dec!(0.001)
+            } else {
+                dec!(0.1)
+            },
+            fee_currency: Some(
+                match case {
+                    FeeCase::Base => "BTC",
+                    FeeCase::Quote => "USDT",
+                    FeeCase::Third => "BNB",
+                }
+                .into(),
+            ),
             filled_at: Utc::now(),
         };
         gateway.set_fills_for_order(id, vec![trade.clone()]);
@@ -116,8 +178,19 @@ async fn consumer_clock_quote_fee_qualifies_selected_durable_journal() {
         };
         t.timestamp = Utc::now();
         t.price = dec!(110);
+        if third_fee {
+            let mut bnb = last.clone();
+            let MarketEvent::Trade(t) = &mut bnb else {
+                unreachable!()
+            };
+            t.symbol = "BNBUSDT".into();
+            t.price = dec!(400);
+            market_tx.unbounded_send(bnb.clone()).unwrap();
+            initial_records.push(bnb);
+        }
         market_tx.unbounded_send(last.clone()).unwrap();
-        while callback_times.lock().unwrap().len() < 2 {
+        initial_records.push(last);
+        while callback_times.lock().unwrap().len() < initial_records.len() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         stop.send(()).unwrap();
@@ -136,7 +209,7 @@ async fn consumer_clock_quote_fee_qualifies_selected_durable_journal() {
                 trades: vec![trade.clone()],
             },
         };
-        (vec![first, last], trade, evidence, market_tx, updates)
+        (initial_records, trade, evidence, market_tx, updates)
     });
     let run = tokio::time::timeout(
         Duration::from_secs(30),
@@ -162,9 +235,10 @@ async fn consumer_clock_quote_fee_qualifies_selected_durable_journal() {
     assert_eq!((boundary.order_count, boundary.fill_count), (1, 1));
     assert_eq!(report.trades.len(), 1);
     let times = times.lock().unwrap().clone();
-    assert_eq!(times.len(), 2);
+    let expected_prefix = if third_fee { 2 } else { 1 };
+    assert_eq!(times.len(), expected_prefix * 2);
     assert!(
-        times[0] < trade.filled_at && trade.filled_at < times[1],
+        times[expected_prefix - 1] < trade.filled_at && trade.filled_at < times[expected_prefix],
         "callbacks={times:?}, fill={:?}, receipt={:?}",
         trade.filled_at,
         captured.receipt
@@ -193,7 +267,7 @@ async fn consumer_clock_quote_fee_qualifies_selected_durable_journal() {
     assert_eq!(captured.receipt, expected);
     assert_eq!(
         captured.fill_observation_prefixes.as_ref().unwrap()[0].observations,
-        1
+        expected_prefix
     );
     let independent = live::ObservationBoundaryEvidence::new(
         OWNER_SHA256.into(),
@@ -205,7 +279,7 @@ async fn consumer_clock_quote_fee_qualifies_selected_durable_journal() {
     let coherent =
         live::CoherentRecoverySelection::new(predecessor.clone(), boundary.clone()).unwrap();
     let inspected = Utc::now();
-    let wallet = |at, btc, usdt| live::WalletEvidence {
+    let wallet = |at, btc, usdt, bnb| live::WalletEvidence {
         window: live::EvidenceWindow {
             started_at: at,
             finished_at: at,
@@ -214,8 +288,9 @@ async fn consumer_clock_quote_fee_qualifies_selected_durable_journal() {
         venue: Venue::Binance,
         asset_class: AssetClass::Spot,
         account_wide_complete: true,
-        balances: [("BTC", btc), ("USDT", usdt)]
+        balances: [("BTC", btc), ("USDT", usdt), ("BNB", bnb)]
             .into_iter()
+            .filter(|(asset, _)| *asset != "BNB" || third_fee)
             .map(|(asset, free)| {
                 (
                     asset.into(),
@@ -233,9 +308,16 @@ async fn consumer_clock_quote_fee_qualifies_selected_durable_journal() {
             predecessor.receipt().cursor.observed_at,
             dec!(0),
             dec!(100000),
+            dec!(1),
         ),
     };
-    let closing = wallet(inspected, dec!(1), dec!(99899.9));
+    let closing = if base_fee {
+        wallet(inspected, dec!(0.999), dec!(99900), dec!(0))
+    } else if third_fee {
+        wallet(inspected, dec!(1), dec!(99900), dec!(0.999))
+    } else {
+        wallet(inspected, dec!(1), dec!(99899.9), dec!(0))
+    };
     let allocation = live::OpeningTrackedAssetEvidence {
         version: 1,
         predecessor: predecessor.receipt().clone(),
@@ -258,7 +340,7 @@ async fn consumer_clock_quote_fee_qualifies_selected_durable_journal() {
             foreign_order_count: 0,
         },
     };
-    let conversion = live::ConversionScopeEvidence {
+    let mut conversion = live::ConversionScopeEvidence {
         version: 1,
         boundary: boundary.clone(),
         owner_fingerprint: OWNER_SHA256.into(),
@@ -270,16 +352,94 @@ async fn consumer_clock_quote_fee_qualifies_selected_durable_journal() {
             role: live::EvidenceInstrumentRole::StrategyInventory,
         }],
     };
+    if third_fee {
+        conversion.instruments.insert(
+            0,
+            live::EvidenceInstrumentScope {
+                venue: Venue::Binance,
+                symbol: "BNBUSDT".into(),
+                base: "BNB".into(),
+                quote: "USDT".into(),
+                role: live::EvidenceInstrumentRole::ConversionOnly,
+            },
+        );
+    }
+    let MarketEvent::Trade(last) = &records.last().unwrap().event else {
+        unreachable!()
+    };
+    let rows = if base_fee {
+        assert!(last.timestamp < through.observed_at);
+        vec![FeeReferenceObservation {
+            venue: Venue::Binance,
+            asset: "BTC".into(),
+            quote: "USDT".into(),
+            available_at: through.observed_at,
+            rate: dec!(110),
+        }]
+    } else if third_fee {
+        [0, 2]
+            .into_iter()
+            .map(|i| {
+                let r = &records[i];
+                let MarketEvent::Trade(t) = &r.event else {
+                    unreachable!()
+                };
+                assert!(t.timestamp < r.cursor.observed_at);
+                FeeReferenceObservation {
+                    venue: Venue::Binance,
+                    asset: "BNB".into(),
+                    quote: "USDT".into(),
+                    available_at: r.cursor.observed_at,
+                    rate: t.price,
+                }
+            })
+            .collect()
+    } else {
+        vec![]
+    };
     let marks = live::ClosingFeeMarkEvidence {
         version: 1,
         boundary: boundary.clone(),
         owner_fingerprint: OWNER_SHA256.into(),
-        rates: vec![],
+        rates: if base_fee {
+            vec![live::ClosingFeeMarkRate {
+                venue: Venue::Binance,
+                asset: "BTC".into(),
+                quote: "USDT".into(),
+                observed_at: last.timestamp,
+                rate: dec!(110),
+            }]
+        } else if third_fee {
+            let MarketEvent::Trade(t) = &records[2].event else {
+                unreachable!()
+            };
+            vec![live::ClosingFeeMarkRate {
+                venue: Venue::Binance,
+                asset: "BNB".into(),
+                quote: "USDT".into(),
+                observed_at: t.timestamp,
+                rate: dec!(400),
+            }]
+        } else {
+            vec![]
+        },
         symbols: vec![live::ClosingFeeRevaluation {
             symbol: "BTCUSDT".into(),
-            fee_at_execution: dec!(0.1),
-            fee_at_mark: dec!(0.1),
-            fee_revaluation: dec!(0),
+            fee_at_execution: if third_fee { dec!(0.3) } else { dec!(0.1) },
+            fee_at_mark: if base_fee {
+                dec!(0.11)
+            } else if third_fee {
+                dec!(0.4)
+            } else {
+                dec!(0.1)
+            },
+            fee_revaluation: if base_fee {
+                dec!(0.01)
+            } else if third_fee {
+                dec!(0.1)
+            } else {
+                dec!(0)
+            },
         }],
     };
     let mut store = fixture.store().await;
@@ -292,6 +452,7 @@ async fn consumer_clock_quote_fee_qualifies_selected_durable_journal() {
         (&conversion, &independent, &window, inspected),
         &marks,
         true,
+        rows,
     ))
     .await;
     store.verify_coherent_boundary(&boundary).await.unwrap();

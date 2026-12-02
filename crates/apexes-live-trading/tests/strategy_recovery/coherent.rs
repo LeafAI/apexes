@@ -1313,6 +1313,7 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
         (&scope, &independent_observation_receipt, &window, wallet_at),
         &marks,
         false,
+        vec![],
     ))
     .await;
     coherent
@@ -1881,6 +1882,7 @@ async fn qualify_selected_fee_journal_fixture(
     ),
     marks: &apexes_live_trading::ClosingFeeMarkEvidence,
     consumer_clock: bool,
+    rows: Vec<apexes_live_trading::recovery_fee_reference::FeeReferenceObservation>,
 ) {
     use apexes_live_trading::{
         FeeOwnershipSelection,
@@ -1890,7 +1892,7 @@ async fn qualify_selected_fee_journal_fixture(
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(&FeeReferenceSource {
         version: 1,
-        rows: vec![],
+        rows: rows.clone(),
     })
     .unwrap();
     let digest = format!("{:x}", Sha256::digest(&bytes));
@@ -1976,6 +1978,66 @@ async fn qualify_selected_fee_journal_fixture(
             .await
             .is_ok()
     );
+    if !rows.is_empty() {
+        // Recompute each independent selection rather than merely damaging
+        // its digest. Missing rates, wrong values and invented availability
+        // cannot stand in for a captured trade.
+        let mut missing = rows.clone();
+        missing.remove(0);
+        let mut wrong_rate = rows.clone();
+        wrong_rate[0].rate += dec!(1);
+        let mut wrong_time = rows.clone();
+        wrong_time[0].available_at -= chrono::TimeDelta::microseconds(1);
+        for changed in [missing, wrong_rate, wrong_time] {
+            let bad_bytes = serde_json::to_vec(&FeeReferenceSource {
+                version: 1,
+                rows: changed,
+            })
+            .unwrap();
+            let bad_digest = format!("{:x}", Sha256::digest(&bad_bytes));
+            let bad_reference = FeeReferenceReceipt::from_source_bytes(
+                coherent.receipt(),
+                owner,
+                &bad_digest,
+                &bad_bytes,
+            )
+            .unwrap();
+            let bad = SelectedFeeJournalEvidence {
+                reference: &bad_reference,
+                selection: FeeReferenceSelection {
+                    boundary: coherent.receipt(),
+                    owner_sha256: owner,
+                    source_sha256: &bad_digest,
+                    receipt_sha256: bad_reference.sha256(),
+                },
+                source_bytes: &bad_bytes,
+                ownership: FeeOwnershipSelection {
+                    predecessor: &wallets.0.predecessor,
+                    opening: wallets.0,
+                    closing: wallets.1,
+                    allocation: wallets.2,
+                },
+                conversion_scope: evidence.0,
+                observations: evidence.1,
+                window: evidence.2,
+                inspected_at: evidence.3,
+            };
+            assert!(matches!(
+                coherent
+                    .inspect_source_bound_fee_journal(store, url, instruments, &bad)
+                    .await,
+                Err(apexes_live_trading::CoherentInspectionError::Ledger(
+                    apexes_live_trading::LedgerContinuityError::FeeMismatch
+                ))
+            ));
+        }
+        assert!(
+            coherent
+                .inspect_source_bound_fee_journal(store, url, instruments, &selected)
+                .await
+                .is_ok()
+        );
+    }
 }
 
 #[tokio::test]
@@ -4171,6 +4233,7 @@ async fn exercise_consumer_timing_retention(existing: bool) {
         (&conversion, &independent, &window, closing_at),
         &marks,
         true,
+        vec![],
     ))
     .await;
     store.verify_coherent_boundary(&boundary).await.unwrap();
