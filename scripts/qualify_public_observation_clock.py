@@ -241,7 +241,7 @@ def probe_name(probe):
     raise ValueError("unknown qualification probe")
 
 
-def run(server, probe=PROBE):
+def run(server, probe=PROBE, receipt_path=None):
     selected_probe = probe_name(probe)
     try:
         addresses = socket.getaddrinfo(server, 123, type=socket.SOCK_DGRAM)
@@ -286,6 +286,14 @@ def run(server, probe=PROBE):
                     "authenticated_utc_traceability": False,
                     "continuous_clock_verified": False})
     print(json.dumps(records[-1]), flush=True)
+    if receipt_path is not None:
+        try:
+            digest = retain_receipt(receipt_path, records, server, address[4][0], selected_probe)
+        except (OSError, ValueError) as error:
+            print(json.dumps({"phase": "retention", "status": "failed",
+                              "reason": str(error)}), flush=True)
+            raise
+        print(json.dumps({"phase": "retention", "status": "passed", "sha256": digest}), flush=True)
     print("PASS: sampled independent NTP consistency; not authenticated UTC traceability",
           flush=True)
     return records
@@ -296,9 +304,11 @@ def main():
     parser.add_argument("--server", required=True, help="independently selected NTP server")
     parser.add_argument("--probe", choices=("observation", "testnet-trade-capture"),
                         default="observation", help="explicit read-only probe to bracket")
+    parser.add_argument("--receipt", help="exclusive new canonical receipt path; preserve returned SHA-256 independently")
     args = parser.parse_args()
     try:
-        run(args.server, TRADE_CAPTURE_PROBE if args.probe == "testnet-trade-capture" else PROBE)
+        run(args.server, TRADE_CAPTURE_PROBE if args.probe == "testnet-trade-capture" else PROBE,
+            receipt_path=args.receipt)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"qualification failed: {error}\n")
 
