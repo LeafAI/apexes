@@ -178,6 +178,37 @@ mod tests {
     }
 
     #[test]
+    fn metadata_preflight_refuses_invalid_receipts_before_capture_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (scope, evidence) = pending_fixture();
+        let args = || export_args(dir.path(), EvidenceKind::Turns);
+        std::fs::write(args().scope, serde_json::to_vec(&scope).unwrap()).unwrap();
+        let mut receipt = evidence.capture.receipt.clone();
+        receipt.capacity = 0;
+        std::fs::write(args().receipt, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert!(retain(args()).unwrap_err().to_string().contains("receipt"));
+        let mut pending = evidence.receipt.clone();
+        pending.transcript_sha256 = "invalid".into();
+        std::fs::write(args().receipt, serde_json::to_vec(&pending).unwrap()).unwrap();
+        assert!(
+            retain(export_args(dir.path(), EvidenceKind::Pending))
+                .unwrap_err()
+                .to_string()
+                .contains("receipt")
+        );
+        let mut supplemental = SupplementalTimerReceipt::build(&evidence, &scope, &[]).unwrap();
+        supplemental.version = 1;
+        std::fs::write(args().receipt, serde_json::to_vec(&supplemental).unwrap()).unwrap();
+        assert!(
+            retain(export_args(dir.path(), EvidenceKind::Supplemental))
+                .unwrap_err()
+                .to_string()
+                .contains("receipt")
+        );
+        assert!(!args().output.exists());
+    }
+
+    #[test]
     fn pending_export_preserves_schedule_and_refuses_wrong_receipt_and_kind() {
         let dir = tempfile::tempdir().unwrap();
         let args = || export_args(dir.path(), EvidenceKind::Pending);

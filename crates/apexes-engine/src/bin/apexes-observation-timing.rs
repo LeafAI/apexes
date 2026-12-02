@@ -54,6 +54,56 @@ mod tests {
     use rust_decimal::Decimal;
 
     #[test]
+    fn refuses_unsafe_capture_and_invalid_scope_without_output() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let args = || Cli {
+            capture: dir.path().join("capture"),
+            receipt: dir.path().join("receipt"),
+            scope: dir.path().join("scope"),
+            output: dir.path().join("output"),
+        };
+        let at = |s| DateTime::from_timestamp(s, 0).unwrap();
+        let receipt = ObservationReceipt {
+            version: 1,
+            predecessor: StateCursor {
+                ordinal: 1,
+                observed_at: at(1),
+            },
+            through: StateCursor {
+                ordinal: 2,
+                observed_at: at(2),
+            },
+            clock: ObservationClock::ConsumerUtc,
+            count: 1,
+            sha256: "a".repeat(64),
+        };
+        std::fs::write(args().receipt, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        std::fs::write(args().scope, b"[]").unwrap();
+        let error = retain(args()).unwrap_err();
+        assert!(error.to_string().contains("scope"));
+        assert!(!args().output.exists());
+        std::fs::write(
+            args().scope,
+            serde_json::to_vec(&vec![(Venue::Binance, "BTCUSDT")]).unwrap(),
+        )
+        .unwrap();
+        let fifo = args().capture;
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(retain(args()).is_err());
+        std::fs::remove_file(&fifo).unwrap();
+        symlink(args().receipt, &fifo).unwrap();
+        assert!(retain(args()).is_err());
+        assert!(!args().output.exists());
+    }
+
+    #[test]
     fn retains_exact_timing_and_refuses_wrong_receipt_or_existing_output() {
         let dir = std::env::temp_dir().join(format!("apexes-timing-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
