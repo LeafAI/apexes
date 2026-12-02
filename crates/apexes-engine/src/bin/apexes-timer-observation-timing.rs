@@ -201,6 +201,75 @@ mod tests {
     }
 
     #[test]
+    fn supplemental_export_preserves_empty_and_nonempty_prefixes_and_refuses_tamper() {
+        use apexes_backtest::supplemental_timer_evidence::{
+            SupplementalCallback, SupplementalCallbackRow,
+        };
+        use apexes_core::{Fill, FillId, OrderId, Side};
+        use rust_decimal::Decimal;
+        for nonempty in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let args = || export_args(dir.path(), EvidenceKind::Supplemental);
+            let (scope, pending) = pending_fixture();
+            let at = |s| DateTime::from_timestamp(s, 0).unwrap();
+            let rows = if nonempty {
+                vec![SupplementalCallbackRow {
+                    ordinal: 1,
+                    after_turn: 0,
+                    at: at(1),
+                    callback: SupplementalCallback::Fill {
+                        fill: Fill {
+                            id: FillId(uuid::Uuid::from_u128(2)),
+                            order_id: OrderId(uuid::Uuid::from_u128(1)),
+                            symbol: "BTCUSDT".into(),
+                            venue: Venue::Binance,
+                            side: Side::Buy,
+                            price: Decimal::ONE,
+                            quantity: Decimal::ONE,
+                            fee: Decimal::ZERO,
+                            fee_currency: None,
+                            filled_at: at(0),
+                            leverage: None,
+                            margin_mode: None,
+                        },
+                        intent_id: Some(1),
+                        parent_id: None,
+                        parent_executed_quantity: None,
+                    },
+                }]
+            } else {
+                vec![]
+            };
+            let receipt = SupplementalTimerReceipt::build(&pending, &scope, &rows).unwrap();
+            let evidence = CapturedSupplementalTimers {
+                version: receipt.version,
+                pending,
+                rows,
+                receipt,
+            };
+            let bytes = evidence.encode_durable(&scope).unwrap();
+            std::fs::write(args().capture, &bytes).unwrap();
+            std::fs::write(args().scope, serde_json::to_vec(&scope).unwrap()).unwrap();
+            std::fs::write(
+                args().receipt,
+                serde_json::to_vec(&evidence.receipt).unwrap(),
+            )
+            .unwrap();
+            let mut altered = bytes.clone();
+            altered.push(b' ');
+            std::fs::write(args().capture, altered).unwrap();
+            assert!(retain(args()).is_err());
+            assert!(!args().output.exists());
+            std::fs::write(args().capture, &bytes).unwrap();
+            assert!(retain(export_args(dir.path(), EvidenceKind::Pending)).is_err());
+            assert!(!args().output.exists());
+            retain(args()).unwrap();
+            assert_eq!(std::fs::read(args().output).unwrap(), bytes);
+            assert!(retain(args()).is_err());
+        }
+    }
+
+    #[test]
     fn exports_exact_timer_evidence_refuses_mismatch_and_never_overwrites() {
         let dir =
             std::env::temp_dir().join(format!("apexes-timer-timing-{}", uuid::Uuid::new_v4()));
