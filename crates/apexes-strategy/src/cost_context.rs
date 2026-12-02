@@ -153,6 +153,57 @@ mod tests {
     }
 
     #[test]
+    fn frozen_funding_preserves_signed_payments_and_unavailable_rates() {
+        let mut i = instrument();
+        let spot = CostObservation::from_frozen_rates(&i, dec!(5), dec!(10)).unwrap();
+        assert_eq!(
+            spot.with_frozen_funding_rate(Some(dec!(10)))
+                .funding_rate_bps(),
+            None
+        );
+        i.asset_class = AssetClass::Perpetual;
+        let perpetual = CostObservation::from_frozen_rates(&i, dec!(5), dec!(10)).unwrap();
+        assert_eq!(perpetual.estimate_funding_payment(dec!(1000)), None);
+        let positive = perpetual.clone().with_frozen_funding_rate(Some(dec!(10)));
+        assert_eq!(positive.funding_rate_bps(), Some(dec!(10)));
+        assert_eq!(
+            positive.estimate_funding_payment(dec!(1000)),
+            Some(Decimal::ONE)
+        );
+        assert_eq!(
+            positive.estimate_funding_payment(dec!(-1000)),
+            Some(dec!(-1))
+        );
+        assert_eq!(positive.estimate_funding_payment(Decimal::MAX), None);
+        assert_eq!(positive.estimate_funding_payment(Decimal::ZERO), None);
+        let negative = perpetual.clone().with_frozen_funding_rate(Some(dec!(-10)));
+        assert_eq!(
+            negative.estimate_funding_payment(dec!(1000)),
+            Some(dec!(-1))
+        );
+        assert_eq!(
+            negative.estimate_funding_payment(dec!(-1000)),
+            Some(Decimal::ONE)
+        );
+        let zero = perpetual
+            .clone()
+            .with_frozen_funding_rate(Some(Decimal::ZERO));
+        assert_eq!(
+            zero.estimate_funding_payment(dec!(1000)),
+            Some(Decimal::ZERO)
+        );
+        for rate in [None, Some(dec!(10000)), Some(dec!(-10000))] {
+            assert_eq!(
+                perpetual
+                    .clone()
+                    .with_frozen_funding_rate(rate)
+                    .estimate_funding_payment(dec!(1000)),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn fee_estimate_checks_notional_rates_scope_and_overflow() {
         let mut i = instrument();
         let c = CostObservation::from_frozen_rates(&i, dec!(5), dec!(10)).unwrap();
