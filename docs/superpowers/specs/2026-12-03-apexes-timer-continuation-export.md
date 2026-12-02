@@ -1,0 +1,5 @@
+# F04.02 — Execution-free timer continuation export
+
+`apexes-timer-continuation-export --predecessor <checkpoint-receipt> --previous-receipt <supplemental-receipt> --previous <supplemental-capture> --scope <venue-symbol-json> --capture <continuation> --expected-sha256 <independently-retained-digest> --output <new-file>` verifies both independently selected predecessor metadata and canonical capture bytes, then the continuation codec's exact market projection, checkpoint identities, cursor, empty execution evidence and timer lineage. Inputs are bounded regular files; output is exclusive and synced. The tool never runs a strategy or applies a checkpoint. A partial file after a write failure is not acknowledgment.
+
+Selection metadata must come from a separately trusted source, not from the capture being verified. No external timing authenticity, source completeness, database commitment, startup or trading authority follows from export. Synthetic fixture tests exercise exact retention, independent selection mismatch, noncanonical bytes and unsafe input rejection.
