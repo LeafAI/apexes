@@ -333,10 +333,15 @@ mod tests {
     }
     #[test]
     fn selected_evidence_rejects_fifo_without_a_writer_and_unix_socket() {
-        use rustix::fs::{CWD, Mode, mkfifoat};
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("fifo");
-        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
         let mut selected = EvidenceFileSelection {
             path: fifo,
             expected_sha256: "a".repeat(64),
