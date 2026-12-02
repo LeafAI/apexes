@@ -146,6 +146,49 @@ fn opening(
 }
 
 #[test]
+fn opening_observation_refuses_malformed_checkpoint_identity_metadata() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = runtime.enter();
+    let instruments = instruments();
+    let records = [record(2, dec!(100), "BTCUSDT")];
+    let (selection, _) = receipt(&records, &instruments, &script());
+    let target = selection.receipt();
+    let scope = instruments
+        .iter()
+        .map(|i| (i.venue, i.symbol.clone()))
+        .collect::<Vec<_>>();
+    let history = ObservationReceipt::build(
+        cursor(1),
+        target.cursor,
+        ObservationClock::SourceAvailability,
+        &scope,
+        &records,
+    )
+    .unwrap();
+    for malformed in [
+        StateIdentity {
+            strategy: String::new(),
+            ..target.identity.clone()
+        },
+        StateIdentity {
+            config_sha256: "A".repeat(64),
+            ..target.identity.clone()
+        },
+        StateIdentity {
+            scope: String::new(),
+            ..target.identity.clone()
+        },
+    ] {
+        let mut changed = target.clone();
+        changed.identity = malformed;
+        assert!(OpeningObservationEvidence::new("b".repeat(64), changed, history.clone()).is_err());
+    }
+}
+
+#[test]
 fn independently_selected_warmup_matches_reference_and_refuses_changed_history() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
