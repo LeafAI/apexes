@@ -89,6 +89,86 @@ fn refuse() -> SuccessorInspectionError {
     SuccessorContinuityError::SourceEvidence.into()
 }
 
+// Count exactly the same JSON encoding as to_vec without allocating a
+// temporary buffer that can exceed the remaining aggregate capacity.
+fn encoded_size_within(
+    value: &impl Serialize,
+    budget: usize,
+) -> Result<usize, SuccessorInspectionError> {
+    struct Counter {
+        remaining: usize,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.remaining = self
+                .remaining
+                .checked_sub(bytes.len())
+                .ok_or_else(|| std::io::Error::other("depth-source encoded budget exceeded"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter { remaining: budget };
+    serde_json::to_writer(&mut counter, value).map_err(|_| refuse())?;
+    Ok(budget - counter.remaining)
+}
+
+// Reject structural and aggregate encoded capacity failures before invoking
+// the original strategy recovery replay. Independently selected journal and
+// manifest digests are checked here; exact replay reconciliation follows
+// successful reference coverage qualification.
+fn preflight_sources(sources: &[DepthSourceSelection<'_>]) -> Result<(), SuccessorInspectionError> {
+    preflight_sources_with_budget(sources, MAX_BYTES)
+}
+
+fn preflight_sources_with_budget(
+    sources: &[DepthSourceSelection<'_>],
+    budget: usize,
+) -> Result<(), SuccessorInspectionError> {
+    let budget = budget.min(MAX_BYTES);
+    if sources.is_empty() || sources.len() > MAX_SOURCES {
+        return Err(refuse());
+    }
+    let mut total = 0usize;
+    let mut bytes = 0usize;
+    let mut ids = HashSet::new();
+    for source in sources {
+        total = total.checked_add(source.events.len()).ok_or_else(refuse)?;
+        bytes = bytes
+            .checked_add(source.journal.journal.len())
+            .ok_or_else(refuse)?;
+        if total > MAX_EVENTS
+            || bytes > budget
+            || source.events.is_empty()
+            || source.manifest.partitions.len() > MAX_EVENTS
+            || source.manifest.definition.streams.len() != 1
+            || !ids.insert(source.source_id)
+            || source.manifest.definition.source_id != source.source_id
+        {
+            return Err(refuse());
+        }
+        bytes += encoded_size_within(source.manifest, budget - bytes)?;
+        for event in source.events {
+            let MarketEvent::Depth(depth) = event else {
+                return Err(refuse());
+            };
+            if depth.bids.len() > 4096 || depth.asks.len() > 4096 || depth.symbol.len() > 128 {
+                return Err(refuse());
+            }
+            bytes += encoded_size_within(event, budget - bytes)?;
+        }
+        if format!("{:x}", Sha256::digest(source.journal.journal.as_bytes()))
+            != source.journal_sha256
+            || depth_source_manifest_sha256(source.manifest)? != source.manifest_sha256
+        {
+            return Err(refuse());
+        }
+    }
+    Ok(())
+}
+
 // Only source-availability records are compatible. Select one complete
 // reconciled Spot collector run for each referenced depth stream. Compare
 // its entire in-window subsequence (including ties and invalidations), not
@@ -121,56 +201,11 @@ fn qualify(
     if expected.len() != sources.len() {
         return Err(refuse());
     }
-    let mut total = 0usize;
-    let mut bytes = 0usize;
-    let mut ids = HashSet::new();
     let mut supported = vec![false; history.count];
     let mut result = Vec::new();
+    // Both public inspection paths have already checked the immutable
+    // source set's structural, encoded capacity and selected digest bounds.
     for source in sources {
-        total = total.checked_add(source.events.len()).ok_or_else(refuse)?;
-        bytes = bytes
-            .checked_add(source.journal.journal.len())
-            .ok_or_else(refuse)?;
-        if total > MAX_EVENTS
-            || bytes > MAX_BYTES
-            || source.events.is_empty()
-            || source.manifest.partitions.len() > MAX_EVENTS
-            || source.manifest.definition.streams.len() != 1
-            || !ids.insert(source.source_id)
-            || source.manifest.definition.source_id != source.source_id
-        {
-            return Err(refuse());
-        }
-        bytes = bytes
-            .checked_add(
-                serde_json::to_vec(source.manifest)
-                    .map_err(|_| refuse())?
-                    .len(),
-            )
-            .ok_or_else(refuse)?;
-        if bytes > MAX_BYTES {
-            return Err(refuse());
-        }
-        for e in source.events {
-            let MarketEvent::Depth(d) = e else {
-                return Err(refuse());
-            };
-            if d.bids.len() > 4096 || d.asks.len() > 4096 || d.symbol.len() > 128 {
-                return Err(refuse());
-            }
-            bytes = bytes
-                .checked_add(serde_json::to_vec(e).map_err(|_| refuse())?.len())
-                .ok_or_else(refuse)?;
-            if bytes > MAX_BYTES {
-                return Err(refuse());
-            }
-        }
-        if format!("{:x}", Sha256::digest(source.journal.journal.as_bytes()))
-            != source.journal_sha256
-            || depth_source_manifest_sha256(source.manifest)? != source.manifest_sha256
-        {
-            return Err(refuse());
-        }
         let stream = &source.manifest.definition.streams[0];
         let instrument = instruments
             .iter()
@@ -338,6 +373,7 @@ pub async fn inspect_reference_successor_depth_sources<S: Strategy, T: Strategy>
     coverage: ReferenceCoverageReceiptSelection<'_>,
     sources: &[DepthSourceSelection<'_>],
 ) -> Result<ReferenceSourceQualification, SuccessorInspectionError> {
+    preflight_sources(sources)?;
     let instruments = prior.evidence.transition.instruments;
     Box::pin(requalify_reference_successor_coverage_receipt(
         prior, next, original, reference, coverage,
@@ -361,6 +397,7 @@ pub async fn inspect_reference_sequence_depth_sources<S: Strategy>(
     coverage: ReferenceCoverageReceiptSelection<'_>,
     sources: &[DepthSourceSelection<'_>],
 ) -> Result<ReferenceSourceQualification, SuccessorInspectionError> {
+    preflight_sources(sources)?;
     let instruments = runs
         .first()
         .ok_or_else(refuse)?
@@ -387,6 +424,165 @@ mod tests {
     use apexes_core::{DepthSourceRange, DepthUpdate, PriceLevel};
     use chrono::{TimeDelta, Utc};
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn encoded_counter_matches_json_bytes_and_refuses_short_budget() {
+        let value = serde_json::json!({"escaped": "line\nquote\"unicode雪", "rows": [1, 2, 3]});
+        let size = serde_json::to_vec(&value).unwrap().len();
+        assert_eq!(encoded_size_within(&value, size).unwrap(), size);
+        assert_eq!(encoded_size_within(&value, size + 1).unwrap(), size);
+        assert!(encoded_size_within(&value, size - 1).is_err());
+        assert!(encoded_size_within(&value, 0).is_err());
+    }
+
+    #[test]
+    fn source_preflight_refuses_invalid_structure_and_aggregate_event_counts() {
+        use apexes_backtest::historical_dataset::{DatasetDefinition, DatasetStream, StreamKind};
+        let timestamp = chrono::DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let make_manifest = |id: &str| DatasetManifest {
+            schema_version: 1,
+            definition: DatasetDefinition {
+                dataset_id: "test".into(),
+                version: "1".into(),
+                source_id: id.into(),
+                start_day: timestamp.date_naive(),
+                end_day_exclusive: timestamp.date_naive().succ_opt().unwrap(),
+                streams: vec![DatasetStream {
+                    venue: Venue::Binance,
+                    symbol: "BTCUSDT".into(),
+                    kind: StreamKind::Depth,
+                }],
+            },
+            partitions: vec![],
+            replay_sha256: "a".repeat(64),
+            identity_policy: None,
+        };
+        let manifest = make_manifest("one");
+        let other = make_manifest("two");
+        let journal = CollectorEvidence {
+            journal: "{}".into(),
+        };
+        let event = MarketEvent::Depth(DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids: vec![],
+            asks: vec![],
+            sequence: Some(100),
+            source_range: None,
+            is_snapshot: true,
+            timestamp,
+        });
+        let events = vec![event; MAX_EVENTS];
+        let journal_sha256 = format!("{:x}", Sha256::digest(journal.journal.as_bytes()));
+        let manifest_sha256 = depth_source_manifest_sha256(&manifest).unwrap();
+        let other_sha256 = depth_source_manifest_sha256(&other).unwrap();
+        let a = DepthSourceSelection {
+            journal: &journal,
+            journal_sha256: &journal_sha256,
+            manifest: &manifest,
+            manifest_sha256: &manifest_sha256,
+            source_id: "one",
+            events: &events,
+        };
+        let b = DepthSourceSelection {
+            manifest: &other,
+            manifest_sha256: &other_sha256,
+            source_id: "two",
+            events: &events[..1],
+            ..a
+        };
+        let first = DepthSourceSelection {
+            events: &events[..1],
+            ..a
+        };
+        let exact = |source: &DepthSourceSelection<'_>| {
+            source.journal.journal.len()
+                + serde_json::to_vec(source.manifest).unwrap().len()
+                + source
+                    .events
+                    .iter()
+                    .map(|event| serde_json::to_vec(event).unwrap().len())
+                    .sum::<usize>()
+        };
+        let bytes = exact(&first) + exact(&b);
+        assert!(preflight_sources_with_budget(&[first, b], bytes).is_ok());
+        assert!(preflight_sources_with_budget(&[b, first], bytes).is_ok());
+        assert!(preflight_sources_with_budget(&[first, b], bytes - 1).is_err());
+        assert!(preflight_sources_with_budget(&[b, first], bytes - 1).is_err());
+        assert!(preflight_sources_with_budget(&[first], 0).is_err());
+        assert!(
+            preflight_sources(&[DepthSourceSelection {
+                journal_sha256: &"0".repeat(64),
+                ..first
+            }])
+            .is_err()
+        );
+        assert!(
+            preflight_sources(&[DepthSourceSelection {
+                manifest_sha256: &"0".repeat(64),
+                ..first
+            }])
+            .is_err()
+        );
+        assert!(preflight_sources(&[a]).is_ok());
+        assert!(preflight_sources(&[a, b]).is_err());
+        assert!(
+            preflight_sources(&[
+                DepthSourceSelection {
+                    events: &events[..1],
+                    ..a
+                },
+                b
+            ])
+            .is_ok()
+        );
+        assert!(preflight_sources(&[]).is_err());
+        assert!(preflight_sources(&[a; MAX_SOURCES + 1]).is_err());
+        assert!(preflight_sources(&[DepthSourceSelection { events: &[], ..a }]).is_err());
+        assert!(
+            preflight_sources(
+                &[DepthSourceSelection {
+                    events: &events[..1],
+                    ..a
+                }; 2]
+            )
+            .is_err()
+        );
+        assert!(
+            preflight_sources(&[DepthSourceSelection {
+                source_id: "wrong",
+                ..a
+            }])
+            .is_err()
+        );
+        let mut malformed = manifest.clone();
+        malformed.definition.streams.clear();
+        assert!(
+            preflight_sources(&[DepthSourceSelection {
+                manifest: &malformed,
+                ..a
+            }])
+            .is_err()
+        );
+        let mut large = events[0].clone();
+        let MarketEvent::Depth(depth) = &mut large else {
+            unreachable!()
+        };
+        depth.bids = vec![
+            PriceLevel {
+                price: dec!(1),
+                quantity: dec!(1)
+            };
+            4097
+        ];
+        assert!(
+            preflight_sources(&[DepthSourceSelection {
+                events: &[large],
+                ..a
+            }])
+            .is_err()
+        );
+    }
 
     #[test]
     fn exact_depth_window_preserves_ties_native_identity_and_invalidations() {
