@@ -146,11 +146,23 @@ pub fn read_timer_segment_payloads(
     opening: &CapturedSupplementalTimers,
     scope: &[(Venue, String)],
 ) -> Result<Vec<CapturedSupplementalTimers>, ApexesError> {
+    read_timer_segment_payloads_with_budget(selected, opening, scope, MAX_BYTES)
+}
+
+/// As above, with a caller-selected smaller total encoded evidence budget.
+/// A caller cannot expand the shared history ceiling.
+pub fn read_timer_segment_payloads_with_budget(
+    selected: &[TimerSegmentPayloadSelection<'_>],
+    opening: &CapturedSupplementalTimers,
+    scope: &[(Venue, String)],
+    byte_budget: usize,
+) -> Result<Vec<CapturedSupplementalTimers>, ApexesError> {
     if selected.is_empty() || selected.len() > MAX_SEGMENTS {
         return Err(refused("segment count capacity"));
     }
     let opening_len = opening.encode_durable(scope).map_err(refused)?.len();
-    let mut remaining = MAX_BYTES
+    let mut remaining = byte_budget
+        .min(MAX_BYTES)
         .checked_sub(opening_len)
         .ok_or_else(|| refused("segment byte capacity"))?;
     let mut payloads = Vec::with_capacity(selected.len());

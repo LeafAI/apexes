@@ -5492,7 +5492,27 @@ async fn committed_timer_continued_runtime_retention_and_history() {
             receipt: &second.link.next,
         },
     ];
+    use apexes_live_trading::timer_history_retention::read_timer_segment_payloads_with_budget;
+    let exact_budget = previous.encode_durable(opening.scope).unwrap().len()
+        + std::fs::metadata(&segment_path).unwrap().len() as usize
+        + std::fs::metadata(&second_path).unwrap().len() as usize;
+    assert!(
+        read_timer_segment_payloads_with_budget(
+            &selected,
+            previous,
+            opening.scope,
+            exact_budget - 1
+        )
+        .is_err()
+    );
+    assert!(
+        read_timer_segment_payloads_with_budget(&selected, previous, opening.scope, 0).is_err()
+    );
+    let exact_payloads =
+        read_timer_segment_payloads_with_budget(&selected, previous, opening.scope, exact_budget)
+            .unwrap();
     let payloads = read_timer_segment_payloads(&selected, previous, opening.scope).unwrap();
+    assert_eq!(payloads, exact_payloads);
     assert_eq!(payloads, vec![selected_first, selected_second]);
     assert!(read_timer_segment_payloads(&[], previous, opening.scope).is_err());
     let too_many: Vec<_> = (0..=apexes_backtest::timer_history::MAX_SEGMENTS)
