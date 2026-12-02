@@ -464,4 +464,81 @@ mod tests {
             start.elapsed()
         );
     }
+
+    #[test]
+    fn multi_book_churn_preserves_aggregate_budget_and_exact_snapshots() {
+        let mut cache = BookCache::new(CacheLimits::try_new(8, 128, 1024).unwrap());
+        let start = std::time::Instant::now();
+        for book in 0..8 {
+            let mut update = depth(
+                1,
+                true,
+                (1..=127)
+                    .map(|p| level(Decimal::from(p), dec!(1)))
+                    .collect(),
+            );
+            update.symbol = format!("FIXTURE{book}");
+            assert_eq!(cache.apply(&update), CacheOutcome::Forward);
+            assert_eq!(cache.occupancy(), (book + 1, (book + 1) * 128));
+        }
+        for sequence in 2..=257u64 {
+            for book in 0..8 {
+                let mut update = depth(
+                    sequence,
+                    false,
+                    vec![level(
+                        Decimal::from((sequence - 2) % 127 + 1),
+                        Decimal::from(sequence),
+                    )],
+                );
+                update.symbol = format!("FIXTURE{book}");
+                assert_eq!(cache.apply(&update), CacheOutcome::Forward);
+                assert_eq!(cache.occupancy(), (8, 1024));
+            }
+        }
+        let snapshots = cache.snapshots();
+        assert_eq!(snapshots.len(), 8);
+        for event in snapshots {
+            let MarketEvent::Depth(snapshot) = event else {
+                panic!("expected depth")
+            };
+            assert_eq!(snapshot.sequence, Some(257));
+            assert_eq!(snapshot.bids.len(), 127);
+            assert_eq!(snapshot.asks.len(), 1);
+            for entry in snapshot.bids {
+                let expected = (2..=257u64)
+                    .rev()
+                    .find(|seq| Decimal::from((seq - 2) % 127 + 1) == entry.price)
+                    .unwrap();
+                assert_eq!(entry.quantity, Decimal::from(expected));
+            }
+        }
+        eprintln!(
+            "2048 multi-book updates and eight snapshots: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn aggregate_pressure_preserves_unrelated_books_and_reclaims_capacity() {
+        let mut cache = BookCache::new(CacheLimits::try_new(3, 4, 6).unwrap());
+        for book in 0..3 {
+            let mut update = depth(1, true, vec![level(dec!(100), dec!(1))]);
+            update.symbol = format!("FIXTURE{book}");
+            assert_eq!(cache.apply(&update), CacheOutcome::Forward);
+        }
+        let mut overflow = depth(2, false, vec![level(dec!(99), dec!(1))]);
+        overflow.symbol = "FIXTURE0".into();
+        assert_eq!(cache.apply(&overflow), CacheOutcome::Invalidate);
+        assert_eq!(cache.occupancy(), (2, 4));
+        assert_eq!(cache.apply(&overflow), CacheOutcome::Reject);
+        for event in cache.snapshots() {
+            assert!(
+                matches!(event, MarketEvent::Depth(d) if d.symbol != "FIXTURE0" && d.sequence == Some(1))
+            );
+        }
+        overflow.is_snapshot = true;
+        assert_eq!(cache.apply(&overflow), CacheOutcome::Forward);
+        assert_eq!(cache.occupancy(), (3, 6));
+    }
 }

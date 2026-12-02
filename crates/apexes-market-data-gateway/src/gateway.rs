@@ -466,4 +466,145 @@ mod tests {
             assert!(metrics.contains(&format!("apexes_gateway_{line}\n")));
         }
     }
+
+    async fn receive_bounded(receiver: &mut broadcast::Receiver<MarketEvent>) -> MarketEvent {
+        tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("forwarding deadline")
+            .expect("expected continuous receiver")
+    }
+
+    fn fixture_depth(book: usize, sequence: u64, snapshot: bool) -> MarketEvent {
+        use apexes_core::{DepthUpdate, PriceLevel};
+        MarketEvent::Depth(DepthUpdate {
+            symbol: format!("FIXTURE{book}"),
+            venue: Venue::Binance,
+            sequence: Some(sequence),
+            source_range: None,
+            is_snapshot: snapshot,
+            bids: vec![PriceLevel {
+                price: dec!(100),
+                quantity: rust_decimal::Decimal::from(sequence),
+            }],
+            asks: vec![PriceLevel {
+                price: dec!(101),
+                quantity: dec!(1),
+            }],
+            timestamp: chrono::Utc::now(),
+        })
+    }
+
+    #[tokio::test]
+    async fn bounded_subscriber_churn_preserves_snapshot_and_live_continuity() {
+        let mock = MockMarketDataProvider::new();
+        let handle = mock.handle();
+        let gateway =
+            Gateway::with_cache_limits(Box::new(mock), 16, CacheLimits::try_new(8, 2, 16).unwrap());
+        let mut witness = gateway.subscribe();
+        gateway.connect(&[sample_instrument()]).await.unwrap();
+        for book in 0..8 {
+            let event = fixture_depth(book, 1, true);
+            handle.push_event(event.clone());
+            assert_eq!(receive_bounded(&mut witness).await, event);
+        }
+        let start = std::time::Instant::now();
+        for sequence in 2..=65 {
+            let (snapshots, mut late) = gateway.subscribe_with_snapshots().await;
+            assert_eq!(snapshots.len(), 8);
+            for event in snapshots {
+                assert!(
+                    matches!(event, MarketEvent::Depth(d) if d.sequence == Some(sequence-1) && d.is_snapshot && d.bids[0].quantity == rust_decimal::Decimal::from(sequence-1))
+                );
+            }
+            for book in 0..8 {
+                let event = fixture_depth(book, sequence, false);
+                handle.push_event(event.clone());
+                assert_eq!(receive_bounded(&mut witness).await, event);
+                assert_eq!(receive_bounded(&mut late).await, event);
+            }
+        }
+        assert_eq!(handle.subscribe_call_count(), 1);
+        assert_eq!(gateway.books.lock().await.occupancy(), (8, 16));
+        eprintln!(
+            "512 updates and 64 subscriber snapshot cycles: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_receiver_lag_requires_fresh_snapshot_without_affecting_witness() {
+        let mock = MockMarketDataProvider::new();
+        let handle = mock.handle();
+        let gateway =
+            Gateway::with_cache_limits(Box::new(mock), 4, CacheLimits::try_new(2, 2, 4).unwrap());
+        let mut witness = gateway.subscribe();
+        gateway.connect(&[sample_instrument()]).await.unwrap();
+        for book in 0..2 {
+            let event = fixture_depth(book, 1, true);
+            handle.push_event(event.clone());
+            assert_eq!(receive_bounded(&mut witness).await, event);
+        }
+        let (_, mut slow) = gateway.subscribe_with_snapshots().await;
+        for sequence in 2..=9 {
+            for book in 0..2 {
+                let event = fixture_depth(book, sequence, false);
+                handle.push_event(event.clone());
+                assert_eq!(receive_bounded(&mut witness).await, event);
+            }
+        }
+        assert!(matches!(
+            slow.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(12))
+        ));
+        drop(slow);
+        let (snapshots, mut recovered) = gateway.subscribe_with_snapshots().await;
+        assert_eq!(snapshots.len(), 2);
+        for event in snapshots {
+            assert!(
+                matches!(event, MarketEvent::Depth(d) if d.sequence == Some(9) && d.is_snapshot && d.bids[0].quantity == dec!(9))
+            );
+        }
+        let next = fixture_depth(0, 10, false);
+        handle.push_event(next.clone());
+        assert_eq!(receive_bounded(&mut witness).await, next);
+        assert_eq!(receive_bounded(&mut recovered).await, next);
+        assert_eq!(gateway.books.lock().await.occupancy(), (2, 4));
+    }
+
+    #[tokio::test]
+    async fn multi_book_stream_end_clears_all_snapshots_after_churn() {
+        let mock = MockMarketDataProvider::new();
+        let handle = mock.handle();
+        let gateway =
+            Gateway::with_cache_limits(Box::new(mock), 16, CacheLimits::try_new(8, 2, 16).unwrap());
+        let mut witness = gateway.subscribe();
+        gateway.connect(&[sample_instrument()]).await.unwrap();
+        for book in 0..8 {
+            let event = fixture_depth(book, 1, true);
+            handle.push_event(event.clone());
+            assert_eq!(receive_bounded(&mut witness).await, event);
+        }
+        let (snapshots, mut late) = gateway.subscribe_with_snapshots().await;
+        assert_eq!(snapshots.len(), 8);
+        handle.close_stream();
+        let mut invalidated = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let event = receive_bounded(&mut witness).await;
+            assert_eq!(receive_bounded(&mut late).await, event);
+            let MarketEvent::Depth(update) = event else {
+                panic!("expected invalidation")
+            };
+            assert!(update.is_invalidation());
+            assert!(invalidated.insert(update.symbol));
+        }
+        assert_eq!(invalidated.len(), 8);
+        assert!(gateway.subscribe_with_snapshots().await.0.is_empty());
+        assert_eq!(gateway.books.lock().await.occupancy(), (0, 0));
+        assert!(
+            gateway
+                .metrics()
+                .render()
+                .contains("apexes_gateway_cache_invalidations_total 8\n")
+        );
+    }
 }
