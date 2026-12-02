@@ -6,13 +6,13 @@ use crate::{
     SeededRiskSuccessorRun, SourceDepthEvidence, SourceRangeKind, StrategyRecoveryError,
     SuccessorInspectionError, inspect_reference_sequence_depth_sources,
     inspect_reference_successor_depth_sources,
-    recovery_collection_receipt::digest,
     strategy_recovery::{digest_valid, read_bounded_receipt_file, write_receipt_file},
 };
 use apexes_backtest::{collector_receipts::CaptureMarket, observation_receipt::ObservationClock};
 use apexes_core::Venue;
 use apexes_strategy::{Strategy, checkpoint::StateCursor};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
@@ -22,6 +22,63 @@ use uuid::Uuid;
 const DOMAIN: &[u8] = b"apexes-reference-depth-source-receipt-v1:";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EVENTS: usize = 8192;
+
+// Stop encoding before extending the output past the selected byte limit.
+fn bounded_json(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, StrategyRecoveryError> {
+    struct BoundedBuffer {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+    impl std::io::Write for BoundedBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+                return Err(std::io::Error::other(
+                    "depth receipt exceeds encoded byte limit",
+                ));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut buffer = BoundedBuffer {
+        bytes: Vec::new(),
+        limit: limit.min(MAX_BYTES),
+    };
+    serde_json::to_writer(&mut buffer, value).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+    Ok(buffer.bytes)
+}
+
+// Hash canonical JSON incrementally; the domain prefix is not part of the
+// encoded-body byte budget.
+fn bounded_digest(value: &impl Serialize, limit: usize) -> Result<String, StrategyRecoveryError> {
+    struct DigestWriter {
+        hash: Sha256,
+        remaining: usize,
+    }
+    impl std::io::Write for DigestWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.remaining = self
+                .remaining
+                .checked_sub(bytes.len())
+                .ok_or_else(|| std::io::Error::other("depth receipt exceeds encoded byte limit"))?;
+            self.hash.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = DigestWriter {
+        hash: Sha256::new(),
+        remaining: limit.min(MAX_BYTES),
+    };
+    writer.hash.update(DOMAIN);
+    serde_json::to_writer(&mut writer, value).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+    Ok(format!("{:x}", writer.hash.finalize()))
+}
 
 #[derive(Clone, Copy)]
 pub struct ReferenceDepthSourceSelection<'a> {
@@ -428,22 +485,29 @@ pub struct ReferenceDepthSourceReceiptSelection<'a> {
     pub sha256: &'a str,
 }
 impl ReferenceDepthSourceReceipt {
+    fn validate_body(body: &Body) -> Result<(), StrategyRecoveryError> {
+        body.coverage.encode()?;
+        if !body.valid() {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Ok(())
+    }
     fn issue(body: Body) -> Result<Self, StrategyRecoveryError> {
-        let sha256 = digest(DOMAIN, &body)?;
+        Self::validate_body(&body)?;
+        let sha256 = bounded_digest(&body, MAX_BYTES)?;
         let receipt = Self { body, sha256 };
-        receipt.encode()?;
+        receipt.encode_envelope()?;
         Ok(receipt)
     }
     fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
-        self.body.coverage.encode()?;
-        if !self.body.valid() || self.sha256 != digest(DOMAIN, &self.body)? {
+        Self::validate_body(&self.body)?;
+        if self.sha256 != bounded_digest(&self.body, MAX_BYTES)? {
             return Err(StrategyRecoveryError::InvalidReceipt);
         }
-        let bytes = serde_json::to_vec(self).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
-        if bytes.len() > MAX_BYTES {
-            return Err(StrategyRecoveryError::InvalidReceipt);
-        }
-        Ok(bytes)
+        self.encode_envelope()
+    }
+    fn encode_envelope(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
+        bounded_json(self, MAX_BYTES)
     }
     pub fn sha256(&self) -> &str {
         &self.sha256
@@ -559,6 +623,39 @@ pub async fn requalify_reference_sequence_depth_source_receipt<S: Strategy>(
 #[cfg(test)]
 mod capacity_tests {
     use super::*;
+
+    #[test]
+    fn streamed_digest_preserves_domain_and_exact_body_budget() {
+        let value = serde_json::json!({"symbols": ["BTCUSDT", "é", "quoted\"value"], "count": 3});
+        let bytes = serde_json::to_vec(&value).unwrap();
+        let expected = crate::recovery_collection_receipt::digest(DOMAIN, &value).unwrap();
+        assert_eq!(bounded_digest(&value, bytes.len()).unwrap(), expected);
+        assert_eq!(bounded_digest(&value, usize::MAX).unwrap(), expected);
+        assert!(matches!(
+            bounded_digest(&value, bytes.len() - 1),
+            Err(StrategyRecoveryError::InvalidReceipt)
+        ));
+        assert!(matches!(
+            bounded_digest(&value, 0),
+            Err(StrategyRecoveryError::InvalidReceipt)
+        ));
+    }
+
+    #[test]
+    fn bounded_json_preserves_canonical_bytes_at_exact_limit() {
+        let value = serde_json::json!({"symbols": ["BTCUSDT", "é", "quoted\"value"], "count": 3});
+        let expected = serde_json::to_vec(&value).unwrap();
+        assert_eq!(bounded_json(&value, expected.len()).unwrap(), expected);
+        assert!(matches!(
+            bounded_json(&value, expected.len() - 1),
+            Err(StrategyRecoveryError::InvalidReceipt)
+        ));
+        assert!(matches!(
+            bounded_json(&value, 0),
+            Err(StrategyRecoveryError::InvalidReceipt)
+        ));
+        assert_eq!(bounded_json(&value, usize::MAX).unwrap(), expected);
+    }
 
     #[test]
     fn malformed_selected_digest_is_refused_before_file_access() {
