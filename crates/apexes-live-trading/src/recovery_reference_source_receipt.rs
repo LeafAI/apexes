@@ -449,6 +449,9 @@ impl ReferenceDepthSourceReceipt {
         write_receipt_file(path, &self.encode()?)
     }
     pub fn read(path: &Path, selected: &str) -> Result<Self, StrategyRecoveryError> {
+        if !digest_valid(selected) {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
         let bytes = read_bounded_receipt_file(path, MAX_BYTES)?;
         let receipt: Self =
             serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
@@ -487,13 +490,15 @@ pub async fn requalify_reference_successor_depth_source_receipt<S: Strategy, T: 
     source: ReferenceDepthSourceSelection<'_>,
     selected: ReferenceDepthSourceReceiptSelection<'_>,
 ) -> Result<(), SuccessorInspectionError> {
+    if !digest_valid(selected.sha256) || selected.sha256 != selected.receipt.sha256() {
+        return Err(StrategyRecoveryError::InvalidReceipt.into());
+    }
     selected.receipt.encode()?;
-    if selected.sha256 != selected.receipt.sha256()
-        || *selected.receipt
-            != Box::pin(inspect_reference_successor_depth_source_receipt(
-                prior, next, original, source,
-            ))
-            .await?
+    if *selected.receipt
+        != Box::pin(inspect_reference_successor_depth_source_receipt(
+            prior, next, original, source,
+        ))
+        .await?
     {
         return Err(StrategyRecoveryError::InvalidReceipt.into());
     }
@@ -530,13 +535,15 @@ pub async fn requalify_reference_sequence_depth_source_receipt<S: Strategy>(
     source: ReferenceDepthSourceSelection<'_>,
     selected: ReferenceDepthSourceReceiptSelection<'_>,
 ) -> Result<(), SuccessorInspectionError> {
+    if !digest_valid(selected.sha256) || selected.sha256 != selected.receipt.sha256() {
+        return Err(StrategyRecoveryError::InvalidReceipt.into());
+    }
     selected.receipt.encode()?;
-    if selected.sha256 != selected.receipt.sha256()
-        || *selected.receipt
-            != Box::pin(inspect_reference_sequence_depth_source_receipt(
-                runs, links, strategies, original, source,
-            ))
-            .await?
+    if *selected.receipt
+        != Box::pin(inspect_reference_sequence_depth_source_receipt(
+            runs, links, strategies, original, source,
+        ))
+        .await?
     {
         return Err(StrategyRecoveryError::InvalidReceipt.into());
     }
