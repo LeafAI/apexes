@@ -195,4 +195,16 @@ mod tests {
             None
         );
     }
+    #[test]
+    fn spread_crossing_refuses_collapsed_midpoint_precision() {
+        let mut b = book();
+        b.best_bid.as_mut().unwrap().price = Decimal::ONE;
+        b.best_ask.as_mut().unwrap().price = Decimal::ONE + Decimal::new(1, 28);
+        for side in [Side::Buy, Side::Sell] {
+            assert_eq!(
+                b.estimate_top_of_book_slippage_bps(side, Decimal::ONE),
+                None
+            );
+        }
+    }
 }
