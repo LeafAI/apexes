@@ -245,6 +245,48 @@ mod tests {
             .is_err()
         );
         assert_eq!(callbacks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A new commitment for a structurally valid rule file does not
+        // establish coverage of the selected observation timeline.
+        let mut later_rules = evidence.clone();
+        later_rules.effective_from = at + TimeDelta::seconds(1);
+        std::fs::write(
+            &rule_path,
+            later_rules
+                .encode_durable(&config.instruments, &execution)
+                .unwrap(),
+        )
+        .unwrap();
+        let mut later_config = config.clone();
+        later_config
+            .historical_evidence
+            .as_mut()
+            .unwrap()
+            .rules
+            .as_mut()
+            .unwrap()
+            .expected_sha256 = later_rules
+            .selected_sha256(&config.instruments, &execution)
+            .unwrap();
+        let later_registry = apexes_core::registry::Registry::new();
+        prepare(&later_config)
+            .unwrap()
+            .unwrap()
+            .register(&later_registry)
+            .unwrap();
+        later_registry
+            .register::<_, ()>((), execution.clone())
+            .unwrap();
+        assert!(
+            apexes_backtest::run_backtest(
+                backtest(),
+                &later_registry,
+                apexes_backtest::InMemoryMarketDataSource::new(vec![event]),
+                Probe(callbacks.clone())
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(callbacks.load(std::sync::atomic::Ordering::SeqCst), 1);
         std::fs::write(&rule_path, b"{}").unwrap();
         assert!(prepare(&config).is_err());
         std::fs::write(&rule_path, &rule_bytes).unwrap();
