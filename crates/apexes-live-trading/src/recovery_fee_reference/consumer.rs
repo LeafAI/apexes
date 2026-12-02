@@ -94,6 +94,11 @@ impl FeeReferenceReceipt {
         self.verify_source_bytes(selected, evidence.source_bytes)?;
         let ledger = capture.ledger.as_ref().ok_or(E::CapturedLedgerMismatch)?;
         let index = ConsumerTrades::new(evidence.conversion_scope, &capture.records)?;
+        // Even unused rows are evidence: an independently rehashed artifact
+        // must not assert trades absent from the selected capture.
+        for row in &self.rows {
+            index.source_time(row, capture.records.len())?;
+        }
         let prefixes = capture
             .fill_observation_prefixes
             .as_ref()
