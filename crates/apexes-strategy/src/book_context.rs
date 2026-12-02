@@ -36,16 +36,34 @@ impl BookObservation {
         self.symbol == event.symbol()
             && self.venue == event.venue()
             && self.decision_at == now
-            && self.max_age_ms > 0
-            && self.observed_at <= now
-            && now - self.observed_at <= TimeDelta::milliseconds(i64::from(self.max_age_ms))
+            && self.is_fresh_and_valid()
     }
 
     pub fn age_ms(&self) -> i64 {
         (self.decision_at - self.observed_at).num_milliseconds()
     }
 
+    /// Empty or one-sided remaining depth is legitimate; malformed levels
+    /// and crossed or locked two-sided snapshots are not.
+    pub fn is_fresh_and_valid(&self) -> bool {
+        self.max_age_ms > 0
+            && self.observed_at <= self.decision_at
+            && self.decision_at - self.observed_at
+                <= TimeDelta::milliseconds(i64::from(self.max_age_ms))
+            && [self.best_bid, self.best_ask]
+                .into_iter()
+                .flatten()
+                .all(|level| level.price > Decimal::ZERO && level.quantity > Decimal::ZERO)
+            && self
+                .best_bid
+                .zip(self.best_ask)
+                .is_none_or(|(bid, ask)| bid.price < ask.price)
+    }
+
     pub fn spread(&self) -> Option<Decimal> {
+        if !self.is_fresh_and_valid() {
+            return None;
+        }
         self.best_ask?.price.checked_sub(self.best_bid?.price)
     }
 
@@ -58,23 +76,33 @@ impl BookObservation {
         side: Side,
         quantity: Decimal,
     ) -> Option<Decimal> {
-        if quantity <= Decimal::ZERO
-            || self.max_age_ms == 0
-            || self.observed_at > self.decision_at
-            || self.decision_at - self.observed_at
-                > TimeDelta::milliseconds(i64::from(self.max_age_ms))
-        {
+        let (half_spread, midpoint) = self.crossing_inputs(side, quantity)?;
+        half_spread
+            .checked_div(midpoint)?
+            .checked_mul(Decimal::from(10000))
+            .filter(|bps| *bps > Decimal::ZERO)
+    }
+
+    /// Hypothetical cost of crossing half the spread for the full requested
+    /// quantity, in price-times-quantity units. For unit-multiplier quote
+    /// priced Spot this is quote currency; no multiplier or fee is inferred.
+    pub fn estimate_top_of_book_crossing_cost(
+        &self,
+        side: Side,
+        quantity: Decimal,
+    ) -> Option<Decimal> {
+        let (half_spread, _) = self.crossing_inputs(side, quantity)?;
+        half_spread
+            .checked_mul(quantity)
+            .filter(|cost| *cost > Decimal::ZERO)
+    }
+
+    fn crossing_inputs(&self, side: Side, quantity: Decimal) -> Option<(Decimal, Decimal)> {
+        if quantity <= Decimal::ZERO || !self.is_fresh_and_valid() {
             return None;
         }
         let bid = self.best_bid?;
         let ask = self.best_ask?;
-        if bid.price <= Decimal::ZERO
-            || ask.price <= bid.price
-            || bid.quantity <= Decimal::ZERO
-            || ask.quantity <= Decimal::ZERO
-        {
-            return None;
-        }
         let available = match side {
             Side::Buy => ask.quantity,
             Side::Sell => bid.quantity,
@@ -87,15 +115,10 @@ impl BookObservation {
             .checked_sub(bid.price)?
             .checked_div(Decimal::TWO)?;
         let midpoint = bid.price.checked_add(half_spread)?;
-        // Rounding must not collapse a genuinely positive spread into zero
-        // or move its midpoint onto either quoted level.
         if half_spread <= Decimal::ZERO || midpoint <= bid.price || midpoint >= ask.price {
             return None;
         }
-        half_spread
-            .checked_div(midpoint)?
-            .checked_mul(Decimal::from(10000))
-            .filter(|bps| *bps > Decimal::ZERO)
+        Some((half_spread, midpoint))
     }
 }
 
@@ -123,6 +146,70 @@ mod tests {
                 quantity: dec!(3),
             }),
         }
+    }
+
+    #[test]
+    fn crossing_cost_scales_with_quantity_and_checks_precision_and_capacity() {
+        let mut b = book();
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Buy, dec!(3)),
+            Some(dec!(3))
+        );
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Sell, dec!(2)),
+            Some(dec!(2))
+        );
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Buy, dec!(0.25)),
+            Some(dec!(0.25))
+        );
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Buy, dec!(3.01)),
+            None
+        );
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Sell, Decimal::ZERO),
+            None
+        );
+        b.best_bid.as_mut().unwrap().price = dec!(1);
+        b.best_ask.as_mut().unwrap().price = dec!(2);
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Buy, Decimal::new(1, 28)),
+            None
+        );
+        b.best_ask.as_mut().unwrap().price = Decimal::MAX;
+        b.best_ask.as_mut().unwrap().quantity = Decimal::MAX;
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Buy, Decimal::MAX),
+            None
+        );
+    }
+
+    #[test]
+    fn invalid_snapshots_do_not_publish_spread_but_empty_depth_is_valid() {
+        let mut b = book();
+        assert!(b.is_fresh_and_valid());
+        assert_eq!(b.spread(), Some(dec!(2)));
+        b.best_ask = None;
+        assert!(b.is_fresh_and_valid());
+        assert_eq!(b.spread(), None);
+        b.best_bid = None;
+        assert!(b.is_fresh_and_valid());
+        b = book();
+        b.best_ask.as_mut().unwrap().price = dec!(98);
+        assert!(!b.is_fresh_and_valid());
+        assert_eq!(b.spread(), None);
+        assert_eq!(
+            b.estimate_top_of_book_crossing_cost(Side::Buy, Decimal::ONE),
+            None
+        );
+        b = book();
+        b.best_bid.as_mut().unwrap().quantity = Decimal::ZERO;
+        assert!(!b.is_fresh_and_valid());
+        b = book();
+        b.decision_at += TimeDelta::nanoseconds(1);
+        assert!(!b.is_fresh_and_valid());
+        assert_eq!(b.spread(), None);
     }
 
     #[test]
