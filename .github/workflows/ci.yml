@@ -67,6 +67,16 @@ jobs:
           mkdir -p qualification-evidence
           python3 -m unittest discover -s scripts -p test_postgres_execution_fixture.py -v
           python3 scripts/qualify_postgres_backup.py --pg-bindir "$(pg_config --bindir)" | tee qualification-evidence/synthetic-postgres-recovery.json
+      - name: Test independent recovery evidence binding
+        run: python3 -m unittest discover -s scripts -p test_qualify_paired_recovery_evidence.py -v
+      - name: Retain PostgreSQL receipt for cross-job binding
+        uses: actions/upload-artifact@v4
+        with:
+          name: independent-postgres-recovery-${{ github.run_id }}
+          path: qualification-evidence/synthetic-postgres-recovery.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
       - name: Qualify synthetic concurrent fencing and frozen handoff
         timeout-minutes: 5
         shell: bash
@@ -151,8 +161,17 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: synthetic-clickhouse-recovery
+          overwrite: true
           path: qualification-evidence/synthetic-clickhouse-recovery.json
           if-no-files-found: error
+          retention-days: 30
+      - name: Retain ClickHouse receipt for cross-job binding
+        uses: actions/upload-artifact@v4
+        with:
+          name: independent-clickhouse-recovery-${{ github.run_id }}
+          path: qualification-evidence/synthetic-clickhouse-recovery.json
+          if-no-files-found: error
+          overwrite: true
           retention-days: 30
       # ClickHouse-backed tests (also #[ignore]d by default). The Binance
       # live-network tests (apexes-market-data live_ingestion, testnet) are
@@ -243,3 +262,31 @@ jobs:
         run: |
           printf 'lint=%s test=%s docker=%s\n' "$LINT_RESULT" "$TEST_RESULT" "$DOCKER_RESULT"
           test "$LINT_RESULT" = success && test "$TEST_RESULT" = success && test "$DOCKER_RESULT" = success
+      - uses: actions/checkout@v4
+      - name: Download PostgreSQL receipt from this workflow run
+        uses: actions/download-artifact@v4
+        with:
+          name: independent-postgres-recovery-${{ github.run_id }}
+          path: ${{ runner.temp }}/independent-pg
+      - name: Download ClickHouse receipt from this workflow run
+        uses: actions/download-artifact@v4
+        with:
+          name: independent-clickhouse-recovery-${{ github.run_id }}
+          path: ${{ runner.temp }}/independent-ch
+      - name: Bind independent synthetic recovery evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p qualification-evidence
+          python3 scripts/qualify_paired_recovery_evidence.py \
+            --postgres "$RUNNER_TEMP/independent-pg/synthetic-postgres-recovery.json" \
+            --clickhouse "$RUNNER_TEMP/independent-ch/synthetic-clickhouse-recovery.json" \
+            --run-id "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" \
+            | tee qualification-evidence/independent-synthetic-recovery.json
+      - name: Retain combined independent recovery evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: independent-synthetic-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: qualification-evidence/independent-synthetic-recovery.json
+          if-no-files-found: error
+          retention-days: 30
