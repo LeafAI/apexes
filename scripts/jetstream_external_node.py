@@ -69,17 +69,47 @@ def load_bundle(root):
     return manifest, credentials
 
 
+def verify_certificate(root, address):
+    # Verify one private snapshot; the caller must keep the original bundle
+    # immutable until NATS has opened its own configuration and key files.
+    inputs = {"ca.pem": private_file(root / "ca.pem"),
+              "node.key": private_file(root / "node.key"),
+              "node.pem": read_file(root / "node.pem", private=False)}
+    for name in ("ca.pem", "node.pem"):
+        if not re.fullmatch(r"\s*-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*", inputs[name]):
+            raise ValueError("expected single qualification certificate")
+    with tempfile.TemporaryDirectory(prefix="apexes-node-pki-") as directory:
+        snapshot = pathlib.Path(directory)
+        for name, data in inputs.items():
+            private_write(snapshot / name, data)
+        def run(*args):
+            result = subprocess.run(["openssl", *args], cwd=snapshot,
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+            if result.returncode:
+                raise ValueError("qualification certificate verification failed")
+            return result.stdout
+        for purpose in ("sslserver", "sslclient"):
+            run("verify", "-CAfile", "ca.pem", "-no-CApath", "-no-CAstore",
+                "-purpose", purpose, "-verify_ip", address, "-x509_strict", "node.pem")
+        san = run("x509", "-in", "node.pem", "-noout", "-ext", "subjectAltName")
+        if san.decode("ascii").splitlines()[-1].strip() != "IP Address:" + address:
+            raise ValueError("qualification certificate IP SAN mismatch")
+        eku = run("x509", "-in", "node.pem", "-noout", "-ext", "extendedKeyUsage")
+        if set(eku.decode("ascii").splitlines()[-1].strip().split(", ")) != {
+                "TLS Web Server Authentication", "TLS Web Client Authentication"}:
+            raise ValueError("qualification certificate purpose mismatch")
+        if run("x509", "-in", "node.pem", "-noout", "-pubkey") != run(
+                "pkey", "-in", "node.key", "-passin", "pass:", "-pubout"):
+            raise ValueError("qualification certificate key mismatch")
+
+
 def validate_node(root, name):
     manifest, credentials = load_bundle(root)
     if private_file(root / "nats.conf") != node_config(manifest, name):
         raise ValueError("broker configuration differs from generated configuration")
     if private_file(root / "accounts.conf") != ACCOUNTS.read_text():
         raise ValueError("account permissions differ from checked-in configuration")
-    private_file(root / "node.key")
-    # Leaf certificates are public; directory still restricts access.
-    cert = root / "node.pem"
-    if cert.is_symlink() or not cert.is_file():
-        raise ValueError("missing node certificate")
+    verify_certificate(root, manifest["nodes"][name])
     return manifest, credentials
 
 
