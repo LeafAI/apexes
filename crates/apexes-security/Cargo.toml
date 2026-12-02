@@ -12,6 +12,8 @@ chrono = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 
+ring = "0.17"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }
