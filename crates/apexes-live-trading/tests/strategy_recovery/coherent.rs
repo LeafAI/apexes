@@ -5461,6 +5461,51 @@ async fn committed_timer_continued_runtime_retention_and_history() {
     );
     assert!(trace.lock().unwrap().is_empty());
 
+    // Even the final segment's malformed receipt must be refused before
+    // replaying the original or any intermediate strategy callback.
+    let mut malformed_closing = second.closing.clone();
+    malformed_closing.envelope_sha256 = "F".repeat(64);
+    let malformed_segments = [
+        TimerHistorySegment {
+            link: &first.link,
+            evidence: &first.timers,
+            closing: &first.closing,
+        },
+        TimerHistorySegment {
+            link: &second.link,
+            evidence: &second.timers,
+            closing: &malformed_closing,
+        },
+    ];
+    assert!(
+        TimerHistoryReceipt::build(
+            opening.checkpoint,
+            previous,
+            opening.scope,
+            &malformed_segments
+        )
+        .is_err()
+    );
+    let replay = probe(None);
+    let trace = replay.trace.clone();
+    assert!(
+        inspect_committed_timer_history(
+            &mut store,
+            &fixture.url,
+            &retained,
+            &history,
+            &malformed_segments,
+            replay,
+            |s, _, _| {
+                s.replay_market();
+                Ok(())
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert!(trace.lock().unwrap().is_empty());
+
     // No order-capable runtime is supplied, even when the strategy emits
     // an intent; the shared loop must abort rather than record a rejection.
     let mut candidate = probe(None);
