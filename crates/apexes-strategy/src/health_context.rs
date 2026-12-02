@@ -17,3 +17,14 @@ pub struct HealthObservation {
     pub kill_switch_engaged: bool,
     pub blocks_submissions: bool,
 }
+
+impl HealthObservation {
+    /// Readiness of the managed OMS submission gate only. Unmanaged gates
+    /// have no managed readiness, even if their kill switch is disengaged.
+    /// A ready snapshot is not permission to submit an order.
+    pub fn managed_gate_ready(&self) -> Option<bool> {
+        self.phase.map(|phase| {
+            phase == HealthPhase::Running && !self.kill_switch_engaged && !self.blocks_submissions
+        })
+    }
+}
