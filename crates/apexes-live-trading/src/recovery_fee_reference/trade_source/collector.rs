@@ -147,3 +147,115 @@ impl VerifiedCollectorOutput {
         trades.verify_wire(self.wire_selection(), instruments, inspected_at)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn at(ms: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(ms).unwrap()
+    }
+    fn row(id: u64, time: i64) -> serde_json::Value {
+        json!({"e":"trade","E":time,"s":"BTCUSDT","t":id,"p":"100.01","q":"0.01","T":time,"m":false})
+    }
+    fn fixture() -> (CollectorCompletion, Vec<u8>) {
+        let wire = serde_json::to_vec(&vec![row(10, 100), row(11, 150), row(12, 201)]).unwrap();
+        let c = CollectorCompletion {
+            version: 1,
+            network: BinanceNetwork::Testnet,
+            symbol: "BTCUSDT".into(),
+            start: at(100),
+            end: at(200),
+            started_at: at(50),
+            finished_at: at(250),
+            wire_sha256: format!("{:x}", Sha256::digest(&wire)),
+            wire_bytes: wire.len(),
+            upstream_completeness_verified: false,
+        };
+        (c, wire)
+    }
+    fn selection(hash: &str) -> CollectorSelection<'_> {
+        CollectorSelection {
+            receipt_sha256: hash,
+            network: BinanceNetwork::Testnet,
+            symbol: "BTCUSDT",
+            start: at(100),
+            end: at(200),
+            inspected_at: at(300),
+        }
+    }
+    fn verify(c: &CollectorCompletion, wire: Vec<u8>) -> Result<VerifiedCollectorOutput, E> {
+        let receipt = serde_json::to_vec(c).unwrap();
+        let hash = format!("{:x}", Sha256::digest(&receipt));
+        selection(&hash).verify(&receipt, wire)
+    }
+    #[test]
+    fn selected_completion_refuses_wrong_scope_and_claims() {
+        let (c, wire) = fixture();
+        assert!(verify(&c, wire.clone()).is_ok());
+        for changed in [
+            CollectorCompletion {
+                network: BinanceNetwork::Mainnet,
+                ..c.clone()
+            },
+            CollectorCompletion {
+                upstream_completeness_verified: true,
+                ..c.clone()
+            },
+            CollectorCompletion {
+                started_at: c.start,
+                ..c.clone()
+            },
+            CollectorCompletion {
+                finished_at: at(301),
+                ..c.clone()
+            },
+            CollectorCompletion {
+                wire_bytes: 1,
+                ..c.clone()
+            },
+        ] {
+            assert!(verify(&changed, wire.clone()).is_err());
+        }
+        let receipt = serde_json::to_vec(&c).unwrap();
+        assert!(selection(&"0".repeat(64)).verify(&receipt, wire).is_err());
+    }
+    #[test]
+    fn rehashed_malformed_or_incomplete_wire_refuses() {
+        let (c, _) = fixture();
+        for rows in [
+            vec![row(10, 100), row(12, 201)],
+            vec![row(11, 150), row(12, 201)],
+            vec![row(10, 100), row(11, 200)],
+            vec![row(10, 100), row(11, 301)],
+            vec![row(10, 100), row(11, 99), row(12, 201)],
+        ] {
+            let wire = serde_json::to_vec(&rows).unwrap();
+            let changed = CollectorCompletion {
+                wire_sha256: format!("{:x}", Sha256::digest(&wire)),
+                wire_bytes: wire.len(),
+                ..c.clone()
+            };
+            assert!(verify(&changed, wire).is_err());
+        }
+    }
+    #[test]
+    fn bounded_directory_readback_checks_independent_digest() {
+        let (c, wire) = fixture();
+        let dir =
+            std::env::temp_dir().join(format!("apexes-collector-read-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let receipt = serde_json::to_vec(&c).unwrap();
+        let hash = format!("{:x}", Sha256::digest(&receipt));
+        std::fs::write(dir.join("trades.json"), &wire).unwrap();
+        assert!(selection(&hash).read(&dir).is_err());
+        std::fs::write(dir.join("completion.json"), &receipt).unwrap();
+        assert_eq!(
+            selection(&hash).read(&dir).unwrap().wire_selection().bytes,
+            wire
+        );
+        std::fs::write(dir.join("trades.json"), b"[]").unwrap();
+        assert!(selection(&hash).read(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
