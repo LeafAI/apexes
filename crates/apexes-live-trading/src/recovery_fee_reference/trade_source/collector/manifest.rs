@@ -114,3 +114,101 @@ impl CollectorManifestSelection<'_> {
         Ok(outputs)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recovery_fee_reference::trade_source::collector::CollectorCompletion;
+    use serde_json::json;
+
+    fn at(ms: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(ms).unwrap()
+    }
+    fn fixture(dir: &Path) -> Manifest {
+        let mut entries = Vec::new();
+        for symbol in ["BTCUSDT", "ETHUSDT"] {
+            let child = dir.join(symbol);
+            std::fs::create_dir(&child).unwrap();
+            let wire = serde_json::to_vec(&[100, 201].iter().enumerate().map(|(i, t)| json!({"e":"trade","E":t,"s":symbol,"t":i+1,"p":"1","q":"1","T":t,"m":false})).collect::<Vec<_>>()).unwrap();
+            let c = CollectorCompletion {
+                version: 1,
+                network: BinanceNetwork::Testnet,
+                symbol: symbol.into(),
+                start: at(100),
+                end: at(200),
+                started_at: at(50),
+                finished_at: at(250),
+                wire_sha256: format!("{:x}", Sha256::digest(&wire)),
+                wire_bytes: wire.len(),
+                upstream_completeness_verified: false,
+            };
+            let receipt = serde_json::to_vec(&c).unwrap();
+            std::fs::write(child.join("completion.json"), &receipt).unwrap();
+            std::fs::write(child.join("trades.json"), wire).unwrap();
+            entries.push(Entry {
+                symbol: symbol.into(),
+                completion_sha256: format!("{:x}", Sha256::digest(&receipt)),
+            });
+        }
+        Manifest {
+            version: 1,
+            network: BinanceNetwork::Testnet,
+            start: at(100),
+            end: at(200),
+            entries,
+            upstream_completeness_verified: false,
+        }
+    }
+    fn selection<'a>(hash: &'a str, symbols: &'a [String]) -> CollectorManifestSelection<'a> {
+        CollectorManifestSelection {
+            sha256: hash,
+            network: BinanceNetwork::Testnet,
+            symbols,
+            start: at(100),
+            end: at(200),
+            inspected_at: at(300),
+        }
+    }
+    #[test]
+    fn requires_selected_terminal_manifest_and_every_exact_child() {
+        let dir =
+            std::env::temp_dir().join(format!("apexes-trade-manifest-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let manifest = fixture(&dir);
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let scope = vec!["ETHUSDT".into(), "BTCUSDT".into()];
+        let selected = selection(&hash, &scope);
+        assert!(selected.read(&dir).is_err());
+        std::fs::write(dir.join("set-completion.json"), &bytes).unwrap();
+        assert_eq!(selected.read(&dir).unwrap().len(), 2);
+        assert!(selection(&"0".repeat(64), &scope).read(&dir).is_err());
+        assert!(selection(&hash, &scope[..1]).read(&dir).is_err());
+        std::fs::write(dir.join("BTCUSDT/trades.json"), b"[]").unwrap();
+        assert!(selected.read(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn rehashed_manifest_refuses_unsafe_or_duplicate_symbols_and_false_claims() {
+        let scope = vec!["BTCUSDT".into(), "ETHUSDT".into()];
+        let m = json!({"version":1,"network":"testnet","start":at(100),"end":at(200),"entries":[{"symbol":"BTCUSDT","completion_sha256":"a".repeat(64)},{"symbol":"ETHUSDT","completion_sha256":"b".repeat(64)}],"upstream_completeness_verified":false});
+        let verify = |v: serde_json::Value| {
+            let manifest: Manifest = serde_json::from_value(v).unwrap();
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            let hash = format!("{:x}", Sha256::digest(&bytes));
+            selection(&hash, &scope).decode(&bytes)
+        };
+        assert!(verify(m.clone()).is_ok());
+        for symbol in ["../ETHUSDT", "BTCUSDT", "BNBUSDT"] {
+            let mut bad = m.clone();
+            bad["entries"][1]["symbol"] = json!(symbol);
+            assert!(verify(bad).is_err());
+        }
+        let mut bad = m.clone();
+        bad["upstream_completeness_verified"] = json!(true);
+        assert!(verify(bad).is_err());
+        let mut bad = m;
+        bad["network"] = json!("mainnet");
+        assert!(verify(bad).is_err());
+    }
+}
