@@ -86,3 +86,87 @@ def validate_policy(policy, as_of):
     require(type(holds) is list and len(holds) <= MAX_PAIRS, "invalid holds")
     require(len({ident(item) for item in holds}) == len(holds), "duplicate hold")
     return policy
+
+
+def read_regular(root, name, size, *, metadata=False):
+    name = ident(name)
+    require(name not in (".", ".."), "invalid file name")
+    limit = MAX_METADATA if metadata else MAX_ARTIFACT
+    integer(size, 1, limit)
+    # O_NONBLOCK also avoids blocking on a malicious FIFO before fstat.
+    fd = os.open(root / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_size == size,
+                "unexpected file type or size")
+        hasher = hashlib.sha256()
+        remaining = size
+        pieces = []
+        while remaining:
+            chunk = stream.read(min(1024 * 1024, remaining))
+            require(bool(chunk), "short read")
+            hasher.update(chunk)
+            if metadata:
+                pieces.append(chunk)
+            remaining -= len(chunk)
+        require(not stream.read(1), "unexpected trailing bytes")
+        after = os.fstat(stream.fileno())
+        require((before.st_size, before.st_mtime_ns, before.st_ctime_ns) ==
+                (after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+                "file changed while reading")
+    return hasher.hexdigest(), b"".join(pieces)
+
+
+def checked_file(root, spec, used, *, metadata=False):
+    fields(spec, ("file", "bytes", "sha256"))
+    name = ident(spec["file"])
+    require(name not in used, "reused evidence path")
+    used.add(name)
+    actual, data = read_regular(root, name, spec["bytes"], metadata=metadata)
+    require(actual == sha(spec["sha256"]), "artifact digest mismatch")
+    return data
+
+
+def validate_inventory(inventory, policy, as_of, root):
+    fields(inventory, ("schema_version", "deployment", "pairs"))
+    integer(inventory["schema_version"], 1, 1)
+    require(inventory["deployment"] == policy["deployment"], "deployment mismatch")
+    pairs = inventory["pairs"]
+    require(type(pairs) is list and 0 < len(pairs) <= MAX_PAIRS,
+            "invalid inventory size")
+    used, ids, hashes = set(), set(), set()
+    validated = []
+    for pair in pairs:
+        fields(pair, ("id", "postgres", "clickhouse", "restore_evidence"))
+        pair_id = ident(pair["id"])
+        require(pair_id not in ids, "duplicate pair")
+        ids.add(pair_id)
+        times, artifacts = [], {}
+        for engine in ENGINES:
+            artifact = pair[engine]
+            fields(artifact, ("kind", "captured_at", "file", "bytes", "sha256"))
+            require(artifact["kind"] == "full", "only full backups supported")
+            times.append(integer(artifact["captured_at"], 1, as_of))
+            spec = {key: artifact[key] for key in ("file", "bytes", "sha256")}
+            checked_file(root, spec, used)
+            key = (engine, spec["sha256"])
+            require(key not in hashes, "backup reused in another pair")
+            hashes.add(key)
+            artifacts[engine] = spec["sha256"]
+        require(max(times) - min(times) <= policy["max_pair_skew_seconds"],
+                "pair time skew exceeds policy")
+        evidence = parse(checked_file(root, pair["restore_evidence"], used, metadata=True))
+        fields(evidence, ("schema_version", "deployment", "pair_id", "artifacts",
+                          "restored_at", "reviewer", "result"))
+        integer(evidence["schema_version"], 1, 1)
+        require(evidence["deployment"] == policy["deployment"] and
+                evidence["pair_id"] == pair_id and evidence["artifacts"] == artifacts,
+                "restore evidence binding mismatch")
+        ident(evidence["reviewer"])
+        require(evidence["result"] == "passed", "restore not reported successful")
+        restored = integer(evidence["restored_at"], max(times), as_of)
+        validated.append({"id": pair_id, "captured_at": min(times),
+                          "restored_at": restored,
+                          "restore_fresh": as_of - restored <= policy["max_restore_age_days"] * DAY})
+    require(set(policy["holds"]) <= ids, "hold refers to absent inventory pair")
+    return sorted(validated, key=lambda pair: (-pair["captured_at"], pair["id"]))
