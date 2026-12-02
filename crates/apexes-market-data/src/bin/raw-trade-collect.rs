@@ -130,3 +130,85 @@ async fn main() -> std::process::ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_explicit_network_and_bounded_wait() {
+        let args = [
+            "raw-trade-collect",
+            "--symbol",
+            "BTCUSDT",
+            "--start",
+            "2026-12-03T00:00:00Z",
+            "--end",
+            "2026-12-03T00:00:01Z",
+            "--max-wait-seconds",
+            "10",
+            "--output",
+            "capture",
+        ];
+        assert!(Args::try_parse_from(args).is_err());
+        let mut explicit = args.to_vec();
+        explicit.extend(["--network", "testnet"]);
+        assert_eq!(
+            Args::try_parse_from(&explicit).unwrap().network,
+            BinanceNetwork::Testnet
+        );
+        explicit[8] = "601";
+        assert!(Args::try_parse_from(&explicit).is_err());
+    }
+
+    #[test]
+    fn durable_completion_commits_exact_bytes_and_refuses_replacement() {
+        let root =
+            std::env::temp_dir().join(format!("apexes-trade-collector-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let output = root.join("capture");
+        let wire = b"[ {\"e\":\"trade\"} ]";
+        let start = DateTime::<Utc>::from_timestamp_millis(1800000000000).unwrap();
+        let completion = Completion {
+            version: 1,
+            network: BinanceNetwork::Testnet,
+            symbol: "BTCUSDT",
+            start,
+            end: start + chrono::TimeDelta::seconds(1),
+            started_at: start - chrono::TimeDelta::seconds(1),
+            finished_at: start + chrono::TimeDelta::seconds(2),
+            wire_sha256: format!("{:x}", Sha256::digest(wire)),
+            wire_bytes: wire.len(),
+            upstream_completeness_verified: false,
+        };
+        retain(&output, wire, &completion).unwrap();
+        assert!(retain(&output, b"different", &completion).is_err());
+        assert_eq!(std::fs::read(output.join("trades.json")).unwrap(), wire);
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.join("completion.json")).unwrap())
+                .unwrap();
+        assert_eq!(receipt["wire_sha256"], completion.wire_sha256);
+        assert_eq!(receipt["wire_bytes"], wire.len());
+        assert_eq!(receipt["network"], "testnet");
+        assert_eq!(receipt["upstream_completeness_verified"], false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            for file in ["trades.json", "completion.json"] {
+                assert_eq!(
+                    std::fs::metadata(output.join(file))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
