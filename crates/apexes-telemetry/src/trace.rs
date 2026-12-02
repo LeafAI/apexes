@@ -221,7 +221,10 @@ fn rejected_spans(body: &[u8], submitted: usize) -> Option<usize> {
         }
         Some(value) => usize::try_from(value.as_u64()?).ok()?,
     };
-    if partial.get("errorMessage").is_some_and(|value| !value.is_string()) {
+    if partial
+        .get("errorMessage")
+        .is_some_and(|value| !value.is_string())
+    {
         return None;
     }
     (rejected <= submitted).then_some(rejected)
@@ -233,13 +236,21 @@ async fn send_batch(
     service: Service,
     batch: &[Record],
 ) -> usize {
-    let Ok(mut response) = client.post(endpoint).json(&payload(service, batch)).send().await else {
+    let Ok(mut response) = client
+        .post(endpoint)
+        .json(&payload(service, batch))
+        .send()
+        .await
+    else {
         return batch.len();
     };
     if response.status() != reqwest::StatusCode::OK {
         return batch.len();
     }
-    if response.content_length().is_some_and(|size| size > MAX_RESPONSE_BYTES as u64) {
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_RESPONSE_BYTES as u64)
+    {
         return batch.len();
     }
     let mut body = Vec::new();
@@ -414,6 +425,36 @@ mod tests {
         assert_eq!(current(), None);
     }
 
+    #[test]
+    fn partial_rejection_counts_are_exact_and_bounded() {
+        for (body, expected) in [
+            (r#"{}"#, Some(0)),
+            (r#"{"partialSuccess":{}}"#, Some(0)),
+            (
+                r#"{"partialSuccess":{"rejectedSpans":"0","errorMessage":"warning"}}"#,
+                Some(0),
+            ),
+            (r#"{"partialSuccess":{"rejectedSpans":"2"}}"#, Some(2)),
+            (r#"{"partialSuccess":{"rejectedSpans":3}}"#, Some(3)),
+            (r#"{"partialSuccess":{"rejectedSpans":"4"}}"#, None),
+            (r#"{"partialSuccess":{"rejectedSpans":-1}}"#, None),
+            (r#"{"partialSuccess":{"rejectedSpans":1.5}}"#, None),
+            (r#"{"partialSuccess":{"rejectedSpans":true}}"#, None),
+            (
+                r#"{"partialSuccess":{"rejectedSpans":"184467440737095516160"}}"#,
+                None,
+            ),
+            (r#"{"partialSuccess":{"rejectedSpans":"+1"}}"#, None),
+            (r#"{"partialSuccess":{"rejectedSpans":null}}"#, None),
+            (r#"{"partialSuccess":{"errorMessage":42}}"#, None),
+            (r#"{"partialSuccess":[]}"#, None),
+            ("null", None),
+            ("", None),
+        ] {
+            assert_eq!(rejected_spans(body.as_bytes(), 3), expected, "{body}");
+        }
+    }
+
     #[tokio::test]
     async fn otlp_http_delivery_and_failure_are_distinct() {
         use wiremock::matchers::{body_json, method, path};
@@ -426,7 +467,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/traces"))
             .and(body_json(payload(Service::MarketGateway, &batch)))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
             .expect(1)
             .mount(&collector)
             .await;
@@ -437,23 +478,25 @@ mod tests {
             .mount(&collector)
             .await;
         let client = local_client().unwrap();
-        assert!(
+        assert_eq!(
             send_batch(
                 &client,
                 &format!("{}/v1/traces", collector.uri()),
                 Service::MarketGateway,
                 &batch,
             )
-            .await
+            .await,
+            0
         );
-        assert!(
-            !send_batch(
+        assert_eq!(
+            send_batch(
                 &client,
                 &format!("{}/unavailable", collector.uri()),
                 Service::MarketGateway,
                 &batch,
             )
-            .await
+            .await,
+            1
         );
         collector.verify().await;
     }
