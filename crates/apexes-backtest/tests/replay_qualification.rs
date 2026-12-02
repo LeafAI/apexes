@@ -1921,10 +1921,55 @@ fn selected_historical_rule_evidence_is_verified_before_callbacks_and_retained()
         HistoricalRuleEvidence, HistoricalRuleSelection,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Probe(Arc<AtomicUsize>);
+    struct Probe {
+        callbacks: Arc<AtomicUsize>,
+        selected: Option<HistoricalRuleSelection>,
+        inner: apexes_strategy::drift_dsl::DriftScriptStrategy,
+    }
     impl Strategy for Probe {
-        fn on_market_event(&mut self, _: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
-            self.0.fetch_add(1, Ordering::SeqCst);
+        fn on_market_event(
+            &mut self,
+            event: &MarketEvent,
+            ctx: &StrategyContext,
+        ) -> Vec<OrderIntent> {
+            use apexes_strategy::RuleContextSource;
+            let market = ctx.market.unwrap();
+            match &self.selected {
+                Some(selected) => {
+                    assert_eq!(
+                        market.rules_source(),
+                        Some(RuleContextSource::SelectedHistoricalSimulatedIoc)
+                    );
+                    let evidence = market.historical_rules().unwrap();
+                    assert_eq!(evidence.expected_sha256, selected.expected_sha256);
+                    assert_eq!(evidence.source_id, selected.evidence.source_id);
+                    assert_eq!(evidence.published_at, selected.evidence.published_at);
+                    assert_eq!(evidence.effective_from, selected.evidence.effective_from);
+                    assert_eq!(
+                        evidence.effective_until_exclusive,
+                        selected.evidence.effective_until_exclusive
+                    );
+                    assert!(evidence.covers(ctx.now));
+                }
+                None => {
+                    assert_eq!(
+                        market.rules_source(),
+                        Some(RuleContextSource::SimulatedBoundedSpotIoc)
+                    );
+                    assert!(market.historical_rules().is_none());
+                }
+            }
+            let markers = self.inner.on_market_event(event, ctx);
+            assert_eq!(markers.len(), 1);
+            assert_eq!(
+                markers[0].quantity,
+                if self.selected.is_some() {
+                    dec!(2)
+                } else {
+                    dec!(1)
+                }
+            );
+            self.callbacks.fetch_add(1, Ordering::SeqCst);
             Vec::new()
         }
     }
@@ -1982,7 +2027,15 @@ fn selected_historical_rule_evidence_is_verified_before_callbacks_and_retained()
             configuration(AssetClass::Spot, None),
             &registry,
             InMemoryMarketDataSource::new(events.clone()),
-            Probe(callbacks.clone()),
+            Probe {
+                callbacks: callbacks.clone(),
+                selected: (case == 0).then(|| selection.clone()),
+                inner: apexes_strategy::drift_dsl::DriftScriptStrategy::from_file(
+                    &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/fixtures/selected_rule_context.drift"),
+                )
+                .unwrap(),
+            },
         ));
         if case == 0 || case == 4 {
             let report = result.unwrap();

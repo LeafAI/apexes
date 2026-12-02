@@ -34,6 +34,22 @@ fn rules_value(rules: &SymbolRules) -> DriftValue {
     ])
 }
 
+fn historical_rules_value(evidence: &crate::HistoricalRuleContext) -> DriftValue {
+    object([
+        ("source_id", string(&evidence.source_id)),
+        ("expected_sha256", string(&evidence.expected_sha256)),
+        ("published_at", string(&evidence.published_at.to_rfc3339())),
+        (
+            "effective_from",
+            string(&evidence.effective_from.to_rfc3339()),
+        ),
+        (
+            "effective_until_exclusive",
+            string(&evidence.effective_until_exclusive.to_rfc3339()),
+        ),
+    ])
+}
+
 fn market_value(market: InstrumentContext<'_>) -> DriftValue {
     let instrument = market.instrument();
     let asset_class = match instrument.asset_class {
@@ -72,6 +88,12 @@ fn market_value(market: InstrumentContext<'_>) -> DriftValue {
             market.rules().map_or(DriftValue::Null, rules_value),
         ),
         (
+            "historical_rules",
+            market
+                .historical_rules()
+                .map_or(DriftValue::Null, historical_rules_value),
+        ),
+        (
             "rules_source",
             market
                 .rules_source()
@@ -79,6 +101,9 @@ fn market_value(market: InstrumentContext<'_>) -> DriftValue {
                     crate::RuleContextSource::SessionSupplied => string("session_supplied"),
                     crate::RuleContextSource::SimulatedBoundedSpotIoc => {
                         string("simulated_bounded_spot_ioc")
+                    }
+                    crate::RuleContextSource::SelectedHistoricalSimulatedIoc => {
+                        string("selected_historical_simulated_ioc")
                     }
                 }),
         ),

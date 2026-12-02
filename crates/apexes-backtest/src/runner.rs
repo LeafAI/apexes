@@ -334,9 +334,10 @@ pub async fn run_backtest(
             .with_depth_policy(depth)
             .with_replay_identity(replay_identity),
     ));
-    let executor: Arc<dyn OrderExecutor> = Arc::new(MatchingEngineOrderExecutor::new(Arc::clone(
-        &matching_engine,
-    )));
+    let executor: Arc<dyn OrderExecutor> = Arc::new(
+        MatchingEngineOrderExecutor::new(Arc::clone(&matching_engine))
+            .with_verified_historical_rules(historical_rule_selection.as_ref()),
+    );
     let child_order_sink = Arc::new(
         crate::ems_adapter::MatchingEngineChildOrderSink::new(Arc::clone(&matching_engine))
             .with_event_latency(match latency {

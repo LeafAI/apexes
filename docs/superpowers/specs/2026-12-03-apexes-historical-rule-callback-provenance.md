@@ -1,0 +1,5 @@
+# F04.03 — Selected historical rule callback provenance
+
+The offline runner exposes independently selected local historical rule evidence after verifying the dataset, rule commitment, modeled execution policy and observation coverage. Native `InstrumentContext::historical_rules()` carries the source identifier, expected digest, declared publication time and half-open effective interval. The rule source is `SelectedHistoricalSimulatedIoc` only for a modeled IOC rule observation covered at callback time; session-supplied rules retain precedence. Missing or non-covering evidence does not upgrade the ordinary modeled source.
+
+Drift exposes the corresponding `ctx.market.rules_source` value `selected_historical_simulated_ioc` and a detached `ctx.market.historical_rules` object (source_id, expected_sha256, and RFC 3339 timestamp strings). Absent evidence is null. Ordinary paper/live executors retain their prior source semantics. These fields describe local selected evidence, not authenticated exchange rules, upstream completeness, a live fee quote, or an order admission decision. No execution or valuation logic changes.

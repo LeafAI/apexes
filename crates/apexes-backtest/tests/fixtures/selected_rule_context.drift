@@ -1,0 +1,14 @@
+function on_market_event(event, ctx) {
+    let market = ctx.market;
+    if (market == null || market.rules == null || market.rules.min_notional != 5) { return []; }
+    let amount = 1;
+    if (market.rules_source == "selected_historical_simulated_ioc") {
+        let evidence = market.historical_rules;
+        if (evidence == null || evidence.source_id != "synthetic rule export" ||
+            evidence.expected_sha256 == null || evidence.published_at == null ||
+            evidence.effective_from == null || evidence.effective_until_exclusive == null) { return []; }
+        amount = 2;
+    } else if (market.rules_source != "simulated_bounded_spot_ioc" || market.historical_rules != null) { return []; }
+    return [{symbol: event.symbol, venue: event.venue, asset_class: market.asset_class,
+        side: "buy", order_type: "market", quantity: amount}];
+}

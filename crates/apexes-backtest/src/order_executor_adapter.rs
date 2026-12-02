@@ -36,6 +36,7 @@ use crate::matching_engine::MatchingEngine;
 /// through one single order book, not two independent simulations.
 pub struct MatchingEngineOrderExecutor {
     engine: Arc<Mutex<MatchingEngine>>,
+    historical_rules: Option<apexes_strategy::HistoricalRuleContext>,
     /// Working orders only, matching the live OMS contract. Terminal
     /// orders are reported through submissions/fills and the OrderLog,
     /// not retained in the strategy's open-order view.
@@ -48,10 +49,26 @@ impl MatchingEngineOrderExecutor {
     pub fn new(engine: Arc<Mutex<MatchingEngine>>) -> Self {
         Self {
             engine,
+            historical_rules: None,
             open_orders: Mutex::new(HashMap::new()),
             completed: Mutex::new(Vec::new()),
             trigger_terminals: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Only the offline runner calls this after dataset and rule preflight.
+    pub(crate) fn with_verified_historical_rules(
+        mut self,
+        selection: Option<&crate::historical_rule_evidence::HistoricalRuleSelection>,
+    ) -> Self {
+        self.historical_rules = selection.map(|s| apexes_strategy::HistoricalRuleContext {
+            source_id: s.evidence.source_id.clone(),
+            expected_sha256: s.expected_sha256.clone(),
+            published_at: s.evidence.published_at,
+            effective_from: s.evidence.effective_from,
+            effective_until_exclusive: s.evidence.effective_until_exclusive,
+        });
+        self
     }
 
     /// Locks the shared `MatchingEngine`, recovering from poisoning by
@@ -171,6 +188,10 @@ impl OrderExecutor for MatchingEngineOrderExecutor {
             }
             crate::SimulatedExecution::UnrestrictedMarket => None,
         }
+    }
+
+    fn historical_ioc_rule_context(&self) -> Option<&apexes_strategy::HistoricalRuleContext> {
+        self.historical_rules.as_ref()
     }
 
     fn cancel_simulated_working(&self) -> Result<Vec<OrderId>, ApexesError> {

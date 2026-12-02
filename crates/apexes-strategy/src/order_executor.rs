@@ -137,6 +137,12 @@ pub trait OrderExecutor: Send + Sync {
         None
     }
 
+    /// Optional independently selected, verified historical simulated rules.
+    /// Ordinary simulation and live executors expose no such evidence.
+    fn historical_ioc_rule_context(&self) -> Option<&crate::HistoricalRuleContext> {
+        None
+    }
+
     /// Optional snapshot of a real OMS submission gate. Simulation and
     /// unsupported executors do not imply a healthy live session.
     fn health_observation(&self) -> Option<crate::HealthObservation> {
