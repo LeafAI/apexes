@@ -861,6 +861,8 @@ fn health_context_drift_distinguishes_unknown_unmanaged_and_managed_phases() {
     with_runtime(|| {
         let mut strategy =
             DriftScriptStrategy::from_file(&fixture_path("health_context.drift")).unwrap();
+        let mut readiness =
+            DriftScriptStrategy::from_file(&fixture_path("managed_gate_readiness.drift")).unwrap();
         let event = sample_trade_event();
         let mut ctx = StrategyContext {
             health: None,
@@ -876,12 +878,14 @@ fn health_context_drift_distinguishes_unknown_unmanaged_and_managed_phases() {
             now: Utc::now(),
         };
         assert!(strategy.on_market_event(&event, &ctx).is_empty());
+        assert!(readiness.on_market_event(&event, &ctx).is_empty());
         for (phase, engaged, blocked) in [
             (None, false, false),
             (None, true, true),
             (Some(HealthPhase::Initializing), false, true),
             (Some(HealthPhase::Reconciling), false, true),
             (Some(HealthPhase::Running), false, false),
+            (Some(HealthPhase::Running), true, true),
             (Some(HealthPhase::Degraded), true, true),
             (Some(HealthPhase::Halted), true, true),
         ] {
@@ -892,8 +896,9 @@ fn health_context_drift_distinguishes_unknown_unmanaged_and_managed_phases() {
             });
             assert_eq!(
                 strategy.on_market_event(&event, &ctx).len(),
-                usize::from(phase == Some(HealthPhase::Running))
+                usize::from(phase == Some(HealthPhase::Running) && !engaged && !blocked)
             );
+            assert_eq!(readiness.on_market_event(&event, &ctx).len(), 1);
         }
     });
 }
