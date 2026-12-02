@@ -51,12 +51,33 @@ fn bounded_json(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, Strateg
     Ok(buffer.bytes)
 }
 
-fn body_digest(body: &Body) -> Result<String, StrategyRecoveryError> {
-    let bytes = bounded_json(body, MAX_BYTES)?;
-    let mut hash = Sha256::new();
-    hash.update(DOMAIN);
-    hash.update(bytes);
-    Ok(format!("{:x}", hash.finalize()))
+// Hash canonical JSON incrementally; the domain prefix is not part of the
+// encoded-body byte budget.
+fn bounded_digest(value: &impl Serialize, limit: usize) -> Result<String, StrategyRecoveryError> {
+    struct DigestWriter {
+        hash: Sha256,
+        remaining: usize,
+    }
+    impl std::io::Write for DigestWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.remaining = self
+                .remaining
+                .checked_sub(bytes.len())
+                .ok_or_else(|| std::io::Error::other("depth receipt exceeds encoded byte limit"))?;
+            self.hash.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = DigestWriter {
+        hash: Sha256::new(),
+        remaining: limit.min(MAX_BYTES),
+    };
+    writer.hash.update(DOMAIN);
+    serde_json::to_writer(&mut writer, value).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+    Ok(format!("{:x}", writer.hash.finalize()))
 }
 
 #[derive(Clone, Copy)]
@@ -473,14 +494,14 @@ impl ReferenceDepthSourceReceipt {
     }
     fn issue(body: Body) -> Result<Self, StrategyRecoveryError> {
         Self::validate_body(&body)?;
-        let sha256 = body_digest(&body)?;
+        let sha256 = bounded_digest(&body, MAX_BYTES)?;
         let receipt = Self { body, sha256 };
         receipt.encode_envelope()?;
         Ok(receipt)
     }
     fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
         Self::validate_body(&self.body)?;
-        if self.sha256 != body_digest(&self.body)? {
+        if self.sha256 != bounded_digest(&self.body, MAX_BYTES)? {
             return Err(StrategyRecoveryError::InvalidReceipt);
         }
         self.encode_envelope()
