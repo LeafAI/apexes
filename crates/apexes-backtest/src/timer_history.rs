@@ -71,6 +71,13 @@ impl TimerHistoryReceipt {
         if segments.is_empty() || segments.len() > MAX_SEGMENTS {
             return Err(E::Capacity);
         }
+        opening.validate_metadata().map_err(|_| E::Receipt)?;
+        for segment in segments {
+            segment
+                .closing
+                .validate_metadata()
+                .map_err(|_| E::Receipt)?;
+        }
         previous.verify(&previous.receipt, scope)?;
         let mut total = previous.encode_durable(scope)?.len();
         if total > MAX_BYTES || previous.pending.pending.watermark < opening.cursor.observed_at {
@@ -217,5 +224,32 @@ mod tests {
         );
         assert!(advance_market_cursor(cursor, &[turn(1, 99)]).is_err());
         assert!(advance_market_cursor(cursor, &[turn(1, 102), turn(2, 101)]).is_err());
+    }
+
+    #[test]
+    fn malformed_checkpoint_metadata_is_refused() {
+        let mut receipt = CheckpointReceipt {
+            identity: apexes_strategy::checkpoint::StateIdentity {
+                strategy: "timer".into(),
+                revision: "r1".into(),
+                config_sha256: "a".repeat(64),
+                scope: "spot".into(),
+                payload_version: 1,
+            },
+            cursor: StateCursor {
+                ordinal: 1,
+                observed_at: DateTime::<Utc>::from_timestamp(100, 0).unwrap(),
+            },
+            envelope_sha256: "b".repeat(64),
+        };
+        assert!(receipt.validate_metadata().is_ok());
+        receipt.envelope_sha256 = "B".repeat(64);
+        assert!(receipt.validate_metadata().is_err());
+        receipt.envelope_sha256 = "b".repeat(64);
+        receipt.cursor.ordinal = 0;
+        assert!(receipt.validate_metadata().is_err());
+        receipt.cursor.ordinal = 1;
+        receipt.identity.scope = "x".repeat(257);
+        assert!(receipt.validate_metadata().is_err());
     }
 }
