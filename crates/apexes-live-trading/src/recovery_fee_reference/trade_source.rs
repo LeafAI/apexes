@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 
 pub mod sequence;
+pub mod wire;
 
 const MAX_ROWS: usize = 8192;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
