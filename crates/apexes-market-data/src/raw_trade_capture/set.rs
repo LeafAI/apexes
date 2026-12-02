@@ -3,7 +3,7 @@ use super::{Interval, MAX_BYTES, MAX_ROWS, capture_interval};
 use apexes_core::binance_network::BinanceNetwork;
 use chrono::{DateTime, Utc};
 use futures::future::try_join_all;
-use std::{cell::Cell, collections::BTreeSet, future::Future, time::Duration};
+use std::{collections::BTreeSet, future::Future, sync::Mutex, time::Duration};
 
 /// Limit simultaneous connections and worst-case in-memory data.
 pub const MAX_SYMBOLS: usize = 8;
@@ -54,7 +54,7 @@ where
     {
         return Err("invalid common acquisition deadline".into());
     }
-    let capacity = Cell::new((0usize, 0usize));
+    let capacity = Mutex::new((0usize, 0usize));
     let tasks = symbols.iter().map(|symbol| async {
         let started_at = Utc::now();
         let wire = capture(symbol.clone()).await?;
@@ -65,7 +65,10 @@ where
         {
             return Err("invalid symbol capture result".to_string());
         }
-        capacity.set(extend_capacity(capacity.get(), &wire)?);
+        {
+            let mut total = capacity.lock().map_err(|_| "capture capacity poisoned")?;
+            *total = extend_capacity(*total, &wire)?;
+        }
         Ok(SymbolCapture {
             symbol: symbol.clone(),
             started_at,
@@ -246,6 +249,58 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert_eq!(dropped.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn aggregate_overflow_cancels_stalled_symbol_before_deadline() {
+        struct DropMarker(Arc<AtomicUsize>);
+        impl Drop for DropMarker {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let start = Utc::now() + chrono::TimeDelta::milliseconds(100);
+        let end = start + chrono::TimeDelta::milliseconds(20);
+        let symbols = vec!["BTCUSDT".into(), "ETHUSDT".into(), "SOLUSDT".into()];
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            acquire(&symbols, start, end, Duration::from_secs(10), |symbol| {
+                let marker = DropMarker(dropped.clone());
+                async move {
+                    let _marker = marker;
+                    if symbol == "SOLUSDT" {
+                        std::future::pending::<()>().await;
+                    }
+                    while Utc::now() <= end {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    let interior = if symbol == "BTCUSDT" { 4096 } else { 4097 };
+                    Ok(format!("[{}null]", "null,".repeat(interior + 1)).into_bytes())
+                }
+            }),
+        )
+        .await
+        .expect("capacity refusal must precede stalled connection deadline");
+        assert_eq!(
+            result.unwrap_err(),
+            "aggregate interior raw trades exceed limit"
+        );
+        assert_eq!(dropped.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn public_set_capture_future_remains_send() {
+        fn require_send<T: Send>(_: T) {}
+        let start = Utc::now() + chrono::TimeDelta::seconds(1);
+        let symbols = vec!["BTCUSDT".into()];
+        require_send(capture_set(
+            BinanceNetwork::Testnet,
+            &symbols,
+            start,
+            start + chrono::TimeDelta::seconds(1),
+            Duration::from_secs(5),
+        ));
     }
 
     #[tokio::test]
