@@ -115,3 +115,28 @@ impl<'a> InstrumentContext<'a> {
         self.instrument.symbol == event.symbol() && self.instrument.venue == event.venue()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeDelta;
+
+    #[test]
+    fn historical_provenance_interval_is_half_open_and_causal() {
+        let start = DateTime::from_timestamp(100, 0).unwrap();
+        let end = start + TimeDelta::seconds(1);
+        let mut evidence = HistoricalRuleContext {
+            source_id: "fixture".into(),
+            expected_sha256: "a".repeat(64),
+            published_at: start,
+            effective_from: start,
+            effective_until_exclusive: end,
+        };
+        assert!(!evidence.covers(start - TimeDelta::nanoseconds(1)));
+        assert!(evidence.covers(start));
+        assert!(evidence.covers(end - TimeDelta::nanoseconds(1)));
+        assert!(!evidence.covers(end));
+        evidence.published_at = end;
+        assert!(!evidence.covers(start));
+    }
+}
