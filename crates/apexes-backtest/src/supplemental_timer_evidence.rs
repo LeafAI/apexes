@@ -70,6 +70,27 @@ fn terminal_status(order: &Order) -> Option<LiveTerminalStatus> {
 }
 
 impl SupplementalTimerReceipt {
+    /// Check the independently selected receipt's shape without opening or
+    /// replaying its payload. This does not establish receipt authenticity.
+    pub fn validate_metadata(&self) -> Result<(), TimerReplayError> {
+        let digest_valid = |digest: &str| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        if self.callbacks > MAX_CALLBACKS {
+            return Err(TimerReplayError::Capacity);
+        }
+        if self.version != if self.callbacks == 0 { 2 } else { 1 }
+            || !digest_valid(&self.pending_sha256)
+            || !digest_valid(&self.sha256)
+        {
+            return Err(TimerReplayError::Receipt);
+        }
+        Ok(())
+    }
+
     /// Commit exact notification payloads and placement relative to the
     /// independently selected pending/timing evidence. No raw execution
     /// source completeness or batch acknowledgement is asserted.
@@ -200,6 +221,7 @@ impl SupplementalTimerReceipt {
         scope: &[(Venue, String)],
         rows: &[SupplementalCallbackRow],
     ) -> Result<(), TimerReplayError> {
+        self.validate_metadata()?;
         if &Self::build(evidence, scope, rows)? != self {
             return Err(TimerReplayError::Receipt);
         }
