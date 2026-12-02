@@ -856,4 +856,47 @@ mod tests {
             Err(TimerReplayError::Order)
         ));
     }
+    #[test]
+    fn timer_receipt_preflight_refuses_invalid_scope_and_selection_metadata() {
+        let turns = sample();
+        let receipt = TimerReceipt::build(at(0), 3, &scope(), &turns).unwrap();
+        let mut maximum = scope();
+        maximum.extend((0..127).map(|i| (Venue::Binance, format!("SYMBOL{i}"))));
+        assert!(TimerReceipt::build(at(0), 3, &maximum, &turns).is_ok());
+        maximum.push((Venue::Binance, "EXCESS".into()));
+        for invalid in [
+            maximum,
+            vec![],
+            vec![(Venue::Binance, "X".repeat(129))],
+            vec![(Venue::Binance, "X\n".into())],
+            vec![scope()[0].clone(), scope()[0].clone()],
+        ] {
+            assert!(matches!(
+                TimerReceipt::build(at(0), 3, &invalid, &turns),
+                Err(TimerReplayError::Scope)
+            ));
+        }
+        let mut invalid_turns = turns.clone();
+        invalid_turns[0].ordinal = 0;
+        for digest in [
+            String::new(),
+            "a".repeat(63),
+            "A".repeat(64),
+            "g".repeat(64),
+        ] {
+            let mut invalid = receipt.clone();
+            invalid.sha256 = digest;
+            assert!(matches!(
+                invalid.verify(&scope(), &invalid_turns),
+                Err(TimerReplayError::Receipt)
+            ));
+        }
+        let mut invalid = receipt.clone();
+        invalid.turns += 1;
+        assert!(matches!(
+            invalid.verify(&scope(), &invalid_turns),
+            Err(TimerReplayError::Receipt)
+        ));
+        assert!(receipt.verify(&scope(), &turns).is_ok());
+    }
 }
