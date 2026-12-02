@@ -219,6 +219,12 @@ fn capital_value(capital: &HashMap<String, crate::CapitalObservation>) -> DriftV
                         ("ledger_balance", number(entry.ledger_balance)),
                         ("reserved", number(entry.reserved)),
                         ("unreserved", number(entry.unreserved)),
+                        (
+                            "reservation_shortfall",
+                            entry
+                                .reservation_shortfall()
+                                .map_or(DriftValue::Null, number),
+                        ),
                     ])
                 })
         })
