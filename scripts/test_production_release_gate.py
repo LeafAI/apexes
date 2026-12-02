@@ -161,6 +161,26 @@ class ReleaseGateTests(unittest.TestCase):
         with patch.object(gate, "MAX_MANIFEST", len(raw)-1), self.assertRaises(ValueError):
             verify_manifest(path, COMMIT, RELEASE, expected)
 
+    def test_observed_evidence_change_refused(self):
+        entry = self.manifest["gates"]["workspace_ci"]
+        path = self.root / entry["evidence"]
+        original = os.fstat
+        target_inode = path.stat().st_ino
+        calls = 0
+        def changed(fd):
+            nonlocal calls
+            info = original(fd)
+            if info.st_ino == target_inode:
+                calls += 1
+                if calls == 2:
+                    path.write_bytes(b"changed during verification")
+                    info = original(fd)
+            return info
+        with patch.object(gate.os, "fstat", side_effect=changed):
+            result = self.check()
+        self.assertFalse(result["dossier_complete"])
+        self.assertEqual(result["failures"], [{"gate": "workspace_ci", "reason": "file changed during read"}])
+
     def test_duplicate_json_keys_refused(self):
         with self.assertRaises(ValueError):
             json.loads('{"status":"blocked","status":"passed"}',
