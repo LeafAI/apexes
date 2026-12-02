@@ -1,4 +1,4 @@
-//! F04.03 — Read-only frozen simulated execution fee assumptions.
+//! F04.03 — Read-only frozen simulated fee and funding assumptions.
 //! This is not an exchange fee quote or a total execution cost estimate.
 use apexes_core::{AssetClass, Instrument, MarketEvent, Venue};
 use rust_decimal::Decimal;
@@ -18,6 +18,7 @@ pub struct CostObservation {
     quote_currency: String,
     maker_fee_bps: Decimal,
     taker_fee_bps: Decimal,
+    funding_rate_bps: Option<Decimal>,
 }
 
 impl CostObservation {
@@ -54,6 +55,7 @@ impl CostObservation {
             quote_currency: quote.clone(),
             maker_fee_bps,
             taker_fee_bps,
+            funding_rate_bps: None,
         })
     }
 
@@ -82,6 +84,34 @@ impl CostObservation {
     }
     pub fn taker_fee_bps(&self) -> Decimal {
         self.taker_fee_bps
+    }
+
+    /// Attach the session's fixed funding assumption, not an exchange rate.
+    /// Only unit-multiplier perpetual instruments supported by this cost
+    /// observation qualify. Disabled funding remains unavailable, not zero.
+    pub fn with_frozen_funding_rate(mut self, rate_bps: Option<Decimal>) -> Self {
+        self.funding_rate_bps = if self.asset_class == AssetClass::Perpetual {
+            rate_bps.filter(|rate| *rate > -Decimal::from(10000) && *rate < Decimal::from(10000))
+        } else {
+            None
+        };
+        self
+    }
+
+    pub fn funding_rate_bps(&self) -> Option<Decimal> {
+        self.funding_rate_bps
+    }
+
+    /// Hypothetical payment for one settlement at the supplied signed quote
+    /// notional: positive for long, negative for short. Positive result is
+    /// paid, negative is received. No mark price or timing is inferred.
+    pub fn estimate_funding_payment(&self, signed_quote_notional: Decimal) -> Option<Decimal> {
+        if signed_quote_notional.is_zero() {
+            return None;
+        }
+        signed_quote_notional
+            .checked_mul(self.funding_rate_bps?)?
+            .checked_div(Decimal::from(10000))
     }
 
     /// One hypothetical fill's fee, in quote currency, at a supplied
