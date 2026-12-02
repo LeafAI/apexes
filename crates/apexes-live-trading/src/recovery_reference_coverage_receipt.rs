@@ -321,6 +321,45 @@ mod tests {
     }
 
     #[test]
+    fn coverage_index_requires_valid_bounded_reference_metadata() {
+        let epoch = chrono::DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let reference = ObservationReceipt {
+            version: 1,
+            predecessor: StateCursor {
+                ordinal: 1,
+                observed_at: epoch,
+            },
+            through: StateCursor {
+                ordinal: 8193,
+                observed_at: epoch + TimeDelta::seconds(8192),
+            },
+            clock: ObservationClock::SourceAvailability,
+            count: 8192,
+            sha256: "a".repeat(64),
+        };
+        let coverage = Coverage::new(&reference).unwrap();
+        assert_eq!(coverage.covered.len(), 8192);
+        assert_eq!(coverage.complement().unwrap()[0].count, 8192);
+        let mut bad = reference.clone();
+        bad.count += 1;
+        bad.through.ordinal += 1;
+        assert!(Coverage::new(&bad).is_none());
+        let mut bad = reference.clone();
+        bad.count = usize::MAX;
+        assert!(Coverage::new(&bad).is_none());
+        let mut bad = reference.clone();
+        bad.through = bad.predecessor;
+        bad.count = 0;
+        assert!(Coverage::new(&bad).is_none());
+        let mut bad = reference.clone();
+        bad.sha256.make_ascii_uppercase();
+        assert!(Coverage::new(&bad).is_none());
+        let mut bad = reference.clone();
+        bad.through.observed_at = epoch - TimeDelta::seconds(1);
+        assert!(Coverage::new(&bad).is_none());
+    }
+
+    #[test]
     fn coverage_counts_union_and_exact_maximal_complement() {
         let epoch = chrono::DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
         let cursor = |ordinal| StateCursor {
