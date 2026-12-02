@@ -21,6 +21,7 @@ MAX_RTT_NS = NANO
 MAX_WALL_STEP_NS = 50_000_000
 MAX_ERROR_NS = 500_000_000
 MAX_RECEIPT_BYTES = 16 * 1024
+MAX_NTP_PACKET_BYTES = 512
 PROBE = [
     "cargo", "test", "-p", "apexes-market-data", "--test",
     "public_observation_clock", "--locked",
@@ -57,8 +58,8 @@ def validate(packet, request_stamp, start, end, elapsed):
     wall_check(start, end, elapsed)
     if elapsed > MAX_RTT_NS:
         raise ValueError("NTP round trip too long")
-    if len(packet) < 48:
-        raise ValueError("short NTP reply")
+    if not 48 <= len(packet) <= MAX_NTP_PACKET_BYTES:
+        raise ValueError("NTP reply size outside bounds")
     header, stratum = packet[:2]
     if header >> 6 == 3 or (header >> 3) & 7 not in (3, 4) or header & 7 != 4:
         raise ValueError("unsynchronized or invalid NTP server reply")
@@ -99,7 +100,7 @@ def replay_sample(evidence):
         packet_hex = evidence["response_hex"]
         if not isinstance(stamp_hex, str) or len(stamp_hex) != 16:
             raise ValueError("invalid retained request timestamp")
-        if not isinstance(packet_hex, str) or not 96 <= len(packet_hex) <= 1024:
+        if not isinstance(packet_hex, str) or not 96 <= len(packet_hex) <= 2 * MAX_NTP_PACKET_BYTES:
             raise ValueError("invalid retained response size")
         stamp, packet = bytes.fromhex(stamp_hex), bytes.fromhex(packet_hex)
         if stamp.hex() != stamp_hex or packet.hex() != packet_hex:
@@ -209,7 +210,7 @@ def sample(address):
         start = time.time_ns()
         stamp = encode(start)
         sock.send(bytes([0x23]) + bytes(39) + stamp)
-        packet = sock.recv(512)
+        packet = sock.recv(MAX_NTP_PACKET_BYTES + 1)
         end = time.time_ns()
         elapsed = time.monotonic_ns() - start_mono
         evidence = validate(packet, stamp, start, end, elapsed)
