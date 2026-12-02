@@ -256,4 +256,72 @@ mod tests {
         assert!(capture.finish().is_err());
         assert!(Interval::new("BTCUSDT/other", at(100), at(200)).is_err());
     }
+
+    #[tokio::test]
+    async fn loopback_retains_exact_frames_and_answers_ping() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let start = Utc::now() + chrono::TimeDelta::milliseconds(500);
+        let end = start + chrono::TimeDelta::milliseconds(20);
+        let before = frame(1, Utc::now().timestamp_millis());
+        let after = frame(2, end.timestamp_millis() + 1);
+        let expected = format!("[{before},{after}]").into_bytes();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            ws.send(Message::Text(before.into())).await.unwrap();
+            ws.send(Message::Ping(vec![7, 8].into())).await.unwrap();
+            let pong = tokio::time::timeout(Duration::from_secs(1), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(pong, Message::Pong(vec![7, 8].into()));
+            while Utc::now().timestamp_millis() <= end.timestamp_millis() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            ws.send(Message::Text(after.into())).await.unwrap();
+        });
+        let captured = capture_connection(
+            Interval::new("BTCUSDT", start, end).unwrap(),
+            &url,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(captured, expected);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_disconnect_refuses_partial_capture() {
+        use futures::SinkExt;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let start = Utc::now() + chrono::TimeDelta::seconds(1);
+        let end = start + chrono::TimeDelta::milliseconds(100);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            ws.send(Message::Text(
+                frame(1, Utc::now().timestamp_millis()).into(),
+            ))
+            .await
+            .unwrap();
+            ws.close(None).await.unwrap();
+        });
+        let result = capture_connection(
+            Interval::new("BTCUSDT", start, end).unwrap(),
+            &url,
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(result.is_err());
+        server.await.unwrap();
+    }
 }
