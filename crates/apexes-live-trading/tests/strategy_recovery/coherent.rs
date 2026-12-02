@@ -4181,6 +4181,8 @@ async fn exercise_consumer_timing_retention(existing: bool) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+mod consumer_fee_journal;
+
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn no_completed_market_observation_does_not_publish_a_checkpoint() {
