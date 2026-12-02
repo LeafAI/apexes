@@ -3,6 +3,8 @@ import copy
 import json
 from pathlib import Path
 import tempfile
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -77,7 +79,7 @@ class ReportExportTests(unittest.TestCase):
     def test_strict_exception_validation(self):
         original = copy.deepcopy(self.report)
         for field, value in (
-            ("sequence", 2), ("operation", original["exceptions"][0]["operation"]),
+            ("sequence", 2), ("sequence", 3), ("operation", original["exceptions"][0]["operation"]),
             ("outcome", "applied"), ("command", "unknown"),
             ("newly_frozen", "true"),
         ):
@@ -137,6 +139,31 @@ class ReportExportTests(unittest.TestCase):
             target.symlink_to(original)
             with self.assertRaises(ValueError):
                 export.verify_bundle(directory, source_hash, policy_hash)
+
+    def test_cli_receipt_and_sanitized_failure(self):
+        source, policy, source_hash, policy_hash = self.inputs()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source_path, policy_path = root / "source.json", root / "policy.json"
+            source_path.write_bytes(source)
+            policy_path.write_bytes(policy)
+            shared = ["--directory", str(root / "bundle"),
+                      "--source-sha256", source_hash, "--policy-sha256", policy_hash]
+            command = [sys.executable, str(Path(export.__file__).resolve())]
+            result = subprocess.run(command + ["export", *shared, "--source", str(source_path),
+                                               "--policy", str(policy_path)],
+                                    capture_output=True, timeout=5, check=True)
+            receipt = json.loads(result.stdout)
+            self.assertFalse(receipt["submission_authorized"])
+            result = subprocess.run(command + ["verify", *shared],
+                                    capture_output=True, timeout=5, check=True)
+            self.assertEqual(json.loads(result.stdout), receipt)
+            (root / "bundle" / "summary.json").write_text("private-fixture-invalid")
+            result = subprocess.run(command + ["verify", *shared], capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn(b"private-fixture", result.stderr)
+            self.assertNotIn(str(root).encode(), result.stderr)
+            self.assertEqual(result.stdout, b"")
 
     def test_interrupted_write_removes_own_incomplete_directory(self):
         with tempfile.TemporaryDirectory() as tmp:

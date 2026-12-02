@@ -141,12 +141,14 @@ def validate_exceptions(report):
     for entry in exceptions:
         fields(entry, {"sequence", "operation", "command", "outcome", "newly_frozen"})
         seq = count(entry["sequence"], report["sequence"])
-        require(seq > previous, "exception order mismatch")
+        require(seq > previous and seq != report["last_applied_reconciliation"],
+                "exception order or reconciliation mismatch")
         previous = seq
         op = token(entry["operation"])
         require(str(uuid.UUID(op)) == op and op not in seen, "invalid or duplicate operation")
         seen.add(op)
-        require(entry["command"] in COMMANDS, "unknown command")
+        require(type(entry["command"]) is str and entry["command"] in COMMANDS,
+                "unknown command")
         require(entry["outcome"] in ("refused", "frozen"), "invalid exception outcome")
         require(type(entry["newly_frozen"]) is bool, "invalid freeze marker")
         refused += entry["outcome"] == "refused"
