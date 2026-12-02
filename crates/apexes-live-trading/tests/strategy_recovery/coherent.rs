@@ -912,6 +912,40 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
         .unwrap(),
         alternative
     );
+    // The file digest is necessary but not sufficient: the selected bytes
+    // must also have exactly the supported canonical envelope shape.
+    let mut noncanonical_bytes = std::fs::read(&selected_path).unwrap();
+    noncanonical_bytes.push(b' ');
+    let noncanonical_path = dir.join("noncanonical-observation.json");
+    std::fs::write(&noncanonical_path, &noncanonical_bytes).unwrap();
+    let noncanonical_digest = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&noncanonical_bytes))
+    };
+    assert!(
+        apexes_live_trading::ObservationBoundaryEvidence::read_selected_envelope(
+            &noncanonical_path,
+            &noncanonical_digest
+        )
+        .is_err()
+    );
+    let mut unknown: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&selected_path).unwrap()).unwrap();
+    unknown["upstream_completeness_verified"] = serde_json::Value::Bool(true);
+    let unknown_bytes = serde_json::to_vec(&unknown).unwrap();
+    let unknown_path = dir.join("unknown-observation.json");
+    std::fs::write(&unknown_path, &unknown_bytes).unwrap();
+    let unknown_digest = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&unknown_bytes))
+    };
+    assert!(
+        apexes_live_trading::ObservationBoundaryEvidence::read_selected_envelope(
+            &unknown_path,
+            &unknown_digest
+        )
+        .is_err()
+    );
     let independent_observation_receipt = retained.clone();
     coherent
         .inspect_observation_evidence(&mut store, &fixture.url, &retained, &scope, &records)
