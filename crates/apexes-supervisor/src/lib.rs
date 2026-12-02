@@ -15,6 +15,7 @@ pub mod process;
 pub mod request;
 pub mod secrets;
 pub mod session;
+mod session_lock;
 pub mod supervisor;
 
 pub use error::{RequestError, SupervisorError};
