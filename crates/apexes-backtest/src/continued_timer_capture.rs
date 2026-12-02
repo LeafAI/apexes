@@ -137,6 +137,32 @@ impl ContinuedTimerCapture {
                 "continuation checkpoint or execution evidence mismatch",
             ));
         }
+        // Runtime configuration explicitly excludes registered risk, market
+        // monitors and margin tiers. A self-consistent detached capture
+        // cannot claim a policy which this diagnostic cannot run.
+        if self.market.registered_risk.is_some()
+            || self.market.market_monitor.is_some()
+            || self.market.market_monitor_unqualified
+            || self.market.margin_tiers.is_some()
+            || self.market.margin_monitor_unqualified
+            || self
+                .market
+                .opening_risk
+                .as_ref()
+                .is_some_and(|risk| risk.registered_risk.is_some() || risk.market_monitor.is_some())
+            || self
+                .market
+                .order_acceptances
+                .as_ref()
+                .is_some_and(|rows| !rows.is_empty())
+            || self
+                .market
+                .risk_fill_observations
+                .as_ref()
+                .is_some_and(|rows| !rows.is_empty())
+        {
+            return Err(refused("unsupported diagnostic policy evidence"));
+        }
         let scope: HashSet<_> = opening.scope.iter().collect();
         if scope.len() != opening.scope.len()
             || self.market.scope.len() != scope.len()
