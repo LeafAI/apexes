@@ -1180,6 +1180,21 @@ fn causal_book_context_uses_remaining_execution_depth_and_rejects_stale_or_gappe
                         assert_eq!(book.age_ms(), ms);
                         assert_eq!(book.spread(), Some(dec!(1)));
                         let available = book.best_ask.unwrap().quantity;
+                        assert_eq!(
+                            book.estimate_top_of_book_crossing_cost(Side::Buy, available),
+                            Some(dec!(0.5) * available)
+                        );
+                        assert_eq!(
+                            book.estimate_top_of_book_crossing_cost(Side::Sell, dec!(10)),
+                            Some(dec!(5))
+                        );
+                        assert_eq!(
+                            book.estimate_top_of_book_crossing_cost(
+                                Side::Buy,
+                                available + Decimal::ONE
+                            ),
+                            None
+                        );
                         let expected = dec!(0.5) / dec!(99.5) * dec!(10000);
                         assert_eq!(
                             book.estimate_top_of_book_slippage_bps(
