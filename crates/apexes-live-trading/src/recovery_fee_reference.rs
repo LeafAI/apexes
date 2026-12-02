@@ -564,7 +564,7 @@ mod tests {
             rate,
         }
     }
-    fn boundary() -> CoherentCheckpointReceipt {
+    pub(super) fn boundary() -> CoherentCheckpointReceipt {
         CoherentCheckpointReceipt {
             version: 1,
             checkpoint: CheckpointReceipt {

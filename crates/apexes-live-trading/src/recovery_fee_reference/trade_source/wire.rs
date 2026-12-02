@@ -194,4 +194,97 @@ mod tests {
         );
         assert!(decode(json!([])).is_err());
     }
+
+    #[test]
+    fn paired_source_and_brackets_require_every_selected_wire_payload() {
+        use super::super::{
+            FeeTradeSourceSelection,
+            sequence::{
+                RawTradeBracket, RawTradeSequenceCoverage, RawTradeSequenceSelection,
+                SequenceQualifiedTradeSelection,
+            },
+        };
+        use apexes_core::{AssetClass, Instrument, MarketType};
+        let at = |ms| DateTime::<Utc>::from_timestamp_millis(ms).unwrap();
+        let mut boundary = super::super::super::tests::boundary();
+        boundary.checkpoint.cursor.observed_at = at(1800000001000);
+        let mut predecessor = boundary.checkpoint.clone();
+        predecessor.cursor.ordinal = 1;
+        predecessor.cursor.observed_at = at(1799999999000);
+        let raw_at = |id, ms: i64| {
+            let mut row = raw(id);
+            row["T"] = json!(ms);
+            row["E"] = json!(ms + 1);
+            row
+        };
+        let before = raw_at(99, 1799999999000);
+        let inside = raw_at(100, 1800000000000);
+        let after = raw_at(101, 1800000002000);
+        let source = FeeTradeSource {
+            version: 1,
+            source_id: "offline-wire-fixture".into(),
+            owner_sha256: "e".repeat(64),
+            predecessor,
+            boundary,
+            trades: decode(json!([inside])).unwrap(),
+        };
+        let source_bytes = source.encode().unwrap();
+        let source_digest = format!("{:x}", Sha256::digest(&source_bytes));
+        let coverage = RawTradeSequenceCoverage {
+            version: 1,
+            source_sha256: source_digest.clone(),
+            source_id: source.source_id.clone(),
+            brackets: vec![RawTradeBracket {
+                before: decode(json!([before])).unwrap().remove(0),
+                after: decode(json!([after])).unwrap().remove(0),
+            }],
+        };
+        let coverage_bytes = coverage.encode().unwrap();
+        let coverage_digest = format!("{:x}", Sha256::digest(&coverage_bytes));
+        let pair = SequenceQualifiedTradeSelection {
+            source: FeeTradeSourceSelection {
+                bytes: &source_bytes,
+                sha256: &source_digest,
+                source_id: &source.source_id,
+            },
+            coverage: RawTradeSequenceSelection {
+                bytes: &coverage_bytes,
+                sha256: &coverage_digest,
+            },
+        };
+        let instruments = [Instrument::new(
+            "BNBUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BNB".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            dec!(1),
+        )
+        .unwrap()];
+        let verify = |rows: serde_json::Value| {
+            let bytes = serde_json::to_vec(&rows).unwrap();
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            pair.verify_wire(
+                RawSpotWireSelection {
+                    bytes: &bytes,
+                    sha256: &digest,
+                },
+                &instruments,
+                at(1800000003000),
+            )
+        };
+        verify(json!([after, inside, before])).unwrap();
+        assert!(verify(json!([before, after])).is_err());
+        assert!(verify(json!([before, inside, after, inside])).is_err());
+        let mut changed = inside.clone();
+        changed["q"] = json!("0.002");
+        assert!(verify(json!([before, changed, after])).is_err());
+        let mut changed = after.clone();
+        changed["m"] = json!(false);
+        assert!(verify(json!([before, inside, changed])).is_err());
+        assert!(verify(json!([before, inside, after, raw_at(102, 1800000003000)])).is_err());
+    }
 }
