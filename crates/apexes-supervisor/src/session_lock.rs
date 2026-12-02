@@ -50,3 +50,50 @@ impl Supervisor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_is_exclusive_per_session_and_released_on_drop() {
+        let home = std::env::temp_dir().join(format!("apexes-lock-{}", uuid::Uuid::new_v4()));
+        let first = Supervisor::new(&home);
+        let second = Supervisor::new(&home);
+        let a = SessionId::parse("session-a").unwrap();
+        let b = SessionId::parse("session-b").unwrap();
+        let guard = first.lock_session(&a).unwrap();
+        assert!(matches!(
+            second.lock_session(&a).unwrap_err(),
+            SupervisorError::SessionBusy { .. }
+        ));
+        let other = second.lock_session(&b).unwrap();
+        drop(guard);
+        let again = second.lock_session(&a).unwrap();
+        assert_eq!(
+            again.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop((again, other));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn nonregular_and_nonprivate_locks_are_refused() {
+        let home = std::env::temp_dir().join(format!("apexes-lock-{}", uuid::Uuid::new_v4()));
+        let supervisor = Supervisor::new(&home);
+        let id = SessionId::parse("session-a").unwrap();
+        std::fs::create_dir_all(supervisor.paths.sessions_dir()).unwrap();
+        let path = supervisor.paths.session_lock(&id);
+        std::fs::create_dir(&path).unwrap();
+        assert!(supervisor.lock_session(&id).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(supervisor.lock_session(&id).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(home.join("missing"), &path).unwrap();
+        assert!(supervisor.lock_session(&id).is_err());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
