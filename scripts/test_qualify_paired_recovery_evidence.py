@@ -1,0 +1,88 @@
+import copy
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import qualify_paired_recovery_evidence as gate
+
+
+class EvidenceTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.p, self.c = root / 'pg.json', root / 'ch.json'
+        self.pg = dict(kind='synthetic_postgres_recovery', postgres='postgres (PostgreSQL) 17.5',
+                       ddl_sha256=gate.digest((gate.pg.extract_schema() + gate.pg.catalog_fixture()[0] +
+                                              gate.pg.execution.schema()).encode()),
+                       backup_sha256='a'*64, rows=gate.pg.ROW_COUNTS.copy(),
+                       deployment_recovery_qualified=False, **dict.fromkeys(gate.PG_FLAGS, True))
+        self.ch = dict(kind='synthetic_clickhouse_native_recovery', clickhouse='25.12.1.1',
+                       local_image_id='sha256:'+'b'*64, archive_bytes=100, archive_sha256='c'*64,
+                       ddl_sha256=gate.digest('\n'.join(gate.ch.schema().values()).encode()),
+                       rows=gate.ch.COUNTS.copy(), rowbinary_sha256=dict.fromkeys(gate.ch.COUNTS, 'd'*64),
+                       deployment_recovery_qualified=False, **dict.fromkeys(gate.CH_FLAGS, True))
+        self.write()
+
+    def write(self):
+        self.p.write_text(json.dumps(self.pg))
+        self.c.write_text(json.dumps(self.ch))
+
+    def combine(self):
+        return gate.combine(self.p, self.c, '123', 'e'*40)
+
+    def test_deterministic_binding_and_no_production_claim(self):
+        result = self.combine()
+        self.assertEqual(result, self.combine())
+        self.assertEqual(result['postgres_receipt_sha256'], gate.digest(self.p.read_bytes()))
+        self.assertEqual(result['clickhouse_receipt_sha256'], gate.digest(self.c.read_bytes()))
+        for flag in ('application_consistent_paired_restore_qualified',
+                     'deployment_recovery_qualified', 'retention_authorized'):
+            self.assertIs(result[flag], False)
+        self.c.write_text(self.c.read_text()+'\n')
+        self.assertNotEqual(result['clickhouse_receipt_sha256'], self.combine()['clickhouse_receipt_sha256'])
+
+    def test_postgres_refusals(self):
+        for key, value in [('exact_rows_restored', 1), ('orphan_config_refused', False),
+                           ('ddl_sha256', 'f'*64), ('backup_sha256', 'bad'),
+                           ('rows', {}), ('deployment_recovery_qualified', True), ('extra', True)]:
+            with self.subTest(key=key):
+                bad = dict(self.pg, **{key: value})
+                with self.assertRaises(ValueError):
+                    gate.validate_postgres(bad)
+
+    def test_clickhouse_refusals(self):
+        for key, value in [('archive_bytes', True), ('archive_bytes', gate.MAX_ARCHIVE+1),
+                           ('local_image_id', 'latest'), ('clickhouse', '25.11.1.1'),
+                           ('rowbinary_sha256', {}), ('archive_transfer_verified', False)]:
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                gate.validate_clickhouse(dict(self.ch, **{key: value}))
+        bad = copy.deepcopy(self.ch)
+        bad['rows'][next(iter(bad['rows']))] = True
+        with self.assertRaises(ValueError):
+            gate.validate_clickhouse(bad)
+
+    def test_missing_duplicate_and_oversized_files(self):
+        self.p.unlink()
+        with self.assertRaises(OSError):
+            self.combine()
+        self.p.write_text('{"a": 1, "a": 2}')
+        with self.assertRaises(ValueError):
+            self.combine()
+        self.p.write_bytes(b'x'*(gate.MAX_RECEIPT+1))
+        with self.assertRaises(ValueError):
+            self.combine()
+
+    def test_symlink_and_wrong_ci_identity(self):
+        for run, sha in [('0', 'e'*40), ('123', 'HEAD')]:
+            with self.assertRaises(ValueError):
+                gate.combine(self.p, self.c, run, sha)
+        self.p.unlink()
+        self.p.symlink_to(self.c)
+        with self.assertRaises(OSError):
+            self.combine()
+
+
+if __name__ == '__main__':
+    unittest.main()
