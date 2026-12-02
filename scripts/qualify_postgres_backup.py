@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated synthetic OMS and account catalog backup/restore drill."""
+"""Isolated synthetic OMS, EMS, account catalog and capital backup/restore drill."""
 import argparse
 import hashlib
 import json
@@ -11,6 +11,8 @@ import tempfile
 from decimal import Decimal
 from pathlib import Path
 
+import postgres_execution_fixture as execution
+
 ROOT = Path(__file__).resolve().parents[1]
 DDL_SOURCE = ROOT / "crates/apexes-oms/src/schema.rs"
 CATALOG_MIGRATIONS = ROOT / "crates/apexes-engine/migrations"
@@ -20,7 +22,9 @@ TABLES = {
     "apexes_catalog_migration": "singleton",
     "apexes_catalog_accounts": "account_id",
     "apexes_catalog_configs": "account_id, revision",
+    **execution.TABLES,
 }
+ROW_COUNTS = {**dict.fromkeys(TABLES, 1), **execution.ROW_COUNTS}
 SEED = """
 INSERT INTO orders(id,exchange_order_id,symbol,venue,asset_class,side,order_type,
  quantity,price,filled_quantity,status,created_at,updated_at)
@@ -145,14 +149,15 @@ def qualify(binaries):
     if os.geteuid() == 0:
         raise RuntimeError("run as an unprivileged user, never root")
     catalog_schema, catalog_seed = catalog_fixture()
-    schema = extract_schema() + catalog_schema
+    schema = extract_schema() + catalog_schema + execution.schema()
     with tempfile.TemporaryDirectory(prefix="apexes-pg-") as directory:
         root = Path(directory)
         archive = root / "synthetic.dump"
         with Cluster(root, binaries, "source") as source:
-            source.sql(schema + SEED + catalog_seed)
+            source.sql(schema + SEED + catalog_seed + execution.SEED)
+            execution.qualify_relationships(source)
             before = source.snapshot()
-            if any(len(before[t]) != 1 for t in TABLES):
+            if {t: len(before[t]) for t in TABLES} != ROW_COUNTS:
                 raise RuntimeError("unexpected source fixture")
             run(source.tool("pg_dump"), *source.connection(), "-Fc", "-f", str(archive))
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -162,7 +167,7 @@ def qualify(binaries):
                 "--no-privileges", str(archive))
             after = restored.snapshot()
             if before != after:
-                raise RuntimeError("restored OMS or catalog rows differ from source")
+                raise RuntimeError("restored execution or catalog rows differ from source")
             # Existing trade identity must not be inserted twice under a new fill ID.
             duplicate = SEED[SEED.index("INSERT INTO fills"):].replace(
                 "00000000-0000-0000-0000-000000000002",
@@ -194,6 +199,8 @@ def qualify(binaries):
                     RAISE EXCEPTION 'orphan config unexpectedly accepted';
                 EXCEPTION WHEN foreign_key_violation THEN NULL; END $$;
             """)
+            execution_checks = execution.qualify_constraints(restored)
+            execution_checks.update(execution.qualify_relationships(restored))
             if restored.snapshot() != before:
                 raise RuntimeError("constraint refusal mutated restored rows")
         return {
@@ -207,6 +214,7 @@ def qualify(binaries):
             "orphan_fill_refused": True,
             "duplicate_catalog_identity_refused": True,
             "orphan_config_refused": True,
+            **execution_checks,
             "deployment_recovery_qualified": False,
         }
 

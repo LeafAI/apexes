@@ -65,6 +65,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends postgresql
           fi
           mkdir -p qualification-evidence
+          python3 -m unittest discover -s scripts -p test_postgres_execution_fixture.py -v
           python3 scripts/qualify_postgres_backup.py --pg-bindir "$(pg_config --bindir)" | tee qualification-evidence/synthetic-postgres-recovery.json
       - name: Qualify synthetic concurrent fencing and frozen handoff
         timeout-minutes: 5
