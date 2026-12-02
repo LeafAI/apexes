@@ -210,7 +210,11 @@ impl SequenceQualifiedTradeSelection<'_> {
         let source = self.source.decode()?;
         let coverage = self.coverage.decode()?;
         coverage.compare_source(&source, self.source.sha256, instruments, inspected_at)?;
-        super::wire::compare_wire(&source, &coverage.brackets, &wire.decode()?)
+        super::wire::compare_wire(
+            &source,
+            &coverage.brackets,
+            &wire.decode_through(inspected_at)?,
+        )
     }
 
     pub fn verify(&self, instruments: &[Instrument], inspected_at: DateTime<Utc>) -> Result<(), E> {

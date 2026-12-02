@@ -90,6 +90,16 @@ impl RawSpotWireSelection<'_> {
     /// Decode exact selected bytes; preserve integer IDs and decimal values
     /// without conversion via binary floating point.
     pub fn decode(&self) -> Result<Vec<TradeEvent>, E> {
+        self.decode_bounded(None)
+    }
+
+    /// Event creation is not consumer receipt time. Nevertheless a message
+    /// claiming to be created after the selected inspection cannot qualify.
+    pub(crate) fn decode_through(&self, inspected_at: DateTime<Utc>) -> Result<Vec<TradeEvent>, E> {
+        self.decode_bounded(Some(inspected_at))
+    }
+
+    fn decode_bounded(&self, inspected_at: Option<DateTime<Utc>>) -> Result<Vec<TradeEvent>, E> {
         if self.bytes.is_empty()
             || self.bytes.len() > MAX_WIRE_BYTES
             || format!("{:x}", Sha256::digest(self.bytes)) != self.sha256
@@ -99,6 +109,13 @@ impl RawSpotWireSelection<'_> {
         let raw: Vec<RawTrade> = serde_json::from_slice(self.bytes).map_err(|_| E::FeeMismatch)?;
         if raw.is_empty() || raw.len() > MAX_WIRE_ROWS {
             return Err(E::FeeMismatch);
+        }
+        if let Some(through) = inspected_at
+            && raw.iter().any(|r| {
+                DateTime::<Utc>::from_timestamp_millis(r.event_ms).is_none_or(|at| at > through)
+            })
+        {
+            return Err(E::Interval);
         }
         raw.into_iter().map(RawTrade::normalize).collect()
     }
@@ -282,6 +299,12 @@ mod tests {
         let mut changed = inside.clone();
         changed["q"] = json!("0.002");
         assert!(verify(json!([before, changed, after])).is_err());
+        let mut future = inside.clone();
+        future["E"] = json!(1800000003001_i64);
+        assert!(matches!(
+            verify(json!([before, future, after])),
+            Err(E::Interval)
+        ));
         let mut changed = after.clone();
         changed["m"] = json!(false);
         assert!(verify(json!([before, inside, changed])).is_err());
