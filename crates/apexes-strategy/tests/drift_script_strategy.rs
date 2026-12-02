@@ -1094,6 +1094,37 @@ fn event_margin_context_preserves_scope_and_optional_ledger_status() {
         assert!(ctx.event_margin(&event).is_none());
         assert!(strategy.on_market_event(&event, &ctx).is_empty());
         ctx.margin_status = &statuses;
+        let mut flat = position.clone();
+        flat.quantity = Decimal::ZERO;
+        let mut invalid_leverage = position.clone();
+        invalid_leverage.leverage = Some(Decimal::ZERO);
+        let mut invalid_allocation = position.clone();
+        invalid_allocation.allocated_margin = dec!(-1);
+        let mut wrong_symbol = position.clone();
+        wrong_symbol.symbol = "OTHER".into();
+        let mut missing_mode = position.clone();
+        missing_mode.margin_mode = None;
+        let invalid_positions = [
+            flat,
+            invalid_leverage,
+            invalid_allocation,
+            wrong_symbol,
+            missing_mode,
+        ]
+        .map(|p| HashMap::from([("BTCUSDT".into(), p)]));
+        for invalid in &invalid_positions {
+            ctx.positions = invalid;
+            assert!(ctx.event_margin(&event).is_none());
+            assert!(strategy.on_market_event(&event, &ctx).is_empty());
+        }
+        ctx.positions = &positions;
+        let MarketEvent::Trade(mut wrong_venue) = event.clone() else {
+            panic!("trade fixture")
+        };
+        wrong_venue.venue = Venue::Okx;
+        let wrong_venue = MarketEvent::Trade(wrong_venue);
+        assert!(ctx.event_margin(&wrong_venue).is_none());
+        assert!(strategy.on_market_event(&wrong_venue, &ctx).is_empty());
         let mut spot = instrument.clone();
         spot.asset_class = AssetClass::Spot;
         let spot_scope = [spot.clone()];
