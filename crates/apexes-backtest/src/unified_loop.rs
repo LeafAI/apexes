@@ -1491,6 +1491,8 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 let open_orders = executor.open_orders().await;
                 let arrived_margin_status = arrivals.as_ref().map(|_| ledger.margin_status(&mark_prices, &config.margin_tiers));
                 let market = apexes_strategy::InstrumentContext::for_event(&event, &config.instruments, &config.symbol_rules);
+                let simulated_rules = market.filter(|m| m.rules().is_none()).and_then(|m| executor.simulated_ioc_rules(m.instrument()));
+                let market = market.map(|m| match simulated_rules.as_ref() { Some(rules) => m.with_simulated_ioc_rules(rules), None => m });
                 let ctx = StrategyContext {
                     health: executor.health_observation(),
                     capital: arrivals.as_ref().and_then(|q| q.capital_snapshot(&config.instruments, ledger.positions(), ledger.balances())),

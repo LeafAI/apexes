@@ -129,6 +129,14 @@ pub trait OrderExecutor: Send + Sync {
         None
     }
 
+    /// Read-only configured simulated IOC rules, not live exchange rules.
+    fn simulated_ioc_rules(
+        &self,
+        _instrument: &apexes_core::Instrument,
+    ) -> Option<apexes_core::SymbolRules> {
+        None
+    }
+
     /// Optional snapshot of a real OMS submission gate. Simulation and
     /// unsupported executors do not imply a healthy live session.
     fn health_observation(&self) -> Option<crate::HealthObservation> {

@@ -1841,3 +1841,76 @@ fn trigger_expiry_callback_follows_committed_fills_and_drives_repeatable_drift_d
         prior = Some((observed, digest));
     }
 }
+
+#[test]
+fn modeled_ioc_rule_context_matches_executor_policy_without_order_submission() {
+    use apexes_strategy::{RuleContextSource, drift_dsl::DriftScriptStrategy};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct RuleProbe {
+        expected: Option<SymbolRules>,
+        inner: DriftScriptStrategy,
+        callbacks: Arc<AtomicUsize>,
+    }
+    impl Strategy for RuleProbe {
+        fn on_market_event(
+            &mut self,
+            event: &MarketEvent,
+            ctx: &StrategyContext,
+        ) -> Vec<OrderIntent> {
+            let market = ctx.market.expect("unique instrument");
+            assert_eq!(market.rules(), self.expected.as_ref());
+            assert_eq!(
+                market.rules_source(),
+                self.expected
+                    .as_ref()
+                    .map(|_| RuleContextSource::SimulatedBoundedSpotIoc)
+            );
+            assert_eq!(self.inner.on_market_event(event, ctx).len(), 1);
+            self.callbacks.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/ioc_rule_context.drift");
+    let rules = SymbolRules {
+        quantity_step: dec!(0.001),
+        min_quantity: dec!(0.001),
+        max_quantity: dec!(100),
+        price_tick: dec!(0.01),
+        min_notional: dec!(5),
+    };
+    for (asset, bounded) in [
+        (AssetClass::Spot, true),
+        (AssetClass::Spot, false),
+        (AssetClass::Perpetual, false),
+    ] {
+        let registry = Registry::new();
+        if bounded {
+            registry
+                .register::<_, ()>(
+                    (),
+                    SimulatedExecution::BoundedSpotIoc {
+                        rules: BTreeMap::from([(SYMBOL.into(), rules.clone())]),
+                        max_reference_age_ms: 1000,
+                    },
+                )
+                .unwrap();
+        }
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let report = futures::executor::block_on(run_backtest(
+            configuration(asset, None),
+            &registry,
+            InMemoryMarketDataSource::new(vec![trade(0, dec!(100), "rule-probe")]),
+            RuleProbe {
+                expected: bounded.then(|| rules.clone()),
+                inner: DriftScriptStrategy::from_file(&path).unwrap(),
+                callbacks: callbacks.clone(),
+            },
+        ))
+        .unwrap();
+        assert_eq!(callbacks.load(Ordering::SeqCst), 1);
+        assert!(report.trades.is_empty());
+    }
+}

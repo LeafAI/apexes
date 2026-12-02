@@ -1,0 +1,15 @@
+function on_market_event(event, ctx) {
+    let market = ctx.market;
+    if (market == null) { return []; }
+    if (market.rules == null) {
+        if (market.rules_source != null) { return []; }
+    } else {
+        if (market.rules_source != "simulated_bounded_spot_ioc" ||
+            market.rules.quantity_step != 0.001 || market.rules.min_quantity != 0.001 ||
+            market.rules.max_quantity != 100 || market.rules.price_tick != 0.01 ||
+            market.rules.min_notional != 5) { return []; }
+    }
+    // Marker consumed by the native probe, never submitted.
+    return [{symbol: event.symbol, venue: event.venue, asset_class: market.asset_class,
+        side: "buy", order_type: "market", quantity: 1}];
+}

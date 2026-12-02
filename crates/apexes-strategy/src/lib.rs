@@ -33,7 +33,7 @@ pub mod symbol_state;
 pub mod event_time;
 
 pub mod context_market;
-pub use context_market::InstrumentContext;
+pub use context_market::{InstrumentContext, RuleContextSource};
 
 pub mod book_context;
 pub use book_context::{BookIntegrity, BookObservation};
