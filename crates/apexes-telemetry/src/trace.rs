@@ -500,4 +500,34 @@ mod tests {
         );
         collector.verify().await;
     }
+
+    #[tokio::test]
+    async fn http_partial_success_and_invalid_responses_count_failed_spans() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let (sender, mut receiver) = mpsc::channel(3);
+        for _ in 0..3 {
+            observe_with(&sender, Operation::GatewayStream, async {}).await;
+        }
+        let batch = [
+            receiver.try_recv().unwrap(),
+            receiver.try_recv().unwrap(),
+            receiver.try_recv().unwrap(),
+        ];
+        let collector = MockServer::start().await;
+        let client = local_client().unwrap();
+        for (route, response, failed) in [
+            ("/partial", ResponseTemplate::new(200).set_body_json(json!({"partialSuccess":{"rejectedSpans":"1","errorMessage":"private collector diagnostic"}})), 1),
+            ("/warning", ResponseTemplate::new(200).set_body_json(json!({"partialSuccess":{"errorMessage":"warning"}})), 0),
+            ("/malformed", ResponseTemplate::new(200).set_body_string("not JSON"), 3),
+            ("/oversized", ResponseTemplate::new(200).set_body_string(" ".repeat(MAX_RESPONSE_BYTES + 1)), 3),
+            ("/no-content", ResponseTemplate::new(204), 3),
+            ("/redirect", ResponseTemplate::new(302).insert_header("location", "/partial"), 3),
+        ] {
+            Mock::given(method("POST")).and(path(route)).respond_with(response).expect(1).mount(&collector).await;
+            assert_eq!(send_batch(&client, &format!("{}{route}", collector.uri()), Service::MarketGateway, &batch).await, failed);
+        }
+        collector.verify().await;
+    }
 }
