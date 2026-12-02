@@ -6,8 +6,7 @@ use apexes_backtest::supplemental_timer_evidence::{
 use apexes_backtest::timer_observations::{
     CapturedPendingTimers, CapturedTimerTurns, PendingTimerReceipt, TimerReceipt,
 };
-use apexes_core::Venue;
-use apexes_engine::evidence_input::read_bounded_regular;
+use apexes_engine::evidence_input::{read_bounded_regular, read_observation_scope};
 use clap::{Parser, ValueEnum};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -45,12 +44,12 @@ fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
 
 fn retain(cli: Cli) -> io::Result<()> {
     let receipt = read_bounded(&cli.receipt, 4096)?;
-    let scope: Vec<(Venue, String)> =
-        serde_json::from_slice(&read_bounded(&cli.scope, 128 * 1024)?).map_err(io::Error::other)?;
+    let scope = read_observation_scope(&cli.scope)?;
     match cli.kind {
         EvidenceKind::Turns => {
             let expected: TimerReceipt =
                 serde_json::from_slice(&receipt).map_err(io::Error::other)?;
+            expected.validate_metadata().map_err(io::Error::other)?;
             let capture = CapturedTimerTurns::decode_verified(
                 &read_bounded(&cli.capture, CapturedTimerTurns::MAX_DURABLE_BYTES)?,
                 &expected,
@@ -62,6 +61,7 @@ fn retain(cli: Cli) -> io::Result<()> {
         EvidenceKind::Pending => {
             let expected: PendingTimerReceipt =
                 serde_json::from_slice(&receipt).map_err(io::Error::other)?;
+            expected.validate_metadata().map_err(io::Error::other)?;
             let capture = CapturedPendingTimers::decode_verified(
                 &read_bounded(&cli.capture, CapturedPendingTimers::MAX_DURABLE_BYTES)?,
                 &expected,
@@ -73,6 +73,7 @@ fn retain(cli: Cli) -> io::Result<()> {
         EvidenceKind::Supplemental => {
             let expected: SupplementalTimerReceipt =
                 serde_json::from_slice(&receipt).map_err(io::Error::other)?;
+            expected.validate_metadata().map_err(io::Error::other)?;
             let capture = CapturedSupplementalTimers::decode_verified(
                 &read_bounded(&cli.capture, CapturedSupplementalTimers::MAX_DURABLE_BYTES)?,
                 &expected,
@@ -92,6 +93,7 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use apexes_backtest::timer_observations::TimerTurn;
+    use apexes_core::Venue;
     use apexes_strategy::timer::TimerSchedule;
     use chrono::DateTime;
 
