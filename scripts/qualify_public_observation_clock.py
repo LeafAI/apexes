@@ -5,6 +5,9 @@ This is sampled clock-consistency evidence, not authenticated UTC traceability,
 a continuous clock guarantee, or authority to start trading.
 """
 import argparse
+import hashlib
+import os
+import stat
 import json
 import socket
 import struct
@@ -17,6 +20,7 @@ EPOCH = 2_208_988_800
 MAX_RTT_NS = NANO
 MAX_WALL_STEP_NS = 50_000_000
 MAX_ERROR_NS = 500_000_000
+MAX_RECEIPT_BYTES = 16 * 1024
 PROBE = [
     "cargo", "test", "-p", "apexes-market-data", "--test",
     "public_observation_clock", "--locked",
@@ -145,6 +149,55 @@ def replay_qualification(records, server, address, probe):
             <= last["local_start_ns"] <= last["local_end_ns"] <= end):
         raise ValueError("samples outside selected span")
     return {"before": first, "after": last}
+
+
+def encode_receipt(records, server, address, probe):
+    replay_qualification(records, server, address, probe)
+    data = json.dumps({"version": 1, "records": records}, sort_keys=True,
+                      separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+    if len(data) > MAX_RECEIPT_BYTES:
+        raise ValueError("clock receipt exceeds capacity")
+    return data
+
+
+def retain_receipt(path, records, server, address, probe):
+    """Exclusive durable local retention; independently preserve returned digest."""
+    data = encode_receipt(records, server, address, probe)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as output:
+        output.write(data)
+        output.flush()
+        os.fsync(output.fileno())
+    parent = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_receipt(path, sha256, server, address, probe):
+    """Read a caller-selected receipt without discovery, fallback or provenance claims."""
+    if not isinstance(sha256, str) or len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
+        raise ValueError("invalid selected receipt digest")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as source:
+        meta = os.fstat(source.fileno())
+        if not stat.S_ISREG(meta.st_mode) or not 0 < meta.st_size <= MAX_RECEIPT_BYTES:
+            raise ValueError("invalid clock receipt file")
+        data = source.read(MAX_RECEIPT_BYTES + 1)
+    if len(data) > MAX_RECEIPT_BYTES or hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError("selected clock receipt digest mismatch or capacity")
+    try:
+        envelope = json.loads(data)
+        if not isinstance(envelope, dict) or set(envelope) != {"version", "records"} or type(envelope["version"]) is not int or envelope["version"] != 1:
+            raise ValueError("invalid clock receipt envelope")
+        records = envelope["records"]
+        if encode_receipt(records, server, address, probe) != data:
+            raise ValueError("noncanonical clock receipt")
+    except (TypeError, RecursionError) as error:
+        raise ValueError("invalid clock receipt") from error
+    return records
 
 
 def sample(address):
