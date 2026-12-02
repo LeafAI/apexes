@@ -389,3 +389,24 @@ pub async fn inspect_reference_observation_successor<S: Strategy, T: Strategy>(
     .await?;
     Ok(comparator.finish(selected.agreement.sha256))
 }
+
+#[cfg(test)]
+mod scope_preflight_tests {
+    use super::*;
+
+    #[test]
+    fn scope_member_capacity_and_symbol_bounds_are_exact() {
+        let scope: Scope = (0..128)
+            .map(|n| (Venue::Binance, format!("SYMBOL{n}")))
+            .collect();
+        assert!(valid_scope_members(&scope));
+        let mut over = scope.clone();
+        over.push((Venue::Binance, "EXTRA".into()));
+        assert!(!valid_scope_members(&over));
+        assert!(!valid_scope_members(&[]));
+        assert!(valid_scope_members(&[(Venue::Binance, "X".repeat(128))]));
+        for bad in [String::new(), "X".repeat(129), "BTC\nUSDT".into()] {
+            assert!(!valid_scope_members(&[(Venue::Binance, bad)]));
+        }
+    }
+}
