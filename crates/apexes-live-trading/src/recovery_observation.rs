@@ -58,8 +58,8 @@ impl ObservationBoundaryEvidence {
             || self.boundary.version != 1
             || self.boundary.run_scope.is_nil()
             || !digest_valid(&self.owner_fingerprint)
-            || !digest_valid(&self.predecessor.envelope_sha256)
-            || !digest_valid(&self.boundary.checkpoint.envelope_sha256)
+            || self.predecessor.validate_metadata().is_err()
+            || self.boundary.checkpoint.validate_metadata().is_err()
             || !digest_valid(&self.boundary.journal_sha256)
             || self
                 .boundary
@@ -145,7 +145,7 @@ impl OpeningObservationEvidence {
     fn encode(&self) -> Result<Vec<u8>, StrategyRecoveryError> {
         if self.version != 1
             || !digest_valid(&self.owner_fingerprint)
-            || !digest_valid(&self.checkpoint.envelope_sha256)
+            || self.checkpoint.validate_metadata().is_err()
             || self.history.through != self.checkpoint.cursor
             || self.history.validate().is_err()
         {
