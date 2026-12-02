@@ -295,6 +295,29 @@ mod tests {
     use chrono::{TimeDelta, Utc};
 
     #[test]
+    fn invalid_coverage_digest_refused_before_file_access() {
+        let absent = std::env::temp_dir()
+            .join(format!("apexes-coverage-{}", uuid::Uuid::new_v4()))
+            .join("absent.json");
+        for malformed in [
+            String::new(),
+            "a".repeat(63),
+            "A".repeat(64),
+            "g".repeat(64),
+            "a".repeat(65),
+        ] {
+            assert!(matches!(
+                ReferenceCoverageReceipt::read(&absent, &malformed),
+                Err(StrategyRecoveryError::InvalidReceipt)
+            ));
+        }
+        assert!(matches!(
+            ReferenceCoverageReceipt::read(&absent, &"a".repeat(64)),
+            Err(StrategyRecoveryError::ReceiptIo)
+        ));
+    }
+
+    #[test]
     fn coverage_counts_union_and_exact_maximal_complement() {
         let epoch = chrono::DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
         let cursor = |ordinal| StateCursor {
