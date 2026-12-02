@@ -135,3 +135,63 @@ pub(crate) fn compare_wire(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use serde_json::json;
+
+    fn raw(id: u64) -> serde_json::Value {
+        json!({"e":"trade","E":1800000000001_i64,"s":"BNBUSDT","t":id,"p":"123.123456789012345678","q":"0.00100000","T":1800000000000_i64,"m":true,"M":true})
+    }
+    fn decode(rows: serde_json::Value) -> Result<Vec<TradeEvent>, E> {
+        let bytes = serde_json::to_vec(&rows).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        RawSpotWireSelection {
+            bytes: &bytes,
+            sha256: &digest,
+        }
+        .decode()
+    }
+
+    #[test]
+    fn exact_wire_values_and_native_identity() {
+        let result = decode(json!([raw(u64::MAX)])).unwrap();
+        assert_eq!(
+            result[0].trade_id.as_deref(),
+            Some(u64::MAX.to_string().as_str())
+        );
+        assert_eq!(result[0].price, dec!(123.123456789012345678));
+        assert_eq!(result[0].quantity, dec!(0.001));
+        assert_eq!(result[0].side, Some(Side::Sell));
+        assert_eq!(result[0].timestamp.timestamp_millis(), 1800000000000);
+    }
+
+    #[test]
+    fn incompatible_or_malformed_raw_messages_refuse() {
+        for (field, value) in [
+            ("e", json!("aggTrade")),
+            ("t", json!("100")),
+            ("p", json!("0")),
+            ("p", json!("1e2")),
+            ("p", json!("1.123456789012345678901234567890123")),
+            ("q", json!("-1")),
+            ("E", json!(1799999999999_i64)),
+        ] {
+            let mut row = raw(100);
+            row[field] = value;
+            assert!(decode(json!([row])).is_err());
+        }
+        let bytes = serde_json::to_vec(&json!([raw(100)])).unwrap();
+        assert!(
+            RawSpotWireSelection {
+                bytes: &bytes,
+                sha256: &"0".repeat(64)
+            }
+            .decode()
+            .is_err()
+        );
+        assert!(decode(json!([])).is_err());
+    }
+}
