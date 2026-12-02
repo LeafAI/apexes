@@ -364,6 +364,7 @@ dependencies = [
  "apexes-oms",
  "apexes-storage",
  "apexes-strategy",
+ "apexes-telemetry",
  "async-trait",
  "chrono",
  "rust_decimal",

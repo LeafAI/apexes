@@ -155,7 +155,9 @@ impl Gateway {
         let books = Arc::clone(&self.books);
         let metrics = Arc::clone(&self.metrics);
         let guard = metrics.stream_guard();
-        tokio::spawn(async move {
+        tokio::spawn(apexes_telemetry::trace::observe(
+            apexes_telemetry::trace::Operation::GatewayStream,
+            async move {
             let _stream_guard = guard;
             while let Some(event) = stream.next().await {
                 metrics.received();
@@ -204,7 +206,8 @@ impl Gateway {
             }
             metrics.cache_occupancy(cache.occupancy());
             tracing::info!("Gateway: upstream provider stream ended, forwarding task exiting");
-        });
+            },
+        ));
         *state = ConnectState::Connected;
         Ok(())
     }
