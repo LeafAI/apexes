@@ -121,7 +121,8 @@ async fn exercise_consumer_fee_journal(case: FeeCase) {
     let MarketEvent::Trade(trade) = &mut events[1] else {
         unreachable!()
     };
-    trade.timestamp = at;
+    trade.timestamp =
+        chrono::DateTime::<Utc>::from_timestamp_millis(at.timestamp_millis()).unwrap();
     trade.trade_id = Some("100".into());
     trade.side = Some(Side::Buy);
     let first = events[1].clone();
@@ -178,7 +179,8 @@ async fn exercise_consumer_fee_journal(case: FeeCase) {
         let MarketEvent::Trade(t) = &mut last else {
             unreachable!()
         };
-        t.timestamp = Utc::now();
+        t.timestamp =
+            chrono::DateTime::<Utc>::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
         t.price = dec!(110);
         t.trade_id = Some("101".into());
         if third_fee {
@@ -281,6 +283,7 @@ async fn exercise_consumer_fee_journal(case: FeeCase) {
     .unwrap();
     let coherent =
         live::CoherentRecoverySelection::new(predecessor.clone(), boundary.clone()).unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
     let inspected = Utc::now();
     let wallet = |at, btc, usdt, bnb| live::WalletEvidence {
         window: live::EvidenceWindow {
@@ -734,10 +737,21 @@ fn raw_trade_coverage(
             .clone();
         let mut after = before.clone();
         before.trade_id = Some("99".into());
-        before.timestamp = source.predecessor.cursor.observed_at;
+        before.timestamp = chrono::DateTime::<Utc>::from_timestamp_millis(
+            source.predecessor.cursor.observed_at.timestamp_millis(),
+        )
+        .unwrap();
         after.trade_id = Some("102".into());
-        after.timestamp =
-            source.boundary.checkpoint.cursor.observed_at + chrono::TimeDelta::nanoseconds(1);
+        after.timestamp = chrono::DateTime::<Utc>::from_timestamp_millis(
+            source
+                .boundary
+                .checkpoint
+                .cursor
+                .observed_at
+                .timestamp_millis()
+                + 1,
+        )
+        .unwrap();
         brackets.push(RawTradeBracket { before, after });
     }
     brackets.sort_by(|a, b| a.before.symbol.cmp(&b.before.symbol));
@@ -791,6 +805,18 @@ async fn qualify_composed_sequence(
     .unwrap();
     assert_eq!(result.rates, marks.rates);
     assert_eq!(result.symbols, marks.symbols);
+    Box::pin(qualify_wire_journal(
+        coherent,
+        store,
+        url,
+        instruments,
+        selected,
+        marks,
+        source,
+        &coverage,
+        pair,
+    ))
+    .await;
     let mut gap = coverage.clone();
     gap.brackets[0].after.trade_id = Some("103".into());
     let gap_bytes = gap.encode().unwrap();
@@ -845,4 +871,66 @@ async fn qualify_composed_sequence(
         .await
         .is_err()
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn qualify_wire_journal(
+    coherent: &live::CoherentRecoverySelection,
+    store: &mut OrderStore,
+    url: &str,
+    instruments: &[Instrument],
+    selected: &live::recovery_fee_journal::SelectedFeeJournalEvidence<'_>,
+    marks: &live::ClosingFeeMarkEvidence,
+    source: &live::recovery_fee_reference::trade_source::FeeTradeSource,
+    coverage: &live::recovery_fee_reference::trade_source::sequence::RawTradeSequenceCoverage,
+    pair: live::recovery_fee_reference::trade_source::sequence::SequenceQualifiedTradeSelection<'_>,
+) {
+    use live::recovery_fee_reference::trade_source::wire::RawSpotWireSelection;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    // Synthetic wire fixture, not an independently acquired exchange transcript.
+    let rows: Vec<_> = source.trades.iter().chain(coverage.brackets.iter().flat_map(|b| [&b.before, &b.after])).map(|t| {
+        let ms = t.timestamp.timestamp_millis();
+        json!({"e":"trade", "E":ms, "s":t.symbol, "t":t.trade_id.as_deref().unwrap().parse::<u64>().unwrap(), "p":t.price.to_string(), "q":t.quantity.to_string(), "T":ms, "m":t.side == Some(Side::Sell), "M":true})
+    }).collect();
+    let bytes = serde_json::to_vec(&rows).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let result = Box::pin(coherent.inspect_wire_qualified_fee_journal(
+        store,
+        url,
+        instruments,
+        selected,
+        pair,
+        RawSpotWireSelection {
+            bytes: &bytes,
+            sha256: &digest,
+        },
+    ))
+    .await
+    .unwrap();
+    assert_eq!(result.rates, marks.rates);
+    assert_eq!(result.symbols, marks.symbols);
+    let mut changed = rows.clone();
+    changed[0]["q"] = json!("999");
+    let mut missing = rows.clone();
+    missing.pop();
+    for bad in [changed, missing] {
+        let bytes = serde_json::to_vec(&bad).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        assert!(
+            Box::pin(coherent.inspect_wire_qualified_fee_journal(
+                store,
+                url,
+                instruments,
+                selected,
+                pair,
+                RawSpotWireSelection {
+                    bytes: &bytes,
+                    sha256: &digest
+                }
+            ))
+            .await
+            .is_err()
+        );
+    }
 }
