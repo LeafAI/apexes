@@ -22,6 +22,7 @@ pub mod control;
 mod diagnostics;
 pub mod evaluation;
 pub mod historical_dataset;
+pub mod historical_rule_evidence;
 pub mod history;
 pub mod order_log;
 pub mod source_coverage;
