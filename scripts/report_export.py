@@ -129,3 +129,52 @@ def validate_report(report):
     require(report["exposure"] is None or type(report["exposure"]) is dict,
             "invalid exposure container")
     return amount_maps(report)
+
+
+def validate_exceptions(report):
+    exceptions = report["exceptions"]
+    require(type(exceptions) is list and len(exceptions) ==
+            report["refused"] + report["frozen_operations"], "exception count mismatch")
+    seen = set()
+    previous = 0
+    refused = frozen = transitions = 0
+    for entry in exceptions:
+        fields(entry, {"sequence", "operation", "command", "outcome", "newly_frozen"})
+        seq = count(entry["sequence"], report["sequence"])
+        require(seq > previous, "exception order mismatch")
+        previous = seq
+        op = token(entry["operation"])
+        require(str(uuid.UUID(op)) == op and op not in seen, "invalid or duplicate operation")
+        seen.add(op)
+        require(entry["command"] in COMMANDS, "unknown command")
+        require(entry["outcome"] in ("refused", "frozen"), "invalid exception outcome")
+        require(type(entry["newly_frozen"]) is bool, "invalid freeze marker")
+        refused += entry["outcome"] == "refused"
+        frozen += entry["outcome"] == "frozen"
+        transitions += entry["newly_frozen"]
+    require(refused == report["refused"] and frozen == report["frozen_operations"],
+            "exception outcome counts mismatch")
+    require(transitions <= 1 and (not transitions or report["frozen"]),
+            "freeze transition inconsistent")
+
+
+POLICY_FIELDS = {"schema_version", "policy_id", "jurisdiction", "review_reference",
+                 "reviewer", "prepared_by", "account", "purpose", "scope",
+                 "source_sha256", "journal_sha256", "sequence"}
+
+
+def validate_policy(policy, report, source_hash):
+    fields(policy, POLICY_FIELDS)
+    require(type(policy["schema_version"]) is int and policy["schema_version"] == 1,
+            "unsupported policy version")
+    for name in ("policy_id", "jurisdiction", "review_reference", "reviewer",
+                 "prepared_by", "account"):
+        token(policy[name])
+    require(policy["reviewer"] != policy["prepared_by"], "independent reviewer required")
+    require(policy["purpose"] == "internal_review" and policy["scope"] == "genesis_to_head",
+            "unsupported export purpose or scope")
+    require(policy["account"] == report["account"] and
+            count(policy["sequence"]) == report["sequence"] and
+            sha(policy["source_sha256"]) == source_hash and
+            sha(policy["journal_sha256"]) == report["journal_sha256"],
+            "policy does not bind exact source")
