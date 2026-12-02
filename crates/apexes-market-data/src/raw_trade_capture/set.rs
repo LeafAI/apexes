@@ -1,5 +1,5 @@
 //! Concurrent bounded capture for one explicitly selected symbol set.
-use super::{Interval, MAX_BYTES, capture_interval};
+use super::{Interval, MAX_BYTES, MAX_ROWS, capture_interval};
 use apexes_core::binance_network::BinanceNetwork;
 use chrono::{DateTime, Utc};
 use futures::future::try_join_all;
@@ -58,7 +58,10 @@ where
         let started_at = Utc::now();
         let wire = capture(symbol.clone()).await?;
         let finished_at = Utc::now();
-        if started_at >= start || finished_at <= end || wire.is_empty() || wire.len() > MAX_BYTES {
+        if !valid_capture_clock(started_at, start, end, finished_at)
+            || wire.is_empty()
+            || wire.len() > MAX_BYTES
+        {
             return Err("invalid symbol capture result".to_string());
         }
         Ok(SymbolCapture {
@@ -73,14 +76,51 @@ where
     let results = tokio::time::timeout(wait, try_join_all(tasks))
         .await
         .map_err(|_| "raw trade set timed out".to_string())??;
-    let total = results
-        .iter()
-        .try_fold(0usize, |n, r| n.checked_add(r.wire.len()))
-        .ok_or("raw trade set byte overflow")?;
-    if total > MAX_BYTES {
-        return Err("aggregate raw trade bytes exceed limit".into());
-    }
+    validate_returned_capacity(&results)?;
     Ok(results)
+}
+
+// Match the completion receipt's wall-clock bounds independently of the
+// monotonic transport timeout. A wall-clock jump must not publish a set
+// which the recovery reader would refuse.
+fn valid_capture_clock(
+    started_at: DateTime<Utc>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    finished_at: DateTime<Utc>,
+) -> bool {
+    started_at < start
+        && start < end
+        && end < finished_at
+        && finished_at - started_at <= chrono::TimeDelta::seconds(600)
+}
+
+// The normalized recovery source supports at most 8192 interior trades;
+// both exact sequence brackets are additional for each selected symbol.
+fn validate_returned_capacity(results: &[SymbolCapture]) -> Result<(), String> {
+    let mut bytes = 0usize;
+    let mut interior = 0usize;
+    for result in results {
+        bytes = bytes
+            .checked_add(result.wire.len())
+            .ok_or("raw trade set byte overflow")?;
+        if bytes > MAX_BYTES {
+            return Err("aggregate raw trade bytes exceed limit".into());
+        }
+        let rows: Vec<serde::de::IgnoredAny> =
+            serde_json::from_slice(&result.wire).map_err(|_| "invalid captured trade array")?;
+        let count = rows
+            .len()
+            .checked_sub(2)
+            .ok_or("missing captured brackets")?;
+        interior = interior
+            .checked_add(count)
+            .ok_or("raw trade set row overflow")?;
+        if interior > MAX_ROWS - 2 {
+            return Err("aggregate interior raw trades exceed limit".into());
+        }
+    }
+    Ok(())
 }
 
 /// Start independent connections concurrently with a common future interval
@@ -107,6 +147,32 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    #[test]
+    fn capture_clock_matches_completion_receipt_bounds() {
+        let at = |s| DateTime::<Utc>::from_timestamp(s, 0).unwrap();
+        assert!(valid_capture_clock(at(0), at(1), at(2), at(600)));
+        assert!(!valid_capture_clock(at(0), at(1), at(2), at(601)));
+        assert!(!valid_capture_clock(at(1), at(1), at(2), at(3)));
+        assert!(!valid_capture_clock(at(0), at(1), at(2), at(2)));
+    }
+
+    #[test]
+    fn aggregate_interior_capacity_excludes_each_pair_of_brackets() {
+        let now = Utc::now();
+        let make = |interior: usize| SymbolCapture {
+            symbol: "BTCUSDT".into(),
+            started_at: now,
+            finished_at: now,
+            wire: format!("[{}null]", "null,".repeat(interior + 1)).into_bytes(),
+        };
+        assert!(validate_returned_capacity(&[make(4096), make(4096)]).is_ok());
+        assert!(validate_returned_capacity(&[make(4096), make(4097)]).is_err());
+        assert!(validate_returned_capacity(&[make(0), make(8192)]).is_ok());
+        let mut broken = make(0);
+        broken.wire = b"[]".to_vec();
+        assert!(validate_returned_capacity(&[broken]).is_err());
+    }
+
     #[tokio::test]
     async fn starts_every_symbol_before_waiting_for_completion() {
         let start = Utc::now() + chrono::TimeDelta::milliseconds(100);
@@ -120,7 +186,7 @@ mod tests {
                 while Utc::now() <= end {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                Ok(b"[]".to_vec())
+                Ok(b"[{},{}]".to_vec())
             }
         })
         .await
