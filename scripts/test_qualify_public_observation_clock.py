@@ -168,6 +168,23 @@ class ClockTest(unittest.TestCase):
                     self.assertEqual(clock.sample(endpoint)["response_hex"], packet.hex())
                 sock.recv.assert_called_once_with(clock.MAX_NTP_PACKET_BYTES + 1)
 
+    def test_receipt_phase_schema_rejects_extra_fields_even_with_selected_digest(self):
+        from copy import deepcopy
+        records = self.selected_records()
+        scope = ("test", "192.0.2.1", "observation")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "modified.json"
+            for index in range(len(records)):
+                with self.subTest(phase=records[index]["phase"]):
+                    changed = deepcopy(records)
+                    changed[index]["unrecognized_claim"] = True
+                    data = json.dumps({"version": 1, "records": changed}, sort_keys=True, separators=(",", ":")).encode("ascii")
+                    path.write_bytes(data)
+                    with self.assertRaises(ValueError):
+                        clock.read_receipt(path, hashlib.sha256(data).hexdigest(), *scope)
+                    with self.assertRaises(ValueError):
+                        clock.encode_receipt(changed, *scope)
+
     def test_reject_invalid_evidence(self):
         mutations = [
             (0, bytes([0xe4])), (0, bytes([0x23])),
