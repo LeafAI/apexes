@@ -229,6 +229,29 @@ fn capital_value(capital: &HashMap<String, crate::CapitalObservation>) -> DriftV
     ])
 }
 
+fn margin_value(margin: crate::MarginObservation) -> DriftValue {
+    object([
+        ("source", string("local_ledger_margin")),
+        (
+            "mode",
+            string(match margin.mode {
+                apexes_core::MarginMode::Isolated => "isolated",
+                apexes_core::MarginMode::Cross => "cross",
+            }),
+        ),
+        ("leverage", number(margin.leverage)),
+        ("allocated_margin", number(margin.allocated_margin)),
+        (
+            "margin_ratio",
+            margin.margin_ratio.map_or(DriftValue::Null, number),
+        ),
+        (
+            "liquidation_price",
+            margin.liquidation_price.map_or(DriftValue::Null, number),
+        ),
+    ])
+}
+
 fn health_value(health: &crate::HealthObservation) -> DriftValue {
     use crate::HealthPhase;
     let phase = health.phase.map_or(DriftValue::Null, |phase| {
@@ -270,6 +293,12 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
                 .map_or(DriftValue::Null, health_value),
         );
         let market = context.market.filter(|m| m.matches(event));
+        fields.insert(
+            "margin".into(),
+            context
+                .event_margin(event)
+                .map_or(DriftValue::Null, margin_value),
+        );
         fields.insert(
             "market".into(),
             market.map_or(DriftValue::Null, market_value),
