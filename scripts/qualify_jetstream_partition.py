@@ -15,6 +15,7 @@ from nats.js.api import ConsumerConfig, AckPolicy, DeliverPolicy
 from nats.js.errors import APIError
 
 from jetstream_namespace import Topology
+from jetstream_replay_readiness import REPLAY_DURABLE, retry_unavailable
 from qualify_jetstream import connect, next_message, stop_server
 from qualify_jetstream_replicas import (
     STREAM, SUBJECT, DURABLE, configure, current_cluster, wait_for,
@@ -98,20 +99,36 @@ async def exercise(t, processes, urls):
                        lambda v: current_cluster(v, members)
                        and v.ack_floor.stream_seq == 3 and v.num_ack_pending == 0,
                        "healed consumer replicas")
-        await majority_js.add_consumer(STREAM, config=ConsumerConfig(
-            durable_name="partition-replay", ack_policy=AckPolicy.EXPLICIT,
+        replay_retries = 0
+
+        def count_retry():
+            nonlocal replay_retries
+            replay_retries += 1
+
+        await retry_unavailable(lambda: majority_js.add_consumer(STREAM, config=ConsumerConfig(
+            durable_name=REPLAY_DURABLE, ack_policy=AckPolicy.EXPLICIT,
             deliver_policy=DeliverPolicy.ALL, max_ack_pending=1, num_replicas=3,
-        ))
-        replay = await majority_js.pull_subscribe_bind(consumer="partition-replay", stream=STREAM)
+        )), on_retry=count_retry)
+        replay_info = await wait_for(
+            lambda: majority_js.consumer_info(STREAM, REPLAY_DURABLE),
+            lambda v: current_cluster(v, members), "current replay consumer replicas")
+        assert replay_info.config.durable_name == REPLAY_DURABLE
+        assert replay_info.config.ack_policy == AckPolicy.EXPLICIT
+        assert replay_info.config.deliver_policy == DeliverPolicy.ALL
+        assert replay_info.config.max_ack_pending == 1
+        assert replay_info.config.num_replicas == 3
+        assert replay_info.ack_floor.stream_seq == 0 and replay_info.num_ack_pending == 0
+        replay = await majority_js.pull_subscribe_bind(consumer=REPLAY_DURABLE, stream=STREAM)
         observed = []
         for _ in range(3):
-            msg = await next_message(replay)
+            msg = await retry_unavailable(lambda: next_message(replay), on_retry=count_retry)
             observed.append((msg.metadata.sequence.stream, msg.data.decode()))
             await msg.ack_sync(timeout=5)
         assert observed == [(1, "market-1"), (2, "market-2"), (3, "market-3")]
         return {"isolated_leader": isolated, "namespace_nodes": 3, "dropped_packets": dropped,
                 "minority_publish_not_acknowledged": True, "majority_publish_dedup_redelivery": True,
                 "healed_replicas_current": True, "replayed_sequences": [1, 2, 3],
+                "post_heal_replay_retries": replay_retries,
                 "physical_multi_host_qualified": False}
     finally:
         for nc in clients:
