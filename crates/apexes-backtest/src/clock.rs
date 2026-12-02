@@ -352,4 +352,42 @@ mod tests {
         assert_eq!(schedule.watermark(), start);
         assert_eq!(schedule.next_deadline(), Some(deadline));
     }
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_wait_then_market_uses_same_clock_watermark() {
+        use apexes_core::{TradeEvent, Venue};
+        use rust_decimal::Decimal;
+        let start = time_at(10, 0, 0);
+        let later = time_at(10, 0, 2);
+        let mut samples = [start, later, time_at(10, 0, 1), later, time_at(10, 0, 11)].into_iter();
+        let mut clock = BacktestClock::with_observation_source(move || samples.next().unwrap());
+        assert_eq!(clock.live_timer_start().unwrap(), start);
+        let mut schedule = apexes_strategy::timer::TimerSchedule::new(start, 1).unwrap();
+        let id = schedule.schedule(time_at(10, 0, 10)).unwrap();
+        assert!(
+            clock
+                .wait_for_strategy_timer(&schedule)
+                .now_or_never()
+                .is_none()
+        );
+        let event = MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            price: Decimal::ONE,
+            quantity: Decimal::ONE,
+            side: None,
+            trade_id: None,
+            timestamp: start,
+        });
+        assert!(clock.logical_timestamp(&event, true).is_err());
+        assert_eq!(clock.logical_timestamp(&event, true).unwrap(), later);
+        assert!(schedule.advance(later).unwrap().is_empty());
+        let wake = clock
+            .wait_for_strategy_timer(&schedule)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wake, time_at(10, 0, 11));
+        assert_eq!(schedule.advance(wake).unwrap()[0].id, id);
+        assert!(schedule.advance(wake).unwrap().is_empty());
+    }
 }
