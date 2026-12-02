@@ -162,7 +162,7 @@ pub fn failed_export_spans() -> u64 {
 /// Call after constructing the service runtime. No external URL, proxy,
 /// redirects, credentials, retries, disk spool or unbounded queue.
 pub fn start_local_export(service: Service, runtime: &tokio::runtime::Handle) {
-    if std::env::var("APEXES_OTLP_LOCAL").as_deref() != Ok("1") {
+    if !std::env::var("APEXES_OTLP_LOCAL").is_ok_and(|value| value == "1") {
         return;
     }
     let Ok(client) = reqwest::Client::builder()
@@ -210,6 +210,7 @@ pub fn current() -> Option<Context> {
 }
 
 struct SpanGuard {
+    sender: mpsc::Sender<Record>,
     context: Context,
     parent: Option<Context>,
     operation: &'static str,
@@ -228,9 +229,7 @@ impl Drop for SpanGuard {
             duration_ns: self.started.elapsed().as_nanos(),
             completed: self.completed,
         };
-        if let Some(sender) = SENDER.get()
-            && sender.try_send(record).is_err()
-        {
+        if self.sender.try_send(record).is_err() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -240,12 +239,21 @@ impl Drop for SpanGuard {
 /// through spawned tasks or messages. Completion means the future returned,
 /// not that its domain operation succeeded. Cancellation is recorded on drop.
 pub async fn observe<T>(operation: Operation, future: impl Future<Output = T>) -> T {
-    if SENDER.get().is_none() {
+    let Some(sender) = SENDER.get() else {
         return future.await;
-    }
+    };
+    observe_with(sender, operation, future).await
+}
+
+async fn observe_with<T>(
+    sender: &mpsc::Sender<Record>,
+    operation: Operation,
+    future: impl Future<Output = T>,
+) -> T {
     let parent = current();
     let context = parent.map_or_else(Context::root, Context::child);
     let mut guard = SpanGuard {
+        sender: sender.clone(),
         context,
         parent,
         operation: operation.name(),
@@ -257,4 +265,86 @@ pub async fn observe<T>(operation: Operation, future: impl Future<Output = T>) -
     let value = CURRENT.scope(context, future.instrument(span)).await;
     guard.completed = true;
     value
+}
+
+
+/// Fixed-name counters for the protected metrics endpoints.
+pub fn render_export_metrics() -> String {
+    format!(
+        "# TYPE apexes_trace_dropped_spans_total counter\napexes_trace_dropped_spans_total {}\n# TYPE apexes_trace_failed_export_spans_total counter\napexes_trace_failed_export_spans_total {}\n",
+        dropped_spans(),
+        failed_export_spans()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_roundtrip_and_strict_refusal() {
+        let parent = Context::root();
+        let child = parent.child();
+        assert_eq!(parent.trace, child.trace);
+        assert_ne!(parent.span, child.span);
+        assert_eq!(Context::parse_sampled(&parent.traceparent()), Some(parent));
+        for value in [
+            "00-00000000000000000000000000000000-1111111111111111-01",
+            "00-11111111111111111111111111111111-0000000000000000-01",
+            "00-11111111111111111111111111111111-1111111111111111-00",
+            "01-11111111111111111111111111111111-1111111111111111-01",
+            "00-11111111111111111111111111111111-1111111111111111-01-extra",
+            "00-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-1111111111111111-01",
+        ] {
+            assert_eq!(Context::parse_sampled(value), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn awaited_ems_oms_exchange_chain_exports_only_allowlisted_fields() {
+        let (sender, mut receiver) = mpsc::channel(8);
+        let secret = "PRIVATE-EXCHANGE-TOKEN";
+        let result = observe_with(&sender, Operation::EmsDispatch, async {
+            let parent = current().unwrap();
+            let result = observe_with(&sender, Operation::OmsSubmit, async {
+                tokio::task::yield_now().await;
+                assert_eq!(current().unwrap().trace, parent.trace);
+                observe_with(&sender, Operation::ExchangeSubmit, async { secret }).await
+            }).await;
+            assert_eq!(current(), Some(parent));
+            result
+        }).await;
+        assert_eq!(result, secret);
+        assert_eq!(current(), None);
+        let exchange = receiver.try_recv().unwrap();
+        let oms = receiver.try_recv().unwrap();
+        let ems = receiver.try_recv().unwrap();
+        assert_eq!(exchange.parent, Some(oms.context));
+        assert_eq!(oms.parent, Some(ems.context));
+        assert_eq!(ems.parent, None);
+        assert!(exchange.completed && oms.completed && ems.completed);
+        let encoded = payload(Service::Engine, &[exchange, oms, ems]);
+        let spans = encoded["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array().unwrap();
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0]["traceId"], spans[2]["traceId"]);
+        assert_eq!(spans[0]["parentSpanId"], spans[1]["spanId"]);
+        assert!(spans[2].get("parentSpanId").is_none());
+        assert!(!encoded.to_string().contains(secret));
+    }
+
+    #[tokio::test]
+    async fn full_queue_does_not_block_operation_and_cancelled_span_is_recorded() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        observe_with(&sender, Operation::OmsSubmit, async {}).await;
+        let returned = observe_with(&sender, Operation::OmsSubmit, async { 42 }).await;
+        assert_eq!(returned, 42);
+        assert!(receiver.try_recv().unwrap().completed);
+        assert!(receiver.try_recv().is_err());
+        let timed = tokio::time::timeout(Duration::from_millis(1),
+            observe_with(&sender, Operation::ExchangeSubmit, std::future::pending::<()>())
+        ).await;
+        assert!(timed.is_err());
+        assert!(!receiver.try_recv().unwrap().completed);
+        assert_eq!(current(), None);
+    }
 }
