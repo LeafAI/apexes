@@ -89,6 +89,43 @@ fn refuse() -> SuccessorInspectionError {
     SuccessorContinuityError::SourceEvidence.into()
 }
 
+// Reject cheap structural and aggregate capacity failures before invoking
+// the original strategy recovery replay. Exact journal/manifest/event
+// verification still follows successful reference coverage qualification.
+fn preflight_sources(sources: &[DepthSourceSelection<'_>]) -> Result<(), SuccessorInspectionError> {
+    if sources.is_empty() || sources.len() > MAX_SOURCES {
+        return Err(refuse());
+    }
+    let mut total = 0usize;
+    let mut bytes = 0usize;
+    let mut ids = HashSet::new();
+    for source in sources {
+        total = total.checked_add(source.events.len()).ok_or_else(refuse)?;
+        bytes = bytes
+            .checked_add(source.journal.journal.len())
+            .ok_or_else(refuse)?;
+        if total > MAX_EVENTS
+            || bytes > MAX_BYTES
+            || source.events.is_empty()
+            || source.manifest.partitions.len() > MAX_EVENTS
+            || source.manifest.definition.streams.len() != 1
+            || !ids.insert(source.source_id)
+            || source.manifest.definition.source_id != source.source_id
+        {
+            return Err(refuse());
+        }
+        for event in source.events {
+            let MarketEvent::Depth(depth) = event else {
+                return Err(refuse());
+            };
+            if depth.bids.len() > 4096 || depth.asks.len() > 4096 || depth.symbol.len() > 128 {
+                return Err(refuse());
+            }
+        }
+    }
+    Ok(())
+}
+
 // Only source-availability records are compatible. Select one complete
 // reconciled Spot collector run for each referenced depth stream. Compare
 // its entire in-window subsequence (including ties and invalidations), not
@@ -338,6 +375,7 @@ pub async fn inspect_reference_successor_depth_sources<S: Strategy, T: Strategy>
     coverage: ReferenceCoverageReceiptSelection<'_>,
     sources: &[DepthSourceSelection<'_>],
 ) -> Result<ReferenceSourceQualification, SuccessorInspectionError> {
+    preflight_sources(sources)?;
     let instruments = prior.evidence.transition.instruments;
     Box::pin(requalify_reference_successor_coverage_receipt(
         prior, next, original, reference, coverage,
@@ -361,6 +399,7 @@ pub async fn inspect_reference_sequence_depth_sources<S: Strategy>(
     coverage: ReferenceCoverageReceiptSelection<'_>,
     sources: &[DepthSourceSelection<'_>],
 ) -> Result<ReferenceSourceQualification, SuccessorInspectionError> {
+    preflight_sources(sources)?;
     let instruments = runs
         .first()
         .ok_or_else(refuse)?
