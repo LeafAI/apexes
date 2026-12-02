@@ -97,3 +97,59 @@ tests:
               severity: warn
             exp_annotations:
               summary: "Apexes gateway closed a lagged market client"
+
+  # Required engine target missing entirely, then discovered.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="apexes-engine",instance="engine:9100"}'
+        values: '_ _ _ _ _ 1 1'
+      - series: 'apexes_market_data_idle_seconds{job="apexes-engine",instance="engine:9100"}'
+        values: '_ _ _ _ _ 0 0'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: ApexesEngineTargetMissing
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: ApexesEngineTargetMissing
+        exp_alerts:
+          - exp_labels: {job: apexes-engine, severity: page}
+            exp_annotations:
+              summary: "No Apexes engine scrape target is observed"
+      - eval_time: 1m15s
+        alertname: ApexesEngineTargetMissing
+        exp_alerts: []
+      - eval_time: 1m15s
+        alertname: ApexesGatewayHealthTelemetryMissing
+        exp_alerts: []
+
+  # Healthy scrape is not evidence of healthy telemetry. Other instances
+  # must not mask a missing metric, and a failed scrape uses its own alert.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="apexes-engine",instance="engine-a:9100"}'
+        values: '1 1 1 1 1 1 0 1 1 1 1 1'
+      - series: 'up{job="apexes-engine",instance="engine-b:9100"}'
+        values: '1+0x11'
+      - series: 'apexes_market_data_idle_seconds{job="apexes-engine",instance="engine-b:9100"}'
+        values: '0+0x11'
+      - series: 'apexes_market_data_idle_seconds{job="apexes-engine",instance="engine-a:9100"}'
+        values: '_ _ _ _ _ 0 stale _ _ _ _ 0'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: ApexesEngineHealthTelemetryMissing
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: ApexesEngineHealthTelemetryMissing
+        exp_alerts:
+          - exp_labels: {job: apexes-engine, instance: 'engine-a:9100', severity: page}
+            exp_annotations:
+              summary: "Apexes engine scrape succeeds but feed health telemetry is missing or stale"
+      - eval_time: 1m15s
+        alertname: ApexesEngineHealthTelemetryMissing
+        exp_alerts: []
+      - eval_time: 1m30s
+        alertname: ApexesEngineHealthTelemetryMissing
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: ApexesEngineHealthTelemetryMissing
+        exp_alerts: []
