@@ -855,6 +855,54 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
         apexes_live_trading::ObservationBoundaryEvidence::read(&observation_path).unwrap();
     // Independently preserve the exact canonical envelope digest, separate
     // from the selected committed checkpoint and journal metadata.
+    let timing_path = dir.join("selected-boundary-timing.json");
+    assert!(
+        retained
+            .retain_selected_timing_export(
+                &timing_path,
+                OWNER_SHA256,
+                selection.receipt(),
+                &receipt,
+                &scope,
+                &[],
+            )
+            .is_err()
+    );
+    assert!(!timing_path.exists());
+    let timing_digest = retained
+        .retain_selected_timing_export(
+            &timing_path,
+            OWNER_SHA256,
+            selection.receipt(),
+            &receipt,
+            &scope,
+            &records,
+        )
+        .unwrap();
+    assert!(
+        retained
+            .retain_selected_timing_export(
+                &timing_path,
+                OWNER_SHA256,
+                selection.receipt(),
+                &receipt,
+                &scope,
+                &records,
+            )
+            .is_err()
+    );
+    let timing = retained
+        .read_selected_timing_export(
+            &timing_path,
+            &timing_digest,
+            OWNER_SHA256,
+            selection.receipt(),
+            &receipt,
+            &scope,
+        )
+        .unwrap();
+    assert_eq!(timing.receipt, captured.receipt);
+    assert_eq!(timing.records, records);
     let selected_path = dir.join("selected-observation.json");
     let selected_digest = retained.retain_selected_envelope(&selected_path).unwrap();
     assert!(retained.retain_selected_envelope(&selected_path).is_err());
