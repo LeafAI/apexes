@@ -944,11 +944,19 @@ fn concurrent_launches_of_one_session_id_have_only_one_winner() {
         let supervisor_b = f.supervisor.clone();
         let a = scope.spawn(move || {
             start_a.wait();
-            supervisor_a.launch(request(BinanceNetwork::Testnet, "t-concurrent", &["BTCUSDT"]))
+            supervisor_a.launch(request(
+                BinanceNetwork::Testnet,
+                "t-concurrent",
+                &["BTCUSDT"],
+            ))
         });
         let b = scope.spawn(move || {
             start_b.wait();
-            supervisor_b.launch(request(BinanceNetwork::Testnet, "t-concurrent", &["BTCUSDT"]))
+            supervisor_b.launch(request(
+                BinanceNetwork::Testnet,
+                "t-concurrent",
+                &["BTCUSDT"],
+            ))
         });
         (a.join().unwrap(), b.join().unwrap())
     });

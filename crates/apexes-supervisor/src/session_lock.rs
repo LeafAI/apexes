@@ -23,7 +23,9 @@ impl Supervisor {
         // directory traversal defense against concurrent local writers.
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if !meta.is_file() => {
-                return Err(io(std::io::Error::other("session lock is not a regular file")));
+                return Err(io(std::io::Error::other(
+                    "session lock is not a regular file",
+                )));
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
