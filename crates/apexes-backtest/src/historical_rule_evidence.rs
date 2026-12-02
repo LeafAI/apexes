@@ -72,6 +72,28 @@ impl HistoricalRuleSelection {
         }
         Ok(())
     }
+    /// Verify the independently selected canonical report commitment in
+    /// addition to requalifying its historical rule and dataset inputs.
+    /// Digest equality is not a recomputation of execution or performance.
+    pub fn verify_selected_report(
+        &self,
+        report: &crate::BacktestReport,
+        expected_report_sha256: &str,
+        manifest: &crate::historical_dataset::DatasetManifest,
+        instruments: &[Instrument],
+        range: &std::ops::Range<chrono::NaiveDate>,
+        events: &[MarketEvent],
+    ) -> Result<(), String> {
+        if !valid_sha256(expected_report_sha256) {
+            return Err("invalid selected report digest".into());
+        }
+        let actual = crate::replay_identity::canonical_report_sha256(report)
+            .map_err(|error| error.to_string())?;
+        if actual != expected_report_sha256 {
+            return Err("selected report digest mismatch".into());
+        }
+        self.verify_report_selection(report, manifest, instruments, range, events)
+    }
 }
 
 impl HistoricalRuleEvidence {
@@ -157,11 +179,7 @@ impl HistoricalRuleEvidence {
         execution: &SimulatedExecution,
         events: &[MarketEvent],
     ) -> Result<(), String> {
-        if expected_sha256.len() != 64
-            || !expected_sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if !valid_sha256(expected_sha256) {
             return Err("invalid selected historical rule digest".into());
         }
         if self.selected_sha256(instruments, execution)? != expected_sha256 {
@@ -169,6 +187,13 @@ impl HistoricalRuleEvidence {
         }
         self.verify_events(instruments, execution, events)
     }
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[cfg(test)]
