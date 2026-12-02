@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Qualify native backup/restore on two disposable local ClickHouse servers."""
+import hashlib
+import json
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import clickhouse_recovery_fixture as fixture
+from clickhouse_recovery_container import ARCHIVE, CONFIG, MAX_ARCHIVE, Server, image_id
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def archive_identity(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_ARCHIVE:
+        raise RuntimeError("invalid synthetic archive")
+    data = path.read_bytes()
+    if len(data) != info.st_size:
+        raise RuntimeError("archive length changed")
+    return len(data), digest(data)
+
+
+def snapshot(server):
+    names = server.sql("SELECT name FROM system.tables WHERE database='synthetic' ORDER BY name").decode().splitlines()
+    if names != sorted(fixture.SOURCES):
+        raise RuntimeError("unexpected storage table inventory")
+    result = {}
+    for table, order in fixture.ORDERS.items():
+        count = int(server.sql(f"SELECT count() FROM {table}", database="synthetic"))
+        if count != fixture.COUNTS[table]:
+            raise RuntimeError("unexpected fixture row count")
+        columns = server.sql(f"""SELECT name,type,default_kind,default_expression,compression_codec
+            FROM system.columns WHERE database='synthetic' AND table='{table}'
+            ORDER BY position FORMAT RowBinary""")
+        metadata = server.sql(f"""SELECT engine,partition_key,sorting_key,primary_key,sampling_key
+            FROM system.tables WHERE database='synthetic' AND name='{table}' FORMAT RowBinary""")
+        rows = server.sql(f"SELECT * FROM {table} ORDER BY {order} FORMAT RowBinary",
+                          database="synthetic")
+        if not columns or not metadata or not rows:
+            raise RuntimeError("empty schema or data snapshot")
+        result[table] = (count, columns, metadata, rows)
+    return result
+
+
+def require_equal(before, after):
+    if before != after:
+        raise RuntimeError("restored schema or row bytes differ")
+
+
+def version(server):
+    value = server.sql("SELECT version()").decode().strip()
+    if not re.fullmatch(r"25\.12\.\d+\.\d+", value):
+        raise RuntimeError("unexpected ClickHouse version")
+    return value
+
+
+def require_status(result, expected):
+    fields = result.decode().strip().split("\t")
+    if len(fields) != 2 or fields[1] != expected:
+        raise RuntimeError("native backup or restore did not complete")
+
+
+def qualify():
+    image = image_id()
+    with tempfile.TemporaryDirectory(prefix="apexes-clickhouse-recovery-") as directory:
+        root = Path(directory)
+        config = root / "recovery.xml"
+        config.write_text(CONFIG)
+        config.chmod(0o644)
+        archive = root / "synthetic.zip"
+        with Server(image, config) as source:
+            source_version = version(source)
+            fixture.initialize(source)
+            before = snapshot(source)
+            require_status(source.sql(f"BACKUP DATABASE synthetic TO File('{ARCHIVE}')"),
+                           "BACKUP_CREATED")
+            expected = source.export_archive(archive)
+            if archive_identity(archive) != expected:
+                raise RuntimeError("exported archive differs from source")
+        with Server(image, config) as target:
+            if version(target) != source_version:
+                raise RuntimeError("source and target version mismatch")
+            if target.sql("EXISTS DATABASE synthetic").strip() != b"0":
+                raise RuntimeError("restore target is not fresh")
+            if archive_identity(archive) != expected or target.import_archive(archive) != expected:
+                raise RuntimeError("imported archive differs from source")
+            require_status(target.sql(f"RESTORE DATABASE synthetic FROM File('{ARCHIVE}')"),
+                           "RESTORED")
+            after = snapshot(target)
+            require_equal(before, after)
+        return {
+            "kind": "synthetic_clickhouse_native_recovery",
+            "clickhouse": source_version, "local_image_id": image,
+            "archive_bytes": expected[0], "archive_sha256": expected[1],
+            "ddl_sha256": digest("\n".join(fixture.schema().values()).encode()),
+            "rows": {table: values[0] for table, values in after.items()},
+            "rowbinary_sha256": {table: digest(values[3]) for table, values in after.items()},
+            "exact_schema_and_rows_restored": True,
+            "archive_transfer_verified": True,
+            "fresh_network_isolated_servers": True,
+            "deployment_recovery_qualified": False,
+        }
+
+
+def main():
+    try:
+        print(json.dumps(qualify(), indent=2, sort_keys=True))
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired, KeyError):
+        print("Isolated ClickHouse native recovery drill failed", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

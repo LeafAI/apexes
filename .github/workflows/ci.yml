@@ -140,6 +140,20 @@ jobs:
           cargo test -p apexes-ems --locked -- --include-ignored --test-threads=1
           cargo test -p apexes-live-trading --locked -- --include-ignored --test-threads=1
           cargo test -p apexes-engine --locked --test account_catalog -- --ignored --test-threads=1
+      - name: Qualify isolated native ClickHouse backup and restore
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s scripts -p test_clickhouse_recovery.py -v
+          mkdir -p qualification-evidence
+          python3 scripts/qualify_clickhouse_backup.py | tee qualification-evidence/synthetic-clickhouse-recovery.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-clickhouse-recovery
+          path: qualification-evidence/synthetic-clickhouse-recovery.json
+          if-no-files-found: error
+          retention-days: 30
       # ClickHouse-backed tests (also #[ignore]d by default). The Binance
       # live-network tests (apexes-market-data live_ingestion, testnet) are
       # deliberately not run: they need credentials/exchange reachability.
