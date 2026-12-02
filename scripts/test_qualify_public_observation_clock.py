@@ -62,5 +62,15 @@ class ClockTest(unittest.TestCase):
         sample.assert_called_once()
 
 
+    @patch.object(clock.time, "sleep")
+    @patch.object(clock.subprocess, "run")
+    @patch.object(clock, "sample", return_value={})
+    @patch.object(clock.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("test", 123))])
+    def test_explicit_trade_capture_probe_is_bracketed(self, _resolve, sample, run, _sleep):
+        clock.run("test", clock.TRADE_CAPTURE_PROBE)
+        run.assert_called_once_with(clock.TRADE_CAPTURE_PROBE, check=True, timeout=180)
+        self.assertEqual(sample.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

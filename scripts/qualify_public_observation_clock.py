@@ -25,6 +25,13 @@ PROBE = [
 ]
 
 
+TRADE_CAPTURE_PROBE = [
+    "cargo", "test", "-p", "apexes-market-data", "--lib", "--locked",
+    "public_testnet_retains_complete_two_symbol_interval", "--",
+    "--ignored", "--nocapture", "--test-threads=1",
+]
+
+
 def encode(ns):
     seconds, frac = divmod(ns, NANO)
     return struct.pack("!II", (seconds + EPOCH) % ERA, frac * ERA // NANO)
@@ -96,7 +103,7 @@ def sample(address):
         return validate(packet, stamp, start, end, elapsed)
 
 
-def run(server):
+def run(server, probe=PROBE):
     addresses = socket.getaddrinfo(server, 123, type=socket.SOCK_DGRAM)
     if not addresses:
         raise ValueError("no NTP address")
@@ -107,7 +114,7 @@ def run(server):
     before = sample(address)
     print(json.dumps({"phase": "before", "server": server,
                       "address": address[4][0], **before}), flush=True)
-    subprocess.run(PROBE, check=True, timeout=180)
+    subprocess.run(probe, check=True, timeout=180)
     # Respect public NTP minimum spacing even if the probe finishes quickly.
     time.sleep(max(0, 4 - (time.monotonic_ns() - initial_mono) / NANO))
     after = sample(address)
@@ -121,9 +128,11 @@ def run(server):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", required=True, help="independently selected NTP server")
+    parser.add_argument("--probe", choices=("observation", "testnet-trade-capture"),
+                        default="observation", help="explicit read-only probe to bracket")
     args = parser.parse_args()
     try:
-        run(args.server)
+        run(args.server, TRADE_CAPTURE_PROBE if args.probe == "testnet-trade-capture" else PROBE)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"qualification failed: {error}\n")
 
