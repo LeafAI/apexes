@@ -78,6 +78,24 @@ pub struct CheckpointReceipt {
     pub envelope_sha256: String,
 }
 
+impl CheckpointReceipt {
+    /// Check receipt metadata before invoking any strategy or encoding a
+    /// history. This does not verify the unavailable envelope bytes.
+    pub fn validate_metadata(&self) -> Result<(), CheckpointError> {
+        if !self.identity.valid()
+            || self.cursor.ordinal == 0
+            || self.envelope_sha256.len() != 64
+            || !self
+                .envelope_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(CheckpointError::Invalid);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
