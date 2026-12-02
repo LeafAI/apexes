@@ -1,5 +1,8 @@
 //! Offline timer/market evidence export. Never connects to a trading service
 //! or grants recovery authority.
+use apexes_backtest::supplemental_timer_evidence::{
+    CapturedSupplementalTimers, SupplementalTimerReceipt,
+};
 use apexes_backtest::timer_observations::{
     CapturedPendingTimers, CapturedTimerTurns, PendingTimerReceipt, TimerReceipt,
 };
@@ -13,6 +16,7 @@ use std::path::{Path, PathBuf};
 enum EvidenceKind {
     Turns,
     Pending,
+    Supplemental,
 }
 
 #[derive(Parser)]
@@ -60,6 +64,17 @@ fn retain(cli: Cli) -> io::Result<()> {
                 serde_json::from_slice(&receipt).map_err(io::Error::other)?;
             let capture = CapturedPendingTimers::decode_verified(
                 &read_bounded(&cli.capture, CapturedPendingTimers::MAX_DURABLE_BYTES)?,
+                &expected,
+                &scope,
+            )
+            .map_err(io::Error::other)?;
+            capture.retain_verified_new(&cli.output, &expected, &scope)
+        }
+        EvidenceKind::Supplemental => {
+            let expected: SupplementalTimerReceipt =
+                serde_json::from_slice(&receipt).map_err(io::Error::other)?;
+            let capture = CapturedSupplementalTimers::decode_verified(
+                &read_bounded(&cli.capture, CapturedSupplementalTimers::MAX_DURABLE_BYTES)?,
                 &expected,
                 &scope,
             )
