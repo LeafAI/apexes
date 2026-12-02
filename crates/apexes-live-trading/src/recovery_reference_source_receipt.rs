@@ -625,6 +625,23 @@ mod capacity_tests {
     use super::*;
 
     #[test]
+    fn streamed_digest_preserves_domain_and_exact_body_budget() {
+        let value = serde_json::json!({"symbols": ["BTCUSDT", "é", "quoted\"value"], "count": 3});
+        let bytes = serde_json::to_vec(&value).unwrap();
+        let expected = crate::recovery_collection_receipt::digest(DOMAIN, &value).unwrap();
+        assert_eq!(bounded_digest(&value, bytes.len()).unwrap(), expected);
+        assert_eq!(bounded_digest(&value, usize::MAX).unwrap(), expected);
+        assert!(matches!(
+            bounded_digest(&value, bytes.len() - 1),
+            Err(StrategyRecoveryError::InvalidReceipt)
+        ));
+        assert!(matches!(
+            bounded_digest(&value, 0),
+            Err(StrategyRecoveryError::InvalidReceipt)
+        ));
+    }
+
+    #[test]
     fn bounded_json_preserves_canonical_bytes_at_exact_limit() {
         let value = serde_json::json!({"symbols": ["BTCUSDT", "é", "quoted\"value"], "count": 3});
         let expected = serde_json::to_vec(&value).unwrap();
