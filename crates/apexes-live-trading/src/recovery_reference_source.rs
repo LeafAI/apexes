@@ -464,6 +464,25 @@ mod tests {
             events: &events[..1],
             ..a
         };
+        let first = DepthSourceSelection {
+            events: &events[..1],
+            ..a
+        };
+        let exact = |source: &DepthSourceSelection<'_>| {
+            source.journal.journal.len()
+                + serde_json::to_vec(source.manifest).unwrap().len()
+                + source
+                    .events
+                    .iter()
+                    .map(|event| serde_json::to_vec(event).unwrap().len())
+                    .sum::<usize>()
+        };
+        let bytes = exact(&first) + exact(&b);
+        assert!(preflight_sources_with_budget(&[first, b], bytes).is_ok());
+        assert!(preflight_sources_with_budget(&[b, first], bytes).is_ok());
+        assert!(preflight_sources_with_budget(&[first, b], bytes - 1).is_err());
+        assert!(preflight_sources_with_budget(&[b, first], bytes - 1).is_err());
+        assert!(preflight_sources_with_budget(&[first], 0).is_err());
         assert!(preflight_sources(&[a]).is_ok());
         assert!(preflight_sources(&[a, b]).is_err());
         assert!(
