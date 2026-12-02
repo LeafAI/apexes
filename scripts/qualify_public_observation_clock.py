@@ -141,12 +141,21 @@ def run(server, probe=PROBE):
     # Respect public NTP minimum spacing even if the probe finishes quickly.
     time.sleep(max(0, 4 - (time.monotonic_ns() - initial_mono) / NANO))
     sample_phase("after", server, address)
+    final_wall = time.time_ns()
+    elapsed = time.monotonic_ns() - initial_mono
     try:
-        wall_check(initial_wall, time.time_ns(), time.monotonic_ns() - initial_mono)
+        wall_check(initial_wall, final_wall, elapsed)
     except ValueError as error:
         print(json.dumps({"phase": "span", "server": server,
                           "status": "failed", "reason": str(error)}), flush=True)
         raise
+    print(json.dumps({"phase": "span", "server": server, "status": "passed",
+                      "local_start_ns": initial_wall, "local_end_ns": final_wall,
+                      "elapsed_ns": elapsed}), flush=True)
+    print(json.dumps({"phase": "qualification", "version": 1, "status": "passed",
+                      "server": server, "address": address[4][0],
+                      "authenticated_utc_traceability": False,
+                      "continuous_clock_verified": False}), flush=True)
     print("PASS: sampled independent NTP consistency; not authenticated UTC traceability",
           flush=True)
 
