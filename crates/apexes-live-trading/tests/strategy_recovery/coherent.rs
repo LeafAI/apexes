@@ -5405,10 +5405,59 @@ async fn committed_timer_continued_runtime_retention_and_history() {
     .unwrap()
     .unwrap();
     driver.await.unwrap();
+    use apexes_live_trading::timer_history_retention::read_timer_segment_payload;
+    use sha2::{Digest, Sha256};
+    let segment_path = directory.join("first-segment.json");
+    first
+        .timers
+        .retain_verified_new(&segment_path, &first.link.next, opening.scope)
+        .unwrap();
+    let segment_bytes = std::fs::read(&segment_path).unwrap();
+    let segment_hash = format!("{:x}", Sha256::digest(&segment_bytes));
+    let selected_first = read_timer_segment_payload(
+        &segment_path,
+        &segment_hash,
+        &first.link.next,
+        opening.scope,
+    )
+    .unwrap();
+    assert_eq!(selected_first, first.timers);
+    assert!(
+        read_timer_segment_payload(
+            &segment_path,
+            &"0".repeat(64),
+            &first.link.next,
+            opening.scope
+        )
+        .is_err()
+    );
+    assert!(
+        read_timer_segment_payload(
+            &segment_path,
+            &segment_hash,
+            &second.link.next,
+            opening.scope
+        )
+        .is_err()
+    );
+    let mut noncanonical = segment_bytes;
+    noncanonical.push(b' ');
+    let altered_segment = directory.join("altered-segment.json");
+    std::fs::write(&altered_segment, &noncanonical).unwrap();
+    let altered_hash = format!("{:x}", Sha256::digest(&noncanonical));
+    assert!(
+        read_timer_segment_payload(
+            &altered_segment,
+            &altered_hash,
+            &first.link.next,
+            opening.scope
+        )
+        .is_err()
+    );
     let segments = [
         TimerHistorySegment {
             link: &first.link,
-            evidence: &first.timers,
+            evidence: &selected_first,
             closing: &first.closing,
         },
         TimerHistorySegment {
@@ -5431,7 +5480,6 @@ async fn committed_timer_continued_runtime_retention_and_history() {
     altered.push(b' ');
     let altered_path = directory.join("altered-history.json");
     std::fs::write(&altered_path, &altered).unwrap();
-    use sha2::{Digest, Sha256};
     let altered_digest = format!("{:x}", Sha256::digest(&altered));
     assert!(read_timer_history(&altered_path, &history_digest, &retained, &segments).is_err());
     assert!(read_timer_history(&altered_path, &altered_digest, &retained, &segments).is_err());
