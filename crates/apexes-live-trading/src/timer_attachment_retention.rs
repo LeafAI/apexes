@@ -70,11 +70,16 @@ impl Header {
 /// Independent proposal and exact bytes, verified against an externally
 /// retained digest. The caller must still inspect the committed database.
 pub struct RetainedTimerAttachment {
+    file_sha256: String,
     header: Header,
     attachment: Vec<u8>,
 }
 
 impl RetainedTimerAttachment {
+    /// Exact independently selected canonical proposal file digest.
+    pub fn file_sha256(&self) -> &str {
+        &self.file_sha256
+    }
     pub fn selection(&self) -> TimerAttachmentSelection<'_> {
         self.header.selection()
     }
@@ -112,6 +117,7 @@ impl RetainedTimerAttachment {
         }
         header.verify(attachment)?;
         Ok(Self {
+            file_sha256: expected_sha256.to_owned(),
             header,
             attachment: attachment.to_vec(),
         })

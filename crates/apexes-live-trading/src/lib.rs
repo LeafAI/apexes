@@ -59,6 +59,7 @@ pub mod strategy_recovery;
 pub mod timer_attachment_retention;
 pub mod timer_checkpoint_attachment;
 pub mod timer_checkpoint_inspection;
+pub mod timer_history_retention;
 pub mod timing_retention;
 
 pub use flatten::{FlattenConfig, FlattenReport, FlattenSetup, PositionSource, flatten_positions};

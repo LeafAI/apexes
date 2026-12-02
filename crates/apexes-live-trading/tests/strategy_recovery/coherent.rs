@@ -5419,6 +5419,41 @@ async fn committed_timer_continued_runtime_retention_and_history() {
     ];
     let history =
         TimerHistoryReceipt::build(opening.checkpoint, previous, opening.scope, &segments).unwrap();
+    use apexes_live_trading::timer_history_retention::{read_timer_history, retain_timer_history};
+    let history_path = directory.join("history.json");
+    let history_digest =
+        retain_timer_history(&history_path, &history, &retained, &segments).unwrap();
+    assert!(retain_timer_history(&history_path, &history, &retained, &segments).is_err());
+    assert!(read_timer_history(&history_path, &"0".repeat(64), &retained, &segments).is_err());
+    assert!(read_timer_history(&history_path, &history_digest, &retained, &segments[..1]).is_err());
+    let history = read_timer_history(&history_path, &history_digest, &retained, &segments).unwrap();
+    let mut altered = std::fs::read(&history_path).unwrap();
+    altered.push(b' ');
+    let altered_path = directory.join("altered-history.json");
+    std::fs::write(&altered_path, &altered).unwrap();
+    use sha2::{Digest, Sha256};
+    let altered_digest = format!("{:x}", Sha256::digest(&altered));
+    assert!(read_timer_history(&altered_path, &history_digest, &retained, &segments).is_err());
+    assert!(read_timer_history(&altered_path, &altered_digest, &retained, &segments).is_err());
+    let canonical = std::fs::read_to_string(&history_path).unwrap();
+    let wrong_original = canonical.replacen(retained.file_sha256(), &"0".repeat(64), 1);
+    assert_ne!(canonical, wrong_original);
+    let wrong_original_path = directory.join("wrong-original-history.json");
+    std::fs::write(&wrong_original_path, wrong_original.as_bytes()).unwrap();
+    let wrong_original_digest = format!("{:x}", Sha256::digest(wrong_original.as_bytes()));
+    assert!(
+        read_timer_history(
+            &wrong_original_path,
+            &wrong_original_digest,
+            &retained,
+            &segments
+        )
+        .is_err()
+    );
+    let oversized_path = directory.join("oversized-history.json");
+    std::fs::write(&oversized_path, vec![b' '; 32 * 1024 + 1]).unwrap();
+    assert!(read_timer_history(&oversized_path, &history_digest, &retained, &segments).is_err());
+
     let replay = probe(None);
     let trace = replay.trace.clone();
     inspect_committed_timer_history(
