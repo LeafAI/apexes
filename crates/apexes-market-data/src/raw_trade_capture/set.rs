@@ -174,4 +174,45 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(dropped.load(Ordering::SeqCst), 2);
     }
+
+    #[tokio::test]
+    #[ignore = "requires public Binance Spot testnet WebSocket connectivity; no account access"]
+    async fn public_testnet_retains_complete_two_symbol_interval() {
+        use sha2::{Digest, Sha256};
+        let symbols = vec!["BTCUSDT".into(), "ETHUSDT".into()];
+        let start = Utc::now() + chrono::TimeDelta::seconds(8);
+        let end = start + chrono::TimeDelta::seconds(2);
+        let results = capture_set(
+            BinanceNetwork::Testnet,
+            &symbols,
+            start,
+            end,
+            Duration::from_secs(25),
+        )
+        .await
+        .expect("public testnet capture must complete without reconnect or missing brackets");
+        assert_eq!(results.len(), symbols.len());
+        for (result, symbol) in results.iter().zip(&symbols) {
+            assert_eq!(&result.symbol, symbol);
+            assert!(result.started_at < start && result.finished_at > end);
+            let rows: Vec<serde_json::Value> = serde_json::from_slice(&result.wire).unwrap();
+            assert!(rows.len() >= 2);
+            assert!(
+                rows.iter()
+                    .all(|row| row["s"].as_str() == Some(symbol.as_str()))
+            );
+            assert!(rows[0]["T"].as_i64().unwrap() <= start.timestamp_millis());
+            assert!(rows.last().unwrap()["T"].as_i64().unwrap() > end.timestamp_millis());
+            assert!(
+                rows.windows(2)
+                    .all(|w| w[0]["t"].as_u64().unwrap().checked_add(1) == w[1]["t"].as_u64())
+            );
+            eprintln!(
+                "testnet {symbol} start={start} end={end} rows={} bytes={} sha256={:x}",
+                rows.len(),
+                result.wire.len(),
+                Sha256::digest(&result.wire)
+            );
+        }
+    }
 }
