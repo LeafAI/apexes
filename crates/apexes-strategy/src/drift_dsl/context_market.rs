@@ -117,14 +117,12 @@ fn level_value(level: apexes_core::PriceLevel) -> DriftValue {
     ])
 }
 
-fn book_value(book: &BookObservation) -> DriftValue {
-    let integrity = match book.integrity {
-        BookIntegrity::SnapshotOnly => "snapshot_only",
-        BookIntegrity::Contiguous => "contiguous",
-        BookIntegrity::VerifiedRanges => "verified_ranges",
-    };
+fn book_estimator(
+    book: &BookObservation,
+    estimate: fn(&BookObservation, apexes_core::Side, Decimal) -> Option<Decimal>,
+) -> drift_script::NativeFn {
     let snapshot = book.clone();
-    let estimate: drift_script::NativeFn = Arc::new(move |args| {
+    Arc::new(move |args| {
         let snapshot = snapshot.clone();
         Box::pin(async move {
             let [DriftValue::String(side), DriftValue::Number(quantity)] = args.as_slice() else {
@@ -137,10 +135,18 @@ fn book_value(book: &BookObservation) -> DriftValue {
             };
             Decimal::try_from(*quantity)
                 .ok()
-                .and_then(|q| snapshot.estimate_top_of_book_slippage_bps(side, q))
+                .and_then(|q| estimate(&snapshot, side, q))
                 .map_or(DriftValue::Null, number)
         })
-    });
+    })
+}
+
+fn book_value(book: &BookObservation) -> DriftValue {
+    let integrity = match book.integrity {
+        BookIntegrity::SnapshotOnly => "snapshot_only",
+        BookIntegrity::Contiguous => "contiguous",
+        BookIntegrity::VerifiedRanges => "verified_ranges",
+    };
     object([
         ("symbol", string(&book.symbol)),
         ("venue", string(super::convert::venue_to_str(book.venue))),
@@ -167,7 +173,17 @@ fn book_value(book: &BookObservation) -> DriftValue {
         ("spread", book.spread().map_or(DriftValue::Null, number)),
         (
             "estimate_top_of_book_slippage_bps",
-            DriftValue::NativeFunction(estimate),
+            DriftValue::NativeFunction(book_estimator(
+                book,
+                BookObservation::estimate_top_of_book_slippage_bps,
+            )),
+        ),
+        (
+            "estimate_top_of_book_crossing_cost",
+            DriftValue::NativeFunction(book_estimator(
+                book,
+                BookObservation::estimate_top_of_book_crossing_cost,
+            )),
         ),
     ])
 }
