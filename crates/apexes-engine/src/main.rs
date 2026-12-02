@@ -628,10 +628,7 @@ async fn run_inner(
     .map_err(|reason| EngineError::Run(ApexesError::InvalidBacktestConfig { reason }))?;
     let registry = Registry::new();
     if let Some(evidence) = historical_evidence {
-        registry.register::<_, ()>((), evidence.manifest)?;
-        if let Some(rules) = evidence.rules {
-            registry.register::<_, ()>((), rules)?;
-        }
+        evidence.register(&registry)?;
     }
     if let Some(policy) = launch_config.simulated_execution.clone() {
         registry.register::<apexes_backtest::SimulatedExecution, ()>((), policy)?;

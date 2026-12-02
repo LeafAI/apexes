@@ -11,6 +11,19 @@ pub(crate) struct PreparedEvidence {
     pub rules: Option<HistoricalRuleSelection>,
 }
 
+impl PreparedEvidence {
+    pub(crate) fn register(
+        self,
+        registry: &apexes_core::registry::Registry,
+    ) -> Result<(), apexes_core::registry::RegistryError> {
+        registry.register::<_, ()>((), self.manifest)?;
+        if let Some(rules) = self.rules {
+            registry.register::<_, ()>((), rules)?;
+        }
+        Ok(())
+    }
+}
+
 fn read_selected(file: &EvidenceFileSelection, limit: usize) -> Result<Vec<u8>, String> {
     let metadata = std::fs::symlink_metadata(&file.path)
         .map_err(|_| "cannot inspect selected evidence file")?;
@@ -86,8 +99,8 @@ mod tests {
     use rust_decimal_macros::dec;
     use std::collections::BTreeMap;
 
-    #[test]
-    fn prepares_independent_manifest_and_rules_without_network_and_refuses_alteration() {
+    #[tokio::test]
+    async fn prepares_independent_manifest_and_rules_without_network_and_refuses_alteration() {
         let dir = tempfile::tempdir().unwrap();
         let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
         let end = start.succ_opt().unwrap();
@@ -173,6 +186,133 @@ mod tests {
                 .verify(std::slice::from_ref(&event))
                 .is_ok()
         );
+        // Use the same registry insertion path as engine launch and the actual
+        // offline runner. The selected evidence must survive in the report.
+        let registry = apexes_core::registry::Registry::new();
+        prepare(&config)
+            .unwrap()
+            .unwrap()
+            .register(&registry)
+            .unwrap();
+        registry.register::<_, ()>((), execution.clone()).unwrap();
+        struct Probe(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl apexes_strategy::Strategy for Probe {
+            fn on_market_event(
+                &mut self,
+                _: &MarketEvent,
+                _: &apexes_strategy::StrategyContext,
+            ) -> Vec<apexes_strategy::OrderIntent> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Vec::new()
+            }
+        }
+        let backtest = || apexes_backtest::BacktestConfig {
+            instruments: config.instruments.clone(),
+            date_range: start..end,
+            initial_balances: config.initial_balances.clone(),
+            cost_model: config.cost_model(),
+            speed: apexes_backtest::ReplaySpeed::AsFastAsPossible,
+            queue_position_factor: dec!(0),
+            risk_free_return: dec!(0),
+            margin_tiers: config.margin_tiers.clone(),
+            market_condition_config: None,
+            control: None,
+        };
+        let callbacks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let report = apexes_backtest::run_backtest(
+            backtest(),
+            &registry,
+            apexes_backtest::InMemoryMarketDataSource::new(vec![event.clone()]),
+            Probe(callbacks.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(callbacks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(report.historical_dataset.unwrap().manifest, manifest);
+        assert_eq!(report.historical_rule_selection.unwrap().evidence, evidence);
+        let mut changed = event.clone();
+        if let MarketEvent::Trade(t) = &mut changed {
+            t.price = dec!(101);
+        }
+        assert!(
+            apexes_backtest::run_backtest(
+                backtest(),
+                &registry,
+                apexes_backtest::InMemoryMarketDataSource::new(vec![changed]),
+                Probe(callbacks.clone())
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(callbacks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let mut manifest_only = config.clone();
+        manifest_only.historical_evidence.as_mut().unwrap().rules = None;
+        let manifest_registry = apexes_core::registry::Registry::new();
+        prepare(&manifest_only)
+            .unwrap()
+            .unwrap()
+            .register(&manifest_registry)
+            .unwrap();
+        manifest_registry
+            .register::<_, ()>((), execution.clone())
+            .unwrap();
+        let manifest_callbacks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let report = apexes_backtest::run_backtest(
+            backtest(),
+            &manifest_registry,
+            apexes_backtest::InMemoryMarketDataSource::new(vec![event.clone()]),
+            Probe(manifest_callbacks.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            manifest_callbacks.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(report.historical_dataset.unwrap().manifest, manifest);
+        assert!(report.historical_rule_selection.is_none());
+        // A new commitment for a structurally valid rule file does not
+        // establish coverage of the selected observation timeline.
+        let mut later_rules = evidence.clone();
+        later_rules.effective_from = at + TimeDelta::seconds(1);
+        std::fs::write(
+            &rule_path,
+            later_rules
+                .encode_durable(&config.instruments, &execution)
+                .unwrap(),
+        )
+        .unwrap();
+        let mut later_config = config.clone();
+        later_config
+            .historical_evidence
+            .as_mut()
+            .unwrap()
+            .rules
+            .as_mut()
+            .unwrap()
+            .expected_sha256 = later_rules
+            .selected_sha256(&config.instruments, &execution)
+            .unwrap();
+        let later_registry = apexes_core::registry::Registry::new();
+        prepare(&later_config)
+            .unwrap()
+            .unwrap()
+            .register(&later_registry)
+            .unwrap();
+        later_registry
+            .register::<_, ()>((), execution.clone())
+            .unwrap();
+        assert!(
+            apexes_backtest::run_backtest(
+                backtest(),
+                &later_registry,
+                apexes_backtest::InMemoryMarketDataSource::new(vec![event]),
+                Probe(callbacks.clone())
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(callbacks.load(std::sync::atomic::Ordering::SeqCst), 1);
         std::fs::write(&rule_path, b"{}").unwrap();
         assert!(prepare(&config).is_err());
         std::fs::write(&rule_path, &rule_bytes).unwrap();
@@ -188,5 +328,27 @@ mod tests {
         assert!(prepare(&config).is_err());
         config.historical_evidence = None;
         assert!(prepare(&config).unwrap().is_none());
+    }
+    #[test]
+    fn selected_file_read_enforces_exact_byte_limit_and_regular_file_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("evidence.json");
+        let mut selected = EvidenceFileSelection {
+            path: path.clone(),
+            expected_sha256: "a".repeat(64),
+        };
+        std::fs::write(&path, b"1234").unwrap();
+        assert_eq!(read_selected(&selected, 4).unwrap(), b"1234");
+        assert!(read_selected(&selected, 3).is_err());
+        selected.path = dir.path().to_owned();
+        assert!(read_selected(&selected, 4).is_err());
+        selected.path = dir.path().join("absent");
+        assert!(read_selected(&selected, 4).is_err());
+        #[cfg(unix)]
+        {
+            selected.path = dir.path().join("link");
+            std::os::unix::fs::symlink(&path, &selected.path).unwrap();
+            assert!(read_selected(&selected, 4).is_err());
+        }
     }
 }
