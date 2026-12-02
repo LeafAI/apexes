@@ -172,6 +172,36 @@ impl OpeningObservationEvidence {
         Ok(evidence)
     }
 
+    /// Retain the canonical opening envelope exclusively and return its
+    /// digest for independent selection. Does not attest source completeness.
+    pub fn retain_selected_envelope(&self, path: &Path) -> Result<String, StrategyRecoveryError> {
+        let bytes = self.encode()?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        write_receipt_file(path, &bytes)?;
+        Ok(digest)
+    }
+
+    /// Require the independently selected exact envelope, not just an
+    /// internally consistent history ending at the same checkpoint.
+    pub fn read_selected_envelope(
+        path: &Path,
+        sha256: &str,
+    ) -> Result<Self, StrategyRecoveryError> {
+        if !digest_valid(sha256) {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        let bytes = read_receipt_file(path)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != sha256 {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        let evidence: Self =
+            serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+        if evidence.encode()? != bytes {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Ok(evidence)
+    }
+
     pub(crate) fn compare(
         &self,
         owner: &str,
