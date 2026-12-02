@@ -98,15 +98,21 @@ impl Interval {
         let at = DateTime::<Utc>::from_timestamp_millis(h.time).ok_or("invalid trade timestamp")?;
         let event =
             DateTime::<Utc>::from_timestamp_millis(h.event).ok_or("invalid event timestamp")?;
-        if h.kind != "trade"
-            || h.symbol != self.symbol
-            || h.time < 0
-            || event < at
-            || event > received
-            || !positive(&h.price)
-            || !positive(&h.quantity)
-        {
-            return Err("invalid trade identity, value or chronology".into());
+        if h.kind != "trade" || h.symbol != self.symbol {
+            return Err("raw trade identity mismatch".into());
+        }
+        if h.time < 0 || !positive(&h.price) || !positive(&h.quantity) {
+            return Err("raw trade value invalid".into());
+        }
+        if event < at {
+            return Err(format!(
+                "raw trade event before trade: event={event} trade={at}"
+            ));
+        }
+        if event > received {
+            return Err(format!(
+                "raw trade event after receipt: event={event} received={received}"
+            ));
         }
         if let Some((id, time)) = self.previous
             && (id.checked_add(1) != Some(h.id) || h.time < time)
