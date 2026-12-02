@@ -53,6 +53,7 @@ struct Interval {
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     previous: Option<(u64, i64)>,
+    last_received: Option<DateTime<Utc>>,
     rows: Vec<String>,
     bytes: usize,
     seen: usize,
@@ -76,6 +77,7 @@ impl Interval {
             start,
             end,
             previous: None,
+            last_received: None,
             rows: vec![],
             bytes: 2,
             seen: 0,
@@ -86,6 +88,9 @@ impl Interval {
     fn push(&mut self, raw: &str, received: DateTime<Utc>) -> Result<bool, String> {
         if self.complete || raw.len() > MAX_FRAME_BYTES || self.seen >= MAX_ROWS {
             return Err("raw trade capture limit or terminal state".into());
+        }
+        if self.last_received.is_some_and(|last| received < last) {
+            return Err("raw trade receipt clock regressed".into());
         }
         self.seen += 1;
         let h: Header =
@@ -109,6 +114,7 @@ impl Interval {
             return Err("noncontiguous raw trade IDs or timestamps".into());
         }
         self.previous = Some((h.id, h.time));
+        self.last_received = Some(received);
         if at <= self.start {
             self.rows.clear();
             self.bytes = 2;
@@ -366,5 +372,21 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
+    }
+
+    #[test]
+    fn refuses_regressing_receipt_clock_and_oversized_frames() {
+        let mut capture = Interval::new("BTCUSDT", at(100), at(200)).unwrap();
+        capture.push(&frame(1, 100), at(150)).unwrap();
+        assert_eq!(
+            capture.push(&frame(2, 101), at(149)).unwrap_err(),
+            "raw trade receipt clock regressed"
+        );
+        let mut capture = Interval::new("BTCUSDT", at(100), at(200)).unwrap();
+        assert!(
+            capture
+                .push(&" ".repeat(MAX_FRAME_BYTES + 1), at(150))
+                .is_err()
+        );
     }
 }
