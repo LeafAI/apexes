@@ -555,6 +555,29 @@ mod capacity_tests {
     use super::*;
 
     #[test]
+    fn malformed_selected_digest_is_refused_before_file_access() {
+        let directory =
+            std::env::temp_dir().join(format!("apexes-depth-receipt-{}", Uuid::new_v4()));
+        let absent = directory.join("absent.json");
+        for malformed in [
+            String::new(),
+            "a".repeat(63),
+            "A".repeat(64),
+            "g".repeat(64),
+            "a".repeat(65),
+        ] {
+            assert!(matches!(
+                ReferenceDepthSourceReceipt::read(&absent, &malformed),
+                Err(StrategyRecoveryError::InvalidReceipt)
+            ));
+        }
+        assert!(matches!(
+            ReferenceDepthSourceReceipt::read(&absent, &"a".repeat(64)),
+            Err(StrategyRecoveryError::ReceiptIo)
+        ));
+    }
+
+    #[test]
     fn indexed_partition_checks_leading_internal_and_trailing_gaps() {
         use crate::SourceDepthMatch;
         use apexes_backtest::{
