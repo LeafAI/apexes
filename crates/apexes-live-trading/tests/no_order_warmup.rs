@@ -415,6 +415,52 @@ fn durable_selected_history_reproduces_scoped_checkpoint() {
         ),
         Err(WarmupInspectionError::Strategy(_))
     ));
+    // A copied script with identical bytes is acceptable; a semantically
+    // equivalent whitespace edit must not satisfy the original source pin.
+    let script_copy = dir.join("selected.drift");
+    let mut source = std::fs::read(script()).unwrap();
+    std::fs::write(&script_copy, &source).unwrap();
+    assert_eq!(
+        inspect_retained_source_pinned_warmup(
+            &selection,
+            &script_copy,
+            &instruments,
+            &evidence,
+            &path,
+            &digest
+        )
+        .unwrap(),
+        records.len()
+    );
+    source.push(b'\n');
+    std::fs::write(&script_copy, &source).unwrap();
+    assert!(matches!(
+        inspect_no_order_warmup(&legacy, &script_copy, &instruments, &evidence, &records),
+        Err(WarmupInspectionError::Mismatch)
+    ));
+    assert!(matches!(
+        inspect_source_pinned_warmup(&selection, &script_copy, &instruments, &evidence, &records),
+        Err(WarmupInspectionError::Strategy(
+            apexes_strategy::StrategyError::Checkpoint(
+                apexes_strategy::checkpoint::CheckpointError::Identity
+            )
+        ))
+    ));
+    assert!(matches!(
+        inspect_retained_source_pinned_warmup(
+            &selection,
+            &script_copy,
+            &instruments,
+            &evidence,
+            &path,
+            &digest
+        ),
+        Err(WarmupInspectionError::Strategy(
+            apexes_strategy::StrategyError::Checkpoint(
+                apexes_strategy::checkpoint::CheckpointError::Identity
+            )
+        ))
+    ));
     let mut changed = bytes;
     changed.push(b' ');
     let altered = dir.join("altered.json");
