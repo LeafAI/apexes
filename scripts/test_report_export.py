@@ -191,6 +191,37 @@ class ReportExportTests(unittest.TestCase):
                 export.verify_bundle(alias, source_hash, policy_hash)
             self.assertEqual(export.verify_bundle(bundle, source_hash, policy_hash), payloads)
 
+    def test_observed_file_change_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "source"
+            target.write_bytes(b"abc")
+            original = os.fstat
+            calls = 0
+            def changed(fd):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    target.write_bytes(b"changed")
+                return original(fd)
+            with patch.object(export.os, "fstat", side_effect=changed):
+                with self.assertRaises(ValueError):
+                    export.read_bytes(target)
+
+    def test_observed_inventory_change_is_refused(self):
+        source, policy, source_hash, policy_hash = self.inputs()
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "bundle"
+            export.export_bundle(bundle, export.build(source, policy, source_hash, policy_hash))
+            original = export.read_bytes
+            def changed(path, *args, **kwargs):
+                result = original(path, *args, **kwargs)
+                if path == "manifest.json":
+                    (bundle / "unexpected").touch()
+                return result
+            with patch.object(export, "read_bytes", side_effect=changed):
+                with self.assertRaises(ValueError):
+                    export.verify_bundle(bundle, source_hash, policy_hash)
+
     def test_cli_receipt_and_sanitized_failure(self):
         source, policy, source_hash, policy_hash = self.inputs()
         with tempfile.TemporaryDirectory() as tmp:
