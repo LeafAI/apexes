@@ -1,0 +1,133 @@
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import canary_artifacts as gate
+from canary_release import Journal, identity
+
+
+class ArtifactTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.store = self.root / 'releases'
+        self.store.mkdir()
+        self.database = self.root / 'policy.db'
+        self.a = self.fixture('a')
+        self.b = self.fixture('b')
+        self.journal = Journal(self.database, self.a)
+
+    def fixture(self, label):
+        artifact = ('binary-' + label).encode()
+        config = ('config-' + label).encode()
+        value = dict(commit=label * 40,
+                     artifact_sha256=hashlib.sha256(artifact).hexdigest(),
+                     config_sha256=hashlib.sha256(config).hexdigest())
+        directory = self.store / identity(value)
+        directory.mkdir()
+        (directory / 'artifact').write_bytes(artifact)
+        (directory / 'config').write_bytes(config)
+        return value
+
+    def verify(self):
+        return gate.verify_snapshot(self.database, self.a, self.store)
+
+    def stage(self):
+        self.journal.apply('stage', dict(kind='stage', generation=0, actor='operator',
+                                        release=self.b, basis_points=500), 100)
+
+    def promote(self):
+        self.journal.apply('promote', dict(kind='promote', generation=1, actor='operator',
+            reviewer='reviewer', health=dict(release_id=identity(self.b), generation=1,
+            start=100, end=140, samples=100, errors=0, p99_ms=100,
+            feed_fresh=True, reconciled=True, shadow_only=True)), 141)
+
+    def test_all_roles_across_promotion_and_rollback(self):
+        self.assertEqual(self.verify()['selections']['stable']['release_id'], identity(self.a))
+        self.stage()
+        result = self.verify()
+        self.assertEqual(result['selections']['candidate']['release_id'], identity(self.b))
+        self.assertIsNone(result['selections']['previous'])
+        self.promote()
+        result = self.verify()
+        self.assertEqual(result['selections']['previous']['release_id'], identity(self.a))
+        self.assertEqual(result['selections']['stable']['release_id'], identity(self.b))
+        self.assertFalse(result['deployment_authorized'])
+        self.assertEqual(result, self.verify())
+        self.journal.apply('rollback', dict(kind='rollback', generation=2, actor='operator',
+                           reviewer='reviewer', target=self.a), 142)
+        self.assertEqual(self.verify()['selections']['stable']['release_id'], identity(self.a))
+        self.assertIsNone(self.verify()['selections']['previous'])
+
+    def test_previous_artifact_required_and_wrong_config_refused(self):
+        self.stage()
+        self.promote()
+        path = self.store / identity(self.a) / 'config'
+        path.write_bytes(b'tampered')
+        with self.assertRaises(ValueError):
+            self.verify()
+        path.unlink()
+        with self.assertRaises(OSError):
+            self.verify()
+        self.assertEqual(self.journal.read()['generation'], 2)
+
+    def test_symlink_empty_and_bounded_file_refusal(self):
+        path = self.store / identity(self.a) / 'artifact'
+        path.unlink()
+        path.symlink_to(self.store / identity(self.b) / 'artifact')
+        with self.assertRaises(OSError):
+            self.verify()
+        path.unlink()
+        path.touch()
+        with self.assertRaises(ValueError):
+            self.verify()
+        path.write_bytes(b'12345')
+        with patch.object(gate, 'MAX_ARTIFACT', 4), self.assertRaises(ValueError):
+            self.verify()
+        directory = path.parent
+        directory.rename(self.root / 'moved')
+        directory.symlink_to(self.root / 'moved', target_is_directory=True)
+        with self.assertRaises(OSError):
+            self.verify()
+
+    def test_readonly_missing_genesis_and_changed_head(self):
+        missing = self.root / 'missing.db'
+        with self.assertRaises(sqlite3.Error):
+            Journal.inspect_existing(missing, self.a)
+        self.assertFalse(missing.exists())
+        before = self.database.read_bytes()
+        self.verify()
+        self.assertEqual(before, self.database.read_bytes())
+        with self.assertRaises(ValueError):
+            Journal.inspect_existing(self.database, self.b)
+        original = gate.verify_release
+        def change(fd, release):
+            result = original(fd, release)
+            self.stage()
+            return result
+        with patch.object(gate, 'verify_release', side_effect=change), self.assertRaises(ValueError):
+            self.verify()
+
+    def test_cli_fail_closed_and_no_artifact_execution(self):
+        genesis = self.root / 'genesis.json'
+        genesis.write_text(json.dumps(self.a))
+        cli = [sys.executable, str(Path(gate.__file__)), '--database', str(self.database),
+               '--genesis-release', str(genesis), '--artifact-root', str(self.store)]
+        result = subprocess.run(cli, capture_output=True, text=True, check=True)
+        self.assertFalse(json.loads(result.stdout)['deployment_authorized'])
+        genesis.write_text('{"commit":"a","commit":"b"}')
+        result = subprocess.run(cli, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertNotIn(str(self.root), result.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

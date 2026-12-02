@@ -83,3 +83,31 @@ health acquisition, deployment supervisor, safe binary/config switch
 and verified prior artifact, external durable audit, service restart
 and live rollback/reconciliation drills. The authoritative 10.4 row
 remains unchanged.
+
+## Offline artifact verification (#449)
+
+Use `scripts/canary_artifacts.py` to verify the actual bytes for every
+selected stable, candidate and previous release against a read-only replay
+of an existing journal. In a private immutable local artifact directory,
+store each release as `<release-id>/artifact` and `<release-id>/config`,
+where the directory name is the canonical release identity described above.
+The verifier uses directory-relative opens, refuses symlinks at the root,
+release directory and leaf file, and streams SHA-256 with nonempty size
+limits of 1 GiB for the artifact and 4 MiB for the configuration.
+
+```sh
+python3 scripts/canary_artifacts.py --database /private/canary.db \
+  --genesis-release /private/genesis.json --artifact-root /private/releases
+python3 -m unittest discover -s scripts -p test_canary_artifacts.py -v
+```
+
+The deterministic receipt binds exact selected identities, file sizes,
+digests and the policy generation/state hash. A second read refuses an
+observed concurrent policy change. A missing or corrupt prior artifact
+also refuses verification; no selected role is silently skipped. Protect
+all ancestor directories and the database from untrusted writers; hashes
+are not signatures. This is an offline observation, not a deployment
+lock, and it does not prevent files or policy from changing afterwards.
+It does not execute or switch binaries, establish health or authorize
+trading/deployment. Authenticated provenance, atomic live switching,
+reconciliation and fencing remain separate work.
