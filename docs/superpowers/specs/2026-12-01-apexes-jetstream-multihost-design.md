@@ -120,3 +120,21 @@ the current runner has no independent external test hosts. This increment
 does not qualify real multi-host operation, network fault recovery across
 physical failure domains, production throughput, upstream losslessness,
 or durable strategy execution effects.
+
+## Certificate preflight (#470)
+
+The launcher additionally validates the generated broker certificate against
+its bundle CA, both TLS server/client purposes, exact single IP SAN and
+matching private key using OpenSSL 3.x before invoking NATS. Qualification
+files are bounded to 64 KiB, owner-controlled, regular and singly linked;
+private files refuse group/other permissions. Leaf opens do not follow
+symlinks or block on FIFOs. Duplicate JSON fields are refused. The observer
+loads its CA through the same bounded private-file reader.
+
+The certificate checks use a private temporary snapshot including the key;
+set TMPDIR to an approved private encrypted or memory-backed filesystem.
+Keep the original bundle and all ancestors immutable until the broker
+opens its files. These checks do not independently authenticate the bundle
+CA or replace authenticated distribution and host attestation. The existing
+synthetic unit suite exercises generated PKI, wrong node identity, mismatched
+keys and unsafe inputs; no physical multi-host qualification is asserted.
