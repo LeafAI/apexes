@@ -149,7 +149,7 @@ def validate_inventory(inventory, policy, as_of, root):
             times.append(integer(artifact["captured_at"], 1, as_of))
             spec = {key: artifact[key] for key in ("file", "bytes", "sha256")}
             checked_file(root, spec, used)
-            key = (engine, spec["sha256"])
+            key = spec["sha256"]
             require(key not in hashes, "backup reused in another pair")
             hashes.add(key)
             artifacts[engine] = spec["sha256"]
