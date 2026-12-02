@@ -289,4 +289,31 @@ mod tests {
             bytes
         );
     }
+    #[test]
+    fn independently_selected_predecessor_receipt_scope_and_digest_are_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, digest) = write_fixture(dir.path());
+        let cli = || args(dir.path(), &digest);
+        assert!(retain(args(dir.path(), &"b".repeat(64))).is_err());
+        assert!(!cli().output.exists());
+        let original = std::fs::read(cli().predecessor).unwrap();
+        let mut wrong: CheckpointReceipt = serde_json::from_slice(&original).unwrap();
+        wrong.envelope_sha256 = "c".repeat(64);
+        std::fs::write(cli().predecessor, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert!(retain(cli()).is_err());
+        std::fs::write(cli().predecessor, original).unwrap();
+        let original = std::fs::read(cli().previous_receipt).unwrap();
+        let mut wrong: SupplementalTimerReceipt = serde_json::from_slice(&original).unwrap();
+        wrong.sha256 = "d".repeat(64);
+        std::fs::write(cli().previous_receipt, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert!(retain(cli()).is_err());
+        std::fs::write(cli().previous_receipt, original).unwrap();
+        std::fs::write(
+            cli().scope,
+            serde_json::to_vec(&vec![(Venue::Binance, "ETHUSDT")]).unwrap(),
+        )
+        .unwrap();
+        assert!(retain(cli()).is_err());
+        assert!(!cli().output.exists());
+    }
 }
