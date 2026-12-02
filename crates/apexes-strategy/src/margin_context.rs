@@ -4,6 +4,25 @@ use crate::StrategyContext;
 use apexes_core::{AssetClass, MarginMode, MarketEvent};
 use rust_decimal::Decimal;
 
+/// Coverage of local maintenance inputs, not verification of account equity,
+/// mark freshness, exchange rules, or economic validity of the ratio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarginInputCoverage {
+    pub scoped_positions: usize,
+    pub maintenance_requirements_known: usize,
+    pub positive_marks_present: usize,
+}
+
+impl MarginInputCoverage {
+    pub fn maintenance_complete(self) -> bool {
+        self.scoped_positions > 0 && self.maintenance_requirements_known == self.scoped_positions
+    }
+
+    pub fn marks_complete(self) -> bool {
+        self.scoped_positions > 0 && self.positive_marks_present == self.scoped_positions
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarginObservation {
     pub mode: MarginMode,
@@ -11,6 +30,7 @@ pub struct MarginObservation {
     pub allocated_margin: Decimal,
     pub margin_ratio: Option<Decimal>,
     pub liquidation_price: Option<Decimal>,
+    pub input_coverage: Option<MarginInputCoverage>,
 }
 
 impl StrategyContext<'_> {
@@ -37,6 +57,7 @@ impl StrategyContext<'_> {
             mode,
             leverage,
             allocated_margin: position.allocated_margin,
+            input_coverage: market.margin_input_coverage(),
             margin_ratio: status.margin_ratio,
             liquidation_price: if mode == MarginMode::Isolated {
                 status.liquidation_price
