@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 mod consumer;
+pub mod trade_source;
 
 const MAX_ROWS: usize = 16384;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -771,5 +772,3 @@ mod tests {
         );
     }
 }
-
-pub mod trade_source;
