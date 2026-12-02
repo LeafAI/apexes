@@ -564,6 +564,16 @@ pub(super) async fn qualify_full_trade_source(
     .unwrap();
     assert_eq!(result.rates, marks.rates);
     assert_eq!(result.symbols, marks.symbols);
+    Box::pin(qualify_composed_sequence(
+        coherent,
+        store,
+        url,
+        instruments,
+        selected,
+        marks,
+        &source,
+    ))
+    .await;
     let mut changed = source.clone();
     changed.trades[0].quantity += dec!(1);
     let mut missing = source.clone();
@@ -605,7 +615,7 @@ fn qualify_raw_trade_sequence(
 ) {
     use live::recovery_fee_reference::trade_source::{
         FeeTradeSourceSelection,
-        sequence::{RawTradeBracket, RawTradeSequenceCoverage, RawTradeSequenceSelection},
+        sequence::{RawTradeSequenceCoverage, RawTradeSequenceSelection},
     };
     use sha2::{Digest, Sha256};
     let bytes = source.encode().unwrap();
@@ -615,29 +625,7 @@ fn qualify_raw_trade_sequence(
         sha256: &digest,
         source_id: &source.source_id,
     };
-    let mut brackets = Vec::new();
-    for i in instruments {
-        let mut before = source
-            .trades
-            .iter()
-            .find(|t| t.symbol == i.symbol)
-            .unwrap()
-            .clone();
-        let mut after = before.clone();
-        before.trade_id = Some("99".into());
-        before.timestamp = source.predecessor.cursor.observed_at;
-        after.trade_id = Some("102".into());
-        after.timestamp =
-            source.boundary.checkpoint.cursor.observed_at + chrono::TimeDelta::nanoseconds(1);
-        brackets.push(RawTradeBracket { before, after });
-    }
-    brackets.sort_by(|a, b| a.before.symbol.cmp(&b.before.symbol));
-    let coverage = RawTradeSequenceCoverage {
-        version: 1,
-        source_sha256: digest.clone(),
-        source_id: source.source_id.clone(),
-        brackets,
-    };
+    let coverage = raw_trade_coverage(source, instruments, digest.clone());
     let verify = |c: &RawTradeSequenceCoverage| {
         let bytes = c.encode().unwrap();
         let digest = format!("{:x}", Sha256::digest(&bytes));
@@ -726,4 +714,135 @@ fn qualify_raw_trade_sequence(
         .brackets
         .sort_by(|a, b| a.before.symbol.cmp(&b.before.symbol));
     complete.compare(selection, &scope, inspected_at).unwrap();
+}
+
+fn raw_trade_coverage(
+    source: &live::recovery_fee_reference::trade_source::FeeTradeSource,
+    instruments: &[Instrument],
+    digest: String,
+) -> live::recovery_fee_reference::trade_source::sequence::RawTradeSequenceCoverage {
+    use live::recovery_fee_reference::trade_source::sequence::{
+        RawTradeBracket, RawTradeSequenceCoverage,
+    };
+    let mut brackets = Vec::new();
+    for i in instruments {
+        let mut before = source
+            .trades
+            .iter()
+            .find(|t| t.symbol == i.symbol)
+            .unwrap()
+            .clone();
+        let mut after = before.clone();
+        before.trade_id = Some("99".into());
+        before.timestamp = source.predecessor.cursor.observed_at;
+        after.trade_id = Some("102".into());
+        after.timestamp =
+            source.boundary.checkpoint.cursor.observed_at + chrono::TimeDelta::nanoseconds(1);
+        brackets.push(RawTradeBracket { before, after });
+    }
+    brackets.sort_by(|a, b| a.before.symbol.cmp(&b.before.symbol));
+    RawTradeSequenceCoverage {
+        version: 1,
+        source_sha256: digest,
+        source_id: source.source_id.clone(),
+        brackets,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn qualify_composed_sequence(
+    coherent: &live::CoherentRecoverySelection,
+    store: &mut OrderStore,
+    url: &str,
+    instruments: &[Instrument],
+    selected: &live::recovery_fee_journal::SelectedFeeJournalEvidence<'_>,
+    marks: &live::ClosingFeeMarkEvidence,
+    source: &live::recovery_fee_reference::trade_source::FeeTradeSource,
+) {
+    use live::recovery_fee_reference::trade_source::{
+        FeeTradeSourceSelection,
+        sequence::{RawTradeSequenceSelection, SequenceQualifiedTradeSelection},
+    };
+    use sha2::{Digest, Sha256};
+    let bytes = source.encode().unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let coverage = raw_trade_coverage(source, instruments, digest.clone());
+    let coverage_bytes = coverage.encode().unwrap();
+    let coverage_digest = format!("{:x}", Sha256::digest(&coverage_bytes));
+    let pair = SequenceQualifiedTradeSelection {
+        source: FeeTradeSourceSelection {
+            bytes: &bytes,
+            sha256: &digest,
+            source_id: &source.source_id,
+        },
+        coverage: RawTradeSequenceSelection {
+            bytes: &coverage_bytes,
+            sha256: &coverage_digest,
+        },
+    };
+    let result = Box::pin(coherent.inspect_sequence_qualified_fee_journal(
+        store,
+        url,
+        instruments,
+        selected,
+        pair,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(result.rates, marks.rates);
+    assert_eq!(result.symbols, marks.symbols);
+    let mut gap = coverage.clone();
+    gap.brackets[0].after.trade_id = Some("103".into());
+    let gap_bytes = gap.encode().unwrap();
+    let gap_digest = format!("{:x}", Sha256::digest(&gap_bytes));
+    let bad_pair = SequenceQualifiedTradeSelection {
+        coverage: RawTradeSequenceSelection {
+            bytes: &gap_bytes,
+            sha256: &gap_digest,
+        },
+        ..pair
+    };
+    assert!(
+        Box::pin(coherent.inspect_sequence_qualified_fee_journal(
+            store,
+            url,
+            instruments,
+            selected,
+            bad_pair
+        ))
+        .await
+        .is_err()
+    );
+    let mut changed = source.clone();
+    changed.trades[0].quantity += dec!(1);
+    let changed_bytes = changed.encode().unwrap();
+    let changed_digest = format!("{:x}", Sha256::digest(&changed_bytes));
+    let changed_coverage = raw_trade_coverage(&changed, instruments, changed_digest.clone());
+    let changed_coverage_bytes = changed_coverage.encode().unwrap();
+    let changed_coverage_digest = format!("{:x}", Sha256::digest(&changed_coverage_bytes));
+    let changed_pair = SequenceQualifiedTradeSelection {
+        source: FeeTradeSourceSelection {
+            bytes: &changed_bytes,
+            sha256: &changed_digest,
+            source_id: &changed.source_id,
+        },
+        coverage: RawTradeSequenceSelection {
+            bytes: &changed_coverage_bytes,
+            sha256: &changed_coverage_digest,
+        },
+    };
+    changed_pair
+        .verify(instruments, selected.inspected_at)
+        .unwrap();
+    assert!(
+        Box::pin(coherent.inspect_sequence_qualified_fee_journal(
+            store,
+            url,
+            instruments,
+            selected,
+            changed_pair
+        ))
+        .await
+        .is_err()
+    );
 }

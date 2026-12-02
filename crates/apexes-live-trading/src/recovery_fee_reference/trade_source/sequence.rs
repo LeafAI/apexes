@@ -189,3 +189,18 @@ impl RawTradeSequenceSelection<'_> {
         Ok(coverage)
     }
 }
+
+/// Both byte selections are required for the strict, read-only diagnostic.
+/// The reference history and wallet evidence remain separate inputs.
+#[derive(Clone, Copy)]
+pub struct SequenceQualifiedTradeSelection<'a> {
+    pub source: FeeTradeSourceSelection<'a>,
+    pub coverage: RawTradeSequenceSelection<'a>,
+}
+
+impl SequenceQualifiedTradeSelection<'_> {
+    pub fn verify(&self, instruments: &[Instrument], inspected_at: DateTime<Utc>) -> Result<(), E> {
+        self.coverage
+            .verify_source(self.source, instruments, inspected_at)
+    }
+}
