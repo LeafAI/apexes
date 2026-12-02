@@ -5,7 +5,7 @@ use apexes_backtest::observation_receipt::{
 use apexes_core::{AssetClass, Instrument, MarketEvent, MarketType, TradeEvent, Venue};
 use apexes_live_trading::{
     OpeningObservationEvidence, RecoverySelection, WarmupInspectionError, inspect_no_order_warmup,
-    inspect_source_pinned_warmup,
+    inspect_retained_source_pinned_warmup, inspect_source_pinned_warmup,
 };
 use apexes_strategy::{
     Strategy, StrategyContext,
@@ -355,6 +355,66 @@ fn durable_selected_history_reproduces_scoped_checkpoint() {
             .read_selected_timing_export(&path, &digest, owner, &wrong_checkpoint, &scope)
             .is_err()
     );
+    for _ in 0..2 {
+        assert_eq!(
+            inspect_retained_source_pinned_warmup(
+                &selection,
+                &script(),
+                &instruments,
+                &evidence,
+                &path,
+                &digest
+            )
+            .unwrap(),
+            records.len()
+        );
+    }
+    let legacy = RecoverySelection::new(
+        owner.clone(),
+        checkpoint.clone(),
+        selection.initial_params(),
+    )
+    .unwrap();
+    assert!(matches!(
+        inspect_retained_source_pinned_warmup(
+            &legacy,
+            Path::new("absent-script"),
+            &instruments,
+            &evidence,
+            Path::new("absent-export"),
+            &digest
+        ),
+        Err(WarmupInspectionError::SourceNotPinned)
+    ));
+    assert!(matches!(
+        inspect_retained_source_pinned_warmup(
+            &selection,
+            Path::new("absent-script"),
+            &instruments,
+            &evidence,
+            &path,
+            &"0".repeat(64)
+        ),
+        Err(WarmupInspectionError::Evidence(_))
+    ));
+    let wrong_source = RecoverySelection::new_source_pinned(
+        owner.clone(),
+        checkpoint.clone(),
+        selection.initial_params(),
+        "f".repeat(64),
+    )
+    .unwrap();
+    assert!(matches!(
+        inspect_retained_source_pinned_warmup(
+            &wrong_source,
+            &script(),
+            &instruments,
+            &evidence,
+            &path,
+            &digest
+        ),
+        Err(WarmupInspectionError::Strategy(_))
+    ));
     let mut changed = bytes;
     changed.push(b' ');
     let altered = dir.join("altered.json");
@@ -365,6 +425,17 @@ fn durable_selected_history_reproduces_scoped_checkpoint() {
             .read_selected_timing_export(&altered, &altered_digest, owner, checkpoint, &scope)
             .is_err()
     );
+    assert!(matches!(
+        inspect_retained_source_pinned_warmup(
+            &selection,
+            Path::new("absent-script"),
+            &instruments,
+            &evidence,
+            &altered,
+            &altered_digest
+        ),
+        Err(WarmupInspectionError::Evidence(_))
+    ));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
