@@ -2,9 +2,10 @@
 //! variable and `0600` file -- never on a command line, never in a launch
 //! config.
 
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use rustix::fs::{Mode, OFlags};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use crate::error::SupervisorError;
@@ -28,23 +29,35 @@ fn io_error(action: &'static str, path: &Path, source: std::io::Error) -> Superv
     }
 }
 
+// Parent directories must be trusted. Refuse unsafe leaf identities on the
+// descriptor itself; nonblocking opens avoid hanging on an unexpected FIFO.
+fn open_leaf(path: &Path, flags: OFlags) -> std::io::Result<File> {
+    let fd = rustix::fs::open(
+        path,
+        flags | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(std::io::Error::other("private file must be regular, singly linked and owned by the effective user"));
+    }
+    Ok(file)
+}
+
 /// Writes `contents` to `path`, readable and writable by the owner only,
 /// creating parent directories. Re-tightens the mode if the file existed.
 pub fn write_private(path: &Path, contents: &str) -> Result<(), SupervisorError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io_error("create directory", parent, e))?;
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
+    let mut file = open_leaf(path, OFlags::WRONLY | OFlags::CREATE)
         .map_err(|e| io_error("write", path, e))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| io_error("restrict permissions of", path, e))?;
+    file.set_len(0).map_err(|e| io_error("truncate", path, e))?;
     file.write_all(contents.as_bytes())
-        .map_err(|e| io_error("write", path, e))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| io_error("restrict permissions of", path, e))
+        .map_err(|e| io_error("write", path, e))
 }
 
 /// A private log file opened for appending (children write their output
@@ -53,11 +66,7 @@ pub fn open_private_log(path: &Path) -> Result<std::fs::File, SupervisorError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io_error("create directory", parent, e))?;
     }
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
+    open_leaf(path, OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND)
         .map_err(|e| io_error("open log", path, e))
 }
 
