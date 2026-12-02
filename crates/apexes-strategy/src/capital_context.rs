@@ -50,4 +50,38 @@ mod tests {
         assert!(CapitalObservation::from_balances(d(-1), d(0)).is_none());
         assert!(CapitalObservation::from_balances(d(1), d(-1)).is_none());
     }
+    #[test]
+    fn reservation_shortfall_distinguishes_deficit_zero_and_invalid_snapshot() {
+        let d = Decimal::from;
+        assert_eq!(
+            CapitalObservation::from_balances(d(100), d(40))
+                .unwrap()
+                .reservation_shortfall(),
+            Some(Decimal::ZERO)
+        );
+        assert_eq!(
+            CapitalObservation::from_balances(d(10), d(20))
+                .unwrap()
+                .reservation_shortfall(),
+            Some(d(10))
+        );
+        assert_eq!(
+            CapitalObservation::from_balances(Decimal::ZERO, Decimal::MAX)
+                .unwrap()
+                .reservation_shortfall(),
+            Some(Decimal::MAX)
+        );
+        let inconsistent = CapitalObservation {
+            ledger_balance: d(100),
+            reserved: d(40),
+            unreserved: d(99),
+        };
+        assert_eq!(inconsistent.reservation_shortfall(), None);
+        let negative = CapitalObservation {
+            ledger_balance: d(-1),
+            reserved: d(1),
+            unreserved: Decimal::ZERO,
+        };
+        assert_eq!(negative.reservation_shortfall(), None);
+    }
 }
