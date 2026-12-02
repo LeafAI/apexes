@@ -118,6 +118,23 @@ pub enum SessionMode {
     },
 }
 
+/// Caller-selected local evidence file and independent domain-separated digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceFileSelection {
+    pub path: std::path::PathBuf,
+    pub expected_sha256: String,
+}
+
+/// Offline backtest evidence selection, never live execution authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalEvidenceSelection {
+    pub manifest: EvidenceFileSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<EvidenceFileSelection>,
+}
+
 /// The JSON configuration `apexes-ui` hands to a spawned
 /// `apexes-engine` process (design spec §四.2). See this module's doc
 /// comment for the full field-by-field provenance against
@@ -162,6 +179,8 @@ pub struct LaunchConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulated_execution: Option<apexes_backtest::SimulatedExecution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub historical_evidence: Option<HistoricalEvidenceSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulated_depth: Option<apexes_backtest::SimulatedDepthPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_latency: Option<apexes_backtest::EventLatencyPolicy>,
@@ -183,6 +202,8 @@ pub enum LaunchConfigError {
     SimulatedFees(String),
     #[error("invalid simulated execution: {0}")]
     SimulatedExecution(String),
+    #[error("invalid historical evidence selection: {0}")]
+    HistoricalEvidence(String),
     #[error("invalid simulated depth: {0}")]
     SimulatedDepth(String),
     #[error("invalid event latency: {0}")]
@@ -498,6 +519,7 @@ mod tests {
             risk_free_return: dec!(0.02),
             simulated_fees: None,
             simulated_execution: None,
+            historical_evidence: None,
             simulated_depth: None,
             event_latency: None,
             live_observation: None,
@@ -536,6 +558,7 @@ mod tests {
             risk_free_return: dec!(0.02),
             simulated_fees: None,
             simulated_execution: None,
+            historical_evidence: None,
             simulated_depth: None,
             event_latency: None,
             live_observation: None,
