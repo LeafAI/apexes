@@ -256,3 +256,29 @@ impl CoherentRecoverySelection {
         .await
     }
 }
+
+impl CoherentRecoverySelection {
+    /// Read-only inspection requiring selected individual trade messages,
+    /// normalized source, interval coverage and the exact durable journal.
+    /// The supplied wire bytes do not attest the exchange or acquisition.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn inspect_wire_qualified_fee_journal(
+        &self,
+        store: &mut OrderStore,
+        connection: &str,
+        instruments: &[Instrument],
+        evidence: &SelectedFeeJournalEvidence<'_>,
+        trades: crate::recovery_fee_reference::trade_source::sequence::SequenceQualifiedTradeSelection<'_>,
+        wire: crate::recovery_fee_reference::trade_source::wire::RawSpotWireSelection<'_>,
+    ) -> Result<ClosingFeeMarkEvidence, CoherentInspectionError> {
+        trades.verify_wire(wire, instruments, evidence.inspected_at)?;
+        Box::pin(self.inspect_full_trade_source_fee_journal(
+            store,
+            connection,
+            instruments,
+            evidence,
+            trades.source,
+        ))
+        .await
+    }
+}
