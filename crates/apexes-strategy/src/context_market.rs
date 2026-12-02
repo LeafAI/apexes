@@ -8,12 +8,14 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleContextSource {
     SessionSupplied,
+    SimulatedBoundedSpotIoc,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct InstrumentContext<'a> {
     instrument: &'a Instrument,
     rules: Option<&'a SymbolRules>,
+    rules_source: Option<RuleContextSource>,
 }
 
 impl<'a> InstrumentContext<'a> {
@@ -33,6 +35,9 @@ impl<'a> InstrumentContext<'a> {
         Some(Self {
             instrument,
             rules: rules.get(&instrument.symbol),
+            rules_source: rules
+                .get(&instrument.symbol)
+                .map(|_| RuleContextSource::SessionSupplied),
         })
     }
 
@@ -47,7 +52,21 @@ impl<'a> InstrumentContext<'a> {
 
     /// No source is returned when the rule snapshot itself is absent.
     pub fn rules_source(self) -> Option<RuleContextSource> {
-        self.rules.map(|_| RuleContextSource::SessionSupplied)
+        self.rules_source
+    }
+
+    /// Supply the simulator's configured IOC constraints only when no
+    /// session rule snapshot is available. These are modeled constraints,
+    /// not verified effective exchange rules or an admission decision.
+    pub fn with_simulated_ioc_rules(mut self, rules: &'a SymbolRules) -> Self {
+        if self.rules.is_none()
+            && self.instrument.venue == apexes_core::Venue::Binance
+            && self.instrument.asset_class == apexes_core::AssetClass::Spot
+        {
+            self.rules = Some(rules);
+            self.rules_source = Some(RuleContextSource::SimulatedBoundedSpotIoc);
+        }
+        self
     }
 
     pub fn matches(self, event: &MarketEvent) -> bool {

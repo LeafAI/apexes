@@ -77,6 +77,9 @@ fn market_value(market: InstrumentContext<'_>) -> DriftValue {
                 .rules_source()
                 .map_or(DriftValue::Null, |source| match source {
                     crate::RuleContextSource::SessionSupplied => string("session_supplied"),
+                    crate::RuleContextSource::SimulatedBoundedSpotIoc => {
+                        string("simulated_bounded_spot_ioc")
+                    }
                 }),
         ),
     ])
