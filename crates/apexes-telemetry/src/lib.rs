@@ -203,7 +203,7 @@ pub fn metrics() -> &'static Metrics {
 
 /// Prometheus text for `/metrics`.
 pub fn render() -> String {
-    metrics().render()
+    metrics().render() + &trace::render_export_metrics()
 }
 
 /// Initialises `tracing` for a binary: filter from `RUST_LOG` (default
@@ -253,3 +253,5 @@ mod tests {
         init_tracing();
     }
 }
+
+pub mod trace;

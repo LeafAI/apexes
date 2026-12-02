@@ -233,7 +233,7 @@ async fn metrics_handler(State(gateway): State<Arc<Gateway>>) -> impl IntoRespon
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        gateway.metrics().render(),
+        gateway.metrics().render() + &apexes_telemetry::trace::render_export_metrics(),
     )
 }
 

@@ -22,6 +22,8 @@ _Last updated: 2026-11-29 (F03.05 remaining methodology qualification)_
 
 ## Now — Quantitative trading enhancement
 
+Independent 10.1 increment (issue #272): [scoped tracing and OTLP export](distributed-tracing.md) adds opt-in bounded local trace export and awaited EMS/OMS/exchange correlation, with engine command and gateway lifecycle spans. Cross-process propagation, collector retention and full-chain qualification remain open.
+
 Independent 9.6 increment (issue #271): [monitoring wall](monitoring-wall.md) provisions separate execution and market-data screens with per-instance latency, throughput, nonacceptance and degraded/unknown feed states. Synthetic PromQL and layout checks are part of CI; actual display and deployment qualification remain open.
 
 Independent 9.5 increment (issue #270): [interactive retained backtest report](interactive-backtest-report.md) adds an offline receipt-selected equity/drawdown/fill viewer and guarded comparison, with exact sample inspection and headless rendering tests. Operator integration and real-run visualization qualification remain open.
