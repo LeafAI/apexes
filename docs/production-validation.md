@@ -48,13 +48,25 @@ Run the offline check against an independently supplied expected release:
 
 ```sh
 python3 scripts/production_release_gate.py private-evidence/dossier.json \
-  --commit "$EXPECTED_COMMIT" --release-sha256 "$EXPECTED_RELEASE_SHA256"
+  --commit "$EXPECTED_COMMIT" --release-sha256 "$EXPECTED_RELEASE_SHA256" \
+  --manifest-sha256 "$EXPECTED_MANIFEST_SHA256"
 ```
 
 Exit 0 means structural completeness and file integrity only; 1 means
 a gate failed; 2 means malformed/unreadable dossier or wrong identity.
 Even a complete result always reports deployment_authorized=false.
-The directory must be trusted and immutable for the duration of checking.
+The expected manifest SHA-256 must be selected independently from the
+reviewed exact manifest bytes, not calculated from an untrusted dossier
+at verification time. The CLI requires this additional argument and
+returns the verified manifest digest in its receipt. Evidence paths must
+be canonical relative paths with at most 32 components; nested directories
+and leaf files are opened relative to the pinned dossier descriptor without
+following symlinks. Nonregular or multiply linked files, oversized inputs
+and observed file metadata changes are refused. The manifest is limited to
+1 MiB and each evidence file to 64 MiB.
+The directory and its ancestors must be trusted and immutable for the
+duration of checking; these reads do not constitute an atomic filesystem
+snapshot or protect against privileged concurrent writers.
 Retain the checker output with the independently reviewed evidence.
 
 ## Synthetic PostgreSQL recovery
