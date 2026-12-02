@@ -369,13 +369,21 @@ async fn exercise_consumer_fee_journal(case: FeeCase) {
     };
     let rows = if base_fee {
         assert!(last.timestamp < through.observed_at);
-        vec![FeeReferenceObservation {
-            venue: Venue::Binance,
-            asset: "BTC".into(),
-            quote: "USDT".into(),
-            available_at: through.observed_at,
-            rate: dec!(110),
-        }]
+        records
+            .iter()
+            .map(|r| {
+                let MarketEvent::Trade(t) = &r.event else {
+                    unreachable!()
+                };
+                FeeReferenceObservation {
+                    venue: Venue::Binance,
+                    asset: "BTC".into(),
+                    quote: "USDT".into(),
+                    available_at: r.cursor.observed_at,
+                    rate: t.price,
+                }
+            })
+            .collect()
     } else if third_fee {
         [0, 2]
             .into_iter()
