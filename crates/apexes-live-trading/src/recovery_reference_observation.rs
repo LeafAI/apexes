@@ -30,6 +30,13 @@ fn canonical_scope(mut scope: Scope) -> Scope {
     });
     scope
 }
+fn valid_scope_members(scope: &[(Venue, String)]) -> bool {
+    !scope.is_empty()
+        && scope.len() <= 128
+        && scope.iter().all(|(_, symbol)| {
+            !symbol.is_empty() && symbol.len() <= 128 && !symbol.chars().any(char::is_control)
+        })
+}
 fn instrument_scope(instruments: &[Instrument]) -> Scope {
     canonical_scope(
         instruments
@@ -69,13 +76,20 @@ impl ReferenceObservationReceipt {
         history: ObservationReceipt,
         records: &[CompletedObservation],
     ) -> Result<Self, StrategyRecoveryError> {
+        if !valid_scope_members(scope) {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        let canonical = canonical_scope(scope.to_vec());
+        if canonical.windows(2).any(|w| w[0] == w[1]) {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
         history
             .verify(scope, records)
             .map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
         let body = Body {
             version: 1,
             owner_fingerprint,
-            scope: canonical_scope(scope.to_vec()),
+            scope: canonical,
             history,
         };
         let sha256 = digest(DOMAIN, &body)?;
@@ -88,13 +102,9 @@ impl ReferenceObservationReceipt {
         if b.version != 1
             || !digest_valid(&b.owner_fingerprint)
             || b.history.validate().is_err()
-            || b.scope.is_empty()
-            || b.scope.len() > 128
+            || !valid_scope_members(&b.scope)
             || canonical_scope(b.scope.clone()) != b.scope
             || b.scope.windows(2).any(|w| w[0] == w[1])
-            || b.scope
-                .iter()
-                .any(|(_, s)| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
             || self.sha256 != digest(DOMAIN, b)?
         {
             return Err(StrategyRecoveryError::InvalidReceipt);
