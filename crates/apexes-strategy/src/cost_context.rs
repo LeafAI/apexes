@@ -109,9 +109,11 @@ impl CostObservation {
         if signed_quote_notional.is_zero() {
             return None;
         }
+        let rate = self.funding_rate_bps?;
         signed_quote_notional
-            .checked_mul(self.funding_rate_bps?)?
+            .checked_mul(rate)?
             .checked_div(Decimal::from(10000))
+            .filter(|payment| !payment.is_zero() || rate.is_zero())
     }
 
     /// One hypothetical fill's fee, in quote currency, at a supplied
@@ -185,6 +187,10 @@ mod tests {
             negative.estimate_funding_payment(dec!(-1000)),
             Some(Decimal::ONE)
         );
+        // Nonzero inputs must not masquerade as known zero on underflow.
+        let smallest = Decimal::new(1, 28);
+        assert_eq!(positive.estimate_funding_payment(smallest), None);
+        assert_eq!(negative.estimate_funding_payment(-smallest), None);
         let zero = perpetual
             .clone()
             .with_frozen_funding_rate(Some(Decimal::ZERO));
