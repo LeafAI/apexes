@@ -54,6 +54,49 @@ mod tests {
     use chrono::DateTime;
 
     #[test]
+    fn bounded_export_input_refuses_fifo_socket_symlink_directory_and_oversize() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("regular");
+        std::fs::write(&regular, b"1234").unwrap();
+        assert_eq!(read_bounded(&regular, 4).unwrap(), b"1234");
+        assert!(read_bounded(&regular, 3).is_err());
+        assert!(read_bounded(dir.path(), 4).is_err());
+        let link = dir.path().join("link");
+        symlink(&regular, &link).unwrap();
+        assert!(read_bounded(&link, 4).is_err());
+        let fifo = dir.path().join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(read_bounded(&fifo, 4).is_err());
+        let socket = dir.path().join("sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        assert!(read_bounded(&socket, 4).is_err());
+        for (capture, receipt, scope) in [
+            (&fifo, &regular, &regular),
+            (&regular, &link, &regular),
+            (&regular, &regular, &socket),
+        ] {
+            let output = dir.path().join("output");
+            assert!(
+                retain(Cli {
+                    capture: capture.clone(),
+                    receipt: receipt.clone(),
+                    scope: scope.clone(),
+                    output: output.clone()
+                })
+                .is_err()
+            );
+            assert!(!output.exists());
+        }
+    }
+
+    #[test]
     fn exports_exact_timer_evidence_refuses_mismatch_and_never_overwrites() {
         let dir =
             std::env::temp_dir().join(format!("apexes-timer-timing-{}", uuid::Uuid::new_v4()));
