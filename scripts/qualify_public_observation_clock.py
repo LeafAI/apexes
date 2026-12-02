@@ -5,6 +5,9 @@ This is sampled clock-consistency evidence, not authenticated UTC traceability,
 a continuous clock guarantee, or authority to start trading.
 """
 import argparse
+import hashlib
+import os
+import stat
 import json
 import socket
 import struct
@@ -17,6 +20,7 @@ EPOCH = 2_208_988_800
 MAX_RTT_NS = NANO
 MAX_WALL_STEP_NS = 50_000_000
 MAX_ERROR_NS = 500_000_000
+MAX_RECEIPT_BYTES = 16 * 1024
 PROBE = [
     "cargo", "test", "-p", "apexes-market-data", "--test",
     "public_observation_clock", "--locked",
@@ -147,6 +151,55 @@ def replay_qualification(records, server, address, probe):
     return {"before": first, "after": last}
 
 
+def encode_receipt(records, server, address, probe):
+    replay_qualification(records, server, address, probe)
+    data = json.dumps({"version": 1, "records": records}, sort_keys=True,
+                      separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+    if len(data) > MAX_RECEIPT_BYTES:
+        raise ValueError("clock receipt exceeds capacity")
+    return data
+
+
+def retain_receipt(path, records, server, address, probe):
+    """Exclusive durable local retention; independently preserve returned digest."""
+    data = encode_receipt(records, server, address, probe)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as output:
+        output.write(data)
+        output.flush()
+        os.fsync(output.fileno())
+    parent = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_receipt(path, sha256, server, address, probe):
+    """Read a caller-selected receipt without discovery, fallback or provenance claims."""
+    if not isinstance(sha256, str) or len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
+        raise ValueError("invalid selected receipt digest")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as source:
+        meta = os.fstat(source.fileno())
+        if not stat.S_ISREG(meta.st_mode) or not 0 < meta.st_size <= MAX_RECEIPT_BYTES:
+            raise ValueError("invalid clock receipt file")
+        data = source.read(MAX_RECEIPT_BYTES + 1)
+    if len(data) > MAX_RECEIPT_BYTES or hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError("selected clock receipt digest mismatch or capacity")
+    try:
+        envelope = json.loads(data)
+        if not isinstance(envelope, dict) or set(envelope) != {"version", "records"} or type(envelope["version"]) is not int or envelope["version"] != 1:
+            raise ValueError("invalid clock receipt envelope")
+        records = envelope["records"]
+        if encode_receipt(records, server, address, probe) != data:
+            raise ValueError("noncanonical clock receipt")
+    except (TypeError, RecursionError) as error:
+        raise ValueError("invalid clock receipt") from error
+    return records
+
+
 def sample(address):
     family, kind, proto, _, endpoint = address
     with socket.socket(family, kind, proto) as sock:
@@ -175,7 +228,9 @@ def sample_phase(phase, server, address):
                           "error_type": type(error).__name__,
                           "reason": str(error)}), flush=True)
         raise
-    print(json.dumps({**context, "status": "passed", **result}), flush=True)
+    record = {**context, "status": "passed", **result}
+    print(json.dumps(record), flush=True)
+    return record
 
 
 def probe_name(probe):
@@ -186,7 +241,7 @@ def probe_name(probe):
     raise ValueError("unknown qualification probe")
 
 
-def run(server, probe=PROBE):
+def run(server, probe=PROBE, receipt_path=None):
     selected_probe = probe_name(probe)
     try:
         addresses = socket.getaddrinfo(server, 123, type=socket.SOCK_DGRAM)
@@ -201,7 +256,7 @@ def run(server, probe=PROBE):
     address = addresses[0]
     initial_mono = time.monotonic_ns()
     initial_wall = time.time_ns()
-    sample_phase("before", server, address)
+    records = [sample_phase("before", server, address)]
     try:
         subprocess.run(probe, check=True, timeout=180)
     except (OSError, subprocess.SubprocessError) as error:
@@ -209,10 +264,11 @@ def run(server, probe=PROBE):
                           "error_type": type(error).__name__,
                           "returncode": getattr(error, "returncode", None)}), flush=True)
         raise
-    print(json.dumps({"phase": "probe", "status": "passed", "probe": selected_probe}), flush=True)
+    records.append({"phase": "probe", "status": "passed", "probe": selected_probe})
+    print(json.dumps(records[-1]), flush=True)
     # Respect public NTP minimum spacing even if the probe finishes quickly.
     time.sleep(max(0, 4 - (time.monotonic_ns() - initial_mono) / NANO))
-    sample_phase("after", server, address)
+    records.append(sample_phase("after", server, address))
     final_wall = time.time_ns()
     elapsed = time.monotonic_ns() - initial_mono
     try:
@@ -221,15 +277,26 @@ def run(server, probe=PROBE):
         print(json.dumps({"phase": "span", "server": server,
                           "status": "failed", "reason": str(error)}), flush=True)
         raise
-    print(json.dumps({"phase": "span", "server": server, "status": "passed",
-                      "local_start_ns": initial_wall, "local_end_ns": final_wall,
-                      "elapsed_ns": elapsed}), flush=True)
-    print(json.dumps({"phase": "qualification", "version": 1, "status": "passed",
-                      "server": server, "address": address[4][0], "probe": selected_probe,
-                      "authenticated_utc_traceability": False,
-                      "continuous_clock_verified": False}), flush=True)
+    records.append({"phase": "span", "server": server, "status": "passed",
+                    "local_start_ns": initial_wall, "local_end_ns": final_wall,
+                    "elapsed_ns": elapsed})
+    print(json.dumps(records[-1]), flush=True)
+    records.append({"phase": "qualification", "version": 1, "status": "passed",
+                    "server": server, "address": address[4][0], "probe": selected_probe,
+                    "authenticated_utc_traceability": False,
+                    "continuous_clock_verified": False})
+    print(json.dumps(records[-1]), flush=True)
+    if receipt_path is not None:
+        try:
+            digest = retain_receipt(receipt_path, records, server, address[4][0], selected_probe)
+        except (OSError, ValueError) as error:
+            print(json.dumps({"phase": "retention", "status": "failed",
+                              "reason": str(error)}), flush=True)
+            raise
+        print(json.dumps({"phase": "retention", "status": "passed", "sha256": digest}), flush=True)
     print("PASS: sampled independent NTP consistency; not authenticated UTC traceability",
           flush=True)
+    return records
 
 
 def main():
@@ -237,9 +304,27 @@ def main():
     parser.add_argument("--server", required=True, help="independently selected NTP server")
     parser.add_argument("--probe", choices=("observation", "testnet-trade-capture"),
                         default="observation", help="explicit read-only probe to bracket")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--receipt", help="exclusive new canonical receipt path; preserve returned SHA-256 independently")
+    mode.add_argument("--read-receipt", help="offline verification of an independently selected canonical receipt")
+    parser.add_argument("--sha256", help="independently selected digest for offline verification")
+    parser.add_argument("--address", help="independently selected NTP address for offline verification")
     args = parser.parse_args()
+    if args.read_receipt is not None:
+        if not args.sha256 or not args.address:
+            parser.error("--read-receipt requires --sha256 and --address")
+    elif args.sha256 is not None or args.address is not None:
+        parser.error("--sha256 and --address require --read-receipt")
     try:
-        run(args.server, TRADE_CAPTURE_PROBE if args.probe == "testnet-trade-capture" else PROBE)
+        if args.read_receipt is not None:
+            read_receipt(args.read_receipt, args.sha256, args.server, args.address, args.probe)
+            print(json.dumps({"phase": "offline-verification", "status": "passed",
+                              "sha256": args.sha256, "probe": args.probe,
+                              "authenticated_utc_traceability": False,
+                              "continuous_clock_verified": False}), flush=True)
+            return
+        run(args.server, TRADE_CAPTURE_PROBE if args.probe == "testnet-trade-capture" else PROBE,
+            receipt_path=args.receipt)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"qualification failed: {error}\n")
 
