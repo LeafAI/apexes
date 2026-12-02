@@ -237,3 +237,71 @@ def build(source, policy_raw, expected_source, expected_policy):
         "submission_authorized": False,
     })
     return payloads
+
+
+def export_bundle(directory, payloads):
+    directory = Path(directory)
+    # Exclusive directory creation prevents replacement of an existing bundle.
+    # Manifest written last; an interrupted directory is incomplete, not valid.
+    directory.mkdir(mode=0o700)
+    try:
+        for name, data in payloads.items():
+            with os.fdopen(os.open(directory / name, os.O_WRONLY | os.O_CREAT |
+                                   os.O_EXCL, 0o600), "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except BaseException:
+        shutil.rmtree(directory)
+        raise
+
+
+def verify_bundle(directory, expected_source, expected_policy):
+    directory = Path(directory)
+    require(directory.is_dir() and not directory.is_symlink(), "invalid bundle directory")
+    payloads = build(read_bytes(directory / "source.json"),
+                     read_bytes(directory / "policy.json"),
+                     expected_source, expected_policy)
+    require(set(p.name for p in directory.iterdir()) == set(payloads),
+            "bundle inventory mismatch")
+    for name, data in payloads.items():
+        require(read_bytes(directory / name, len(data)) == data, "bundle contents mismatch")
+    return payloads
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    for action in ("export", "verify"):
+        command = sub.add_parser(action)
+        command.add_argument("--directory", required=True, type=Path)
+        command.add_argument("--source-sha256", required=True)
+        command.add_argument("--policy-sha256", required=True)
+        if action == "export":
+            command.add_argument("--source", required=True, type=Path)
+            command.add_argument("--policy", required=True, type=Path)
+    args = parser.parse_args()
+    try:
+        if args.action == "export":
+            payloads = build(read_bytes(args.source), read_bytes(args.policy),
+                             args.source_sha256, args.policy_sha256)
+            export_bundle(args.directory, payloads)
+        else:
+            payloads = verify_bundle(args.directory, args.source_sha256, args.policy_sha256)
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+        # Never echo paths, identifiers, input text or balances.
+        print("Internal report export refused; verify inputs and private destination.", file=sys.stderr)
+        return 2
+    print(json.dumps({"manifest_sha256": digest(payloads["manifest.json"]),
+                      "integrity_validated": True, "submission_authorized": False},
+                     sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
