@@ -134,10 +134,10 @@ impl FeeTradeSource {
         }
         let mut captured = BTreeMap::new();
         for r in records {
-            if let MarketEvent::Trade(t) = &r.event {
-                if !valid_trade(t) || captured.insert(trade_key(t), t).is_some() {
-                    return Err(E::FeeMismatch);
-                }
+            if let MarketEvent::Trade(t) = &r.event
+                && (!valid_trade(t) || captured.insert(trade_key(t), t).is_some())
+            {
+                return Err(E::FeeMismatch);
             }
         }
         if captured.len() != self.trades.len() {
