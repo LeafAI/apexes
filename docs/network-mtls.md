@@ -96,3 +96,37 @@ Remaining: actual gateway/engine TLS end-to-end integration, authenticated
 remote VPN and leased line, firewall and DDoS infrastructure, physical
 multi-host verification, certificate issuance/rotation automation and
 production audit. The feature row remains unchanged.
+
+## Offline preflight for direct-issued certificate replacement (#463)
+
+Before the controlled stop/replacement/start procedure, use the staged
+bundle and independently approved exact PEM trust-root SHA-256 values:
+
+```sh
+python3 scripts/mtls_preflight.py --bundle /private/staged/tls \
+  --server-ca /private/approved/server-ca.crt \
+  --server-ca-sha256 "$EXPECTED_SERVER_CA_SHA256" \
+  --client-ca-sha256 "$EXPECTED_CLIENT_CA_SHA256"
+```
+
+This deliberately narrow OpenSSL 3.x profile requires single PEM
+certificates, distinct self-signed pathlen-zero roots, direct issuance,
+exact DNS SAN apexes-control.local, explicit serverAuth, matching key,
+valid strict chains and a signed current client CRL. The default minimum
+remaining validity is one hour; set `--minimum-remaining-seconds` within
+60–86400 seconds after review. The server key must be caller-owned mode
+0400 or 0600 and usable without interactive passphrase entry. Keep all
+inputs and parents private and immutable during the check. The tool
+uses a private temporary snapshot including the server key: set TMPDIR
+to an approved private encrypted or memory-backed filesystem. No private
+key digest or OpenSSL diagnostic is emitted. The receipt binds public
+certificate and CRL bytes and public-key identity, not the private file
+encoding. Compare the exact staged bytes before activation; this is not
+a deployment lock or an authenticated approval, and does not prove CRL
+completeness or actual proxy/upstream access. Intermediate chains,
+rotation overlap, encrypted-key loading and production PKI are outside
+this initial profile. Run the existing live synthetic proxy drill separately.
+
+```sh
+python3 -m unittest discover -s scripts -p test_mtls_preflight.py -v
+```
