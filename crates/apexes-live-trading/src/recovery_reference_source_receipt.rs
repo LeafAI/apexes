@@ -77,7 +77,10 @@ fn valid_source(source: &SourceDepthEvidence) -> bool {
     let mut parts = Vec::new();
     for seg in &s.segments {
         if seg.increments == 0
-            || seg.end_index_exclusive.checked_sub(seg.start_index) != seg.increments.checked_add(1)
+            || seg.start_index >= seg.end_index_exclusive
+            || seg.end_index_exclusive > c.event_count
+            || seg.increments >= c.event_count
+            || seg.end_index_exclusive - seg.start_index != seg.increments + 1
             || seg.final_sequence <= seg.snapshot_sequence
             || seg.first_observed_at > seg.last_observed_at
         {
@@ -93,6 +96,9 @@ fn valid_source(source: &SourceDepthEvidence) -> bool {
     }
     let mut invalidations = 0usize;
     for gap in &s.gaps {
+        if gap.end_index_exclusive > c.event_count {
+            return false;
+        }
         let Some(n) = gap
             .end_index_exclusive
             .checked_sub(gap.first_invalidation_index)
