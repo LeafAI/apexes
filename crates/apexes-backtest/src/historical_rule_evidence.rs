@@ -36,6 +36,64 @@ impl HistoricalRuleSelection {
         self.evidence
             .verify_selected(&self.expected_sha256, instruments, execution, events)
     }
+    /// Requalify the rule and dataset portions of a retained report against
+    /// independently selected evidence and the original observations. This
+    /// does not verify fills, performance or external source authenticity.
+    pub fn verify_report_selection(
+        &self,
+        report: &crate::BacktestReport,
+        manifest: &crate::historical_dataset::DatasetManifest,
+        instruments: &[Instrument],
+        range: &std::ops::Range<chrono::NaiveDate>,
+        events: &[MarketEvent],
+    ) -> Result<(), String> {
+        if report.historical_rule_selection.as_ref() != Some(self) {
+            return Err("report historical rule selection mismatch".into());
+        }
+        let execution = report
+            .simulated_execution
+            .as_ref()
+            .ok_or("missing report execution policy")?;
+        self.verify(instruments, execution, events)?;
+        let retained = report
+            .historical_dataset
+            .as_ref()
+            .ok_or("missing report historical dataset")?;
+        if &retained.manifest != manifest {
+            return Err("report historical dataset selection mismatch".into());
+        }
+        manifest.verify_scope(instruments, range)?;
+        let actual = manifest.verify(events)?;
+        if retained.event_count != actual.event_count
+            || retained.empty_partitions != actual.empty_partitions
+            || retained.upstream_completeness_verified
+        {
+            return Err("report historical dataset count or completeness mismatch".into());
+        }
+        Ok(())
+    }
+    /// Verify the independently selected canonical report commitment in
+    /// addition to requalifying its historical rule and dataset inputs.
+    /// Digest equality is not a recomputation of execution or performance.
+    pub fn verify_selected_report(
+        &self,
+        report: &crate::BacktestReport,
+        expected_report_sha256: &str,
+        manifest: &crate::historical_dataset::DatasetManifest,
+        instruments: &[Instrument],
+        range: &std::ops::Range<chrono::NaiveDate>,
+        events: &[MarketEvent],
+    ) -> Result<(), String> {
+        if !valid_sha256(expected_report_sha256) {
+            return Err("invalid selected report digest".into());
+        }
+        let actual = crate::replay_identity::canonical_report_sha256(report)
+            .map_err(|error| error.to_string())?;
+        if actual != expected_report_sha256 {
+            return Err("selected report digest mismatch".into());
+        }
+        self.verify_report_selection(report, manifest, instruments, range, events)
+    }
 }
 
 impl HistoricalRuleEvidence {
@@ -121,11 +179,7 @@ impl HistoricalRuleEvidence {
         execution: &SimulatedExecution,
         events: &[MarketEvent],
     ) -> Result<(), String> {
-        if expected_sha256.len() != 64
-            || !expected_sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if !valid_sha256(expected_sha256) {
             return Err("invalid selected historical rule digest".into());
         }
         if self.selected_sha256(instruments, execution)? != expected_sha256 {
@@ -133,6 +187,13 @@ impl HistoricalRuleEvidence {
         }
         self.verify_events(instruments, execution, events)
     }
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[cfg(test)]

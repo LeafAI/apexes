@@ -1993,6 +1993,108 @@ fn selected_historical_rule_evidence_is_verified_before_callbacks_and_retained()
             if case == 0 {
                 assert_eq!(report.historical_rule_selection.as_ref(), Some(&selection));
                 assert_eq!(decoded.historical_rule_selection.as_ref(), Some(&selection));
+                let manifest = registry
+                    .try_one::<apexes_backtest::historical_dataset::DatasetManifest>()
+                    .unwrap()
+                    .unwrap();
+                let range = configuration(AssetClass::Spot, None).date_range;
+                assert!(
+                    selection
+                        .verify_report_selection(&decoded, &manifest, &scope, &range, &events)
+                        .is_ok()
+                );
+                let digest = canonical_report_sha256(&decoded).unwrap();
+                assert!(
+                    selection
+                        .verify_selected_report(
+                            &decoded, &digest, &manifest, &scope, &range, &events
+                        )
+                        .is_ok()
+                );
+                let mut changed_report = decoded.clone();
+                changed_report.overall.trade_count += 1;
+                assert!(
+                    selection
+                        .verify_report_selection(
+                            &changed_report,
+                            &manifest,
+                            &scope,
+                            &range,
+                            &events
+                        )
+                        .is_ok()
+                );
+                assert!(
+                    selection
+                        .verify_selected_report(
+                            &changed_report,
+                            &digest,
+                            &manifest,
+                            &scope,
+                            &range,
+                            &events
+                        )
+                        .is_err()
+                );
+                for invalid in [
+                    String::new(),
+                    digest.to_uppercase(),
+                    "g".repeat(64),
+                    "a".repeat(63),
+                ] {
+                    assert!(
+                        selection
+                            .verify_selected_report(
+                                &decoded, &invalid, &manifest, &scope, &range, &events
+                            )
+                            .is_err()
+                    );
+                }
+                let mut altered = decoded.clone();
+                altered.historical_rule_selection = None;
+                assert!(
+                    selection
+                        .verify_report_selection(&altered, &manifest, &scope, &range, &events)
+                        .is_err()
+                );
+                let mut altered = decoded.clone();
+                altered.simulated_execution = Some(SimulatedExecution::UnrestrictedMarket);
+                assert!(
+                    selection
+                        .verify_report_selection(&altered, &manifest, &scope, &range, &events)
+                        .is_err()
+                );
+                let mut altered = decoded.clone();
+                altered.historical_dataset.as_mut().unwrap().event_count += 1;
+                assert!(
+                    selection
+                        .verify_report_selection(&altered, &manifest, &scope, &range, &events)
+                        .is_err()
+                );
+                let mut altered = decoded.clone();
+                altered
+                    .historical_dataset
+                    .as_mut()
+                    .unwrap()
+                    .upstream_completeness_verified = true;
+                assert!(
+                    selection
+                        .verify_report_selection(&altered, &manifest, &scope, &range, &events)
+                        .is_err()
+                );
+                let altered_events = vec![trade(0, dec!(101), "historical-rule-probe")];
+                assert!(
+                    selection
+                        .verify_report_selection(
+                            &decoded,
+                            &manifest,
+                            &scope,
+                            &range,
+                            &altered_events
+                        )
+                        .is_err()
+                );
+
                 assert_eq!(
                     json["historical_rule_selection"]["expected_sha256"],
                     selection.expected_sha256
