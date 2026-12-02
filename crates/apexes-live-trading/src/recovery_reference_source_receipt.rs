@@ -258,6 +258,18 @@ impl Body {
         {
             return false;
         }
+        // Reject aggregate source capacity before allocating the coverage
+        // index or traversing individual source segment/gap reports.
+        let Some(total_events) = q.sources.iter().try_fold(0usize, |total, source| {
+            let count = source.collector.event_count;
+            if !(1..=MAX_EVENTS).contains(&count) {
+                return None;
+            }
+            total.checked_add(count).filter(|n| *n <= MAX_EVENTS)
+        }) else {
+            return false;
+        };
+        debug_assert!(total_events <= MAX_EVENTS);
         let index = |cursor: StateCursor| {
             let n = usize::try_from(cursor.ordinal.checked_sub(h.predecessor.ordinal)?).ok()?;
             (n <= h.count
@@ -299,7 +311,6 @@ impl Body {
         }
         let mut supported = vec![false; h.count];
         let mut ids = HashSet::new();
-        let mut total = 0usize;
         for source in &q.sources {
             if !valid_source(source)
                 || !ids.insert(&source.collector.source_id)
@@ -340,10 +351,6 @@ impl Body {
                 {
                     return false;
                 }
-            }
-            total += source.collector.event_count;
-            if total > MAX_EVENTS {
-                return false;
             }
             for m in &source.matches {
                 let Some(n) = index(m.cursor).filter(|n| *n > 0) else {
