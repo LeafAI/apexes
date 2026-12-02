@@ -1179,6 +1179,37 @@ fn causal_book_context_uses_remaining_execution_depth_and_rejects_stale_or_gappe
                         assert_eq!(book.observed_at, at(0));
                         assert_eq!(book.age_ms(), ms);
                         assert_eq!(book.spread(), Some(dec!(1)));
+                        let available = book.best_ask.unwrap().quantity;
+                        let expected = dec!(0.5) / dec!(99.5) * dec!(10000);
+                        assert_eq!(
+                            book.estimate_top_of_book_slippage_bps(
+                                apexes_core::Side::Buy,
+                                available
+                            ),
+                            Some(expected)
+                        );
+                        assert_eq!(
+                            book.estimate_top_of_book_slippage_bps(
+                                apexes_core::Side::Sell,
+                                dec!(10)
+                            ),
+                            Some(expected)
+                        );
+                        assert_eq!(
+                            book.estimate_top_of_book_slippage_bps(
+                                apexes_core::Side::Buy,
+                                available + Decimal::ONE
+                            ),
+                            None
+                        );
+                        assert_eq!(
+                            book.estimate_top_of_book_slippage_bps(
+                                apexes_core::Side::Sell,
+                                dec!(11)
+                            ),
+                            None
+                        );
+
                         assert_eq!(
                             book.best_ask.unwrap().quantity,
                             match ms {
