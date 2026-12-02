@@ -1,0 +1,394 @@
+{
+  "title": "Apexes wall 1 — Execution",
+  "uid": "apexes-wall-execution",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "tags": [
+    "apexes",
+    "monitoring-wall"
+  ],
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "refresh": "15s",
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Engine feed state",
+      "description": "Instant per-instance state: 0 unknown, 1 idle over 15s, 2 within idle threshold. Does not certify exchange connectivity or trading safety.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "apexes-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "apexes_wall:engine_feed_state",
+          "legendFormat": "{{job}} {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          },
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "UNKNOWN",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "UNKNOWN / NO SCRAPE",
+                  "color": "gray"
+                },
+                "1": {
+                  "text": "DEGRADED",
+                  "color": "orange"
+                },
+                "2": {
+                  "text": "WITHIN FEED THRESHOLD",
+                  "color": "green"
+                }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "green",
+                "value": 2
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Order attempts / second",
+      "description": "5-minute counter rate per engine; absent until sufficient observations.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "apexes-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "apexes_wall:order_attempts_per_second",
+          "legendFormat": "{{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "noValue": "UNKNOWN",
+          "custom": {
+            "spanNulls": false,
+            "lineWidth": 2,
+            "drawStyle": "line"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Nonaccepted order attempts (%)",
+      "description": "Rejected, uncertain, risk-rejected and halted outcomes / all observed attempts. No denominator means no data, not zero errors.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "apexes-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "apexes_wall:order_nonaccepted_percent",
+          "legendFormat": "{{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "noValue": "UNKNOWN",
+          "custom": {
+            "spanNulls": false,
+            "lineWidth": 2,
+            "drawStyle": "line"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Order submission p99",
+      "description": "5-minute histogram quantile per instance; no observations means no data. Gateway round trip, not end-to-end strategy latency.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "apexes-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 12,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "apexes_wall:order_submit_p99_seconds",
+          "legendFormat": "{{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "UNKNOWN",
+          "custom": {
+            "spanNulls": false,
+            "lineWidth": 2,
+            "drawStyle": "line"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "REST requests by status class / second",
+      "description": "5-minute status-class rates, not a combined error fraction.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "apexes-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 12,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(rate(apexes_rest_requests_total{job=\"apexes-engine\"}[5m])) and (time() - timestamp(apexes_rest_requests_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh",
+          "legendFormat": "{{instance}} {{class}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "noValue": "UNKNOWN",
+          "custom": {
+            "spanNulls": false,
+            "lineWidth": 2,
+            "drawStyle": "line"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Market-data idle time",
+      "description": "Seconds since last engine market-data event; missing scrape leaves a gap.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "apexes-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 20,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(apexes_market_data_idle_seconds{job=\"apexes-engine\"}) and (time() - timestamp(apexes_market_data_idle_seconds{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh",
+          "legendFormat": "{{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "UNKNOWN",
+          "custom": {
+            "spanNulls": false,
+            "lineWidth": 2,
+            "drawStyle": "line"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Operator status frames / second",
+      "description": "Successful status and heartbeat frames; not proof an operator received them.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "apexes-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 20,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(rate(apexes_operator_status_frames_total{job=\"apexes-engine\"}[5m])) and (time() - timestamp(apexes_operator_status_frames_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh",
+          "legendFormat": "{{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "noValue": "UNKNOWN",
+          "custom": {
+            "spanNulls": false,
+            "lineWidth": 2,
+            "drawStyle": "line"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    }
+  ]
+}

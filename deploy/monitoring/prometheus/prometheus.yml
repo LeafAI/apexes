@@ -4,6 +4,7 @@ global:
 
 rule_files:
   - /etc/prometheus/alerts.yml
+  - /etc/prometheus/wall-rules.yml
 
 scrape_configs:
   - job_name: apexes-engine

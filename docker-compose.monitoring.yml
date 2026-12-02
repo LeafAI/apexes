@@ -14,6 +14,7 @@ services:
     volumes:
       - ./deploy/monitoring/prometheus/prometheus.yml:/etc/prometheus/apexes.yml:ro
       - ./deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ./deploy/monitoring/wall/rules.yml:/etc/prometheus/wall-rules.yml:ro
       - apexes-prometheus-data:/prometheus
     secrets:
       - engine_metrics_token
@@ -33,6 +34,8 @@ services:
       - apexes-grafana-data:/var/lib/grafana
       - ./deploy/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
       - ${APEXES_MONITORING_DASHBOARD_FILE:?prepare a provisioned dashboard JSON}:/var/lib/apexes/dashboards/apexes-engine.json:ro
+      - ./deploy/monitoring/wall/execution.json:/var/lib/apexes/dashboards/wall-execution.json:ro
+      - ./deploy/monitoring/wall/gateway.json:/var/lib/apexes/dashboards/wall-gateway.json:ro
     secrets:
       - grafana_admin_password
     restart: unless-stopped
