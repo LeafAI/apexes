@@ -408,6 +408,7 @@ dependencies = [
  "futures",
  "rust_decimal",
  "rust_decimal_macros",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",

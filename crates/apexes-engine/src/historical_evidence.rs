@@ -25,19 +25,21 @@ impl PreparedEvidence {
 }
 
 fn read_selected(file: &EvidenceFileSelection, limit: usize) -> Result<Vec<u8>, String> {
-    let metadata = std::fs::symlink_metadata(&file.path)
-        .map_err(|_| "cannot inspect selected evidence file")?;
+    use rustix::fs::{Mode, OFlags};
+    // Validate the opened descriptor, not a prior pathname observation.
+    // NONBLOCK prevents an unexpected FIFO from hanging engine startup.
+    let fd = rustix::fs::open(
+        &file.path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| "cannot open selected evidence file")?;
+    let input = std::fs::File::from(fd);
+    let metadata = input
+        .metadata()
+        .map_err(|_| "cannot inspect opened evidence file")?;
     if !metadata.is_file() || metadata.len() > limit as u64 {
         return Err("selected evidence must be a bounded regular file".into());
-    }
-    let input =
-        std::fs::File::open(&file.path).map_err(|_| "cannot open selected evidence file")?;
-    if !input
-        .metadata()
-        .map_err(|_| "cannot inspect opened evidence file")?
-        .is_file()
-    {
-        return Err("selected evidence must be a regular file".into());
     }
     let mut bytes = Vec::new();
     input
