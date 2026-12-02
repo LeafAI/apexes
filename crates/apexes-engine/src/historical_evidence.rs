@@ -332,6 +332,22 @@ mod tests {
         assert!(prepare(&config).unwrap().is_none());
     }
     #[test]
+    fn selected_evidence_rejects_fifo_without_a_writer_and_unix_socket() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
+        let mut selected = EvidenceFileSelection {
+            path: fifo,
+            expected_sha256: "a".repeat(64),
+        };
+        assert!(read_selected(&selected, 4).is_err());
+        selected.path = dir.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&selected.path).unwrap();
+        assert!(read_selected(&selected, 4).is_err());
+    }
+
+    #[test]
     fn selected_file_read_enforces_exact_byte_limit_and_regular_file_type() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("evidence.json");
