@@ -428,9 +428,11 @@ version = "0.1.0"
 dependencies = [
  "apexes-core",
  "apexes-oms",
+ "apexes-security",
  "apexes-strategy",
  "apexes-telemetry",
  "async-trait",
+ "base64",
  "chrono",
  "futures",
  "hex",

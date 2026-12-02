@@ -82,3 +82,46 @@ mod tests {
         );
     }
 }
+
+/// An externally held Ed25519 key, pinned to the exact public key and
+/// version. This adapter is for WebSocket subscription signing only.
+pub struct CustodySubscriptionSigner<P> {
+    api_key: String,
+    signer: apexes_security::custody::VerifiedSigner<P>,
+}
+
+impl<P: apexes_security::custody::Provider> CustodySubscriptionSigner<P> {
+    pub fn new(
+        api_key: String,
+        signer: apexes_security::custody::VerifiedSigner<P>,
+    ) -> Result<Self, String> {
+        if api_key.is_empty() || api_key.len() > 256
+            || !api_key.bytes().all(|b| b.is_ascii_alphanumeric())
+            || signer.binding().purpose() != apexes_security::custody::Purpose::BinanceSubscription
+        {
+            return Err("invalid subscription custody binding".into());
+        }
+        Ok(Self { api_key, signer })
+    }
+}
+
+impl<P: apexes_security::custody::Provider> ParamSigner for CustodySubscriptionSigner<P> {
+    fn api_key(&self) -> &str {
+        &self.api_key
+    }
+
+    fn sign(&self, payload: &str) -> Result<String, String> {
+        use base64::Engine;
+        let signature = self.signer.sign(
+            apexes_security::custody::Purpose::BinanceSubscription,
+            payload.as_bytes(),
+        ).map_err(|error| error.to_string())?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(signature))
+    }
+}
+
+impl<P> std::fmt::Debug for CustodySubscriptionSigner<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustodySubscriptionSigner").finish_non_exhaustive()
+    }
+}
