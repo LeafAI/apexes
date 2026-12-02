@@ -1,11 +1,16 @@
 import copy
 import hashlib
 import json
+import os
+import subprocess
+import sys
+from unittest.mock import patch
 import tempfile
 import unittest
 from pathlib import Path
 
-from production_release_gate import GATES, check, unique_pairs
+from production_release_gate import GATES, check, unique_pairs, verify_manifest
+import production_release_gate as gate
 
 COMMIT = "a" * 40
 RELEASE = "b" * 64
@@ -85,6 +90,37 @@ class ReleaseGateTests(unittest.TestCase):
         (self.root / "link").symlink_to(self.root / gate["evidence"])
         gate["evidence"] = "link"
         self.assertFalse(self.check()["dossier_complete"])
+
+    def test_nested_evidence_and_noncanonical_paths(self):
+        entry = self.manifest["gates"]["workspace_ci"]
+        original = self.root / entry["evidence"]
+        nested = self.root / "nested"
+        nested.mkdir()
+        original.rename(nested / "evidence")
+        entry["evidence"] = "nested/evidence"
+        self.assertTrue(self.check()["dossier_complete"])
+        (self.root / "alias").symlink_to(nested, target_is_directory=True)
+        for path in ("alias/evidence", "nested//evidence", "nested/./evidence", "nested/../nested/evidence", "nested/evidence/", "nested/\x00"):
+            with self.subTest(path=path):
+                entry["evidence"] = path
+                self.assertFalse(self.check()["dossier_complete"])
+
+    def test_unsafe_leaf_and_size_refusal(self):
+        entry = self.manifest["gates"]["workspace_ci"]
+        original = self.root / entry["evidence"]
+        alias = self.root / "alias"
+        os.link(original, alias)
+        self.assertFalse(self.check()["dossier_complete"])
+        alias.unlink()
+        self.assertTrue(self.check()["dossier_complete"])
+        os.mkfifo(alias)
+        entry["evidence"] = alias.name
+        self.assertFalse(self.check()["dossier_complete"])
+        entry["evidence"] = "."
+        self.assertFalse(self.check()["dossier_complete"])
+        entry["evidence"] = original.name
+        with patch.object(gate, "MAX_EVIDENCE", 1):
+            self.assertFalse(self.check()["dossier_complete"])
 
     def test_duplicate_json_keys_refused(self):
         with self.assertRaises(ValueError):
