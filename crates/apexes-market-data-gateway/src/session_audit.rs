@@ -106,7 +106,7 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(records.len(), cases.len() * 2);
-        for (pair, (_, expected)) in records.chunks_exact(2).zip(cases) {
+        for (pair, (_, expected)) in records.as_chunks::<2>().0.iter().zip(cases) {
             let id = pair[0]["detail"]["session_id"].as_str().unwrap();
             assert_eq!(pair[0]["action"], "gateway_session_open");
             assert_eq!(pair[1]["action"], "gateway_session_close");
