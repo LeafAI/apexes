@@ -81,14 +81,18 @@ def qualify(binaries, tests=TESTS):
 
 
 def main():
+    suites = {
+        "timer": TESTS,
+        "transport": TRANSPORT_TESTS,
+        "schema-guard": SCHEMA_GUARD_TESTS,
+        "cancellation": CANCELLATION_TESTS,
+    }
+    suites["all"] = tuple(name for suite in suites.values() for name in suite)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pg-bindir", required=True, type=Path)
-    parser.add_argument("--suite", choices=("timer", "transport", "schema-guard", "cancellation", "all"), default="timer")
+    parser.add_argument("--suite", choices=tuple(suites), default="timer")
     args = parser.parse_args()
-    tests = {"timer": TESTS, "transport": TRANSPORT_TESTS,
-             "schema-guard": SCHEMA_GUARD_TESTS,
-             "cancellation": CANCELLATION_TESTS,
-             "all": TESTS + TRANSPORT_TESTS + SCHEMA_GUARD_TESTS + CANCELLATION_TESTS}[args.suite]
+    tests = suites[args.suite]
     qualify(args.pg_bindir.resolve(), tests)
 
 
