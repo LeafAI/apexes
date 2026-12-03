@@ -162,6 +162,48 @@ mod tests {
     use chrono::TimeDelta;
 
     #[test]
+    fn historical_provenance_requires_bounded_source_and_canonical_digest() {
+        let start = DateTime::from_timestamp(100, 0).unwrap();
+        let valid = HistoricalRuleContext {
+            source_id: "fixture".into(),
+            expected_sha256: "a".repeat(64),
+            published_at: start,
+            effective_from: start,
+            effective_until_exclusive: start + TimeDelta::seconds(1),
+        };
+        for source_id in [
+            String::new(),
+            " fixture".into(),
+            "bad\nsource".into(),
+            "a".repeat(257),
+        ] {
+            assert!(
+                !HistoricalRuleContext {
+                    source_id,
+                    ..valid.clone()
+                }
+                .covers(start)
+            );
+        }
+        for expected_sha256 in ["a".repeat(63), "A".repeat(64), "g".repeat(64)] {
+            assert!(
+                !HistoricalRuleContext {
+                    expected_sha256,
+                    ..valid.clone()
+                }
+                .covers(start)
+            );
+        }
+        assert!(
+            HistoricalRuleContext {
+                source_id: "a".repeat(256),
+                ..valid
+            }
+            .covers(start)
+        );
+    }
+
+    #[test]
     fn historical_provenance_interval_is_half_open_and_causal() {
         let start = DateTime::from_timestamp(100, 0).unwrap();
         let end = start + TimeDelta::seconds(1);
