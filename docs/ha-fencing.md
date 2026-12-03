@@ -150,3 +150,38 @@ The supervisor directory and its ancestors must remain private and trusted;
 these checks cannot fence concurrent hostile directory writers or guarantee
 atomic check-and-unlink. Do not replace or unlink held operation locks or
 unresolved markers. Reconcile interrupted startup independently.
+
+### Bounded PITR evidence inventory and offline review (#583)
+
+The synthetic base backup and archived WAL inventory is descriptor-relative,
+with no symlink traversal at the root or below it. The existing digest format
+and sorted path ordering are preserved, including empty directories/files.
+Each tree has a 512 MiB byte budget, at most 20,000 total entries, 32 path
+components and 1,024 UTF-8 path bytes. Bounded leaf reads verify exact size,
+single-link identity and metadata; a second metadata-only inventory walk
+checks all previously observed names and identities. The root, inputs and
+ancestors must remain trusted and frozen throughout; this is not a filesystem
+snapshot or a substitute for PostgreSQL backup verification.
+
+Review an independently selected synthetic receipt offline:
+
+```sh
+python3 scripts/verify_postgres_pitr_receipt.py /private/pitr.json \
+  --sha256 "$EXPECTED_RECEIPT_SHA256"
+```
+
+The review uses strict UTF-8, unique JSON keys, an exact field set, bounded
+receipt size, and a pinned receipt and immediate parent. It checks required
+synthetic assertions, inventory digest syntax and count limits, the named
+restore point and expected two rows, and the target WAL segment against the
+LSN using this drill's default 16 MiB segment size (the prior segment at an
+exact boundary). It accepts a null post-promotion replay LSN. The duration is
+bounded sampled startup data, not a service SLA. The output binds the selected
+receipt digest and inventory digest labels without opening actual backup or
+WAL files. CI reviews its own generated receipt with a same-run hash and
+retains both outputs; this does not independently authenticate the producer.
+No production recovery, RPO/RTO, retention or deletion authority follows.
+
+```sh
+python3 -m unittest discover -s scripts -p 'test_*postgres_pitr*.py' -v
+```
