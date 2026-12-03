@@ -88,3 +88,30 @@ qualification are still required. A database transaction cannot
 prevent split brain between two independently writable primaries.
 No production deployment or trading authorization follows from this
 drill. Leave the authoritative feature row unchanged.
+
+## Local supervisor interrupted startup (#495)
+
+For cooperating supervisors sharing one trusted local HOME, an exclusive
+`<session-id>.starting` marker is persisted before spawning an engine.
+The marker and its containing directory are synced before spawn. A normal
+successful startup (PID publication and settle) clears it; on startup
+failure it is cleared only when the child has been reaped successfully.
+An ambiguous spawn error or interrupted supervisor leaves it in place.
+Even an empty marker blocks relaunch and forget before session side effects.
+The existing stop path remains available for discoverable serving engines.
+
+If a marker remains, do not delete it to force a restart. Stop all competing
+supervisors, independently establish the exact engine/process and exchange
+state, reconcile outstanding orders and credentials, and retain the marker
+as evidence. Only after a qualified operator confirms that no unresolved
+engine remains may the marker be removed in the trusted session directory.
+No automatic recovery or signaling is introduced. This addresses the local
+spawn/PID publication window, not gateway startup, existing post-startup
+PID/port identity limitations, host power-loss guarantees, or multi-host
+execution fencing. Use a private local filesystem that supports directory
+sync; the marker is not an exchange-side fence.
+
+```sh
+cargo test --locked -p apexes-supervisor --test launch
+cargo test --locked -p apexes-supervisor startup_intent::tests
+```

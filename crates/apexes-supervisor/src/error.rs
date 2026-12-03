@@ -51,6 +51,10 @@ pub enum SupervisorError {
     },
     #[error("another supervisor is operating on session {session_id:?}; retry after it finishes")]
     SessionBusy { session_id: String },
+    #[error(
+        "session {session_id:?} has an unresolved startup; reconcile the engine and exchange state before clearing its startup marker"
+    )]
+    SessionStartupUnresolved { session_id: String },
     #[error("session {session_id:?} is already running; pick a different id or stop it first")]
     SessionAlreadyRunning { session_id: String },
     #[error(
