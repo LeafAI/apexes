@@ -318,6 +318,23 @@ mod tests {
         assert!(!cli().output.exists());
     }
     #[test]
+    fn continuation_export_refuses_inconsistent_opening_before_capture_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, digest) = write_fixture(dir.path());
+        let cli = args(dir.path(), &digest);
+        let (checkpoint, _) = checkpoint_at(1, 3);
+        std::fs::write(&cli.predecessor, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        std::fs::remove_file(&cli.capture).unwrap();
+        assert!(
+            retain(args(dir.path(), &digest))
+                .unwrap_err()
+                .to_string()
+                .contains("opening schedule or clock mismatch")
+        );
+        assert!(!cli.output.exists());
+    }
+
+    #[test]
     fn continuation_export_rejects_noncanonical_and_unsafe_inputs() {
         let dir = tempfile::tempdir().unwrap();
         let (mut bytes, digest) = write_fixture(dir.path());
