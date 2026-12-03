@@ -87,3 +87,39 @@ Remaining: supervisor/engine integration with independently approved
 configuration receipt, actual account reconciliation, full application-level OMS/EMS and
 journal recovery, production migration upgrade policy, backup retention
 and role enforcement. Feature row 8.2 is not marked done.
+
+## Coherent catalog history verification
+
+`AccountCatalog::verify_history` checks a registered account's complete retained
+revision sequence in a read-only repeatable-read transaction against an
+independently retained identity and ordered receipt for every revision. An empty
+history requires an independently selected registered identity. Missing, extra,
+reordered, altered or identity-mismatched revisions refuse verification. Reads
+are bounded to 1,024 revisions and 32 MiB of retained payload and digest bytes,
+with the existing individual payload and typed configuration validation.
+The review is historical consistency evidence, not a new launch authorization
+or a guarantee against a privileged writer. It does not change migration 1,
+publication, retention or runtime selection behavior.
+
+2026-12-03: the extended catalog concurrency/restart integration test passed
+on a disposable socket-only PostgreSQL 17 cluster. Strict Clippy for the
+engine library and catalog integration target passed. The two other catalog
+service-dependent cases were not executed locally in this increment.
+Deployment-specific migration, retention and complete recovery remain open.
+
+`AccountCatalog::export_history` also returns portable `CatalogHistoryEvidence`
+containing the exact retained payload strings and their revision digests,
+not reconstructed JSON. Keep the `CatalogSelection` (account identity and
+ordered receipts) independently. The evidence encoder and decoder require
+that selection, enforce a 128 MiB wire bound in addition to the raw history
+limits, and verify each typed configuration and original byte commitment.
+Offline verification needs no database. A later database change cannot
+invalidate an already retained historical bundle, but that bundle is not
+proof of the current database head or launch approval. No import or repair
+operation is provided. Treat credential aliases as private operational metadata.
+
+2026-12-03: disposable PostgreSQL concurrency/restart/export qualification
+passed, including exact wire round-trip and refusal of deleted/reordered rows,
+payload byte changes, substituted identity, unsupported schema and mismatched
+selection. Targeted strict Clippy passed. The other two existing catalog
+integration scenarios remain to be executed locally.
