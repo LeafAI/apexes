@@ -72,3 +72,37 @@ impl Supervisor {
         Ok(intent)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn unresolved_intent_survives_drop_and_refuses_replacement() {
+        let home = std::env::temp_dir().join(format!("apexes-intent-{}", uuid::Uuid::new_v4()));
+        let supervisor = Supervisor::new(&home);
+        let id = SessionId::parse("fixture").unwrap();
+        let _lock = supervisor.lock_session(&id).unwrap();
+        let intent = supervisor.begin_startup_intent(&id).unwrap();
+        let path = supervisor.paths.session_starting(&id);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(supervisor.begin_startup_intent(&id).is_err());
+        drop(intent);
+        assert!(matches!(
+            supervisor.check_startup_intent(&id),
+            Err(SupervisorError::SessionStartupUnresolved { .. })
+        ));
+        std::fs::remove_file(&path).unwrap();
+        supervisor
+            .begin_startup_intent(&id)
+            .unwrap()
+            .clear()
+            .unwrap();
+        assert!(supervisor.check_startup_intent(&id).is_ok());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
