@@ -128,6 +128,20 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b'fixture')
         self.assertEqual((self.root / 'old').read_bytes(), b'fixture')
 
+    def test_output_parent_replacement_refused(self):
+        store = self.root / 'store'
+        store.mkdir()
+        path = store / 'output.json'
+        original = os.link
+        def replaced(*args, **kwargs):
+            original(*args, **kwargs)
+            store.rename(self.root / 'old')
+            store.mkdir()
+        with patch.object(dashboard.os, 'link', side_effect=replaced), self.assertRaises(ValueError):
+            dashboard.publish(path, b'fixture')
+        self.assertFalse(path.exists())
+        self.assertEqual((self.root / 'old' / path.name).read_bytes(), b'fixture')
+
     def test_failed_sync_leaves_no_published_file(self):
         with patch.object(dashboard.os, 'fsync', side_effect=OSError('test failure')):
             with self.assertRaises(OSError):

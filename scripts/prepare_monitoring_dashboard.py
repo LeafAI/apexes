@@ -117,50 +117,50 @@ def publish(path, data):
         fd = os.open(staging, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK,
                      0o600, dir_fd=parent)
         try:
-            with os.fdopen(fd, "wb", closefd=False) as stream:
-                stream.write(data)
-                stream.flush()
-            os.fchmod(fd, 0o644)  # Nonsecret Grafana input.
-            os.fsync(fd)
-            before = identity(os.fstat(fd))
-            if before != identity(os.stat(staging, dir_fd=parent, follow_symlinks=False)):
-                raise ValueError("dashboard staging identity changed")
-            os.lseek(fd, 0, os.SEEK_SET)
-            retained = bytearray()
-            read_regular(fd, 4 * MAX_SOURCE, retained.extend)
-            if retained != data or before != identity(os.stat(staging, dir_fd=parent, follow_symlinks=False)):
-                raise ValueError("dashboard staging changed")
-            os.link(staging, path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
-            linked = os.fstat(fd)
-            if linked.st_nlink != 2 or (linked.st_dev, linked.st_ino) != before[:2] or identity(linked) != identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)):
-                raise ValueError("dashboard publication identity changed")
-        finally:
             try:
+                with os.fdopen(fd, "wb", closefd=False) as stream:
+                    stream.write(data)
+                    stream.flush()
+                os.fchmod(fd, 0o644)  # Nonsecret Grafana input.
+                os.fsync(fd)
+                before = identity(os.fstat(fd))
+                if before != identity(os.stat(staging, dir_fd=parent, follow_symlinks=False)):
+                    raise ValueError("dashboard staging identity changed")
+                os.lseek(fd, 0, os.SEEK_SET)
+                retained = bytearray()
+                read_regular(fd, 4 * MAX_SOURCE, retained.extend)
+                if retained != data or before != identity(os.stat(staging, dir_fd=parent, follow_symlinks=False)):
+                    raise ValueError("dashboard staging changed")
+                os.link(staging, path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                linked = os.fstat(fd)
+                if linked.st_nlink != 2 or identity(linked) != identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)):
+                    raise ValueError("dashboard publication identity changed")
+            finally:
                 named = os.stat(staging, dir_fd=parent, follow_symlinks=False)
                 held = os.fstat(fd)
                 if (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino):
                     raise ValueError("dashboard staging replaced")
                 os.unlink(staging, dir_fd=parent)
-            finally:
-                os.close(fd)
-        # The link/unlink changes ctime and link count. Verify the final
-        # singly linked file, then sync its directory entry.
-        out = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        try:
-            meta = os.fstat(out)
-            if (meta.st_dev, meta.st_ino) != before[:2] or stat.S_IMODE(meta.st_mode) != 0o644 or meta.st_uid != os.geteuid():
-                raise ValueError("dashboard output identity changed")
+            # Keep the original descriptor through final verification. The
+            # link/unlink changes ctime and link count, not the held inode.
+            meta = os.fstat(fd)
+            if stat.S_IMODE(meta.st_mode) != 0o644 or meta.st_uid != os.geteuid():
+                raise ValueError("dashboard output permissions changed")
             final = identity(meta)
+            os.lseek(fd, 0, os.SEEK_SET)
             retained = bytearray()
-            read_regular(out, 4 * MAX_SOURCE, retained.extend)
+            read_regular(fd, 4 * MAX_SOURCE, retained.extend)
             if retained != data:
                 raise ValueError("dashboard output bytes changed")
             parent_before = identity(os.fstat(parent))
             os.fsync(parent)
-            if final != identity(os.fstat(out)) or final != identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) or parent_before != identity(os.fstat(parent)) or parent_before != identity(path.parent.lstat()):
+            if (final != identity(os.fstat(fd))
+                    or final != identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False))
+                    or parent_before != identity(os.fstat(parent))
+                    or parent_before != identity(path.parent.lstat())):
                 raise ValueError("dashboard publication changed")
         finally:
-            os.close(out)
+            os.close(fd)
     finally:
         os.close(parent)
 
