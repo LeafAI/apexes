@@ -5,14 +5,17 @@ The exchange and market-data interfaces are mocks; this is not live
 exchange evidence. No existing database listener is used.
 """
 import argparse
+import json
+import sys
 import os
 from pathlib import Path
 import re
-import subprocess
 import tempfile
 from urllib.parse import urlencode
 
 from qualify_postgres_backup import Cluster
+from strategy_recovery_process import run_case
+import strategy_recovery_receipt as evidence
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = (
@@ -71,9 +74,10 @@ def test_environment(socket):
 
 def require_exact_pass(output, name, returncode):
     # Cargo --exact can return success even if a test was renamed or removed.
-    if (returncode != 0
-            or not re.search(r"^test " + re.escape(name) + r" \.\.\. ok$", output, re.M)
-            or not re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", output, re.M)):
+    tests = re.findall(r"^test (.+) \.\.\. (.+)$", output, re.M)
+    summaries = re.findall(r"^test result: .+$", output, re.M)
+    if (returncode != 0 or tests != [(name, "ok")] or len(summaries) != 1
+            or not re.fullmatch(r"test result: ok\. 1 passed; 0 failed; 0 ignored;.*", summaries[0])):
         raise RuntimeError(f"recovery qualification failed: {name}")
 
 
@@ -94,22 +98,23 @@ def qualify(binaries, tests=TESTS):
     if not tests or len(set(tests)) != len(tests):
         raise ValueError("qualification requires nonempty distinct test cases")
     selections = [(name, *test_target(name)) for name in tests]
+    records = []
     for name, package, target in selections:
         # Keep the Unix socket pathname short on platforms with small limits.
         # Cluster configures no TCP listener and a private socket directory.
         with tempfile.TemporaryDirectory(prefix="apx-r-", dir="/tmp") as directory:
             with Cluster(Path(directory), binaries, "recovery") as cluster:
-                result = subprocess.run(
+                result = run_case(
                     ["cargo", "+1.99.0", "test", "--locked", "-p", package,
                      "--test", target, name, "--", "--ignored",
                      "--exact", "--test-threads=1"],
-                    cwd=ROOT, env=test_environment(cluster.socket), text=True,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240,
-                    check=False,
+                    cwd=ROOT, env=test_environment(cluster.socket),
                 )
                 require_exact_pass(result.stdout, name, result.returncode)
+                records.append(evidence.case_record(name, package, target, result.stdout))
                 # Do not echo connection strings or unrelated build output.
                 print(f"PASS {name}", flush=True)
+    return records
 
 
 def main():
@@ -124,12 +129,30 @@ def main():
     }
     suites["all"] = tuple(name for suite in suites.values() for name in suite)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pg-bindir", required=True, type=Path)
+    parser.add_argument("--pg-bindir", type=Path)
+    parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--read-receipt", type=Path)
+    parser.add_argument("--sha256")
     parser.add_argument("--suite", choices=tuple(suites), default="timer")
     args = parser.parse_args()
     tests = suites[args.suite]
-    qualify(args.pg_bindir.resolve(), tests)
+    expected = [(name, *test_target(name)) for name in tests]
+    if args.read_receipt is not None:
+        if args.pg_bindir is not None or args.receipt is not None or args.sha256 is None:
+            parser.error("offline review requires --read-receipt and --sha256 only")
+        print(json.dumps(evidence.verify(args.read_receipt, args.sha256, args.suite, expected), sort_keys=True))
+        return
+    if args.pg_bindir is None or args.sha256 is not None:
+        parser.error("qualification requires --pg-bindir; --sha256 is offline only")
+    records = qualify(args.pg_bindir.resolve(), tests)
+    if args.receipt is not None:
+        digest = evidence.retain(args.receipt, evidence.encode(args.suite, expected, records))
+        print(json.dumps({'receipt_sha256': digest, 'case_count': len(records)}, sort_keys=True))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError, RuntimeError, RecursionError):
+        print("Synthetic strategy recovery qualification refused", file=sys.stderr)
+        sys.exit(1)

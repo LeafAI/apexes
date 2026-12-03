@@ -5,9 +5,10 @@ import json
 import math
 import os
 import stat
-import tempfile
+import secrets
 import sys
 from pathlib import Path
+from production_release_gate import identity, read_regular
 
 SOURCE = Path(__file__).resolve().parents[1] / "deploy/grafana/apexes-engine.json"
 DATASOURCE_UID = "apexes-prometheus"
@@ -34,22 +35,25 @@ def finite_number(value):
 
 
 def read_source(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    path = Path(path).absolute()
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or not 0 < before.st_size <= MAX_SOURCE:
-            raise ValueError("invalid dashboard source")
-        with os.fdopen(fd, "rb", closefd=False) as stream:
-            raw = stream.read(MAX_SOURCE + 1)
-        def identity(info):
-            return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
-                    info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-        if len(raw) != before.st_size or identity(before) != identity(os.fstat(fd)) or identity(before) != identity(path.lstat()):
-            raise ValueError("dashboard source changed")
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs,
-                          parse_float=finite_number, parse_constant=finite_number)
+        parent_before = identity(os.fstat(parent))
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            before = identity(os.fstat(fd))
+            raw = bytearray()
+            read_regular(fd, MAX_SOURCE, raw.extend)
+            if before != identity(os.fstat(fd)) or before != identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)):
+                raise ValueError("dashboard source changed")
+            if parent_before != identity(os.fstat(parent)) or parent_before != identity(path.parent.lstat()):
+                raise ValueError("dashboard source parent changed")
+            return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs,
+                              parse_float=finite_number, parse_constant=finite_number)
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        os.close(parent)
 
 
 def provision(value):
@@ -102,18 +106,63 @@ def prepare(source):
 
 
 def publish(path, data):
-    # Same-directory hard link publishes a complete file exclusively. The
-    # temporary file remains private until all bytes have been synced.
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".dashboard-", delete=False) as stream:
-        staging = Path(stream.name)
+    # The parent is pinned for staging, linking and cleanup. Only publish
+    # complete bytes; never remove a final name after an ambiguous failure.
+    path = Path(path).absolute()
+    if not 0 < len(data) <= 4 * MAX_SOURCE:
+        raise ValueError("invalid dashboard output size")
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        staging = ".dashboard-" + secrets.token_hex(16)
+        fd = os.open(staging, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     0o600, dir_fd=parent)
         try:
-            stream.write(data)
-            stream.flush()
-            os.fchmod(stream.fileno(), 0o644)  # Nonsecret Grafana input.
-            os.fsync(stream.fileno())
-            os.link(staging, path, follow_symlinks=False)
+            try:
+                with os.fdopen(fd, "wb", closefd=False) as stream:
+                    stream.write(data)
+                    stream.flush()
+                os.fchmod(fd, 0o644)  # Nonsecret Grafana input.
+                os.fsync(fd)
+                before = identity(os.fstat(fd))
+                if before != identity(os.stat(staging, dir_fd=parent, follow_symlinks=False)):
+                    raise ValueError("dashboard staging identity changed")
+                os.lseek(fd, 0, os.SEEK_SET)
+                retained = bytearray()
+                read_regular(fd, 4 * MAX_SOURCE, retained.extend)
+                if retained != data or before != identity(os.stat(staging, dir_fd=parent, follow_symlinks=False)):
+                    raise ValueError("dashboard staging changed")
+                os.link(staging, path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                linked = os.fstat(fd)
+                if linked.st_nlink != 2 or identity(linked) != identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)):
+                    raise ValueError("dashboard publication identity changed")
+            finally:
+                named = os.stat(staging, dir_fd=parent, follow_symlinks=False)
+                held = os.fstat(fd)
+                if (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino):
+                    raise ValueError("dashboard staging replaced")
+                os.unlink(staging, dir_fd=parent)
+            # Keep the original descriptor through final verification. The
+            # link/unlink changes ctime and link count, not the held inode.
+            meta = os.fstat(fd)
+            if stat.S_IMODE(meta.st_mode) != 0o644 or meta.st_uid != os.geteuid():
+                raise ValueError("dashboard output permissions changed")
+            final = identity(meta)
+            os.lseek(fd, 0, os.SEEK_SET)
+            retained = bytearray()
+            read_regular(fd, 4 * MAX_SOURCE, retained.extend)
+            if retained != data:
+                raise ValueError("dashboard output bytes changed")
+            parent_before = identity(os.fstat(parent))
+            os.fsync(parent)
+            if (final != identity(os.fstat(fd))
+                    or final != identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False))
+                    or parent_before != identity(os.fstat(parent))
+                    or parent_before != identity(path.parent.lstat())):
+                raise ValueError("dashboard publication changed")
         finally:
-            staging.unlink()
+            os.close(fd)
+    finally:
+        os.close(parent)
 
 
 def main():

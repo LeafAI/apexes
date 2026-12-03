@@ -57,3 +57,14 @@ docker run --rm --network none --entrypoint /bin/promtool \
     -v "$root:/repo:ro" "$image" test rules /repo/deploy/monitoring/prometheus/alerts.test.yml
 docker run --rm --network none --entrypoint /bin/promtool \
     -v "$root:/repo:ro" "$image" test rules /repo/deploy/monitoring/wall/rules.test.yml
+
+# Run the exact image's Prometheus executable on the CI host against an
+# ephemeral loopback fixture. The extraction container is never started.
+python3 -B -m unittest discover -s scripts -p test_qualify_monitoring_delivery.py -v
+container=$(docker create --network none "$image")
+trap 'docker rm "$container" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+docker cp "$container:/bin/prometheus" "$tmp/prometheus"
+docker rm "$container" >/dev/null
+trap 'rm -rf "$tmp"' EXIT
+chmod 0700 "$tmp/prometheus"
+python3 -B scripts/qualify_monitoring_delivery.py --prometheus "$tmp/prometheus"

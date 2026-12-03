@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Disposable PostgreSQL base-backup and named point-in-time recovery drill."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import shlex
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -37,53 +35,8 @@ def run(*args, input_text=None, timeout=60):
 
 
 def tree_digest(root):
-    root = Path(root)
-    if root.is_symlink() or not root.is_dir():
-        raise ValueError("expected a private directory tree")
-    digest = hashlib.sha256()
-    files = []
-    total_bytes = 0
-    for path in sorted(root.rglob("*")):
-        metadata = path.lstat()
-        if stat.S_ISLNK(metadata.st_mode):
-            raise ValueError("symbolic links are not accepted in recovery evidence")
-        if stat.S_ISDIR(metadata.st_mode):
-            relative = path.relative_to(root).as_posix().encode()
-            digest.update(b"D" + len(relative).to_bytes(8, "big") + relative)
-            continue
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-            raise ValueError("unexpected recovery evidence file identity")
-        total_bytes += metadata.st_size
-        if total_bytes > MAX_TREE_BYTES:
-            raise ValueError("recovery evidence tree exceeds the byte limit")
-        relative = path.relative_to(root).as_posix().encode()
-        content_hash = hashlib.sha256()
-        size = 0
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(path, flags)
-        with os.fdopen(fd, "rb") as source:
-            before = os.fstat(source.fileno())
-            identity = (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
-            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or (
-                before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns
-            ) != identity:
-                raise ValueError("recovery evidence file changed before read")
-            while block := source.read(1024 * 1024):
-                size += len(block)
-                content_hash.update(block)
-            after = os.fstat(source.fileno())
-        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
-            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns
-        ) or size != metadata.st_size:
-            raise ValueError("recovery evidence changed during inventory")
-        digest.update(b"F" + len(relative).to_bytes(8, "big"))
-        digest.update(relative)
-        digest.update(size.to_bytes(8, "big"))
-        digest.update(content_hash.digest())
-        files.append(relative.decode())
-    if not files:
-        raise ValueError("empty recovery evidence tree")
-    return digest.hexdigest(), files
+    from pitr_evidence_tree import inventory_digest
+    return inventory_digest(root, MAX_TREE_BYTES)
 
 
 class PitrCluster:
