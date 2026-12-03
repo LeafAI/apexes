@@ -242,6 +242,24 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertFalse(result["dossier_complete"])
         self.assertEqual(result["failures"], [{"gate": "workspace_ci", "reason": "previously reviewed evidence changed"}])
 
+    def test_late_nested_symlink_refused_without_reading_target(self):
+        entry = self.manifest["gates"]["workspace_ci"]
+        nested = self.root / "nested"
+        nested.mkdir()
+        (self.root / entry["evidence"]).rename(nested / "evidence")
+        entry["evidence"] = "nested/evidence"
+        original = gate.digest_file
+        def changed(fd, relative, observed=None):
+            result = original(fd, relative, observed)
+            if relative == self.manifest["gates"]["critical_defects"]["evidence"]:
+                (nested / "evidence").rename(nested / "old")
+                (nested / "evidence").symlink_to(nested / "old")
+            return result
+        with patch.object(gate, "digest_file", side_effect=changed):
+            result = self.check()
+        self.assertFalse(result["dossier_complete"])
+        self.assertEqual(result["failures"], [{"gate": "workspace_ci", "reason": "previously reviewed evidence changed"}])
+
     def test_manifest_rejects_noninteger_numbers_before_gate_review(self):
         path = self.root / "dossier.json"
         for token in ("1.0", "NaN", "Infinity", "1e999"):
