@@ -207,6 +207,19 @@ class ReleaseGateTests(unittest.TestCase):
         with patch.object(gate, "read_regular", side_effect=replace_directory), self.assertRaises(ValueError):
             self.check()
 
+    def test_earlier_evidence_mutation_during_later_gate_refused(self):
+        target = self.root / self.manifest["gates"]["workspace_ci"]["evidence"]
+        original = gate.digest_file
+        def changed(fd, relative, observed=None):
+            result = original(fd, relative, observed)
+            if relative == self.manifest["gates"]["critical_defects"]["evidence"]:
+                target.write_bytes(b"late mutation")
+            return result
+        with patch.object(gate, "digest_file", side_effect=changed):
+            result = self.check()
+        self.assertFalse(result["dossier_complete"])
+        self.assertEqual(result["failures"], [{"gate": "workspace_ci", "reason": "previously reviewed evidence changed"}])
+
     def test_manifest_replacement_and_non_utf8_refused(self):
         path = self.root / "dossier.json"
         raw = json.dumps(self.manifest).encode()

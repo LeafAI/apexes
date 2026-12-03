@@ -72,7 +72,7 @@ def read_regular(fd, limit, consume):
             "file changed during read")
 
 
-def digest_file(root_fd, relative):
+def digest_file(root_fd, relative, observed=None):
     require(isinstance(relative, str) and 0 < len(relative) <= 512, "invalid evidence path")
     parts = relative.split("/")
     require(len(parts) <= 32 and all(part not in ("", ".", "..") and "\x00" not in part for part in parts),
@@ -91,7 +91,7 @@ def digest_file(root_fd, relative):
         leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         try:
             h = hashlib.sha256()
-            before = identity(os.fstat(leaf))
+            leaf_before = before = identity(os.fstat(leaf))
             read_regular(leaf, MAX_EVIDENCE, h.update)
             require(before == identity(os.fstat(leaf)) == identity(os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)),
                     "evidence leaf identity changed")
@@ -100,10 +100,32 @@ def digest_file(root_fd, relative):
         for parent, name, child, before in reversed(snapshots):
             require(before == identity(os.fstat(child)) == identity(os.stat(name, dir_fd=parent, follow_symlinks=False)),
                     "evidence directory identity changed")
+        if observed is not None:
+            observed.extend([snapshot[3] for snapshot in snapshots])
+            observed.append(leaf_before)
         return h.hexdigest()
     finally:
         for _, _, child in reversed(directories):
             os.close(child)
+
+
+def recheck_evidence(root_fd, relative, observed):
+    # Reopen directories without following symlinks. Only stat the leaf;
+    # no second full evidence read and no unbounded retained descriptors.
+    parts = relative.split("/")
+    fd = root_fd
+    try:
+        for part, expected in zip(parts[:-1], observed[:-1]):
+            child = open_directory(part, dir_fd=fd)
+            if fd != root_fd:
+                os.close(fd)
+            fd = child
+            require(identity(os.fstat(fd)) == expected, "previous evidence directory changed")
+        require(identity(os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)) == observed[-1],
+                "previous evidence leaf changed")
+    finally:
+        if fd != root_fd:
+            os.close(fd)
 
 
 def check_open(manifest, root_fd, commit, release_sha256):
@@ -121,6 +143,7 @@ def check_open(manifest, root_fd, commit, release_sha256):
     require(isinstance(gates, dict) and set(gates) == set(GATES), "missing or unknown gates")
     failures = []
     used = set()
+    reviewed = []
     for name, required_kind in GATES.items():
         try:
             gate = gates[name]
@@ -134,13 +157,20 @@ def check_open(manifest, root_fd, commit, release_sha256):
                     and reviewer.isprintable(), "missing reviewer")
             expected = gate["sha256"]
             require(isinstance(expected, str) and HEX.fullmatch(expected), "invalid evidence digest")
-            require(digest_file(root_fd, gate["evidence"]) == expected, "evidence digest mismatch")
+            observed = []
+            require(digest_file(root_fd, gate["evidence"], observed) == expected, "evidence digest mismatch")
             require(expected not in used, "same evidence bytes reused across gates")
             used.add(expected)
+            reviewed.append((name, gate["evidence"], observed))
         except (ValueError, OSError) as exc:
             # Don't print paths or arbitrary evidence/manifest data.
             failures.append({"gate": name, "reason": str(exc) if isinstance(exc, ValueError)
                              else "cannot read evidence"})
+    for name, relative, observed in reviewed:
+        try:
+            recheck_evidence(root_fd, relative, observed)
+        except (ValueError, OSError):
+            failures.append({"gate": name, "reason": "previously reviewed evidence changed"})
     return {
         "commit": commit,
         "release_sha256": release_sha256,
