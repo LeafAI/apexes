@@ -218,8 +218,31 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(blocked.returncode, 1)
         self.assertFalse(json.loads(blocked.stdout)["inventory_ready"])
 
+    def review(self):
+        policy = b.canonical(self.policy)
+        inventory = b.canonical(self.inventory)
+        self.file("policy.json", policy)
+        self.file("inventory.json", inventory)
+        return b.review(self.root / "policy.json", b.digest(policy),
+                        self.root / "inventory.json", b.digest(inventory), self.root, NOW)
+
+    def test_policy_and_inventory_remain_pinned_during_artifact_review(self):
+        original = b.validate_inventory
+        for name in ("policy.json", "inventory.json"):
+            def changed(*args):
+                result = original(*args)
+                path = self.root / name
+                raw = path.read_bytes()
+                path.rename(self.root / (name + ".old"))
+                path.write_bytes(raw)
+                return result
+            with self.subTest(name=name), patch.object(b, "validate_inventory", side_effect=changed):
+                with self.assertRaises(ValueError):
+                    self.review()
+        self.assertTrue(self.review()["inventory_ready"])
+
     def test_strict_metadata_and_reused_content(self):
-        for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', b'{"a":1.5}'):
+        for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', b'{"a":1.5}', '{"a":1}'.encode('utf-16'), b'\xff'):
             with self.assertRaises(ValueError):
                 b.parse(raw)
         pair = self.inventory["pairs"][0]

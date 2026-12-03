@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only paired database backup inventory and retention review."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -65,7 +66,7 @@ def refuse_float(_):
 
 def parse(data):
     require(0 < len(data) <= MAX_METADATA, "metadata size outside bounds")
-    return json.loads(data, object_pairs_hook=unique_pairs,
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_pairs,
                       parse_float=refuse_float, parse_constant=refuse_float)
 
 
@@ -222,20 +223,52 @@ def plan(pairs, policy, as_of):
             "deletion_authorized": False, "production_qualified": False}
 
 
-def read_metadata(path, expected):
-    path = Path(path)
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+@contextmanager
+def pinned_metadata(path, expected):
+    expected = sha(expected)
+    path = Path(path).absolute()
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        before = file_identity(os.fstat(fd))
-        size = os.stat(path.name, dir_fd=fd, follow_symlinks=False).st_size
-        actual, data = read_regular(fd, path.name, size, metadata=True)
-        require(before == file_identity(os.fstat(fd)) ==
-                file_identity(os.stat(path.parent, follow_symlinks=False)),
-                "metadata parent changed while reading")
+        parent_before = file_identity(os.fstat(parent))
+        leaf = os.open(ident(path.name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            before = os.fstat(leaf)
+            require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1,
+                    "expected singly linked metadata file")
+            integer(before.st_size, 1, MAX_METADATA)
+            with os.fdopen(leaf, "rb", closefd=False) as stream:
+                data = stream.read(MAX_METADATA + 1)
+            require(len(data) == before.st_size and digest(data) == expected,
+                    "metadata size or digest mismatch")
+            def check_identity():
+                require(file_identity(before) == file_identity(os.fstat(leaf)) ==
+                        file_identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)),
+                        "metadata identity changed")
+                require(parent_before == file_identity(os.fstat(parent)) ==
+                        file_identity(path.parent.lstat()), "metadata parent changed")
+            check_identity()
+            yield parse(data)
+            check_identity()
+        finally:
+            os.close(leaf)
     finally:
-        os.close(fd)
-    require(actual == sha(expected), "metadata digest mismatch")
-    return parse(data)
+        os.close(parent)
+
+
+def read_metadata(path, expected):
+    with pinned_metadata(path, expected) as value:
+        return value
+
+
+def review(policy_path, policy_sha, inventory_path, inventory_sha, root, as_of):
+    with pinned_metadata(policy_path, policy_sha) as policy, \
+            pinned_metadata(inventory_path, inventory_sha) as inventory:
+        policy = validate_policy(policy, as_of)
+        pairs = validate_inventory(inventory, policy, as_of, root)
+        result = plan(pairs, policy, as_of)
+    result["policy_sha256"] = policy_sha
+    result["inventory_sha256"] = inventory_sha
+    return result
 
 
 def main():
@@ -250,12 +283,8 @@ def main():
     try:
         require(args.artifact_root.is_dir() and not args.artifact_root.is_symlink(),
                 "invalid artifact root")
-        policy = validate_policy(read_metadata(args.policy, args.policy_sha256), args.as_of)
-        inventory = read_metadata(args.inventory, args.inventory_sha256)
-        pairs = validate_inventory(inventory, policy, args.as_of, args.artifact_root)
-        result = plan(pairs, policy, args.as_of)
-        result["policy_sha256"] = args.policy_sha256
-        result["inventory_sha256"] = args.inventory_sha256
+        result = review(args.policy, args.policy_sha256, args.inventory,
+                        args.inventory_sha256, args.artifact_root, args.as_of)
     except (ValueError, TypeError, OSError, RecursionError, OverflowError):
         print("Backup inventory refused; review trusted metadata and artifacts.", file=sys.stderr)
         return 2
