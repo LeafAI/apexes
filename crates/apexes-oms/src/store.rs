@@ -316,10 +316,21 @@ impl OrderStore {
             ADD COLUMN IF NOT EXISTS reserved_commission_rate NUMERIC,
             ADD COLUMN IF NOT EXISTS reserved_commission_at TIMESTAMPTZ,
             ADD COLUMN IF NOT EXISTS reserved_discount_asset TEXT,
+            ADD COLUMN IF NOT EXISTS reserved_discount_amount NUMERIC,
+            ADD COLUMN IF NOT EXISTS reserved_discount_price NUMERIC,
+            ADD COLUMN IF NOT EXISTS reserved_discount_at TIMESTAMPTZ,
             ADD COLUMN IF NOT EXISTS reservation_breached BOOLEAN NOT NULL DEFAULT FALSE",
         )
         .execute(&pool)
         .await?;
+        sqlx::query("DO $$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='orders_reserved_discount_fields_check') THEN
+                ALTER TABLE orders ADD CONSTRAINT orders_reserved_discount_fields_check CHECK (
+                    (reserved_discount_amount IS NULL AND reserved_discount_price IS NULL AND reserved_discount_at IS NULL)
+                    OR (reserved_discount_amount >= 0 AND reserved_discount_price > 0 AND reserved_discount_at IS NOT NULL));
+            END IF;
+        END $$")
+            .execute(&pool).await?;
         Self::migrate_parent_capital(&pool).await?;
         Ok(Self {
             pool,
@@ -629,10 +640,14 @@ impl OrderStore {
             reserved_commission_rate: Option<rust_decimal::Decimal>,
             reserved_commission_at: Option<chrono::DateTime<chrono::Utc>>,
             reserved_discount_asset: Option<String>,
+            reserved_discount_amount: Option<rust_decimal::Decimal>,
+            reserved_discount_price: Option<rust_decimal::Decimal>,
+            reserved_discount_at: Option<chrono::DateTime<chrono::Utc>>,
         }
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT id, reserved_spend_asset, reserved_receipt_asset,
-            reserved_amount, reserved_owned_quantity, reserved_reference_price, reserved_market_buy_cap, reserved_commission_rate, reserved_commission_at, reserved_discount_asset FROM orders
+            reserved_amount, reserved_owned_quantity, reserved_reference_price, reserved_market_buy_cap, reserved_commission_rate, reserved_commission_at, reserved_discount_asset,
+            reserved_discount_amount, reserved_discount_price, reserved_discount_at FROM orders
             WHERE status IN ('New','PartiallyFilled')",
         )
         .fetch_all(&self.pool)
@@ -648,6 +663,9 @@ impl OrderStore {
                 (Some(rate), Some(observed_at), discount_asset) => {
                     let c = crate::SpotCommission {
                         rate,
+                        // The exact third-asset fee debit is persisted separately;
+                        // recovery only needs the undiscounted fallback rate.
+                        discounted_rate: rate,
                         observed_at,
                         discount_asset,
                     };
@@ -672,7 +690,11 @@ impl OrderStore {
                 row.reserved_reference_price,
             ) {
                 (None, None, None, None, None)
-                    if row.reserved_market_buy_cap.is_none() && commission.is_none() => {}
+                    if row.reserved_market_buy_cap.is_none()
+                        && commission.is_none()
+                        && row.reserved_discount_amount.is_none()
+                        && row.reserved_discount_price.is_none()
+                        && row.reserved_discount_at.is_none() => {}
                 (
                     Some(spend_asset),
                     Some(receipt_asset),
@@ -689,6 +711,29 @@ impl OrderStore {
                         .reserved_market_buy_cap
                         .is_none_or(|cap| cap == reference_price) =>
                 {
+                    let is_third_discount = commission
+                        .as_ref()
+                        .and_then(|c| c.discount_asset.as_deref())
+                        .is_some_and(|asset| asset != spend_asset && asset != receipt_asset);
+                    let discount_fee = match (
+                        is_third_discount,
+                        row.reserved_discount_amount,
+                        row.reserved_discount_price,
+                        row.reserved_discount_at,
+                    ) {
+                        (true, Some(fee), Some(price), Some(observed_at))
+                            if fee >= rust_decimal::Decimal::ZERO
+                                && price > rust_decimal::Decimal::ZERO =>
+                        {
+                            Some((fee, price, observed_at))
+                        }
+                        (false, None, None, None) => None,
+                        _ => {
+                            return Err(OmsError::InvalidRow {
+                                reason: "incomplete persisted third-asset fee reservation".into(),
+                            });
+                        }
+                    };
                     result.insert(
                         OrderId(row.id),
                         SpotReservation {
@@ -699,6 +744,9 @@ impl OrderStore {
                             reference_price,
                             market_buy_cap: row.reserved_market_buy_cap,
                             commission,
+                            discount_fee_amount: discount_fee.map(|(fee, _, _)| fee),
+                            discount_fee_price: discount_fee.map(|(_, price, _)| price),
+                            discount_fee_at: discount_fee.map(|(_, _, observed_at)| observed_at),
                         },
                     );
                 }
@@ -743,8 +791,8 @@ impl OrderStore {
         }
         let result = sqlx::query(
             "INSERT INTO orders (id, exchange_order_id, symbol, venue, asset_class, side, order_type, quantity, price, stop_price, leverage, margin_mode, filled_quantity, status, created_at, updated_at, submission_state,
-                reserved_spend_asset, reserved_receipt_asset, reserved_amount, reserved_owned_quantity, reserved_reference_price, reserved_market_buy_cap, reserved_commission_rate, reserved_commission_at, reserved_discount_asset, parent_allocation_id, intent_scope, intent_ordinal, ems_parent_id, ems_dispatch_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)
+                reserved_spend_asset, reserved_receipt_asset, reserved_amount, reserved_owned_quantity, reserved_reference_price, reserved_market_buy_cap, reserved_commission_rate, reserved_commission_at, reserved_discount_asset, reserved_discount_amount, reserved_discount_price, reserved_discount_at, parent_allocation_id, intent_scope, intent_ordinal, ems_parent_id, ems_dispatch_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)
              ON CONFLICT (id) DO UPDATE SET
                 exchange_order_id = EXCLUDED.exchange_order_id,
                 leverage = EXCLUDED.leverage,
@@ -781,6 +829,9 @@ impl OrderStore {
         .bind(reservation.and_then(|r| r.commission.as_ref().map(|c| c.rate)))
         .bind(reservation.and_then(|r| r.commission.as_ref().map(|c| c.observed_at)))
         .bind(reservation.and_then(|r| r.commission.as_ref().and_then(|c| c.discount_asset.as_deref())))
+        .bind(reservation.and_then(|r| r.discount_fee_amount))
+        .bind(reservation.and_then(|r| r.discount_fee_price))
+        .bind(reservation.and_then(|r| r.discount_fee_at))
         .bind(parent)
         .bind(link.map(|l|l.run_scope))
         .bind(link.map(|l|rust_decimal::Decimal::from(l.intent_id.0)))

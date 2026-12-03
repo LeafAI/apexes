@@ -3,7 +3,7 @@
 use super::ApiFamily;
 use super::{BinanceExecutionGateway, wire_decimal};
 use apexes_core::{AssetClass, OrderType, Side, Venue};
-use apexes_oms::{SpotCommission, SpotPreflight};
+use apexes_oms::{SpotCommission, SpotDiscountBalance, SpotPreflight};
 use apexes_strategy::OrderIntent;
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -186,17 +186,27 @@ fn commission_evidence(body: &Value, symbol: &str, side: Side) -> Result<SpotCom
     let side_key = if side == Side::Buy { "buyer" } else { "seller" };
     let mut maker = Decimal::ZERO;
     let mut taker = Decimal::ZERO;
+    let mut standard = (Decimal::ZERO, Decimal::ZERO);
+    let mut special = (Decimal::ZERO, Decimal::ZERO);
+    let mut tax = (Decimal::ZERO, Decimal::ZERO);
     for category in ["standardCommission", "specialCommission", "taxCommission"] {
         let row = &body[category];
         let side_rate = number(row, side_key)?;
-        maker = maker
-            .checked_add(number(row, "maker")?)
-            .and_then(|r| r.checked_add(side_rate))
+        let maker_rate = number(row, "maker")?
+            .checked_add(side_rate)
             .ok_or("commission overflow")?;
-        taker = taker
-            .checked_add(number(row, "taker")?)
-            .and_then(|r| r.checked_add(side_rate))
+        let taker_rate = number(row, "taker")?
+            .checked_add(side_rate)
             .ok_or("commission overflow")?;
+        maker = maker.checked_add(maker_rate).ok_or("commission overflow")?;
+        taker = taker.checked_add(taker_rate).ok_or("commission overflow")?;
+        let rates = match category {
+            "standardCommission" => &mut standard,
+            "specialCommission" => &mut special,
+            _ => &mut tax,
+        };
+        rates.0 = maker_rate;
+        rates.1 = taker_rate;
     }
     let rate = maker.max(taker);
     if rate >= Decimal::ONE {
@@ -222,10 +232,29 @@ fn commission_evidence(body: &Value, symbol: &str, side: Side) -> Result<SpotCom
     if discount_rate > Decimal::ONE {
         return Err("invalid discount rate".into());
     }
+    let discount_enabled = account && symbol_enabled;
+    let discounted_rate = if discount_enabled {
+        let maker_discounted = standard
+            .0
+            .checked_mul(discount_rate)
+            .and_then(|v| v.checked_add(special.0))
+            .and_then(|v| v.checked_add(tax.0))
+            .ok_or("discounted commission overflow")?;
+        let taker_discounted = standard
+            .1
+            .checked_mul(discount_rate)
+            .and_then(|v| v.checked_add(special.1))
+            .and_then(|v| v.checked_add(tax.1))
+            .ok_or("discounted commission overflow")?;
+        maker_discounted.max(taker_discounted)
+    } else {
+        rate
+    };
     Ok(SpotCommission {
         rate,
+        discounted_rate,
         observed_at: chrono::Utc::now(),
-        discount_asset: (account && symbol_enabled).then(|| asset.to_owned()),
+        discount_asset: discount_enabled.then(|| asset.to_owned()),
     })
 }
 
@@ -345,7 +374,29 @@ impl BinanceExecutionGateway {
             }
         }
         let commission = self.spot_commission(symbol, intent.side).await?;
+        let discount_pair = commission
+            .discount_asset
+            .as_deref()
+            .filter(|asset| *asset != base && *asset != quote);
+        let discount_price = if let Some(asset) = discount_pair {
+            let quote_price = self.last_price(&format!("{asset}{quote}")).await?;
+            Some((quote_price, chrono::Utc::now()))
+        } else {
+            None
+        };
+        // Timestamp the price before reading balances. The earlier timestamp
+        // is conservative for both observations and fails closed on slow calls.
         let balances = self.spot_balances().await?;
+        let discount_balance =
+            discount_pair
+                .zip(discount_price)
+                .map(|(asset, (quote_price, observed_at))| SpotDiscountBalance {
+                    free: balances
+                        .get(asset)
+                        .map_or(Decimal::ZERO, |balance| balance.free),
+                    quote_price,
+                    observed_at,
+                });
         Ok(SpotPreflight {
             commission,
             base: base.into(),
@@ -356,6 +407,7 @@ impl BinanceExecutionGateway {
             price: intent.price,
             free_base: balances.get(base).map_or(Decimal::ZERO, |b| b.free),
             free_quote: balances.get(quote).map_or(Decimal::ZERO, |b| b.free),
+            discount_balance,
         })
     }
 }

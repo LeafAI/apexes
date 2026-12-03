@@ -21,6 +21,8 @@ struct Allocation {
     spend_asset: String,
     receipt_asset: String,
     discount_asset: Option<String>,
+    discount_budget: Decimal,
+    allocated_discount_amount: Decimal,
     release_requested: bool,
 }
 
@@ -78,8 +80,32 @@ impl OrderStore {
             allocated_amount NUMERIC NOT NULL DEFAULT 0 CHECK(allocated_amount>=0 AND allocated_amount<=budget),
             spend_asset TEXT NOT NULL, receipt_asset TEXT NOT NULL, discount_asset TEXT,
             commission_rate NUMERIC NOT NULL, commission_at TIMESTAMPTZ NOT NULL,
-            reference_price NUMERIC NOT NULL, release_requested BOOLEAN NOT NULL DEFAULT FALSE,
+            reference_price NUMERIC NOT NULL,
+            discount_budget NUMERIC NOT NULL DEFAULT 0 CHECK(discount_budget>=0),
+            allocated_discount_amount NUMERIC NOT NULL DEFAULT 0 CHECK(allocated_discount_amount>=0 AND allocated_discount_amount<=discount_budget),
+            discount_price NUMERIC, discount_at TIMESTAMPTZ,
+            release_requested BOOLEAN NOT NULL DEFAULT FALSE,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())").execute(pool).await?;
+        sqlx::query(
+            "ALTER TABLE spot_parent_allocations
+            ADD COLUMN IF NOT EXISTS discount_budget NUMERIC NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS allocated_discount_amount NUMERIC NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS discount_price NUMERIC,
+            ADD COLUMN IF NOT EXISTS discount_at TIMESTAMPTZ",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query("DO $$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='spot_parent_allocations_discount_budget_check') THEN
+                ALTER TABLE spot_parent_allocations ADD CONSTRAINT spot_parent_allocations_discount_budget_check
+                CHECK (discount_budget >= 0 AND allocated_discount_amount >= 0 AND allocated_discount_amount <= discount_budget);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='spot_parent_allocations_discount_evidence_check') THEN
+                ALTER TABLE spot_parent_allocations ADD CONSTRAINT spot_parent_allocations_discount_evidence_check
+                CHECK ((discount_price IS NULL AND discount_at IS NULL) OR (discount_price > 0 AND discount_at IS NOT NULL));
+            END IF;
+        END $$")
+            .execute(pool).await?;
         sqlx::query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS parent_allocation_id UUID REFERENCES spot_parent_allocations(id)")
             .execute(pool).await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_orders_parent_allocation ON orders(parent_allocation_id)").execute(pool).await?;
@@ -101,6 +127,9 @@ impl OrderStore {
                     || !row.matches(intent, reservation)
                     || row.allocated_quantity + intent.quantity > row.total_quantity
                     || row.allocated_amount + reservation.amount > row.budget
+                    || row.allocated_discount_amount
+                        + reservation.discount_fee_amount.unwrap_or(Decimal::ZERO)
+                        > row.discount_budget
                 {
                     return Err(reject(
                         "EMS child exceeds or mismatches durable parent allocation",
@@ -127,11 +156,12 @@ impl OrderStore {
             .as_ref()
             .ok_or_else(|| reject("parent commission missing"))?;
         sqlx::query("INSERT INTO spot_parent_allocations(id,symbol,side,total_quantity,budget,spend_asset,receipt_asset,
-            discount_asset,commission_rate,commission_at,reference_price)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
+            discount_asset,commission_rate,commission_at,reference_price,discount_budget,discount_price,discount_at)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)")
             .bind(id).bind(&intent.symbol).bind(format!("{:?}",intent.side)).bind(intent.quantity)
             .bind(reservation.amount).bind(&reservation.spend_asset).bind(&reservation.receipt_asset)
             .bind(&commission.discount_asset).bind(commission.rate).bind(commission.observed_at).bind(reservation.reference_price)
+            .bind(reservation.discount_fee_amount.unwrap_or(Decimal::ZERO)).bind(reservation.discount_fee_price).bind(reservation.discount_fee_at)
             .execute(&self.pool).await?;
         Ok(())
     }
@@ -142,13 +172,17 @@ impl OrderStore {
         order: &Order,
         reservation: &SpotReservation,
     ) -> Result<(), OmsError> {
+        let discount_amount = reservation.discount_fee_amount.unwrap_or(Decimal::ZERO);
         let result=sqlx::query("UPDATE spot_parent_allocations SET allocated_quantity=allocated_quantity+$4,
-            allocated_amount=allocated_amount+$5 WHERE id=$1 AND symbol=$2 AND side=$3 AND NOT release_requested
+            allocated_amount=allocated_amount+$5, allocated_discount_amount=allocated_discount_amount+$9
+            WHERE id=$1 AND symbol=$2 AND side=$3 AND NOT release_requested
             AND allocated_quantity+$4<=total_quantity AND allocated_amount+$5<=budget
+            AND allocated_discount_amount+$9<=discount_budget
             AND spend_asset=$6 AND receipt_asset=$7 AND discount_asset IS NOT DISTINCT FROM $8")
             .bind(parent).bind(&order.symbol).bind(format!("{:?}",order.side)).bind(order.quantity).bind(reservation.amount)
             .bind(&reservation.spend_asset).bind(&reservation.receipt_asset)
             .bind(reservation.commission.as_ref().and_then(|c|c.discount_asset.as_deref()))
+            .bind(discount_amount)
             .execute(connection).await?;
         if result.rows_affected() != 1 {
             return Err(reject("EMS parent allocation unavailable or exhausted"));
@@ -169,9 +203,9 @@ impl OrderStore {
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await?;
-        let (quantity, amount): (Decimal, Decimal) = sqlx::query_as(
-            "SELECT COALESCE(SUM(quantity),0), COALESCE(SUM(reserved_amount),0)
-             FROM orders WHERE parent_allocation_id=$1",
+        let (quantity, amount, discount_amount): (Decimal, Decimal, Decimal) = sqlx::query_as(
+            "SELECT COALESCE(SUM(quantity),0), COALESCE(SUM(reserved_amount),0),
+             COALESCE(SUM(reserved_discount_amount),0) FROM orders WHERE parent_allocation_id=$1",
         )
         .bind(id)
         .fetch_one(&self.pool)
@@ -184,6 +218,8 @@ impl OrderStore {
                 && p.allocated_quantity == submitted
                 && p.allocated_quantity == quantity
                 && p.allocated_amount == amount
+                && p.allocated_discount_amount == discount_amount
+                && p.allocated_discount_amount <= p.discount_budget
         }) {
             return Err(reject(
                 "EMS parent allocation does not match recovered scheduling journal",
