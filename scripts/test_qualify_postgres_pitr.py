@@ -1,10 +1,16 @@
 """Pure input and evidence-inventory tests for the PostgreSQL PITR drill."""
 import tempfile
 import unittest
+from unittest import mock
 from unittest.mock import patch
 from pathlib import Path
 
-from qualify_postgres_pitr import pg_literal, recovery_matches_target, tree_digest
+from qualify_postgres_pitr import (
+    pg_literal,
+    recovery_matches_target,
+    tree_digest,
+    wait_for_promotion,
+)
 
 
 class PostgresPitrTests(unittest.TestCase):
@@ -45,6 +51,13 @@ class PostgresPitrTests(unittest.TestCase):
             with patch("qualify_postgres_pitr.MAX_TREE_BYTES", 4):
                 with self.assertRaises(ValueError):
                     tree_digest(root)
+
+    @mock.patch("qualify_postgres_pitr.time.sleep")
+    @mock.patch("qualify_postgres_pitr.run", side_effect=["t\n", "f\n"])
+    def test_waits_until_postgres_has_completed_promotion(self, run, sleep):
+        wait_for_promotion(Path("/postgres/bin"), Path("/postgres/socket"), timeout=1)
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once_with(0.1)
 
     def test_named_target_verification_does_not_depend_on_post_promotion_replay_lsn(self):
         expected = [[1, "base-backup"], [2, "before-target"]]
