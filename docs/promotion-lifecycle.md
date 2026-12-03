@@ -91,9 +91,10 @@ effect in this module.
 
 ## Portable historical authorization audit
 
-`PromotionStore::export_audit` reads an existing strategy stream in a
-repeatable-read, read-only PostgreSQL transaction. It does not create a
-missing strategy or alter the authorization journal. The export is bounded
+`PromotionStore::export_audit` reads a strategy's historical prefix in a
+repeatable-read, read-only PostgreSQL transaction. An absent stream exports as
+an empty, non-authorizing history; it does not create a stream or alter the
+authorization journal. The export is bounded
 to 10,000 entries and 32 MiB of raw operation/entry text. Preserve its
 `AuditSelection` (strategy, sequence and SHA-256 digest) independently of the
 serialized `PromotionAudit` JSON. The digest binds the strategy, each ordinal,

@@ -379,7 +379,9 @@ async fn portable_promotion_export_matches_database_and_does_not_create_stream()
     };
     let store = PromotionStore::new(pool.clone()).await.unwrap();
     let strategy = format!("audit-{}", Uuid::new_v4());
-    assert!(store.export_audit(&strategy).await.is_err());
+    let (empty_audit, empty_selection) = store.export_audit(&strategy).await.unwrap();
+    assert_eq!(empty_selection.sequence, 0);
+    assert!(empty_audit.rows.is_empty());
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM release_promotion_stream WHERE strategy=$1)",
     )
