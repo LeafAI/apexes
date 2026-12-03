@@ -65,6 +65,35 @@ class PreflightTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check()
 
+    def replace_client_root(self, subject, usage):
+        openssl(self.root, 'req', '-x509', '-new', '-key', 'client-ca.key',
+                '-subj', subject, '-days', '2', '-out', 'client-ca.crt',
+                '-addext', 'basicConstraints=critical,CA:TRUE,pathlen:0',
+                '-addext', 'keyUsage=' + usage)
+        self.client = sha((self.root / 'client-ca.crt').read_bytes())
+
+    def test_client_root_requires_explicit_critical_crl_usage(self):
+        self.replace_client_root('/CN=client-ca', 'critical,keyCertSign')
+        with self.assertRaises(ValueError):
+            self.check()
+        self.replace_client_root('/CN=client-ca', 'keyCertSign,cRLSign')
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_same_key_different_issuer_refused(self):
+        self.replace_client_root('/CN=other-client-ca', 'critical,keyCertSign,cRLSign')
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_partitioned_crl_refused(self):
+        config = self.root / 'ca.cnf'
+        config.write_text(config.read_text().replace('default_crl_days = 1',
+            'default_crl_days = 1\ncrl_extensions = restricted') +
+            '\n[restricted]\nissuingDistributionPoint=critical,@scope\n[scope]\nonlyuser=TRUE\n')
+        openssl(self.root, 'ca', '-batch', '-config', 'ca.cnf', '-gencrl', '-out', 'client-ca.crl')
+        with self.assertRaises(ValueError):
+            self.check()
+
     def test_symlink_and_multiple_certificate_refused(self):
         cert = self.root / 'server.crt'
         original = cert.read_bytes()
