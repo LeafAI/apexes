@@ -13,6 +13,8 @@ import subprocess
 import sys
 import uuid
 
+from production_release_gate import identity, read_regular
+
 MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
 MAX_JOURNAL_BYTES = 64 * 1024 * 1024
 MAX_INSTRUMENT_BYTES = 1024 * 1024
@@ -31,13 +33,24 @@ def sync_dir(path):
 
 
 def read_bytes(path, limit):
-    if not stat.S_ISREG(path.lstat().st_mode):
-        raise AcquisitionError(f"not a regular file: {path.name}")
-    with path.open("rb") as stream:
-        data = stream.read(limit + 1)
-    if not data or len(data) > limit:
-        raise AcquisitionError(f"empty or oversized artifact: {path.name}")
-    return data
+    path = Path(path).absolute()
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parent_before = identity(os.fstat(parent))
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            before = identity(os.fstat(fd))
+            data = bytearray()
+            read_regular(fd, limit, data.extend)
+            if before != identity(os.fstat(fd)) or before != identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)):
+                raise AcquisitionError("artifact identity changed")
+            if parent_before != identity(os.fstat(parent)) or parent_before != identity(path.parent.lstat()):
+                raise AcquisitionError("artifact parent changed")
+            return bytes(data)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
 
 
 def parse_json(data):
@@ -57,10 +70,55 @@ def parse_json(data):
 
 
 def write_bytes(path, data):
-    with path.open("xb") as stream:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
+
+
+def publish_selection(root, selection):
+    """Publish complete bytes exclusively; retain ambiguous output on failure."""
+    data = (json.dumps(selection, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    root = Path(root).absolute()
+    parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(".selection.tmp", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "wb", closefd=False) as stream:
+                stream.write(data)
+                stream.flush()
+            os.fsync(fd)
+            meta = os.fstat(fd)
+            before = identity(meta)
+            if (meta.st_uid != os.geteuid() or stat.S_IMODE(meta.st_mode) != 0o600
+                    or before != identity(os.stat(".selection.tmp", dir_fd=parent, follow_symlinks=False))):
+                raise AcquisitionError("selection staging identity changed")
+            os.link(".selection.tmp", "selection.json", src_dir_fd=parent, dst_dir_fd=parent,
+                    follow_symlinks=False)
+            linked = os.fstat(fd)
+            if (linked.st_nlink != 2 or identity(linked) != identity(os.stat("selection.json", dir_fd=parent, follow_symlinks=False))
+                    or identity(linked) != identity(os.stat(".selection.tmp", dir_fd=parent, follow_symlinks=False))):
+                raise AcquisitionError("selection publication identity changed")
+            os.unlink(".selection.tmp", dir_fd=parent)
+            final = identity(os.fstat(fd))
+            os.lseek(fd, 0, os.SEEK_SET)
+            raw = bytearray()
+            read_regular(fd, MAX_INSTRUMENT_BYTES, raw.extend)
+            if raw != data:
+                raise AcquisitionError("selection bytes changed")
+            parent_before = identity(os.fstat(parent))
+            os.fsync(parent)
+            if (final != identity(os.fstat(fd))
+                    or final != identity(os.stat("selection.json", dir_fd=parent, follow_symlinks=False))
+                    or parent_before != identity(os.fstat(parent)) or parent_before != identity(root.lstat())):
+                raise AcquisitionError("selection publication changed")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+    return root / "selection.json"
 
 
 def run_stage(command, output, timeout, env):
@@ -209,16 +267,7 @@ def acquire(args):
     }
     sync_dir(receipts)
     sync_dir(root)
-    temp = root / ".selection.tmp"
-    marker = root / "selection.json"
-    write_bytes(temp, (json.dumps(selection, sort_keys=True, indent=2) + "\n").encode())
-    os.rename(temp, marker)
-    try:
-        sync_dir(root)
-    except OSError:
-        marker.unlink()
-        raise
-    return marker
+    return publish_selection(root, selection)
 
 
 def main():
@@ -233,7 +282,7 @@ def main():
     args = parser.parse_args()
     try:
         marker = acquire(args)
-    except (AcquisitionError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    except (AcquisitionError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError) as error:
         # Avoid printing exception details from arbitrary malformed subprocess JSON.
         message = str(error) if isinstance(error, AcquisitionError) else type(error).__name__
         print(f"Acquisition refused: {message}", file=sys.stderr)
