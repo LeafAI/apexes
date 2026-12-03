@@ -16,34 +16,8 @@ import nats
 
 from qualify_jetstream import MARKET_PAYLOAD, connect, next_message, start_server, stop_server
 
-ROOT = pathlib.Path(__file__).resolve().parents[1] / "deploy/jetstream"
-
-
-def example(network):
-    def load(kind):
-        return json.loads((ROOT / f"{network}-{kind}.json").read_text())
-
-    capture, inbox, stream, consumer = (load(k) for k in ("capture", "inbox", "stream", "consumer"))
-    producer = capture["producer"]
-    subject = f"apexes.market.v1.{producer}"
-    assert capture["network"] == inbox["network"] == network
-    assert producer.startswith(f"binance-{network}-")
-    assert inbox["producer"] == producer
-    assert capture["stream"] == inbox["stream"] == stream["name"]
-    assert stream["name"].startswith(f"binance-{network}-")
-    assert capture["symbol"] == inbox["symbol"] == "BTCUSDT"
-    assert stream["subjects"] == [subject] and consumer["filter_subject"] == subject
-    assert consumer["durable_name"] == consumer["name"] == inbox["durable"]
-    assert capture["outbox_dir"] != inbox["inbox_dir"]
-    assert 1 <= capture["max_events"] == inbox["prefix_count"] <= 1024
-    assert stream["max_msgs"] == 1024 and stream["max_msg_size"] >= 256 * 1024
-    assert stream["max_bytes"] > 0 and stream["max_age"] > 0 and stream["duplicate_window"] > 0
-    assert (stream["storage"], stream["retention"], stream["discard"], stream["no_ack"]) == (
-        "file", "limits", "new", False,
-    )
-    assert (consumer["ack_policy"], consumer["deliver_policy"], consumer["max_ack_pending"],
-            consumer["max_deliver"]) == ("explicit", "all", 1, -1)
-    return stream, consumer, producer
+# Re-export example for existing remote and external qualification callers.
+from jetstream_example_contract import example, load_examples
 
 
 async def publish(js, scope, sequence, expected=None):
@@ -138,7 +112,8 @@ async def verify_restart(js, scopes, test_payload):
 
 
 async def run(binary):
-    scopes = [example(network) for network in ("testnet", "mainnet")]
+    examples = load_examples()
+    scopes = list(examples.scopes.values())
     assert scopes[0][0]["name"] != scopes[1][0]["name"]
     assert scopes[0][2] != scopes[1][2]
     with tempfile.TemporaryDirectory(prefix="apexes-jetstream-scopes-") as directory:
@@ -173,7 +148,7 @@ async def run(binary):
     return {"network_scoped_streams": 2, "capacity_isolation": True,
             "expected_stream_refusal": True, "deduplication": True,
             "independent_ack_floors_after_restart": True,
-            "synthetic_events_only": True}
+            "synthetic_events_only": True, "example_sha256": examples.sha256}
 
 
 def main():

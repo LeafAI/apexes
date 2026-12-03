@@ -16,13 +16,15 @@ import nats
 from nats.js.api import ConsumerConfig, StreamConfig
 
 from qualify_jetstream import next_message, stop_server
-from qualify_jetstream_scopes import example, publish
+from qualify_jetstream_scopes import publish
+from jetstream_example_contract import load_examples
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1] / "deploy/jetstream"
 
 
 async def run(binary):
+    examples = load_examples()
     with tempfile.TemporaryDirectory(prefix="apexes-jetstream-acl-") as directory:
         root = pathlib.Path(directory)
         with socket.socket() as sock:
@@ -32,7 +34,7 @@ async def run(binary):
         for network in ("TESTNET", "MAINNET"):
             for role in ("ADMIN", "CAPTURE", "INBOX"):
                 env[f"APEXES_{network}_{role}_PASSWORD"] = secrets.token_hex(32)
-        (root / "accounts.conf").write_bytes((ROOT / "accounts.conf").read_bytes())
+        (root / "accounts.conf").write_bytes(examples.accounts)
         config = root / "nats.conf"
         config.write_text(f'host: "127.0.0.1"\nport: {port}\n'
                           f'jetstream {{ store_dir: "{root / "store"}"; max_mem_store: 16MB; max_file_store: 128MB }}\n'
@@ -85,7 +87,7 @@ async def run(binary):
                     if subscribe:
                         await sub.unsubscribe()
 
-                scopes = {network: example(network) for network in ("testnet", "mainnet")}
+                scopes = examples.scopes
                 admins = {}
                 for network, scope in scopes.items():
                     admin = await connect(network, "admin")
@@ -138,7 +140,7 @@ async def run(binary):
                     else:
                         raise AssertionError("cross-account stream visible")
                 return {"accounts": 2, "runtime_roles": 4, "confirmed_denials": 22,
-                        "exact_delivery_and_confirmed_ack": True, "cross_account_admin_isolation": True}
+                        "exact_delivery_and_confirmed_ack": True, "cross_account_admin_isolation": True, "example_sha256": examples.sha256}
             finally:
                 for client in clients:
                     await client.close()
