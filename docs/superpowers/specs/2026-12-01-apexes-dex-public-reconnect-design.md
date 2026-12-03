@@ -95,3 +95,18 @@ are required; the descriptor identity checks are not an atomic snapshot.
 Hosted qualification retains both protocol receipts and same-run offline
 reviews; same-run hashing is not independent producer authentication.
 Ordinary workspace CI still runs only synthetic proxy fixtures.
+
+### Historical provider availability (2026-12-03)
+
+Run 47101226055 failed after compilation. A separate read-only prerequisite
+probe reproduced PublicNode RPC error 4444 on both selected historical
+pool metadata calls (pruned history unavailable). The fixed historical
+fixtures are unchanged. The hosted workflow now explicitly selects
+`https://eth-mainnet.public.blastapi.io`: a separate runner prerequisite
+probe passed the complete V2 (23 requests) and V3 (27 requests) selected
+trace contracts against that endpoint. This is not a Rust execution pass.
+The alternative dRPC public endpoint returned rate-limit errors during
+that probe. No automatic failover is introduced; both live Rust tests
+must pass against the explicitly selected archive-capable endpoint.
+Provider availability may change. Fixed failure categories and poll/step
+counts are logged without upstream messages or captured test output.

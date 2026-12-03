@@ -11,7 +11,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -36,6 +38,7 @@ class Proxy(http.server.HTTPServer):
         self.fixture = fixture
         self.trace = Trace(fixture)
         self.failed = False
+        self.failure_code = None
         self.opener = urllib.request.build_opener(NoRedirect())
 
     def process(self, request):
@@ -52,8 +55,14 @@ class Proxy(http.server.HTTPServer):
                     raw = response.read(MAX_BODY + 1)
             self.trace.observe(request, status, raw)
             return status, raw
-        except (ValueError, KeyError, TypeError, OSError, RecursionError, OverflowError):
+        except (ValueError, KeyError, TypeError, OSError, RecursionError, OverflowError) as error:
             self.failed = True
+            if isinstance(error, urllib.error.HTTPError):
+                self.failure_code = "upstream_http_error"
+            elif isinstance(error, OSError):
+                self.failure_code = "upstream_io_error"
+            else:
+                self.failure_code = "request_or_response_contract"
             raise
 
     def verify(self):
@@ -83,6 +92,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             status, body = self.server.process(request)
         except (ValueError, KeyError, TypeError, OSError, RecursionError, OverflowError):
             self.server.failed = True
+            if self.server.failure_code is None:
+                self.server.failure_code = "request_framing"
             status, body = 502, b"{}"
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -115,6 +126,15 @@ def run(endpoint, protocol="v2", retained=None):
         finally:
             proxy.shutdown()
             worker.join()
+        # Fixed labels and bounded counts only, never exception messages,
+        # raw upstream bodies, endpoint credentials or child output.
+        if proxy.failed:
+            print(json.dumps({"qualification_refused": proxy.failure_code,
+                              "protocol": protocol, "poll": proxy.trace.poll,
+                              "step": proxy.trace.step}, sort_keys=True), file=sys.stderr)
+        elif result.returncode != 0:
+            print(json.dumps({"qualification_refused": "rust_test_failed", "protocol": protocol,
+                              "rpc_requests": len(proxy.trace.records)}, sort_keys=True), file=sys.stderr)
         require_exact_pass(result.stdout, name, result.returncode)
         summary = proxy.verify()
         receipt = {"qualified": True, "protocol": protocol, **summary}

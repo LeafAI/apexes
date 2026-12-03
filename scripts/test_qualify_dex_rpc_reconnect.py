@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+import urllib.error
 from unittest.mock import MagicMock, patch
 
 import dex_rpc_trace as contract
@@ -111,6 +112,18 @@ class QualificationTest(unittest.TestCase):
                     proxy.process(rpc('eth_chainId', []))
                 with self.assertRaises(ValueError):
                     proxy.verify()
+
+    def test_upstream_diagnostic_is_fixed_and_latched(self):
+        for error, code in ((urllib.error.HTTPError('https://secret.invalid', 429, 'secret', {}, None),
+                             'upstream_http_error'), (OSError('secret upstream text'), 'upstream_io_error')):
+            with qualification.Proxy('http://127.0.0.1:1', self.fixture) as proxy:
+                proxy.opener.open = MagicMock(side_effect=error)
+                with self.assertRaises(OSError):
+                    proxy.process(rpc('eth_chainId', []))
+                self.assertEqual(proxy.failure_code, code)
+                with self.assertRaises(ValueError):
+                    proxy.process(rpc('eth_chainId', []))
+                self.assertEqual(proxy.failure_code, code)
 
     def test_missing_step_wrong_anchor_and_metadata_refused(self):
         steps = sequence(self.fixture, [])
