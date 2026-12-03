@@ -2,6 +2,7 @@
 """Local, transactional shadow-release policy; never authorizes real trading."""
 import hashlib
 import json
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -202,12 +203,15 @@ class Journal:
 
 
 def read_document(path):
-    from production_release_gate import unique_pairs
+    from production_release_gate import read_regular, unique_pairs
 
-    with Path(path).open("rb") as stream:
-        data = stream.read(8193)
-    require(len(data) <= 8192, "oversized document")
-    return json.loads(data, object_pairs_hook=unique_pairs)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        data = bytearray()
+        read_regular(fd, 8192, data.extend)
+    finally:
+        os.close(fd)
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_pairs)
 
 
 def main():
