@@ -2,7 +2,7 @@
 use crate::{
     DepthSequence, EventLatencyPolicy, SimulatedDepthPolicy, SimulatedExecution,
     historical_dataset::{DatasetManifest, OBSERVATION_SCHEMA, StreamKind},
-    source_coverage::SourceCoverage,
+    source_coverage::{CoverageReport, SourceCoverage},
     trend_guard_comparison::{ComparisonExecution, TrendGuardCandidateReport},
 };
 use apexes_core::{AssetClass, Instrument, MarketEvent, Venue};
@@ -63,12 +63,27 @@ pub struct AlternativeComparisonPlan {
     pub namespace: Uuid,
 }
 
+/// Reconciled caller-supplied source receipts, not independent venue attestation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AlternativeReceiptReconciliation {
+    pub mode: String,
+    pub candidates_verified: usize,
+    pub windows_verified: usize,
+    pub empty_windows: usize,
+    pub sequence_checked_streams: usize,
+    pub sequence_unavailable_streams: usize,
+    pub receipts_independently_attested: bool,
+    pub upstream_completeness_verified: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct AlternativeComparisonReport {
     pub schema_version: u32,
     pub plan_sha256: String,
     pub plan: AlternativeComparisonPlan,
     pub candidates: BTreeMap<String, TrendGuardCandidateReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_reconciliation: Option<AlternativeReceiptReconciliation>,
 }
 
 impl AlternativeComparisonPlan {
@@ -155,10 +170,74 @@ impl AlternativeComparisonPlan {
             }
         }
         self.manifest.verify(events)?;
+        // Reserve coverage-free exploratory comparison for the exact synthetic
+        // identity. A caller cannot relabel fixture bytes as historical data.
+        if self.manifest.definition.source_id != "synthetic" && self.coverage.is_none() {
+            return Err(
+                "non-synthetic alternative comparison requires source coverage receipts".into(),
+            );
+        }
         if let Some(coverage) = &self.coverage {
             coverage.verify_dataset(&self.manifest, events)?;
         }
         Ok(())
+    }
+
+    /// Reconcile the selected collection receipts and verify every candidate
+    /// retained the same coverage evidence. Receipts remain caller assertions,
+    /// not independent exchange authentication.
+    pub fn compare_with_receipts(
+        &self,
+        events: &[MarketEvent],
+    ) -> Result<AlternativeComparisonReport, String> {
+        if self.coverage.is_none() {
+            return Err(
+                "receipt-reconciled alternative comparison requires collection coverage receipts"
+                    .into(),
+            );
+        }
+        let mut report = self.compare(events)?;
+        if report.candidates.len() != CANDIDATES.len() {
+            return Err("alternative comparison omitted a compiled candidate".into());
+        }
+        let mut reconciled: Option<CoverageReport> = None;
+        for candidate in report.candidates.values() {
+            let dataset = candidate
+                .report
+                .historical_dataset
+                .as_ref()
+                .ok_or("candidate omitted verified historical dataset")?;
+            if dataset.upstream_completeness_verified {
+                return Err("candidate overclaimed upstream completeness".into());
+            }
+            let coverage = dataset
+                .source_coverage
+                .as_ref()
+                .ok_or("candidate omitted reconciled source coverage")?;
+            if coverage.independently_attested || Some(&coverage.evidence) != self.coverage.as_ref()
+            {
+                return Err("candidate receipt evidence differs from the selected coverage or overclaims attestation".into());
+            }
+            match &reconciled {
+                Some(expected) if expected != coverage => {
+                    return Err("alternative candidates retained different receipt evidence".into());
+                }
+                None => reconciled = Some(coverage.clone()),
+                _ => {}
+            }
+        }
+        let coverage = reconciled.ok_or("alternative comparison returned no candidates")?;
+        report.receipt_reconciliation = Some(AlternativeReceiptReconciliation {
+            mode: "caller_receipts_reconciled".into(),
+            candidates_verified: report.candidates.len(),
+            windows_verified: coverage.windows_verified,
+            empty_windows: coverage.empty_windows,
+            sequence_checked_streams: coverage.sequence_checked_streams,
+            sequence_unavailable_streams: coverage.sequence_unavailable_streams,
+            receipts_independently_attested: coverage.independently_attested,
+            upstream_completeness_verified: false,
+        });
+        Ok(report)
     }
 
     /// Run all candidates independently under the same sealed assumptions.
@@ -219,6 +298,7 @@ impl AlternativeComparisonPlan {
             plan_sha256,
             plan: self.clone(),
             candidates,
+            receipt_reconciliation: None,
         })
     }
 }
