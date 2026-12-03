@@ -29,6 +29,22 @@ TRANSPORT_TESTS = (
     "strategy_recovery::coherent::managed_startup_faults_on_claim_commit_interruption",
     "strategy_recovery::coherent::atomic_batch_transport_faults_resolve_without_retry",
 )
+SCHEMA_GUARD_TESTS = (
+    "strategy_recovery::coherent::atomic_writer_refuses_inflight_ems_schema_initialization",
+    "strategy_recovery::coherent::opening_admission_refuses_inflight_ems_schema_initialization",
+)
+CANCELLATION_TESTS = (
+    "strategy_recovery::coherent::atomic_final_stop_cancellation_during_database_wait",
+    "strategy_recovery::coherent::managed_fresh_timer_cancellation_faults_gate_without_publication",
+    "strategy_recovery::coherent::atomic_writer_cancellation_consumes_claim_and_preserves_head",
+    "strategy_recovery::coherent::managed_startup_cancellation_faults_before_readiness",
+)
+CONCURRENCY_TESTS = (
+    "strategy_recovery::coherent::atomic_batch_publication_refuses_competing_batch_writers",
+    "strategy_recovery::coherent::atomic_writer_refuses_observed_claim_head_cycle",
+    "strategy_recovery::coherent::atomic_writer_refuses_journal_committed_during_head_wait",
+    "strategy_recovery::coherent::opening_admission_rechecks_history_committed_during_owner_wait",
+)
 TEST_DATABASE = "APEXES_STRATEGY_RECOVERY_TEST_POSTGRES_URL"
 
 
@@ -71,11 +87,19 @@ def qualify(binaries, tests=TESTS):
 
 
 def main():
+    suites = {
+        "timer": TESTS,
+        "transport": TRANSPORT_TESTS,
+        "schema-guard": SCHEMA_GUARD_TESTS,
+        "cancellation": CANCELLATION_TESTS,
+        "concurrency": CONCURRENCY_TESTS,
+    }
+    suites["all"] = tuple(name for suite in suites.values() for name in suite)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pg-bindir", required=True, type=Path)
-    parser.add_argument("--suite", choices=("timer", "transport", "all"), default="timer")
+    parser.add_argument("--suite", choices=tuple(suites), default="timer")
     args = parser.parse_args()
-    tests = {"timer": TESTS, "transport": TRANSPORT_TESTS, "all": TESTS + TRANSPORT_TESTS}[args.suite]
+    tests = suites[args.suite]
     qualify(args.pg_bindir.resolve(), tests)
 
 
