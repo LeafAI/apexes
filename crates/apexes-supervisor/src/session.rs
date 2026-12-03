@@ -89,6 +89,7 @@ impl Supervisor {
     }
 
     fn preflight_valid(&self, valid: &ValidRequest) -> Result<(), SupervisorError> {
+        self.check_startup_intent(&valid.session_id)?;
         self.credentials_for(&valid.request.credentials_ref, valid.request.network)?;
         self.resolve_binary(&self.gateway_binary, crate::supervisor::GATEWAY_BINARY)?;
         self.resolve_binary(&self.engine_binary, ENGINE_BINARY)?;
@@ -162,6 +163,8 @@ impl Supervisor {
         ];
         let log = self.paths.session_log(&id);
         let what = format!("engine session {id}");
+        let intent = self.begin_startup_intent(&id)?;
+        // A spawn error is conservatively ambiguous; retain the marker.
         let mut child = spawn_detached(&binary, &args, &env, &log)?;
 
         let outcome = self
@@ -173,6 +176,7 @@ impl Supervisor {
         match outcome {
             Ok(file) => {
                 reap(child);
+                intent.clear()?;
                 Ok(LaunchedSession {
                     info: SessionInfo {
                         id: id.clone(),
@@ -189,8 +193,10 @@ impl Supervisor {
             }
             Err(error) => {
                 let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_file(self.paths.session_token(&id));
+                if child.wait().is_ok() {
+                    let _ = std::fs::remove_file(self.paths.session_token(&id));
+                    intent.clear()?;
+                }
                 Err(error)
             }
         }
@@ -280,6 +286,7 @@ impl Supervisor {
     /// Refuses while it is running.
     pub fn forget(&self, id: &SessionId) -> Result<(), SupervisorError> {
         let _operation = self.lock_session(id)?;
+        self.check_startup_intent(id)?;
         if self.session_alive(id) {
             return Err(SupervisorError::SessionStillRunning {
                 session_id: id.to_string(),
