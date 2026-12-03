@@ -33,6 +33,12 @@ SCHEMA_GUARD_TESTS = (
     "strategy_recovery::coherent::atomic_writer_refuses_inflight_ems_schema_initialization",
     "strategy_recovery::coherent::opening_admission_refuses_inflight_ems_schema_initialization",
 )
+CANCELLATION_TESTS = (
+    "strategy_recovery::coherent::atomic_final_stop_cancellation_during_database_wait",
+    "strategy_recovery::coherent::managed_fresh_timer_cancellation_faults_gate_without_publication",
+    "strategy_recovery::coherent::atomic_writer_cancellation_consumes_claim_and_preserves_head",
+    "strategy_recovery::coherent::managed_startup_cancellation_faults_before_readiness",
+)
 TEST_DATABASE = "APEXES_STRATEGY_RECOVERY_TEST_POSTGRES_URL"
 
 
@@ -77,11 +83,12 @@ def qualify(binaries, tests=TESTS):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pg-bindir", required=True, type=Path)
-    parser.add_argument("--suite", choices=("timer", "transport", "schema-guard", "all"), default="timer")
+    parser.add_argument("--suite", choices=("timer", "transport", "schema-guard", "cancellation", "all"), default="timer")
     args = parser.parse_args()
     tests = {"timer": TESTS, "transport": TRANSPORT_TESTS,
              "schema-guard": SCHEMA_GUARD_TESTS,
-             "all": TESTS + TRANSPORT_TESTS + SCHEMA_GUARD_TESTS}[args.suite]
+             "cancellation": CANCELLATION_TESTS,
+             "all": TESTS + TRANSPORT_TESTS + SCHEMA_GUARD_TESTS + CANCELLATION_TESTS}[args.suite]
     qualify(args.pg_bindir.resolve(), tests)
 
 
