@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -188,20 +189,20 @@ class CanaryTests(unittest.TestCase):
             ("CREATE INDEX surprise ON events(observed_at)", "DROP INDEX surprise"),
         ):
             with self.subTest(statement=statement):
-                with sqlite3.connect(self.path) as db:
+                with closing(sqlite3.connect(self.path)) as db, db:
                     db.execute(statement)
                 for action in (self.j.read, self.stage, lambda: Journal(self.path, A),
                                lambda: Journal.inspect_existing(self.path, A)):
                     with self.assertRaises(ValueError):
                         action()
-                with sqlite3.connect(self.path) as db:
+                with closing(sqlite3.connect(self.path)) as db, db:
                     self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone(), (0,))
                     db.execute(cleanup)
         self.stage()
         self.assertEqual(self.j.read()["generation"], 1)
 
     def test_existing_read_binds_genesis_and_missing_db_is_not_created(self):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             from canary_release import canonical, initial
             db.execute("UPDATE genesis SET state=?", (canonical(initial(C)),))
         for action in (self.j.read, self.stage, lambda: Journal.open_existing(self.path, A).read()):
@@ -214,22 +215,22 @@ class CanaryTests(unittest.TestCase):
 
     def test_replay_refuses_oversized_and_nontext_rows(self):
         self.stage()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             original = db.execute("SELECT command FROM events WHERE sequence=1").fetchone()[0]
         for bad in (b"{}", "é" * 4097, "x" * 70000, '{"kind":"stage","kind":"stage"}'):
             with self.subTest(length=len(bad)):
-                with sqlite3.connect(self.path) as db:
+                with closing(sqlite3.connect(self.path)) as db, db:
                     db.execute("UPDATE events SET command=?", (bad,))
                 for action in (self.j.read, self.stage, lambda: Journal.inspect_existing(self.path, A)):
                     with self.assertRaises((ValueError, sqlite3.Error)):
                         action()
-                with sqlite3.connect(self.path) as db:
+                with closing(sqlite3.connect(self.path)) as db, db:
                     db.execute("UPDATE events SET command=?", (original,))
         self.assertEqual(self.j.read()["generation"], 1)
 
     def test_replay_rejects_changed_retained_state(self):
         self.stage()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE events SET state='{}'")
         with self.assertRaises(ValueError):
             self.j.read()
