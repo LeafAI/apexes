@@ -6,13 +6,23 @@ use apexes_core::{MarketEvent, PriceLevel, Side, Venue};
 use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
 
-/// The configured validation policy behind a simulated book observation.
-/// These names describe evidence requirements, not exchange guarantees.
+/// Validation strength of the supplied quote/book observation. These names
+/// describe evidence requirements, not exchange guarantees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BookIntegrity {
+    /// A complete but unsequenced book snapshot.
     SnapshotOnly,
+    /// A live best-bid/ask quote; it is not full depth.
+    TopOfBookQuote,
     Contiguous,
     VerifiedRanges,
+}
+
+/// Distinguishes simulated remaining liquidity from exchange observations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookSource {
+    SimulatedRemainingDepth,
+    LiveTopOfBookTicker,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,8 +33,9 @@ pub struct BookObservation {
     pub decision_at: DateTime<Utc>,
     pub max_age_ms: u32,
     pub integrity: BookIntegrity,
+    pub source: BookSource,
     pub sequence: Option<u64>,
-    /// Best remaining simulated liquidity (not raw source quantities).
+    /// Best available bid/ask at the source. Simulation applies its consumed-depth overlay.
     pub best_bid: Option<PriceLevel>,
     pub best_ask: Option<PriceLevel>,
 }
@@ -136,6 +147,7 @@ mod tests {
             decision_at: at + TimeDelta::milliseconds(100),
             max_age_ms: 100,
             integrity: BookIntegrity::VerifiedRanges,
+            source: BookSource::SimulatedRemainingDepth,
             sequence: Some(10),
             best_bid: Some(PriceLevel {
                 price: dec!(99),

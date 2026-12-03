@@ -184,13 +184,20 @@ fn book_estimator(
 fn book_value(book: &BookObservation) -> DriftValue {
     let integrity = match book.integrity {
         BookIntegrity::SnapshotOnly => "snapshot_only",
+        BookIntegrity::TopOfBookQuote => "top_of_book_quote",
         BookIntegrity::Contiguous => "contiguous",
         BookIntegrity::VerifiedRanges => "verified_ranges",
     };
     object([
         ("symbol", string(&book.symbol)),
         ("venue", string(super::convert::venue_to_str(book.venue))),
-        ("source", string("simulated_remaining_depth")),
+        (
+            "source",
+            string(match book.source {
+                crate::BookSource::SimulatedRemainingDepth => "simulated_remaining_depth",
+                crate::BookSource::LiveTopOfBookTicker => "live_top_of_book_ticker",
+            }),
+        ),
         ("observed_at", string(&book.observed_at.to_rfc3339())),
         ("decision_at", string(&book.decision_at.to_rfc3339())),
         ("age_ms", DriftValue::Number(book.age_ms() as f64)),
@@ -438,5 +445,49 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
                 .as_ref()
                 .map_or(DriftValue::Null, capital_value),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BookSource;
+    use apexes_core::{PriceLevel, Venue};
+    use chrono::{TimeDelta, Utc};
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn book_value_preserves_live_source_and_top_of_book_only_integrity() {
+        let at = Utc::now();
+        let book = BookObservation {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            observed_at: at,
+            decision_at: at + TimeDelta::milliseconds(10),
+            max_age_ms: 1000,
+            integrity: BookIntegrity::TopOfBookQuote,
+            source: BookSource::LiveTopOfBookTicker,
+            sequence: None,
+            best_bid: Some(PriceLevel {
+                price: dec!(100),
+                quantity: dec!(2),
+            }),
+            best_ask: Some(PriceLevel {
+                price: dec!(101),
+                quantity: dec!(3),
+            }),
+        };
+        let DriftValue::Object(fields) = book_value(&book) else {
+            panic!("book context must be an object");
+        };
+        assert!(matches!(
+            fields.get("source"),
+            Some(DriftValue::String(source)) if source.as_str() == "live_top_of_book_ticker"
+        ));
+        assert!(matches!(
+            fields.get("integrity"),
+            Some(DriftValue::String(integrity)) if integrity.as_str() == "top_of_book_quote"
+        ));
+        assert!(matches!(fields.get("sequence"), Some(DriftValue::Null)));
     }
 }
