@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -117,6 +118,42 @@ class ArtifactTests(unittest.TestCase):
             return result
         with patch.object(gate, 'verify_release', side_effect=change), self.assertRaises(ValueError):
             self.verify()
+
+    def test_hardlink_fifo_and_directory_refused(self):
+        path = self.store / identity(self.a) / 'artifact'
+        alias = self.root / 'alias'
+        os.link(path, alias)
+        with self.assertRaises(ValueError):
+            self.verify()
+        alias.unlink()
+        path.unlink()
+        os.mkfifo(path)
+        with self.assertRaises(ValueError):
+            self.verify()
+        path.unlink()
+        path.mkdir()
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_observed_directory_replacement_refused(self):
+        original = gate.hash_leaf
+        directory = self.store / identity(self.a)
+        def replace(fd, name, limit):
+            result = original(fd, name, limit)
+            if name == 'config':
+                directory.rename(self.root / 'moved')
+                directory.mkdir()
+            return result
+        with patch.object(gate, 'hash_leaf', side_effect=replace), self.assertRaises(ValueError):
+            self.verify()
+
+    def test_independent_state_digest_refuses_new_generation(self):
+        digest = self.state_digest()
+        self.stage()
+        with self.assertRaises(ValueError):
+            gate.verify_snapshot(self.database, self.a, self.store, digest)
+        with self.assertRaises(ValueError):
+            gate.verify_snapshot(self.database, self.a, self.store, 'bad')
 
     def test_cli_fail_closed_and_no_artifact_execution(self):
         genesis = self.root / 'genesis.json'
