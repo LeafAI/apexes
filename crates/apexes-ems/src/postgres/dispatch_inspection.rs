@@ -16,12 +16,14 @@ pub enum DispatchEvidence {
     LegacyPending,
     MissingOms {
         link: ChildLink,
+        quantity: Decimal,
     },
     Conflict,
     Linked {
         link: ChildLink,
         order_id: OrderId,
         submission_state: SubmissionState,
+        quantity: Decimal,
     },
 }
 
@@ -29,6 +31,7 @@ pub enum DispatchEvidence {
 struct Parent {
     dispatch_pending: bool,
     pending_dispatch_id: Option<Uuid>,
+    pending_dispatch_quantity: Option<Decimal>,
     status: String,
     symbol: String,
     venue: String,
@@ -67,12 +70,12 @@ pub async fn inspect_pending_dispatch(
     sqlx::query("SET LOCAL statement_timeout = '2000ms'")
         .execute(&mut *tx)
         .await?;
-    let parent: Option<Parent> = sqlx::query_as("SELECT dispatch_pending,pending_dispatch_id,status,symbol,venue,side,total_quantity,filled_quantity FROM parent_orders WHERE id=$1")
+    let parent: Option<Parent> = sqlx::query_as("SELECT dispatch_pending,pending_dispatch_id,pending_dispatch_quantity,status,symbol,venue,side,total_quantity,filled_quantity FROM parent_orders WHERE id=$1")
         .bind(parent_id.0).fetch_optional(&mut *tx).await?;
     let evidence = match parent {
         None => DispatchEvidence::ParentMissing,
         Some(parent) if !parent.dispatch_pending => {
-            if parent.pending_dispatch_id.is_some() {
+            if parent.pending_dispatch_id.is_some() || parent.pending_dispatch_quantity.is_some() {
                 DispatchEvidence::Conflict
             } else {
                 DispatchEvidence::NotPending
@@ -96,11 +99,16 @@ async fn inspect_marker(
         parent_id,
         dispatch_id,
     };
+    let Some(quantity) = parent.pending_dispatch_quantity else {
+        return Ok(DispatchEvidence::LegacyPending);
+    };
     if dispatch_id.is_nil()
         || parent_id.0.is_nil()
         || parent.status != "Scheduling"
         || parent.filled_quantity < Decimal::ZERO
         || parent.total_quantity <= parent.filled_quantity
+        || quantity <= Decimal::ZERO
+        || quantity > parent.total_quantity - parent.filled_quantity
     {
         return Ok(DispatchEvidence::Conflict);
     }
@@ -115,12 +123,17 @@ async fn inspect_marker(
         return Ok(DispatchEvidence::Conflict);
     }
     let Some(child) = children.into_iter().next() else {
-        return Ok(DispatchEvidence::MissingOms { link });
+        return Ok(DispatchEvidence::MissingOms { link, quantity });
     };
-    Ok(classify_child(link, &parent, child))
+    Ok(classify_child(link, &parent, quantity, child))
 }
 
-fn classify_child(link: ChildLink, parent: &Parent, child: Child) -> DispatchEvidence {
+fn classify_child(
+    link: ChildLink,
+    parent: &Parent,
+    pending_quantity: Decimal,
+    child: Child,
+) -> DispatchEvidence {
     let remaining = parent.total_quantity.checked_sub(parent.filled_quantity);
     if child.id.is_nil()
         || child.ems_parent_id != Some(link.parent_id.0)
@@ -129,6 +142,7 @@ fn classify_child(link: ChildLink, parent: &Parent, child: Child) -> DispatchEvi
         || child.side != parent.side
         || child.asset_class != "Spot"
         || child.quantity <= Decimal::ZERO
+        || child.quantity != pending_quantity
         || remaining.is_none_or(|qty| child.quantity > qty)
         || child.intent_scope.is_some()
         || child.intent_ordinal.is_some()
@@ -146,5 +160,6 @@ fn classify_child(link: ChildLink, parent: &Parent, child: Child) -> DispatchEvi
         link,
         order_id: OrderId(child.id),
         submission_state,
+        quantity: child.quantity,
     }
 }

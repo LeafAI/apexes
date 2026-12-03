@@ -32,7 +32,7 @@ pub use schema::PARENT_ORDERS_TABLE_DDL;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use apexes_core::{AssetClass, MarketEvent, Side, Venue};
+use apexes_core::{AssetClass, MarketEvent, OrderId, Side, Venue};
 use apexes_strategy::{ParentOrderId, ParentOrderStatus, VenueScorer};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -91,10 +91,36 @@ struct PovWork {
     enqueued: tokio::time::Instant,
 }
 
+#[derive(sqlx::FromRow)]
+struct PendingDispatchParent {
+    status: String,
+    symbol: String,
+    venue: String,
+    side: String,
+    total_quantity: Decimal,
+    filled_quantity: Decimal,
+    dispatch_pending: bool,
+    pending_dispatch_id: Option<Uuid>,
+    pending_dispatch_quantity: Option<Decimal>,
+}
+
+#[derive(sqlx::FromRow)]
+struct PendingDispatchChild {
+    id: Uuid,
+    ems_parent_id: Option<Uuid>,
+    ems_dispatch_id: Option<Uuid>,
+    symbol: String,
+    venue: String,
+    side: String,
+    asset_class: String,
+    quantity: Decimal,
+}
+
 const POV_QUEUE_CAPACITY: usize = 256;
 const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 const DB_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_POV_AGE: Duration = Duration::from_secs(2);
+const MAX_PENDING_DISPATCH_REPAIRS: i64 = 128;
 
 impl PostgresEms {
     /// Connects to PostgreSQL at `url`, ensures both tables exist, then
@@ -237,6 +263,7 @@ impl PostgresEms {
             pov_tx,
         });
 
+        ems.repair_pending_dispatches().await?;
         ems.recover_scheduling_parent_orders().await?;
         Self::spawn_pov_worker(&ems, pov_rx);
         Self::spawn_health_monitor(&ems);
@@ -282,6 +309,221 @@ impl PostgresEms {
             volume_curve_provider: self.volume_curve_provider.clone(),
             state: Arc::clone(&self.state),
         }
+    }
+
+    /// Repair exact interrupted dispatch reservations before any parent
+    /// scheduling task is resumed. A persisted OMS child is linked without
+    /// resubmission; an absent OMS child is resubmitted with the same durable
+    /// dispatch ID and exact reserved quantity. Legacy or contradictory
+    /// markers remain fail-closed.
+    async fn repair_pending_dispatches(&self) -> Result<(), EmsError> {
+        let pending: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM parent_orders WHERE dispatch_pending ORDER BY id LIMIT $1",
+        )
+        .bind(MAX_PENDING_DISPATCH_REPAIRS + 1)
+        .fetch_all(&self.pool)
+        .await?;
+        if pending.len() as i64 > MAX_PENDING_DISPATCH_REPAIRS {
+            self.state
+                .trip("too many pending EMS dispatches for bounded startup repair");
+            return Err(EmsError::SchedulingSuspended);
+        }
+        for parent in pending {
+            if let Err(error) = self.repair_pending_dispatch(ParentOrderId(parent)).await {
+                self.state.trip("automatic EMS dispatch repair failed");
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    async fn repair_pending_dispatch(&self, parent_id: ParentOrderId) -> Result<(), EmsError> {
+        match inspect_pending_dispatch(&self.pool, parent_id).await? {
+            DispatchEvidence::NotPending => Ok(()),
+            DispatchEvidence::Linked {
+                link,
+                order_id,
+                quantity,
+                ..
+            } => {
+                self.finalize_pending_dispatch(link, order_id, quantity)
+                    .await
+            }
+            DispatchEvidence::MissingOms { link, quantity } => {
+                let row: Option<ParentOrderRow> =
+                    sqlx::query_as("SELECT * FROM parent_orders WHERE id=$1")
+                        .bind(parent_id.0)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                let row = row.ok_or(EmsError::ParentOrderNotFound { id: parent_id })?;
+                if !row.dispatch_pending
+                    || row.pending_dispatch_id != Some(link.dispatch_id)
+                    || row.pending_dispatch_quantity != Some(quantity)
+                    || row.status != "Scheduling"
+                    || quantity <= Decimal::ZERO
+                    || quantity > row.total_quantity - row.filled_quantity
+                {
+                    return Err(EmsError::SchedulingSuspended);
+                }
+                let intent = ChildOrderIntent {
+                    symbol: row.symbol.clone(),
+                    venue: parse_venue(&row.venue)?,
+                    asset_class: AssetClass::Spot,
+                    side: parse_side(&row.side)?,
+                    quantity,
+                    leverage: None,
+                    margin_mode: None,
+                };
+                let (submitted, _) = self
+                    .sink
+                    .submit_dispatched_child(parent_id, link.dispatch_id, intent)
+                    .await?;
+                match inspect_pending_dispatch(&self.pool, parent_id).await? {
+                    DispatchEvidence::Linked {
+                        link: observed_link,
+                        order_id,
+                        quantity: observed_quantity,
+                        ..
+                    } if observed_link == link
+                        && order_id == submitted
+                        && observed_quantity == quantity =>
+                    {
+                        self.finalize_pending_dispatch(link, order_id, quantity)
+                            .await
+                    }
+                    _ => Err(EmsError::SchedulingSuspended),
+                }
+            }
+            DispatchEvidence::ParentMissing
+            | DispatchEvidence::LegacyPending
+            | DispatchEvidence::Conflict => Err(EmsError::SchedulingSuspended),
+        }
+    }
+
+    /// Commit the OMS child association and submitted quantity together.
+    /// Every identity and quantity is re-read under a parent-row lock so a
+    /// repeated or concurrent repair cannot double-count or relink a child.
+    async fn finalize_pending_dispatch(
+        &self,
+        link: apexes_oms::ChildLink,
+        order_id: OrderId,
+        quantity: Decimal,
+    ) -> Result<(), EmsError> {
+        let mut tx = self.pool.begin().await?;
+        let parent: Option<PendingDispatchParent> = sqlx::query_as(
+            "SELECT status,symbol,venue,side,total_quantity,filled_quantity,dispatch_pending,
+                    pending_dispatch_id,pending_dispatch_quantity
+             FROM parent_orders WHERE id=$1 FOR UPDATE",
+        )
+        .bind(link.parent_id.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let parent = parent.ok_or(EmsError::ParentOrderNotFound { id: link.parent_id })?;
+        if !parent.dispatch_pending {
+            if parent.pending_dispatch_id.is_none() && parent.pending_dispatch_quantity.is_none() {
+                let already_finalized: Vec<PendingDispatchChild> = sqlx::query_as(
+                    "SELECT o.id,o.ems_parent_id,o.ems_dispatch_id,o.symbol,o.venue,o.side,o.asset_class,o.quantity
+                     FROM parent_order_children c JOIN orders o ON o.id=c.child_order_id
+                     WHERE c.parent_order_id=$1 AND c.dispatch_id=$2 LIMIT 2",
+                )
+                .bind(link.parent_id.0)
+                .bind(link.dispatch_id)
+                .fetch_all(&mut *tx)
+                .await?;
+                if already_finalized.len() == 1 {
+                    let child = &already_finalized[0];
+                    if child.id == order_id.0
+                        && child.ems_parent_id == Some(link.parent_id.0)
+                        && child.ems_dispatch_id == Some(link.dispatch_id)
+                        && child.symbol == parent.symbol
+                        && child.venue == parent.venue
+                        && child.side == parent.side
+                        && child.asset_class == "Spot"
+                        && child.quantity == quantity
+                    {
+                        tx.commit().await?;
+                        return Ok(());
+                    }
+                }
+            }
+            return Err(EmsError::SchedulingSuspended);
+        }
+        if parent.pending_dispatch_id != Some(link.dispatch_id)
+            || parent.pending_dispatch_quantity != Some(quantity)
+            || parent.status != "Scheduling"
+            || quantity <= Decimal::ZERO
+            || quantity > parent.total_quantity - parent.filled_quantity
+        {
+            return Err(EmsError::SchedulingSuspended);
+        }
+        let children: Vec<PendingDispatchChild> = sqlx::query_as(
+            "SELECT id,ems_parent_id,ems_dispatch_id,symbol,venue,side,asset_class,quantity
+             FROM orders WHERE ems_parent_id=$1 AND ems_dispatch_id=$2 LIMIT 2",
+        )
+        .bind(link.parent_id.0)
+        .bind(link.dispatch_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if children.len() != 1 {
+            return Err(EmsError::SchedulingSuspended);
+        }
+        let child = &children[0];
+        if child.id != order_id.0
+            || child.ems_parent_id != Some(link.parent_id.0)
+            || child.ems_dispatch_id != Some(link.dispatch_id)
+            || child.symbol != parent.symbol
+            || child.venue != parent.venue
+            || child.side != parent.side
+            || child.asset_class != "Spot"
+            || child.quantity != quantity
+        {
+            return Err(EmsError::SchedulingSuspended);
+        }
+        let already_linked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM parent_order_children WHERE dispatch_id=$1 OR child_order_id=$2)",
+        )
+        .bind(link.dispatch_id)
+        .bind(order_id.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        if already_linked {
+            return Err(EmsError::SchedulingSuspended);
+        }
+        let child_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM parent_order_children WHERE parent_order_id=$1",
+        )
+        .bind(link.parent_id.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        let sequence_number =
+            i32::try_from(child_count).map_err(|_| EmsError::SchedulingSuspended)?;
+        sqlx::query(
+            "INSERT INTO parent_order_children (parent_order_id,child_order_id,sequence_number,created_at,dispatch_id)
+             VALUES ($1,$2,$3,$4,$5)",
+        )
+        .bind(link.parent_id.0)
+        .bind(order_id.0)
+        .bind(sequence_number)
+        .bind(Utc::now())
+        .bind(link.dispatch_id)
+        .execute(&mut *tx)
+        .await?;
+        let updated = sqlx::query(
+            "UPDATE parent_orders SET filled_quantity=filled_quantity+$2, updated_at=$3,
+                    dispatch_pending=FALSE, pending_dispatch_id=NULL, pending_dispatch_quantity=NULL
+             WHERE id=$1 AND dispatch_pending AND pending_dispatch_id=$4 AND pending_dispatch_quantity=$2",
+        )
+        .bind(link.parent_id.0)
+        .bind(quantity)
+        .bind(Utc::now())
+        .bind(link.dispatch_id)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(EmsError::SchedulingSuspended);
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn recover_scheduling_parent_orders(&self) -> Result<(), EmsError> {
@@ -655,7 +897,7 @@ impl SchedulingDeps {
         // A committed reservation prevents another dispatcher (including
         // after restart) from treating an interrupted child as unsent.
         let dispatch_id = Uuid::new_v4();
-        let reserved = sqlx::query("UPDATE parent_orders SET dispatch_pending = TRUE, pending_dispatch_id = $3 WHERE id = $1 AND status = 'Scheduling' AND NOT dispatch_pending AND filled_quantity + $2 <= total_quantity")
+        let reserved = sqlx::query("UPDATE parent_orders SET dispatch_pending = TRUE, pending_dispatch_id = $3, pending_dispatch_quantity = $2 WHERE id = $1 AND status = 'Scheduling' AND NOT dispatch_pending AND pending_dispatch_id IS NULL AND pending_dispatch_quantity IS NULL AND filled_quantity + $2 <= total_quantity")
             .bind(parent_id.0).bind(quantity).bind(dispatch_id).execute(&self.pool).await?;
         if reserved.rows_affected() != 1 || !self.state.allowed() {
             return Err(EmsError::SchedulingSuspended);
@@ -722,7 +964,7 @@ impl SchedulingDeps {
         .await?;
 
         let updated = sqlx::query(
-            "UPDATE parent_orders SET filled_quantity = filled_quantity + $2, updated_at = $3, dispatch_pending = FALSE, pending_dispatch_id = NULL WHERE id = $1 AND dispatch_pending AND pending_dispatch_id = $4",
+            "UPDATE parent_orders SET filled_quantity = filled_quantity + $2, updated_at = $3, dispatch_pending = FALSE, pending_dispatch_id = NULL, pending_dispatch_quantity = NULL WHERE id = $1 AND dispatch_pending AND pending_dispatch_id = $4 AND pending_dispatch_quantity = $2",
         )
         .bind(parent_id.0)
         .bind(quantity)

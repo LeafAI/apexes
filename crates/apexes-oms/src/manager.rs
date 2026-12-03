@@ -1045,16 +1045,33 @@ impl OrderManager {
         intent: OrderIntent,
     ) -> Result<OrderId, OmsError> {
         let link = link.validate()?;
+        if let Some(existing) = self.store.client_order_for_dispatch(link).await? {
+            return Ok(existing);
+        }
         let allocation = self.store.inventory_bound().then_some(link.parent_id.0);
-        self.submit_order_inner(
-            intent,
-            &HashMap::new(),
-            &HashMap::new(),
-            true,
-            allocation,
-            (None, Some(link)),
-        )
-        .await
+        match self
+            .submit_order_inner(
+                intent,
+                &HashMap::new(),
+                &HashMap::new(),
+                true,
+                allocation,
+                (None, Some(link)),
+            )
+            .await
+        {
+            Ok(order_id) => Ok(order_id),
+            Err(error) => {
+                // A concurrent repair may have persisted the exact dispatch
+                // while this attempt was in flight. Re-read the unique
+                // identity before reporting failure; never issue a second
+                // exchange submission for the same dispatch ID.
+                match self.store.client_order_for_dispatch(link).await? {
+                    Some(existing) => Ok(existing),
+                    None => Err(error),
+                }
+            }
+        }
     }
 
     async fn submit_order_inner(
