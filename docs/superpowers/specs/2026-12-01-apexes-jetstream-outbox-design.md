@@ -7,3 +7,17 @@
 ## Validation
 
 Unit tests cover exclusive ownership, exact recovery, ambiguous attempt refusal, explicit retry, invalid receipt, high-water persistence, damaged/missing state, scope mismatch and failed commit. Existing isolated real-server Rust qualification is extended with a receipt deliberately lost after the broker accepted the event, rebind of the outbox, explicit retry returning the duplicate receipt, and monotonic allocation after reopening. Local formatting, locked metadata and diff validation pass; local compilation requires the missing cc linker. Hosted CI must pass before qualification is claimed.
+
+
+## Private journal leaf qualification (#522)
+
+The lock and committed snapshot must be regular, singly linked files owned
+by the effective user with mode 0600. Open descriptors without following
+symlinks or blocking on FIFOs; verify the named lock inode and reject
+observed snapshot size, timestamp or identity changes during bounded reads.
+Normal owner drop explicitly unlocks even if a concurrent fork briefly
+retains a duplicate description. Unsafe snapshots do not authorize staging
+cleanup. Existing files with broader permissions are refused; inspect and
+reconcile them offline before any repair. The local parent directory and
+ancestors must remain trusted and immutable to other writers. This is not
+adversarial directory fencing, crash-proof ownership or distributed locking.
