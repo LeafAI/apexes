@@ -39,6 +39,22 @@ CREATE TABLE IF NOT EXISTS parent_order_children
 )
 ";
 
+pub(crate) const EMS_SCHEMA_MIGRATIONS_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS ems_schema_migrations (version INTEGER PRIMARY KEY CHECK (version > 0), name TEXT NOT NULL, checksum BYTEA NOT NULL CHECK (octet_length(checksum) = 32), applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())";
+
+pub(crate) const EMS_SCHEMA_MIGRATION_1_NAME: &str = "parent-orders-and-children";
+
+/// Immutable ordered SQL for the baseline EMS schema. Never edit a released
+/// migration; add a new version and keep this exact byte sequence stable.
+pub(crate) const EMS_SCHEMA_MIGRATION_1_STATEMENTS: &[&str] = &[
+    PARENT_ORDERS_TABLE_DDL,
+    "ALTER TABLE parent_orders ADD COLUMN IF NOT EXISTS dispatch_pending BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE parent_orders ADD COLUMN IF NOT EXISTS intent_scope UUID, ADD COLUMN IF NOT EXISTS intent_ordinal NUMERIC(20,0), ADD COLUMN IF NOT EXISTS pending_dispatch_id UUID",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_parent_scoped_intent ON parent_orders(intent_scope,intent_ordinal) WHERE intent_scope IS NOT NULL AND intent_ordinal IS NOT NULL",
+    PARENT_ORDER_CHILDREN_TABLE_DDL,
+    "ALTER TABLE parent_order_children ADD COLUMN IF NOT EXISTS dispatch_id UUID",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_parent_children_dispatch ON parent_order_children(dispatch_id) WHERE dispatch_id IS NOT NULL",
+];
+
 /// A JSON-serializable mirror of `ExecutionAlgoSpec`, used only for the
 /// `algo_spec` JSONB column -- `ExecutionAlgoSpec` itself does not
 /// derive `Serialize`/`Deserialize` (it lives in `apexes-strategy`,

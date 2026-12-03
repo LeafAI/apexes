@@ -3,15 +3,17 @@
 Extract the actual, reviewed DDL literals from the runtime source. Never
 execute arbitrary Rust or SQL discovered in an untrusted input.
 """
+import ast
+import hashlib
 import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EMS_SCHEMA = ROOT / "crates/apexes-ems/src/postgres/schema.rs"
-EMS_MIGRATION = ROOT / "crates/apexes-ems/src/postgres/mod.rs"
 CAPITAL_SCHEMA = ROOT / "crates/apexes-oms/src/account_capital/persistence.rs"
 
 TABLES = {
+    "ems_schema_migrations": "version",
     "parent_orders": "id",
     "parent_order_children": "parent_order_id, child_order_id",
     "account_capital_state": "account_id",
@@ -27,25 +29,46 @@ def exact_match(source, pattern):
 
 
 def constant(source, name):
-    return exact_match(source, r'pub const ' + name + r': &str = "([^"]+)";')
+    return exact_match(source, r'pub(?:\(crate\))? const ' + name + r': &str = "([^"]+)";')
 
 
 def query(source, prefix):
     return exact_match(source, r'sqlx::query\(\s*"(' + re.escape(prefix) + r'[^"]*)"\s*,?\s*\)')
 
 
+def migration_statements(source):
+    match = re.search(
+        r'pub\(crate\) const EMS_SCHEMA_MIGRATION_1_STATEMENTS: &\[&str\] = &\[(.*?)\];',
+        source,
+        re.S,
+    )
+    if match is None:
+        raise RuntimeError("EMS migration statement extraction failed")
+    tokens = re.findall(r'^\s*("(?:[^"\\]|\\.)*"|[A-Z][A-Z0-9_]*)\s*,?\s*$',
+                        match.group(1), re.M)
+    if not tokens:
+        raise RuntimeError("EMS migration statement list is empty")
+    return [ast.literal_eval(token) if token.startswith('"') else constant(source, token)
+            for token in tokens]
+
+
+def migration_checksum(statements):
+    digest = hashlib.sha256()
+    digest.update((1).to_bytes(4, "big", signed=True))
+    digest.update(b"parent-orders-and-children")
+    for statement in statements:
+        encoded = statement.encode()
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
 def schema():
     ems = EMS_SCHEMA.read_text()
-    migration = EMS_MIGRATION.read_text()
     capital = CAPITAL_SCHEMA.read_text()
     statements = [
-        constant(ems, "PARENT_ORDERS_TABLE_DDL"),
-        query(migration, "ALTER TABLE parent_orders ADD COLUMN IF NOT EXISTS dispatch_pending "),
-        query(migration, "ALTER TABLE parent_orders ADD COLUMN IF NOT EXISTS intent_scope "),
-        query(migration, "CREATE UNIQUE INDEX IF NOT EXISTS idx_parent_scoped_intent "),
-        constant(ems, "PARENT_ORDER_CHILDREN_TABLE_DDL"),
-        query(migration, "ALTER TABLE parent_order_children ADD COLUMN IF NOT EXISTS dispatch_id "),
-        query(migration, "CREATE UNIQUE INDEX IF NOT EXISTS idx_parent_children_dispatch "),
+        constant(ems, "EMS_SCHEMA_MIGRATIONS_TABLE_DDL"),
+        *migration_statements(ems),
         query(capital, "CREATE TABLE IF NOT EXISTS account_capital_state ("),
         query(capital, "CREATE TABLE IF NOT EXISTS account_capital_journal ("),
     ]
@@ -54,7 +77,10 @@ def schema():
 # SQL-only synthetic payloads, intentionally not claiming Rust codec
 # compatibility or replay validation. Distinct pending and completed
 # dispatch identities model a partially filled parent at backup time.
+EMS_MIGRATION_CHECKSUM = migration_checksum(migration_statements(EMS_SCHEMA.read_text()))
 SEED = """
+INSERT INTO ems_schema_migrations(version,name,checksum,applied_at)
+VALUES (1,'parent-orders-and-children',decode('""" + EMS_MIGRATION_CHECKSUM + """','hex'),'2026-01-01Z');
 INSERT INTO parent_orders(id,symbol,venue,side,total_quantity,filled_quantity,
     algo_spec,routing,status,dispatch_pending,created_at,updated_at,
     intent_scope,intent_ordinal,pending_dispatch_id)
