@@ -150,9 +150,8 @@ fn rollback_requires_new_approval_and_exact_previous_release() {
 #[ignore = "requires PostgreSQL"]
 async fn concurrent_activation_and_rollback_replay() {
     let url = "postgres://apexes:apexes@localhost:5432/apexes";
-    let store = PromotionStore::new(PgPool::connect(url).await.unwrap())
-        .await
-        .unwrap();
+    let pool = PgPool::connect(url).await.unwrap();
+    let store = PromotionStore::new(pool.clone()).await.unwrap();
     let other = PromotionStore::new(PgPool::connect(url).await.unwrap())
         .await
         .unwrap();
@@ -160,6 +159,18 @@ async fn concurrent_activation_and_rollback_replay() {
     let one = release(&strategy, 1);
     let two = release(&strategy, 2);
     let three = release(&strategy, 3);
+    assert_eq!(
+        store.inspect(&strategy).await.unwrap(),
+        PromotionSnapshot::default()
+    );
+    let created: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM release_promotion_stream WHERE strategy=$1)",
+    )
+    .bind(&strategy)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!created);
     let expires = Utc::now().timestamp_millis() + 120_000;
     assert_eq!(
         store
@@ -431,4 +442,100 @@ async fn portable_promotion_export_matches_database_and_does_not_create_stream()
     assert!(later.verify(&selection).is_err());
     assert_eq!(audit.verify(&selection).unwrap(), report);
     assert_eq!(later.verify(&later_selection).unwrap().refused, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn runtime_lease_pins_active_release_until_process_stops() {
+    use std::time::Duration;
+
+    let url = "postgres://apexes:apexes@localhost:5432/apexes";
+    let pool = PgPool::connect(url).await.unwrap();
+    let store = PromotionStore::new(pool.clone()).await.unwrap();
+    let other = store.clone();
+    let strategy = format!("lease-{}", Uuid::new_v4());
+    let one = release(&strategy, 1);
+    let two = release(&strategy, 2);
+    let expires = Utc::now().timestamp_millis() + 120_000;
+
+    assert_eq!(
+        store
+            .approve(
+                "approve-one",
+                &one,
+                approval("one", &one, 0, PromotionAction::Promote, expires)
+            )
+            .await
+            .unwrap(),
+        Decision::Applied
+    );
+    assert_eq!(
+        store
+            .activate(
+                "activate-one",
+                "one",
+                "operator",
+                PromotionAction::Promote,
+                0,
+                &one
+            )
+            .await
+            .unwrap(),
+        Decision::Applied
+    );
+    assert_eq!(
+        store
+            .approve(
+                "approve-two",
+                &two,
+                approval("two", &two, 1, PromotionAction::Promote, expires)
+            )
+            .await
+            .unwrap(),
+        Decision::Applied
+    );
+
+    let lease = store.acquire_runtime_lease(&one).await.unwrap();
+    assert_eq!(lease.strategy(), strategy.as_str());
+    assert_eq!(lease.generation(), 1);
+    assert_eq!(lease.release_binding(), one.binding());
+    assert_eq!(
+        store.inspect(&strategy).await.unwrap().active,
+        Some(one.binding().clone())
+    );
+
+    let mut activation = tokio::spawn(async move {
+        other
+            .activate(
+                "activate-two",
+                "two",
+                "operator",
+                PromotionAction::Promote,
+                1,
+                &two,
+            )
+            .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(75), &mut activation)
+            .await
+            .is_err(),
+        "promotion must wait while a live runtime holds the release lock"
+    );
+    lease.release().await.unwrap();
+    assert_eq!(activation.await.unwrap().unwrap(), Decision::Applied);
+
+    assert!(store.acquire_runtime_lease(&one).await.is_err());
+    let next = store
+        .acquire_runtime_lease(&release(&strategy, 2))
+        .await
+        .unwrap();
+    assert_eq!(next.generation(), 2);
+    drop(next);
+    let after_drop = store
+        .acquire_runtime_lease(&release(&strategy, 2))
+        .await
+        .unwrap();
+    after_drop.release().await.unwrap();
+    pool.close().await;
 }

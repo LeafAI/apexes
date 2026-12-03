@@ -9,7 +9,7 @@ mod store;
 pub use audit::{AuditReport, AuditSelection, MAX_AUDIT_WIRE_BYTES, PromotionAudit};
 pub use evidence::{ReleaseBinding, VerifiedRelease};
 pub use journal::{Approval, Decision, PromotionAction, PromotionSnapshot};
-pub use store::PromotionStore;
+pub use store::{PromotionLease, PromotionStore};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PromotionError {

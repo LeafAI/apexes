@@ -1,16 +1,60 @@
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 
 use super::journal::{Command, Entry};
 use super::{
-    Approval, Decision, PromotionAction, PromotionError, PromotionSnapshot, VerifiedRelease,
-    invalid, label,
+    Approval, Decision, PromotionAction, PromotionError, PromotionSnapshot, ReleaseBinding,
+    VerifiedRelease, invalid, label,
 };
 
-/// Durable approval and activation journal. The active release is derived
-/// only from replay under a PostgreSQL per-strategy row lock.
+/// Durable approval and activation journal. Mutations serialize through a
+/// per-strategy advisory transaction lock and row lock; live leases hold the
+/// matching session-level advisory lock.
 #[derive(Clone)]
 pub struct PromotionStore {
     pool: PgPool,
+}
+
+/// A live-session guard that holds a strategy-scoped PostgreSQL advisory
+/// lock on a dedicated connection. Approvals and activations for this
+/// strategy wait until the guard is released or the connection is dropped.
+#[must_use = "hold the promotion lease for the lifetime of the live session"]
+pub struct PromotionLease {
+    connection: Option<PgConnection>,
+    strategy: String,
+    generation: u64,
+    release: ReleaseBinding,
+}
+
+impl PromotionLease {
+    pub fn strategy(&self) -> &str {
+        &self.strategy
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn release_binding(&self) -> &ReleaseBinding {
+        &self.release
+    }
+
+    /// Release the runtime lock explicitly. Dropping the guard closes its
+    /// dedicated connection, which also releases the session-level lock.
+    pub async fn release(mut self) -> Result<(), PromotionError> {
+        if let Some(mut connection) = self.connection.take() {
+            let unlocked: bool = sqlx::query_scalar(
+                "SELECT pg_advisory_unlock(hashtextextended(current_schema() || ':' || $1, 2026120203))",
+            )
+            .bind(&self.strategy)
+            .fetch_one(&mut connection)
+            .await?;
+            if !unlocked {
+                return Err(invalid("runtime promotion lock was not held"));
+            }
+            connection.close().await?;
+        }
+        Ok(())
+    }
 }
 
 impl PromotionStore {
@@ -49,6 +93,12 @@ impl PromotionStore {
         if !label(strategy) {
             return Err(invalid("invalid strategy identity"));
         }
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':' || $1, 2026120203))",
+        )
+        .bind(strategy)
+        .execute(&mut **tx)
+        .await?;
         sqlx::query(
             "INSERT INTO release_promotion_stream(strategy) VALUES($1) ON CONFLICT DO NOTHING",
         )
@@ -191,6 +241,56 @@ impl PromotionStore {
         .await
     }
 
+    /// Acquire the active release for a live process and hold the per-strategy
+    /// advisory lock until the returned guard is released or dropped. The caller
+    /// must freshly verify the on-disk strategy/configuration and validation
+    /// evidence before acquiring this guard; this lock prevents a concurrent
+    /// approval/activation from changing the journal while that process runs.
+    pub async fn acquire_runtime_lease(
+        &self,
+        release: &VerifiedRelease,
+    ) -> Result<PromotionLease, PromotionError> {
+        let binding = release.binding();
+        if !label(&binding.strategy) {
+            return Err(invalid("invalid strategy identity"));
+        }
+        let mut pooled = self.pool.acquire().await?;
+        sqlx::query(
+            "SELECT pg_advisory_lock(hashtextextended(current_schema() || ':' || $1, 2026120203))",
+        )
+        .bind(&binding.strategy)
+        .execute(&mut *pooled)
+        .await?;
+
+        let snapshot = async {
+            let mut tx = pooled.begin().await?;
+            let (snapshot, _) = Self::replay(&mut tx, &binding.strategy).await?;
+            tx.commit().await?;
+            Ok::<PromotionSnapshot, PromotionError>(snapshot)
+        }
+        .await;
+        let snapshot = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let connection = pooled.detach();
+                let _ = connection.close().await;
+                return Err(error);
+            }
+        };
+        if snapshot.active.as_ref() != Some(binding) {
+            let connection = pooled.detach();
+            let _ = connection.close().await;
+            return Err(invalid("verified release is not the active promotion"));
+        }
+        let connection = pooled.detach();
+        Ok(PromotionLease {
+            connection: Some(connection),
+            strategy: binding.strategy.clone(),
+            generation: snapshot.generation,
+            release: binding.clone(),
+        })
+    }
+
     /// Export one existing strategy's consistent historical prefix without
     /// creating a stream or altering the authorization journal.
     pub async fn export_audit(
@@ -233,10 +333,26 @@ impl PromotionStore {
     }
 
     /// A historical successful activation is not current authorization.
-    /// Deployment consumers must inspect the latest verified generation.
+    /// Return a consistent read-only snapshot without creating a stream;
+    /// deployment consumers should acquire a runtime lease for live use.
     pub async fn inspect(&self, strategy: &str) -> Result<PromotionSnapshot, PromotionError> {
+        if !label(strategy) {
+            return Err(invalid("invalid strategy identity"));
+        }
         let mut tx = self.pool.begin().await?;
-        Self::lock(&mut tx, strategy).await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM release_promotion_stream WHERE strategy=$1)",
+        )
+        .bind(strategy)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            tx.commit().await?;
+            return Ok(PromotionSnapshot::default());
+        }
         let (snapshot, _) = Self::replay(&mut tx, strategy).await?;
         tx.commit().await?;
         Ok(snapshot)
