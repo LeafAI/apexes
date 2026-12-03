@@ -14,7 +14,16 @@ use chrono::{DateTime, Utc};
 use futures::Stream;
 use rust_decimal::Decimal;
 
-use crate::{OrderIntent, Position};
+use crate::{OrderIntent, ParentOrderId, ParentPhase, Position};
+
+/// Parent lifecycle state captured only after its synchronous strategy
+/// callback has returned at the completed live stop boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParentCallbackCheckpoint {
+    pub parent_id: ParentOrderId,
+    pub intent_id: crate::IntentId,
+    pub phase: ParentPhase,
+}
 
 /// Submits non-algo-routed `OrderIntent`s (Market/Limit/Stop/StopLimit)
 /// and answers "what's currently open" — the execution backend a
@@ -273,6 +282,41 @@ pub trait OrderExecutor: Send + Sync {
         Err(ApexesError::InvalidBacktestConfig {
             reason: "durable checkpoint capture backend is unsupported".into(),
         })
+    }
+
+    /// Stop publication with the complete current-run EMS parent callback
+    /// prefix. Legacy/simulated executors keep their existing behavior; the
+    /// managed live executor verifies these callbacks against locked EMS rows.
+    async fn publish_completed_checkpoint_with_parent_callbacks(
+        &self,
+        previous: &crate::checkpoint::CheckpointReceipt,
+        cursor: crate::checkpoint::StateCursor,
+        last_intent: u64,
+        envelope: &[u8],
+        _parents: &[ParentCallbackCheckpoint],
+    ) -> Result<(), ApexesError> {
+        self.publish_completed_checkpoint(previous, cursor, last_intent, envelope)
+            .await
+    }
+
+    /// Capture variant of the parent-aware stop boundary.
+    async fn publish_completed_checkpoint_with_capture_and_parent_callbacks(
+        &self,
+        previous: &crate::checkpoint::CheckpointReceipt,
+        cursor: crate::checkpoint::StateCursor,
+        last_intent: u64,
+        envelope: &[u8],
+        capture: &[u8],
+        _parents: &[ParentCallbackCheckpoint],
+    ) -> Result<(), ApexesError> {
+        self.publish_completed_checkpoint_with_capture(
+            previous,
+            cursor,
+            last_intent,
+            envelope,
+            capture,
+        )
+        .await
     }
 
     /// Observe returns from the callbacks for a fully applied supplemental batch.

@@ -626,6 +626,7 @@ mod tests {
             fill_count: 2,
             journal_sha256: "b".repeat(64),
             capture_sha256: Some(digest(&bytes)),
+            ems: None,
         };
         let snapshot = CoherentRecoverySnapshot {
             envelope,

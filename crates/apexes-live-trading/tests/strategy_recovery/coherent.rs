@@ -20398,3 +20398,5 @@ async fn closing_risk_handoff_collision_preserves_acknowledged_boundary() {
     std::fs::remove_dir_all(dir).unwrap();
     fixture.cleanup().await;
 }
+
+mod ems_checkpoint;

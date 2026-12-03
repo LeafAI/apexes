@@ -1860,6 +1860,7 @@ mod tests {
             fill_count: 3,
             journal_sha256: "c".repeat(64),
             capture_sha256: Some("d".repeat(64)),
+            ems: None,
         };
         let captured = apexes_backtest::ledger_evidence::LedgerEvidence {
             version: 1,
@@ -1975,6 +1976,7 @@ mod tests {
             fill_count: 5,
             journal_sha256: "c".repeat(64),
             capture_sha256: Some("d".repeat(64)),
+            ems: None,
         };
         let row = |f: &Fill, source: Source, value: Decimal| FeeDecisionEvidence {
             fill_id: f.id,

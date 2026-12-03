@@ -180,6 +180,7 @@ mod tests {
             fill_count: 0,
             journal_sha256: "c".repeat(64),
             capture_sha256: None,
+            ems: None,
         };
         let limits = RiskLimits {
             max_daily_trade_count: Some(1),

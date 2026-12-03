@@ -347,6 +347,7 @@ pub fn proposed_boundary(
         fill_count: e.fill_count,
         journal_sha256: e.journal_sha256.clone(),
         capture_sha256: Some(expected_sha256.to_owned()),
+        ems: None,
     })
 }
 

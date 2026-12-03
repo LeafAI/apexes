@@ -64,6 +64,7 @@ impl OrderManagerExecutor {
         last_intent: u64,
         envelope: &[u8],
         capture: Option<&[u8]>,
+        parents: &[apexes_strategy::ParentCallbackCheckpoint],
     ) -> Result<(), ApexesError> {
         let failure = |reason: String| ApexesError::InvalidBacktestConfig { reason };
         let request = self
@@ -75,13 +76,14 @@ impl OrderManagerExecutor {
             .await
             .map_err(|_| failure("checkpoint boundary could not obtain the OMS lease".into()))?;
         let receipt = manager
-            .publish_coherent_strategy_checkpoint_with_capture(
+            .publish_coherent_strategy_checkpoint_with_capture_and_parent_callbacks(
                 previous,
                 cursor,
                 self.intent_scope,
                 last_intent,
                 envelope,
                 capture,
+                parents,
             )
             .await
             .map_err(|error| failure(format!("coherent strategy checkpoint: {error}")))?;
@@ -256,7 +258,7 @@ impl OrderExecutor for OrderManagerExecutor {
         last_intent: u64,
         envelope: &[u8],
     ) -> Result<(), ApexesError> {
-        self.publish_checkpoint_attachment(previous, cursor, last_intent, envelope, None)
+        self.publish_checkpoint_attachment(previous, cursor, last_intent, envelope, None, &[])
             .await
     }
 
@@ -268,8 +270,47 @@ impl OrderExecutor for OrderManagerExecutor {
         envelope: &[u8],
         capture: &[u8],
     ) -> Result<(), ApexesError> {
-        self.publish_checkpoint_attachment(previous, cursor, last_intent, envelope, Some(capture))
+        self.publish_checkpoint_attachment(
+            previous,
+            cursor,
+            last_intent,
+            envelope,
+            Some(capture),
+            &[],
+        )
+        .await
+    }
+
+    async fn publish_completed_checkpoint_with_parent_callbacks(
+        &self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        last_intent: u64,
+        envelope: &[u8],
+        parents: &[apexes_strategy::ParentCallbackCheckpoint],
+    ) -> Result<(), ApexesError> {
+        self.publish_checkpoint_attachment(previous, cursor, last_intent, envelope, None, parents)
             .await
+    }
+
+    async fn publish_completed_checkpoint_with_capture_and_parent_callbacks(
+        &self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        last_intent: u64,
+        envelope: &[u8],
+        capture: &[u8],
+        parents: &[apexes_strategy::ParentCallbackCheckpoint],
+    ) -> Result<(), ApexesError> {
+        self.publish_checkpoint_attachment(
+            previous,
+            cursor,
+            last_intent,
+            envelope,
+            Some(capture),
+            parents,
+        )
+        .await
     }
 
     fn intent_run_scope(&self) -> Option<uuid::Uuid> {
