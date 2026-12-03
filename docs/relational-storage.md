@@ -5,7 +5,7 @@
 | Domain | Existing authority | Remaining scope |
 | --- | --- | --- |
 | OMS orders and fills | PostgreSQL `OrderStore`, orders/fills DDL, exchange fill identity and recovery evidence | Deployment migration/retention/complete restore qualification |
-| EMS parent orders and children | PostgreSQL EMS schema and dispatch/fill attribution journal | Complete cross-store recovery and retention |
+| EMS parent orders and children | PostgreSQL EMS schema, dispatch/fill attribution journal and immutable checksum-pinned migration 1 | OMS migration ledger, complete cross-store recovery and retention |
 | Managed strategy state | Owner-bound checkpoint head, startup claim, boundary and batch evidence | Independently selected coherent recovery and deployment qualification |
 | Account capital | Opt-in PostgreSQL account capital state and operation journal | Live OMS integration and actual account reconciliation |
 | Account registry | In-memory `AccountRegistry` | Runtime account enrollment and selection integration |
@@ -30,7 +30,8 @@ migration, stores its SHA-256 and refuses unknown version or changed
 migration checksum. Migration 1 is immutable; future migrations need
 explicit ordered versions, no in-place editing. The caller must use
 a fixed trusted schema/search path and PostgreSQL role. This bootstrap
-does not migrate or validate existing OMS/EMS tables.
+does not migrate or validate existing OMS tables; EMS schema migrations are
+managed independently.
 
 Register exactly once with `register`; an exact repeat is idempotent
 and a changed identity or conflicting alias is refused. `publish`
@@ -51,6 +52,24 @@ administrator rewriting history. The API does not establish DB-level
 immutability against arbitrary SQL. Maintain restricted database access,
 independent receipt retention and deployment backups.
 
+## EMS schema migration
+
+`PostgresEms` applies immutable baseline migration 1 from
+`crates/apexes-ems/src/postgres/schema.rs`. The ordered DDL statement list is
+SHA-256 pinned in `ems_schema_migrations` and committed in the same transaction
+as the schema changes under the existing schema advisory lock. Existing
+pre-ledger installations are upgraded idempotently with the baseline `IF NOT
+EXISTS` DDL before version 1 is recorded. Every subsequent startup verifies
+the migration name/checksum, required columns, unique indexes and parent-child
+foreign key; unknown future versions, checksum changes and external schema
+drift fail closed. Future schema changes must add a new ordered migration and
+must not edit migration 1.
+
+The isolated backup/restore fixture now extracts the same immutable EMS
+statement list, seeds the matching migration checksum, and verifies the
+`ems_schema_migrations` row alongside parent/child and OMS records. The
+cross-language fixture checksum is pinned by both Rust and Python tests.
+
 ## Verification and remaining scope
 
 ```sh
@@ -66,8 +85,10 @@ migration, identity and revision rows alongside synthetic OMS orders and
 fills. It checks exact rows and duplicate identity/orphan config SQLSTATE
 refusals. The #421 extension extracts EMS table DDL and the actual
 dispatch/scoped-intent migration statements, plus the account capital
-state and journal DDL. A single synthetic dump now preserves ten rows
-across nine tables, including an EMS parent with a pending dispatch, a
+state and journal DDL. The fixture extracts the immutable EMS migration
+statement list and ledger DDL, and seeds the same cross-language SHA-256
+checksum used by the runtime. A single synthetic dump now preserves eleven
+rows across ten tables, including an EMS parent with a pending dispatch, a
 prior child dispatch linked to the OMS order/fill, and a two-entry
 capital journal. The restored snapshot is compared exactly, including
 the high-precision scoped intent ordinal, decimal quantities and opaque
@@ -84,9 +105,9 @@ and full production recovery are not demonstrated. No production
 database or exchange is accessed by the drill.
 
 Remaining: supervisor/engine integration with independently approved
-configuration receipt, actual account reconciliation, full application-level OMS/EMS and
-journal recovery, production migration upgrade policy, backup retention
-and role enforcement. Feature row 8.2 is not marked done.
+configuration receipt, actual account reconciliation, full application-level
+OMS/EMS and journal recovery, an immutable OMS migration ledger, backup
+retention and role enforcement. Feature row 8.2 is not marked done.
 
 ## Coherent catalog history verification
 
@@ -105,7 +126,8 @@ publication, retention or runtime selection behavior.
 on a disposable socket-only PostgreSQL 17 cluster. Strict Clippy for the
 engine library and catalog integration target passed. The two other catalog
 service-dependent cases were not executed locally in this increment.
-Deployment-specific migration, retention and complete recovery remain open.
+The OMS migration ledger, deployment-specific retention and complete recovery
+remain open.
 
 `AccountCatalog::export_history` also returns portable `CatalogHistoryEvidence`
 containing the exact retained payload strings and their revision digests,

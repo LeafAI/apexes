@@ -18,6 +18,7 @@
 
 mod dispatch_inspection;
 mod fill_attribution;
+mod migrations;
 mod order_manager_sink;
 mod schema;
 mod state;
@@ -46,7 +47,7 @@ use crate::child_order_sink::{ChildOrderIntent, ChildOrderSink};
 use crate::ems::{AlgoOrderRequest, Ems};
 use crate::error::EmsError;
 use crate::volume_curve_provider::VolumeCurveProvider;
-use schema::{AlgoSpecJson, PARENT_ORDER_CHILDREN_TABLE_DDL, ParentOrderRow, RoutingJson};
+use schema::{AlgoSpecJson, ParentOrderRow, RoutingJson};
 
 pub struct PostgresEms {
     pool: PgPool,
@@ -220,23 +221,7 @@ impl PostgresEms {
                 reason: "EMS schema initialization is busy".into(),
             });
         }
-        sqlx::query(PARENT_ORDERS_TABLE_DDL)
-            .execute(&mut *migration)
-            .await?;
-        sqlx::query("ALTER TABLE parent_orders ADD COLUMN IF NOT EXISTS dispatch_pending BOOLEAN NOT NULL DEFAULT FALSE")
-            .execute(&mut *migration).await?;
-        sqlx::query("ALTER TABLE parent_orders ADD COLUMN IF NOT EXISTS intent_scope UUID, ADD COLUMN IF NOT EXISTS intent_ordinal NUMERIC(20,0), ADD COLUMN IF NOT EXISTS pending_dispatch_id UUID")
-            .execute(&mut *migration).await?;
-        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_parent_scoped_intent ON parent_orders(intent_scope,intent_ordinal) WHERE intent_scope IS NOT NULL AND intent_ordinal IS NOT NULL")
-            .execute(&mut *migration).await?;
-        sqlx::query(PARENT_ORDER_CHILDREN_TABLE_DDL)
-            .execute(&mut *migration)
-            .await?;
-        sqlx::query("ALTER TABLE parent_order_children ADD COLUMN IF NOT EXISTS dispatch_id UUID")
-            .execute(&mut *migration)
-            .await?;
-        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_parent_children_dispatch ON parent_order_children(dispatch_id) WHERE dispatch_id IS NOT NULL")
-            .execute(&mut *migration).await?;
+        migrations::apply(&mut migration).await?;
         migration.commit().await?;
 
         let state = Arc::new(SchedulingState::new(kill_switch));
