@@ -18,16 +18,32 @@ fn migration_1_checksum() -> [u8; 32] {
     digest.finalize().into()
 }
 
+const EMS_SCHEMA_MIGRATION_2_NAME: &str = "pending-dispatch-quantity";
+const EMS_SCHEMA_MIGRATION_2_STATEMENTS: &[&str] = &[
+    "ALTER TABLE parent_orders ADD COLUMN IF NOT EXISTS pending_dispatch_quantity NUMERIC(38,10)",
+];
+
+fn migration_2_checksum() -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(2_i32.to_be_bytes());
+    digest.update(EMS_SCHEMA_MIGRATION_2_NAME.as_bytes());
+    for statement in EMS_SCHEMA_MIGRATION_2_STATEMENTS {
+        digest.update((statement.len() as u64).to_be_bytes());
+        digest.update(statement.as_bytes());
+    }
+    digest.finalize().into()
+}
+
 async fn verify_schema(transaction: &mut Transaction<'_, Postgres>) -> Result<(), EmsError> {
     let valid: bool = sqlx::query_scalar(
         "SELECT
             (SELECT count(*) FROM information_schema.columns
              WHERE table_schema=current_schema() AND (
                (table_name='parent_orders' AND column_name IN
-                 ('id','dispatch_pending','intent_scope','intent_ordinal','pending_dispatch_id')) OR
+                 ('id','dispatch_pending','intent_scope','intent_ordinal','pending_dispatch_id','pending_dispatch_quantity')) OR
                (table_name='parent_order_children' AND column_name IN
                  ('parent_order_id','child_order_id','dispatch_id'))
-             )) = 8
+             )) = 9
             AND (SELECT count(*) FROM pg_indexes
                  WHERE schemaname=current_schema()
                    AND indexname IN ('idx_parent_scoped_intent','idx_parent_children_dispatch')) = 2
@@ -60,32 +76,53 @@ pub(super) async fn apply(transaction: &mut Transaction<'_, Postgres>) -> Result
     )
     .fetch_all(&mut **transaction)
     .await?;
-    if rows.iter().any(|(version, _, _)| *version != 1) || rows.len() > 1 {
+    if rows.len() > 2
+        || rows.iter().enumerate().any(|(index, (version, _, _))| {
+            *version != i32::try_from(index + 1).unwrap_or(i32::MAX)
+        })
+    {
         return Err(EmsError::QueryFailed {
             reason: "unknown or non-contiguous EMS schema migration version".into(),
         });
     }
 
-    let expected = migration_1_checksum();
+    let expected_v1 = migration_1_checksum();
     if let Some((_, name, checksum)) = rows.first() {
-        if name != EMS_SCHEMA_MIGRATION_1_NAME || checksum.as_slice() != expected {
+        if name != EMS_SCHEMA_MIGRATION_1_NAME || checksum.as_slice() != expected_v1 {
             return Err(EmsError::QueryFailed {
                 reason: "EMS schema migration checksum mismatch; refusing startup".into(),
             });
         }
-        verify_schema(transaction).await?;
-        return Ok(());
+    } else {
+        for statement in EMS_SCHEMA_MIGRATION_1_STATEMENTS {
+            sqlx::query(*statement).execute(&mut **transaction).await?;
+        }
+        sqlx::query("INSERT INTO ems_schema_migrations(version, name, checksum) VALUES(1, $1, $2)")
+            .bind(EMS_SCHEMA_MIGRATION_1_NAME)
+            .bind(expected_v1.as_slice())
+            .execute(&mut **transaction)
+            .await?;
     }
 
-    for statement in EMS_SCHEMA_MIGRATION_1_STATEMENTS {
-        sqlx::query(*statement).execute(&mut **transaction).await?;
+    let expected_v2 = migration_2_checksum();
+    if let Some((_, name, checksum)) = rows.get(1) {
+        if name != EMS_SCHEMA_MIGRATION_2_NAME || checksum.as_slice() != expected_v2 {
+            return Err(EmsError::QueryFailed {
+                reason: "EMS schema migration checksum mismatch; refusing startup".into(),
+            });
+        }
+    } else {
+        for statement in EMS_SCHEMA_MIGRATION_2_STATEMENTS {
+            sqlx::query(*statement).execute(&mut **transaction).await?;
+        }
+        sqlx::query("INSERT INTO ems_schema_migrations(version, name, checksum) VALUES(2, $1, $2)")
+            .bind(EMS_SCHEMA_MIGRATION_2_NAME)
+            .bind(expected_v2.as_slice())
+            .execute(&mut **transaction)
+            .await?;
     }
-    sqlx::query("INSERT INTO ems_schema_migrations(version, name, checksum) VALUES(1, $1, $2)")
-        .bind(EMS_SCHEMA_MIGRATION_1_NAME)
-        .bind(expected.as_slice())
-        .execute(&mut **transaction)
-        .await?;
-    Ok(())
+
+    verify_schema(transaction).await
 }
 
 #[cfg(test)]
@@ -125,6 +162,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pending_dispatch_quantity_migration_checksum_is_a_pinned_contract() {
+        let actual: String = migration_2_checksum()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            actual,
+            "db1a846b16464d4df7455124a07192d5096087928ab544090515753f0326dd4d"
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires PostgreSQL"]
     async fn baseline_migration_is_idempotent_and_checksum_pinned() {
@@ -137,7 +186,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
         let columns: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM information_schema.columns
              WHERE table_schema=current_schema()
@@ -156,7 +205,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
 
         sqlx::query("UPDATE ems_schema_migrations SET checksum=$1 WHERE version=1")
             .bind(vec![0_u8; 32])
@@ -194,6 +243,15 @@ mod tests {
         assert_eq!(row.0, 1);
         assert_eq!(row.1, EMS_SCHEMA_MIGRATION_1_NAME);
         assert_eq!(row.2.as_slice(), migration_1_checksum());
+        let row2: (i32, String, Vec<u8>) = sqlx::query_as(
+            "SELECT version,name,checksum FROM ems_schema_migrations WHERE version=2",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row2.0, 2);
+        assert_eq!(row2.1, EMS_SCHEMA_MIGRATION_2_NAME);
+        assert_eq!(row2.2.as_slice(), migration_2_checksum());
 
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
@@ -235,7 +293,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO ems_schema_migrations(version,name,checksum) VALUES(2,'future',decode(repeat('00',32),'hex'))",
+            "INSERT INTO ems_schema_migrations(version,name,checksum) VALUES(3,'future',decode(repeat('00',32),'hex'))",
         )
         .execute(&pool)
         .await

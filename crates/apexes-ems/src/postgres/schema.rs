@@ -202,6 +202,8 @@ pub struct ParentOrderRow {
     pub status: String,
     pub failure_reason: Option<String>,
     pub dispatch_pending: bool,
+    pub pending_dispatch_id: Option<Uuid>,
+    pub pending_dispatch_quantity: Option<Decimal>,
     /// Audit timestamps, persisted but not read by the scheduling
     /// loops (which pace themselves off real elapsed time instead).
     #[allow(dead_code)]
@@ -308,6 +310,8 @@ mod tests {
             status: "Failed".to_string(),
             failure_reason: Some("boom".to_string()),
             dispatch_pending: false,
+            pending_dispatch_id: None,
+            pending_dispatch_quantity: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

@@ -843,19 +843,23 @@ async fn unresolved_child_marker_refuses_restart_without_submitting_replacement(
         DispatchEvidence::LegacyPending
     );
     let dispatch = uuid::Uuid::new_v4();
-    sqlx::query("UPDATE parent_orders SET pending_dispatch_id=$2 WHERE id=$1")
-        .bind(id.0)
-        .bind(dispatch)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE parent_orders SET pending_dispatch_id=$2, pending_dispatch_quantity=$3 WHERE id=$1",
+    )
+    .bind(id.0)
+    .bind(dispatch)
+    .bind(dec!(0.25))
+    .execute(&pool)
+    .await
+    .unwrap();
     assert_eq!(
         inspect_pending_dispatch(&pool, id).await.unwrap(),
         DispatchEvidence::MissingOms {
             link: apexes_oms::ChildLink {
                 parent_id: id,
                 dispatch_id: dispatch
-            }
+            },
+            quantity: dec!(0.25),
         }
     );
     sqlx::query("UPDATE parent_orders SET pending_dispatch_id=$2 WHERE id=$1")
@@ -868,7 +872,7 @@ async fn unresolved_child_marker_refuses_restart_without_submitting_replacement(
         inspect_pending_dispatch(&pool, id).await.unwrap(),
         DispatchEvidence::Conflict
     );
-    sqlx::query("UPDATE parent_orders SET pending_dispatch_id=NULL WHERE id=$1")
+    sqlx::query("UPDATE parent_orders SET pending_dispatch_id=NULL, pending_dispatch_quantity=NULL WHERE id=$1")
         .bind(id.0)
         .execute(&pool)
         .await
@@ -892,7 +896,193 @@ async fn unresolved_child_marker_refuses_restart_without_submitting_replacement(
 
 #[tokio::test]
 #[ignore]
-async fn child_link_write_failure_latches_halt_and_preserves_pending_marker() {
+async fn missing_oms_child_is_resubmitted_once_with_the_persisted_dispatch_quantity() {
+    use apexes_core::{AssetClass, registry::Registry};
+    use apexes_ems::postgres::{OrderManagerChildOrderSink, inspect_pending_dispatch};
+    use apexes_oms::{ExecutionGateway, MockExecutionGateway, OrderManager, OrderStore};
+
+    let fixture = TestSchema::new().await;
+    let registry = Registry::new();
+    let gateway = Arc::new(MockExecutionGateway::new());
+    registry
+        .register::<Arc<dyn ExecutionGateway>, ()>((), gateway.clone())
+        .unwrap();
+    let manager = Arc::new(TokioMutex::new(
+        OrderManager::new(OrderStore::new(&fixture.url).await.unwrap(), &registry)
+            .await
+            .unwrap(),
+    ));
+    let sink = Arc::new(OrderManagerChildOrderSink::new(manager.clone()));
+    let ems = PostgresEms::new(
+        &fixture.url,
+        sink.clone(),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    let parent = ems.submit_algo_order(pov_request()).await.unwrap();
+    let dispatch = uuid::Uuid::new_v4();
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    sqlx::query(
+        "UPDATE parent_orders SET dispatch_pending=TRUE,pending_dispatch_id=$2,pending_dispatch_quantity=$3 WHERE id=$1",
+    )
+    .bind(parent.0)
+    .bind(dispatch)
+    .bind(dec!(0.5))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        inspect_pending_dispatch(&pool, parent).await.unwrap(),
+        apexes_ems::postgres::DispatchEvidence::MissingOms {
+            link: apexes_oms::ChildLink {
+                parent_id: parent,
+                dispatch_id: dispatch,
+            },
+            quantity: dec!(0.5),
+        }
+    );
+
+    drop(ems);
+    drop(sink);
+    drop(manager);
+    let manager = Arc::new(TokioMutex::new(
+        OrderManager::new(OrderStore::new(&fixture.url).await.unwrap(), &registry)
+            .await
+            .unwrap(),
+    ));
+    let sink = Arc::new(OrderManagerChildOrderSink::new(manager.clone()));
+    let repaired = PostgresEms::new(
+        &fixture.url,
+        sink.clone(),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        gateway
+            .query_all_open_orders(AssetClass::Spot)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        inspect_pending_dispatch(&pool, parent).await.unwrap(),
+        apexes_ems::postgres::DispatchEvidence::NotPending
+    );
+    let (submitted, pending_id, pending_quantity): (
+        rust_decimal::Decimal,
+        Option<uuid::Uuid>,
+        Option<rust_decimal::Decimal>,
+    ) = sqlx::query_as(
+        "SELECT filled_quantity,pending_dispatch_id,pending_dispatch_quantity FROM parent_orders WHERE id=$1",
+    )
+    .bind(parent.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(submitted, dec!(0.5));
+    assert_eq!(pending_id, None);
+    assert_eq!(pending_quantity, None);
+    let (child, child_dispatch, child_quantity): (uuid::Uuid, uuid::Uuid, rust_decimal::Decimal) =
+        sqlx::query_as(
+            "SELECT child_order_id,dispatch_id,o.quantity FROM parent_order_children c JOIN orders o ON o.id=c.child_order_id WHERE c.parent_order_id=$1",
+        )
+        .bind(parent.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(child_dispatch, dispatch);
+    assert_eq!(child_quantity, dec!(0.5));
+    assert_eq!(
+        manager
+            .lock()
+            .await
+            .client_order_for_dispatch(apexes_oms::ChildLink {
+                parent_id: parent,
+                dispatch_id: dispatch,
+            })
+            .await
+            .unwrap(),
+        Some(OrderId(child))
+    );
+    let (duplicate, _) = sink
+        .submit_dispatched_child(
+            parent,
+            dispatch,
+            ChildOrderIntent {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                asset_class: AssetClass::Spot,
+                side: Side::Buy,
+                quantity: dec!(0.5),
+                leverage: None,
+                margin_mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate, OrderId(child));
+    assert_eq!(
+        gateway
+            .query_all_open_orders(AssetClass::Spot)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "replaying the same dispatch identity must return the original OMS child"
+    );
+
+    drop(repaired);
+    drop(sink);
+    drop(manager);
+    let manager = Arc::new(TokioMutex::new(
+        OrderManager::new(OrderStore::new(&fixture.url).await.unwrap(), &registry)
+            .await
+            .unwrap(),
+    ));
+    let sink = Arc::new(OrderManagerChildOrderSink::new(manager.clone()));
+    let reopened = PostgresEms::new(
+        &fixture.url,
+        sink.clone(),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        gateway
+            .query_all_open_orders(AssetClass::Spot)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "reopening a repaired dispatch must not submit a duplicate child"
+    );
+    let child_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM parent_order_children WHERE parent_order_id=$1")
+            .bind(parent.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(child_count, 1);
+    drop(reopened);
+    drop(sink);
+    drop(manager);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn child_link_write_failure_is_repaired_on_restart_without_duplicate_submission() {
     let fixture = TestSchema::new().await;
     use apexes_core::{AssetClass, registry::Registry};
     use apexes_ems::postgres::{
@@ -986,6 +1176,7 @@ async fn child_link_write_failure_latches_halt_and_preserves_pending_marker() {
         link,
         order_id: child,
         submission_state: SubmissionState::Accepted,
+        quantity: dec!(1),
     };
     assert_eq!(inspect_pending_dispatch(&pool, id).await.unwrap(), expected);
     let gateway_evidence = manager
@@ -1009,21 +1200,25 @@ async fn child_link_write_failure_latches_halt_and_preserves_pending_marker() {
     drop(ems);
     drop(sink);
     drop(manager);
+    sqlx::query("ALTER TABLE parent_order_children DROP CONSTRAINT inject_link_failure")
+        .execute(&pool)
+        .await
+        .unwrap();
     let manager = Arc::new(TokioMutex::new(
         OrderManager::new(OrderStore::new(&fixture.url).await.unwrap(), &registry)
             .await
             .unwrap(),
     ));
     let sink = Arc::new(OrderManagerChildOrderSink::new(manager.clone()));
-    let result = PostgresEms::new(
+    let restarted = PostgresEms::new(
         &fixture.url,
         sink.clone(),
         Arc::new(PriceAndFeeScorer),
         HashMap::new(),
         None,
     )
-    .await;
-    assert!(matches!(result, Err(EmsError::SchedulingSuspended)));
+    .await
+    .unwrap();
     assert_eq!(
         gateway
             .query_all_open_orders(AssetClass::Spot)
@@ -1032,7 +1227,10 @@ async fn child_link_write_failure_latches_halt_and_preserves_pending_marker() {
             .len(),
         1
     );
-    assert_eq!(inspect_pending_dispatch(&pool, id).await.unwrap(), expected);
+    assert_eq!(
+        inspect_pending_dispatch(&pool, id).await.unwrap(),
+        DispatchEvidence::NotPending
+    );
     let reopened_evidence = manager
         .lock()
         .await
@@ -1051,9 +1249,21 @@ async fn child_link_write_failure_latches_halt_and_preserves_pending_marker() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert!(still_pending);
-    // Even when the scheduling receipt failed, a later exchange fill is
-    // attributable to the exact pending dispatch without repairing it.
+    assert!(!still_pending);
+    let (submitted_quantity, pending_id, pending_quantity): (
+        rust_decimal::Decimal,
+        Option<uuid::Uuid>,
+        Option<rust_decimal::Decimal>,
+    ) = sqlx::query_as("SELECT filled_quantity,pending_dispatch_id,pending_dispatch_quantity FROM parent_orders WHERE id=$1")
+        .bind(id.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(submitted_quantity, dec!(1));
+    assert_eq!(pending_id, None);
+    assert_eq!(pending_quantity, None);
+    // After repair, a later exchange fill remains attributable to the
+    // exact recorded dispatch and is no longer merely pending association.
     use apexes_ems::postgres::{ChildAssociation, FillParentEvidence, inspect_fill_parent};
     gateway.set_exchange_state(child, apexes_core::OrderStatus::PartiallyFilled);
     gateway.set_fills_for_order(
@@ -1090,7 +1300,7 @@ async fn child_link_write_failure_latches_halt_and_preserves_pending_marker() {
             order_id: child,
             link,
             intent_link: None,
-            association: ChildAssociation::Pending,
+            association: ChildAssociation::Recorded,
         }
     );
     // Simulate contradictory ownership evidence in this isolated fixture.
@@ -1102,7 +1312,7 @@ async fn child_link_write_failure_latches_halt_and_preserves_pending_marker() {
         .unwrap();
     assert_eq!(
         inspect_pending_dispatch(&pool, id).await.unwrap(),
-        DispatchEvidence::Conflict
+        DispatchEvidence::NotPending
     );
     assert_eq!(
         inspect_fill_parent(&pool, fill).await.unwrap(),
@@ -1114,7 +1324,11 @@ async fn child_link_write_failure_latches_halt_and_preserves_pending_marker() {
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(inspect_pending_dispatch(&pool, id).await.unwrap(), expected);
+    assert_eq!(
+        inspect_pending_dispatch(&pool, id).await.unwrap(),
+        DispatchEvidence::NotPending
+    );
+    drop(restarted);
     drop(sink);
     drop(manager);
     pool.close().await;
