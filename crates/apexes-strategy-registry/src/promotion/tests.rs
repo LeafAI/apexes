@@ -306,7 +306,7 @@ fn portable_audit_reproduces_promotion_rollback_and_refusals() {
     assert_eq!(report.refused, 1);
     assert_eq!(report.historical_snapshot.generation, 3);
     assert_eq!(report.historical_snapshot.active, Some(one.0));
-    let wire = serde_json::to_vec(&audit).unwrap();
+    let wire = audit.encode(&report.selection).unwrap();
     assert_eq!(
         PromotionAudit::decode(wire.as_slice(), &report.selection)
             .unwrap()
@@ -343,6 +343,7 @@ fn portable_audit_reproduces_promotion_rollback_and_refusals() {
         ..report.selection
     };
     assert!(audit.verify(&wrong).is_err());
+    assert!(audit.encode(&wrong).is_err());
 }
 
 #[tokio::test]

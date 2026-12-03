@@ -6,7 +6,10 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, io::Read};
+use std::{
+    collections::BTreeSet,
+    io::{Read, Write},
+};
 
 pub(super) const MAX_ROWS: i64 = 10_000;
 pub(super) const MAX_RAW_BYTES: usize = 32 * 1024 * 1024;
@@ -118,6 +121,15 @@ impl PromotionAudit {
         }
         Ok(report)
     }
+    /// Serialize only an independently selected, verified audit. Bound the
+    /// output including JSON escaping, not just the raw journal text.
+    pub fn encode(&self, selected: &AuditSelection) -> Result<Vec<u8>, PromotionError> {
+        self.verify(selected)?;
+        let mut writer = BoundedWriter(Vec::new());
+        serde_json::to_writer(&mut writer, self)?;
+        Ok(writer.0)
+    }
+
     pub fn decode(reader: impl Read, selected: &AuditSelection) -> Result<Self, PromotionError> {
         selected.validate()?;
         let mut bytes = Vec::new();
@@ -131,5 +143,19 @@ impl PromotionAudit {
         let audit: Self = serde_json::from_slice(&bytes)?;
         audit.verify(selected)?;
         Ok(audit)
+    }
+}
+
+struct BoundedWriter(Vec<u8>);
+impl Write for BoundedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > MAX_AUDIT_WIRE_BYTES.saturating_sub(self.0.len()) {
+            return Err(std::io::Error::other("audit wire capacity exceeded"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }

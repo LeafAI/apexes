@@ -96,3 +96,13 @@ integration test passed; the new export test passed against a disposable
 socket-only PostgreSQL qualification cluster. Strict all-target Clippy and
 formatting passed. Seven pre-existing service-dependent tests were not run
 locally. Live deployment enforcement and actual rollback remain open.
+
+Use `PromotionAudit::encode(&selection)` for a verified, bounded wire bundle;
+the encoder refuses a mismatched selection and caps serialized output at
+128 MiB, including JSON escaping. The offline CLI also passed an end-to-end
+check with an actual PostgreSQL-exported empty historical stream, refusing
+an independently mismatched digest and oversized selection without stdout.
+The nonempty promotion/rollback replay fixture and database export/extension
+case remain separately qualified. Final local results: 13 registry unit,
+one validation receipt integration and two disposable PostgreSQL tests passed;
+strict all-target Clippy passed.
