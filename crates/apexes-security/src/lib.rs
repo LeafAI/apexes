@@ -374,6 +374,10 @@ impl AuditLog {
     /// New Unix files have mode 0600 (subject to umask); existing modes
     /// are unchanged; Unix rejects unsafe identities and permissions.
     pub fn open(path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        let absolute = std::path::absolute(path)?;
+        #[cfg(unix)]
+        let path = absolute.as_path();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
@@ -402,7 +406,7 @@ impl AuditLog {
                 failed: false,
             }),
             #[cfg(unix)]
-            path: std::path::absolute(path)?,
+            path: absolute,
         })
     }
 
@@ -440,7 +444,7 @@ impl AuditLog {
         if state.failed {
             return Err(io::Error::other("audit sink requires reconciliation"));
         }
-        let result = (|| {
+        let result: io::Result<()> = (|| {
             #[cfg(unix)]
             validate_audit_identity(&state.file, &self.path)?;
             state.file.write_all(&bytes)?;
