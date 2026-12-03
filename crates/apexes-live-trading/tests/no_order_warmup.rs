@@ -412,6 +412,24 @@ fn durable_selected_history_reproduces_scoped_checkpoint() {
             records.len()
         );
     }
+    // An invalid independently chosen scope is refused before file access.
+    let mut duplicate_scope = instruments.clone();
+    duplicate_scope.push(instruments[0].clone());
+    assert!(matches!(
+        inspect_retained_source_pinned_warmup(
+            &selection,
+            Path::new("absent-script"),
+            &duplicate_scope,
+            &evidence,
+            &dir.join("absent-export"),
+            &digest
+        ),
+        Err(WarmupInspectionError::Evidence(
+            apexes_live_trading::ObservationEvidenceError::History(
+                apexes_backtest::observation_receipt::ObservationError::Scope
+            )
+        ))
+    ));
     let legacy = RecoverySelection::new(
         owner.clone(),
         checkpoint.clone(),
