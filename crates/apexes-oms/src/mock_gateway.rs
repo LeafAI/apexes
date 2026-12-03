@@ -33,6 +33,8 @@ pub struct MockExecutionGateway {
     spot_inventory: Mutex<Option<(String, rust_decimal::Decimal)>>,
     free_quote: Mutex<rust_decimal::Decimal>,
     spot_commission: Mutex<(rust_decimal::Decimal, Option<String>)>,
+    spot_discounted_rate: Mutex<Option<rust_decimal::Decimal>>,
+    spot_discount_balance: Mutex<Option<crate::SpotDiscountBalance>>,
 }
 
 impl Default for MockExecutionGateway {
@@ -52,6 +54,8 @@ impl MockExecutionGateway {
             spot_inventory: Mutex::new(None),
             free_quote: Mutex::new(rust_decimal::Decimal::from(100000)),
             spot_commission: Mutex::new((rust_decimal::Decimal::new(1, 2), None)),
+            spot_discounted_rate: Mutex::new(None),
+            spot_discount_balance: Mutex::new(None),
         }
     }
 
@@ -65,6 +69,25 @@ impl MockExecutionGateway {
 
     pub fn set_spot_commission(&self, rate: rust_decimal::Decimal, discount_asset: Option<&str>) {
         *self.spot_commission.lock().unwrap() = (rate, discount_asset.map(str::to_owned));
+        *self.spot_discounted_rate.lock().unwrap() = None;
+        *self.spot_discount_balance.lock().unwrap() = None;
+    }
+
+    pub fn set_spot_discounted_rate(&self, rate: rust_decimal::Decimal) {
+        *self.spot_discounted_rate.lock().unwrap() = Some(rate);
+    }
+
+    pub fn set_spot_discount_balance(
+        &self,
+        free: rust_decimal::Decimal,
+        quote_price: rust_decimal::Decimal,
+        observed_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        *self.spot_discount_balance.lock().unwrap() = Some(crate::SpotDiscountBalance {
+            free,
+            quote_price,
+            observed_at,
+        });
     }
 
     pub fn program_next_submit_outcome(&self, outcome: GatewayOutcome) {
@@ -142,9 +165,11 @@ impl ExecutionGateway for MockExecutionGateway {
             .filter(|(asset, _)| asset == &base)
             .map_or(rust_decimal::Decimal::ZERO, |(_, free)| *free);
         let (rate, discount_asset) = self.spot_commission.lock().unwrap().clone();
+        let discounted_rate = self.spot_discounted_rate.lock().unwrap().unwrap_or(rate);
         Ok(crate::SpotPreflight {
             commission: crate::SpotCommission {
                 rate,
+                discounted_rate,
                 discount_asset,
                 observed_at: chrono::Utc::now(),
             },
@@ -158,6 +183,7 @@ impl ExecutionGateway for MockExecutionGateway {
                 .then_some(rust_decimal::Decimal::from(100)),
             quantity: intent.quantity,
             price: intent.price,
+            discount_balance: *self.spot_discount_balance.lock().unwrap(),
         })
     }
     async fn spot_sell_inventory(

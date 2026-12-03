@@ -148,6 +148,37 @@ def wait_for(path, timeout=20):
     raise RuntimeError("target WAL segment was not archived before deadline")
 
 
+def wait_for_promotion(binaries, socket, timeout=30):
+    """Wait for recovery_target_action=promote to finish before reading data."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            state = run(
+                str(binaries / "psql"), "-X", "-qAt", "-h", str(socket),
+                "-U", "qualification", "-d", "postgres",
+                input_text="SELECT pg_is_in_recovery();",
+            ).strip()
+            if state == "f":
+                return
+        except RuntimeError:
+            # The postmaster may be accepting/restarting connections while
+            # it finishes recovery; retry until the bounded deadline.
+            pass
+        time.sleep(0.1)
+    raise RuntimeError("PostgreSQL did not finish promotion before the deadline")
+
+
+def recovery_matches_target(rows, in_recovery):
+    """Check the promoted database contents and state at the named target.
+
+    pg_last_wal_replay_lsn() is NULL after promotion on PostgreSQL versions
+    that clear recovery state, so the named restore-point log is the LSN
+    boundary evidence and the exact restored rows prove the cutoff.
+    """
+    expected = [[1, "base-backup"], [2, "before-target"]]
+    return rows == expected and in_recovery == "f"
+
+
 def qualify(binaries):
     if os.geteuid() == 0:
         raise RuntimeError("run as an unprivileged user, never root")
@@ -201,6 +232,7 @@ def qualify(binaries):
             run(str(binaries / "pg_ctl"), "-D", str(restore_data), "-l", str(restore_log),
                 "-w", "-t", "30", "start")
             recovery_startup_ms = round((time.monotonic() - started) * 1000, 3)
+            wait_for_promotion(binaries, restore_socket)
             rows = json.loads(run(str(binaries / "psql"), "-X", "-qAt", "-v",
                 "ON_ERROR_STOP=1", "-h", str(restore_socket), "-U", "qualification",
                 "-d", "postgres", input_text=(
@@ -213,9 +245,12 @@ def qualify(binaries):
                 str(restore_socket), "-U", "qualification", "-d", "postgres",
                 input_text="SELECT coalesce(pg_last_wal_replay_lsn()::text,'');").strip()
             log = restore_log.read_text(errors="replace")
-            expected = [[1, "base-backup"], [2, "before-target"]]
-            if rows != expected or in_recovery != "f" or replay_lsn != target_lsn:
-                raise RuntimeError("PITR result does not match the exact named recovery point")
+            if not recovery_matches_target(rows, in_recovery):
+                raise RuntimeError(
+                    "PITR result does not match the exact named recovery point: "
+                    f"rows={rows!r}, in_recovery={in_recovery!r}, "
+                    f"replay_lsn={replay_lsn!r}, target_lsn={target_lsn!r}"
+                )
             if 'recovery stopping at restore point "apexes_pitr_target"' not in log:
                 raise RuntimeError("PostgreSQL did not report reaching the requested restore point")
             return {
@@ -235,7 +270,7 @@ def qualify(binaries):
                 "recovery_target_reached": True,
                 "restored_rows": len(rows),
                 "post_target_commit_excluded": True,
-                "replay_lsn": replay_lsn,
+                "replay_lsn_after_promotion": replay_lsn or None,
                 "synthetic_restore_startup_ms": recovery_startup_ms,
                 "deployment_rpo_qualified": False,
                 "deployment_rto_qualified": False,

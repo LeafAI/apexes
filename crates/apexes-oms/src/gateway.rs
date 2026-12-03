@@ -61,7 +61,11 @@ pub struct OrderExecutionSnapshot {
 /// role. A discount asset is a possible fee debit, not guaranteed savings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpotCommission {
+    /// Undiscounted worst-case commission rate, used for quote-asset fallback.
     pub rate: Decimal,
+    /// Worst-case rate charged in the discount asset. Binance applies its
+    /// discount multiplier to standard commission only, not tax or special fees.
+    pub discounted_rate: Decimal,
     pub observed_at: DateTime<Utc>,
     pub discount_asset: Option<String>,
 }
@@ -70,6 +74,8 @@ impl SpotCommission {
     pub(crate) fn valid(&self) -> bool {
         self.rate >= Decimal::ZERO
             && self.rate < Decimal::ONE
+            && self.discounted_rate >= Decimal::ZERO
+            && self.discounted_rate <= self.rate
             && self.discount_asset.as_ref().is_none_or(|asset| {
                 !asset.is_empty()
                     && asset.len() <= 24
@@ -77,6 +83,21 @@ impl SpotCommission {
                         .bytes()
                         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
             })
+    }
+}
+
+/// Fresh free balance and direct quote conversion for a third-asset Spot fee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpotDiscountBalance {
+    pub free: Decimal,
+    /// Quote units per one unit of the discount asset.
+    pub quote_price: Decimal,
+    pub observed_at: DateTime<Utc>,
+}
+
+impl SpotDiscountBalance {
+    pub fn valid(&self) -> bool {
+        self.free >= Decimal::ZERO && self.quote_price > Decimal::ZERO
     }
 }
 
@@ -94,6 +115,8 @@ pub struct SpotPreflight {
     pub commission: SpotCommission,
     pub quantity: Decimal,
     pub price: Option<Decimal>,
+    /// Present only when an enabled discount fee is paid in a third asset.
+    pub discount_balance: Option<SpotDiscountBalance>,
 }
 
 #[async_trait]

@@ -335,7 +335,7 @@ async fn fill_above_cap_latches_breach_even_when_total_spend_is_under_budget() {
 
 #[tokio::test]
 #[ignore]
-async fn parent_budget_is_exclusive_and_children_consume_it_durably() {
+async fn parent_budget_reuses_unspent_child_reservation_after_partial_cancel() {
     let fixture = Fixture::new().await;
     let mut manager = fixture.manager().await;
     let parent = Uuid::new_v4();
@@ -363,14 +363,65 @@ async fn parent_budget_is_exclusive_and_children_consume_it_durably() {
     );
     let mut child = intent();
     child.quantity = dec!(1);
+    let mut rejected_child = child.clone();
+    rejected_child.quantity = dec!(0.5);
+    fixture
+        .gateway
+        .program_next_submit_outcome(apexes_oms::GatewayOutcome::Rejected {
+            reason: "definite local refusal".into(),
+        });
+    assert!(
+        manager
+            .submit_allocated_child(parent, rejected_child)
+            .await
+            .is_err()
+    );
+    manager
+        .verify_ems_parent(parent, "BTCUSDT", Side::Buy, dec!(3), Decimal::ZERO)
+        .await
+        .unwrap();
     let id = manager
         .submit_allocated_child(parent, child.clone())
         .await
         .unwrap();
+    let mut partial = fill("parent-partial", dec!(0.4), 0);
+    partial.fee = dec!(0.004);
+    partial.fee_currency = Some("USDT".into());
+    fixture
+        .gateway
+        .set_exchange_state(id, OrderStatus::PartiallyFilled);
+    fixture.gateway.set_fills_for_order(id, vec![partial]);
     manager.cancel_order(id).await.unwrap();
-    // No recycling of allocated budgets on cancellation.
+    // Simulate a crash after the terminal order write but before settlement.
+    // Startup migration must settle the still-marked terminal reservation once.
+    let recovery_pool = PgPool::connect(&fixture.url).await.unwrap();
+    sqlx::query(
+        "UPDATE spot_parent_allocations SET allocated_amount=reserved_amount
+         FROM orders WHERE spot_parent_allocations.id=orders.parent_allocation_id AND orders.id=$1",
+    )
+    .bind(id.0)
+    .execute(&recovery_pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE orders SET parent_budget_settled=FALSE,parent_consumed_quantity=NULL,
+         parent_consumed_amount=NULL,parent_consumed_discount_amount=NULL WHERE id=$1",
+    )
+    .bind(id.0)
+    .execute(&recovery_pool)
+    .await
+    .unwrap();
+    recovery_pool.close().await;
     drop(manager);
     let mut manager = fixture.manager().await;
+    let settled: Decimal =
+        sqlx::query_scalar("SELECT allocated_amount FROM spot_parent_allocations WHERE id=$1")
+            .bind(parent)
+            .fetch_one(&PgPool::connect(&fixture.url).await.unwrap())
+            .await
+            .unwrap();
+    assert_eq!(settled, dec!(40.004));
+    // Terminal settlement keeps actual spend but releases unused reservation.
     manager
         .verify_ems_parent(parent, "BTCUSDT", Side::Buy, dec!(3), dec!(1))
         .await
@@ -387,8 +438,10 @@ async fn parent_budget_is_exclusive_and_children_consume_it_durably() {
             .await
             .is_err()
     );
-    fixture.gateway.set_spot_commission(dec!(0.02), None);
+    fixture.gateway.set_spot_commission(dec!(0.06), None);
     child.quantity = dec!(2);
+    child.order_type = apexes_core::OrderType::Limit;
+    child.price = Some(dec!(125));
     assert!(
         manager
             .submit_allocated_child(parent, child.clone())
@@ -397,12 +450,12 @@ async fn parent_budget_is_exclusive_and_children_consume_it_durably() {
             .to_string()
             .contains("parent allocation")
     );
-    fixture.gateway.set_spot_commission(dec!(0.01), None);
+    fixture.gateway.set_spot_commission(dec!(0.05), None);
     let second = manager.submit_allocated_child(parent, child).await.unwrap();
     let pool = PgPool::connect(&fixture.url).await.unwrap();
     let allocation:(Decimal,Decimal,Decimal) = sqlx::query_as("SELECT budget,allocated_amount,allocated_quantity FROM spot_parent_allocations WHERE id=$1")
         .bind(parent).fetch_one(&pool).await.unwrap();
-    assert_eq!(allocation, (dec!(303), dec!(303), dec!(3)));
+    assert_eq!(allocation, (dec!(303), dec!(302.504), dec!(3)));
     let link: Uuid = sqlx::query_scalar("SELECT parent_allocation_id FROM orders WHERE id=$1")
         .bind(second.0)
         .fetch_one(&pool)
@@ -413,6 +466,76 @@ async fn parent_budget_is_exclusive_and_children_consume_it_durably() {
     assert!(manager.submit_child_order(other.clone()).await.is_err());
     manager.cancel_order(second).await.unwrap();
     assert!(manager.submit_child_order(other).await.is_ok());
+    drop(manager);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn third_asset_parent_budget_tracks_child_fee_reservations_durably() {
+    let fixture = Fixture::new().await;
+    let mut manager = fixture.manager().await;
+    let parent = Uuid::new_v4();
+    fixture
+        .gateway
+        .set_spot_commission(dec!(0.002), Some("BNB"));
+    fixture.gateway.set_spot_discounted_rate(dec!(0.0015));
+    fixture
+        .gateway
+        .set_spot_discount_balance(dec!(1), dec!(300), Utc::now());
+    manager.reserve_ems_parent(parent, intent()).await.unwrap();
+
+    let child = intent();
+    fixture
+        .gateway
+        .set_spot_commission(dec!(0.003), Some("BNB"));
+    fixture.gateway.set_spot_discounted_rate(dec!(0.002));
+    fixture
+        .gateway
+        .set_spot_discount_balance(dec!(1), dec!(300), Utc::now());
+    assert!(
+        manager
+            .submit_allocated_child(parent, child.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("parent allocation")
+    );
+
+    fixture
+        .gateway
+        .set_spot_commission(dec!(0.002), Some("BNB"));
+    fixture.gateway.set_spot_discounted_rate(dec!(0.0015));
+    fixture
+        .gateway
+        .set_spot_discount_balance(dec!(1), dec!(300), Utc::now());
+    let id = manager
+        .submit_allocated_child(parent, child.clone())
+        .await
+        .unwrap();
+    let pool = PgPool::connect(&fixture.url).await.unwrap();
+    let allocation: (Decimal, Decimal, Decimal, chrono::DateTime<Utc>) = sqlx::query_as(
+        "SELECT discount_budget,allocated_discount_amount,discount_price,discount_at FROM spot_parent_allocations WHERE id=$1",
+    ).bind(parent).fetch_one(&pool).await.unwrap();
+    assert_eq!(allocation.0, dec!(0.0015));
+    assert_eq!(allocation.1, dec!(0.0015));
+    assert_eq!(allocation.2, dec!(300));
+    assert!(allocation.3 <= Utc::now());
+    manager
+        .verify_ems_parent(parent, "BTCUSDT", Side::Buy, dec!(3), dec!(3))
+        .await
+        .unwrap();
+    manager.cancel_order(id).await.unwrap();
+    let released: Decimal = sqlx::query_scalar(
+        "SELECT allocated_discount_amount FROM spot_parent_allocations WHERE id=$1",
+    )
+    .bind(parent)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(released, Decimal::ZERO);
+    manager.release_ems_parent(parent).await.unwrap();
     drop(manager);
     pool.close().await;
     fixture.cleanup().await;
@@ -480,15 +603,168 @@ async fn commission_rate_drives_buy_reservation_and_is_persisted() {
     fixture
         .gateway
         .set_spot_commission(dec!(0.002), Some("BNB"));
+    fixture
+        .gateway
+        .set_spot_discount_balance(dec!(1), dec!(300), Utc::now());
     let id = submit(&mut manager).await;
     let pool = PgPool::connect(&fixture.url).await.unwrap();
-    let evidence: (Decimal,Decimal,chrono::DateTime<Utc>,String) = sqlx::query_as(
-        "SELECT reserved_amount,reserved_commission_rate,reserved_commission_at,reserved_discount_asset FROM orders WHERE id=$1")
+    let evidence: (Decimal,Decimal,chrono::DateTime<Utc>,String,Decimal,Decimal,chrono::DateTime<Utc>) = sqlx::query_as(
+        "SELECT reserved_amount,reserved_commission_rate,reserved_commission_at,reserved_discount_asset,reserved_discount_amount,reserved_discount_price,reserved_discount_at FROM orders WHERE id=$1")
         .bind(id.0).fetch_one(&pool).await.unwrap();
     assert_eq!(evidence.0, dec!(300.6));
     assert_eq!(evidence.1, dec!(0.002));
     assert!(evidence.2 <= Utc::now());
     assert_eq!(evidence.3, "BNB");
+    assert_eq!(evidence.4, dec!(0.002));
+    assert_eq!(evidence.5, dec!(300));
+    assert!(evidence.6 <= Utc::now());
+    drop(manager);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn third_asset_fee_reservation_is_fresh_conservative_and_persisted() {
+    let fixture = Fixture::new().await;
+    let mut manager = fixture.manager().await;
+    fixture
+        .gateway
+        .set_spot_commission(dec!(0.002), Some("BNB"));
+    fixture
+        .gateway
+        .set_spot_discount_balance(dec!(0.001), dec!(300), Utc::now());
+    assert!(
+        manager
+            .submit_child_order(intent())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("insufficient free third-asset")
+    );
+    fixture.gateway.set_spot_discount_balance(
+        dec!(1),
+        dec!(300),
+        Utc::now() - chrono::Duration::seconds(6),
+    );
+    assert!(
+        manager
+            .submit_child_order(intent())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("stale third-asset")
+    );
+    fixture.gateway.set_spot_discounted_rate(dec!(0.0015));
+    fixture
+        .gateway
+        .set_spot_discount_balance(dec!(1), dec!(300), Utc::now());
+    let id = submit(&mut manager).await;
+    let pool = PgPool::connect(&fixture.url).await.unwrap();
+    let evidence: (Decimal, Decimal, Decimal) = sqlx::query_as(
+        "SELECT reserved_amount,reserved_discount_amount,reserved_discount_price FROM orders WHERE id=$1",
+    ).bind(id.0).fetch_one(&pool).await.unwrap();
+    assert_eq!(evidence, (dec!(300.6), dec!(0.0015), dec!(300)));
+    drop(manager);
+    let mut restarted = fixture.manager().await;
+    let mut exact = fill("bnb-exact", dec!(3), 0);
+    exact.fee = dec!(0.0015);
+    exact.fee_currency = Some("BNB".into());
+    fixture.gateway.set_exchange_state(id, OrderStatus::Filled);
+    fixture.gateway.set_fills_for_order(id, vec![exact]);
+    restarted.reconcile().await.unwrap();
+    let breached: bool = sqlx::query_scalar("SELECT reservation_breached FROM orders WHERE id=$1")
+        .bind(id.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!breached);
+    drop(restarted);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn third_asset_sell_fee_refuses_without_maximum_execution_price_bound() {
+    let fixture = Fixture::new().await;
+    let mut manager = fixture.manager().await;
+    fixture
+        .gateway
+        .set_spot_commission(dec!(0.002), Some("BNB"));
+    fixture
+        .gateway
+        .set_spot_discount_balance(dec!(1), dec!(300), Utc::now());
+    fixture.gateway.set_spot_sell_inventory("BTC", dec!(10));
+    let mut sell = intent();
+    sell.side = Side::Sell;
+    assert!(
+        manager
+            .submit_child_order(sell)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("maximum execution-price bound")
+    );
+    drop(manager);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn third_asset_fee_overrun_latches_durable_reservation_breach() {
+    let fixture = Fixture::new().await;
+    let mut manager = fixture.manager().await;
+    fixture
+        .gateway
+        .set_spot_commission(dec!(0.002), Some("BNB"));
+    fixture
+        .gateway
+        .set_spot_discount_balance(dec!(1), dec!(300), Utc::now());
+    let id = submit(&mut manager).await;
+    let mut execution = fill("bnb-overrun", dec!(3), 0);
+    execution.fee = dec!(0.0021);
+    execution.fee_currency = Some("BNB".into());
+    fixture.gateway.set_exchange_state(id, OrderStatus::Filled);
+    fixture.gateway.set_fills_for_order(id, vec![execution]);
+    manager.reconcile().await.unwrap();
+    let pool = PgPool::connect(&fixture.url).await.unwrap();
+    let breached: bool = sqlx::query_scalar("SELECT reservation_breached FROM orders WHERE id=$1")
+        .bind(id.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(breached);
+    drop(manager);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn third_asset_fee_currency_mismatch_latches_durable_reservation_breach() {
+    let fixture = Fixture::new().await;
+    let mut manager = fixture.manager().await;
+    fixture
+        .gateway
+        .set_spot_commission(dec!(0.002), Some("BNB"));
+    fixture
+        .gateway
+        .set_spot_discount_balance(dec!(1), dec!(300), Utc::now());
+    let id = submit(&mut manager).await;
+    let mut execution = fill("bnb-wrong-currency", dec!(3), 0);
+    execution.fee = dec!(0.001);
+    execution.fee_currency = Some("USDT".into());
+    fixture.gateway.set_exchange_state(id, OrderStatus::Filled);
+    fixture.gateway.set_fills_for_order(id, vec![execution]);
+    manager.reconcile().await.unwrap();
+    let pool = PgPool::connect(&fixture.url).await.unwrap();
+    let breached: bool = sqlx::query_scalar("SELECT reservation_breached FROM orders WHERE id=$1")
+        .bind(id.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(breached);
     drop(manager);
     pool.close().await;
     fixture.cleanup().await;
@@ -510,14 +786,16 @@ async fn possible_discount_asset_is_exclusive_across_restart_and_released_at_ter
     fixture.gateway.set_fills_for_order(eth_id, vec![execution]);
     manager.reconcile().await.unwrap();
     acknowledge(&mut manager, 1).await;
-    fixture.gateway.set_spot_sell_inventory("ETH", dec!(2.99));
     fixture
         .gateway
         .set_spot_commission(dec!(0.002), Some("BNB"));
+    fixture
+        .gateway
+        .set_spot_discount_balance(dec!(1), dec!(300), Utc::now());
     let id = submit(&mut manager).await;
     drop(manager);
     let mut restarted = fixture.manager().await;
-    eth.side = Side::Sell;
+    eth.side = Side::Buy;
     eth.quantity = dec!(1);
     assert!(
         restarted
@@ -528,6 +806,9 @@ async fn possible_discount_asset_is_exclusive_across_restart_and_released_at_ter
             .contains("reserved or awaiting receipt")
     );
     restarted.cancel_order(id).await.unwrap();
+    fixture
+        .gateway
+        .set_spot_discount_balance(dec!(1), dec!(300), Utc::now());
     assert!(restarted.submit_child_order(eth).await.is_ok());
     drop(restarted);
     fixture.cleanup().await;

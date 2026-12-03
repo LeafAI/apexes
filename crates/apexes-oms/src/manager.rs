@@ -14,7 +14,7 @@ use apexes_core::{AssetClass, Fill, FillId, Order, OrderId, OrderStatus, Side};
 use apexes_risk::CompositeRiskChecker;
 use apexes_strategy::{OrderIntent, Position};
 use chrono::Utc;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use uuid::Uuid;
 
 use crate::error::OmsError;
@@ -103,6 +103,9 @@ pub(crate) struct SpotReservation {
     pub(crate) reference_price: Decimal,
     pub(crate) market_buy_cap: Option<Decimal>,
     pub(crate) commission: Option<crate::SpotCommission>,
+    pub(crate) discount_fee_amount: Option<Decimal>,
+    pub(crate) discount_fee_price: Option<Decimal>,
+    pub(crate) discount_fee_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 pub struct OrderManager {
@@ -1310,6 +1313,46 @@ impl OrderManager {
                 "discount fee asset belongs to another managed inventory; disable discount or reconcile scope",
             ));
         }
+        let discount_fee = match commission.discount_asset.as_deref() {
+            Some(asset) if asset != evidence.base && asset != evidence.quote => {
+                if intent.side != Side::Buy {
+                    return Err(reject(
+                        "third-asset fee on Spot sells requires an explicit maximum execution-price bound",
+                    ));
+                }
+                let balance = evidence.discount_balance.ok_or_else(|| {
+                    reject("third-asset discount fee requires fresh balance and quote conversion")
+                })?;
+                let age = Utc::now() - balance.observed_at;
+                if !balance.valid()
+                    || age < chrono::TimeDelta::zero()
+                    || age > chrono::TimeDelta::seconds(5)
+                {
+                    return Err(reject("missing, invalid or stale third-asset fee evidence"));
+                }
+                let fee_quote = evidence
+                    .quantity
+                    .checked_mul(evidence.reference_price)
+                    .and_then(|notional| notional.checked_mul(commission.discounted_rate))
+                    .ok_or_else(|| reject("third-asset fee notional overflow"))?;
+                let amount = fee_quote
+                    .checked_div(balance.quote_price)
+                    .ok_or_else(|| reject("third-asset fee conversion overflow"))?
+                    .round_dp_with_strategy(8, RoundingStrategy::AwayFromZero);
+                if amount > balance.free {
+                    return Err(reject(
+                        "insufficient free third-asset balance for fee reservation",
+                    ));
+                }
+                Some((amount, balance.quote_price, balance.observed_at))
+            }
+            _ => {
+                if evidence.discount_balance.is_some() {
+                    return Err(reject("unexpected third-asset fee evidence"));
+                }
+                None
+            }
+        };
         intent.quantity = evidence.quantity;
         intent.price = evidence.price;
         let owned = self
@@ -1355,6 +1398,9 @@ impl OrderManager {
                 (evidence.base, evidence.quote, required, evidence.free_base)
             }
             Side::Buy => {
+                // Keep the full quote-fee fallback reserved as well as the
+                // third token: Binance may charge the quote asset if its
+                // discount balance is unavailable at execution time.
                 let cost = intent
                     .quantity
                     .checked_mul(evidence.reference_price)
@@ -1395,6 +1441,9 @@ impl OrderManager {
             reference_price: evidence.reference_price,
             market_buy_cap: evidence.market_buy_cap,
             commission: Some(commission),
+            discount_fee_amount: discount_fee.map(|(amount, _, _)| amount),
+            discount_fee_price: discount_fee.map(|(_, price, _)| price),
+            discount_fee_at: discount_fee.map(|(_, _, observed_at)| observed_at),
         }))
     }
 
@@ -1469,7 +1518,9 @@ impl OrderManager {
             order.status = OrderStatus::Rejected;
             order.updated_at = Utc::now();
             self.store.upsert_order(&order).await?;
+            self.store.settle_parent_capital(order_id.0).await?;
             self.open_orders.remove(&order_id);
+            self.spot_reservations.remove(&order_id);
             return Err(OmsError::TradingHalted {
                 reason: ks
                     .reason()
@@ -1512,7 +1563,9 @@ impl OrderManager {
                 order.status = OrderStatus::Rejected;
                 order.updated_at = Utc::now();
                 self.store.upsert_order(&order).await?;
+                self.store.settle_parent_capital(order_id.0).await?;
                 self.open_orders.remove(&order_id);
+                self.spot_reservations.remove(&order_id);
                 Err(OmsError::OrderRejected { reason })
             }
             GatewayOutcome::Uncertain { .. } => {
@@ -1723,6 +1776,7 @@ impl OrderManager {
             OrderStatus::Filled | OrderStatus::Cancelled | OrderStatus::Rejected
         ) {
             self.open_orders.remove(&client_order_id);
+            self.spot_reservations.remove(&client_order_id);
             if managed && !was_terminal {
                 self.terminal_wakeup.notify_one();
             }

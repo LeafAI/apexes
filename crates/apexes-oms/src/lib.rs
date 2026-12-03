@@ -28,7 +28,7 @@ pub use error::OmsError;
 pub use exchange_update::ExchangeUpdate;
 pub use gateway::{
     ExchangeFill, ExecutionGateway, GatewayOutcome, OrderExecutionSnapshot, SpotCommission,
-    SpotPreflight,
+    SpotDiscountBalance, SpotPreflight,
 };
 pub use kill_switch::{KillSwitch, SessionPhase};
 pub use manager::{CancelAllReport, FillDeliveryProgress, OrderManager, TerminalDeliveryProgress};

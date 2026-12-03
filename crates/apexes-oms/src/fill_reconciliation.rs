@@ -175,11 +175,25 @@ impl OrderStore {
                    THEN f.fee ELSE 0 END),0) FROM fills f WHERE f.order_id=o.id))
              OR (o.reserved_market_buy_cap IS NOT NULL AND EXISTS
                 (SELECT 1 FROM fills f WHERE f.order_id=o.id AND f.price>o.reserved_market_buy_cap))
+             OR (o.reserved_discount_asset IS NOT NULL
+                AND o.reserved_discount_asset <> o.reserved_spend_asset
+                AND o.reserved_discount_asset <> o.reserved_receipt_asset
+                AND (o.reserved_discount_amount IS NULL
+                  OR o.reserved_discount_amount < (SELECT COALESCE(SUM(f.fee),0) FROM fills f
+                       WHERE f.order_id=o.id AND f.fee_currency=o.reserved_discount_asset)
+                  OR EXISTS (SELECT 1 FROM fills f WHERE f.order_id=o.id AND f.fee>0
+                       AND f.fee_currency IS DISTINCT FROM o.reserved_discount_asset)))
              WHERE o.id=$1 RETURNING reservation_breached",
         )
         .bind(candidate.id.0)
         .fetch_one(&mut *tx)
         .await?;
+        if matches!(
+            candidate.status,
+            OrderStatus::Filled | OrderStatus::Cancelled | OrderStatus::Rejected
+        ) {
+            OrderStore::settle_parent_capital_on(&mut tx, candidate.id.0).await?;
+        }
         tx.commit().await?;
         candidate.filled_quantity = total;
         if expected.is_some() {

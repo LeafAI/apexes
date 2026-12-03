@@ -63,6 +63,12 @@ async fn mount_commission(server: &MockServer) {
         })
         .mount(server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/ticker/price"))
+        .and(wiremock::matchers::query_param("symbol", "BNBUSDT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"price":"300"})))
+        .mount(server)
+        .await;
 }
 
 #[tokio::test]
@@ -162,7 +168,7 @@ async fn spot_preflight_conforms_to_fresh_rules_and_uses_only_free_balance() {
             }))).mount(&server).await;
         Mock::given(method("GET")).and(path("/api/v3/account"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "balances":[{"asset":"USDT","free":"50","locked":"900"},{"asset":"BTC","free":"2","locked":"3"}]
+                "balances":[{"asset":"USDT","free":"50","locked":"900"},{"asset":"BTC","free":"2","locked":"3"},{"asset":"BNB","free":"1","locked":"0"}]
             }))).mount(&server).await;
         if status != "TRADING" {
             assert!(gateway.spot_preflight(&intent).await.is_err());
@@ -174,11 +180,17 @@ async fn spot_preflight_conforms_to_fresh_rules_and_uses_only_free_balance() {
         assert_eq!(evidence.free_quote, dec!(50));
         assert_eq!(evidence.free_base, dec!(2));
         assert_eq!(evidence.commission.rate, dec!(0.00451));
+        assert_eq!(evidence.commission.discounted_rate, dec!(0.003685));
         assert_eq!(evidence.commission.discount_asset.as_deref(), Some("BNB"));
+        let discount = evidence.discount_balance.unwrap();
+        assert_eq!(discount.free, dec!(1));
+        assert_eq!(discount.quote_price, dec!(300));
+        assert!(discount.observed_at <= chrono::Utc::now());
         intent.side = Side::Sell;
         let sell = gateway.spot_preflight(&intent).await.unwrap();
         assert_eq!(sell.price, Some(dec!(101.3)));
         assert_eq!(sell.commission.rate, dec!(0.00472));
+        assert_eq!(sell.commission.discounted_rate, dec!(0.00382));
         intent.side = Side::Buy;
         intent.quantity = dec!(3);
         assert!(gateway.spot_preflight(&intent).await.is_err()); // max notional
@@ -213,7 +225,7 @@ async fn market_preflight_requires_both_lot_filters_and_matching_average_window(
     Mock::given(method("GET"))
         .and(path("/api/v3/account"))
         .respond_with(ResponseTemplate::new(200).set_body_json(
-            serde_json::json!({"balances":[{"asset":"USDT","free":"1000","locked":"0"}]}),
+            serde_json::json!({"balances":[{"asset":"USDT","free":"1000","locked":"0"},{"asset":"BNB","free":"1","locked":"0"}]}),
         ))
         .mount(&server)
         .await;
