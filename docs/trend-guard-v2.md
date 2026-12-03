@@ -79,3 +79,34 @@ nonempty execution reports, CLI round trip and refusal of reordered observations
 wrong source hash and missing required limits. Strict Clippy passed for all
 strategy and backtest targets. Synthetic inputs do not qualify authentic source
 coverage, actual exchange fill quality or strategy performance on unseen data.
+
+## Opt-in instrument-scoped candidate (F04.01)
+
+`research/strategies/trend_guard_v2_scoped.drift` is a separate offline
+research candidate, not a replacement for the original V2 comparison
+source or deployed V1. It keeps the one-minute Binance USDT Spot
+decision rules and uses named scoped EMA(3), EMA(8) and stddev(8).
+Entry attempts and accepted bars since exit are stored in transactional
+instrument state. The existing elapsed-time gates remain instrument-local.
+
+The 15-entry ceiling is now per instrument, not an account-wide cap.
+Shared account balances, risk limits, working orders and position
+reconciliation remain the engine's responsibility. Use only distinct
+symbols in one venue/asset-class session; the position context is still
+symbol-keyed. Scoped indicators admit positive prices up to 1e12.
+No existing launch configuration selects this candidate.
+
+Run the offline interpreter regression:
+
+```sh
+cargo test --locked -p apexes-strategy --test scoped_trend_guard -- --test-threads=1
+```
+
+It compares intents against independent original V2 sessions, including
+asymmetric warm-up, fees, working orders, cold risk exits, duplicate
+bars, entry budgets and checkpoint continuation. Synthetic positions
+model fills for the callback tests; no exchange order is sent.
+The checkpoint tests qualify strategy state only, not account recovery
+or production deployment. The separate mean-reversion migration remains
+open because its original 600-period windows exceed the current scoped
+512-period limit.
