@@ -159,3 +159,19 @@ or replace the lock inode to bypass contention. Protect the bundle and
 all ancestors from untrusted writers. Synthetic tests exercise unsafe
 lock identities, contention and a child that closes its inherited lock.
 Actual physical-host qualification remains outstanding.
+
+## Hosted namespace healing diagnostics (#558)
+
+The separate local routed TLS partition drill now gives the healed stream
+and runtime consumer one shared 60-second monotonic observation budget,
+with a maximum five seconds per read and a 210-second overall drill deadline.
+Previously each convergence wait used the generic 25-second poll budget.
+The hosted #556 failure showed a new stream leader near the old deadline;
+the precise cause of delayed convergence is unconfirmed. No publish, ACK,
+replay or membership predicate has been relaxed, and no failed drill is
+silently retried. A timeout emits sanitized last-observed replica membership,
+current/offline flags and poll/error counts. Success records the initial
+healing convergence duration and budget in milliseconds, before independent
+replay and final checks. The physical multi-host observer is unchanged.
+These are synthetic test deadlines, not production recovery targets or a
+claim that failover is faster. The namespace holders still expire at 240s.
