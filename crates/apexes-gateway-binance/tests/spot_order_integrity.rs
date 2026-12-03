@@ -121,6 +121,42 @@ async fn submit_identity_mismatch_is_uncertain_not_rejected() {
 }
 
 #[tokio::test]
+async fn duplicate_submit_identity_is_uncertain() {
+    let mut order = selected();
+    order.exchange_order_id = None;
+    let (server, gateway) = setup().await;
+    let body = format!(
+        r#"{{"symbol":"BTCUSDT","orderId":123,"orderId":124,"clientOrderId":"{}"}}"#,
+        order.id.0
+    );
+    Mock::given(method("POST"))
+        .and(path("/api/v3/order"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        gateway.submit_order(&order).await,
+        GatewayOutcome::Uncertain { .. }
+    ));
+}
+
+#[tokio::test]
+async fn server_error_is_never_a_negative_spot_status_lookup() {
+    let order = selected();
+    let (server, gateway) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/order"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_json(json!({"code":-2013,"msg":"Order does not exist."})),
+        )
+        .mount(&server)
+        .await;
+    assert!(gateway.query_order_status(&order).await.is_err());
+}
+
+#[tokio::test]
 async fn cancellation_requires_original_client_id_and_terminal_state() {
     let order = selected();
     let reply = cancel_reply(&order);
