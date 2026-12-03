@@ -5,7 +5,10 @@
 //! saved position to the monitors that are connected *now*, so a window is
 //! never restored off-screen after a monitor is unplugged.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +20,8 @@ pub struct UiPreferences {
     pub theme: ThemeChoice,
     #[serde(default)]
     monitoring: MonitoringPreferences,
+    #[serde(default)]
+    acknowledged_alerts: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +62,12 @@ impl UiPreferences {
             preferences.monitoring = MonitoringPreferences::default();
         }
         preferences
+            .acknowledged_alerts
+            .retain(|id| !id.trim().is_empty() && id.len() <= 512);
+        if preferences.acknowledged_alerts.len() > 512 {
+            preferences.acknowledged_alerts.clear();
+        }
+        preferences
     }
 
     pub fn monitoring_thresholds(&self) -> MonitoringThresholds {
@@ -72,6 +83,21 @@ impl UiPreferences {
             heartbeat_secs: thresholds.heartbeat_secs(),
             snapshot_secs: thresholds.snapshot_secs(),
         };
+    }
+
+    pub fn acknowledged_alerts(&self) -> &BTreeSet<String> {
+        &self.acknowledged_alerts
+    }
+
+    pub fn set_acknowledged_alerts(&mut self, alerts: BTreeSet<String>) {
+        let mut alerts: BTreeSet<_> = alerts
+            .into_iter()
+            .filter(|id| !id.trim().is_empty() && id.len() <= 512)
+            .collect();
+        if alerts.len() > 512 {
+            alerts.clear();
+        }
+        self.acknowledged_alerts = alerts;
     }
 
     /// Saves preferences. Written to a temporary file and renamed, so a crash
@@ -125,10 +151,16 @@ mod tests {
             };
             let thresholds = MonitoringThresholds::new(37, 19).unwrap();
             preferences.set_monitoring_thresholds(thresholds);
+            let acknowledgements = BTreeSet::from([
+                "session-a:heartbeat:stale".to_string(),
+                "session-a:limit:daily-loss".to_string(),
+            ]);
+            preferences.set_acknowledged_alerts(acknowledgements.clone());
             preferences.save(&path).unwrap();
             let loaded = UiPreferences::load(&path);
             assert_eq!(loaded.theme, theme);
             assert_eq!(loaded.monitoring_thresholds(), thresholds);
+            assert_eq!(loaded.acknowledged_alerts(), &acknowledgements);
         }
         cleanup(&path);
     }
@@ -171,6 +203,24 @@ mod tests {
             MonitoringThresholds::default()
         );
         cleanup(&path);
+    }
+
+    #[test]
+    fn acknowledgement_storage_rejects_blank_oversized_and_unbounded_ids() {
+        let mut preferences = UiPreferences::default();
+        preferences.set_acknowledged_alerts(BTreeSet::from([
+            String::new(),
+            "   ".into(),
+            "x".repeat(513),
+            "session-a:heartbeat:stale".into(),
+        ]));
+        assert_eq!(
+            preferences.acknowledged_alerts(),
+            &BTreeSet::from(["session-a:heartbeat:stale".to_string()])
+        );
+        preferences
+            .set_acknowledged_alerts((0..513).map(|i| format!("session-{i}:alert")).collect());
+        assert!(preferences.acknowledged_alerts().is_empty());
     }
 
     #[test]

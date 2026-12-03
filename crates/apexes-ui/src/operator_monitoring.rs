@@ -92,6 +92,14 @@ pub struct OperatorMonitoring {
     change: Option<PnlChange>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitoringAlert {
+    /// Stable while this condition remains active; changes when the source
+    /// event changes (for example, a different rejected order).
+    pub id: String,
+    pub message: String,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct MonitoringView {
     pub heartbeat: Heartbeat,
@@ -105,6 +113,75 @@ pub struct MonitoringView {
     pub latest_rejection: Option<String>,
     pub exhausted_limits: Vec<String>,
     pub pnl_change: Option<PnlChange>,
+}
+
+impl MonitoringView {
+    /// Build acknowledgement identities from the current projection. IDs are
+    /// session-scoped and condition-specific so a cleared alert can be raised
+    /// again later without inheriting an old acknowledgement.
+    pub fn alerts(
+        &self,
+        session_scope: &str,
+        snapshot: Option<&SessionSnapshot>,
+    ) -> Vec<MonitoringAlert> {
+        let scope = if session_scope.trim().is_empty() {
+            "unknown-session"
+        } else {
+            session_scope
+        };
+        let mut alerts = Vec::new();
+        match self.heartbeat {
+            Heartbeat::Offline => alerts.push(MonitoringAlert {
+                id: format!("{scope}:heartbeat:offline"),
+                message: "Engine disconnected; inspect the session connection".into(),
+            }),
+            Heartbeat::Stale => alerts.push(MonitoringAlert {
+                id: format!("{scope}:heartbeat:stale"),
+                message: "Heartbeat stale; inspect engine progress and connectivity".into(),
+            }),
+            Heartbeat::Waiting | Heartbeat::Fresh => {}
+        }
+        match self.snapshot_freshness {
+            SnapshotFreshness::Stale => alerts.push(MonitoringAlert {
+                id: format!("{scope}:snapshot:stale"),
+                message: "Snapshot stale; inspect the market feed and trading loop".into(),
+            }),
+            SnapshotFreshness::FutureDated => alerts.push(MonitoringAlert {
+                id: format!("{scope}:snapshot:future"),
+                message: "Snapshot is future-dated; check workstation and engine clocks".into(),
+            }),
+            SnapshotFreshness::Offline | SnapshotFreshness::Waiting | SnapshotFreshness::Fresh => {}
+        }
+        if self.valuation_unavailable && snapshot.is_some() {
+            alerts.push(MonitoringAlert {
+                id: format!("{scope}:valuation:unavailable"),
+                message: "Valuation incomplete; inspect missing asset prices".into(),
+            });
+        }
+        if let Some(order) = snapshot.and_then(|snapshot| {
+            snapshot
+                .recent_orders
+                .iter()
+                .find(|order| order.status == REJECTED)
+        }) {
+            alerts.push(MonitoringAlert {
+                id: format!("{scope}:rejection:{}", order.id),
+                message: format!(
+                    "{} recent order(s) rejected; latest {}: {}",
+                    self.rejected_orders,
+                    order.symbol,
+                    order.detail.as_deref().unwrap_or("reason unavailable")
+                ),
+            });
+        }
+        for limit in &self.exhausted_limits {
+            alerts.push(MonitoringAlert {
+                id: format!("{scope}:limit:{limit}"),
+                message: format!("Risk limit reached: {limit}; review exposure before resuming"),
+            });
+        }
+        alerts
+    }
 }
 
 impl OperatorMonitoring {
@@ -257,5 +334,125 @@ impl OperatorMonitoring {
                 None
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod alert_tests {
+    use super::*;
+
+    #[test]
+    fn alerts_are_session_scoped_and_condition_specific() {
+        let view = MonitoringView {
+            heartbeat: Heartbeat::Stale,
+            snapshot_stale: true,
+            snapshot_freshness: SnapshotFreshness::Stale,
+            heartbeat_age: None,
+            snapshot_age_ms: None,
+            valuation_unavailable: false,
+            rejected_orders: 0,
+            latest_rejection: None,
+            exhausted_limits: vec!["daily-loss".into()],
+            pnl_change: None,
+        };
+        let first = view.alerts("session-a", None);
+        let second = view.alerts("session-a", None);
+        let other = view.alerts("session-b", None);
+        assert_eq!(first, second);
+        assert_ne!(first, other);
+        assert_eq!(first.len(), 3);
+        assert!(
+            first
+                .iter()
+                .any(|alert| alert.id == "session-a:heartbeat:stale")
+        );
+        assert!(
+            first
+                .iter()
+                .any(|alert| alert.id == "session-a:snapshot:stale")
+        );
+        assert!(
+            first
+                .iter()
+                .any(|alert| alert.id == "session-a:limit:daily-loss")
+        );
+    }
+
+    #[test]
+    fn rejection_alert_identity_tracks_the_specific_order() {
+        use apexes_backtest::{SessionIdentity, SessionSnapshot, order_log::OrderRecord};
+
+        let mut snapshot = SessionSnapshot {
+            positions: Default::default(),
+            balances: Default::default(),
+            equity: Decimal::ZERO,
+            realized_pnl: Default::default(),
+            margin_status: Default::default(),
+            params: Default::default(),
+            paused: false,
+            open_orders: Vec::new(),
+            identity: Some(SessionIdentity {
+                session_id: "session-a".into(),
+                network: Some("testnet".into()),
+                mode: "live".into(),
+                strategy: "momentum".into(),
+                fee_label: None,
+            }),
+            evaluation: None,
+            equity_history: Vec::new(),
+            recent_orders: vec![OrderRecord {
+                id: "order-1".into(),
+                at: Utc::now(),
+                symbol: "BTCUSDT".into(),
+                side: "Buy".into(),
+                order_type: "Market".into(),
+                quantity: Decimal::ONE,
+                limit_price: None,
+                filled_quantity: Decimal::ZERO,
+                avg_fill_price: None,
+                status: REJECTED.into(),
+                detail: Some("insufficient balance".into()),
+            }],
+            price_history: Default::default(),
+            equity_priced: true,
+            timestamp: Utc::now(),
+        };
+        let view = MonitoringView {
+            heartbeat: Heartbeat::Fresh,
+            snapshot_stale: false,
+            snapshot_freshness: SnapshotFreshness::Fresh,
+            heartbeat_age: Some(Duration::from_secs(1)),
+            snapshot_age_ms: Some(1000),
+            valuation_unavailable: false,
+            rejected_orders: 1,
+            latest_rejection: Some("BTCUSDT: insufficient balance".into()),
+            exhausted_limits: Vec::new(),
+            pnl_change: None,
+        };
+        let first = view.alerts("session-a", Some(&snapshot));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, "session-a:rejection:order-1");
+        assert!(first[0].message.contains("insufficient balance"));
+
+        snapshot.recent_orders[0].id = "order-2".into();
+        let next = view.alerts("session-a", Some(&snapshot));
+        assert_eq!(next[0].id, "session-a:rejection:order-2");
+    }
+
+    #[test]
+    fn recovered_conditions_produce_no_active_alerts() {
+        let view = MonitoringView {
+            heartbeat: Heartbeat::Fresh,
+            snapshot_stale: false,
+            snapshot_freshness: SnapshotFreshness::Fresh,
+            heartbeat_age: Some(Duration::from_secs(1)),
+            snapshot_age_ms: Some(1000),
+            valuation_unavailable: false,
+            rejected_orders: 0,
+            latest_rejection: None,
+            exhausted_limits: Vec::new(),
+            pnl_change: None,
+        };
+        assert!(view.alerts("session-a", None).is_empty());
     }
 }
