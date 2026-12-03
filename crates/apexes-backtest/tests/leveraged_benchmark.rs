@@ -614,3 +614,21 @@ async fn independent_half_day_and_full_day_holding_charges() {
         assert_eq!(c.gross_pnl, Decimal::ZERO);
     }
 }
+
+#[tokio::test]
+async fn final_reference_freshness_includes_exact_boundary_only() {
+    let first = events(&[dec!(100)]).remove(0);
+    let p = LeveragedBenchmarkPolicy {
+        holding_cost_bps_per_day: Decimal::ZERO,
+        ..policy()
+    };
+    let boundary = evaluate(config(), vec![first.clone(), depth(1000)], p.clone(), true).await;
+    let c = available(&boundary);
+    assert_eq!(c.last_reference_at, at(0));
+    assert_eq!(c.end_at, at(1000));
+    assert_eq!(c.final_benchmark_equity, dec!(994));
+    unavailable(
+        evaluate(config(), vec![first, depth(1001)], p, true).await,
+        "stale",
+    );
+}
