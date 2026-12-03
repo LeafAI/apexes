@@ -247,6 +247,29 @@ class CanaryTests(unittest.TestCase):
                     db.execute("UPDATE events SET command=?", (original,))
         self.assertEqual(self.j.read()["generation"], 1)
 
+    def test_journal_connections_closed_on_success_and_refusal(self):
+        connect = sqlite3.connect
+        opened = []
+        def tracked(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            opened.append(db)
+            return db
+        with patch('canary_release.sqlite3.connect', side_effect=tracked):
+            self.j.read()
+            self.stage()
+            Journal.inspect_existing(self.path, A)
+            with self.assertRaises(ValueError):
+                Journal.inspect_existing(self.path, C)
+            with self.assertRaises(ValueError):
+                self.j.apply("conflict", {"kind": "stage", "generation": 0,
+                                           "actor": "a", "release": C, "basis_points": 500}, 101)
+            with self.assertRaises(ValueError):
+                Journal(self.path, C)
+        self.assertEqual(len(opened), 6)
+        for db in opened:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
+
     def test_replay_rejects_changed_retained_state(self):
         self.stage()
         with closing(sqlite3.connect(self.path)) as db, db:
