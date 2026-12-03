@@ -1,11 +1,15 @@
 import copy
 import os
 import pathlib
+import signal
+import subprocess
+import sys
+import time
 import tempfile
 import unittest
 
 from jetstream_external_bundle import NODES, generate, node_config, private_write, validate_manifest
-from jetstream_external_node import private_file, load_bundle, validate_node
+from jetstream_external_node import private_file, load_bundle, validate_node, acquire_node_lock, check_lock_path
 
 
 class ManifestTest(unittest.TestCase):
@@ -76,6 +80,71 @@ class ManifestTest(unittest.TestCase):
             private_write(root / "manifest.json", '{"version":1,"version":1}')
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 load_bundle(root)
+
+    def test_lock_excludes_second_open_and_refuses_unsafe_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            path = root / "node.lock"
+            fd = acquire_node_lock(root)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    acquire_node_lock(root)
+                path.rename(root / "old.lock")
+                private_write(path, "replacement")
+                with self.assertRaises(ValueError):
+                    check_lock_path(root, fd)
+            finally:
+                os.close(fd)
+            path.unlink()
+            path.symlink_to(root / "old.lock")
+            with self.assertRaises(OSError):
+                acquire_node_lock(root)
+            path.unlink()
+            os.link(root / "old.lock", path)
+            with self.assertRaises(ValueError):
+                acquire_node_lock(root)
+            path.unlink()
+            os.mkfifo(path, 0o600)
+            with self.assertRaises(ValueError):
+                acquire_node_lock(root)
+            path.unlink()
+            private_write(path, "")
+            path.chmod(0o644)
+            with self.assertRaises(ValueError):
+                acquire_node_lock(root)
+
+    def test_parent_holds_lock_until_child_exits_even_when_child_closes_fd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            script = root / "fake-broker"
+            script.write_text(f"#!{sys.executable}\n" +
+                "import os, signal, time\n"
+                "os.closerange(3, 1024)\n"
+                "signal.signal(signal.SIGTERM, lambda *_: exit(0))\n"
+                "open('ready', 'w').close()\n"
+                "while True: time.sleep(0.05)\n")
+            script.chmod(0o700)
+            code = ("import os, pathlib, sys; from jetstream_external_node import acquire_node_lock, supervise_broker; "
+                    "root=pathlib.Path(sys.argv[1]); fd=acquire_node_lock(root); "
+                    "sys.exit(supervise_broker(root, str(root/'fake-broker'), os.environ.copy(), fd))")
+            env = os.environ.copy()
+            env['PYTHONPATH'] = str(pathlib.Path(__file__).resolve().parent) + os.pathsep + env.get('PYTHONPATH', '')
+            process = subprocess.Popen([sys.executable, '-B', '-c', code, str(root)], env=env)
+            try:
+                deadline = time.monotonic() + 5
+                while not (root / 'ready').exists() and time.monotonic() < deadline:
+                    self.assertIsNone(process.poll())
+                    time.sleep(0.02)
+                self.assertTrue((root / 'ready').exists())
+                with self.assertRaises(BlockingIOError):
+                    acquire_node_lock(root)
+                process.send_signal(signal.SIGTERM)
+                self.assertEqual(process.wait(timeout=5), 0)
+                os.close(acquire_node_lock(root))
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=5)
 
     def test_generated_pki_and_wrong_node_certificate(self):
         with tempfile.TemporaryDirectory() as directory:

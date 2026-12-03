@@ -138,3 +138,24 @@ opens its files. These checks do not independently authenticate the bundle
 CA or replace authenticated distribution and host attestation. The existing
 synthetic unit suite exercises generated PKI, wrong node identity, mismatched
 keys and unsafe inputs; no physical multi-host qualification is asserted.
+
+## Local broker lock lifecycle (#512)
+
+The launcher accepts only a regular singly linked caller-owned mode-0600
+`node.lock`, refuses symlinks, special files and lock contention, and checks
+the named inode before starting the broker. Keep the lock file and its
+parent directory intact. The foreground Python launcher now retains its
+lock descriptor while waiting for NATS, independently of whether NATS
+keeps the inherited descriptor. SIGINT, SIGTERM and SIGHUP sent to the
+launcher are forwarded to the dedicated child; the launcher reports the
+child exit status and releases the lock on exit. Use the foreground terminal
+or signal the exact verified launcher, not a process selected by name.
+
+This is a cooperating local-process lock, not crash-proof ownership. If the
+launcher is forcibly killed, a surviving broker that closed its inherited
+lock descriptor may no longer be protected. Verify that the old broker
+has exited before any restart after ambiguous interruption; never remove
+or replace the lock inode to bypass contention. Protect the bundle and
+all ancestors from untrusted writers. Synthetic tests exercise unsafe
+lock identities, contention and a child that closes its inherited lock.
+Actual physical-host qualification remains outstanding.

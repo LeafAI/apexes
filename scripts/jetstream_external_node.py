@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import stat
+import signal
 import subprocess
 import tempfile
 
@@ -113,6 +114,70 @@ def validate_node(root, name):
     return manifest, credentials
 
 
+def acquire_node_lock(root):
+    path = root / "node.lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+            raise ValueError("invalid qualification lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check_lock_path(root, fd)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def check_lock_path(root, fd):
+    info = os.fstat(fd)
+    named = (root / "node.lock").lstat()
+    if (not stat.S_ISREG(named.st_mode) or info.st_nlink != 1
+            or named.st_nlink != 1 or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino)):
+        raise ValueError("qualification lock identity changed")
+
+
+def supervise_broker(root, binary, env, lock):
+    # Keep a parent-held lock even if NATS closes inherited descriptors.
+    # A separate child session avoids duplicate terminal signal delivery.
+    pending = []
+    child = None
+
+    def forward(signum, _frame):
+        if child is None:
+            pending.append(signum)
+        elif child.poll() is None:
+            try:
+                child.send_signal(signum)
+            except ProcessLookupError:
+                pass
+
+    handlers = {}
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            handlers[signum] = signal.signal(signum, forward)
+        check_lock_path(root, lock)
+        if pending:
+            return 128 + pending[0]
+        child = subprocess.Popen([binary, "-c", "nats.conf"], cwd=root, env=env,
+                                 pass_fds=(lock,), start_new_session=True, umask=0o077)
+        for signum in pending:
+            forward(signum, None)
+        status = child.wait()
+        return status if status >= 0 else 128 - status
+    finally:
+        try:
+            if child is not None and child.poll() is None:
+                child.terminate()
+                child.wait()
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+
+
 def launch(root, name, binary, restart, check):
     manifest, credentials = validate_node(root, name)
     version = subprocess.check_output([binary, "-v"], text=True, timeout=5).strip()
@@ -126,9 +191,8 @@ def launch(root, name, binary, restart, check):
         return
     if os.getuid() == 0:
         raise ValueError("run dedicated broker as an unprivileged user")
-    lock = os.open(root / "node.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    lock = acquire_node_lock(root)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         marker = root / "started.json"
         store = root / "store"
         identity = {"run": manifest["run"], "node": name}
@@ -141,11 +205,8 @@ def launch(root, name, binary, restart, check):
                 raise ValueError("first launch refuses existing store or marker")
             store.mkdir(mode=0o700)
             private_write(marker, json.dumps(identity))
-        # Hold the exclusive lock over exec and the lifetime of the broker.
-        os.set_inheritable(lock, True)
-        os.chdir(root)
-        os.umask(0o077)
-        os.execve(binary, [binary, "-c", "nats.conf"], env)
+        check_lock_path(root, lock)
+        return supervise_broker(root, binary, env, lock)
     finally:
         os.close(lock)
 
@@ -159,9 +220,9 @@ def main():
     mode.add_argument("--restart", action="store_true")
     mode.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    launch(args.directory.absolute(), args.node, str(args.nats_server.resolve(strict=True)),
+    return launch(args.directory.absolute(), args.node, str(args.nats_server.resolve(strict=True)),
            args.restart, args.check)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
