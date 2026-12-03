@@ -1006,3 +1006,170 @@ fn selected_trend_guard_comparison_runs_both_strategies_with_identical_assumptio
     assert!(refused.stdout.is_empty());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn pinned_alternative_comparison_retains_all_four_candidates_and_refuses_substitution() {
+    use apexes_backtest::{
+        DepthSequence, EventLatencyPolicy, SimulatedDepthPolicy, SimulatedExecution,
+        alternative_comparison::{AlternativeComparisonPlan, compiled_sources},
+        historical_dataset::{
+            DatasetDefinition, DatasetStream, StreamKind, seal_observation_dataset,
+        },
+    };
+    let mut events = alternative_fixture(true);
+    events.sort_by_key(|event| match event {
+        MarketEvent::Trade(t) => t.timestamp,
+        MarketEvent::Depth(d) => d.timestamp,
+        MarketEvent::Bar(b) => b.close_time,
+        MarketEvent::Tick(t) => t.timestamp,
+        MarketEvent::MarkPrice(m) => m.timestamp,
+    });
+    let day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let mut streams: Vec<_> = [StreamKind::Trade, StreamKind::Depth, StreamKind::Bar]
+        .into_iter()
+        .map(|kind| DatasetStream {
+            symbol: SYMBOL.into(),
+            venue: Venue::Binance,
+            kind,
+        })
+        .collect();
+    streams.push(DatasetStream {
+        symbol: "BTCUSDT".into(),
+        venue: Venue::Binance,
+        kind: StreamKind::Bar,
+    });
+    let manifest = seal_observation_dataset(
+        DatasetDefinition {
+            dataset_id: "alternative-comparison".into(),
+            version: "1".into(),
+            source_id: "synthetic".into(),
+            start_day: day,
+            end_day_exclusive: day.succ_opt().unwrap(),
+            streams,
+        },
+        &events,
+    )
+    .unwrap();
+    let plan = AlternativeComparisonPlan {
+        schema_version: 1,
+        sources: compiled_sources(),
+        manifest,
+        coverage: None,
+        target: comparison_instrument(SYMBOL, "ETH"),
+        benchmark: comparison_instrument("BTCUSDT", "BTC"),
+        initial_quote: dec!(1000),
+        maker_bps: dec!(0),
+        taker_bps: dec!(10),
+        latency: EventLatencyPolicy { delay_ms: 500 },
+        depth: SimulatedDepthPolicy {
+            sequence: DepthSequence::SnapshotOnly,
+            max_age_ms: 30000,
+        },
+        execution: SimulatedExecution::UnrestrictedMarket,
+        risk_limits: apexes_risk::RiskLimits {
+            max_order_quantity: Some(dec!(1)),
+            max_order_notional: Some(dec!(75)),
+            max_position_per_symbol: Some(dec!(1)),
+            ..Default::default()
+        },
+        namespace: uuid::Uuid::from_u128(42),
+    };
+    let first = plan.compare(&events).unwrap();
+    let repeat = plan.compare(&events).unwrap();
+    assert_eq!(first.plan_sha256, repeat.plan_sha256);
+    assert_eq!(first.candidates.len(), 4);
+    for name in REFERENCE_CANDIDATES {
+        let candidate = &first.candidates[name];
+        assert_eq!(candidate.source_sha256, plan.sources[name]);
+        assert_eq!(
+            candidate.canonical_report_sha256,
+            repeat.candidates[name].canonical_report_sha256
+        );
+        assert!(!candidate.report.trades.is_empty(), "{name}");
+        assert!(
+            candidate
+                .report
+                .trades
+                .iter()
+                .all(|fill| fill.symbol == SYMBOL && fill.fee > Decimal::ZERO)
+        );
+        assert!(
+            candidate
+                .report
+                .trades
+                .iter()
+                .any(|fill| fill.side == Side::Sell)
+        );
+        assert_eq!(
+            candidate
+                .report
+                .historical_dataset
+                .as_ref()
+                .unwrap()
+                .manifest,
+            plan.manifest
+        );
+    }
+    let mut wrong = plan.clone();
+    wrong.sources.remove("reference_breakout");
+    assert!(
+        wrong
+            .compare(&events)
+            .unwrap_err()
+            .contains("source mismatch")
+    );
+    wrong = plan.clone();
+    wrong.benchmark = wrong.target.clone();
+    assert!(
+        wrong
+            .compare(&events)
+            .unwrap_err()
+            .contains("benchmark instruments")
+    );
+    wrong = plan.clone();
+    wrong.risk_limits.max_order_notional = None;
+    assert!(wrong.compare(&events).unwrap_err().contains("limits"));
+    let mut altered = events.clone();
+    altered.swap(0, 1);
+    assert!(plan.compare(&altered).is_err());
+    let mut missing = events.clone();
+    missing.retain(|event| event.symbol() != "BTCUSDT");
+    assert!(
+        plan.compare(&missing)
+            .unwrap_err()
+            .contains("benchmark bars")
+    );
+    let root = std::env::temp_dir().join(format!(
+        "apexes-alternative-compare-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let pp = root.join("plan.json");
+    let ep = root.join("events.json");
+    std::fs::write(&pp, serde_json::to_vec(&plan).unwrap()).unwrap();
+    std::fs::write(&ep, serde_json::to_vec(&events).unwrap()).unwrap();
+    let cli = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_alternative-compare"))
+            .arg("compare")
+            .arg(&pp)
+            .arg(&ep)
+            .output()
+            .unwrap()
+    };
+    let output = cli();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value["candidates"]["reference_relative_strength"]["canonical_report_sha256"],
+        first.candidates["reference_relative_strength"].canonical_report_sha256
+    );
+    std::fs::write(&ep, serde_json::to_vec(&altered).unwrap()).unwrap();
+    let refused = cli();
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -140,87 +140,20 @@ impl TrendGuardComparisonPlan {
         source: &str,
         digest: &str,
     ) -> Result<TrendGuardCandidateReport, String> {
-        let registry = Registry::new();
-        registry
-            .register::<_, ()>((), self.manifest.clone())
-            .map_err(|e| e.to_string())?;
-        if let Some(coverage) = &self.coverage {
-            registry
-                .register::<_, ()>((), coverage.clone())
-                .map_err(|e| e.to_string())?;
+        ComparisonExecution {
+            manifest: &self.manifest,
+            coverage: self.coverage.as_ref(),
+            instruments: std::slice::from_ref(&self.instrument),
+            initial_quote: self.initial_quote,
+            maker_bps: self.maker_bps,
+            taker_bps: self.taker_bps,
+            latency: self.latency,
+            depth: self.depth,
+            execution: &self.execution,
+            risk_limits: &self.risk_limits,
+            namespace: self.namespace,
         }
-        registry
-            .register::<_, ()>((), self.latency)
-            .map_err(|e| e.to_string())?;
-        registry
-            .register::<_, ()>((), self.depth)
-            .map_err(|e| e.to_string())?;
-        registry
-            .register::<_, ()>((), self.execution.clone())
-            .map_err(|e| e.to_string())?;
-        registry
-            .register::<_, ()>(
-                (),
-                ReplayIdentityPolicy {
-                    namespace: self.namespace,
-                },
-            )
-            .map_err(|e| e.to_string())?;
-        registry
-            .register::<_, ()>(
-                (),
-                Arc::new(
-                    CompositeRiskChecker::new().with_pre_trade_check(Box::new(LimitChecker::new(
-                        self.risk_limits.clone(),
-                    ))),
-                ),
-            )
-            .map_err(|e| e.to_string())?;
-        let strategy =
-            DriftScriptStrategy::from_verified_source(source, digest).map_err(|e| e.to_string())?;
-        let cfg = BacktestConfig {
-            instruments: vec![self.instrument.clone()],
-            date_range: self.manifest.definition.start_day
-                ..self.manifest.definition.end_day_exclusive,
-            initial_balances: HashMap::from([("USDT".into(), self.initial_quote)]),
-            cost_model: CostModel {
-                fee_schedule: Box::new(FlatFeeSchedule {
-                    maker_bps: self.maker_bps,
-                    taker_bps: self.taker_bps,
-                }),
-                funding_rate_bps: None,
-            },
-            speed: ReplaySpeed::AsFastAsPossible,
-            queue_position_factor: Decimal::ZERO,
-            risk_free_return: Decimal::ZERO,
-            margin_tiers: HashMap::new(),
-            market_condition_config: None,
-            control: None,
-        };
-        let data = InMemoryMarketDataSource::from_observation_ordered(events.to_vec())
-            .map_err(|e| e.to_string())?;
-        let report = futures::executor::block_on(run_backtest(cfg, &registry, data, strategy))
-            .map_err(|e| e.to_string())?;
-        if report
-            .historical_dataset
-            .as_ref()
-            .is_none_or(|d| d.manifest != self.manifest || d.event_count != events.len() as u64)
-            || report
-                .event_latency
-                .as_ref()
-                .is_none_or(|l| l.policy != self.latency || l.regressing_events != 0)
-            || report.replay_identity
-                != Some(ReplayIdentityPolicy {
-                    namespace: self.namespace,
-                })
-        {
-            return Err("comparison report did not retain selected replay assumptions".into());
-        }
-        Ok(TrendGuardCandidateReport {
-            source_sha256: digest.into(),
-            canonical_report_sha256: canonical_report_sha256(&report).map_err(|e| e.to_string())?,
-            report,
-        })
+        .run_candidate(events, source, digest)
     }
 
     /// Offline synchronous entry point; owns a fresh runtime. Do not call from
@@ -257,6 +190,109 @@ impl TrendGuardComparisonPlan {
             plan: self.clone(),
             v1,
             v2,
+        })
+    }
+}
+
+/// Shared isolated execution for fixed offline research comparisons.
+pub(crate) struct ComparisonExecution<'a> {
+    pub manifest: &'a DatasetManifest,
+    pub coverage: Option<&'a SourceCoverage>,
+    pub instruments: &'a [Instrument],
+    pub initial_quote: Decimal,
+    pub maker_bps: Decimal,
+    pub taker_bps: Decimal,
+    pub latency: EventLatencyPolicy,
+    pub depth: SimulatedDepthPolicy,
+    pub execution: &'a SimulatedExecution,
+    pub risk_limits: &'a RiskLimits,
+    pub namespace: Uuid,
+}
+impl ComparisonExecution<'_> {
+    pub(crate) fn run_candidate(
+        &self,
+        events: &[MarketEvent],
+        source: &str,
+        digest: &str,
+    ) -> Result<TrendGuardCandidateReport, String> {
+        let registry = Registry::new();
+        registry
+            .register::<_, ()>((), (*self.manifest).clone())
+            .map_err(|e| e.to_string())?;
+        if let Some(coverage) = self.coverage {
+            registry
+                .register::<_, ()>((), coverage.clone())
+                .map_err(|e| e.to_string())?;
+        }
+        registry
+            .register::<_, ()>((), self.latency)
+            .map_err(|e| e.to_string())?;
+        registry
+            .register::<_, ()>((), self.depth)
+            .map_err(|e| e.to_string())?;
+        registry
+            .register::<_, ()>((), (*self.execution).clone())
+            .map_err(|e| e.to_string())?;
+        registry
+            .register::<_, ()>(
+                (),
+                ReplayIdentityPolicy {
+                    namespace: self.namespace,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        registry
+            .register::<_, ()>(
+                (),
+                Arc::new(CompositeRiskChecker::new().with_pre_trade_check(Box::new(
+                    LimitChecker::new((*self.risk_limits).clone()),
+                ))),
+            )
+            .map_err(|e| e.to_string())?;
+        let strategy =
+            DriftScriptStrategy::from_verified_source(source, digest).map_err(|e| e.to_string())?;
+        let cfg = BacktestConfig {
+            instruments: self.instruments.to_vec(),
+            date_range: self.manifest.definition.start_day
+                ..self.manifest.definition.end_day_exclusive,
+            initial_balances: HashMap::from([("USDT".into(), self.initial_quote)]),
+            cost_model: CostModel {
+                fee_schedule: Box::new(FlatFeeSchedule {
+                    maker_bps: self.maker_bps,
+                    taker_bps: self.taker_bps,
+                }),
+                funding_rate_bps: None,
+            },
+            speed: ReplaySpeed::AsFastAsPossible,
+            queue_position_factor: Decimal::ZERO,
+            risk_free_return: Decimal::ZERO,
+            margin_tiers: HashMap::new(),
+            market_condition_config: None,
+            control: None,
+        };
+        let data = InMemoryMarketDataSource::from_observation_ordered(events.to_vec())
+            .map_err(|e| e.to_string())?;
+        let report = futures::executor::block_on(run_backtest(cfg, &registry, data, strategy))
+            .map_err(|e| e.to_string())?;
+        if report
+            .historical_dataset
+            .as_ref()
+            .is_none_or(|d| &d.manifest != self.manifest || d.event_count != events.len() as u64)
+            || report
+                .event_latency
+                .as_ref()
+                .is_none_or(|l| l.policy != self.latency || l.regressing_events != 0)
+            || report.replay_identity
+                != Some(ReplayIdentityPolicy {
+                    namespace: self.namespace,
+                })
+        {
+            return Err("comparison report did not retain selected replay assumptions".into());
+        }
+        Ok(TrendGuardCandidateReport {
+            source_sha256: digest.into(),
+            canonical_report_sha256: canonical_report_sha256(&report).map_err(|e| e.to_string())?,
+            report,
         })
     }
 }
