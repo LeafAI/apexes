@@ -77,22 +77,33 @@ def digest_file(root_fd, relative):
     parts = relative.split("/")
     require(len(parts) <= 32 and all(part not in ("", ".", "..") and "\x00" not in part for part in parts),
             "evidence path must be relative and canonical")
-    # Walk every component from the pinned dossier directory, never a symlink.
-    fd = os.dup(root_fd)
+    # Keep the entire descriptor chain until the leaf has been read and
+    # checked. Detect observed replacements even when bytes are identical.
+    directories = []
     try:
+        fd = root_fd
         for part in parts[:-1]:
             child = open_directory(part, dir_fd=fd)
-            os.close(fd)
+            directories.append((fd, part, child))
             fd = child
+        snapshots = [(parent, name, child, identity(os.fstat(child)))
+                     for parent, name, child in directories]
         leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         try:
             h = hashlib.sha256()
+            before = identity(os.fstat(leaf))
             read_regular(leaf, MAX_EVIDENCE, h.update)
-            return h.hexdigest()
+            require(before == identity(os.fstat(leaf)) == identity(os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)),
+                    "evidence leaf identity changed")
         finally:
             os.close(leaf)
+        for parent, name, child, before in reversed(snapshots):
+            require(before == identity(os.fstat(child)) == identity(os.stat(name, dir_fd=parent, follow_symlinks=False)),
+                    "evidence directory identity changed")
+        return h.hexdigest()
     finally:
-        os.close(fd)
+        for _, _, child in reversed(directories):
+            os.close(child)
 
 
 def check_open(manifest, root_fd, commit, release_sha256):
