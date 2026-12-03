@@ -77,6 +77,21 @@ impl ObservationReceipt {
         Ok(())
     }
 
+    /// Validate the bounded scope shape before loading observation records.
+    /// This does not verify that the scope matches an existing receipt.
+    pub fn validate_scope(scope: &[(Venue, String)]) -> Result<(), ObservationError> {
+        if scope.is_empty()
+            || scope.len() > 128
+            || scope
+                .iter()
+                .any(|(_, s)| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
+            || scope.iter().collect::<HashSet<_>>().len() != scope.len()
+        {
+            return Err(ObservationError::Scope);
+        }
+        Ok(())
+    }
+
     /// Capture a receipt over caller-supplied completed iterations.
     /// The scope and observation clock must be independently selected.
     /// This does not capture a live loop or prove gap-free exchange data.
@@ -96,16 +111,8 @@ impl ObservationReceipt {
         {
             return Err(E::Cursor);
         }
-        let valid_symbol =
-            |s: &str| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control);
+        Self::validate_scope(scope)?;
         let allowed: HashSet<_> = scope.iter().map(|(v, s)| (*v, s.as_str())).collect();
-        if scope.is_empty()
-            || scope.len() > 128
-            || allowed.len() != scope.len()
-            || scope.iter().any(|(_, s)| !valid_symbol(s))
-        {
-            return Err(E::Scope);
-        }
         let mut sorted_scope = scope.to_vec();
         sorted_scope.sort_by(|a, b| {
             format!("{:?}", a.0)
