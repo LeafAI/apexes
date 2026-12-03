@@ -140,6 +140,44 @@ def check_lock_path(root, fd):
         raise ValueError("qualification lock identity changed")
 
 
+def supervise_broker(root, binary, env, lock):
+    # Keep a parent-held lock even if NATS closes inherited descriptors.
+    # A separate child session avoids duplicate terminal signal delivery.
+    pending = []
+    child = None
+
+    def forward(signum, _frame):
+        if child is None:
+            pending.append(signum)
+        elif child.poll() is None:
+            try:
+                child.send_signal(signum)
+            except ProcessLookupError:
+                pass
+
+    handlers = {}
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            handlers[signum] = signal.signal(signum, forward)
+        check_lock_path(root, lock)
+        if pending:
+            return 128 + pending[0]
+        child = subprocess.Popen([binary, "-c", "nats.conf"], cwd=root, env=env,
+                                 pass_fds=(lock,), start_new_session=True, umask=0o077)
+        for signum in pending:
+            forward(signum, None)
+        status = child.wait()
+        return status if status >= 0 else 128 - status
+    finally:
+        try:
+            if child is not None and child.poll() is None:
+                child.terminate()
+                child.wait()
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+
+
 def launch(root, name, binary, restart, check):
     manifest, credentials = validate_node(root, name)
     version = subprocess.check_output([binary, "-v"], text=True, timeout=5).strip()
@@ -168,11 +206,7 @@ def launch(root, name, binary, restart, check):
             store.mkdir(mode=0o700)
             private_write(marker, json.dumps(identity))
         check_lock_path(root, lock)
-        # Hold the exclusive lock over exec and the lifetime of the broker.
-        os.set_inheritable(lock, True)
-        os.chdir(root)
-        os.umask(0o077)
-        os.execve(binary, [binary, "-c", "nats.conf"], env)
+        return supervise_broker(root, binary, env, lock)
     finally:
         os.close(lock)
 
@@ -186,9 +220,9 @@ def main():
     mode.add_argument("--restart", action="store_true")
     mode.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    launch(args.directory.absolute(), args.node, str(args.nats_server.resolve(strict=True)),
+    return launch(args.directory.absolute(), args.node, str(args.nats_server.resolve(strict=True)),
            args.restart, args.check)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
