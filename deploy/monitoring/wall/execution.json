@@ -202,7 +202,7 @@
       "id": 4,
       "type": "timeseries",
       "title": "Order submission p99",
-      "description": "5-minute histogram quantile per instance; no observations means no data. Gateway round trip, not end-to-end strategy latency.",
+      "description": "5-minute histogram quantile per instance; no observations means no data. Gateway round trip, not end-to-end strategy latency. Requires all eleven fresh histogram buckets and matching positive count; inconsistent observations are unknown.",
       "datasource": {
         "type": "prometheus",
         "uid": "apexes-prometheus"

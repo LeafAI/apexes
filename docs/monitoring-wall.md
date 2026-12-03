@@ -73,3 +73,20 @@ Remaining qualification: real Grafana rendering and multi-display
 kiosk review, sustained actual feed load/latency and error coverage,
 deployment-specific thresholds, alert routing and remote access
 qualification. This increment does not mark 9.6 done.
+
+### Histogram integrity (#497)
+
+The wall p99 requires all eleven fixed telemetry bucket rates (ten finite
+bounds plus +Inf) to have recent samples within 45 seconds and usable
+five-minute rates. The count must be fresh and positive, the infinity
+rate must equal the count rate, and cumulative bucket rates must be
+nonnegative, nondecreasing and no greater than the count. Invalid or
+incomplete observations suppress the latency point instead of allowing
+Prometheus to repair a nonmonotonic histogram into a plausible percentile.
+Exact comparisons intentionally favor unknown over potentially misleading
+latency; independently extrapolated rates can be refused. The fixed schema
+must track the engine histogram definition. These checks do not prove
+complete scrape history or actual end-to-end latency.
+
+Synthetic rule tests cover a positive observation, missing bucket, stale
+bucket and recovery, count mismatch, and nonmonotonic bucket rates.

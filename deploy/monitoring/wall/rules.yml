@@ -30,12 +30,36 @@ groups:
             or (0 * apexes_wall:order_attempts_per_second)
           ) / (apexes_wall:order_attempts_per_second > 0))
           and on(job,instance) apexes_wall:scrape_fresh
+      # Match the fixed bucket schema in apexes-telemetry. Require each
+      # bucket to have a usable rate and fresh latest sample.
+      - record: apexes_wall:order_submit_bucket_rate
+        expr: |
+          rate(apexes_order_submit_latency_seconds_bucket{job="apexes-engine",le=~"0[.]005|0[.]01|0[.]025|0[.]05|0[.]1|0[.]25|0[.]5|1|2[.]5|5|[+]Inf"}[5m])
+          and (time() - timestamp(apexes_order_submit_latency_seconds_bucket{job="apexes-engine"}) <= 45)
+          and on(job,instance) apexes_wall:scrape_fresh
+      - record: apexes_wall:order_submit_count_rate
+        expr: |
+          rate(apexes_order_submit_latency_seconds_count{job="apexes-engine"}[5m])
+          and (time() - timestamp(apexes_order_submit_latency_seconds_count{job="apexes-engine"}) <= 45)
+          and on(job,instance) apexes_wall:scrape_fresh
       - record: apexes_wall:order_submit_p99_seconds
         expr: |
-          histogram_quantile(0.99, sum by(job,instance,le) (rate(apexes_order_submit_latency_seconds_bucket{job="apexes-engine"}[5m])))
-          and on(job,instance) (rate(apexes_order_submit_latency_seconds_count{job="apexes-engine"}[5m]) > 0)
-          and on(job,instance) (time() - timestamp(apexes_order_submit_latency_seconds_count{job="apexes-engine"}) <= 45)
-          and on(job,instance) apexes_wall:scrape_fresh
+          histogram_quantile(0.99, apexes_wall:order_submit_bucket_rate)
+          and on(job,instance) (count by(job,instance) (apexes_wall:order_submit_bucket_rate) == 11)
+          and on(job,instance) (apexes_wall:order_submit_count_rate > 0)
+          and on(job,instance) (apexes_wall:order_submit_bucket_rate{le="+Inf"} == on(job,instance) apexes_wall:order_submit_count_rate)
+          unless on(job,instance) (apexes_wall:order_submit_bucket_rate < 0)
+          unless on(job,instance) (apexes_wall:order_submit_bucket_rate > on(job,instance) group_left apexes_wall:order_submit_count_rate)
+          unless on(job,instance) (apexes_wall:order_submit_bucket_rate{le="0.005"} > on(job,instance) apexes_wall:order_submit_bucket_rate{le="0.01"})
+          unless on(job,instance) (apexes_wall:order_submit_bucket_rate{le="0.01"} > on(job,instance) apexes_wall:order_submit_bucket_rate{le="0.025"})
+          unless on(job,instance) (apexes_wall:order_submit_bucket_rate{le="0.025"} > on(job,instance) apexes_wall:order_submit_bucket_rate{le="0.05"})
+          unless on(job,instance) (apexes_wall:order_submit_bucket_rate{le="0.05"} > on(job,instance) apexes_wall:order_submit_bucket_rate{le="0.1"})
+          unless on(job,instance) (apexes_wall:order_submit_bucket_rate{le="0.1"} > on(job,instance) apexes_wall:order_submit_bucket_rate{le="0.25"})
+          unless on(job,instance) (apexes_wall:order_submit_bucket_rate{le="0.25"} > on(job,instance) apexes_wall:order_submit_bucket_rate{le="0.5"})
+          unless on(job,instance) (apexes_wall:order_submit_bucket_rate{le="0.5"} > on(job,instance) apexes_wall:order_submit_bucket_rate{le="1"})
+          unless on(job,instance) (apexes_wall:order_submit_bucket_rate{le="1"} > on(job,instance) apexes_wall:order_submit_bucket_rate{le="2.5"})
+          unless on(job,instance) (apexes_wall:order_submit_bucket_rate{le="2.5"} > on(job,instance) apexes_wall:order_submit_bucket_rate{le="5"})
+          unless on(job,instance) (apexes_wall:order_submit_bucket_rate{le="5"} > on(job,instance) apexes_wall:order_submit_bucket_rate{le="+Inf"})
       - record: apexes_wall:gateway_received_per_second
         expr: rate(apexes_gateway_events_received_total{job="apexes-gateway"}[5m]) and (time() - timestamp(apexes_gateway_events_received_total{job="apexes-gateway"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh
       - record: apexes_wall:gateway_depth_rejected_per_second
