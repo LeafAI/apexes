@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use crate::OmsError;
 
+use super::evidence::{CapitalJournalEvidence, JournalSelection, MAX_JOURNAL_BYTES};
 use super::report::ReportBuilder;
 use super::{
     AccountCapitalState, Amounts, CapitalCommand, CapitalOutcome, MAX_REPORT_OPERATIONS,
@@ -18,7 +19,7 @@ pub struct AccountCapitalStore {
     pool: PgPool,
 }
 
-fn invalid(reason: impl Into<String>) -> OmsError {
+pub(super) fn invalid(reason: impl Into<String>) -> OmsError {
     OmsError::InvalidRow {
         reason: reason.into(),
     }
@@ -32,7 +33,7 @@ fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, OmsError> {
     serde_json::from_str(value).map_err(|e| invalid(e.to_string()))
 }
 
-fn account_id(account: &str) -> Result<(), OmsError> {
+pub(super) fn account_id(account: &str) -> Result<(), OmsError> {
     if account.is_empty() || account.len() > 256 || account.chars().any(char::is_control) {
         return Err(invalid("invalid account identity"));
     }
@@ -203,7 +204,7 @@ impl AccountCapitalStore {
     /// Replay from genesis under the same account row lock and compare
     /// every outcome and the final state. No repair or inferred funding.
     pub async fn verify(&self, account: &str) -> Result<AccountCapitalState, OmsError> {
-        self.replay(account, false).await.map(|(state, _)| state)
+        self.replay(account, false).await.map(|(state, _, _)| state)
     }
 
     /// A complete, bounded genesis-to-head report over one account's
@@ -215,11 +216,36 @@ impl AccountCapitalStore {
             .ok_or_else(|| invalid("missing report"))
     }
 
+    /// Export a verified bounded journal prefix from one locked snapshot.
+    /// The selection must be retained independently of the transported bytes.
+    pub async fn export_post_trade_evidence(
+        &self,
+        account: &str,
+    ) -> Result<(CapitalJournalEvidence, JournalSelection), OmsError> {
+        let (_, report, evidence) = self.replay(account, true).await?;
+        let report = report.ok_or_else(|| invalid("missing report"))?;
+        Ok((
+            evidence.ok_or_else(|| invalid("missing journal evidence"))?,
+            JournalSelection {
+                account: report.account,
+                sequence: report.sequence,
+                journal_sha256: report.journal_sha256,
+            },
+        ))
+    }
+
     async fn replay(
         &self,
         account: &str,
         report: bool,
-    ) -> Result<(AccountCapitalState, Option<PostTradeReport>), OmsError> {
+    ) -> Result<
+        (
+            AccountCapitalState,
+            Option<PostTradeReport>,
+            Option<CapitalJournalEvidence>,
+        ),
+        OmsError,
+    > {
         account_id(account)?;
         let mut tx = self.pool.begin().await?;
         let (genesis, stored, sequence): (String, String, i64) = sqlx::query_as(
@@ -233,7 +259,7 @@ impl AccountCapitalStore {
             if !(0..=MAX_REPORT_OPERATIONS).contains(&sequence) {
                 return Err(invalid("capital report exceeds operation bound"));
             }
-            const MAX_BYTES: usize = 64 * 1024 * 1024;
+            const MAX_BYTES: usize = MAX_JOURNAL_BYTES;
             let state_bytes = genesis.len().saturating_add(stored.len());
             if state_bytes > MAX_BYTES {
                 return Err(invalid("capital report exceeds byte bound"));
@@ -253,29 +279,6 @@ impl AccountCapitalStore {
                 return Err(invalid("capital report exceeds byte bound"));
             }
         }
-        let initial: AccountCapitalState = decode(&genesis)?;
-        let mut replay = match (initial.limits(), initial.attribution_genesis()) {
-            (Some(limits), Some((allocations, marks))) => AccountCapitalState::new_orchestrated(
-                initial.balances().clone(),
-                limits.clone(),
-                allocations.clone(),
-                marks.clone(),
-            ),
-            (Some(limits), None) => {
-                AccountCapitalState::new_with_limits(initial.balances().clone(), limits.clone())
-            }
-            (None, None) => AccountCapitalState::new(initial.balances().clone()),
-            (None, Some(_)) => return Err(invalid("strategy genesis lacks risk policy")),
-        }
-        .map_err(invalid)?;
-        if initial != replay {
-            return Err(invalid("invalid capital genesis"));
-        }
-        let mut builder = if report {
-            Some(ReportBuilder::new(account, &genesis, &initial).map_err(invalid)?)
-        } else {
-            None
-        };
         let journal: Vec<(i64, Uuid, String, String)> = sqlx::query_as(
             "SELECT sequence,operation,command,outcome FROM account_capital_journal
              WHERE account_id=$1 ORDER BY sequence LIMIT $2",
@@ -288,32 +291,79 @@ impl AccountCapitalStore {
         })
         .fetch_all(&mut *tx)
         .await?;
-        if i64::try_from(journal.len()).ok() != Some(sequence) {
-            return Err(invalid("capital journal length mismatch"));
-        }
-        for (index, row) in journal.iter().enumerate() {
-            let command: CapitalCommand = decode(&row.2)?;
-            let outcome: CapitalOutcome = decode(&row.3)?;
-            if i64::try_from(index + 1).ok() != Some(row.0)
-                || row.1.is_nil()
-                || replay.apply(&command) != outcome
-            {
-                return Err(invalid("capital journal replay mismatch"));
-            }
-            if let Some(builder) = &mut builder {
-                builder
-                    .record(row, &command, outcome, &replay)
-                    .map_err(invalid)?;
-            }
-        }
-        if replay != decode::<AccountCapitalState>(&stored)? {
-            return Err(invalid("capital state differs from journal"));
-        }
-        let report = builder
-            .map(|builder| builder.finish(&replay))
-            .transpose()
-            .map_err(invalid)?;
+        let (state, result) =
+            replay_snapshot(account, &genesis, &stored, sequence, &journal, report)?;
+        let evidence = report.then(|| CapitalJournalEvidence {
+            schema_version: 1,
+            account: account.to_owned(),
+            sequence,
+            genesis,
+            stored,
+            journal,
+        });
         tx.commit().await?;
-        Ok((replay, report))
+        Ok((state, result, evidence))
     }
+}
+
+/// Pure replay shared by database reporting and offline evidence verification.
+pub(super) fn replay_snapshot(
+    account: &str,
+    genesis: &str,
+    stored: &str,
+    sequence: i64,
+    journal: &[(i64, Uuid, String, String)],
+    report: bool,
+) -> Result<(AccountCapitalState, Option<PostTradeReport>), OmsError> {
+    let initial: AccountCapitalState = decode(genesis)?;
+    let mut replay = match (initial.limits(), initial.attribution_genesis()) {
+        (Some(limits), Some((allocations, marks))) => AccountCapitalState::new_orchestrated(
+            initial.balances().clone(),
+            limits.clone(),
+            allocations.clone(),
+            marks.clone(),
+        ),
+        (Some(limits), None) => {
+            AccountCapitalState::new_with_limits(initial.balances().clone(), limits.clone())
+        }
+        (None, None) => AccountCapitalState::new(initial.balances().clone()),
+        (None, Some(_)) => return Err(invalid("strategy genesis lacks risk policy")),
+    }
+    .map_err(invalid)?;
+    if initial != replay {
+        return Err(invalid("invalid capital genesis"));
+    }
+    let mut builder = if report {
+        Some(ReportBuilder::new(account, genesis, &initial).map_err(invalid)?)
+    } else {
+        None
+    };
+    if i64::try_from(journal.len()).ok() != Some(sequence) {
+        return Err(invalid("capital journal length mismatch"));
+    }
+    let mut operations = std::collections::BTreeSet::new();
+    for (index, row) in journal.iter().enumerate() {
+        let command: CapitalCommand = decode(&row.2)?;
+        let outcome: CapitalOutcome = decode(&row.3)?;
+        if i64::try_from(index + 1).ok() != Some(row.0)
+            || row.1.is_nil()
+            || !operations.insert(row.1)
+            || replay.apply(&command) != outcome
+        {
+            return Err(invalid("capital journal replay mismatch"));
+        }
+        if let Some(builder) = &mut builder {
+            builder
+                .record(row, &command, outcome, &replay)
+                .map_err(invalid)?;
+        }
+    }
+    if replay != decode::<AccountCapitalState>(stored)? {
+        return Err(invalid("capital state differs from journal"));
+    }
+    let report = builder
+        .map(|builder| builder.finish(&replay))
+        .transpose()
+        .map_err(invalid)?;
+    Ok((replay, report))
 }

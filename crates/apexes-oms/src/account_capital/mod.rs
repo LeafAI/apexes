@@ -2,6 +2,7 @@
 //! Not wired into existing single-strategy managed submission.
 
 mod attribution;
+mod evidence;
 mod ledger;
 mod orchestration;
 mod persistence;
@@ -15,3 +16,5 @@ pub use orchestration::{StrategyCapitalClient, StrategyReservation};
 pub use persistence::AccountCapitalStore;
 
 pub use report::{ExposureReport, MAX_REPORT_OPERATIONS, PostTradeReport, ReportException};
+
+pub use evidence::{CapitalJournalEvidence, JournalSelection, MAX_JOURNAL_WIRE_BYTES};

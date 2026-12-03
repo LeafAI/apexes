@@ -12,6 +12,22 @@ use uuid::Uuid;
 
 const POSTGRES_URL: &str = "postgres://apexes:apexes@localhost:5432/apexes";
 
+async fn fixture_pool() -> PgPool {
+    match std::env::var("APEXES_POST_TRADE_TEST_POSTGRES_URL") {
+        Ok(url) => {
+            let pool = PgPool::connect(&url).await.unwrap();
+            let private: bool = sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'").fetch_one(&pool).await.unwrap();
+            assert!(
+                private,
+                "post-trade test override requires disposable socket-only qualification cluster"
+            );
+            pool
+        }
+        Err(std::env::VarError::NotPresent) => PgPool::connect(POSTGRES_URL).await.unwrap(),
+        Err(error) => panic!("invalid test database selection: {error}"),
+    }
+}
+
 fn limits() -> PortfolioLimits {
     PortfolioLimits {
         assets: BTreeMap::from([
@@ -67,7 +83,7 @@ async fn apply(
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn report_reconciles_native_flows_exposure_refusals_and_freeze() {
-    let pool = PgPool::connect(POSTGRES_URL).await.unwrap();
+    let pool = fixture_pool().await;
     let store = AccountCapitalStore::new(pool.clone()).await.unwrap();
     let account = Uuid::new_v4().to_string();
     let opening = Amounts::from([("USDT".into(), dec!(100)), ("BNB".into(), dec!(2))]);
@@ -187,6 +203,42 @@ async fn report_reconciles_native_flows_exposure_refusals_and_freeze() {
         reopened.verify(&account).await.unwrap().balances(),
         &closing
     );
+    let (evidence, selected) = reopened.export_post_trade_evidence(&account).await.unwrap();
+    assert_eq!(evidence.verify(&selected).unwrap(), report);
+    let wire = evidence.encode(&selected).unwrap();
+    let decoded =
+        apexes_oms::account_capital::CapitalJournalEvidence::decode(wire.as_slice(), &selected)
+            .unwrap();
+    assert_eq!(decoded.verify(&selected).unwrap(), report);
+    let root = std::env::temp_dir().join(format!("apexes-audit-{}", Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let selection_file = root.join("selected.json");
+    let evidence_file = root.join("evidence.json");
+    std::fs::write(&selection_file, serde_json::to_vec(&selected).unwrap()).unwrap();
+    std::fs::write(&evidence_file, wire).unwrap();
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_verify-post-trade-evidence"))
+            .arg(&selection_file)
+            .arg(&evidence_file)
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<apexes_oms::account_capital::PostTradeReport>(&output.stdout)
+            .unwrap(),
+        report
+    );
+    std::fs::write(&selection_file, vec![b' '; 4097]).unwrap();
+    let refused = run();
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
     let json = serde_json::to_string(&report).unwrap();
     assert_eq!(
         serde_json::from_str::<apexes_oms::account_capital::PostTradeReport>(&json).unwrap(),
@@ -201,12 +253,14 @@ async fn report_reconciles_native_flows_exposure_refusals_and_freeze() {
         .await
         .unwrap();
     assert!(reopened.post_trade_report(&account).await.is_err());
+    assert!(reopened.export_post_trade_evidence(&account).await.is_err());
+    assert_eq!(decoded.verify(&selected).unwrap(), report);
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn report_refuses_truncated_or_oversized_head() {
-    let pool = PgPool::connect(POSTGRES_URL).await.unwrap();
+    let pool = fixture_pool().await;
     let store = AccountCapitalStore::new(pool.clone()).await.unwrap();
     let account = Uuid::new_v4().to_string();
     store
