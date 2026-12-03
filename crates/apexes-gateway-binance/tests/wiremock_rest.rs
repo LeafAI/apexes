@@ -68,7 +68,7 @@ async fn authoritative_execution_snapshot_requires_identity_and_cumulative_quant
     Mock::given(method("GET")).and(path("/api/v3/order"))
         .and(query_param("symbol", "BTCUSDT")).and(query_param("orderId", "12345"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "orderId": 12345, "symbol": "BTCUSDT", "status": "PARTIALLY_FILLED", "executedQty": "0.25"
+            "orderId": 12345, "symbol": "BTCUSDT", "side": "BUY", "origQty": "1", "status": "PARTIALLY_FILLED", "executedQty": "0.25"
         }))).expect(1).mount(&server).await;
     let gateway = gateway_against(&server).await;
     let snapshot = gateway.query_order_execution(&order).await.unwrap();
@@ -89,7 +89,7 @@ async fn bounded_market_buy_uses_limit_ioc_and_original_client_id() {
         .and(query_param("quantity", "1"))
         .and(query_param("price", "100"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({"orderId":12345})),
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"orderId":12345,"symbol":"BTCUSDT","clientOrderId":order.id.0.to_string()})),
         )
         .expect(1)
         .mount(&server)
@@ -125,7 +125,7 @@ async fn submit_order_sends_signed_request_with_client_order_id() {
         .and(path("/api/v3/order"))
         .and(query_param("newClientOrderId", order_id.to_string()))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "orderId": 12345
+            "orderId": 12345, "symbol":"BTCUSDT", "clientOrderId":order_id.to_string()
         })))
         .expect(1)
         .mount(&mock_server)
@@ -160,7 +160,7 @@ async fn submit_order_request_includes_a_signature_parameter() {
                 query.contains("timestamp="),
                 "request query string must include a timestamp parameter, got: {query}"
             );
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "orderId": 1 }))
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "orderId": 1, "symbol":"BTCUSDT", "clientOrderId":order_id.to_string() }))
         })
         .expect(1)
         .mount(&mock_server)
@@ -357,7 +357,7 @@ async fn query_fills_for_order_parses_trade_list() {
         .and(query_param("orderId", "777"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
             {
-                "id": 1001,
+                "id": 1001, "orderId":777, "symbol":"BTCUSDT", "isBuyer":true,
                 "price": "65000.00000000",
                 "qty": "0.50000000",
                 "commission": "1.20000000",
@@ -393,7 +393,7 @@ async fn cancel_order_sends_symbol_and_order_id() {
         .and(query_param("symbol", "BTCUSDT"))
         .and(query_param("orderId", "321"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "orderId": 321
+            "orderId": 321, "symbol":"BTCUSDT", "origClientOrderId":order_id.to_string(), "status":"CANCELED"
         })))
         .expect(1)
         .mount(&mock_server)
@@ -443,7 +443,7 @@ async fn submit_order_uses_spot_stop_loss_type_names_on_spot() {
         .and(query_param("type", "STOP_LOSS_LIMIT"))
         .and(query_param("timeInForce", "GTC"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "orderId": 1
+            "orderId": 1, "symbol":"BTCUSDT", "clientOrderId":order_id.to_string()
         })))
         .expect(1)
         .mount(&mock_server)

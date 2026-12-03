@@ -1369,6 +1369,19 @@ impl ExecutionGateway for BinanceExecutionGateway {
         let Some(exchange_order_id) = &order.exchange_order_id else {
             return Ok(Vec::new());
         };
+        if family == ApiFamily::Spot {
+            let selected = spot_order_response::selected_exchange_id(order)?;
+            let params = format!("symbol={}&orderId={selected}&limit=1000", order.symbol);
+            let (status, body) = self
+                .rest
+                .signed_request("GET", family, Self::my_trades_path(family), &params)
+                .await?;
+            if !status.is_success() {
+                return Err(format!("Spot trades lookup: HTTP {status}"));
+            }
+            return spot_evidence::parse_selected_trades(&body, order, selected)
+                .map(|(trades, _)| trades);
+        }
         let params = format!("symbol={}&orderId={exchange_order_id}", order.symbol);
         let (status, body) = self
             .rest
