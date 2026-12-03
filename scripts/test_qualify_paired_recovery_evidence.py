@@ -1,8 +1,10 @@
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import qualify_paired_recovery_evidence as gate
 
@@ -73,6 +75,52 @@ class EvidenceTest(unittest.TestCase):
         self.p.write_bytes(b'x'*(gate.MAX_RECEIPT+1))
         with self.assertRaises(ValueError):
             self.combine()
+
+    def test_unsafe_receipt_leaf_and_json_numbers(self):
+        original = self.p.read_bytes()
+        alias = self.p.with_name('alias')
+        os.link(self.p, alias)
+        with self.assertRaises(ValueError):
+            self.combine()
+        alias.unlink()
+        self.p.unlink()
+        os.mkfifo(self.p)
+        with self.assertRaises(ValueError):
+            self.combine()
+        self.p.unlink()
+        self.p.mkdir()
+        with self.assertRaises(ValueError):
+            self.combine()
+        self.p.rmdir()
+        for raw in (b'{"a":NaN}', b'{"a":Infinity}', b'{"a":1.0}', b'\xff'):
+            self.p.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                self.combine()
+        self.p.write_bytes(original)
+        self.assertTrue(self.combine()['independent_receipts_validated'])
+
+    def test_observed_receipt_replacement_refused(self):
+        original = gate.read_regular
+        def replace(fd, limit, consume):
+            original(fd, limit, consume)
+            self.p.rename(self.p.with_name('old.json'))
+            self.p.write_bytes(self.p.with_name('old.json').read_bytes())
+        with patch.object(gate, 'read_regular', side_effect=replace), self.assertRaises(ValueError):
+            self.combine()
+
+    def test_observed_parent_replacement_refused(self):
+        root = self.p.parent
+        store = root / 'receipts'
+        store.mkdir()
+        self.p.rename(store / self.p.name)
+        path = store / self.p.name
+        original = gate.read_regular
+        def replace(fd, limit, consume):
+            original(fd, limit, consume)
+            store.rename(root / 'old')
+            store.mkdir()
+        with patch.object(gate, 'read_regular', side_effect=replace), self.assertRaises(ValueError):
+            gate.read_receipt(path)
 
     def test_symlink_and_wrong_ci_identity(self):
         for run, sha in [('0', 'e'*40), ('123', 'HEAD')]:

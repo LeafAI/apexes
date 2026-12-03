@@ -37,3 +37,14 @@ production qualification, or a retention/deletion authorization. It does
 not use the passing receipt schema accepted by `backup_inventory.py`.
 Actual paired restore and application reconciliation, encrypted offsite
 storage, RPO/RTO and production signoff remain open.
+
+## Receipt file identity hardening (#551)
+
+The combiner opens each receipt relative to a pinned parent descriptor,
+refuses nonregular and multiply linked leaves, and compares the opened
+file and named file identities before and after bounded reads. It also
+refuses observed parent directory replacement and noninteger/nonfinite
+JSON numbers. Trusted, immutable input directories and ancestors remain
+required throughout the review. These checks are not an atomic snapshot
+across both receipts, authentication or a defense against privileged
+writers. The same-workflow-run CI binding remains unchanged.

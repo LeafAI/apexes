@@ -6,12 +6,12 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 import sys
 
 import clickhouse_recovery_fixture as ch
 from clickhouse_recovery_container import MAX_ARCHIVE
 import qualify_postgres_backup as pg
+from production_release_gate import identity, read_regular
 
 PG_FLAGS = {
     "exact_rows_restored", "duplicate_trade_refused", "orphan_fill_refused",
@@ -97,18 +97,29 @@ def unique_object(pairs):
     return result
 
 
+def refuse_noninteger(_):
+    raise ValueError("noninteger recovery receipt number")
+
+
 def read_receipt(path):
-    # CI downloads into a private directory. Refuse non-regular leaf files
-    # before reading; callers must protect parent directories from writers.
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as handle:
-        before = os.fstat(handle.fileno())
-        require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= MAX_RECEIPT)
-        raw = handle.read(MAX_RECEIPT + 1)
-        after = os.fstat(handle.fileno())
-        require(len(raw) == before.st_size == after.st_size and
-                before.st_mtime_ns == after.st_mtime_ns and
-                before.st_ctime_ns == after.st_ctime_ns)
-    return json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object), digest(raw)
+    # CI downloads into private directories. Pin the parent while reading.
+    path = Path(path)
+    root = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        before = identity(os.fstat(root))
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+        try:
+            raw = bytearray()
+            leaf = identity(os.fstat(fd))
+            read_regular(fd, MAX_RECEIPT, raw.extend)
+            require(leaf == identity(os.fstat(fd)) == identity(os.stat(path.name, dir_fd=root, follow_symlinks=False)))
+        finally:
+            os.close(fd)
+        require(before == identity(os.fstat(root)) == identity(path.parent.lstat()))
+    finally:
+        os.close(root)
+    return json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object,
+                      parse_float=refuse_noninteger, parse_constant=refuse_noninteger), digest(raw)
 
 
 def combine(postgres, clickhouse, run_id, commit):
