@@ -744,3 +744,38 @@ Crossing-limit and queue calibration remain open.
 ### Optional gateway access audit
 
 Set `APEXES_GATEWAY_AUDIT_LOG=/absolute/private/path/gateway-audit.jsonl` before gateway startup to record access decisions and HTTP status for /market and enabled /metrics. The gateway refuses startup if the configured file cannot be opened. Omit the variable to retain prior behavior. New Unix files use 0600 (subject to umask); protect existing files and parent directories yourself. Health is excluded; an HTTP 101 record is not a completed session. No raw bearer, query or request headers are recorded. Runtime append failures are traced and do not change authorization. Each append is synced before returning the response; account for scrape volume, storage capacity and latency. Use distinct audit files per gateway; no automatic rotation or tamper resistance is supplied.
+
+When enabled, established market WebSockets additionally emit
+`gateway_session_open` and `gateway_session_close`. These records use the
+same fixed actor labels as access audit, with a server-generated UUID
+`session_id`, fixed route `market`, and boolean `replay_requested`.
+Close records include a fixed `reason`: `peer_close`, `peer_eof`,
+`receive_failed`, `send_failed`, `serialization_failed`,
+`replay_unavailable`, `replay_failed`, `lagged`, or `source_closed`.
+No replay timestamp, frame contents, client close text or bearer value
+is included. Existing HTTP audit records retain their original schema.
+
+Correlate lifecycle records by session ID, not actor or timestamps.
+The open record describes a successful upgrade, not successful replay.
+A close reason describes an observed forwarding termination, not proof
+that the peer received a close frame. A missing close can indicate
+process termination, task cancellation or an audit write failure;
+never synthesize successful closure. Session records are best effort
+and do not authorize requests. Subscription precedes the opening
+audit append so events are buffered during the sync; the ordinary
+lagged-client closure rule continues to apply.
+
+Offline regression commands:
+
+```sh
+cargo test --locked -p apexes-market-data-gateway --test gateway_access_audit
+cargo test --locked -p apexes-market-data-gateway --test gateway_session_audit
+cargo test --locked -p apexes-market-data-gateway --lib session_audit
+```
+
+These cover loopback sessions, denied/malformed upgrades, replay without
+storage, abrupt disconnects, distinct identifiers, ping/pong, and
+runtime path replacement; fixed-reason serialization is tested
+separately. They do not establish production audit completeness or
+exercise every real replay-storage failure. DEX routes retain their
+existing HTTP-only access audit.

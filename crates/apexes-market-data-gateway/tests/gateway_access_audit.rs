@@ -34,7 +34,8 @@ impl AuditFile {
         for secret in [MARKET, METRICS, BAD, QUERY] {
             assert!(!raw.contains(secret));
         }
-        raw.lines()
+        raw.split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     }
@@ -120,7 +121,12 @@ async fn protected_routes_record_decisions_without_secrets_and_health_is_exclude
     assert_eq!(response.headers()["x-apexes-network"], "testnet");
     let _ = SinkExt::close(&mut ws).await;
     assert_eq!(
-        strip_timestamps(file.read()),
+        strip_timestamps(
+            file.read()
+                .into_iter()
+                .filter(|v| v["action"] == "gateway_access")
+                .collect()
+        ),
         vec![
             record("denied", "metrics", false, 401),
             record("denied", "market", false, 401),
@@ -162,7 +168,12 @@ async fn public_market_is_labeled_anonymous_and_metrics_stays_absent() {
     assert_eq!(response.status().as_u16(), 101);
     let _ = SinkExt::close(&mut ws).await;
     assert_eq!(
-        strip_timestamps(file.read()),
+        strip_timestamps(
+            file.read()
+                .into_iter()
+                .filter(|v| v["action"] == "gateway_access")
+                .collect()
+        ),
         vec![record("anonymous", "market", true, 101)]
     );
     task.abort();

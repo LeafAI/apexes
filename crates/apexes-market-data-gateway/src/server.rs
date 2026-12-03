@@ -29,6 +29,7 @@
 
 use crate::gateway::Gateway;
 use crate::replay::replay_since;
+use crate::session_audit::{SessionAudit, SessionEnd};
 use apexes_core::Instrument;
 use apexes_storage::StorageReader;
 use axum::Router;
@@ -49,6 +50,8 @@ struct AppState {
     storage_reader: Option<Arc<StorageReader>>,
     instruments: Arc<Vec<Instrument>>,
     network: Option<Arc<str>>,
+    session_audit: Option<Arc<apexes_security::AuditLog>>,
+    session_actor: &'static str,
 }
 
 /// Optional query parameters accepted by `GET /market`. `replay_from`
@@ -142,6 +145,12 @@ pub fn build_app_with_access_audit(
         storage_reader,
         instruments: Arc::new(instruments),
         network: network.map(Arc::from),
+        session_audit: audit.clone(),
+        session_actor: if token.is_some() {
+            "market-shared"
+        } else {
+            "anonymous"
+        },
     };
     let market = Router::new()
         .route("/market", get(market_handler))
@@ -252,19 +261,40 @@ async fn market_handler(
 
 async fn handle_socket(socket: WebSocket, query: MarketQuery, state: AppState) {
     let _client_guard = state.gateway.metrics().client_guard();
-    // Subscribe to the live broadcast BEFORE doing anything else (in
-    // particular, before the potentially-slow `replay_since` query
-    // below) -- see this module's doc comment for why this ordering
-    // matters for replay/live continuity.
+    let session = state.session_audit.as_ref().map(|audit| {
+        SessionAudit::new(
+            audit.clone(),
+            state.session_actor,
+            query.replay_from.is_some(),
+        )
+    });
+    // Subscribe before the audit sync so events arriving during it remain
+    // buffered exactly as during a replay query.
     let (snapshots, receiver) = if query.replay_from.is_some() {
         (Vec::new(), state.gateway.subscribe())
     } else {
         state.gateway.subscribe_with_snapshots().await
     };
+    if let Some(session) = &session {
+        session.record("gateway_session_open", None).await;
+    }
+    let reason = forward_socket(socket, query, state, snapshots, receiver).await;
+    if let Some(session) = session {
+        session.record("gateway_session_close", Some(reason)).await;
+    }
+}
+
+async fn forward_socket(
+    socket: WebSocket,
+    query: MarketQuery,
+    state: AppState,
+    snapshots: Vec<apexes_core::MarketEvent>,
+    receiver: tokio::sync::broadcast::Receiver<apexes_core::MarketEvent>,
+) -> SessionEnd {
     let (mut sender, mut incoming) = socket.split();
     for snapshot in snapshots {
-        if !send_event(&mut sender, &snapshot).await {
-            return;
+        if let Err(reason) = send_event(&mut sender, &snapshot).await {
+            return reason;
         }
     }
 
@@ -275,7 +305,7 @@ async fn handle_socket(socket: WebSocket, query: MarketQuery, state: AppState) {
                  persistence/StorageReader is configured on this gateway, closing socket"
             );
             close_gracefully(&mut sender).await;
-            return;
+            return SessionEnd::ReplayUnavailable;
         };
 
         let replayed = match replay_since(reader, &state.instruments, replay_from).await {
@@ -286,13 +316,13 @@ async fn handle_socket(socket: WebSocket, query: MarketQuery, state: AppState) {
                     "apexes-market-data-gateway server: replay_since failed, closing socket"
                 );
                 close_gracefully(&mut sender).await;
-                return;
+                return SessionEnd::ReplayFailed;
             }
         };
 
         for event in replayed {
-            if !send_event(&mut sender, &event).await {
-                return;
+            if let Err(reason) = send_event(&mut sender, &event).await {
+                return reason;
             }
         }
     }
@@ -307,9 +337,11 @@ async fn handle_socket(socket: WebSocket, query: MarketQuery, state: AppState) {
                 match frame {
                     Some(Ok(Message::Ping(_))) => {
                         // Tungstenite queues the automatic Pong while reading.
-                        if sender.flush().await.is_err() { return; }
+                        if sender.flush().await.is_err() { return SessionEnd::SendFailed; }
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                    Some(Ok(Message::Close(_))) => return SessionEnd::PeerClose,
+                    Some(Err(_)) => return SessionEnd::ReceiveFailed,
+                    None => return SessionEnd::PeerEof,
                     _ => {}
                 }
                 continue;
@@ -317,8 +349,8 @@ async fn handle_socket(socket: WebSocket, query: MarketQuery, state: AppState) {
         };
         match received {
             Ok(event) => {
-                if !send_event(&mut sender, &event).await {
-                    return;
+                if let Err(reason) = send_event(&mut sender, &event).await {
+                    return reason;
                 }
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -328,11 +360,11 @@ async fn handle_socket(socket: WebSocket, query: MarketQuery, state: AppState) {
                     "market data client lagged; closing to force recovery"
                 );
                 close_gracefully(&mut sender).await;
-                return;
+                return SessionEnd::Lagged;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                 close_gracefully(&mut sender).await;
-                return;
+                return SessionEnd::SourceClosed;
             }
         }
     }
@@ -351,14 +383,14 @@ async fn close_gracefully(sender: &mut futures::stream::SplitSink<WebSocket, Mes
 }
 
 /// Serializes `event` as a bare JSON text frame and sends it.
-/// Returns `false` if the send failed (the client disconnected) or
+/// Returns a fixed termination reason if the send failed or
 /// serialization failed, in which case the caller should stop
 /// forwarding to this socket -- matching `apexes-ui::server`'s own
 /// "send failure = client disconnected, stop the loop" convention.
 async fn send_event(
     sender: &mut futures::stream::SplitSink<WebSocket, Message>,
     event: &apexes_core::MarketEvent,
-) -> bool {
+) -> Result<(), SessionEnd> {
     let json = match serde_json::to_string(event) {
         Ok(json) => json,
         Err(error) => {
@@ -366,16 +398,16 @@ async fn send_event(
                 ?error,
                 "apexes-market-data-gateway server: failed to serialize MarketEvent, closing"
             );
-            return false;
+            return Err(SessionEnd::SerializationFailed);
         }
     };
     if sender.send(Message::Text(json.into())).await.is_err() {
         tracing::info!(
             "apexes-market-data-gateway server: client disconnected, stopping forward loop"
         );
-        return false;
+        return Err(SessionEnd::SendFailed);
     }
-    true
+    Ok(())
 }
 
 #[cfg(test)]

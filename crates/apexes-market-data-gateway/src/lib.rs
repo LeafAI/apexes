@@ -38,6 +38,7 @@ pub mod persistence;
 pub mod protocol;
 pub mod replay;
 pub mod server;
+mod session_audit;
 
 pub use book_cache::CacheLimits;
 pub use gateway::Gateway;
