@@ -291,8 +291,9 @@ impl PromotionStore {
         })
     }
 
-    /// Export one existing strategy's consistent historical prefix without
-    /// creating a stream or altering the authorization journal.
+    /// Export a strategy's consistent historical prefix without creating a
+    /// stream or altering the authorization journal. An absent stream exports
+    /// as an empty, non-authorizing history.
     pub async fn export_audit(
         &self,
         strategy: &str,
@@ -312,7 +313,14 @@ impl PromotionStore {
         .fetch_one(&mut *tx)
         .await?;
         if !exists {
-            return Err(invalid("unknown strategy audit stream"));
+            let audit = super::PromotionAudit {
+                schema_version: 1,
+                strategy: strategy.to_owned(),
+                rows: Vec::new(),
+            };
+            let selection = audit.replay()?.selection;
+            tx.commit().await?;
+            return Ok((audit, selection));
         }
         let (count,bytes): (i64,i64) = sqlx::query_as("SELECT count(*), COALESCE(sum(octet_length(operation)::bigint + octet_length(entry)::bigint),0)::bigint FROM release_promotion_journal WHERE strategy=$1").bind(strategy).fetch_one(&mut *tx).await?;
         if count > MAX_ROWS || bytes > MAX_RAW_BYTES as i64 {

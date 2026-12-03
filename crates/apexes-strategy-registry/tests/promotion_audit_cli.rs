@@ -24,11 +24,20 @@ async fn database_audit_cli_requires_independent_selection() {
         }
         Err(e) => panic!("invalid database override: {e}"),
     };
-    let store = PromotionStore::new(pool).await.unwrap();
+    let store = PromotionStore::new(pool.clone()).await.unwrap();
     let strategy = format!("audit-cli-{}", Uuid::new_v4());
-    // Existing empty stream is a valid historical prefix, not approval.
+    // An absent stream is a valid empty historical prefix, not approval.
     let state = store.inspect(&strategy).await.unwrap();
     let (audit, selection) = store.export_audit(&strategy).await.unwrap();
+    assert_eq!(selection.sequence, 0);
+    let created: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM release_promotion_stream WHERE strategy=$1)",
+    )
+    .bind(&strategy)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!created);
     let root = std::env::temp_dir().join(format!("apexes-promotion-cli-{}", Uuid::new_v4()));
     fs::create_dir(&root).unwrap();
     struct Cleanup(std::path::PathBuf);
