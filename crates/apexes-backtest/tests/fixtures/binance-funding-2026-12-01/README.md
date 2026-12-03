@@ -2,7 +2,7 @@
 
 This fixture retains the exact UTF-8 response bodies fetched from Binance's
 public USDⓈ-M Futures REST API on 2026-12-03. `selection.json` is the manifest:
-it records the retrieval time, request URLs, settlement date, modeled
+it records per-response UTC retrieval windows, request URLs, settlement date, modeled
 availability assumption, byte lengths, and SHA-256 digest of every raw body.
 The test checks every digest before parsing any record.
 
