@@ -930,3 +930,93 @@ fn monitoring_surfaces_rejection_reason_and_exhausted_limit() {
     assert!(has_text(&h, "position limit exceeded"));
     assert!(has_text(&h, "Last known: Limits reached:"));
 }
+
+#[test]
+fn monitoring_thresholds_are_independent_and_survive_reconnection() {
+    use apexes_ui::operator_monitoring::{
+        Heartbeat, MonitoringThresholds, OperatorMonitoring, SnapshotFreshness,
+    };
+    use std::time::{Duration, Instant};
+    assert!(MonitoringThresholds::new(2, 5).is_none());
+    assert!(MonitoringThresholds::new(5, 0).is_none());
+    assert!(MonitoringThresholds::new(61, 5).is_none());
+    assert!(MonitoringThresholds::new(5, 61).is_none());
+    let thresholds = MonitoringThresholds::new(8, 2).unwrap();
+    let mut monitor = OperatorMonitoring::default();
+    monitor.set_thresholds(thresholds);
+    let now = Instant::now();
+    let wall = Utc::now();
+    let mut snap = screenshot_snapshot();
+    snap.timestamp = wall;
+    monitor.observe_status(now);
+    monitor.observe_snapshot(&snap);
+    let boundary = monitor.view(
+        true,
+        Some(&snap),
+        now + Duration::from_secs(8),
+        wall + chrono::Duration::seconds(2),
+    );
+    assert_eq!(boundary.heartbeat, Heartbeat::Fresh);
+    assert_eq!(boundary.snapshot_freshness, SnapshotFreshness::Fresh);
+    assert_eq!(boundary.heartbeat_age, Some(Duration::from_secs(8)));
+    assert_eq!(boundary.snapshot_age_ms, Some(2000));
+    let stale = monitor.view(
+        true,
+        Some(&snap),
+        now + Duration::from_secs(8),
+        wall + chrono::Duration::seconds(2) + chrono::Duration::nanoseconds(1),
+    );
+    assert_eq!(stale.snapshot_freshness, SnapshotFreshness::Stale);
+    assert_eq!(stale.heartbeat, Heartbeat::Fresh);
+    let future = monitor.view(
+        true,
+        Some(&snap),
+        now,
+        wall - chrono::Duration::nanoseconds(1),
+    );
+    assert_eq!(future.snapshot_freshness, SnapshotFreshness::FutureDated);
+    assert!(future.pnl_change.is_none());
+    monitor.reset();
+    assert_eq!(monitor.thresholds(), thresholds);
+    assert_eq!(
+        monitor
+            .view(true, Some(&snap), now, wall)
+            .snapshot_freshness,
+        SnapshotFreshness::Waiting
+    );
+    assert_eq!(
+        monitor
+            .view(false, Some(&snap), now, wall)
+            .snapshot_freshness,
+        SnapshotFreshness::Offline
+    );
+}
+
+#[test]
+fn conflicting_duplicate_snapshot_invalidates_pnl_interval() {
+    use apexes_ui::operator_monitoring::OperatorMonitoring;
+    use std::time::Instant;
+    let now = Instant::now();
+    let mut snap = screenshot_snapshot();
+    snap.timestamp = Utc::now();
+    let mut monitor = OperatorMonitoring::default();
+    monitor.observe_status(now);
+    monitor.observe_snapshot(&snap);
+    snap.timestamp += chrono::Duration::seconds(1);
+    snap.evaluation.as_mut().unwrap().total_pnl += dec!(1);
+    monitor.observe_snapshot(&snap);
+    assert!(
+        monitor
+            .view(true, Some(&snap), now, snap.timestamp)
+            .pnl_change
+            .is_some()
+    );
+    snap.evaluation.as_mut().unwrap().total_pnl += dec!(1);
+    monitor.observe_snapshot(&snap);
+    assert!(
+        monitor
+            .view(true, Some(&snap), now, snap.timestamp)
+            .pnl_change
+            .is_none()
+    );
+}
