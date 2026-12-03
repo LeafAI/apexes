@@ -14,6 +14,8 @@ import socket
 import struct
 import subprocess
 import time
+from pathlib import Path
+from production_release_gate import identity, read_regular, unique_pairs
 
 NANO = 1_000_000_000
 ERA = 1 << 32
@@ -180,17 +182,39 @@ def encode_receipt(records, server, address, probe):
     return data
 
 
+def check_receipt_identity(parent, path, fd, before):
+    if before != identity(os.fstat(fd)) or before != identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)):
+        raise ValueError("clock receipt identity changed")
+
+
 def retain_receipt(path, records, server, address, probe):
     """Exclusive durable local retention; independently preserve returned digest."""
     data = encode_receipt(records, server, address, probe)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as output:
-        output.write(data)
-        output.flush()
-        os.fsync(output.fileno())
-    parent = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY | os.O_DIRECTORY)
+    path = Path(path).absolute()
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        os.fsync(parent)
+        fd = os.open(path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "wb", closefd=False) as output:
+                output.write(data)
+                output.flush()
+            os.fsync(fd)
+            meta = os.fstat(fd)
+            if meta.st_uid != os.geteuid() or stat.S_IMODE(meta.st_mode) != 0o600:
+                raise ValueError("clock receipt must be private")
+            before = identity(meta)
+            os.lseek(fd, 0, os.SEEK_SET)
+            retained = bytearray()
+            read_regular(fd, MAX_RECEIPT_BYTES, retained.extend)
+            if retained != data:
+                raise ValueError("clock receipt bytes changed")
+            parent_before = identity(os.fstat(parent))
+            os.fsync(parent)
+            check_receipt_identity(parent, path, fd, before)
+            if parent_before != identity(os.fstat(parent)) or parent_before != identity(path.parent.lstat()):
+                raise ValueError("clock receipt parent changed")
+        finally:
+            os.close(fd)
     finally:
         os.close(parent)
     return hashlib.sha256(data).hexdigest()
@@ -200,16 +224,27 @@ def read_receipt(path, sha256, server, address, probe):
     """Read a caller-selected receipt without discovery, fallback or provenance claims."""
     if not isinstance(sha256, str) or len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
         raise ValueError("invalid selected receipt digest")
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    with os.fdopen(fd, "rb") as source:
-        meta = os.fstat(source.fileno())
-        if not stat.S_ISREG(meta.st_mode) or not 0 < meta.st_size <= MAX_RECEIPT_BYTES:
-            raise ValueError("invalid clock receipt file")
-        data = source.read(MAX_RECEIPT_BYTES + 1)
+    path = Path(path).absolute()
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parent_before = identity(os.fstat(parent))
+        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            before = identity(os.fstat(fd))
+            raw = bytearray()
+            read_regular(fd, MAX_RECEIPT_BYTES, raw.extend)
+            check_receipt_identity(parent, path, fd, before)
+            if parent_before != identity(os.fstat(parent)) or parent_before != identity(path.parent.lstat()):
+                raise ValueError("clock receipt parent changed")
+            data = bytes(raw)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
     if len(data) > MAX_RECEIPT_BYTES or hashlib.sha256(data).hexdigest() != sha256:
         raise ValueError("selected clock receipt digest mismatch or capacity")
     try:
-        envelope = json.loads(data)
+        envelope = json.loads(data.decode("utf-8"), object_pairs_hook=unique_pairs)
         if not isinstance(envelope, dict) or set(envelope) != {"version", "records"} or type(envelope["version"]) is not int or envelope["version"] != 1:
             raise ValueError("invalid clock receipt envelope")
         records = envelope["records"]
