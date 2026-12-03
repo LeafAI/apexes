@@ -1,11 +1,13 @@
 """Synthetic offline inventory fixtures; no real databases or deletion."""
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 import backup_inventory as b
 
@@ -96,6 +98,62 @@ class InventoryTests(unittest.TestCase):
         path.symlink_to(target)
         with self.assertRaises(OSError):
             self.check()
+
+    def test_unsafe_artifact_and_metadata_leaves(self):
+        path = self.root / "old-postgres"
+        alias = self.root / "alias"
+        os.link(path, alias)
+        with self.assertRaises(ValueError):
+            self.check()
+        with self.assertRaises(ValueError):
+            b.read_metadata(alias, b.digest(path.read_bytes()))
+        alias.unlink()
+        original = path.read_bytes()
+        path.unlink()
+        os.mkfifo(path)
+        with self.assertRaises(ValueError):
+            self.check()
+        path.unlink()
+        path.mkdir()
+        with self.assertRaises(ValueError):
+            self.check()
+        path.rmdir()
+        path.write_bytes(original)
+        self.assertTrue(self.check()["inventory_ready"])
+
+    def test_observed_leaf_replacement_refused(self):
+        path = self.root / "old-postgres"
+        original = b.os.fstat
+        calls = 0
+        def replace(fd):
+            nonlocal calls
+            info = original(fd)
+            if info.st_ino == path.stat().st_ino:
+                calls += 1
+                if calls == 2:
+                    data = path.read_bytes()
+                    path.rename(self.root / "old-inode")
+                    path.write_bytes(data)
+            return info
+        with patch.object(b.os, "fstat", side_effect=replace), self.assertRaises(ValueError):
+            self.check()
+
+    def test_observed_root_replacement_refused(self):
+        original = b.validate_inventory_fd
+        moved = self.root / "moved"
+        # Rename a dedicated artifact directory, keeping the descriptor valid.
+        store = self.root / "store"
+        store.mkdir()
+        for path in list(self.root.iterdir()):
+            if path != store:
+                path.rename(store / path.name)
+        def replace(inventory, policy, as_of, fd):
+            result = original(inventory, policy, as_of, fd)
+            store.rename(moved)
+            store.mkdir()
+            return result
+        with patch.object(b, "validate_inventory_fd", side_effect=replace), self.assertRaises(ValueError):
+            b.validate_inventory(self.inventory, self.policy, NOW, store)
 
     def test_pair_identity_and_capture_skew(self):
         original = copy.deepcopy(self.inventory)
