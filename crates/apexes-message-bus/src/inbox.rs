@@ -6,7 +6,7 @@ use apexes_core::MarketEvent;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -145,13 +145,7 @@ impl ConsumerInbox {
     /// Load and validate the full committed prefix before removing staging.
     pub fn open(directory: &Path, scope: DurableScope, durable: String) -> Result<Self, String> {
         let file = lock(directory, &durable, false)?;
-        let mut bytes = Vec::new();
-        File::open(directory.join(STATE))
-            .and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes))
-            .map_err(|e| format!("read inbox state: {e}"))?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err("inbox byte capacity exceeded".into());
-        }
+        let bytes = journal_files::read_snapshot(&directory.join(STATE), MAX_BYTES)?;
         let state: Snapshot = serde_json::from_slice(&bytes).map_err(|_| "invalid inbox state")?;
         if serde_json::to_vec(&state).map_err(|_| "encode inbox state")? != bytes {
             return Err("noncanonical inbox state".into());

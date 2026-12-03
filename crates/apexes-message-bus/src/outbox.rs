@@ -5,7 +5,7 @@ use apexes_core::MarketEvent;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -138,13 +138,7 @@ impl ProducerOutbox {
     /// committed snapshot is validated and the directory synced.
     pub fn open(directory: &Path, scope: DurableScope) -> Result<Self, String> {
         let file = lock(directory, false)?;
-        let mut bytes = Vec::new();
-        File::open(directory.join(STATE))
-            .and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes))
-            .map_err(|e| format!("read outbox state: {e}"))?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err("outbox state exceeds byte limit".into());
-        }
+        let bytes = journal_files::read_snapshot(&directory.join(STATE), MAX_BYTES)?;
         let state: Snapshot = serde_json::from_slice(&bytes).map_err(|_| "invalid outbox state")?;
         if serde_json::to_vec(&state).map_err(|_| "encode outbox state")? != bytes {
             return Err("noncanonical outbox state".into());
