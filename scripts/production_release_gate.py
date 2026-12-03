@@ -77,22 +77,33 @@ def digest_file(root_fd, relative):
     parts = relative.split("/")
     require(len(parts) <= 32 and all(part not in ("", ".", "..") and "\x00" not in part for part in parts),
             "evidence path must be relative and canonical")
-    # Walk every component from the pinned dossier directory, never a symlink.
-    fd = os.dup(root_fd)
+    # Keep the entire descriptor chain until the leaf has been read and
+    # checked. Detect observed replacements even when bytes are identical.
+    directories = []
     try:
+        fd = root_fd
         for part in parts[:-1]:
             child = open_directory(part, dir_fd=fd)
-            os.close(fd)
+            directories.append((fd, part, child))
             fd = child
+        snapshots = [(parent, name, child, identity(os.fstat(child)))
+                     for parent, name, child in directories]
         leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         try:
             h = hashlib.sha256()
+            before = identity(os.fstat(leaf))
             read_regular(leaf, MAX_EVIDENCE, h.update)
-            return h.hexdigest()
+            require(before == identity(os.fstat(leaf)) == identity(os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)),
+                    "evidence leaf identity changed")
         finally:
             os.close(leaf)
+        for parent, name, child, before in reversed(snapshots):
+            require(before == identity(os.fstat(child)) == identity(os.stat(name, dir_fd=parent, follow_symlinks=False)),
+                    "evidence directory identity changed")
+        return h.hexdigest()
     finally:
-        os.close(fd)
+        for _, _, child in reversed(directories):
+            os.close(child)
 
 
 def check_open(manifest, root_fd, commit, release_sha256):
@@ -142,7 +153,11 @@ def check_open(manifest, root_fd, commit, release_sha256):
 def check(manifest, root, commit, release_sha256):
     fd = open_directory(root)
     try:
-        return check_open(manifest, fd, commit, release_sha256)
+        before = identity(os.fstat(fd))
+        result = check_open(manifest, fd, commit, release_sha256)
+        require(before == identity(os.fstat(fd)) == identity(os.stat(root, follow_symlinks=False)),
+                "dossier root identity changed")
+        return result
     finally:
         os.close(fd)
 
@@ -153,18 +168,24 @@ def verify_manifest(path, commit, release_sha256, expected_manifest):
     path = Path(path)
     root = open_directory(path.parent)
     try:
+        root_before = identity(os.fstat(root))
         leaf = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
         try:
             raw = bytearray()
+            before = identity(os.fstat(leaf))
             read_regular(leaf, MAX_MANIFEST, raw.extend)
+            actual = hashlib.sha256(raw).hexdigest()
+            require(actual == expected_manifest, "manifest digest mismatch")
+            dossier = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs)
+            result = check_open(dossier, root, commit, release_sha256)
+            require(before == identity(os.fstat(leaf)) == identity(os.stat(path.name, dir_fd=root, follow_symlinks=False)),
+                    "manifest identity changed")
+            require(root_before == identity(os.fstat(root)) == identity(path.parent.lstat()),
+                    "dossier root identity changed")
+            result["manifest_sha256"] = actual
+            return result
         finally:
             os.close(leaf)
-        actual = hashlib.sha256(raw).hexdigest()
-        require(actual == expected_manifest, "manifest digest mismatch")
-        dossier = json.loads(raw, object_pairs_hook=unique_pairs)
-        result = check_open(dossier, root, commit, release_sha256)
-        result["manifest_sha256"] = actual
-        return result
     finally:
         os.close(root)
 

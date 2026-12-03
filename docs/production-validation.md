@@ -159,3 +159,15 @@ synthetic physical-GPU smoke result, not independent visual acceptance or
 qualification of an exact production release manifest. The physical GPU gate
 remains blocked until the intended release and hardware are independently
 reviewed; no other production gate is cleared by this test.
+
+### Dossier identity checks (#555)
+
+The verifier retains each nested evidence directory descriptor while hashing
+its leaf, and checks the named file and traversed directory identities after
+reading. The manifest and dossier root remain pinned and are checked before
+returning a result. Manifest JSON must be UTF-8. Observed path replacement
+or metadata change is refused, including replacement with identical bytes.
+This does not form an atomic snapshot across evidence files: all dossier
+contents and ancestors must remain trusted and immutable throughout review.
+No gate is cleared by these synthetic checks, and deployment authorization
+remains false.
