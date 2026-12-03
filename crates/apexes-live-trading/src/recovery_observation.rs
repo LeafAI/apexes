@@ -163,6 +163,7 @@ impl ObservationBoundaryEvidence {
         if !digest_valid(sha256) {
             return Err(ObservationEvidenceError::Encoding);
         }
+        ObservationReceipt::validate_scope(scope)?;
         let bytes = read_bounded_receipt_file(path, ObservationTimingExport::MAX_BYTES)
             .map_err(|_| ObservationEvidenceError::Encoding)?;
         if format!("{:x}", Sha256::digest(&bytes)) != sha256 {
@@ -345,6 +346,7 @@ impl OpeningObservationEvidence {
         if !digest_valid(sha256) {
             return Err(ObservationEvidenceError::Encoding);
         }
+        ObservationReceipt::validate_scope(scope)?;
         let bytes = read_bounded_receipt_file(path, ObservationTimingExport::MAX_BYTES)
             .map_err(|_| ObservationEvidenceError::Encoding)?;
         if format!("{:x}", Sha256::digest(&bytes)) != sha256 {
