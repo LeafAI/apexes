@@ -23,8 +23,17 @@ fn reserve(order: Uuid, strategy: &str, amount: Decimal) -> CapitalCommand {
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn concurrent_admission_and_restart_preserve_account_wide_capital() {
-    let first_pool = PgPool::connect(POSTGRES_URL).await.unwrap();
-    let second_pool = PgPool::connect(POSTGRES_URL).await.unwrap();
+    let url = std::env::var("APEXES_CAPITAL_REVIEW_TEST_POSTGRES_URL")
+        .unwrap_or_else(|_| POSTGRES_URL.into());
+    let first_pool = PgPool::connect(&url).await.unwrap();
+    if std::env::var_os("APEXES_CAPITAL_REVIEW_TEST_POSTGRES_URL").is_some() {
+        let isolated:bool=sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'").fetch_one(&first_pool).await.unwrap();
+        assert!(
+            isolated,
+            "override requires disposable socket-only qualification cluster"
+        );
+    }
+    let second_pool = PgPool::connect(&url).await.unwrap();
     let (first, second) = tokio::join!(
         AccountCapitalStore::new(first_pool.clone()),
         AccountCapitalStore::new(second_pool.clone())
@@ -97,7 +106,7 @@ async fn concurrent_admission_and_restart_preserve_account_wide_capital() {
     first_pool.close().await;
     second_pool.close().await;
 
-    let restarted = AccountCapitalStore::new(PgPool::connect(POSTGRES_URL).await.unwrap())
+    let restarted = AccountCapitalStore::new(PgPool::connect(&url).await.unwrap())
         .await
         .unwrap();
     restarted.initialize(&account, opening).await.unwrap();
@@ -107,6 +116,16 @@ async fn concurrent_admission_and_restart_preserve_account_wide_capital() {
     assert_eq!(state.balances()["BNB"], dec!(1.8));
     assert_eq!(state.available("USDT"), Some(dec!(20)));
     assert!(state.reservations()[&order].cancel_requested);
+    let review = restarted.capital_review(&account).await.unwrap();
+    assert_eq!(review.assets["USDT"].reserved, dec!(39));
+    assert_eq!(review.assets["BNB"].cancel_pending_reserved, dec!(0.8));
+    assert_eq!(review.assets["USDT"].unencumbered, Some(dec!(20)));
+    assert_eq!(
+        review.cancel_pending_by_strategy[strategy]["USDT"],
+        dec!(39)
+    );
+    assert_eq!(review.cancel_pending_orders, 1);
+
     assert_eq!(
         restarted.apply(&account, op, &fill).await.unwrap(),
         CapitalOutcome::Applied
@@ -139,6 +158,9 @@ async fn concurrent_admission_and_restart_preserve_account_wide_capital() {
             .unwrap(),
         CapitalOutcome::Applied
     );
+    let released = restarted.capital_review(&account).await.unwrap();
+    assert_eq!(released.cancel_pending_orders, 0);
+    assert_eq!(released.assets["USDT"].unencumbered, Some(dec!(59)));
     assert_eq!(
         restarted
             .apply(

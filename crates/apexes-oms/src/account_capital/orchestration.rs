@@ -91,3 +91,16 @@ impl StrategyCapitalClient {
             .await
     }
 }
+
+impl AccountCapitalStore {
+    /// Trusted account-wide reader. Not a per-strategy authentication API.
+    pub async fn attribution_review(
+        &self,
+        account: &str,
+    ) -> Result<super::AccountAttributionReview, OmsError> {
+        self.verify(account)
+            .await?
+            .attribution_review()
+            .map_err(|reason| OmsError::InvalidRow { reason })
+    }
+}

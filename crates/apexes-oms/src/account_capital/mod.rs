@@ -2,13 +2,15 @@
 //! Not wired into existing single-strategy managed submission.
 
 mod attribution;
+mod capital_review;
 mod evidence;
 mod ledger;
 mod orchestration;
 mod persistence;
 mod report;
 
-pub use attribution::{StrategyAllocations, StrategyAttribution};
+pub use attribution::{AccountAttributionReview, StrategyAllocations, StrategyAttribution};
+pub use capital_review::{AccountCapitalReview, AssetCapitalReview};
 pub use ledger::{
     AccountCapitalState, Amounts, CapitalCommand, CapitalOutcome, ExecutionDebit, Reservation,
 };

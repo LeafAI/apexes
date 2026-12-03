@@ -12,6 +12,22 @@ use uuid::Uuid;
 
 const POSTGRES_URL: &str = "postgres://apexes:apexes@localhost:5432/apexes";
 
+async fn fixture_pool() -> PgPool {
+    match std::env::var("APEXES_ATTRIBUTION_TEST_POSTGRES_URL") {
+        Ok(url) => {
+            let pool = PgPool::connect(&url).await.unwrap();
+            let isolated:bool=sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'").fetch_one(&pool).await.unwrap();
+            assert!(
+                isolated,
+                "override requires disposable socket-only qualification cluster"
+            );
+            pool
+        }
+        Err(std::env::VarError::NotPresent) => PgPool::connect(POSTGRES_URL).await.unwrap(),
+        Err(e) => panic!("invalid database override: {e}"),
+    }
+}
+
 fn opening() -> Amounts {
     Amounts::from([
         ("USDT".into(), dec!(100)),
@@ -104,12 +120,24 @@ fn genesis_rejects_unassigned_or_duplicated_inventory_and_missing_marks() {
         Decimal::ZERO
     );
     assert!(state.strategy_attribution("unknown").is_err());
+    let review = state.attribution_review().unwrap();
+    assert_eq!(review.opening, opening());
+    assert_eq!(review.balances, opening());
+    assert_eq!(review.reference_marks, marks());
+    assert_eq!(review.reference_pnl, Decimal::ZERO);
+    assert_eq!(review.strategies.len(), 2);
+    assert!(
+        AccountCapitalState::new(opening())
+            .unwrap()
+            .attribution_review()
+            .is_err()
+    );
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn strategy_isolation_fee_attribution_and_restart() {
-    let store = AccountCapitalStore::new(PgPool::connect(POSTGRES_URL).await.unwrap())
+    let store = AccountCapitalStore::new(fixture_pool().await)
         .await
         .unwrap();
     let account = Uuid::new_v4().to_string();
@@ -232,10 +260,23 @@ async fn strategy_isolation_fee_attribution_and_restart() {
     );
     let expected_alpha = alpha.inspect().await.unwrap();
     let expected_beta = beta.inspect().await.unwrap();
+    let review = store.attribution_review(&account).await.unwrap();
+    assert_eq!(review.strategies["alpha"], expected_alpha);
+    assert_eq!(review.strategies["beta"], expected_beta);
+    assert_eq!(review.reference_pnl, dec!(-3));
+    assert_eq!(
+        review.native_fees,
+        Amounts::from([
+            ("USDT".into(), dec!(1)),
+            ("BTC".into(), dec!(0.01)),
+            ("BNB".into(), dec!(0.1))
+        ])
+    );
+
     drop(alpha);
     drop(beta);
     drop(store);
-    let restarted = AccountCapitalStore::new(PgPool::connect(POSTGRES_URL).await.unwrap())
+    let restarted = AccountCapitalStore::new(fixture_pool().await)
         .await
         .unwrap();
     restarted
@@ -244,6 +285,10 @@ async fn strategy_isolation_fee_attribution_and_restart() {
         .unwrap();
     let state = restarted.verify(&account).await.unwrap();
     assert_eq!(state.strategy_attribution("alpha").unwrap(), expected_alpha);
+    assert_eq!(
+        restarted.attribution_review(&account).await.unwrap(),
+        review
+    );
     assert_eq!(state.strategy_attribution("beta").unwrap(), expected_beta);
     assert_eq!(state.balances()["BTC"], dec!(1.19));
     assert_eq!(state.balances()["USDT"], dec!(79));
@@ -252,10 +297,10 @@ async fn strategy_isolation_fee_attribution_and_restart() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn independent_clients_race_under_shared_portfolio_limit() {
-    let store = AccountCapitalStore::new(PgPool::connect(POSTGRES_URL).await.unwrap())
+    let store = AccountCapitalStore::new(fixture_pool().await)
         .await
         .unwrap();
-    let independent = AccountCapitalStore::new(PgPool::connect(POSTGRES_URL).await.unwrap())
+    let independent = AccountCapitalStore::new(fixture_pool().await)
         .await
         .unwrap();
     let account = Uuid::new_v4().to_string();
