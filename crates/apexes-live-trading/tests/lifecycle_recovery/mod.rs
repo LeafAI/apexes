@@ -299,6 +299,9 @@ async fn restarted_reconciliation_never_infers_terminal_from_missing_exchange_or
         .with_kill_switch(health.clone());
     health.begin_reconciliation();
     assert!(manager.spot_inventory_fills().await.unwrap().is_empty());
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let initial_fill_progress = manager.fill_delivery_progress().unwrap();
+    let initial_terminal_progress = manager.terminal_delivery_progress().unwrap();
     for _ in 0..2 {
         assert!(manager.reconcile().await.unwrap().is_empty());
         assert_eq!(manager.open_orders()[&order].status, OrderStatus::New);
@@ -307,6 +310,24 @@ async fn restarted_reconciliation_never_infers_terminal_from_missing_exchange_or
             Some(exchange_id.as_str())
         );
         assert!(manager.terminal_evidence(order).await.unwrap().is_none());
+        let persisted: (String, Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT status, exchange_order_id, terminal_delivery_seq FROM orders WHERE id=$1",
+        )
+        .bind(order.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(persisted.0, "New");
+        assert_eq!(persisted.1.as_deref(), Some(exchange_id.as_str()));
+        assert_eq!(persisted.2, None);
+        assert_eq!(
+            manager.fill_delivery_progress().unwrap(),
+            initial_fill_progress
+        );
+        assert_eq!(
+            manager.terminal_delivery_progress().unwrap(),
+            initial_terminal_progress
+        );
         assert!(health.is_engaged());
     }
     gateway.force_register_exchange_order(
