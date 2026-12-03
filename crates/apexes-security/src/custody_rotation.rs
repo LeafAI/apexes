@@ -750,6 +750,16 @@ fn validate_file_identity(file: &File, path: &Path) -> Result<(), Refusal> {
 mod tests {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn private_tempdir() -> tempfile::TempDir {
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        assert_eq!(directory.path().metadata().unwrap().mode() & 0o7777, 0o700);
+        directory
+    }
 
     struct Fixtures {
         approval_a: Ed25519KeyPair,
@@ -834,7 +844,7 @@ mod tests {
     #[test]
     fn two_approver_key_rotation_is_durable_and_exact_retries_are_idempotent() {
         let fixtures = Fixtures::new();
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_tempdir();
         let path = directory.path().join("rotation.jsonl");
         let journal =
             RotationJournal::open(&path, fixtures.genesis.clone(), fixtures.policy.clone())
@@ -869,7 +879,7 @@ mod tests {
     #[test]
     fn stale_head_tampered_retry_and_unapproved_signatures_refuse() {
         let fixtures = Fixtures::new();
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_tempdir();
         let path = directory.path().join("rotation.jsonl");
         let journal =
             RotationJournal::open(&path, fixtures.genesis.clone(), fixtures.policy.clone())
@@ -1008,7 +1018,7 @@ mod tests {
     #[test]
     fn external_head_detects_rollback_and_corrupt_or_partial_records_are_not_repaired() {
         let fixtures = Fixtures::new();
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_tempdir();
         let path = directory.path().join("rotation.jsonl");
         let journal =
             RotationJournal::open(&path, fixtures.genesis.clone(), fixtures.policy.clone())
@@ -1035,7 +1045,7 @@ mod tests {
         use std::sync::{Arc, Barrier};
         use std::thread;
         let fixtures = Fixtures::new();
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_tempdir();
         let path = directory.path().join("rotation.jsonl");
         let genesis = RotationHead::genesis(fixtures.genesis.clone());
         let journal_a =
@@ -1081,7 +1091,7 @@ mod tests {
     #[test]
     fn tampered_record_digest_and_invalid_genesis_receipt_refuse() {
         let fixtures = Fixtures::new();
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_tempdir();
         let path = directory.path().join("rotation.jsonl");
         let journal =
             RotationJournal::open(&path, fixtures.genesis.clone(), fixtures.policy.clone())
@@ -1109,11 +1119,12 @@ mod tests {
 
     #[test]
     fn unsafe_leaf_and_parent_are_refused() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
         let fixtures = Fixtures::new();
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_tempdir();
         let target = directory.path().join("target");
         std::fs::write(&target, b"").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
         let alias = directory.path().join("alias");
         symlink(&target, &alias).unwrap();
         assert!(
@@ -1136,6 +1147,10 @@ mod tests {
                 .is_err()
         );
         std::fs::remove_file(&hardlink).unwrap();
+        assert!(
+            RotationJournal::open(&target, fixtures.genesis.clone(), fixtures.policy.clone())
+                .is_ok()
+        );
         let path = directory.path().join("rotation.jsonl");
         std::fs::write(&path, b"").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
