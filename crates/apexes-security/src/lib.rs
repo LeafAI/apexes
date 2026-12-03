@@ -7,10 +7,12 @@
 //! - [`AuditLog`]: append-only JSON-lines record of who did what, synced
 //!   to disk per record (control commands are rare and each matters).
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -339,19 +341,54 @@ pub struct AuditLog {
     file: Mutex<File>,
 }
 
+#[cfg(unix)]
+fn validate_audit_identity(file: &File, path: &Path) -> io::Result<()> {
+    let held = file.metadata()?;
+    let named = std::fs::symlink_metadata(path)?;
+    for meta in [&held, &named] {
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.mode() & 0o7037 != 0
+        {
+            return Err(io::Error::other(
+                "unsafe audit file identity or permissions",
+            ));
+        }
+    }
+    if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+        return Err(io::Error::other("audit file identity changed"));
+    }
+    Ok(())
+}
+
 impl AuditLog {
     /// Opens for append, creating parent directories as needed.
     /// New Unix files have mode 0600 (subject to umask); existing modes
-    /// are unchanged and must be secured by the operator.
+    /// are unchanged; Unix rejects unsafe identities and permissions.
     pub fn open(path: &Path) -> std::io::Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let mut options = OpenOptions::new();
-        options.create(true).append(true);
         #[cfg(unix)]
-        options.mode(0o600);
-        let file = options.open(path)?;
+        let file = {
+            use rustix::fs::{Mode, OFlags};
+            let fd = rustix::fs::open(
+                path,
+                OFlags::WRONLY
+                    | OFlags::APPEND
+                    | OFlags::CREATE
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?;
+            let file = File::from(fd);
+            validate_audit_identity(&file, path)?;
+            file
+        };
+        #[cfg(not(unix))]
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(Self {
             file: Mutex::new(file),
         })

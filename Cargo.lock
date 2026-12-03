@@ -759,6 +759,7 @@ dependencies = [
  "chrono",
  "hex",
  "ring",
+ "rustix 1.1.4",
  "serde_json",
  "sha2 0.10.9",
  "socket2",
