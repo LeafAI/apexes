@@ -184,6 +184,28 @@ not proof of execution, source authenticity or profitability. Run the existing
 Drift integration test now exports, encodes, decodes and imports this portable
 closure, removes the original temporary fixture store, and independently reruns
 the actual backtest with the retained inputs. No live orders or production data
-are accessed. On 2026-12-03, all 24 research tests and 15 Trend Guard integration
+are accessed. On 2026-12-03, all 24 research tests and 17 Trend Guard integration
 tests passed, with strict Clippy for both targets. Synthetic inputs and the
 caller-provided executor identity remain explicit limitations.
+
+### Hosted CI coverage
+
+The repository CI workflow includes this qualification in its normal pull-request
+checks, not only in a local or manually dispatched workflow. PR #615's hosted
+workflow passed all `lint`, `test`, `docker` and aggregate `CI Checks` jobs; its
+workspace test job includes all 24 research tests and the retained-input Trend
+Guard integration suite. The `lint` job runs
+`cargo clippy --workspace --all-targets --locked`, which includes
+`apexes-research` and the backtest integration crate. The `test` job's
+`Remaining workspace tests` step runs `cargo test --workspace --locked` while
+excluding only `apexes-chart`, `apexes-oms`, `apexes-ems`, and
+`apexes-live-trading`; therefore it includes all `apexes-research` tests and the
+`trend_guard_baseline` retained-input replay suite. The latter exercises
+versioned V1 strategy inputs, synthetic dataset, hypothesis, nonzero frozen
+fees, exact runtime/seed/config identity, result receipt inspection, portable
+closure transfer to a separate store, deletion of the original store and replay
+with the unchanged executor. These are reproducibility and integrity checks over
+synthetic data, not external historical-source or trading-profitability evidence.
+The F05.01 implementation and qualification scope is complete; the documented
+synthetic-data, provider-authenticity and caller-declared executor limitations
+remain explicit and are not promoted to stronger claims.
