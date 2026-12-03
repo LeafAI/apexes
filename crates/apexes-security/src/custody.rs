@@ -189,6 +189,7 @@ pub mod broker {
     use super::{KeyBinding, MAX_MESSAGE_BYTES, Provider, Refusal};
     use socket2::{Domain, SockAddr, Socket, Type};
     use std::io::{Read, Write};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -237,6 +238,29 @@ pub mod broker {
         Err(Refusal::Unavailable)
     }
 
+    fn socket_identity(
+        path: &std::path::Path,
+        expected_uid: u32,
+    ) -> Result<(u64, u64, u32, i64, i64), Refusal> {
+        let meta = std::fs::symlink_metadata(path).map_err(|_| Refusal::Unavailable)?;
+        // Group access can be necessary for a distinct client UID. The
+        // operator controls group membership; never allow other-user access.
+        if !meta.file_type().is_socket()
+            || meta.uid() != expected_uid
+            || meta.nlink() != 1
+            || meta.mode() & 0o007 != 0
+        {
+            return Err(Refusal::Unavailable);
+        }
+        Ok((
+            meta.dev(),
+            meta.ino(),
+            meta.mode(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        ))
+    }
+
     fn remaining(deadline: Instant) -> Result<Duration, Refusal> {
         deadline
             .checked_duration_since(Instant::now())
@@ -261,6 +285,7 @@ pub mod broker {
             request.extend_from_slice(version);
             request.extend_from_slice(message);
             let deadline = Instant::now() + TIMEOUT;
+            let identity = socket_identity(&self.socket, self.expected_uid)?;
             let socket =
                 Socket::new(Domain::UNIX, Type::STREAM, None).map_err(|_| Refusal::Unavailable)?;
             socket
@@ -270,7 +295,9 @@ pub mod broker {
                 )
                 .map_err(|_| Refusal::Unavailable)?;
             let mut stream: UnixStream = socket.into();
-            if peer_uid(&stream)? != self.expected_uid {
+            if peer_uid(&stream)? != self.expected_uid
+                || socket_identity(&self.socket, self.expected_uid)? != identity
+            {
                 return Err(Refusal::Unavailable);
             }
             let mut sent = 0;
@@ -449,6 +476,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("signer.sock");
         let listener = UnixListener::bind(&path).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let fixture = Fixture::new(4);
         let binding = fixture.binding("wallet-v1", Purpose::SolanaMessage);
         let worker = std::thread::spawn(move || {
