@@ -14,7 +14,7 @@
     "2026-12-01T08:00:00Z",
     "2026-12-01T16:00:00Z"
   ],
-  "publication_time_note": "The historical funding endpoint exposes fundingTime but no separate publication timestamp. One record has fundingTime 7 ms after the scheduled 16:00 UTC boundary; the retained minute mark-price kline opens exactly at the scheduled boundary and matches the reported markPrice. The backtest fixture models final-rate availability at the scheduled settlement boundary only; it does not claim pre-boundary availability.",
+  "publication_time_note": "The historical funding endpoint exposes fundingTime but no separate publication timestamp. The 16:00 record reports fundingTime 7 ms after the scheduled boundary. Independent one-minute mark-price candles are retained at all three scheduled boundaries; each reported funding markPrice must lie within its candle low/high range. The backtest fixture models final-rate availability at the scheduled settlement boundary only and does not claim pre-boundary availability.",
   "files": {
     "funding-rate.json": {
       "sha256": "0b4b4fd6bfa6eb17f4477dccc3906d93b0d972f253730895e50b85533bf265f6",

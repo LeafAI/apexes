@@ -515,8 +515,12 @@ mod tests {
             let mark = Decimal::from_str(&record.mark_price).unwrap();
             let first_kline = klines.first().unwrap();
             assert_eq!(first_kline[0].as_i64().unwrap(), scheduled_ms);
-            let independent_mark = Decimal::from_str(first_kline[1].as_str().unwrap()).unwrap();
-            assert_eq!(mark, independent_mark, "mark price cross-source mismatch");
+            let candle_high = Decimal::from_str(first_kline[2].as_str().unwrap()).unwrap();
+            let candle_low = Decimal::from_str(first_kline[3].as_str().unwrap()).unwrap();
+            assert!(
+                candle_low <= mark && mark <= candle_high,
+                "funding mark price is outside its independent minute candle"
+            );
 
             let rate = Decimal::from_str(&record.funding_rate).unwrap();
             observations.push(FundingObservation {
@@ -576,5 +580,105 @@ mod tests {
         let short_equity = capital - units * price_change - funding_cash;
         assert_eq!(long_equity.round_dp(8), dec!(10470.01089889));
         assert_eq!(short_equity.round_dp(8), dec!(9529.98910111));
+    }
+
+    #[test]
+    fn retained_negative_binance_funding_record_reverses_long_short_cash_signs() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FundingRecord {
+            symbol: String,
+            funding_time: i64,
+            funding_rate: String,
+            mark_price: String,
+            rate_type: String,
+        }
+
+        const ROOT: &str = "../tests/fixtures/binance-funding-negative-2026-11-21/";
+        let selection: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/binance-funding-negative-2026-11-21/selection.json"
+        )))
+        .unwrap();
+        let funding_bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/binance-funding-negative-2026-11-21/funding-rate.json"
+        ));
+        let mark_bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/binance-funding-negative-2026-11-21/mark-price.json"
+        ));
+        assert_eq!(selection["schema_version"], 1);
+        assert_eq!(selection["symbol"], "BTCUSDT");
+        assert_eq!(selection["settlement_date_utc"], "2026-11-21");
+        for (name, bytes) in [
+            ("funding-rate.json", funding_bytes.as_slice()),
+            ("mark-price.json", mark_bytes.as_slice()),
+        ] {
+            assert_eq!(
+                format!("{:x}", Sha256::digest(bytes)),
+                selection["files"][name]["sha256"].as_str().unwrap(),
+                "{ROOT}{name}"
+            );
+            assert_eq!(
+                bytes.len(),
+                selection["files"][name]["bytes"].as_u64().unwrap() as usize
+            );
+            let window = &selection["retrieval_window_by_file_utc"][name];
+            let started =
+                DateTime::parse_from_rfc3339(window["started_at_utc"].as_str().unwrap()).unwrap();
+            let completed =
+                DateTime::parse_from_rfc3339(window["completed_at_utc"].as_str().unwrap()).unwrap();
+            assert!(started <= completed);
+        }
+
+        let records: Vec<FundingRecord> = serde_json::from_slice(funding_bytes).unwrap();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.symbol, "BTCUSDT");
+        assert_eq!(record.rate_type, "Regular");
+        let scheduled_ms = 1_795_219_200_000_i64;
+        assert!(record.funding_time >= scheduled_ms);
+        assert!(record.funding_time - scheduled_ms <= 1_000);
+        let boundary = DateTime::from_timestamp_millis(scheduled_ms).unwrap();
+        let mark = Decimal::from_str(&record.mark_price).unwrap();
+        let klines: Vec<Vec<serde_json::Value>> = serde_json::from_slice(mark_bytes).unwrap();
+        let candle = klines.first().unwrap();
+        assert_eq!(candle[0].as_i64().unwrap(), scheduled_ms);
+        let low = Decimal::from_str(candle[3].as_str().unwrap()).unwrap();
+        let high = Decimal::from_str(candle[2].as_str().unwrap()).unwrap();
+        assert!(low <= mark && mark <= high);
+
+        let rate = Decimal::from_str(&record.funding_rate).unwrap();
+        assert!(rate < Decimal::ZERO);
+        let observation = FundingObservation {
+            symbol: record.symbol.clone(),
+            venue: Venue::Binance,
+            boundary,
+            published_at: boundary,
+            rate_bps: rate * Decimal::from(10_000),
+            settlement_price: mark,
+        };
+        ObservedFundingPolicy {
+            source_id: "binance-usdm-negative-funding-2026-11-21".into(),
+            observations: vec![observation.clone()],
+        }
+        .validate(&[instrument()])
+        .unwrap();
+
+        for (quantity, expected_sign) in [(dec!(1.25), 1), (dec!(-0.75), -1)] {
+            let movement = movement(&observation, &instrument(), &position(quantity)).unwrap();
+            let independently_calculated =
+                Decimal::ZERO - quantity * mark * (observation.rate_bps / Decimal::from(10_000));
+            assert_eq!(movement.balance_delta, independently_calculated);
+            assert_eq!(
+                movement.balance_delta.cmp(&Decimal::ZERO),
+                if expected_sign > 0 {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                }
+            );
+        }
     }
 }

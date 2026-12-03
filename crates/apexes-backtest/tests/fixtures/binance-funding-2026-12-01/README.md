@@ -17,10 +17,11 @@ The test checks every digest before parsing any record.
 The three returned records are all `Regular` funding records. The 16:00
 record reports `fundingTime` seven milliseconds after the scheduled boundary;
 the corresponding independent mark-price candle opens at the scheduled
-boundary and its open price equals the funding record's `markPrice`. The
-regression test permits at most 1,000 ms of timestamp jitter, normalizes to the
-scheduled eight-hour boundary, and still requires the independently observed
-mark-price candle to match exactly.
+boundary. The regression test permits at most 1,000 ms of timestamp jitter,
+normalizes to the scheduled eight-hour boundary, and requires each funding
+`markPrice` to lie within the independently observed candle's low/high range.
+The candle open need not equal the funding-time mark when the API timestamp is
+slightly after the boundary.
 
 ## Accounting and benchmark cross-checks
 
