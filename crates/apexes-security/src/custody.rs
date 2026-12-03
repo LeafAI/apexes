@@ -197,16 +197,44 @@ pub mod broker {
 
     pub struct LocalBroker {
         socket: PathBuf,
+        expected_uid: u32,
     }
 
     impl LocalBroker {
-        pub fn new(socket: PathBuf) -> Result<Self, Refusal> {
+        pub fn new(socket: PathBuf, expected_uid: u32) -> Result<Self, Refusal> {
             if !socket.is_absolute() {
                 return Err(Refusal::InvalidBinding);
             }
             SockAddr::unix(&socket).map_err(|_| Refusal::InvalidBinding)?;
-            Ok(Self { socket })
+            Ok(Self {
+                socket,
+                expected_uid,
+            })
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn peer_uid(stream: &UnixStream) -> Result<u32, Refusal> {
+        rustix::net::sockopt::socket_peercred(stream)
+            .map(|credentials| credentials.uid.as_raw())
+            .map_err(|_| Refusal::Unavailable)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn peer_uid(stream: &UnixStream) -> Result<u32, Refusal> {
+        use std::os::fd::AsRawFd;
+        let (mut uid, mut gid) = (0, 0);
+        // SAFETY: the stream owns a live descriptor and both output pointers
+        // reference initialized, writable uid_t/gid_t storage for this call.
+        if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+            return Err(Refusal::Unavailable);
+        }
+        Ok(uid)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn peer_uid(_: &UnixStream) -> Result<u32, Refusal> {
+        Err(Refusal::Unavailable)
     }
 
     fn remaining(deadline: Instant) -> Result<Duration, Refusal> {
@@ -242,6 +270,9 @@ pub mod broker {
                 )
                 .map_err(|_| Refusal::Unavailable)?;
             let mut stream: UnixStream = socket.into();
+            if peer_uid(&stream)? != self.expected_uid {
+                return Err(Refusal::Unavailable);
+            }
             let mut sent = 0;
             while sent < request.len() {
                 stream
@@ -443,7 +474,10 @@ mod tests {
                 }
             }
         });
-        let signer = VerifiedSigner::new(binding, broker::LocalBroker::new(path).unwrap());
+        let signer = VerifiedSigner::new(
+            binding,
+            broker::LocalBroker::new(path, rustix::process::geteuid().as_raw()).unwrap(),
+        );
         assert!(signer.sign(Purpose::SolanaMessage, b"test-message").is_ok());
         assert_eq!(
             signer.sign(Purpose::SolanaMessage, b"test-message"),
