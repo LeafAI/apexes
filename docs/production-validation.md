@@ -184,3 +184,14 @@ restrictive umask may cause refusal rather than a usable output. Trusted
 ancestors and an immutable destination under a cooperating writer remain
 required. These checks do not guarantee storage hardware durability or an
 atomic snapshot against hostile writers. Every initialized gate stays blocked.
+
+### Review-wide evidence revalidation (#572)
+
+The verifier retains bounded identity records for previously passed gates
+and checks their named directory and leaf identities again after all gate
+reads. No second full hash pass is required. Observed late changes refuse
+completeness; invalid Unicode path errors use fixed diagnostics. Manifest
+JSON rejects noninteger and nonfinite numbers. Trusted immutable inputs
+and ancestors are still required: the checks are sequential, not an
+atomic snapshot, and cannot establish evidence authenticity or authorize
+any deployment.

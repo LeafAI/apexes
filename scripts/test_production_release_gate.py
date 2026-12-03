@@ -207,6 +207,69 @@ class ReleaseGateTests(unittest.TestCase):
         with patch.object(gate, "read_regular", side_effect=replace_directory), self.assertRaises(ValueError):
             self.check()
 
+    def test_earlier_evidence_mutation_during_later_gate_refused(self):
+        target = self.root / self.manifest["gates"]["workspace_ci"]["evidence"]
+        original = gate.digest_file
+        def changed(fd, relative, observed=None):
+            result = original(fd, relative, observed)
+            if relative == self.manifest["gates"]["critical_defects"]["evidence"]:
+                target.write_bytes(b"late mutation")
+            return result
+        with patch.object(gate, "digest_file", side_effect=changed):
+            result = self.check()
+        self.assertFalse(result["dossier_complete"])
+        self.assertEqual(result["failures"], [{"gate": "workspace_ci", "reason": "previously reviewed evidence changed"}])
+
+    def test_unencodable_evidence_path_has_fixed_failure(self):
+        self.manifest["gates"]["workspace_ci"]["evidence"] = "private-\ud800-path"
+        result = self.check()
+        self.assertEqual(result["failures"], [{"gate": "workspace_ci", "reason": "cannot read evidence"}])
+
+    def test_late_nested_directory_change_refused(self):
+        entry = self.manifest["gates"]["workspace_ci"]
+        nested = self.root / "nested"
+        nested.mkdir()
+        (self.root / entry["evidence"]).rename(nested / "evidence")
+        entry["evidence"] = "nested/evidence"
+        original = gate.digest_file
+        def changed(fd, relative, observed=None):
+            result = original(fd, relative, observed)
+            if relative == self.manifest["gates"]["critical_defects"]["evidence"]:
+                (nested / "extra").touch()
+            return result
+        with patch.object(gate, "digest_file", side_effect=changed):
+            result = self.check()
+        self.assertFalse(result["dossier_complete"])
+        self.assertEqual(result["failures"], [{"gate": "workspace_ci", "reason": "previously reviewed evidence changed"}])
+
+    def test_late_nested_symlink_refused_without_reading_target(self):
+        entry = self.manifest["gates"]["workspace_ci"]
+        nested = self.root / "nested"
+        nested.mkdir()
+        (self.root / entry["evidence"]).rename(nested / "evidence")
+        entry["evidence"] = "nested/evidence"
+        original = gate.digest_file
+        def changed(fd, relative, observed=None):
+            result = original(fd, relative, observed)
+            if relative == self.manifest["gates"]["critical_defects"]["evidence"]:
+                (nested / "evidence").rename(nested / "old")
+                (nested / "evidence").symlink_to(nested / "old")
+            return result
+        with patch.object(gate, "digest_file", side_effect=changed):
+            result = self.check()
+        self.assertFalse(result["dossier_complete"])
+        self.assertEqual(result["failures"], [{"gate": "workspace_ci", "reason": "previously reviewed evidence changed"}])
+
+    def test_manifest_rejects_noninteger_numbers_before_gate_review(self):
+        path = self.root / "dossier.json"
+        for token in ("1.0", "NaN", "Infinity", "1e999"):
+            raw = json.dumps(self.manifest).replace('"schema_version": 1', '"schema_version": ' + token).encode()
+            path.write_bytes(raw)
+            with self.subTest(token=token), patch.object(gate, "check_open") as review:
+                with self.assertRaises(ValueError):
+                    verify_manifest(path, COMMIT, RELEASE, hashlib.sha256(raw).hexdigest())
+                review.assert_not_called()
+
     def test_manifest_replacement_and_non_utf8_refused(self):
         path = self.root / "dossier.json"
         raw = json.dumps(self.manifest).encode()
