@@ -188,6 +188,16 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check()
 
+    def test_duplicate_component_capture_does_not_count_as_separate_generation(self):
+        first = self.inventory["pairs"][1]
+        pair = self.pair("overlap", 1)
+        pair["postgres"]["captured_at"] -= 1
+        self.assertNotEqual(min(pair[e]["captured_at"] for e in b.ENGINES),
+                            min(first[e]["captured_at"] for e in b.ENGINES))
+        self.inventory["pairs"].append(pair)
+        with self.assertRaisesRegex(ValueError, "duplicate engine capture time"):
+            self.check()
+
     def test_cli_pinned_metadata_and_no_file_mutation(self):
         policy = b.canonical(self.policy)
         inventory = b.canonical(self.inventory)

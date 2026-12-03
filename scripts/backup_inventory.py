@@ -160,6 +160,7 @@ def validate_inventory_fd(inventory, policy, as_of, root):
     require(type(pairs) is list and 0 < len(pairs) <= MAX_PAIRS,
             "invalid inventory size")
     used, ids, hashes, captures = set(), set(), set(), set()
+    engine_captures = {engine: set() for engine in ENGINES}
     validated = []
     observed = {}
     for pair in pairs:
@@ -172,7 +173,10 @@ def validate_inventory_fd(inventory, policy, as_of, root):
             artifact = pair[engine]
             fields(artifact, ("kind", "captured_at", "file", "bytes", "sha256"))
             require(artifact["kind"] == "full", "only full backups supported")
-            times.append(integer(artifact["captured_at"], 1, as_of))
+            captured = integer(artifact["captured_at"], 1, as_of)
+            require(captured not in engine_captures[engine], "duplicate engine capture time")
+            engine_captures[engine].add(captured)
+            times.append(captured)
             spec = {key: artifact[key] for key in ("file", "bytes", "sha256")}
             checked_file(root, spec, used, observed=observed)
             key = spec["sha256"]
