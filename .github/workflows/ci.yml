@@ -50,7 +50,9 @@ jobs:
       - name: Test backup inventory and retention review
         run: python3 -m unittest discover -s scripts -p test_backup_inventory.py -v
       - name: Test production release evidence gate
-        run: python3 -m unittest discover -s scripts -p test_production_release_gate.py -v
+        run: |
+          python3 -m unittest discover -s scripts -p test_production_release_gate.py -v
+          python3 -m unittest discover -s scripts -p test_initialize_production_dossier.py -v
       - name: Test internal post-trade export integrity
         run: python3 -m unittest discover -s scripts -p test_report_export.py -v
       - name: Test shadow canary release policy
