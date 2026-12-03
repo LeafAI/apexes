@@ -97,6 +97,10 @@ def unique_object(pairs):
     return result
 
 
+def refuse_noninteger(_):
+    raise ValueError("noninteger recovery receipt number")
+
+
 def read_receipt(path):
     # CI downloads into private directories. Pin the parent while reading.
     path = Path(path)
@@ -114,7 +118,8 @@ def read_receipt(path):
         require(before == identity(os.fstat(root)) == identity(path.parent.lstat()))
     finally:
         os.close(root)
-    return json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object), digest(raw)
+    return json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object,
+                      parse_float=refuse_noninteger, parse_constant=refuse_noninteger), digest(raw)
 
 
 def combine(postgres, clickhouse, run_id, commit):
