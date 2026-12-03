@@ -8,7 +8,7 @@ mod orchestration;
 mod persistence;
 mod report;
 
-pub use attribution::{StrategyAllocations, StrategyAttribution};
+pub use attribution::{AccountAttributionReview, StrategyAllocations, StrategyAttribution};
 pub use ledger::{
     AccountCapitalState, Amounts, CapitalCommand, CapitalOutcome, ExecutionDebit, Reservation,
 };

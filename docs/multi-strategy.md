@@ -57,3 +57,24 @@ authenticated identity, atomic integration with actual OMS dispatch and
 exchange fill persistence, authoritative reconciliation, strategy
 checkpoints, transfers and realized cost-basis P&L remain outstanding.
 The authoritative F06.03 feature row is unchanged.
+
+## Coherent account attribution review
+
+`AccountCapitalStore::attribution_review(account)` derives every strategy
+projection from one replay-verified account state. The result retains the
+frozen flag, common reference marks, opening/current native inventory,
+aggregate native fees and reference P&L, and all strategy order/fill details.
+It checks complete ownership counts and independently reconciles summed
+strategy reference value to account reference value. Overflow, missing
+partitions, incomplete ownership or inconsistent valuation refuse the review;
+there is no inferred attribution or correction. This account-wide interface
+is for trusted readers, not a strategy authentication boundary. It exposes
+historical local evidence rather than live exchange completeness or current
+execution authority. Large retained journals remain subject to existing
+ledger replay costs.
+
+2026-12-03: 47 OMS unit tests and all three strategy attribution integration
+cases passed, including both service-dependent cases on a disposable
+socket-only PostgreSQL 17 qualification cluster. The extended restart
+case verifies exact account/strategy value and fee reconciliation before and
+after restart. Strict all-target OMS Clippy and formatting passed.

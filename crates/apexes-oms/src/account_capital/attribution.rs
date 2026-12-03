@@ -24,6 +24,20 @@ pub struct StrategyAttribution {
     pub reference_pnl: Decimal,
 }
 
+/// One account's strategy partitions at one ledger boundary. Reference
+/// value is not realized cost-basis or live mark-to-market P&L.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountAttributionReview {
+    pub frozen: bool,
+    pub reference_marks: Amounts,
+    pub opening: Amounts,
+    pub balances: Amounts,
+    pub native_fees: Amounts,
+    pub reference_pnl: Decimal,
+    pub strategies: BTreeMap<String, StrategyAttribution>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AttributionState {
@@ -42,7 +56,7 @@ pub(super) fn total(allocations: &StrategyAllocations) -> Option<Amounts> {
     Some(totals)
 }
 
-fn value(balances: &Amounts, marks: &Amounts) -> Option<Decimal> {
+pub(super) fn value(balances: &Amounts, marks: &Amounts) -> Option<Decimal> {
     balances
         .iter()
         .try_fold(Decimal::ZERO, |sum, (asset, amount)| {

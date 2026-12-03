@@ -5,7 +5,10 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::attribution::{AttributionState, StrategyAllocations, StrategyAttribution, total};
+use super::attribution::{
+    AccountAttributionReview, AttributionState, StrategyAllocations, StrategyAttribution, total,
+    value,
+};
 
 pub type Amounts = BTreeMap<String, Decimal>;
 
@@ -210,6 +213,56 @@ impl AccountCapitalState {
             .map(|(id, fill)| (id.clone(), fill.clone()))
             .collect();
         attribution.report(strategy, orders, fills, self.frozen)
+    }
+
+    /// All strategy reports are derived from this same state, not separate
+    /// database reads. Reject incomplete ownership or valuation evidence.
+    pub fn attribution_review(&self) -> Result<AccountAttributionReview, String> {
+        let attribution = self
+            .attribution
+            .as_ref()
+            .ok_or("account has no strategy partition")?;
+        self.validate_attribution()?;
+        let opening = total(&attribution.opening).ok_or("opening sum overflow")?;
+        let mut strategies = BTreeMap::new();
+        let mut native_fees = Amounts::new();
+        let mut reference_pnl = Decimal::ZERO;
+        let mut order_count = 0usize;
+        let mut fill_count = 0usize;
+        for strategy in attribution.balances.keys() {
+            let report = self.strategy_attribution(strategy)?;
+            order_count = order_count
+                .checked_add(report.orders.len())
+                .ok_or("order count overflow")?;
+            fill_count = fill_count
+                .checked_add(report.fills.len())
+                .ok_or("fill count overflow")?;
+            for (asset, fee) in &report.fees {
+                add(&mut native_fees, asset, *fee).ok_or("fee sum overflow")?;
+            }
+            reference_pnl = reference_pnl
+                .checked_add(report.reference_pnl)
+                .ok_or("reference P&L sum overflow")?;
+            strategies.insert(strategy.clone(), report);
+        }
+        if order_count != self.reservations.len() || fill_count != self.fills.len() {
+            return Err("incomplete order or fill attribution".into());
+        }
+        let account_pnl = value(&self.balances, &attribution.marks)
+            .and_then(|closing| closing.checked_sub(value(&opening, &attribution.marks)?))
+            .ok_or("account reference valuation unavailable")?;
+        if account_pnl != reference_pnl {
+            return Err("strategy reference value does not reconcile to account".into());
+        }
+        Ok(AccountAttributionReview {
+            frozen: self.frozen,
+            reference_marks: attribution.marks.clone(),
+            opening,
+            balances: self.balances.clone(),
+            native_fees,
+            reference_pnl,
+            strategies,
+        })
     }
 
     fn validate_attribution(&self) -> Result<(), String> {
