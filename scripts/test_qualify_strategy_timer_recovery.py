@@ -66,6 +66,9 @@ class QualificationTests(unittest.TestCase):
             (output.replace("1 passed", "0 passed"), 0),
             (output.replace("0 ignored", "1 ignored"), 0),
             (output.replace("... ok", "... FAILED"), 0),
+            (output + summary, 0),
+            (output + f"test {name} ... ok\n", 0),
+            (output + "test extra ... FAILED\n", 0),
         ]:
             with self.subTest(text=text, code=code):
                 with self.assertRaises(RuntimeError):
