@@ -5,6 +5,7 @@ use apexes_core::binance_network::BinanceNetwork;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
+use std::io::{Read, Write};
 use uuid::Uuid;
 
 use crate::LiveRiskLimits;
@@ -14,6 +15,7 @@ const MIGRATION: &str = include_str!("../migrations/0001_account_catalog.sql");
 const MAX_PAYLOAD: usize = 65536;
 const MAX_HISTORY_ROWS: i64 = 1024;
 const MAX_HISTORY_BYTES: i64 = 32 * 1024 * 1024;
+pub const MAX_CATALOG_WIRE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {
@@ -68,6 +70,109 @@ pub struct StoredConfig {
 pub struct CatalogHistory {
     pub identity: AccountIdentity,
     pub revisions: Vec<StoredConfig>,
+}
+
+/// Independently retained account identity and complete ordered receipts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogSelection {
+    pub identity: AccountIdentity,
+    pub receipts: Vec<ConfigReceipt>,
+}
+
+/// Exact retained database payloads, not reserialized typed configurations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogHistoryEvidence {
+    schema_version: u32,
+    identity: AccountIdentity,
+    rows: Vec<(i64, String, String)>,
+}
+
+impl CatalogSelection {
+    pub fn validate(&self) -> Result<(), CatalogError> {
+        self.identity.validate()?;
+        if self.receipts.len() > MAX_HISTORY_ROWS as usize
+            || self.receipts.iter().enumerate().any(|(i, r)| {
+                r.account_id != self.identity.account_id
+                    || r.revision != i as i64 + 1
+                    || r.sha256.len() != 64
+                    || !r
+                        .sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        {
+            return Err(CatalogError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+impl CatalogHistoryEvidence {
+    pub fn verify(&self, selection: &CatalogSelection) -> Result<CatalogHistory, CatalogError> {
+        selection.validate()?;
+        if self.schema_version != 1
+            || self.rows.len() != selection.receipts.len()
+            || self.identity != selection.identity
+        {
+            return Err(CatalogError::Conflict);
+        }
+        let mut bytes = 0usize;
+        let mut revisions = Vec::with_capacity(self.rows.len());
+        for (row, receipt) in self.rows.iter().zip(&selection.receipts) {
+            bytes = bytes
+                .saturating_add(row.1.len())
+                .saturating_add(row.2.len());
+            if bytes > MAX_HISTORY_BYTES as usize {
+                return Err(CatalogError::Invalid);
+            }
+            let stored = decode(self.identity.clone(), row.clone())?;
+            if &stored.receipt != receipt {
+                return Err(CatalogError::Conflict);
+            }
+            revisions.push(stored);
+        }
+        Ok(CatalogHistory {
+            identity: self.identity.clone(),
+            revisions,
+        })
+    }
+
+    pub fn encode(&self, selection: &CatalogSelection) -> Result<Vec<u8>, CatalogError> {
+        self.verify(selection)?;
+        struct Bounded(Vec<u8>);
+        impl Write for Bounded {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if bytes.len() > MAX_CATALOG_WIRE_BYTES.saturating_sub(self.0.len()) {
+                    return Err(std::io::Error::other("catalog wire capacity exceeded"));
+                }
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = Bounded(Vec::new());
+        serde_json::to_writer(&mut out, self).map_err(|_| CatalogError::Invalid)?;
+        Ok(out.0)
+    }
+
+    pub fn decode(reader: impl Read, selection: &CatalogSelection) -> Result<Self, CatalogError> {
+        selection.validate()?;
+        let mut bytes = Vec::new();
+        reader
+            .take(MAX_CATALOG_WIRE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| CatalogError::Invalid)?;
+        if bytes.len() > MAX_CATALOG_WIRE_BYTES {
+            return Err(CatalogError::Invalid);
+        }
+        let evidence: Self = serde_json::from_slice(&bytes).map_err(|_| CatalogError::Invalid)?;
+        evidence.verify(selection)?;
+        Ok(evidence)
+    }
 }
 
 #[derive(Clone)]
@@ -292,20 +397,21 @@ impl AccountCatalog {
         expected_identity: &AccountIdentity,
         expected: &[ConfigReceipt],
     ) -> Result<CatalogHistory, CatalogError> {
-        expected_identity.validate()?;
-        if expected.len() > MAX_HISTORY_ROWS as usize
-            || expected.iter().enumerate().any(|(i, r)| {
-                r.account_id != expected_identity.account_id
-                    || r.revision != i as i64 + 1
-                    || r.sha256.len() != 64
-                    || !r
-                        .sha256
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-        {
-            return Err(CatalogError::Invalid);
-        }
+        let selection = CatalogSelection {
+            identity: expected_identity.clone(),
+            receipts: expected.to_vec(),
+        };
+        self.export_history(&selection).await?.verify(&selection)
+    }
+
+    /// Export exact retained bytes from one verified read-only snapshot.
+    pub async fn export_history(
+        &self,
+        selection: &CatalogSelection,
+    ) -> Result<CatalogHistoryEvidence, CatalogError> {
+        selection.validate()?;
+        let expected_identity = &selection.identity;
+        let expected = &selection.receipts;
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
@@ -330,22 +436,14 @@ impl AccountCatalog {
             return Err(CatalogError::Conflict);
         }
         let rows: Vec<(i64,String,String)> = sqlx::query_as("SELECT revision,payload,sha256 FROM apexes_catalog_configs WHERE account_id=$1 ORDER BY revision").bind(expected_identity.account_id).fetch_all(&mut *tx).await?;
-        let mut revisions = Vec::with_capacity(expected.len());
-        for (row, receipt) in rows.into_iter().zip(expected) {
-            let stored = decode(expected_identity.clone(), row)?;
-            if stored.receipt != *receipt {
-                return Err(CatalogError::Conflict);
-            }
-            revisions.push(stored);
-        }
-        if revisions.len() != expected.len() {
-            return Err(CatalogError::Invalid);
-        }
-        tx.commit().await?;
-        Ok(CatalogHistory {
+        let evidence = CatalogHistoryEvidence {
+            schema_version: 1,
             identity: expected_identity.clone(),
-            revisions,
-        })
+            rows,
+        };
+        evidence.verify(selection)?;
+        tx.commit().await?;
+        Ok(evidence)
     }
 
     /// Load an explicitly selected immutable historical revision, refusing

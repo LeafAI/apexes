@@ -1,7 +1,8 @@
 use apexes_core::binance_network::BinanceNetwork;
 use apexes_engine::LiveRiskLimits;
 use apexes_engine::account_catalog::{
-    AccountCatalog, AccountConfig, AccountIdentity, CatalogError,
+    AccountCatalog, AccountConfig, AccountIdentity, CatalogError, CatalogHistoryEvidence,
+    CatalogSelection,
 };
 use rust_decimal_macros::dec;
 use sqlx::PgPool;
@@ -104,6 +105,46 @@ async fn catalog_reopens_and_preserves_exact_revision_selection() {
     let expected = [receipt.clone(), new.clone()];
     let history = reopened.verify_history(&identity, &expected).await.unwrap();
     assert_eq!(history.revisions, vec![historic.clone(), head.clone()]);
+    let selection = CatalogSelection {
+        identity: identity.clone(),
+        receipts: expected.to_vec(),
+    };
+    let bundle = reopened.export_history(&selection).await.unwrap();
+    let wire = bundle.encode(&selection).unwrap();
+    assert_eq!(
+        CatalogHistoryEvidence::decode(wire.as_slice(), &selection)
+            .unwrap()
+            .verify(&selection)
+            .unwrap(),
+        history
+    );
+    let original_wire: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    for mode in 0..5 {
+        let mut tampered = original_wire.clone();
+        match mode {
+            0 => {
+                tampered["rows"].as_array_mut().unwrap().pop();
+            }
+            1 => tampered["rows"].as_array_mut().unwrap().swap(0, 1),
+            2 => {
+                let payload = tampered["rows"][0][1].as_str().unwrap();
+                tampered["rows"][0][1] = serde_json::json!(format!("{payload} "));
+            }
+            3 => tampered["identity"]["credentials_ref"] = serde_json::json!("wrong-alias"),
+            _ => tampered["schema_version"] = serde_json::json!(2),
+        }
+        assert!(
+            CatalogHistoryEvidence::decode(
+                serde_json::to_vec(&tampered).unwrap().as_slice(),
+                &selection
+            )
+            .is_err()
+        );
+    }
+    let mut wrong_selection = selection.clone();
+    wrong_selection.receipts[0].sha256 = "0".repeat(64);
+    assert!(bundle.encode(&wrong_selection).is_err());
+
     assert!(
         reopened
             .verify_history(&identity, &expected[..1])
@@ -143,6 +184,7 @@ async fn catalog_reopens_and_preserves_exact_revision_selection() {
     ));
     assert!(reopened.head(id).await.is_err());
     assert!(reopened.verify_history(&identity, &expected).await.is_err());
+    assert_eq!(bundle.verify(&selection).unwrap(), history);
     assert_eq!(reopened.load(&receipt).await.unwrap(), historic);
 }
 

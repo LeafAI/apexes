@@ -106,3 +106,20 @@ on a disposable socket-only PostgreSQL 17 cluster. Strict Clippy for the
 engine library and catalog integration target passed. The two other catalog
 service-dependent cases were not executed locally in this increment.
 Deployment-specific migration, retention and complete recovery remain open.
+
+`AccountCatalog::export_history` also returns portable `CatalogHistoryEvidence`
+containing the exact retained payload strings and their revision digests,
+not reconstructed JSON. Keep the `CatalogSelection` (account identity and
+ordered receipts) independently. The evidence encoder and decoder require
+that selection, enforce a 128 MiB wire bound in addition to the raw history
+limits, and verify each typed configuration and original byte commitment.
+Offline verification needs no database. A later database change cannot
+invalidate an already retained historical bundle, but that bundle is not
+proof of the current database head or launch approval. No import or repair
+operation is provided. Treat credential aliases as private operational metadata.
+
+2026-12-03: disposable PostgreSQL concurrency/restart/export qualification
+passed, including exact wire round-trip and refusal of deleted/reordered rows,
+payload byte changes, substituted identity, unsupported schema and mismatched
+selection. Targeted strict Clippy passed. The other two existing catalog
+integration scenarios remain to be executed locally.
