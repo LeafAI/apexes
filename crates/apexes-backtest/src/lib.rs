@@ -27,6 +27,7 @@ pub mod history;
 pub mod order_log;
 pub mod source_coverage;
 pub mod source_identity;
+pub mod trend_guard_comparison;
 
 pub mod ems_adapter;
 

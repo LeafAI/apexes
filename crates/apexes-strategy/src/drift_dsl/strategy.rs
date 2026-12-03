@@ -135,20 +135,42 @@ impl DriftScriptStrategy {
         checkpoint_instruments: Option<&[apexes_core::Instrument]>,
         expected_source_sha256: Option<&str>,
     ) -> Result<Self, StrategyError> {
-        let checkpoint_scope = checkpoint_instruments
-            .map(InstrumentKey::from_instruments)
-            .transpose()?;
         let source = std::fs::read_to_string(path).map_err(|source| StrategyError::Io {
             path: PathBuf::from(path),
             source,
         })?;
+        Self::from_source_inner(
+            &source,
+            overrides,
+            checkpoint_instruments,
+            expected_source_sha256,
+        )
+    }
 
+    /// Parse retained source bytes without rereading a mutable file. The caller
+    /// supplies a trusted offline runtime and independently selected source hash.
+    pub fn from_verified_source(
+        source: &str,
+        expected_source_sha256: &str,
+    ) -> Result<Self, StrategyError> {
+        Self::from_source_inner(source, HashMap::new(), None, Some(expected_source_sha256))
+    }
+
+    fn from_source_inner(
+        source: &str,
+        overrides: HashMap<String, Decimal>,
+        checkpoint_instruments: Option<&[apexes_core::Instrument]>,
+        expected_source_sha256: Option<&str>,
+    ) -> Result<Self, StrategyError> {
+        let checkpoint_scope = checkpoint_instruments
+            .map(InstrumentKey::from_instruments)
+            .transpose()?;
         let source_sha256 = format!("{:x}", Sha256::digest(source.as_bytes()));
         if expected_source_sha256.is_some_and(|expected| expected != source_sha256) {
             return Err(CheckpointError::Identity.into());
         }
         let stmts = ScriptParser::new()
-            .parse(&source)
+            .parse(source)
             .map_err(|e| StrategyError::Parse(e.to_string()))?;
 
         let mut interpreter = Interpreter::new();
