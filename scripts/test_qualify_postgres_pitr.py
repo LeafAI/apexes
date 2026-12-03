@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-from qualify_postgres_pitr import pg_literal, tree_digest
+from qualify_postgres_pitr import pg_literal, recovery_matches_target, tree_digest
 
 
 class PostgresPitrTests(unittest.TestCase):
@@ -45,6 +45,12 @@ class PostgresPitrTests(unittest.TestCase):
             with patch("qualify_postgres_pitr.MAX_TREE_BYTES", 4):
                 with self.assertRaises(ValueError):
                     tree_digest(root)
+
+    def test_named_target_verification_does_not_depend_on_post_promotion_replay_lsn(self):
+        expected = [[1, "base-backup"], [2, "before-target"]]
+        self.assertTrue(recovery_matches_target(expected, "f"))
+        self.assertFalse(recovery_matches_target(expected + [[3, "after-target"]], "f"))
+        self.assertFalse(recovery_matches_target(expected, "t"))
 
     def test_postgres_configuration_literal_quotes_and_rejects_nul(self):
         self.assertEqual(pg_literal("/private/a'b"), "'/private/a''b'")
