@@ -21,6 +21,10 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def reject_number(_):
+    raise ValueError("noninteger manifest number")
+
+
 @contextmanager
 def pinned_manifest(path, expected):
     require(isinstance(expected, str) and HEX.fullmatch(expected), 'invalid manifest digest')
@@ -41,7 +45,8 @@ def pinned_manifest(path, expected):
                 require(parent_before == file_identity(os.fstat(parent)) ==
                         file_identity(path.parent.lstat()), 'manifest parent identity changed')
             check_identity()
-            yield json.loads(data.decode('utf-8'), object_pairs_hook=unique_pairs)
+            yield json.loads(data.decode('utf-8'), object_pairs_hook=unique_pairs,
+                             parse_float=reject_number, parse_constant=reject_number)
             check_identity()
         finally:
             os.close(fd)
