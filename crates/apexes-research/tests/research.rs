@@ -451,3 +451,176 @@ fn copy_result_refuses_corrupt_destination_without_publishing_result() {
     std::fs::remove_dir_all(source_root).unwrap();
     std::fs::remove_dir_all(destination_root).unwrap();
 }
+
+#[test]
+fn portable_closure_round_trip_into_independent_store() {
+    use apexes_research::ResearchClosure;
+    let (source, source_root) = store();
+    let (destination, destination_root) = store();
+    let experiment = inputs(&source);
+    let result = source.run(&experiment, |_| Ok(vec![0, 255, 7])).unwrap();
+    let bundle = ResearchClosure::export(&source, &result).unwrap();
+    let bytes = bundle.encode(&result).unwrap();
+    assert_eq!(
+        bytes,
+        ResearchClosure::export(&source, &result)
+            .unwrap()
+            .encode(&result)
+            .unwrap()
+    );
+    let inspection = bundle.inspect(&result).unwrap();
+    assert_eq!(inspection.experiment, experiment);
+    assert_eq!(inspection.output_bytes, 3);
+    assert_eq!(inspection.output_sha256.len(), 64);
+    std::fs::remove_dir_all(source_root).unwrap();
+    let decoded = ResearchClosure::decode(bytes.as_slice(), &result).unwrap();
+    assert_eq!(decoded.import(&destination, &result).unwrap(), inspection);
+    assert_eq!(decoded.import(&destination, &result).unwrap(), inspection);
+    assert_eq!(std::fs::read_dir(&destination_root).unwrap().count(), 5);
+    destination
+        .verify(&result, |resolved| {
+            assert_eq!(resolved.dataset.content(), b"1,2,3");
+            Ok(vec![0, 255, 7])
+        })
+        .unwrap();
+    std::fs::remove_dir_all(destination_root).unwrap();
+}
+
+#[test]
+fn portable_closure_rejects_substitutions_and_incomplete_members() {
+    use apexes_research::ResearchClosure;
+    let (source, root) = store();
+    let experiment = inputs(&source);
+    let result = source.run(&experiment, |_| Ok(vec![7])).unwrap();
+    let bytes = ResearchClosure::export(&source, &result)
+        .unwrap()
+        .encode(&result)
+        .unwrap();
+    let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let other = source.run(&experiment, |_| Ok(vec![8])).unwrap();
+    assert!(ResearchClosure::decode(bytes.as_slice(), &other).is_err());
+    for member in [
+        "strategy",
+        "dataset",
+        "hypothesis",
+        "configuration",
+        "result",
+    ] {
+        let mut changed = original.clone();
+        changed[member]["content"] = serde_json::json!([255]);
+        assert!(
+            ResearchClosure::decode(serde_json::to_vec(&changed).unwrap().as_slice(), &result)
+                .is_err()
+        );
+        let mut missing = original.clone();
+        missing.as_object_mut().unwrap().remove(member);
+        assert!(
+            ResearchClosure::decode(serde_json::to_vec(&missing).unwrap().as_slice(), &result)
+                .is_err()
+        );
+    }
+    let mut swapped = original.clone();
+    swapped["dataset"] = original["strategy"].clone();
+    assert!(
+        ResearchClosure::decode(serde_json::to_vec(&swapped).unwrap().as_slice(), &result).is_err()
+    );
+    let mut version = original.clone();
+    version["schema_version"] = serde_json::json!(2);
+    assert!(
+        ResearchClosure::decode(serde_json::to_vec(&version).unwrap().as_slice(), &result).is_err()
+    );
+    let mut extra = original;
+    extra["unexpected"] = serde_json::json!(true);
+    assert!(
+        ResearchClosure::decode(serde_json::to_vec(&extra).unwrap().as_slice(), &result).is_err()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn portable_import_refuses_corruption_without_publishing_result() {
+    use apexes_research::ResearchClosure;
+    let (source, source_root) = store();
+    let (destination, destination_root) = store();
+    let experiment = inputs(&source);
+    let result = source.run(&experiment, |_| Ok(vec![7])).unwrap();
+    let bundle = ResearchClosure::export(&source, &result).unwrap();
+    let wrong = "0".repeat(64);
+    assert!(bundle.import(&destination, &wrong).is_err());
+    assert_eq!(std::fs::read_dir(&destination_root).unwrap().count(), 0);
+    let corrupt = destination_root.join(format!("{}.json", experiment.dataset()));
+    std::fs::write(&corrupt, b"corrupt").unwrap();
+    assert!(bundle.import(&destination, &result).is_err());
+    assert_eq!(std::fs::read(&corrupt).unwrap(), b"corrupt");
+    assert!(!destination_root.join(format!("{result}.json")).exists());
+    std::fs::remove_file(corrupt).unwrap();
+    bundle.import(&destination, &result).unwrap();
+    assert_eq!(destination.inspect_result(&result).unwrap().output(), &[7]);
+    std::fs::remove_dir_all(source_root).unwrap();
+    std::fs::remove_dir_all(destination_root).unwrap();
+}
+
+#[test]
+fn portable_cli_inspects_and_transfers_exact_selected_result() {
+    let (source, root) = store();
+    let experiment = inputs(&source);
+    let result = source.run(&experiment, |_| Ok(vec![7])).unwrap();
+    let bin = env!("CARGO_BIN_EXE_research-artifacts");
+    let missing = root.join("missing");
+    let refused = std::process::Command::new(bin)
+        .arg("export-result")
+        .arg(&missing)
+        .arg(&result)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(!missing.exists());
+    let export = std::process::Command::new(bin)
+        .arg("export-result")
+        .arg(&root)
+        .arg(&result)
+        .output()
+        .unwrap();
+    assert!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let bundle = root.join("bundle.json");
+    std::fs::write(&bundle, export.stdout).unwrap();
+    let inspect = std::process::Command::new(bin)
+        .arg("inspect-bundle")
+        .arg(&result)
+        .arg(&bundle)
+        .output()
+        .unwrap();
+    assert!(inspect.status.success());
+    let destination = root.join("transfer");
+    let wrong = std::process::Command::new(bin)
+        .arg("import-result")
+        .arg(&destination)
+        .arg("0".repeat(64))
+        .arg(&bundle)
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success());
+    assert!(wrong.stdout.is_empty());
+    assert!(!destination.exists());
+    let imported = std::process::Command::new(bin)
+        .arg("import-result")
+        .arg(&destination)
+        .arg(&result)
+        .arg(&bundle)
+        .output()
+        .unwrap();
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    assert_eq!(inspect.stdout, imported.stdout);
+    let target = ResearchStore::new(destination).unwrap();
+    target.verify(&result, |_| Ok(vec![7])).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

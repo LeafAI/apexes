@@ -17,6 +17,11 @@ pub struct ResearchStore {
 impl ResearchStore {
     pub fn new(root: impl AsRef<Path>) -> Result<Self, ResearchError> {
         fs::create_dir_all(root.as_ref()).map_err(|e| io("create root", e))?;
+        Self::open(root)
+    }
+
+    /// Resolve an existing trusted store without creating its directory.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, ResearchError> {
         let root = fs::canonicalize(root.as_ref()).map_err(|e| io("resolve root", e))?;
         if !root.is_dir() {
             return Err(invalid("store root must be a directory"));

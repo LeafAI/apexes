@@ -62,7 +62,7 @@ impl Experiment {
         self.seed
     }
 
-    fn validate(&self) -> Result<(), ResearchError> {
+    pub(crate) fn validate(&self) -> Result<(), ResearchError> {
         if self.schema_version != 1 {
             return Err(invalid("unsupported experiment schema version"));
         }
@@ -177,7 +177,7 @@ impl ResearchStore {
         Ok(())
     }
 
-    fn load_result(
+    pub(crate) fn load_result(
         &self,
         result_id: &str,
     ) -> Result<(Artifact, ExperimentReceipt, ResolvedExperiment), ResearchError> {

@@ -6,10 +6,12 @@
 //! not statistical similarity or live-trading qualification.
 
 mod artifact;
+mod closure;
 mod experiment;
 mod store;
 
 pub use artifact::{Artifact, ArtifactKind};
+pub use closure::{ClosureInspection, MAX_CLOSURE_BYTES, ResearchClosure};
 pub use experiment::{Experiment, ExperimentReceipt, ResolvedExperiment};
 pub use store::ResearchStore;
 
