@@ -13,11 +13,10 @@ import tempfile
 import time
 
 import nats
-from nats.js.api import ConsumerConfig, StreamConfig
 
 from qualify_jetstream import next_message, stop_server
 from qualify_jetstream_scopes import publish
-from jetstream_example_contract import load_examples
+from jetstream_example_contract import load_examples, provision, inspect_effective
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1] / "deploy/jetstream"
@@ -92,10 +91,7 @@ async def run(binary):
                 for network, scope in scopes.items():
                     admin = await connect(network, "admin")
                     admins[network] = admin.jetstream(timeout=3)
-                    stream, consumer, _ = scope
-                    await admins[network].add_stream(config=StreamConfig.from_response(stream))
-                    await admins[network].add_consumer(stream["name"],
-                                                       config=ConsumerConfig.from_response(consumer))
+                    await provision(admins[network], scope)
                 for network, scope in scopes.items():
                     other = "mainnet" if network == "testnet" else "testnet"
                     stream, consumer, _ = scope
@@ -126,7 +122,9 @@ async def run(binary):
                     await denied(inbox, inbox_name, f"$JS.API.CONSUMER.MSG.NEXT.{stream_name}.other")
                     await denied(inbox, inbox_name, f"$JS.API.STREAM.INFO.{scopes[other][0]['name']}")
                     await denied(inbox, inbox_name, f"_INBOX.apexes.{capture_name}.>", subscribe=True)
-                    assert (await admins[network].stream_info(stream_name)).state.messages == 1
+                    info, consumer_info = await inspect_effective(admins[network], scope)
+                    assert info.state.messages == 1 and consumer_info.ack_floor.stream_seq == 1
+                    assert consumer_info.num_ack_pending == 0
 
                 # An account admin has broad rights only in its own account:
                 # even the other stream name must be invisible to it.

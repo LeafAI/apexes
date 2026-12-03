@@ -128,3 +128,37 @@ def load_examples(root=ROOT):
 def example(network, root=ROOT):
     require(network in NETWORKS, 'unsupported example network')
     return load_examples(root).scopes[network]
+
+
+def verify_effective(config, expected):
+    # nats-py encodes durations back to API nanoseconds. The broker can
+    # supply other defaults; compare all fields actually declared by the
+    # example rather than assuming the request was accepted verbatim.
+    actual = config.as_dict()
+    for field, value in expected.items():
+        observed = actual.get(field)
+        if isinstance(value, str):
+            require(isinstance(observed, str) and observed == value,
+                    f'effective broker field mismatch: {field}')
+        else:
+            require(type(observed) is type(value) and observed == value,
+                    f'effective broker field mismatch: {field}')
+
+
+async def provision(js, scope):
+    from nats.js.api import ConsumerConfig, StreamConfig
+    stream, consumer, _ = scope
+    created = await js.add_stream(config=StreamConfig.from_response(dict(stream)))
+    verify_effective(created.config, stream)
+    created = await js.add_consumer(stream['name'], config=ConsumerConfig.from_response(dict(consumer)))
+    verify_effective(created.config, consumer)
+    await inspect_effective(js, scope)
+
+
+async def inspect_effective(js, scope):
+    stream, consumer, _ = scope
+    info = await js.stream_info(stream['name'])
+    verify_effective(info.config, stream)
+    result = await js.consumer_info(stream['name'], consumer['name'])
+    verify_effective(result.config, consumer)
+    return info, result

@@ -10,14 +10,13 @@ import socket
 import subprocess
 import tempfile
 
-from nats.js.api import ConsumerConfig, StreamConfig
 from nats.js.errors import APIError, FetchTimeoutError
 import nats
 
 from qualify_jetstream import MARKET_PAYLOAD, connect, next_message, start_server, stop_server
 
 # Re-export example for existing remote and external qualification callers.
-from jetstream_example_contract import example, load_examples
+from jetstream_example_contract import example, load_examples, provision, inspect_effective
 
 
 async def publish(js, scope, sequence, expected=None):
@@ -50,13 +49,8 @@ async def check_empty(sub):
 
 async def qualify(js, scopes):
     test, main = scopes
-    for stream, consumer, _ in scopes:
-        info = await js.add_stream(config=StreamConfig.from_response(stream))
-        assert info.config.subjects == stream["subjects"]
-        assert info.config.max_msgs == stream["max_msgs"]
-        result = await js.add_consumer(stream["name"], config=ConsumerConfig.from_response(consumer))
-        assert result.config.filter_subject == consumer["filter_subject"]
-        assert result.config.max_ack_pending == 1 and result.config.max_deliver == -1
+    for scope in scopes:
+        await provision(js, scope)
     try:
         await publish(js, test, 1, expected=main[0]["name"])
     except APIError:
@@ -94,7 +88,8 @@ async def qualify(js, scopes):
 async def verify_restart(js, scopes, test_payload):
     test, main = scopes
     for scope, count in ((test, test[0]["max_msgs"]), (main, 2)):
-        assert (await js.stream_info(scope[0]["name"])).state.messages == count
+        info, _ = await inspect_effective(js, scope)
+        assert info.state.messages == count
     await check_empty(await bind(js, main))
     test_sub = await bind(js, test)
     # The broker may retain the previous ack deadline across restart.
@@ -148,7 +143,7 @@ async def run(binary):
     return {"network_scoped_streams": 2, "capacity_isolation": True,
             "expected_stream_refusal": True, "deduplication": True,
             "independent_ack_floors_after_restart": True,
-            "synthetic_events_only": True, "example_sha256": examples.sha256}
+            "synthetic_events_only": True, "effective_config_verified_after_restart": True, "example_sha256": examples.sha256}
 
 
 def main():
