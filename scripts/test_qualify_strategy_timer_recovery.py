@@ -17,6 +17,7 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(url.path, "/postgres")
         self.assertEqual(parse_qs(url.query), {"host": ["/tmp/apx-r-test/recovery-sock"]})
         self.assertEqual(env["RUSTFLAGS"], "-D warnings")
+        self.assertEqual(env[recovery.EMS_TEST_DATABASE], env[recovery.TEST_DATABASE])
 
     def test_transport_matrix_is_explicit_and_disjoint(self):
         self.assertEqual(len(recovery.TRANSPORT_TESTS), 4)
@@ -27,15 +28,23 @@ class QualificationTests(unittest.TestCase):
     def test_all_suites_are_disjoint_and_selected_exactly(self):
         suites = (recovery.TESTS, recovery.TRANSPORT_TESTS,
                   recovery.SCHEMA_GUARD_TESTS, recovery.CANCELLATION_TESTS,
-                  recovery.CONCURRENCY_TESTS, recovery.LIFECYCLE_TESTS)
+                  recovery.CONCURRENCY_TESTS, recovery.LIFECYCLE_TESTS, recovery.DISPATCH_TESTS)
         all_tests = sum(suites, ())
-        self.assertEqual([len(s) for s in suites], [6, 4, 2, 4, 4, 4])
+        self.assertEqual([len(s) for s in suites], [6, 4, 2, 4, 4, 4, 2])
         self.assertEqual(len(all_tests), len(set(all_tests)))
-        for name, expected in zip(("timer", "transport", "schema-guard", "cancellation", "concurrency", "lifecycle", "all"),
+        for name, expected in zip(("timer", "transport", "schema-guard", "cancellation", "concurrency", "lifecycle", "dispatch", "all"),
                                   suites + (all_tests,)):
             with self.subTest(suite=name), patch("sys.argv", ["qualify", "--pg-bindir", "/tmp", "--suite", name]), patch.object(recovery, "qualify") as qualify:
                 recovery.main()
                 qualify.assert_called_once_with(Path("/tmp").resolve(), expected)
+
+    def test_target_routes_only_known_exact_cases(self):
+        for name in recovery.DISPATCH_TESTS:
+            self.assertEqual(recovery.test_target(name), ("apexes-ems", "live_postgres"))
+        for name in recovery.LIFECYCLE_TESTS:
+            self.assertEqual(recovery.test_target(name), ("apexes-live-trading", "live_trading_integration"))
+        with self.assertRaises(ValueError):
+            recovery.test_target("unknown_test")
 
     def test_exact_pass_required_not_empty_success_or_wrong_test(self):
         name = recovery.TESTS[0]
