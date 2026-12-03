@@ -241,19 +241,32 @@ class Journal:
 
 
 def read_document(path):
-    from production_release_gate import read_regular, unique_pairs
+    from production_release_gate import identity as file_identity, read_regular, unique_pairs
 
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    path = Path(path).absolute()
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        data = bytearray()
-        read_regular(fd, 8192, data.extend)
+        parent_before = file_identity(os.fstat(parent))
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            before = file_identity(os.fstat(fd))
+            data = bytearray()
+            read_regular(fd, 8192, data.extend)
+            require(before == file_identity(os.fstat(fd)) ==
+                    file_identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)),
+                    "policy document identity changed")
+            require(parent_before == file_identity(os.fstat(parent)) ==
+                    file_identity(path.parent.lstat()), "policy parent identity changed")
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        os.close(parent)
+
     def reject_constant(_):
-        raise ValueError("nonfinite policy JSON")
+        raise ValueError("noninteger policy JSON")
 
     value = json.loads(data.decode("utf-8"), object_pairs_hook=unique_pairs,
-                       parse_constant=reject_constant)
+                       parse_float=reject_constant, parse_constant=reject_constant)
     require(isinstance(value, dict), "policy document must be an object")
     return value
 

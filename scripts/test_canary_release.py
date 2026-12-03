@@ -7,6 +7,8 @@ import sys
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
+import production_release_gate as gate
 
 from canary_release import Journal, cohort, identity, read_document
 
@@ -132,6 +134,26 @@ class CanaryTests(unittest.TestCase):
                 path.write_bytes(data)
                 with self.assertRaises(ValueError):
                     read_document(path)
+
+    def test_document_replacement_during_read(self):
+        path = self.path.parent / "policy.json"
+        raw = json.dumps(A).encode()
+        path.write_bytes(raw)
+        original = gate.read_regular
+        def replaced(fd, limit, consume):
+            original(fd, limit, consume)
+            path.rename(path.with_name("old.json"))
+            path.write_bytes(raw)
+        with patch.object(gate, "read_regular", side_effect=replaced), self.assertRaises(ValueError):
+            read_document(path)
+        self.assertEqual(read_document(path), A)
+
+    def test_document_rejects_noninteger_json(self):
+        path = self.path.parent / "policy.json"
+        for raw in (b'{"a":1.0}', b'{"a":1e999}', b'{"a":1e0}'):
+            path.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                read_document(path)
 
     def test_cli_requires_explicit_init_and_inspect_is_readonly(self):
         genesis = self.path.parent / "genesis.json"
