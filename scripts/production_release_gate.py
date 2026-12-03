@@ -166,10 +166,11 @@ def check_open(manifest, root_fd, commit, release_sha256):
             require(expected not in used, "same evidence bytes reused across gates")
             used.add(expected)
             reviewed.append((name, gate["evidence"], observed))
-        except (ValueError, OSError) as exc:
-            # Don't print paths or arbitrary evidence/manifest data.
-            failures.append({"gate": name, "reason": str(exc) if isinstance(exc, ValueError)
-                             else "cannot read evidence"})
+        except (UnicodeError, OSError):
+            failures.append({"gate": name, "reason": "cannot read evidence"})
+        except ValueError as exc:
+            # Only explicit validation messages are reported.
+            failures.append({"gate": name, "reason": str(exc)})
     for name, relative, observed in reviewed:
         try:
             recheck_evidence(root_fd, relative, observed)

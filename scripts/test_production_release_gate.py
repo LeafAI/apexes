@@ -220,6 +220,28 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertFalse(result["dossier_complete"])
         self.assertEqual(result["failures"], [{"gate": "workspace_ci", "reason": "previously reviewed evidence changed"}])
 
+    def test_unencodable_evidence_path_has_fixed_failure(self):
+        self.manifest["gates"]["workspace_ci"]["evidence"] = "private-\ud800-path"
+        result = self.check()
+        self.assertEqual(result["failures"], [{"gate": "workspace_ci", "reason": "cannot read evidence"}])
+
+    def test_late_nested_directory_change_refused(self):
+        entry = self.manifest["gates"]["workspace_ci"]
+        nested = self.root / "nested"
+        nested.mkdir()
+        (self.root / entry["evidence"]).rename(nested / "evidence")
+        entry["evidence"] = "nested/evidence"
+        original = gate.digest_file
+        def changed(fd, relative, observed=None):
+            result = original(fd, relative, observed)
+            if relative == self.manifest["gates"]["critical_defects"]["evidence"]:
+                (nested / "extra").touch()
+            return result
+        with patch.object(gate, "digest_file", side_effect=changed):
+            result = self.check()
+        self.assertFalse(result["dossier_complete"])
+        self.assertEqual(result["failures"], [{"gate": "workspace_ci", "reason": "previously reviewed evidence changed"}])
+
     def test_manifest_rejects_noninteger_numbers_before_gate_review(self):
         path = self.root / "dossier.json"
         for token in ("1.0", "NaN", "Infinity", "1e999"):
