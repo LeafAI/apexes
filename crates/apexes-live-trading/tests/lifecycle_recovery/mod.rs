@@ -238,3 +238,148 @@ async fn restarted_live_loop_seeds_owned_inventory_without_replaying_old_callbac
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn restarted_reconciliation_never_infers_terminal_from_missing_exchange_order() {
+    let (admin, database) = recovery_test_database().await;
+    let schema = format!("live_recovery_test_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let separator = if database.contains('?') { '&' } else { '?' };
+    let url = format!("{database}{separator}options[search_path]={schema}");
+    let gateway = Arc::new(MockExecutionGateway::new());
+    let registry = registry_with(gateway, Arc::new(SteadyFeed));
+    let mut store = OrderStore::new(&url).await.unwrap();
+    store
+        .bind_spot_inventory("managed-lifecycle-absence")
+        .await
+        .unwrap();
+    let health = Arc::new(apexes_oms::KillSwitch::managed());
+    let mut manager = OrderManager::new(store, &registry)
+        .await
+        .unwrap()
+        .with_kill_switch(health.clone());
+    manager.spot_inventory_fills().await.unwrap();
+    health.begin_reconciliation();
+    health.startup_ready();
+    let order = manager
+        .submit_correlated_order(
+            callback_probe_intent(false),
+            &HashMap::new(),
+            &HashMap::new(),
+            apexes_oms::IntentLink {
+                run_scope: uuid::Uuid::new_v4(),
+                intent_id: IntentId(1),
+            },
+        )
+        .await
+        .unwrap();
+    let exchange_id = manager.open_orders()[&order]
+        .exchange_order_id
+        .clone()
+        .unwrap();
+    drop(manager);
+
+    // A new mock with no matching exchange record models an absent lookup,
+    // not a definitive cancellation or other terminal observation.
+    let gateway = Arc::new(MockExecutionGateway::new());
+    let registry = registry_with(gateway.clone(), Arc::new(SteadyFeed));
+    let mut store = OrderStore::new(&url).await.unwrap();
+    store
+        .bind_spot_inventory("managed-lifecycle-absence")
+        .await
+        .unwrap();
+    let health = Arc::new(apexes_oms::KillSwitch::managed());
+    let mut manager = OrderManager::new(store, &registry)
+        .await
+        .unwrap()
+        .with_kill_switch(health.clone());
+    health.begin_reconciliation();
+    assert!(manager.spot_inventory_fills().await.unwrap().is_empty());
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let initial_fill_progress = manager.fill_delivery_progress().unwrap();
+    let initial_terminal_progress = manager.terminal_delivery_progress().unwrap();
+    for _ in 0..2 {
+        assert!(manager.reconcile().await.unwrap().is_empty());
+        assert_eq!(manager.open_orders()[&order].status, OrderStatus::New);
+        assert_eq!(
+            manager.open_orders()[&order].exchange_order_id.as_deref(),
+            Some(exchange_id.as_str())
+        );
+        assert!(manager.terminal_evidence(order).await.unwrap().is_none());
+        let persisted: (String, Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT status, exchange_order_id, terminal_delivery_seq FROM orders WHERE id=$1",
+        )
+        .bind(order.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(persisted.0, "New");
+        assert_eq!(persisted.1.as_deref(), Some(exchange_id.as_str()));
+        assert_eq!(persisted.2, None);
+        assert_eq!(
+            manager.fill_delivery_progress().unwrap(),
+            initial_fill_progress
+        );
+        assert_eq!(
+            manager.terminal_delivery_progress().unwrap(),
+            initial_terminal_progress
+        );
+        assert!(health.is_engaged());
+    }
+    gateway.force_register_exchange_order(
+        order,
+        &exchange_id,
+        OrderStatus::Cancelled,
+        AssetClass::Spot,
+    );
+    let changed = manager.reconcile().await.unwrap();
+    assert_eq!(changed, vec![(order, vec![])]);
+    assert!(!manager.open_orders().contains_key(&order));
+    let marker = manager.terminal_evidence(order).await.unwrap().unwrap();
+    assert_eq!(marker.order.id, order);
+    assert_eq!(marker.order.status, OrderStatus::Cancelled);
+    assert_eq!(marker.required_fill_sequence, 0);
+    assert_eq!(marker.intent_link.unwrap().intent_id, IntentId(1));
+    assert!(manager.reconcile().await.unwrap().is_empty());
+    let repeated = manager.terminal_evidence(order).await.unwrap().unwrap();
+    assert_eq!(repeated.sequence, marker.sequence);
+    assert_eq!(repeated.intent_link, marker.intent_link);
+    assert_eq!(
+        manager
+            .terminal_delivery_progress()
+            .unwrap()
+            .notifications_returned_through,
+        None
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills WHERE order_id=$1")
+        .bind(order.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    assert!(health.is_engaged());
+    drop(manager);
+    let mut store = OrderStore::new(&url).await.unwrap();
+    store
+        .bind_spot_inventory("managed-lifecycle-absence")
+        .await
+        .unwrap();
+    let mut manager = OrderManager::new(store, &registry).await.unwrap();
+    assert!(manager.spot_inventory_fills().await.unwrap().is_empty());
+    assert!(manager.open_orders().is_empty());
+    let recovered = manager.terminal_delivery_progress().unwrap();
+    assert_eq!(recovered.recovered_through, marker.sequence);
+    assert_eq!(recovered.notifications_returned_through, None);
+    assert_eq!(recovered.staged_count, 0);
+    assert!(manager.reconcile().await.unwrap().is_empty());
+    drop(manager);
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+}

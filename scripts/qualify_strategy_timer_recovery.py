@@ -46,6 +46,7 @@ CONCURRENCY_TESTS = (
     "strategy_recovery::coherent::opening_admission_rechecks_history_committed_during_owner_wait",
 )
 LIFECYCLE_TESTS = (
+    "lifecycle_recovery::restarted_reconciliation_never_infers_terminal_from_missing_exchange_order",
     "lifecycle_recovery::restarted_live_loop_seeds_owned_inventory_without_replaying_old_callbacks",
     "strategy_recovery::coherent::incomplete_fill_and_terminal_callback_prefixes_never_publish",
     "strategy_recovery::coherent::zero_fill_terminal_callback_is_included_in_the_coherent_boundary",
