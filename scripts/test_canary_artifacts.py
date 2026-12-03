@@ -147,6 +147,16 @@ class ArtifactTests(unittest.TestCase):
         with patch.object(gate, 'hash_leaf', side_effect=replace), self.assertRaises(ValueError):
             self.verify()
 
+    def test_observed_root_replacement_refused(self):
+        original = gate.verify_release
+        def replace(fd, value):
+            result = original(fd, value)
+            self.store.rename(self.root / 'old-store')
+            self.store.mkdir()
+            return result
+        with patch.object(gate, 'verify_release', side_effect=replace), self.assertRaises(ValueError):
+            self.verify()
+
     def test_independent_state_digest_refuses_new_generation(self):
         digest = self.state_digest()
         self.stage()
