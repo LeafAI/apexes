@@ -45,9 +45,15 @@ match on restart. No rejected command changes the head. Do not interpret
 this as a tamper-proof log; administrators can rewrite or restore a
 coherently altered history. Independently retain accepted receipts.
 
-Use the CLI to inspect the policy and submit a single reviewed command:
+Initialize a new journal explicitly with `init`, then inspect the policy
+and submit a single reviewed command. `inspect` opens an existing journal
+read-only; `apply` requires an existing journal and validates the genesis
+inside its write transaction. Neither implicitly creates a missing journal.
+This is a CLI compatibility change. Never initialize a replacement for a
+lost journal without independently reconciling the retained history.
 
 ```sh
+python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json init
 python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json inspect
 python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json apply --operation rollback-42 --command /private/rollback.json
 ```
@@ -73,9 +79,15 @@ execution fencing. Do not infer authorization from a successful retry.
 python3 -m unittest discover -s scripts -p test_canary_release.py -v
 ```
 
-The six tests cover deterministic cohort selection, concurrent
+The policy tests cover deterministic cohort selection, concurrent
 generation races, stale/wrong/failed health, exact rollback, restart,
-idempotency, tampered retained state and duplicate-key CLI refusal.
+idempotency, tampered retained state, explicit journal initialization,
+read-only inspection and malformed input refusal. Policy documents must be
+singly linked regular UTF-8 JSON objects, 1–8192 bytes, with no duplicate
+fields or nonfinite constants. Leaf reads reject symlinks and special files
+and check observed metadata changes. The database and all input ancestors
+still require a trusted private local directory; this is not an atomic
+filesystem snapshot or protection against journal replacement.
 CI runs them without production credentials.
 
 Remaining scope: actual shadow executor/cohort routing, authenticated
