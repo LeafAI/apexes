@@ -252,3 +252,51 @@ not an engine restart/reconnect test, fill/fee qualification, independent
 account attestation, risk-policy approval or deployment authorization.
 Ordinary CI uses synthetic REST and stream fixtures plus a local loopback
 redirect test; it never makes Testnet orders.
+
+## Runtime Spot order-response identity (#609)
+
+The Binance Spot gateway now binds a successful order submission to its
+requested symbol, original client UUID and positive exchange order ID.
+A successful HTTP response with a missing or inconsistent identity is
+uncertain, not an explicit refusal: the exchange might have executed the
+request, so reconciliation must resolve it rather than resubmit.
+
+Spot cancellation sends both the selected exchange order ID and original
+client order ID. Binance documents that both identifiers must match when
+both are supplied (see the
+[Spot REST cancellation contract](https://developers.binance.com/docs/binance-spot-api-docs/rest-api/trading-endpoints)).
+This intentionally trades a small amount of cancellation latency for an
+exchange-side identity check. The cancellation acknowledgement must
+identify that same symbol, original client UUID, exchange order ID and
+CANCELED state. Neither a mismatched acknowledgement nor an uncertain
+response establishes that the order is terminal.
+
+Runtime status and cumulative-execution queries now share the same
+strict Spot snapshot parser. The selected symbol, exchange ID, side and
+original wire quantity must agree, and the cumulative execution must
+be nonnegative, bounded by the selected quantity and consistent with
+the reported status. Non-CANCELED snapshots require the original
+client UUID. A canceled order's client identifier can change at the
+exchange; that query is bound to the previously established exchange
+order ID, symbol, side and original quantity, not a guessed replacement
+client ID. Only HTTP 400 with the specific -2013 error qualifies as
+a negative exchange-ID lookup; server or transport errors do not.
+
+The runtime Spot trade query requests at most 1,000 entries and uses
+the same strict parser as offline terminal evidence. It refuses
+saturated pages, duplicate trade IDs, different order/symbol/side,
+nonpositive prices or quantities, invalid fees or fee assets, invalid
+timestamps, and totals exceeding the selected wire quantity. It does
+not claim a nonsaturated page is complete. The managed OMS still
+compares the received trades with independent cumulative execution;
+offline terminal recovery still requires exact quantity coverage.
+Missing, contradictory or incomplete evidence requires reconciliation.
+
+The selected Spot symbol must be uppercase alphanumeric and the
+exchange order ID must be a canonical positive integer. These changes
+are scoped to Binance Spot and retain the prior Futures paths. The
+local HTTP regression suite exercises success, refusal and uncertain
+responses without making an exchange request. Real Spot Testnet
+reconciliation, restart qualification, exchange price bounds for
+third-asset-funded sells and deployment authorization remain separate
+acceptance gates.

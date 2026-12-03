@@ -11,6 +11,9 @@ use apexes_strategy::{OrderIntent, Position};
 #[path = "spot_evidence.rs"]
 mod spot_evidence;
 
+#[path = "spot_order_response.rs"]
+mod spot_order_response;
+
 #[path = "spot_preflight.rs"]
 mod spot_preflight;
 use async_trait::async_trait;
@@ -985,6 +988,11 @@ fn millis_to_datetime(millis: i64) -> Result<DateTime<Utc>, String> {
 
 impl BinanceExecutionGateway {
     async fn submit_order_wire(&self, order: &Order, immediate_or_cancel: bool) -> GatewayOutcome {
+        if order.asset_class == AssetClass::Spot
+            && let Err(reason) = spot_order_response::validate_scope(order)
+        {
+            return GatewayOutcome::Rejected { reason };
+        }
         if let (Some(leverage), Some(margin_mode)) = (order.leverage, order.margin_mode)
             && let Err(reason) = self
                 .ensure_leverage_and_margin_mode(&order.symbol, leverage, margin_mode)
@@ -1064,6 +1072,15 @@ impl BinanceExecutionGateway {
             .await;
 
         match response {
+            Ok((status, body)) if family == ApiFamily::Spot && status.is_success() => {
+                match spot_order_response::submit(&body, order) {
+                    Ok(id) => GatewayOutcome::Accepted {
+                        exchange_order_id: id.to_string(),
+                    },
+                    Err(reason) => GatewayOutcome::Uncertain { reason },
+                }
+            }
+
             Ok((status, body)) => match Self::map_order_response(status, &body) {
                 Ok(parsed) => GatewayOutcome::Accepted {
                     exchange_order_id: parsed.order_id.to_string(),
@@ -1158,7 +1175,16 @@ impl ExecutionGateway for BinanceExecutionGateway {
                 reason: "cannot cancel an order with no known exchange_order_id".to_string(),
             };
         };
-        let params = format!("symbol={}&orderId={exchange_order_id}", order.symbol);
+        if family == ApiFamily::Spot
+            && let Err(reason) = spot_order_response::selected_exchange_id(order)
+        {
+            return GatewayOutcome::Rejected { reason };
+        }
+        let mut params = format!("symbol={}&orderId={exchange_order_id}", order.symbol);
+        if family == ApiFamily::Spot {
+            // Match both IDs at Binance before changing state.
+            params.push_str(&format!("&origClientOrderId={}", order.id.0));
+        }
 
         let response = self
             .rest
@@ -1166,6 +1192,15 @@ impl ExecutionGateway for BinanceExecutionGateway {
             .await;
 
         match response {
+            Ok((status, body)) if family == ApiFamily::Spot && status.is_success() => {
+                match spot_order_response::cancel(&body, order) {
+                    Ok(id) => GatewayOutcome::Accepted {
+                        exchange_order_id: id.to_string(),
+                    },
+                    Err(reason) => GatewayOutcome::Uncertain { reason },
+                }
+            }
+
             Ok((status, body)) => match Self::map_order_response(status, &body) {
                 Ok(parsed) => GatewayOutcome::Accepted {
                     exchange_order_id: parsed.order_id.to_string(),
@@ -1181,6 +1216,9 @@ impl ExecutionGateway for BinanceExecutionGateway {
         let Some(exchange_order_id) = &order.exchange_order_id else {
             return Ok(None);
         };
+        if family == ApiFamily::Spot {
+            spot_order_response::selected_exchange_id(order)?;
+        }
         let params = format!("symbol={}&orderId={exchange_order_id}", order.symbol);
 
         let (status, body) = self
@@ -1188,6 +1226,15 @@ impl ExecutionGateway for BinanceExecutionGateway {
             .signed_request("GET", family, Self::order_path(family), &params)
             .await?;
 
+        if family == ApiFamily::Spot {
+            if status == reqwest::StatusCode::BAD_REQUEST && is_order_does_not_exist(&body) {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                return Err(format!("Spot order lookup: HTTP {status}"));
+            }
+            return Ok(Some(spot_order_response::execution(&body, order)?.status));
+        }
         if status == reqwest::StatusCode::NOT_FOUND || is_order_does_not_exist(&body) {
             return Ok(None);
         }
@@ -1213,6 +1260,9 @@ impl ExecutionGateway for BinanceExecutionGateway {
             .exchange_order_id
             .as_deref()
             .ok_or("missing exchange order ID")?;
+        if family == ApiFamily::Spot {
+            spot_order_response::selected_exchange_id(order)?;
+        }
         let params = format!("symbol={}&orderId={exchange_id}", order.symbol);
         let (status, body) = self
             .rest
@@ -1220,6 +1270,9 @@ impl ExecutionGateway for BinanceExecutionGateway {
             .await?;
         if !status.is_success() {
             return Err(format!("order execution snapshot: HTTP {status}"));
+        }
+        if family == ApiFamily::Spot {
+            return spot_order_response::execution(&body, order);
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -1251,6 +1304,9 @@ impl ExecutionGateway for BinanceExecutionGateway {
         order: &Order,
     ) -> Result<Option<(String, OrderStatus)>, String> {
         let family = ApiFamily::from(order.asset_class);
+        if family == ApiFamily::Spot {
+            spot_order_response::validate_scope(order)?;
+        }
         let params = format!("symbol={}&origClientOrderId={}", order.symbol, order.id.0);
         let (status, body) = self
             .rest
@@ -1317,6 +1373,19 @@ impl ExecutionGateway for BinanceExecutionGateway {
         let Some(exchange_order_id) = &order.exchange_order_id else {
             return Ok(Vec::new());
         };
+        if family == ApiFamily::Spot {
+            let selected = spot_order_response::selected_exchange_id(order)?;
+            let params = format!("symbol={}&orderId={selected}&limit=1000", order.symbol);
+            let (status, body) = self
+                .rest
+                .signed_request("GET", family, Self::my_trades_path(family), &params)
+                .await?;
+            if !status.is_success() {
+                return Err(format!("Spot trades lookup: HTTP {status}"));
+            }
+            return spot_evidence::parse_selected_trades(&body, order, selected)
+                .map(|(trades, _)| trades);
+        }
         let params = format!("symbol={}&orderId={exchange_order_id}", order.symbol);
         let (status, body) = self
             .rest
