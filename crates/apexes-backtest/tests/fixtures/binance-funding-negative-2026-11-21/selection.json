@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "source": "Binance USDⓈ-M Futures public REST API",
+  "symbol": "BTCUSDT",
+  "settlement_date_utc": "2026-11-21",
+  "funding_rate_endpoint": "https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&startTime=1795219200000&endTime=1795219200999&limit=10",
+  "mark_price_kline_endpoint": "https://fapi.binance.com/fapi/v1/markPriceKlines?symbol=BTCUSDT&interval=1m&startTime=1795219200000&endTime=1795219260000&limit=2",
+  "scheduled_boundary_utc": "2026-11-21T00:00:00Z",
+  "publication_time_note": "The historical endpoint exposes fundingTime but no separate final-rate publication timestamp. The final negative rate is modeled as available at the scheduled settlement boundary only; no pre-boundary availability is claimed.",
+  "retrieval_window_by_file_utc": {
+    "funding-rate.json": {
+      "started_at_utc": "2026-12-03T12:32:30Z",
+      "completed_at_utc": "2026-12-03T12:32:31Z"
+    },
+    "mark-price.json": {
+      "started_at_utc": "2026-12-03T12:32:31Z",
+      "completed_at_utc": "2026-12-03T12:32:31Z"
+    }
+  },
+  "files": {
+    "funding-rate.json": {
+      "sha256": "3b83ea049b10f72c046cdc20ded24c08dbb1446a7dfb7dfb7e4051ae8ad6b991",
+      "bytes": 128
+    },
+    "mark-price.json": {
+      "sha256": "23140cf9ee349e9ff86b11dad960abfc85197bb932d998c2c2ebf2a416007b06",
+      "bytes": 243
+    }
+  }
+}
