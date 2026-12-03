@@ -88,8 +88,13 @@ def test_target(name):
 def qualify(binaries, tests=TESTS):
     if os.geteuid() == 0:
         raise RuntimeError("run as an unprivileged user, never root")
-    for name in tests:
-        package, target = test_target(name)
+    # Resolve every case before provisioning any temporary cluster.
+    # Reject empty or duplicate suites instead of reporting vacuous success.
+    tests = tuple(tests)
+    if not tests or len(set(tests)) != len(tests):
+        raise ValueError("qualification requires nonempty distinct test cases")
+    selections = [(name, *test_target(name)) for name in tests]
+    for name, package, target in selections:
         # Keep the Unix socket pathname short on platforms with small limits.
         # Cluster configures no TCP listener and a private socket directory.
         with tempfile.TemporaryDirectory(prefix="apx-r-", dir="/tmp") as directory:
