@@ -110,6 +110,33 @@ class DossierInitializerTests(unittest.TestCase):
             if self.destination.exists():
                 self.destination.chmod(0o700)
 
+    def test_destination_replacement_preserves_both_directories(self):
+        original = initializer.write_new
+        old = self.root / "old"
+        def replaced(root, name, data):
+            digest = original(root, name, data)
+            if name == "dossier.json":
+                self.destination.rename(old)
+                self.destination.mkdir(mode=0o700)
+                (self.destination / "sentinel").write_bytes(b"unrelated")
+            return digest
+        with patch.object(initializer, "write_new", side_effect=replaced), self.assertRaises(ValueError):
+            initialize(self.destination, COMMIT, RELEASE)
+        self.assertEqual((self.destination / "sentinel").read_bytes(), b"unrelated")
+        self.assertTrue((old / "dossier.json").exists())
+
+    def test_directory_sync_failure_retains_evidence(self):
+        original = os.fsync
+        def sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("fixture directory sync failure")
+            return original(fd)
+        with patch.object(initializer.os, "fsync", side_effect=sync), self.assertRaises(OSError):
+            initialize(self.destination, COMMIT, RELEASE)
+        self.assertTrue((self.destination / "dossier.json").exists())
+        with self.assertRaises(FileExistsError):
+            initialize(self.destination, COMMIT, RELEASE)
+
     def test_cli_receipt_and_gate_exit_code(self):
         run = subprocess.run([sys.executable, initializer.__file__, str(self.destination),
                               "--commit", COMMIT, "--release-sha256", RELEASE],
