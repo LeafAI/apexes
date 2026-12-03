@@ -238,3 +238,92 @@ async fn restarted_live_loop_seeds_owned_inventory_without_replaying_old_callbac
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn restarted_reconciliation_never_infers_terminal_from_missing_exchange_order() {
+    let (admin, database) = recovery_test_database().await;
+    let schema = format!("live_recovery_test_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let separator = if database.contains('?') { '&' } else { '?' };
+    let url = format!("{database}{separator}options[search_path]={schema}");
+    let gateway = Arc::new(MockExecutionGateway::new());
+    let registry = registry_with(gateway, Arc::new(SteadyFeed));
+    let mut store = OrderStore::new(&url).await.unwrap();
+    store
+        .bind_spot_inventory("managed-lifecycle-absence")
+        .await
+        .unwrap();
+    let health = Arc::new(apexes_oms::KillSwitch::managed());
+    let mut manager = OrderManager::new(store, &registry)
+        .await
+        .unwrap()
+        .with_kill_switch(health.clone());
+    manager.spot_inventory_fills().await.unwrap();
+    health.begin_reconciliation();
+    health.startup_ready();
+    let order = manager
+        .submit_correlated_order(
+            callback_probe_intent(false),
+            &HashMap::new(),
+            &HashMap::new(),
+            apexes_oms::IntentLink {
+                run_scope: uuid::Uuid::new_v4(),
+                intent_id: IntentId(1),
+            },
+        )
+        .await
+        .unwrap();
+    let exchange_id = manager.open_orders()[&order]
+        .exchange_order_id
+        .clone()
+        .unwrap();
+    drop(manager);
+
+    // A new mock with no matching exchange record models an absent lookup,
+    // not a definitive cancellation or other terminal observation.
+    let gateway = Arc::new(MockExecutionGateway::new());
+    let registry = registry_with(gateway.clone(), Arc::new(SteadyFeed));
+    let mut store = OrderStore::new(&url).await.unwrap();
+    store
+        .bind_spot_inventory("managed-lifecycle-absence")
+        .await
+        .unwrap();
+    let health = Arc::new(apexes_oms::KillSwitch::managed());
+    let mut manager = OrderManager::new(store, &registry)
+        .await
+        .unwrap()
+        .with_kill_switch(health.clone());
+    health.begin_reconciliation();
+    assert!(manager.spot_inventory_fills().await.unwrap().is_empty());
+    for _ in 0..2 {
+        assert!(manager.reconcile().await.unwrap().is_empty());
+        assert_eq!(manager.open_orders()[&order].status, OrderStatus::New);
+        assert_eq!(
+            manager.open_orders()[&order].exchange_order_id.as_deref(),
+            Some(exchange_id.as_str())
+        );
+        assert!(manager.terminal_evidence(order).await.unwrap().is_none());
+        assert!(health.is_engaged());
+    }
+    gateway.force_register_exchange_order(
+        order,
+        &exchange_id,
+        OrderStatus::Cancelled,
+        AssetClass::Spot,
+    );
+    let changed = manager.reconcile().await.unwrap();
+    assert_eq!(changed, vec![(order, vec![])]);
+    assert!(!manager.open_orders().contains_key(&order));
+    assert!(manager.terminal_evidence(order).await.unwrap().is_some());
+    assert!(manager.reconcile().await.unwrap().is_empty());
+    assert!(health.is_engaged());
+    drop(manager);
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
