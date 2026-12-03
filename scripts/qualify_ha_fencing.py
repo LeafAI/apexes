@@ -87,6 +87,73 @@ def race(cluster, statements):
     return results.index(True)
 
 
+def qualify_freeze_race(cluster, history):
+    # The restored cluster has deliberately stripped grants. Install only
+    # synthetic roles; exercise both function-level and table-level denial.
+    cluster.sql(f"""
+        BEGIN;
+        REVOKE ALL ON SCHEMA apexes_ha FROM PUBLIC;
+        REVOKE ALL ON ALL TABLES IN SCHEMA apexes_ha FROM PUBLIC;
+        REVOKE ALL ON ALL FUNCTIONS IN SCHEMA apexes_ha FROM PUBLIC;
+        CREATE ROLE fence_writer NOLOGIN;
+        CREATE ROLE fence_coordinator NOLOGIN;
+        CREATE ROLE fence_outsider NOLOGIN;
+        GRANT USAGE ON SCHEMA apexes_ha TO fence_writer, fence_coordinator, fence_outsider;
+        GRANT EXECUTE ON FUNCTION apexes_ha.append(uuid,bigint,uuid,bigint,text,text,uuid) TO fence_writer;
+        GRANT EXECUTE ON FUNCTION apexes_ha.activate(uuid,bigint,uuid,bigint,text,bigint,uuid,text),
+            apexes_ha.freeze(uuid,bigint,uuid) TO fence_coordinator;
+        INSERT INTO apexes_ha.head(scope,epoch,owner,digest)
+          VALUES ('{RACE_SCOPE}',1,'{OWNERS[0]}','{DIGESTS[0]}');
+        INSERT INTO apexes_ha.ownership VALUES
+          ('{RACE_SCOPE}',1,'{OWNERS[0]}','{DIGESTS[7]}');
+        COMMIT;
+    """)
+    initial = rows(RACE_SCOPE, [(1, 0)], [], False)
+    exact(snapshot(cluster, RACE_SCOPE), initial, "race genesis differs")
+    activation = activate(1, OWNERS[0], 0, DIGESTS[0], 2, OWNERS[1], scope=RACE_SCOPE)
+    write = append(2, OWNERS[1], 1, DIGESTS[0], DIGESTS[5], OPS[5], scope=RACE_SCOPE)
+    freeze_call = freeze(2, OWNERS[1], scope=RACE_SCOPE)
+    def denied(role, statement):
+        # The command must fail with insufficient privilege, not a fence
+        # conflict. SET ROLE and the DO block use the same connection.
+        cluster.sql(f"""
+            SET ROLE {role};
+            DO $$ BEGIN
+                {statement.replace("SELECT ", "PERFORM ", 1)}
+                RAISE EXCEPTION 'unexpected privilege';
+            EXCEPTION WHEN insufficient_privilege THEN NULL; END $$;
+        """)
+    for role, operations in (
+            ("fence_writer", (activation, freeze_call)),
+            ("fence_coordinator", (write,)),
+            ("fence_outsider", (activation, freeze_call, write))):
+        for operation in operations:
+            denied(role, operation)
+    for role in ("fence_writer", "fence_coordinator", "fence_outsider"):
+        for table in ("head", "ownership", "entries"):
+            denied(role, f"SELECT count(*) FROM apexes_ha.{table};")
+            denied(role, f"DELETE FROM apexes_ha.{table};")
+    exact(snapshot(cluster, RACE_SCOPE), initial, "denied operations changed genesis")
+    if cluster.sql("SET ROLE fence_coordinator; " + activation).strip() != "2":
+        raise RuntimeError("coordinator activation failed")
+    exact(snapshot(cluster, RACE_SCOPE), rows(RACE_SCOPE, [(1, 0), (2, 1)], [], True),
+          "race activation differs")
+    freeze_ok, appended = race_results(cluster, [
+        "SET ROLE fence_coordinator; " + freeze_call,
+        "SET ROLE fence_writer; " + write,
+    ])
+    if not freeze_ok:
+        raise RuntimeError("freeze must succeed in either serialization order")
+    entries = [(2, 5, 5)] if appended else []
+    expected = rows(RACE_SCOPE, [(1, 0), (2, 1)], entries, False)
+    check_phase(cluster, snapshot, history, "freeze_race", expected, RACE_SCOPE)
+    # Even an exact retry from the old epoch is refused after freezing.
+    refuse(cluster, write)
+    exact(snapshot(cluster, RACE_SCOPE), expected, "frozen retry changed rows")
+    exact(snapshot(cluster, SCOPE), history["final"], "independent scope changed")
+    return appended
+
+
 def qualify(binaries):
     if os.geteuid() == 0:
         raise RuntimeError("run as an unprivileged user, never root")
@@ -115,7 +182,8 @@ def qualify(binaries):
             check_phase(primary, snapshot, history, "activated", rows(SCOPE, ownership, [], True))
             first = append(2, owner, 1, DIGESTS[0], DIGESTS[1], OPS[0])
             primary.sql("SET ROLE wall_writer; " + first)
-            assert primary.sql(first).strip() == "1"
+            if primary.sql(first).strip() != "1":
+                raise RuntimeError("exact append retry failed")
             refuse(primary, append(2, owner, 1, DIGESTS[0], DIGESTS[2], OPS[0]))
             check_phase(primary, snapshot, history, "first_append", rows(SCOPE, ownership, [(2, 1, 0)], True))
             # The writer cannot bypass the fence or activate ownership.
@@ -179,6 +247,9 @@ def qualify(binaries):
             "append_winner": winner,
             "freeze_race_append_committed": race_appended,
             "history": history,
+            "role_matrix_refused": True,
+            "freeze_race_serialized": True,
+            "scope_isolation_verified": True,
             "deployment_failover_qualified": False,
             "exchange_fencing_qualified": False,
         }
