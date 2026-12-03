@@ -261,3 +261,173 @@ async fn concurrent_activation_and_rollback_replay() {
     assert_eq!(state.active, Some(one.0));
     assert_eq!(state.previous, before.active);
 }
+
+#[test]
+fn portable_audit_reproduces_promotion_rollback_and_refusals() {
+    use super::journal::Entry;
+    let one = release("audit-strategy", 1);
+    let two = release("audit-strategy", 2);
+    let mut snapshot = PromotionSnapshot::default();
+    let mut rows = Vec::new();
+    let mut append = |command| {
+        let at_ms = 10 + rows.len() as i64;
+        let decision = snapshot.apply(&command, at_ms);
+        let ordinal = rows.len() as i64 + 1;
+        rows.push((
+            ordinal,
+            format!("operation-{ordinal}"),
+            serde_json::to_string(&Entry {
+                at_ms,
+                command,
+                decision,
+            })
+            .unwrap(),
+        ));
+    };
+    append(activate("missing", &one, 0, PromotionAction::Promote));
+    for (id, target, generation, action) in [
+        ("one", &one, 0, PromotionAction::Promote),
+        ("two", &two, 1, PromotionAction::Promote),
+        ("back", &one, 2, PromotionAction::Rollback),
+    ] {
+        append(Command::Approve {
+            approval: approval(id, target, generation, action, 100),
+        });
+        append(activate(id, target, generation, action));
+    }
+    let audit = PromotionAudit {
+        schema_version: 1,
+        strategy: "audit-strategy".into(),
+        rows,
+    };
+    let report = audit.replay().unwrap();
+    assert_eq!(report.historical_snapshot, snapshot);
+    assert_eq!(report.applied, 6);
+    assert_eq!(report.refused, 1);
+    assert_eq!(report.historical_snapshot.generation, 3);
+    assert_eq!(report.historical_snapshot.active, Some(one.0));
+    let wire = serde_json::to_vec(&audit).unwrap();
+    assert_eq!(
+        PromotionAudit::decode(wire.as_slice(), &report.selection)
+            .unwrap()
+            .verify(&report.selection)
+            .unwrap(),
+        report
+    );
+    let original = serde_json::to_value(&audit).unwrap();
+    for i in 0..6 {
+        let mut value = original.clone();
+        match i {
+            0 => {
+                value["rows"].as_array_mut().unwrap().pop();
+            }
+            1 => value["rows"].as_array_mut().unwrap().swap(0, 1),
+            2 => value["rows"][1][1] = value["rows"][0][1].clone(),
+            3 => value["rows"][0][1] = serde_json::json!("substituted-operation"),
+            4 => {
+                let entry = value["rows"][0][2].as_str().unwrap();
+                value["rows"][0][2] = serde_json::json!(format!("{entry} "));
+            }
+            _ => value["schema_version"] = serde_json::json!(2),
+        }
+        assert!(
+            PromotionAudit::decode(
+                serde_json::to_vec(&value).unwrap().as_slice(),
+                &report.selection
+            )
+            .is_err()
+        );
+    }
+    let wrong = AuditSelection {
+        sha256: "0".repeat(64),
+        ..report.selection
+    };
+    assert!(audit.verify(&wrong).is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn portable_promotion_export_matches_database_and_does_not_create_stream() {
+    let pool = match std::env::var("APEXES_PROMOTION_AUDIT_TEST_POSTGRES_URL") {
+        Ok(url) => {
+            let pool = PgPool::connect(&url).await.unwrap();
+            let isolated: bool = sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'").fetch_one(&pool).await.unwrap();
+            assert!(
+                isolated,
+                "override requires disposable socket-only qualification cluster"
+            );
+            pool
+        }
+        Err(std::env::VarError::NotPresent) => {
+            PgPool::connect("postgres://apexes:apexes@localhost:5432/apexes")
+                .await
+                .unwrap()
+        }
+        Err(e) => panic!("invalid database override: {e}"),
+    };
+    let store = PromotionStore::new(pool.clone()).await.unwrap();
+    let strategy = format!("audit-{}", Uuid::new_v4());
+    assert!(store.export_audit(&strategy).await.is_err());
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM release_promotion_stream WHERE strategy=$1)",
+    )
+    .bind(&strategy)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!exists);
+    let target = release(&strategy, 1);
+    let expires = Utc::now().timestamp_millis() + 120000;
+    assert_eq!(
+        store
+            .approve(
+                "approval",
+                &target,
+                approval("one", &target, 0, PromotionAction::Promote, expires)
+            )
+            .await
+            .unwrap(),
+        Decision::Applied
+    );
+    assert_eq!(
+        store
+            .activate(
+                "activation",
+                "one",
+                "operator",
+                PromotionAction::Promote,
+                0,
+                &target
+            )
+            .await
+            .unwrap(),
+        Decision::Applied
+    );
+    let (audit, selection) = store.export_audit(&strategy).await.unwrap();
+    let report = audit.verify(&selection).unwrap();
+    assert_eq!(
+        report.historical_snapshot,
+        store.inspect(&strategy).await.unwrap()
+    );
+    assert_eq!(selection.sequence, 2);
+    assert_eq!(store.export_audit(&strategy).await.unwrap().1, selection);
+    assert_eq!(
+        store
+            .activate(
+                "stale",
+                "one",
+                "operator",
+                PromotionAction::Promote,
+                0,
+                &target
+            )
+            .await
+            .unwrap(),
+        Decision::Refused
+    );
+    let (later, later_selection) = store.export_audit(&strategy).await.unwrap();
+    assert_eq!(later_selection.sequence, 3);
+    assert!(later.verify(&selection).is_err());
+    assert_eq!(audit.verify(&selection).unwrap(), report);
+    assert_eq!(later.verify(&later_selection).unwrap().refused, 1);
+}

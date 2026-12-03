@@ -1,10 +1,12 @@
 //! Evidence-bound production release authorization. The legacy research
 //! current-version pointer is deliberately not a deployment authority.
 
+mod audit;
 mod evidence;
 mod journal;
 mod store;
 
+pub use audit::{AuditReport, AuditSelection, MAX_AUDIT_WIRE_BYTES, PromotionAudit};
 pub use evidence::{ReleaseBinding, VerifiedRelease};
 pub use journal::{Approval, Decision, PromotionAction, PromotionSnapshot};
 pub use store::PromotionStore;

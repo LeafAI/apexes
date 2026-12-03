@@ -191,6 +191,47 @@ impl PromotionStore {
         .await
     }
 
+    /// Export one existing strategy's consistent historical prefix without
+    /// creating a stream or altering the authorization journal.
+    pub async fn export_audit(
+        &self,
+        strategy: &str,
+    ) -> Result<(super::PromotionAudit, super::AuditSelection), PromotionError> {
+        use super::audit::{MAX_RAW_BYTES, MAX_ROWS};
+        if !label(strategy) {
+            return Err(invalid("invalid strategy identity"));
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM release_promotion_stream WHERE strategy=$1)",
+        )
+        .bind(strategy)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            return Err(invalid("unknown strategy audit stream"));
+        }
+        let (count,bytes): (i64,i64) = sqlx::query_as("SELECT count(*), COALESCE(sum(octet_length(operation)::bigint + octet_length(entry)::bigint),0)::bigint FROM release_promotion_journal WHERE strategy=$1").bind(strategy).fetch_one(&mut *tx).await?;
+        if count > MAX_ROWS || bytes > MAX_RAW_BYTES as i64 {
+            return Err(invalid("audit capacity exceeded"));
+        }
+        let rows = sqlx::query_as("SELECT sequence,operation,entry FROM release_promotion_journal WHERE strategy=$1 ORDER BY sequence").bind(strategy).fetch_all(&mut *tx).await?;
+        let audit = super::PromotionAudit {
+            schema_version: 1,
+            strategy: strategy.to_owned(),
+            rows,
+        };
+        let report = audit.replay()?;
+        if report.selection.sequence != count {
+            return Err(invalid("audit count mismatch"));
+        }
+        tx.commit().await?;
+        Ok((audit, report.selection))
+    }
+
     /// A historical successful activation is not current authorization.
     /// Deployment consumers must inspect the latest verified generation.
     pub async fn inspect(&self, strategy: &str) -> Result<PromotionSnapshot, PromotionError> {
