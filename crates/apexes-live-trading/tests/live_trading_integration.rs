@@ -77,6 +77,29 @@ impl MarketDataProvider for ArcProviderAdapter {
 
 const POSTGRES_URL: &str = "postgres://apexes:apexes@localhost:5432/apexes";
 
+// Only explicit recovery fixtures opt into the isolated database override.
+async fn recovery_test_database() -> (sqlx::PgPool, String) {
+    // A disposable, independently provisioned test database may be
+    // selected without touching the default CI/development service.
+    let (database, isolated) = match std::env::var("APEXES_STRATEGY_RECOVERY_TEST_POSTGRES_URL") {
+        Ok(url) => (url, true),
+        Err(std::env::VarError::NotPresent) => (POSTGRES_URL.to_owned(), false),
+        Err(error) => panic!("invalid strategy recovery test database selection: {error}"),
+    };
+    let admin = sqlx::PgPool::connect(&database).await.unwrap();
+    if isolated {
+        // Verify the actual connected route before creating any schema.
+        // The override is reserved for the private-socket test harness.
+        let private_fixture: bool = sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'")
+            .fetch_one(&admin).await.unwrap();
+        assert!(
+            private_fixture,
+            "strategy recovery override must select a socket-only qualification cluster"
+        );
+    }
+    (admin, database)
+}
+
 async fn clean_db() {
     let pool = sqlx::PgPool::connect(POSTGRES_URL).await.unwrap();
     sqlx::query("TRUNCATE fills, orders")
