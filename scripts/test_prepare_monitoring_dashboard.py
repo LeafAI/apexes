@@ -76,6 +76,15 @@ class ProvisionTests(unittest.TestCase):
         self.assertTrue(alias.is_symlink())
         self.assertEqual(set(self.root.iterdir()), {path, alias})
 
+    def test_output_parent_symlink_refused(self):
+        store = self.root / 'store'
+        store.mkdir()
+        alias = self.root / 'alias'
+        alias.symlink_to(store, target_is_directory=True)
+        with self.assertRaises(OSError):
+            dashboard.publish(alias / 'output.json', b'fixture')
+        self.assertEqual(list(store.iterdir()), [])
+
     def test_failed_sync_leaves_no_published_file(self):
         with patch.object(dashboard.os, 'fsync', side_effect=OSError('test failure')):
             with self.assertRaises(OSError):
