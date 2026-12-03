@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -73,6 +74,29 @@ class EvidenceTest(unittest.TestCase):
         self.p.write_bytes(b'x'*(gate.MAX_RECEIPT+1))
         with self.assertRaises(ValueError):
             self.combine()
+
+    def test_unsafe_receipt_leaf_and_json_numbers(self):
+        original = self.p.read_bytes()
+        alias = self.p.with_name('alias')
+        os.link(self.p, alias)
+        with self.assertRaises(ValueError):
+            self.combine()
+        alias.unlink()
+        self.p.unlink()
+        os.mkfifo(self.p)
+        with self.assertRaises(ValueError):
+            self.combine()
+        self.p.unlink()
+        self.p.mkdir()
+        with self.assertRaises(ValueError):
+            self.combine()
+        self.p.rmdir()
+        for raw in (b'{"a":NaN}', b'{"a":Infinity}', b'{"a":1.0}', b'\xff'):
+            self.p.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                self.combine()
+        self.p.write_bytes(original)
+        self.assertTrue(self.combine()['independent_receipts_validated'])
 
     def test_symlink_and_wrong_ci_identity(self):
         for run, sha in [('0', 'e'*40), ('123', 'HEAD')]:
