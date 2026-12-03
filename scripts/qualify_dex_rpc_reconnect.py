@@ -112,7 +112,7 @@ def run(endpoint, protocol="v2", retained=None):
         try:
             env["APEXES_DEX_QUALIFICATION_PROXY"] = f"http://127.0.0.1:{proxy.server_port}"
             name = f"public_{protocol}_reconnect_and_restart"
-            result = run_case(command + ["--", name, "--exact", "--ignored", "--nocapture", "--test-threads=1"], cwd=ROOT, env=env, timeout=210)
+            result = run_case(command + ["--", name, "--exact", "--ignored", "--test-threads=1"], cwd=ROOT, env=env, timeout=210)
             require_exact_pass(result.stdout, name, result.returncode)
             summary = proxy.verify()
             receipt = {"qualified": True, "protocol": protocol, **summary}
