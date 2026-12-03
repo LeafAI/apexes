@@ -5,6 +5,7 @@ pub mod chart_view;
 pub mod chrome;
 pub mod client;
 pub mod console_layout;
+pub mod depth_view;
 pub mod evaluation_view;
 pub mod launcher;
 pub mod launcher_view;

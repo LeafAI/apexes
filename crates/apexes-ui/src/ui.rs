@@ -61,6 +61,7 @@ pub struct DashboardApp {
     app_state: AppState,
     chart_state: ChartState,
     trade_heatmap: crate::trade_heatmap::TradeHeatmap,
+    depth_view: crate::depth_view::DepthView,
     /// Per-(symbol, interval) accumulated CLOSED bar history --
     /// `ChartState`/`BarAggregator` only ever hand back bars that
     /// close AT THE MOMENT they close (`on_trade`'s return value),
@@ -97,6 +98,7 @@ impl DashboardApp {
             app_state: AppState::new(symbols),
             chart_state: ChartState::new(symbols),
             trade_heatmap: crate::trade_heatmap::TradeHeatmap::new(symbols),
+            depth_view: crate::depth_view::DepthView::new(symbols),
             closed_bars: HashMap::new(),
             connection_status: ConnectionStatus::default(),
             event_rx: Some(event_rx),
@@ -124,6 +126,7 @@ impl DashboardApp {
             app_state,
             chart_state: ChartState::new(&[]),
             trade_heatmap: crate::trade_heatmap::TradeHeatmap::new(&[]),
+            depth_view: crate::depth_view::DepthView::new(&[]),
             closed_bars: HashMap::new(),
             connection_status,
             event_rx: None,
@@ -146,6 +149,9 @@ impl DashboardApp {
             }
             for event in &drained {
                 self.app_state.apply_event(event);
+                if let MarketEvent::Depth(update) = event {
+                    self.depth_view.observe(update);
+                }
                 let newly_closed = self.chart_state.apply_event(event);
                 if let MarketEvent::Trade(trade) = event {
                     self.trade_heatmap.observe(trade);
@@ -301,6 +307,14 @@ impl DashboardApp {
                 });
         });
 
+        ui.collapsing("Level-2 depth observations", |ui| {
+            self.depth_view.show(
+                ui,
+                &self.selected_symbol,
+                self.connection_status == ConnectionStatus::Connected,
+                chrono::Utc::now(),
+            );
+        });
         ui.collapsing("Tick-by-tick trade heatmap", |ui| {
             self.trade_heatmap.show(
                 ui,

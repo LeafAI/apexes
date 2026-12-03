@@ -122,7 +122,7 @@ fn main() -> eframe::Result {
 
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (status_tx, status_rx) = watch::channel(ConnectionStatus::default());
-    let client_url = format!("ws://127.0.0.1:{port}/ws");
+    let client_url = format!("ws://127.0.0.1:{port}/ws/depth");
     runtime.spawn(apexes_ui::client::run(client_url, event_tx, status_tx));
 
     let options = apexes_ui::chrome::native_options();

@@ -28,3 +28,27 @@ integration target passed. Tests exercise bounded history, per-symbol
 isolation, invalid inputs, exact price/quantity encoding, missing sides and
 headless rendering. Level-2 depth, live feed/reconnect qualification,
 end-to-end backpressure and physical display review remain open.
+
+## Level-2 observation panel
+
+The market dashboard uses the new local `/ws/depth` endpoint. The existing
+`/ws` retains its trade/tick payload contract. The depth endpoint emits an
+ordered per-instrument invalidation before forwarding events on each new
+connection; both endpoints close on broadcast lag or upstream termination.
+The display retains at most 20 observed levels per side per configured
+Binance Spot symbol. It rejects malformed ranges, invalid prices/quantities,
+duplicate prices, oversized inputs (over 20,000 levels), and nonincreasing
+known incremental sequences. Explicit invalidation clears displayed levels.
+The panel separates snapshots from incremental observations, displays zero
+incremental quantities as removals, and marks disconnected, stale (over five
+seconds) and future-dated observations. It does not reconstruct a complete
+book from incremental updates or claim original source-range continuity.
+The current provider does not expose original source ranges for all updates.
+
+2026-12-03: 180 UI unit tests, four loopback server/client integration
+cases and one dashboard headless rendering case passed. The new roundtrip
+covers ordered connection reset and snapshot/incremental forwarding;
+projection tests cover invalidation, capacity, freshness and malformed
+observations. Strict Clippy for the library, dashboard binary and both
+integration targets passed. Live source continuity, complete reconstructed
+book display, bounded transport queues and real display review remain open.
