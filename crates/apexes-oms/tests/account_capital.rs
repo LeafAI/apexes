@@ -227,10 +227,18 @@ async fn concurrent_portfolio_admission_and_reconciliation_replay() {
     use apexes_risk::portfolio::{AssetExposureLimit, PortfolioLimits};
     use std::collections::BTreeMap;
 
-    let first = AccountCapitalStore::new(PgPool::connect(POSTGRES_URL).await.unwrap())
-        .await
-        .unwrap();
-    let second = AccountCapitalStore::new(PgPool::connect(POSTGRES_URL).await.unwrap())
+    let url =
+        std::env::var("APEXES_PORTFOLIO_TEST_POSTGRES_URL").unwrap_or_else(|_| POSTGRES_URL.into());
+    let first_pool = PgPool::connect(&url).await.unwrap();
+    if std::env::var_os("APEXES_PORTFOLIO_TEST_POSTGRES_URL").is_some() {
+        let isolated: bool = sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'").fetch_one(&first_pool).await.unwrap();
+        assert!(
+            isolated,
+            "override requires disposable socket-only qualification cluster"
+        );
+    }
+    let first = AccountCapitalStore::new(first_pool).await.unwrap();
+    let second = AccountCapitalStore::new(PgPool::connect(&url).await.unwrap())
         .await
         .unwrap();
     let account = Uuid::new_v4().to_string();
@@ -294,6 +302,11 @@ async fn concurrent_portfolio_admission_and_reconciliation_replay() {
         state.exposure().unwrap().unwrap().weighted_exposure,
         dec!(30)
     );
+    let review = state.exposure_review().unwrap().unwrap();
+    assert_eq!(review.assets["BTC"].filled, dec!(1));
+    assert_eq!(review.assets["BTC"].pending_receipts, dec!(2));
+    assert_eq!(review.weighted_exposure, dec!(30));
+    assert!(!review.weighted_exceeded);
     let fill = CapitalCommand::Fill {
         order,
         strategy: strategy.into(),
@@ -311,7 +324,7 @@ async fn concurrent_portfolio_admission_and_reconciliation_replay() {
     drop(first);
     drop(second);
 
-    let restarted = AccountCapitalStore::new(PgPool::connect(POSTGRES_URL).await.unwrap())
+    let restarted = AccountCapitalStore::new(PgPool::connect(&url).await.unwrap())
         .await
         .unwrap();
     restarted
@@ -323,6 +336,10 @@ async fn concurrent_portfolio_admission_and_reconciliation_replay() {
         state.exposure().unwrap().unwrap().weighted_exposure,
         dec!(29)
     );
+    let restored_review = state.exposure_review().unwrap().unwrap();
+    assert_eq!(restored_review.assets["BTC"].filled, dec!(1.9));
+    assert_eq!(restored_review.assets["BTC"].pending_receipts, dec!(1));
+    assert_eq!(restored_review.weighted_exposure, dec!(29));
     let evidence = CapitalCommand::Reconcile {
         balances: state.balances().clone(),
         working_orders: BTreeSet::from([order]),
@@ -347,7 +364,9 @@ async fn concurrent_portfolio_admission_and_reconciliation_replay() {
             .unwrap(),
         CapitalOutcome::Frozen
     );
-    assert!(restarted.verify(&account).await.unwrap().frozen());
+    let frozen = restarted.verify(&account).await.unwrap();
+    assert!(frozen.frozen());
+    assert_eq!(frozen.exposure_review().unwrap().unwrap(), restored_review);
     assert_eq!(
         restarted
             .apply(&account, Uuid::new_v4(), &request(Uuid::new_v4(), "gamma"))
