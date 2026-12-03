@@ -106,6 +106,28 @@ mod tests {
     }
 
     #[test]
+    fn linked_and_special_lock_leaves_are_refused() {
+        let home = std::env::temp_dir().join(format!("apexes-lock-{}", uuid::Uuid::new_v4()));
+        let supervisor = Supervisor::new(&home);
+        let id = SessionId::parse("fixture").unwrap();
+        drop(supervisor.lock_session(&id).unwrap());
+        let path = supervisor.paths.session_lock(&id);
+        let alias = home.join("alias");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(supervisor.lock_session(&id).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        assert!(supervisor.lock_session(&id).is_ok());
+        std::fs::remove_file(&path).unwrap();
+        rustix::fs::mkfifoat(rustix::fs::CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        assert!(supervisor.lock_session(&id).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(supervisor.lock_session(&id).is_ok());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o4600)).unwrap();
+        assert!(supervisor.lock_session(&id).is_err());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn nonregular_and_nonprivate_locks_are_refused() {
         let home = std::env::temp_dir().join(format!("apexes-lock-{}", uuid::Uuid::new_v4()));
         let supervisor = Supervisor::new(&home);
