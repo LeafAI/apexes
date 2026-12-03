@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -76,6 +77,63 @@ class DossierInitializerTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 initialize(self.destination, COMMIT, RELEASE)
         self.assertFalse((self.destination / "dossier.json").exists())
+        with self.assertRaises(FileExistsError):
+            initialize(self.destination, COMMIT, RELEASE)
+
+    def test_output_mutation_and_extra_inventory_refused(self):
+        original = initializer.write_new
+        for mutation in ("content", "mode", "extra"):
+            destination = self.root / mutation
+            def changed(root, name, data):
+                digest = original(root, name, data)
+                if name == "dossier.json":
+                    target = destination / (next(iter(GATES)) + ".txt")
+                    if mutation == "content":
+                        target.write_bytes(b"tampered")
+                    elif mutation == "mode":
+                        target.chmod(0o644)
+                    else:
+                        (destination / "extra").touch()
+                return digest
+            with self.subTest(mutation=mutation), patch.object(initializer, "write_new", side_effect=changed):
+                with self.assertRaises(ValueError):
+                    initialize(destination, COMMIT, RELEASE)
+                self.assertTrue(destination.is_dir())
+
+    def test_restrictive_umask_refused_without_acknowledgement(self):
+        old = os.umask(0o777)
+        try:
+            with self.assertRaises((ValueError, OSError)):
+                initialize(self.destination, COMMIT, RELEASE)
+        finally:
+            os.umask(old)
+            if self.destination.exists():
+                self.destination.chmod(0o700)
+
+    def test_destination_replacement_preserves_both_directories(self):
+        original = initializer.write_new
+        old = self.root / "old"
+        def replaced(root, name, data):
+            digest = original(root, name, data)
+            if name == "dossier.json":
+                self.destination.rename(old)
+                self.destination.mkdir(mode=0o700)
+                (self.destination / "sentinel").write_bytes(b"unrelated")
+            return digest
+        with patch.object(initializer, "write_new", side_effect=replaced), self.assertRaises(ValueError):
+            initialize(self.destination, COMMIT, RELEASE)
+        self.assertEqual((self.destination / "sentinel").read_bytes(), b"unrelated")
+        self.assertTrue((old / "dossier.json").exists())
+
+    def test_directory_sync_failure_retains_evidence(self):
+        original = os.fsync
+        def sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("fixture directory sync failure")
+            return original(fd)
+        with patch.object(initializer.os, "fsync", side_effect=sync), self.assertRaises(OSError):
+            initialize(self.destination, COMMIT, RELEASE)
+        self.assertTrue((self.destination / "dossier.json").exists())
         with self.assertRaises(FileExistsError):
             initialize(self.destination, COMMIT, RELEASE)
 
