@@ -42,6 +42,9 @@ pub enum Refusal {
     Unavailable,
     InvalidSignature,
     RotationConflict,
+    InvalidApproval,
+    JournalUnavailable,
+    JournalCorrupt,
     AuditUnavailable,
 }
 
@@ -53,6 +56,9 @@ impl std::fmt::Display for Refusal {
             Self::Unavailable => "custody unavailable or refused",
             Self::InvalidSignature => "custody signature verification failed",
             Self::RotationConflict => "custody rotation refused",
+            Self::InvalidApproval => "custody rotation approval refused",
+            Self::JournalUnavailable => "custody rotation journal unavailable",
+            Self::JournalCorrupt => "custody rotation journal corrupt",
             Self::AuditUnavailable => "custody audit unavailable",
         })
     }
@@ -84,6 +90,10 @@ impl KeyBinding {
 
     pub fn purpose(&self) -> Purpose {
         self.purpose
+    }
+
+    pub(crate) fn public_key(&self) -> &[u8; 32] {
+        &self.public_key
     }
 
     /// Verify the exact message, not a hash or a signature over a broker envelope.
