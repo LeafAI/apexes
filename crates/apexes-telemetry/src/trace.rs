@@ -204,38 +204,72 @@ fn local_client() -> Result<reqwest::Client, reqwest::Error> {
 
 /// OTLP JSON uses decimal strings for int64 fields; accept exact JSON
 /// integers as well. Never retain the collector's diagnostic message.
+// Deserialize directly into structs: unlike a JSON Value map this refuses
+// duplicate fields, including equivalent JSON-escaped field names.
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExportResponse {
+    #[serde(default, deserialize_with = "object_only")]
+    partial_success: PartialSuccess,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PartialSuccess {
+    #[serde(default)]
+    rejected_spans: RejectedCount,
+    #[serde(default, rename = "errorMessage")]
+    _error_message: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RejectedCount {
+    Integer(u64),
+    Text(String),
+}
+
+impl Default for RejectedCount {
+    fn default() -> Self {
+        Self::Integer(0)
+    }
+}
+
+// Serde-derived structs also support positional sequences by default.
+// OTLP responses must be JSON objects, never positional arrays.
+fn object_only<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an OTLP response object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+}
+
 fn rejected_spans(body: &[u8], submitted: usize) -> Option<usize> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    let response = value.as_object()?;
-    if response.keys().any(|key| key != "partialSuccess") {
-        return None;
-    }
-    let Some(partial) = response.get("partialSuccess") else {
-        return Some(0);
-    };
-    let partial = partial.as_object()?;
-    if partial
-        .keys()
-        .any(|key| key != "rejectedSpans" && key != "errorMessage")
-    {
-        return None;
-    }
-    let rejected = match partial.get("rejectedSpans") {
-        None => 0,
-        Some(Value::String(value)) => {
+    let mut parser = serde_json::Deserializer::from_slice(body);
+    let response: ExportResponse = object_only(&mut parser).ok()?;
+    parser.end().ok()?;
+    let rejected = match response.partial_success.rejected_spans {
+        RejectedCount::Integer(value) => usize::try_from(value).ok()?,
+        RejectedCount::Text(value) => {
             if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             value.parse::<usize>().ok()?
         }
-        Some(value) => usize::try_from(value.as_u64()?).ok()?,
     };
-    if partial
-        .get("errorMessage")
-        .is_some_and(|value| !value.is_string())
-    {
-        return None;
-    }
     (rejected <= submitted).then_some(rejected)
 }
 
@@ -466,6 +500,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn duplicate_response_fields_never_hide_rejected_spans() {
+        for body in [
+            r#"{"partialSuccess":{"rejectedSpans":3},"partialSuccess":{}}"#,
+            r#"{"partialSuccess":{"rejectedSpans":3,"rejectedSpans":0}}"#,
+            r#"{"partialSuccess":{"rejectedSpans":3,"rejected\u0053pans":0}}"#,
+            r#"{"partialSuccess":{"errorMessage":"a","errorMessage":"b"}}"#,
+            r#"{"partialSuccess":{},"partial\u0053uccess":{}}"#,
+        ] {
+            assert_eq!(rejected_spans(body.as_bytes(), 3), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn response_requires_objects_and_strict_field_types() {
+        for body in [
+            "[]",
+            "[{}]",
+            r#"{"partialSuccess":[0,"warning"]}"#,
+            r#"{"partialSuccess":null}"#,
+            r#"{"partialSuccess":{"errorMessage":null}}"#,
+            r#"{"partialSuccess":{"rejectedSpans":0.0}}"#,
+            r#"{"partialSuccess":{"rejectedSpans":""}}"#,
+            r#"{"partialSuccess":{"rejectedSpans":" 0"}}"#,
+            "{} {}",
+            "{} null",
+        ] {
+            assert_eq!(rejected_spans(body.as_bytes(), 3), None, "{body}");
+        }
+        assert_eq!(
+            rejected_spans(br#"{"partialSuccess":{"rejected\u0053pans":"2"}}"#, 3),
+            Some(2)
+        );
+    }
+
     #[tokio::test]
     async fn otlp_http_delivery_and_failure_are_distinct() {
         use wiremock::matchers::{body_json, method, path};
@@ -532,6 +601,8 @@ mod tests {
             ("/partial", ResponseTemplate::new(200).set_body_json(json!({"partialSuccess":{"rejectedSpans":"1","errorMessage":"private collector diagnostic"}})), 1),
             ("/warning", ResponseTemplate::new(200).set_body_json(json!({"partialSuccess":{"errorMessage":"warning"}})), 0),
             ("/malformed", ResponseTemplate::new(200).set_body_string("not JSON"), 3),
+            ("/duplicate", ResponseTemplate::new(200).set_body_string(r#"{"partialSuccess":{"rejectedSpans":3,"rejectedSpans":0}}"#), 3),
+            ("/array", ResponseTemplate::new(200).set_body_string(r#"{"partialSuccess":[0,"warning"]}"#), 3),
             ("/oversized", ResponseTemplate::new(200).set_body_string(" ".repeat(MAX_RESPONSE_BYTES + 1)), 3),
             ("/no-content", ResponseTemplate::new(204), 3),
             ("/redirect", ResponseTemplate::new(302).insert_header("location", "/partial"), 3),
