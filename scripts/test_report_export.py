@@ -232,7 +232,7 @@ class ReportExportTests(unittest.TestCase):
             original = export.read_bytes
             def replaced(path, *args, **kwargs):
                 result = original(path, *args, **kwargs)
-                if path == "manifest.json":
+                if path == "manifest.json" and not (root / "old").exists():
                     bundle.rename(root / "old")
                     export.export_bundle(bundle, payloads)
                 return result
@@ -286,6 +286,22 @@ class ReportExportTests(unittest.TestCase):
             self.assertEqual((directory / "sentinel").read_bytes(), b"untouched")
             self.assertTrue((root / "old").is_dir())
             self.assertFalse((root / "old" / "manifest.json").exists())
+
+    def test_export_refuses_changed_earlier_leaf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "bundle"
+            original = export.os.fsync
+            calls = 0
+            def change(fd):
+                nonlocal calls
+                original(fd)
+                calls += 1
+                if calls == 2:
+                    (directory / "balances.csv").write_bytes(b"changed")
+            with patch.object(export.os, "fsync", side_effect=change):
+                with self.assertRaises(ValueError):
+                    export.export_bundle(directory, self.build())
+            self.assertTrue(directory.exists())
 
     def test_interrupted_write_preserves_incomplete_directory(self):
         with tempfile.TemporaryDirectory() as tmp:

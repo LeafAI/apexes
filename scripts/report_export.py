@@ -311,6 +311,10 @@ def export_bundle(directory, payloads):
                 finally:
                     os.close(fd)
             require(set(os.listdir(root)) == set(payloads), "destination inventory changed")
+            for name, data in payloads.items():
+                require(read_bytes(name, len(data), dir_fd=root, private=True) == data,
+                        "published file content changed")
+            require(set(os.listdir(root)) == set(payloads), "destination inventory changed")
             os.fsync(root)
             check_directory()
             os.fsync(parent)
