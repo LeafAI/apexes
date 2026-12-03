@@ -14,6 +14,7 @@ pub enum ArtifactKind {
     Dataset,
     Hypothesis,
     Configuration,
+    Runtime,
     Result,
 }
 

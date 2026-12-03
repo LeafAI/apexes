@@ -567,9 +567,11 @@ fn decision_trace_correlates_risk_refusal_without_a_submission() {
 
 fn retained_research_experiment(
     store: &apexes_research::ResearchStore,
-) -> apexes_research::Experiment {
-    use apexes_research::{Artifact, ArtifactKind, Experiment};
-    use sha2::{Digest, Sha256};
+) -> (
+    apexes_research::Experiment,
+    apexes_research::RuntimeManifest,
+) {
+    use apexes_research::{Artifact, ArtifactKind, Experiment, RuntimeManifest};
     use std::collections::BTreeMap;
 
     let retain = |kind, name, bytes| {
@@ -593,63 +595,116 @@ fn retained_research_experiment(
         b"The fixed V1 script produces identical economic results on replay".to_vec(),
     );
     // All remaining constants and fixture expansion are pinned by the harness
-    // source hash; this is not a portable generic BacktestConfig schema.
+    // executable. The configuration artifact carries the nonzero fee schedule.
     let configuration = retain(
         ArtifactKind::Configuration,
         "baseline-costs",
         serde_json::to_vec(&dec!(10)).unwrap(),
     );
-    let executable = std::fs::read(std::env::current_exe().unwrap()).unwrap();
-    let runtime = format!(
-        "executor:{:x};baseline-harness:{:x};dependencies:{:x}",
-        Sha256::digest(executable),
-        Sha256::digest(include_bytes!("trend_guard_baseline.rs")),
-        Sha256::digest(include_bytes!("../../../Cargo.lock")),
+    let executable = std::env::current_exe().unwrap();
+    let lockfile = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+    let compiler = std::process::Command::new("rustc")
+        .args(["+1.99.0", "-vV"])
+        .output()
+        .unwrap();
+    assert!(
+        compiler.status.success(),
+        "pinned Rust 1.99.0 toolchain is required"
     );
-    Experiment::new(strategy, dataset, hypothesis, configuration, &runtime, 0).unwrap()
+    let compiler = String::from_utf8(compiler.stdout).unwrap();
+    let toolchain = compiler
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .map(|release| format!("rustc {release}"))
+        .unwrap();
+    let target = compiler
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .unwrap()
+        .to_owned();
+    let runtime =
+        RuntimeManifest::from_files(executable, lockfile, &toolchain, &target, &[]).unwrap();
+    let runtime_artifact = store.put(&runtime.to_artifact().unwrap()).unwrap();
+    (
+        Experiment::new_with_runtime_artifact(
+            strategy,
+            dataset,
+            hypothesis,
+            configuration,
+            runtime_artifact,
+            0,
+        )
+        .unwrap(),
+        runtime,
+    )
+}
+
+struct PinnedTrendGuardExecutor {
+    runtime: apexes_research::RuntimeManifest,
+    script: std::path::PathBuf,
+}
+
+impl apexes_research::ResearchExecutor for PinnedTrendGuardExecutor {
+    fn runtime_manifest(&self) -> &apexes_research::RuntimeManifest {
+        &self.runtime
+    }
+
+    fn execute(&self, resolved: &apexes_research::ResolvedExperiment) -> Result<Vec<u8>, String> {
+        if resolved.runtime_manifest.as_ref() != Some(&self.runtime) || resolved.seed != 0 {
+            return Err("retained research runtime/seed mismatch".into());
+        }
+        std::fs::write(&self.script, resolved.strategy.content()).map_err(|e| e.to_string())?;
+        let prices: Vec<Decimal> =
+            serde_json::from_slice(resolved.dataset.content()).map_err(|e| e.to_string())?;
+        let fee =
+            serde_json::from_slice(resolved.configuration.content()).map_err(|e| e.to_string())?;
+        let report = replay_with_script(&prices, fee, &Registry::new(), &self.script);
+        if report.trades.is_empty() || report.trades.iter().any(|fill| fill.fee <= Decimal::ZERO) {
+            return Err("retained Drift replay did not produce fee-bearing trades".into());
+        }
+        serde_json::to_vec(&economic_report(&report)).map_err(|e| e.to_string())
+    }
 }
 
 /// F05.01: retain and replay a real Drift strategy through the unchanged
 /// unified loop. Synthetic prices demonstrate reproducibility, not profitability.
 #[test]
-fn research_receipt_replays_retained_strategy_dataset_and_costs() {
+fn research_receipt_replays_retained_strategy_dataset_and_pinned_runtime() {
     use apexes_research::ResearchStore;
 
     let root = std::env::temp_dir().join(format!("apexes-research-e2e-{}", uuid::Uuid::new_v4()));
     let store = ResearchStore::new(root.join("artifacts")).unwrap();
-    let experiment = retained_research_experiment(&store);
-    let runtime = experiment.runtime();
-    let execute = |resolved: &apexes_research::ResolvedExperiment| {
-        assert_eq!(resolved.runtime, runtime);
-        assert_eq!(resolved.seed, 0);
-        let script = root.join("retained.drift");
-        std::fs::write(&script, resolved.strategy.content()).unwrap();
-        let prices: Vec<Decimal> = serde_json::from_slice(resolved.dataset.content()).unwrap();
-        let fee = serde_json::from_slice(resolved.configuration.content()).unwrap();
-        let report = replay_with_script(&prices, fee, &Registry::new(), &script);
-        assert!(!report.trades.is_empty());
-        assert!(report.trades.iter().all(|fill| fill.fee > Decimal::ZERO));
-        serde_json::to_vec(&economic_report(&report)).map_err(|e| e.to_string())
+    let (experiment, runtime) = retained_research_experiment(&store);
+    let executor = PinnedTrendGuardExecutor {
+        runtime,
+        script: root.join("retained.drift"),
     };
-    let result = store.run(&experiment, execute).unwrap();
+    let result = store.run_pinned(&experiment, &executor).unwrap();
+
     // A newly opened store must resolve retained inputs rather than relying on
     // an in-memory cache or mutable deployment script/current-version pointer.
-    let reopened = ResearchStore::new(root.join("artifacts")).unwrap();
-    reopened.verify(&result, execute).unwrap();
-    assert_eq!(reopened.run(&experiment, execute).unwrap(), result);
-    // A portable closure must be replayable without the original store.
+    let reopened = ResearchStore::open(root.join("artifacts")).unwrap();
+    reopened.verify_pinned(&result, &executor).unwrap();
+    assert_eq!(reopened.run_pinned(&experiment, &executor).unwrap(), result);
+
+    // A portable closure retains the runtime manifest and can be replayed
+    // after the source store is removed, using the same independently pinned build.
     let transferred = ResearchStore::new(root.join("transferred")).unwrap();
     let portable = apexes_research::ResearchClosure::export(&reopened, &result)
         .unwrap()
         .encode(&result)
         .unwrap();
     let closure = apexes_research::ResearchClosure::decode(portable.as_slice(), &result).unwrap();
+    assert_eq!(closure.inspect(&result).unwrap().schema_version, 2);
     closure.import(&transferred, &result).unwrap();
     std::fs::remove_dir_all(root.join("artifacts")).unwrap();
     let receipt = transferred.inspect_result(&result).unwrap();
     assert_eq!(receipt.experiment(), &experiment);
-    transferred.verify(&result, execute).unwrap();
-    assert_eq!(transferred.run(&experiment, execute).unwrap(), result);
+    transferred.verify_pinned(&result, &executor).unwrap();
+    assert_eq!(
+        transferred.run_pinned(&experiment, &executor).unwrap(),
+        result
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
