@@ -36,8 +36,7 @@ pub(crate) fn invalid(reason: impl Into<String>) -> ApexesError {
 
 impl ObservedFundingPolicy {
     pub fn validate(&self, instruments: &[Instrument]) -> Result<(), ApexesError> {
-        if self.source_id.trim().is_empty()
-            || self.source_id.len() > 256
+        if !apexes_strategy::ObservedFundingContext::valid_source_id(&self.source_id)
             || self.observations.is_empty()
         {
             return Err(invalid(

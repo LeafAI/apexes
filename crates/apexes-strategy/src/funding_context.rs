@@ -16,9 +16,17 @@ pub struct ObservedFundingContext {
 }
 
 impl ObservedFundingContext {
+    /// Shared source-label preflight for offline policy admission and callback views.
+    /// This checks metadata, not source authenticity.
+    pub fn valid_source_id(source_id: &str) -> bool {
+        !source_id.is_empty()
+            && source_id.len() <= 256
+            && source_id.trim() == source_id
+            && !source_id.chars().any(char::is_control)
+    }
+
     fn valid(&self) -> bool {
-        !self.source_id.trim().is_empty()
-            && self.source_id.len() <= 256
+        Self::valid_source_id(&self.source_id)
             && !self.symbol.is_empty()
             && !self.quote_currency.is_empty()
             && self.boundary.timestamp().rem_euclid(28800) == 0
