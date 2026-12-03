@@ -694,6 +694,7 @@ fn an_engine_that_refuses_to_start_is_reported_with_its_log_and_leaves_no_secret
         !f.supervisor.paths().session_token(&id).exists(),
         "token file removed"
     );
+    assert!(!f.supervisor.paths().session_starting(&id).exists());
     assert!(f.supervisor.discover().iter().all(|s| !s.alive));
 }
 
@@ -967,8 +968,48 @@ fn concurrent_launches_of_one_session_id_have_only_one_winner() {
     };
     assert!(matches!(
         loser,
-        SupervisorError::SessionBusy { .. } | SupervisorError::SessionAlreadyRunning { .. }
+        SupervisorError::SessionBusy { .. }
+            | SupervisorError::SessionAlreadyRunning { .. }
+            | SupervisorError::SessionStartupUnresolved { .. }
     ));
     assert_eq!(alive_sessions(&f), 1);
     assert_eq!(gateway_files(&f, "pid").len(), 1);
+}
+
+#[test]
+fn interrupted_startup_marker_blocks_relaunch_and_forget_without_side_effects() {
+    let f = fixture(&testnet_vars());
+    let _cleanup = Cleanup(&f);
+    let id = SessionId::parse("t-interrupted").unwrap();
+    let paths = f.supervisor.paths();
+    std::fs::create_dir_all(paths.sessions_dir()).unwrap();
+    let marker = paths.session_starting(&id);
+    // A crash may happen immediately after exclusive creation, before writing.
+    std::fs::write(&marker, "").unwrap();
+    for supervisor in [&f.supervisor, &f.supervisor.clone()] {
+        assert!(matches!(
+            supervisor.launch(request(BinanceNetwork::Testnet, id.as_str(), &["BTCUSDT"])),
+            Err(SupervisorError::SessionStartupUnresolved { .. })
+        ));
+        assert!(matches!(
+            supervisor.forget(&id),
+            Err(SupervisorError::SessionStartupUnresolved { .. })
+        ));
+    }
+    assert!(marker.exists());
+    assert!(gateway_files(&f, "pid").is_empty());
+    assert!(!paths.session_config(&id).exists());
+    assert!(!paths.session_token(&id).exists());
+    assert!(!paths.session_pid(&id).exists());
+}
+
+#[test]
+fn successful_launch_resolves_startup_marker() {
+    let f = fixture(&testnet_vars());
+    let _cleanup = Cleanup(&f);
+    let id = SessionId::parse("t-intent-ok").unwrap();
+    f.supervisor
+        .launch(request(BinanceNetwork::Testnet, id.as_str(), &["BTCUSDT"]))
+        .unwrap();
+    assert!(!f.supervisor.paths().session_starting(&id).exists());
 }
