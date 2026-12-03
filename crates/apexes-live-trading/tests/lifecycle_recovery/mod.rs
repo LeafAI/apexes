@@ -363,6 +363,21 @@ async fn restarted_reconciliation_never_infers_terminal_from_missing_exchange_or
     assert_eq!(count, 0);
     assert!(health.is_engaged());
     drop(manager);
+    let mut store = OrderStore::new(&url).await.unwrap();
+    store
+        .bind_spot_inventory("managed-lifecycle-absence")
+        .await
+        .unwrap();
+    let mut manager = OrderManager::new(store, &registry).await.unwrap();
+    assert!(manager.spot_inventory_fills().await.unwrap().is_empty());
+    assert!(manager.open_orders().is_empty());
+    let recovered = manager.terminal_delivery_progress().unwrap();
+    assert_eq!(recovered.recovered_through, marker.sequence);
+    assert_eq!(recovered.notifications_returned_through, None);
+    assert_eq!(recovered.staged_count, 0);
+    assert!(manager.reconcile().await.unwrap().is_empty());
+    drop(manager);
+    pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await
