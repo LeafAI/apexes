@@ -14,11 +14,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use apexes_core::{ApexesError, Fill, MarketEvent, Order, OrderId};
+use apexes_core::{ApexesError, Fill, MarketEvent, Order, OrderId, PriceLevel};
 use apexes_oms::{ExchangeUpdate, OrderManager};
 use apexes_strategy::{
-    LiquidationPolicy, LiquidationReason, OrderExecutor, OrderIntent, Position,
-    SupplementalFillSource,
+    BookIntegrity, BookObservation, BookSource, LiquidationPolicy, LiquidationReason,
+    OrderExecutor, OrderIntent, Position, SupplementalFillSource,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -165,6 +165,36 @@ where
     }
 }
 
+/// Live callbacks expose only the validated quote carried by the current
+/// live market-data Tick event. A ticker is not a synchronized depth book,
+/// so no depth levels or sequence guarantees are inferred from it.
+const LIVE_TICK_MAX_AGE_MS: u32 = 1_000;
+
+fn live_book_observation(event: &MarketEvent, now: DateTime<Utc>) -> Option<BookObservation> {
+    let MarketEvent::Tick(tick) = event else {
+        return None;
+    };
+    let observation = BookObservation {
+        symbol: tick.symbol.clone(),
+        venue: tick.venue,
+        observed_at: tick.timestamp,
+        decision_at: now,
+        max_age_ms: LIVE_TICK_MAX_AGE_MS,
+        integrity: BookIntegrity::TopOfBookQuote,
+        source: BookSource::LiveTopOfBookTicker,
+        sequence: None,
+        best_bid: Some(PriceLevel {
+            price: tick.bid_price,
+            quantity: tick.bid_size,
+        }),
+        best_ask: Some(PriceLevel {
+            price: tick.ask_price,
+            quantity: tick.ask_size,
+        }),
+    };
+    observation.is_fresh_and_valid().then_some(observation)
+}
+
 #[async_trait]
 impl OrderExecutor for OrderManagerExecutor {
     fn checkpoint_predecessor(&self) -> Option<apexes_strategy::checkpoint::CheckpointReceipt> {
@@ -256,6 +286,10 @@ impl OrderExecutor for OrderManagerExecutor {
             .ok()
             .and_then(|manager| manager.submission_gate())
             .map(|gate| gate.health_observation())
+    }
+
+    fn book_observation(&self, event: &MarketEvent, now: DateTime<Utc>) -> Option<BookObservation> {
+        live_book_observation(event, now)
     }
 
     async fn submit(
@@ -725,6 +759,100 @@ mod tests {
     use rust_decimal_macros::dec;
 
     const POSTGRES_URL: &str = "postgres://apexes:apexes@localhost:5432/apexes";
+
+    fn live_tick(timestamp: DateTime<Utc>) -> MarketEvent {
+        MarketEvent::Tick(apexes_core::Tick {
+            symbol: "BTCUSDT".into(),
+            venue: apexes_core::Venue::Binance,
+            bid_price: dec!(100),
+            bid_size: dec!(2),
+            ask_price: dec!(101),
+            ask_size: dec!(3),
+            timestamp,
+        })
+    }
+
+    #[test]
+    fn live_context_exposes_only_fresh_valid_top_of_book_quotes() {
+        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let event = live_tick(at);
+        let now = at + chrono::TimeDelta::milliseconds(250);
+        let book = live_book_observation(&event, now).expect("fresh ticker quote");
+        assert_eq!(book.source, BookSource::LiveTopOfBookTicker);
+        assert_eq!(book.integrity, BookIntegrity::TopOfBookQuote);
+        assert_eq!(book.sequence, None);
+        assert_eq!(book.age_ms(), 250);
+        assert_eq!(book.spread(), Some(dec!(1)));
+        assert!(book.matches_at(&event, now));
+        assert_eq!(
+            book.estimate_top_of_book_slippage_bps(apexes_core::Side::Buy, dec!(2))
+                .map(|value| value.round_dp(8)),
+            Some(dec!(49.75124378))
+        );
+    }
+
+    #[test]
+    fn live_context_refuses_stale_future_crossed_locked_and_empty_quotes() {
+        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        assert!(
+            live_book_observation(&live_tick(at), at + chrono::TimeDelta::milliseconds(1_001))
+                .is_none()
+        );
+        assert!(
+            live_book_observation(&live_tick(at + chrono::TimeDelta::milliseconds(1)), at)
+                .is_none()
+        );
+
+        for (bid, bid_size, ask, ask_size) in [
+            (dec!(102), dec!(1), dec!(101), dec!(1)),
+            (dec!(101), dec!(1), dec!(101), dec!(1)),
+            (dec!(100), dec!(0), dec!(101), dec!(1)),
+            (dec!(100), dec!(1), dec!(101), dec!(0)),
+            (Decimal::ZERO, dec!(1), dec!(101), dec!(1)),
+        ] {
+            let MarketEvent::Tick(mut tick) = live_tick(at) else {
+                unreachable!()
+            };
+            tick.bid_price = bid;
+            tick.bid_size = bid_size;
+            tick.ask_price = ask;
+            tick.ask_size = ask_size;
+            assert!(live_book_observation(&MarketEvent::Tick(tick), at).is_none());
+        }
+    }
+
+    #[test]
+    fn live_context_never_treats_mark_price_or_unbuilt_depth_as_a_book() {
+        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mark = MarketEvent::MarkPrice(apexes_core::MarkPriceUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: apexes_core::Venue::Binance,
+            mark_price: dec!(100),
+            timestamp: at,
+        });
+        let depth_delta = MarketEvent::Depth(apexes_core::DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: apexes_core::Venue::Binance,
+            bids: vec![PriceLevel {
+                price: dec!(100),
+                quantity: dec!(2),
+            }],
+            asks: vec![PriceLevel {
+                price: dec!(101),
+                quantity: dec!(3),
+            }],
+            sequence: Some(2),
+            source_range: Some(apexes_core::DepthSourceRange {
+                first: 2,
+                last: 2,
+                previous_final: Some(1),
+            }),
+            is_snapshot: false,
+            timestamp: at,
+        });
+        assert!(live_book_observation(&mark, at).is_none());
+        assert!(live_book_observation(&depth_delta, at).is_none());
+    }
 
     #[tokio::test]
     async fn dropped_stream_waiter_keeps_detached_work_tracked_until_completion() {
