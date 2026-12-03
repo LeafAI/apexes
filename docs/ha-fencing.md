@@ -78,6 +78,29 @@ CI retains a machine-readable synthetic result for 30 days.
 The local activation duration measures one SQL request on the
 restored cluster, not service recovery time or exchange failover.
 
+## Synthetic WAL and named point-in-time recovery (#273)
+
+Run `python3 scripts/qualify_postgres_pitr.py --pg-bindir "$(pg_config --bindir)"`
+on an unprivileged host with PostgreSQL server tools. The drill creates a
+private Unix-socket-only PostgreSQL cluster with WAL archiving enabled,
+takes a streaming physical base backup, verifies its backup manifest with
+`pg_verifybackup`, commits one row before a named restore point and a second
+row after it, forces WAL archival, and restores the base backup through the
+exact archived segment. The restored database
+must report the requested restore point in its log, match the expected
+pre-target rows, and exclude the later committed row. The evidence records
+bounded file-inventory digests, target LSN and archived segment, replay LSN,
+and local restore-startup duration. CI retains the synthetic receipt.
+
+The drill rejects symlink/hardlink/special-file evidence trees and caps the
+inventoried bytes. It uses disposable synthetic data and local storage only.
+It does not measure production WAL transport lag, offsite durability,
+continuous archive gaps, backup encryption, replica quorum, or end-to-end
+recovery service time. `deployment_rpo_qualified` and
+`deployment_rto_qualified` remain false; the local startup duration is not a
+service SLA. Actual WAL/PITR on production infrastructure and independently
+retained backup/restore receipts remain open.
+
 ## Remaining scope
 
 Actual multi-host replication/consensus (including Raft), fencing
