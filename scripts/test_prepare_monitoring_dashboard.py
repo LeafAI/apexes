@@ -45,6 +45,20 @@ class ProvisionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             dashboard.read_source(alias)
 
+    def test_source_parent_replacement_refused(self):
+        store = self.root / 'store'
+        store.mkdir()
+        path = store / 'source.json'
+        path.write_text('{}')
+        original = dashboard.read_regular
+        def replaced(fd, limit, consume):
+            original(fd, limit, consume)
+            store.rename(self.root / 'old')
+            store.mkdir()
+            path.write_text('{}')
+        with patch.object(dashboard, 'read_regular', side_effect=replaced), self.assertRaises(ValueError):
+            dashboard.read_source(path)
+
     def test_rejects_invalid_contract(self):
         for mutation in (
             lambda x: x.update(uid='other'),
