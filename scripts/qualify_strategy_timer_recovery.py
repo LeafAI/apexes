@@ -51,6 +51,11 @@ LIFECYCLE_TESTS = (
     "strategy_recovery::coherent::incomplete_fill_and_terminal_callback_prefixes_never_publish",
     "strategy_recovery::coherent::zero_fill_terminal_callback_is_included_in_the_coherent_boundary",
 )
+DISPATCH_TESTS = (
+    "unresolved_child_marker_refuses_restart_without_submitting_replacement",
+    "child_link_write_failure_latches_halt_and_preserves_pending_marker",
+)
+EMS_TEST_DATABASE = "APEXES_EMS_TEST_POSTGRES_URL"
 TEST_DATABASE = "APEXES_STRATEGY_RECOVERY_TEST_POSTGRES_URL"
 
 
@@ -59,6 +64,7 @@ def test_environment(socket):
     env[TEST_DATABASE] = "postgres://qualification@localhost/postgres?" + urlencode(
         {"host": str(socket)}
     )
+    env[EMS_TEST_DATABASE] = env[TEST_DATABASE]
     env["RUSTFLAGS"] = "-D warnings"
     return env
 
@@ -71,17 +77,26 @@ def require_exact_pass(output, name, returncode):
         raise RuntimeError(f"recovery qualification failed: {name}")
 
 
+def test_target(name):
+    if name in DISPATCH_TESTS:
+        return ("apexes-ems", "live_postgres")
+    if name in TESTS + TRANSPORT_TESTS + SCHEMA_GUARD_TESTS + CANCELLATION_TESTS + CONCURRENCY_TESTS + LIFECYCLE_TESTS:
+        return ("apexes-live-trading", "live_trading_integration")
+    raise ValueError(f"unknown qualification case: {name}")
+
+
 def qualify(binaries, tests=TESTS):
     if os.geteuid() == 0:
         raise RuntimeError("run as an unprivileged user, never root")
     for name in tests:
+        package, target = test_target(name)
         # Keep the Unix socket pathname short on platforms with small limits.
         # Cluster configures no TCP listener and a private socket directory.
         with tempfile.TemporaryDirectory(prefix="apx-r-", dir="/tmp") as directory:
             with Cluster(Path(directory), binaries, "recovery") as cluster:
                 result = subprocess.run(
-                    ["cargo", "+1.99.0", "test", "--locked", "-p", "apexes-live-trading",
-                     "--test", "live_trading_integration", name, "--", "--ignored",
+                    ["cargo", "+1.99.0", "test", "--locked", "-p", package,
+                     "--test", target, name, "--", "--ignored",
                      "--exact", "--test-threads=1"],
                     cwd=ROOT, env=test_environment(cluster.socket), text=True,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240,
@@ -100,6 +115,7 @@ def main():
         "cancellation": CANCELLATION_TESTS,
         "concurrency": CONCURRENCY_TESTS,
         "lifecycle": LIFECYCLE_TESTS,
+        "dispatch": DISPATCH_TESTS,
     }
     suites["all"] = tuple(name for suite in suites.values() for name in suite)
     parser = argparse.ArgumentParser(description=__doc__)
