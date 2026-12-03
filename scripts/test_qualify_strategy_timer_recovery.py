@@ -24,6 +24,18 @@ class QualificationTests(unittest.TestCase):
         self.assertFalse(set(recovery.TESTS) & set(recovery.TRANSPORT_TESTS))
         self.assertTrue(all(name.startswith("strategy_recovery::coherent::") for name in recovery.TRANSPORT_TESTS))
 
+    def test_schema_and_cancellation_suites_are_disjoint_and_selected_exactly(self):
+        suites = (recovery.TESTS, recovery.TRANSPORT_TESTS,
+                  recovery.SCHEMA_GUARD_TESTS, recovery.CANCELLATION_TESTS)
+        all_tests = sum(suites, ())
+        self.assertEqual([len(s) for s in suites], [6, 4, 2, 4])
+        self.assertEqual(len(all_tests), len(set(all_tests)))
+        for name, expected in zip(("timer", "transport", "schema-guard", "cancellation", "all"),
+                                  suites + (all_tests,)):
+            with self.subTest(suite=name), patch("sys.argv", ["qualify", "--pg-bindir", "/tmp", "--suite", name]), patch.object(recovery, "qualify") as qualify:
+                recovery.main()
+                qualify.assert_called_once_with(Path("/tmp").resolve(), expected)
+
     def test_exact_pass_required_not_empty_success_or_wrong_test(self):
         name = recovery.TESTS[0]
         summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;\n"
