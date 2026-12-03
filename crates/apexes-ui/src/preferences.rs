@@ -1,20 +1,38 @@
 //! The user's UI preferences, kept in `~/.apexes/ui.json`.
 //!
-//! Only what the app itself decides lives here (the theme). The window's size
-//! and position are persisted by `eframe`, which also clamps a saved position
-//! to the monitors that are connected *now*, so a window is never restored
-//! off-screen after a monitor is unplugged.
+//! App-owned theme and local operator-monitoring preferences live here. The
+//! window's size and position are persisted by `eframe`, which also clamps a
+//! saved position to the monitors that are connected *now*, so a window is
+//! never restored off-screen after a monitor is unplugged.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::theme::ThemeChoice;
+use crate::{operator_monitoring::MonitoringThresholds, theme::ThemeChoice};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPreferences {
     #[serde(default)]
     pub theme: ThemeChoice,
+    #[serde(default)]
+    monitoring: MonitoringPreferences,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct MonitoringPreferences {
+    heartbeat_secs: u16,
+    snapshot_secs: u16,
+}
+
+impl Default for MonitoringPreferences {
+    fn default() -> Self {
+        Self {
+            heartbeat_secs: 5,
+            snapshot_secs: 5,
+        }
+    }
 }
 
 impl UiPreferences {
@@ -26,10 +44,34 @@ impl UiPreferences {
     /// Loads preferences; a missing or unreadable file means the defaults. A
     /// corrupt file must never stop the app from starting.
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        let mut preferences: Self = std::fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if MonitoringThresholds::new(
+            preferences.monitoring.heartbeat_secs,
+            preferences.monitoring.snapshot_secs,
+        )
+        .is_none()
+        {
+            preferences.monitoring = MonitoringPreferences::default();
+        }
+        preferences
+    }
+
+    pub fn monitoring_thresholds(&self) -> MonitoringThresholds {
+        MonitoringThresholds::new(
+            self.monitoring.heartbeat_secs,
+            self.monitoring.snapshot_secs,
+        )
+        .unwrap_or_default()
+    }
+
+    pub fn set_monitoring_thresholds(&mut self, thresholds: MonitoringThresholds) {
+        self.monitoring = MonitoringPreferences {
+            heartbeat_secs: thresholds.heartbeat_secs(),
+            snapshot_secs: thresholds.snapshot_secs(),
+        };
     }
 
     /// Saves preferences. Written to a temporary file and renamed, so a crash
@@ -67,14 +109,26 @@ mod tests {
     #[test]
     fn the_default_is_to_follow_the_system() {
         assert_eq!(UiPreferences::default().theme, ThemeChoice::System);
+        assert_eq!(
+            UiPreferences::default().monitoring_thresholds(),
+            MonitoringThresholds::default()
+        );
     }
 
     #[test]
     fn preferences_round_trip_and_survive_a_restart() {
         let path = temp_path("roundtrip");
         for theme in ThemeChoice::ALL {
-            UiPreferences { theme }.save(&path).unwrap();
-            assert_eq!(UiPreferences::load(&path).theme, theme);
+            let mut preferences = UiPreferences {
+                theme,
+                ..UiPreferences::default()
+            };
+            let thresholds = MonitoringThresholds::new(37, 19).unwrap();
+            preferences.set_monitoring_thresholds(thresholds);
+            preferences.save(&path).unwrap();
+            let loaded = UiPreferences::load(&path);
+            assert_eq!(loaded.theme, theme);
+            assert_eq!(loaded.monitoring_thresholds(), thresholds);
         }
         cleanup(&path);
     }
@@ -98,6 +152,24 @@ mod tests {
                 "{bad:?}"
             );
         }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn invalid_monitoring_thresholds_fall_back_without_losing_the_theme() {
+        let path = temp_path("invalid-monitoring");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"theme":"dark","monitoring":{"heartbeat_secs":2,"snapshot_secs":999}}"#,
+        )
+        .unwrap();
+        let loaded = UiPreferences::load(&path);
+        assert_eq!(loaded.theme, ThemeChoice::Dark);
+        assert_eq!(
+            loaded.monitoring_thresholds(),
+            MonitoringThresholds::default()
+        );
         cleanup(&path);
     }
 

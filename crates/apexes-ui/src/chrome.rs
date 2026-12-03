@@ -129,10 +129,12 @@ impl Chrome {
             return false;
         }
         self.choice = choice;
-        if let Some(path) = &self.path
-            && let Err(error) = (UiPreferences { theme: choice }).save(path)
-        {
-            tracing::warn!(%error, path = %path.display(), "could not save the theme preference");
+        if let Some(path) = &self.path {
+            let mut preferences = UiPreferences::load(path);
+            preferences.theme = choice;
+            if let Err(error) = preferences.save(path) {
+                tracing::warn!(%error, path = %path.display(), "could not save the theme preference");
+            }
         }
         true
     }
@@ -162,6 +164,22 @@ mod tests {
             Chrome::load(Some(path.clone())).choice(),
             ThemeChoice::Light
         );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn changing_theme_preserves_monitoring_preferences() {
+        let path = temp_path("preserve-monitoring");
+        let mut preferences = UiPreferences::default();
+        let thresholds = crate::operator_monitoring::MonitoringThresholds::new(30, 12).unwrap();
+        preferences.set_monitoring_thresholds(thresholds);
+        preferences.save(&path).unwrap();
+
+        let mut chrome = Chrome::load(Some(path.clone()));
+        assert!(chrome.set(ThemeChoice::Dark));
+        let saved = UiPreferences::load(&path);
+        assert_eq!(saved.theme, ThemeChoice::Dark);
+        assert_eq!(saved.monitoring_thresholds(), thresholds);
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

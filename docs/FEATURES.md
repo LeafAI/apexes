@@ -190,7 +190,7 @@ See the [feature plan](superpowers/plans/2026-11-25-apexes-quantitative-enhancem
 | F06.02 | Portfolio risk | Enhancement | 📋 Planned | Filled and pending exposure constrained account-wide |
 | F06.03 | Multi-strategy orchestration | Enhancement | 📋 Planned | Independent positions, orders, fills and P&L attribution |
 | F07.01 | Promotion lifecycle | Enhancement | 📋 Planned | Only approved version/config/dataset verdict can be promoted |
-| F07.02 | Operator monitoring | Enhancement | 📋 Planned | Reasons for blocked orders, health and P&L changes visible |
+| F07.02 | Operator monitoring | Enhancement | 🚧 In Progress | Read-only multi-session overview, order inspection, risk-limit evidence, freshness diagnostics, bounded telemetry and persisted local thresholds implemented (#525, #533, #536). External alert delivery, durable alert acknowledgement, cross-session aggregation with explicit currency semantics and live/multi-host incident drills remain open. |
 | F07.03 | Production validation | Enhancement | 📋 Planned | Fault/restart/kill/flatten drills and no unresolved critical defects |
 
 ---

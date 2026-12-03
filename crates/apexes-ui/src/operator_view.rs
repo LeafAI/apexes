@@ -886,6 +886,7 @@ pub struct OperatorApp {
     status_rx: Option<watch::Receiver<ConnectionStatus>>,
     commands: Option<mpsc::UnboundedSender<SessionCommand>>,
     engine_url: String,
+    preferences_path: Option<std::path::PathBuf>,
 }
 
 impl OperatorApp {
@@ -895,12 +896,34 @@ impl OperatorApp {
         status_rx: watch::Receiver<ConnectionStatus>,
         commands: mpsc::UnboundedSender<SessionCommand>,
     ) -> Self {
+        let preferences_path = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .map(|home| crate::preferences::UiPreferences::default_path(&home));
+        Self::with_preferences_path(engine_url, events, status_rx, commands, preferences_path)
+    }
+
+    fn with_preferences_path(
+        engine_url: String,
+        events: mpsc::UnboundedReceiver<SessionMessage>,
+        status_rx: watch::Receiver<ConnectionStatus>,
+        commands: mpsc::UnboundedSender<SessionCommand>,
+        preferences_path: Option<std::path::PathBuf>,
+    ) -> Self {
+        let mut state = OperatorState::default();
+        let preferences = preferences_path
+            .as_deref()
+            .map(crate::preferences::UiPreferences::load)
+            .unwrap_or_default();
+        state
+            .monitoring
+            .set_thresholds(preferences.monitoring_thresholds());
         Self {
-            state: OperatorState::default(),
+            state,
             events: Some(events),
             status_rx: Some(status_rx),
             commands: Some(commands),
             engine_url,
+            preferences_path,
         }
     }
 
@@ -912,6 +935,7 @@ impl OperatorApp {
             status_rx: None,
             commands: None,
             engine_url: "test".to_string(),
+            preferences_path: None,
         }
     }
 
@@ -940,13 +964,29 @@ impl OperatorApp {
 impl OperatorApp {
     /// Draws the console and forwards the operator's commands. Used by the
     /// standalone binary (via `eframe::App`) and by the launcher shell.
+    fn persist_monitoring_thresholds(&self, thresholds: MonitoringThresholds) {
+        let Some(path) = &self.preferences_path else {
+            return;
+        };
+        let mut preferences = crate::preferences::UiPreferences::load(path);
+        preferences.set_monitoring_thresholds(thresholds);
+        if let Err(error) = preferences.save(path) {
+            tracing::warn!(%error, path = %path.display(), "could not save monitoring thresholds");
+        }
+    }
+
     pub fn render(&mut self, ui: &mut egui::Ui) {
         self.pump();
         ui.ctx().request_repaint_after(REPAINT_INTERVAL);
         if self.state.engine_url != self.engine_url {
             self.state.engine_url.clone_from(&self.engine_url);
         }
+        let before = self.state.monitoring.thresholds();
         let commands = show(ui, &mut self.state);
+        let after = self.state.monitoring.thresholds();
+        if before != after {
+            self.persist_monitoring_thresholds(after);
+        }
         if let Some(tx) = &self.commands {
             for command in commands {
                 let _ = tx.send(command);
@@ -989,5 +1029,43 @@ impl eframe::App for StandaloneConsole {
 impl eframe::App for OperatorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render(ui);
+    }
+}
+
+#[cfg(test)]
+mod monitoring_preferences_tests {
+    use super::*;
+
+    #[test]
+    fn operator_app_loads_and_persists_monitoring_preferences() {
+        let path = std::env::temp_dir().join(format!(
+            "apexes-operator-prefs-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let mut preferences = crate::preferences::UiPreferences::default();
+        let initial = MonitoringThresholds::new(24, 17).unwrap();
+        preferences.set_monitoring_thresholds(initial);
+        preferences.save(&path).unwrap();
+
+        let (_event_tx, event_rx) = mpsc::unbounded_channel();
+        let (_status_tx, status_rx) = watch::channel(ConnectionStatus::Disconnected);
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let mut app = OperatorApp::with_preferences_path(
+            "ws://test".into(),
+            event_rx,
+            status_rx,
+            command_tx,
+            Some(path.clone()),
+        );
+        assert_eq!(app.state().monitoring.thresholds(), initial);
+
+        let changed = MonitoringThresholds::new(41, 9).unwrap();
+        app.state.monitoring.set_thresholds(changed);
+        app.persist_monitoring_thresholds(changed);
+        assert_eq!(
+            crate::preferences::UiPreferences::load(&path).monitoring_thresholds(),
+            changed
+        );
+        std::fs::remove_file(path).ok();
     }
 }

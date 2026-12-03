@@ -63,18 +63,19 @@ exercises the actual rendered alerts.
 
 ## Remaining production scope
 
-Delivery of external alerts, operator-configurable thresholds, durable
-alert acknowledgement and cross-session aggregation remain open.
+Delivery of external alerts, durable alert acknowledgement and cross-session
+aggregation remain open. Local freshness thresholds are now persisted as UI
+preferences, but they remain display-only and do not alter engine readiness.
 The heartbeat is receipt-time based, not a signed sequence or guarantee
 of trading-loop progress. Live exchange and multi-host incident drills
-are not qualified here. The authoritative feature row remains unchanged.
+are not qualified here. The authoritative feature row records this partial status.
 
 ## Local freshness thresholds and diagnostics
 
 The operator console provides a local display-only settings panel with
 independent heartbeat (3–60 seconds) and snapshot (1–60 seconds) thresholds.
-Defaults remain five seconds. Settings survive connection resets within the
-current console instance; they are not persisted to disk. The diagnostics
+Defaults remain five seconds. Settings are persisted in `~/.apexes/ui.json`
+and survive application restarts; they are local display preferences only. The diagnostics
 panel separates monotonic status-receipt age from wall-clock snapshot age,
 and distinguishes disconnected, awaiting a new snapshot, future-dated,
 stale and fresh observations. Exact boundaries are inclusive; even a
@@ -83,11 +84,12 @@ P&L values at an identical session timestamp invalidate the interval delta.
 None of these controls changes the engine's health, risk limits, command
 authorization or halt/resume behavior.
 
-2026-12-03: all 35 operator-console tests passed, including independent
+2026-12-03: all 38 operator-console integration tests and 183 UI library tests
+passed, including independent
 threshold boundaries, reconnect reset, future timestamps, conflicting duplicate
 samples and existing headless alert rendering. Strict Clippy for the operator
-binary and integration target passed. External alert delivery, durable settings
-and acknowledgement, and multi-host operational qualification remain open.
+binary and integration target passed. External alert delivery, durable alert acknowledgement, cross-session
+aggregation and multi-host operational qualification remain open.
 
 ## Multi-session monitoring overview (9.3)
 
