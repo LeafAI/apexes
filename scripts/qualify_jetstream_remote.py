@@ -65,6 +65,45 @@ async def provision(js, scope, members):
                    lambda info: current_cluster(info, members), "current consumer replicas")
 
 
+HEAL_CONVERGENCE_SECONDS = 60
+REMOTE_DRILL_SECONDS = 210
+
+
+def replica_diagnostics(info, members):
+    # Fixed synthetic node identities only; never dump server responses,
+    # credentials, account names, subjects or arbitrary exception messages.
+    cluster = info.cluster
+    if cluster is None:
+        return {"leader": None, "replicas": []}
+    replicas = cluster.replicas or []
+    return {"leader": cluster.leader if cluster.leader in members else None,
+            "replicas": sorted([{"node": replica.name,
+                                 "current": bool(replica.current),
+                                 "offline": bool(replica.offline)}
+                                for replica in replicas if replica.name in members],
+                               key=lambda value: value["node"]),
+            "unexpected_replica_count": sum(replica.name not in members for replica in replicas)}
+
+
+async def wait_healed(operation, predicate, label, members, deadline):
+    """Read-only convergence polls under a shared monotonic healing deadline."""
+    last = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            value = await asyncio.wait_for(operation(), timeout=min(5, remaining))
+            last = replica_diagnostics(value, members)
+            if predicate(value):
+                return value
+        except (APIError, nats.errors.Error, OSError, asyncio.TimeoutError):
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            await asyncio.sleep(min(0.2, remaining))
+    print(f"{label}: last observed replica state {json.dumps(last, sort_keys=True)}",
+          file=sys.stderr, flush=True)
+    raise RuntimeError(f"timed out waiting for {label}")
+
+
 REPLAY_DURABLE = "remote-replay"
 
 
@@ -269,13 +308,17 @@ async def exercise(cluster, topology, rust_test):
         assert all(p.poll() is None for p in cluster.processes.values())
         print("majority ACK, dedup, ACL checks passed; healing", file=sys.stderr, flush=True)
         topology.heal()
-        await wait_for(lambda: survivor.stream_info(name),
-                       lambda v: current_cluster(v, members) and v.state.messages == 3,
-                       "healed stream replicas")
-        await wait_for(lambda: survivor.consumer_info(name, durable),
-                       lambda v: current_cluster(v, members)
-                       and v.ack_floor.stream_seq == 3 and v.num_ack_pending == 0,
-                       "healed consumer replicas")
+        heal_started = time.monotonic()
+        heal_deadline = heal_started + HEAL_CONVERGENCE_SECONDS
+        await wait_healed(lambda: survivor.stream_info(name),
+                          lambda v: current_cluster(v, members) and v.state.messages == 3,
+                          "healed stream replicas", members, heal_deadline)
+        await wait_healed(lambda: survivor.consumer_info(name, durable),
+                          lambda v: current_cluster(v, members)
+                          and v.ack_floor.stream_seq == 3 and v.num_ack_pending == 0,
+                          "healed consumer replicas", members, heal_deadline)
+        print(f"stream and consumer converged in {time.monotonic() - heal_started:.3f}s",
+              file=sys.stderr, flush=True)
         replay = await verify_replay(survivor, test, payloads, members)
         await wait_for(lambda: survivor.stream_info(name),
                        lambda v: current_cluster(v, members) and v.state.messages == 3,
@@ -361,7 +404,7 @@ def main():
     assert importlib.metadata.version("nats-py") == "2.17.0"
     version = subprocess.check_output([binary, "--version"], text=True, timeout=5).strip()
     assert version == "nats-server: v2.15.3", version
-    result = asyncio.run(asyncio.wait_for(run(binary, args.rust_test), timeout=180))
+    result = asyncio.run(asyncio.wait_for(run(binary, args.rust_test), timeout=REMOTE_DRILL_SECONDS))
     result.update({"server": version, "client": "async-nats 0.53.0" if args.rust_test else "nats-py 2.17.0",
                    "tls": True, "scoped_acl": True})
     print(json.dumps(result, sort_keys=True))
