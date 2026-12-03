@@ -4,5 +4,5 @@
 mod model;
 mod view;
 
-pub use model::{ReportError, ReportModel, TradeRow};
+pub use model::{FillAttribution, FillWindow, ReportError, ReportModel, TradeRow};
 pub use view::ReportApp;
