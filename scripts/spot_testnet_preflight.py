@@ -192,16 +192,32 @@ def main():
     sub.add_parser("clock")
     sub.add_parser("database-ready")
     sub.add_parser("database-exists")
+    sub.add_parser("database-create")
+    sub.add_parser("_clock-worker")
     args = parser.parse_args()
     try:
         if args.action == "credentials":
             print(*credentials(args.path), sep="\n")
         elif args.action == "clock":
+            # The parent deadline also covers a stuck native DNS resolver.
+            result = subprocess.run([sys.executable, __file__, "_clock-worker"],
+                                    stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=CLOCK_BUDGET + 2, check=False)
+            require(result.returncode == 0 and re.fullmatch(rb"-?[0-9]{1,4}\n", result.stdout),
+                    "Testnet clock worker refused")
+            print(result.stdout.decode("ascii").strip())
+        elif args.action == "_clock-worker":
             print(clock())
         elif args.action == "database-ready":
             database_ready()
-        else:
+        elif args.action == "database-exists":
             print("yes" if database_exists() else "no")
+        else:
+            # Normal startup only; never overwrite or drop a database.
+            require(not database_exists(), "database already exists")
+            require(database_query("postgres", "CREATE DATABASE apexes_live;") == "",
+                    "unexpected database creation response")
+            database_ready()
     except (ValueError, OSError, TypeError, ImportError, KeyError, RecursionError,
             OverflowError, subprocess.SubprocessError, http.client.HTTPException):
         print("Spot Testnet preflight refused: " + args.action, file=sys.stderr)

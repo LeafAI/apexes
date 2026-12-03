@@ -29,6 +29,8 @@
 # and the processes it starts) and are never printed.
 
 set -euo pipefail
+# Never trace secret-bearing shell expansions, even under bash -x.
+set +x
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG="${APEXES_BINANCE_CONFIG:-$HOME/.apexes/binance.yaml}"
@@ -66,91 +68,48 @@ fi
 
 echo "Apexes testnet launcher"
 
-# 1. Credentials ------------------------------------------------------------
-[ -f "$CONFIG" ] || fail "$CONFIG not found (see USAGE.md, step 1)"
-read_key() {
-  python3 - "$CONFIG" "$1" <<'PY'
-import sys, yaml
-section = yaml.safe_load(open(sys.argv[1]))["testnet"]["hmac-sha256"]
-print(str(section[sys.argv[2]]).strip())
-PY
-}
-API_KEY="$(read_key api-key 2>/dev/null)"   || fail "no testnet.hmac-sha256.api-key in $CONFIG"
-API_SECRET="$(read_key secret-key 2>/dev/null)" || fail "no testnet.hmac-sha256.secret-key in $CONFIG"
-[ -n "$API_KEY" ] && [ -n "$API_SECRET" ] || fail "empty key or secret in $CONFIG"
-ok "testnet HMAC key found (api-key ...${API_KEY: -4})"
-MODE="$(stat -f '%Lp' "$CONFIG" 2>/dev/null || stat -c '%a' "$CONFIG")"
-[ "$MODE" = "600" ] || echo "  WARN $CONFIG is mode $MODE; run: chmod 600 $CONFIG"
+# 1. Credentials: one pinned read, no key fragments in diagnostics.
+PREFLIGHT="$ROOT/scripts/spot_testnet_preflight.py"
+command -v python3 >/dev/null || fail "python3 is required"
+command -v psql >/dev/null || fail "install the PostgreSQL client (psql)"
+KEY_PAIR="$(python3 "$PREFLIGHT" credentials "$CONFIG")" || fail "invalid private Testnet credential file (mode 0600 required)"
+API_KEY="${KEY_PAIR%%$'\n'*}"
+API_SECRET="${KEY_PAIR#*$'\n'}"
+unset KEY_PAIR
+[ "${#API_KEY}" -eq 64 ] && [ "${#API_SECRET}" -eq 64 ] || fail "invalid Testnet credential pair"
+ok "private Testnet HMAC credential file validated (not authenticated)"
 
-# 2. Postgres (the order store) ----------------------------------------------
-if ! nc -z localhost 5432 2>/dev/null; then
-  echo "  ..  Postgres not running; starting it with docker compose"
-  command -v docker >/dev/null || fail "Postgres is not running and docker is not installed (USAGE.md, step 2)"
-  docker info >/dev/null 2>&1 || fail "docker is not running (macOS with colima: 'colima start')"
-  (cd "$ROOT" && APEXES_NETWORK=testnet docker compose up -d postgres) >/dev/null
-  for _ in $(seq 1 30); do nc -z localhost 5432 2>/dev/null && break; sleep 1; done
-  nc -z localhost 5432 2>/dev/null || fail "Postgres did not come up on localhost:5432"
-fi
-ok "Postgres reachable on localhost:5432"
+# 2. Public Testnet reachability and safe clock bound, before service changes.
+SKEW="$(python3 "$PREFLIGHT" clock)" || fail "cannot establish a safe Binance Testnet clock sample; check connectivity and sync the clock"
+ok "Binance Testnet clock offset ${SKEW} ms within uncertainty bound"
 
-# Live sessions keep their orders in their own database. The test suites
-# TRUNCATE the shared `apexes` database and leave mock orders behind, which a
-# live engine would adopt as its own open orders.
-LIVE_DB="apexes_live"
-if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx apexes-postgres; then
-  if ! docker exec apexes-postgres psql -U apexes -d postgres -Atc "select 1 from pg_database where datname='$LIVE_DB'" | grep -q 1; then
-    docker exec apexes-postgres createdb -U apexes "$LIVE_DB" || fail "could not create database $LIVE_DB"
-    ok "created database $LIVE_DB"
-  else
-    ok "database $LIVE_DB present"
+# 3. PostgreSQL: --check must never start a service or create a database.
+if ! python3 "$PREFLIGHT" database-ready; then
+  [ "$CHECK_ONLY" = 0 ] || fail "local apexes_live database is not ready; --check will not provision it"
+  command -v nc >/dev/null || fail "nc is required to check the local listener"
+  if ! nc -z -w 2 localhost 5432 2>/dev/null; then
+    echo "  ..  Postgres not running; starting it with docker compose"
+    command -v docker >/dev/null || fail "Postgres is not running and docker is not installed"
+    docker info >/dev/null 2>&1 || fail "docker is not running"
+    (cd "$ROOT" && APEXES_NETWORK=testnet docker compose up -d postgres) >/dev/null
+    for _ in $(seq 1 30); do
+      nc -z -w 2 localhost 5432 2>/dev/null && break
+      sleep 1
+    done
+    nc -z -w 2 localhost 5432 2>/dev/null || fail "Postgres did not come up on localhost:5432"
   fi
-else
-  echo "  WARN Postgres is not the apexes-postgres container; make sure database '$LIVE_DB' exists (createdb -U apexes $LIVE_DB)"
+  EXISTS="$(python3 "$PREFLIGHT" database-exists)" || fail "cannot verify local database inventory"
+  if [ "$EXISTS" = no ]; then
+    # Only provision the default managed deployment; the actual CREATE
+    # goes to the same localhost endpoint the GUI will use.
+    command -v docker >/dev/null || fail "create apexes_live in your local PostgreSQL first"
+    CONTAINERS="$(docker ps --format '{{.Names}}')" || fail "cannot inspect local Docker containers"
+    grep -qx apexes-postgres <<<"$CONTAINERS" || fail "create apexes_live in your local PostgreSQL first"
+    python3 "$PREFLIGHT" database-create || fail "could not create isolated apexes_live database"
+  fi
+  python3 "$PREFLIGHT" database-ready || fail "local apexes_live database connection failed"
 fi
-
-# 3. Binance testnet reachable, and the clock is close enough ----------------
-# The testnet's hostname resolves to several addresses and one of them can
-# accept no connections. A plain HTTP client waits ~30 s on it, so try each
-# address with a short timeout instead (the Rust client does the same).
-SKEW="$(python3 - <<'PY'
-import http.client, json, socket, ssl, time
-
-HOST = "testnet.binance.vision"
-ctx = ssl.create_default_context()
-last = "no address answered"
-try:
-    addrs = sorted({a[4][0] for a in socket.getaddrinfo(HOST, 443, socket.AF_INET)})
-except OSError as e:
-    addrs = []
-    last = f"cannot resolve {HOST}: {e}"
-for ip in addrs:
-    try:
-        sock = socket.create_connection((ip, 443), timeout=4)
-        tls = ctx.wrap_socket(sock, server_hostname=HOST)
-        tls.settimeout(8)
-        t0 = time.time()
-        conn = http.client.HTTPSConnection(HOST, 443, timeout=8)
-        conn.sock = tls
-        conn.request("GET", "/api/v3/time")
-        server = json.load(conn.getresponse())["serverTime"]
-        t1 = time.time()
-        print(int((t0 + t1) / 2 * 1000 - server))
-        break
-    except Exception as e:  # try the next address
-        last = f"{ip}: {type(e).__name__}"
-else:
-    print("ERR", last)
-PY
-)"
-case "$SKEW" in
-  ERR*) fail "cannot reach https://testnet.binance.vision (${SKEW#ERR })" ;;
-esac
-ABS=${SKEW#-}
-if [ "$ABS" -gt 4000 ]; then
-  echo "  WARN your clock differs from Binance's by ${SKEW} ms; signed requests are rejected above ~5000 ms (-1021). Sync your clock."
-else
-  ok "Binance testnet reachable; clock offset ${SKEW} ms"
-fi
+ok "default local apexes_live database and role verified"
 
 # 4. Binaries: always built from the current source ---------------------------
 # An existing binary says nothing about whether it matches the source (it was
@@ -159,7 +118,7 @@ fi
 BIN="$ROOT/target/release"
 command -v cargo >/dev/null || fail "cargo is not installed or not on PATH; it is needed to build the latest code (https://rustup.rs)"
 echo "  ..  building the latest code (cargo build --release; quick when nothing changed)"
-if ! (cd "$ROOT" && cargo build --release -p apexes-engine -p apexes-market-data-gateway -p apexes-ui); then
+if ! (cd "$ROOT" && cargo build --locked --release -p apexes-engine -p apexes-market-data-gateway -p apexes-ui); then
   fail "the build failed, so nothing was started (running old binaries against new source is exactly what this stops). Fix the errors above and run again."
 fi
 for b in apexes-operator apexes-engine apexes-market-data-gateway; do
@@ -215,7 +174,7 @@ else
 fi
 
 if [ "$CHECK_ONLY" = 1 ]; then
-  echo "All checks done (nothing was started)."
+  echo "All checks done (no service, database or app started by --check)."
   exit 0
 fi
 
