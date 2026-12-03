@@ -51,6 +51,7 @@ def denial_matrix(network, scope, foreign):
 def confirms_denial(error, case):
     # Require the exact operation and quoted subject, not substring matching
     # that could accidentally credit a neighboring subject or wrong verb.
+    # nats-py 2.17.0 lowercases the entire protocol error before dispatch.
     action = {'publish': 'publish', 'subscribe': 'subscription'}[case.operation]
-    pattern = r'permissions violation for ' + action + r' to [\"\']' + re.escape(case.subject) + r'[\"\'](?:\s|$)'
+    pattern = r'permissions violation for ' + action + r' to [\"\']' + re.escape(case.subject.lower()) + r'[\"\'](?:\s|$)'
     return re.search(pattern, str(error)) is not None

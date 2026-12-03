@@ -122,6 +122,26 @@ class ExampleTests(unittest.TestCase):
         with patch.object(contract, 'read_leaf', side_effect=replaced), self.assertRaises(ValueError):
             contract.load_examples(self.root)
 
+    def test_denial_matrix_is_distinct_and_scoped(self):
+        examples = contract.load_examples(self.root)
+        for network in contract.NETWORKS:
+            foreign = next(n for n in contract.NETWORKS if n != network)
+            scope = examples.scopes[network]
+            cases = denial_matrix(network, scope, examples.scopes[foreign])
+            self.assertEqual(len(cases), 50)
+            self.assertEqual(len(set(cases)), 50)
+            self.assertNotIn(Denial('capture', 'publish', scope[0]['subjects'][0]), cases)
+            self.assertTrue(all(case.role in ('capture', 'inbox') for case in cases))
+
+    def test_denial_observation_exact_subject_and_operation(self):
+        case = Denial('capture', 'publish', 'Fixture.Subject')
+        message = 'permissions violation for publish to "fixture.subject"'
+        self.assertTrue(confirms_denial(message, case))
+        for invalid in (message.replace('publish', 'subscription'),
+                        message.replace('subject', 'subject.extra'),
+                        message.replace('fixture', 'Fixture'), 'fixture.subject'):
+            self.assertFalse(confirms_denial(invalid, case))
+
     def test_late_root_replacement(self):
         original = contract.read_leaf
         def replaced(directory, name, limit):
