@@ -8,11 +8,13 @@
 mod artifact;
 mod closure;
 mod experiment;
+mod runtime;
 mod store;
 
 pub use artifact::{Artifact, ArtifactKind};
 pub use closure::{ClosureInspection, MAX_CLOSURE_BYTES, ResearchClosure};
-pub use experiment::{Experiment, ExperimentReceipt, ResolvedExperiment};
+pub use experiment::{Experiment, ExperimentReceipt, ResearchExecutor, ResolvedExperiment};
+pub use runtime::RuntimeManifest;
 pub use store::ResearchStore;
 
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +40,10 @@ pub enum ResearchError {
     Execution(String),
     #[error("experiment replay produced different result bytes")]
     ReplayMismatch,
+    #[error("version-2 experiment requires a runtime-attesting executor")]
+    RuntimeIdentityRequired,
+    #[error("executor runtime identity does not match the immutable experiment input")]
+    RuntimeIdentityMismatch,
 }
 
 fn invalid(message: &str) -> ResearchError {

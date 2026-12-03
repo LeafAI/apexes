@@ -624,3 +624,361 @@ fn portable_cli_inspects_and_transfers_exact_selected_result() {
     target.verify(&result, |_| Ok(vec![7])).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[derive(Debug)]
+struct PinnedExecutor {
+    manifest: apexes_research::RuntimeManifest,
+    output: Vec<u8>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl apexes_research::ResearchExecutor for PinnedExecutor {
+    fn runtime_manifest(&self) -> &apexes_research::RuntimeManifest {
+        &self.manifest
+    }
+
+    fn execute(&self, resolved: &apexes_research::ResolvedExperiment) -> Result<Vec<u8>, String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if resolved.runtime_manifest.as_ref() != Some(&self.manifest)
+            || resolved.runtime_artifact.as_ref().map(Artifact::kind) != Some(ArtifactKind::Runtime)
+        {
+            return Err("resolved runtime did not match pinned executor".into());
+        }
+        Ok(self.output.clone())
+    }
+}
+
+fn runtime_manifest(executable: &[u8], lock: &[u8]) -> apexes_research::RuntimeManifest {
+    apexes_research::RuntimeManifest::from_bytes(
+        executable,
+        lock,
+        "rustc 1.99.0",
+        "x86_64-unknown-linux-gnu",
+        &["parquet".into(), "serde".into()],
+    )
+    .unwrap()
+}
+
+fn pinned_experiment(
+    store: &ResearchStore,
+    manifest: &apexes_research::RuntimeManifest,
+) -> Experiment {
+    let runtime = store.put(&manifest.to_artifact().unwrap()).unwrap();
+    let strategy = store
+        .put(&artifact(ArtifactKind::Strategy, b"buy"))
+        .unwrap();
+    let dataset = store
+        .put(&artifact(ArtifactKind::Dataset, b"prices-v1"))
+        .unwrap();
+    let hypothesis = store
+        .put(&artifact(ArtifactKind::Hypothesis, b"positive-net-edge"))
+        .unwrap();
+    let configuration = store
+        .put(&artifact(
+            ArtifactKind::Configuration,
+            b"fee=0.001;latency=20ms",
+        ))
+        .unwrap();
+    Experiment::new_with_runtime_artifact(
+        strategy,
+        dataset,
+        hypothesis,
+        configuration,
+        runtime,
+        2026,
+    )
+    .unwrap()
+}
+
+#[test]
+fn runtime_manifest_commits_executable_lock_toolchain_target_and_sorted_features() {
+    let manifest = runtime_manifest(b"executor-build-a", b"Cargo.lock-v1");
+    assert_eq!(manifest.toolchain(), "rustc 1.99.0");
+    assert_eq!(manifest.target(), "x86_64-unknown-linux-gnu");
+    assert_eq!(manifest.features(), &["parquet", "serde"]);
+    assert_ne!(
+        manifest.executable_sha256(),
+        runtime_manifest(b"executor-build-b", b"Cargo.lock-v1").executable_sha256()
+    );
+    assert_ne!(
+        manifest.dependency_lock_sha256(),
+        runtime_manifest(b"executor-build-a", b"Cargo.lock-v2").dependency_lock_sha256()
+    );
+    let artifact = manifest.to_artifact().unwrap();
+    assert_eq!(artifact.kind(), ArtifactKind::Runtime);
+    let artifact_id = artifact.id().unwrap();
+    assert_ne!(
+        artifact_id,
+        apexes_research::RuntimeManifest::from_bytes(
+            b"executor-build-a",
+            b"Cargo.lock-v1",
+            "rustc 1.99.1",
+            "x86_64-unknown-linux-gnu",
+            &["parquet".into(), "serde".into()],
+        )
+        .unwrap()
+        .to_artifact()
+        .unwrap()
+        .id()
+        .unwrap()
+    );
+    assert_ne!(
+        artifact_id,
+        apexes_research::RuntimeManifest::from_bytes(
+            b"executor-build-a",
+            b"Cargo.lock-v1",
+            "rustc 1.99.0",
+            "aarch64-apple-darwin",
+            &["parquet".into(), "serde".into()],
+        )
+        .unwrap()
+        .to_artifact()
+        .unwrap()
+        .id()
+        .unwrap()
+    );
+    assert_ne!(
+        artifact_id,
+        apexes_research::RuntimeManifest::from_bytes(
+            b"executor-build-a",
+            b"Cargo.lock-v1",
+            "rustc 1.99.0",
+            "x86_64-unknown-linux-gnu",
+            &["serde".into()],
+        )
+        .unwrap()
+        .to_artifact()
+        .unwrap()
+        .id()
+        .unwrap()
+    );
+    assert_eq!(
+        apexes_research::RuntimeManifest::from_artifact(&artifact).unwrap(),
+        manifest
+    );
+    assert!(
+        apexes_research::RuntimeManifest::from_bytes(
+            b"executor",
+            b"lock",
+            "rustc 1.99.0",
+            "x86_64-unknown-linux-gnu",
+            &["serde".into(), "serde".into()],
+        )
+        .is_err()
+    );
+    assert!(
+        apexes_research::RuntimeManifest::from_bytes(
+            b"",
+            b"lock",
+            "rustc 1.99.0",
+            "x86_64-unknown-linux-gnu",
+            &[],
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn pinned_executor_identity_is_checked_before_run_and_replay_callbacks() {
+    let (store, root) = store();
+    let manifest = runtime_manifest(b"executor-build-a", b"Cargo.lock-v1");
+    let experiment = pinned_experiment(&store, &manifest);
+    let correct = PinnedExecutor {
+        manifest: manifest.clone(),
+        output: b"net_pnl=1.25;fees=0.03".to_vec(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let wrong = PinnedExecutor {
+        manifest: runtime_manifest(b"executor-build-b", b"Cargo.lock-v1"),
+        output: correct.output.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+
+    assert!(matches!(
+        store.run(&experiment, |_| panic!(
+            "legacy closure must not bypass pinned runtime"
+        )),
+        Err(ResearchError::RuntimeIdentityRequired)
+    ));
+    assert!(matches!(
+        store.run_pinned(&experiment, &wrong),
+        Err(ResearchError::RuntimeIdentityMismatch)
+    ));
+    assert_eq!(wrong.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let result = store.run_pinned(&experiment, &correct).unwrap();
+    assert!(matches!(
+        store.verify(&result, |_| panic!(
+            "legacy replay must not bypass pinned runtime"
+        )),
+        Err(ResearchError::RuntimeIdentityRequired)
+    ));
+    assert!(matches!(
+        store.verify_pinned(&result, &wrong),
+        Err(ResearchError::RuntimeIdentityMismatch)
+    ));
+    assert_eq!(wrong.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    store.verify_pinned(&result, &correct).unwrap();
+    assert_eq!(correct.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    let changed_output = PinnedExecutor {
+        manifest: manifest.clone(),
+        output: b"net_pnl=1.24;fees=0.03".to_vec(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    assert!(matches!(
+        store.verify_pinned(&result, &changed_output),
+        Err(ResearchError::ReplayMismatch)
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pinned_runtime_is_part_of_the_portable_closure_and_survives_source_removal() {
+    use apexes_research::ResearchClosure;
+
+    let (source, source_root) = store();
+    let (destination, destination_root) = store();
+    let manifest = runtime_manifest(b"executor-build-a", b"Cargo.lock-v1");
+    let experiment = pinned_experiment(&source, &manifest);
+    let executor = PinnedExecutor {
+        manifest: manifest.clone(),
+        output: b"net_pnl=3.5;fees=0.2".to_vec(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let result = source.run_pinned(&experiment, &executor).unwrap();
+    let bytes = ResearchClosure::export(&source, &result)
+        .unwrap()
+        .encode(&result)
+        .unwrap();
+    let closure = ResearchClosure::decode(bytes.as_slice(), &result).unwrap();
+    let inspection = closure.inspect(&result).unwrap();
+    assert_eq!(inspection.schema_version, 2);
+    closure.import(&destination, &result).unwrap();
+
+    std::fs::remove_dir_all(source_root).unwrap();
+    destination.verify_pinned(&result, &executor).unwrap();
+    assert_eq!(
+        destination
+            .inspect_result(&result)
+            .unwrap()
+            .experiment()
+            .runtime_artifact_id(),
+        Some(experiment.runtime())
+    );
+    std::fs::remove_dir_all(destination_root).unwrap();
+}
+
+#[test]
+fn pinned_runtime_closure_rejects_wrong_kind_missing_member_and_manifest_tampering() {
+    use apexes_research::ResearchClosure;
+
+    let (store, root) = store();
+    let manifest = runtime_manifest(b"executor-build-a", b"Cargo.lock-v1");
+    let experiment = pinned_experiment(&store, &manifest);
+    let executor = PinnedExecutor {
+        manifest,
+        output: b"result".to_vec(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let result = store.run_pinned(&experiment, &executor).unwrap();
+    let closure = ResearchClosure::export(&store, &result).unwrap();
+    let value = serde_json::to_value(&closure).unwrap();
+
+    let mut missing = value.clone();
+    missing.as_object_mut().unwrap().remove("runtime");
+    assert!(
+        ResearchClosure::decode(serde_json::to_vec(&missing).unwrap().as_slice(), &result).is_err()
+    );
+
+    let mut changed = value.clone();
+    changed["runtime"]["content"] = serde_json::json!([1, 2, 3]);
+    assert!(
+        ResearchClosure::decode(serde_json::to_vec(&changed).unwrap().as_slice(), &result).is_err()
+    );
+
+    let wrong_kind = store
+        .put(&artifact(ArtifactKind::Strategy, b"not a runtime manifest"))
+        .unwrap();
+    let wrong_experiment = Experiment::new_with_runtime_artifact(
+        experiment.strategy().to_owned(),
+        experiment.dataset().to_owned(),
+        experiment.hypothesis().to_owned(),
+        experiment.configuration().to_owned(),
+        wrong_kind,
+        experiment.seed(),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.run_pinned(&wrong_experiment, &executor),
+        Err(ResearchError::WrongKind {
+            expected: ArtifactKind::Runtime,
+            ..
+        })
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn runtime_manifest_streams_real_files_and_refuses_symlink_inputs() {
+    let root =
+        std::env::temp_dir().join(format!("apexes-runtime-manifest-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let executable = root.join("executor.bin");
+    let lockfile = root.join("Cargo.lock");
+    std::fs::write(&executable, b"executor bytes that are hashed as a stream").unwrap();
+    std::fs::write(&lockfile, b"[metadata]\nlock-bytes\n").unwrap();
+    let features = vec!["parquet".into(), "serde".into()];
+    let from_files = apexes_research::RuntimeManifest::from_files(
+        &executable,
+        &lockfile,
+        "rustc 1.99.0",
+        "x86_64-unknown-linux-gnu",
+        &features,
+    )
+    .unwrap();
+    let from_bytes = apexes_research::RuntimeManifest::from_bytes(
+        &std::fs::read(&executable).unwrap(),
+        &std::fs::read(&lockfile).unwrap(),
+        "rustc 1.99.0",
+        "x86_64-unknown-linux-gnu",
+        &features,
+    )
+    .unwrap();
+    assert_eq!(from_files, from_bytes);
+
+    #[cfg(unix)]
+    {
+        let link = root.join("executor-link");
+        std::os::unix::fs::symlink(&executable, &link).unwrap();
+        assert!(
+            apexes_research::RuntimeManifest::from_files(
+                &link,
+                &lockfile,
+                "rustc 1.99.0",
+                "x86_64-unknown-linux-gnu",
+                &features,
+            )
+            .is_err()
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn copy_result_transfers_pinned_runtime_and_replays_after_source_removal() {
+    let (source, source_root) = store();
+    let (destination, destination_root) = store();
+    let manifest = runtime_manifest(b"executor-build-a", b"Cargo.lock-v1");
+    let experiment = pinned_experiment(&source, &manifest);
+    let executor = PinnedExecutor {
+        manifest,
+        output: b"net_pnl=2.5".to_vec(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let result = source.run_pinned(&experiment, &executor).unwrap();
+    source.copy_result_to(&result, &destination).unwrap();
+    std::fs::remove_dir_all(source_root).unwrap();
+    destination.verify_pinned(&result, &executor).unwrap();
+    std::fs::remove_dir_all(destination_root).unwrap();
+}

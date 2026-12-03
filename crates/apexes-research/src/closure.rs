@@ -19,6 +19,8 @@ pub struct ResearchClosure {
     dataset: Artifact,
     hypothesis: Artifact,
     configuration: Artifact,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime: Option<Artifact>,
 }
 
 /// Portable integrity evidence, not proof that execution was repeated.
@@ -71,13 +73,19 @@ impl ResearchClosure {
     /// Load an entire verified closure from a local store without executing it.
     pub fn export(store: &ResearchStore, result_id: &str) -> Result<Self, ResearchError> {
         let (result, _, resolved) = store.load_result(result_id)?;
+        let schema_version = if resolved.runtime_artifact.is_some() {
+            2
+        } else {
+            1
+        };
         Ok(Self {
-            schema_version: 1,
+            schema_version,
             result,
             strategy: resolved.strategy,
             dataset: resolved.dataset,
             hypothesis: resolved.hypothesis,
             configuration: resolved.configuration,
+            runtime: resolved.runtime_artifact,
         })
     }
 
@@ -121,7 +129,7 @@ impl ResearchClosure {
     /// Validate the exact result and complete input closure. No storage writes.
     pub fn inspect(&self, expected_result_id: &str) -> Result<ClosureInspection, ResearchError> {
         validate_id(expected_result_id)?;
-        if self.schema_version != 1 {
+        if !matches!(self.schema_version, 1 | 2) {
             return Err(invalid("unsupported research closure schema"));
         }
         verify_artifact(&self.result, ArtifactKind::Result, expected_result_id)?;
@@ -151,8 +159,20 @@ impl ResearchClosure {
         ] {
             verify_artifact(artifact, kind, id)?;
         }
+        match (
+            self.schema_version,
+            experiment.runtime_artifact_id(),
+            &self.runtime,
+        ) {
+            (1, None, None) => {}
+            (2, Some(id), Some(runtime)) => {
+                verify_artifact(runtime, ArtifactKind::Runtime, id)?;
+                crate::RuntimeManifest::from_artifact(runtime)?;
+            }
+            _ => return Err(invalid("research closure schema/runtime member mismatch")),
+        }
         Ok(ClosureInspection {
-            schema_version: 1,
+            schema_version: self.schema_version,
             result_id: expected_result_id.to_owned(),
             experiment: experiment.clone(),
             output_sha256: format!("{:x}", Sha256::digest(receipt.output())),
@@ -174,10 +194,13 @@ impl ResearchClosure {
             &self.dataset,
             &self.hypothesis,
             &self.configuration,
-            &self.result,
         ] {
             destination.put(artifact)?;
         }
+        if let Some(runtime) = &self.runtime {
+            destination.put(runtime)?;
+        }
+        destination.put(&self.result)?;
         destination.inspect_result(expected_result_id)?;
         Ok(inspection)
     }
