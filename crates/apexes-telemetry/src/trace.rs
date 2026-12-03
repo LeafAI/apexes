@@ -2,7 +2,7 @@
 //! generated identifiers enter the exporter; arbitrary tracing fields do not.
 use std::future::Future;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -156,6 +156,72 @@ static SENDER: OnceLock<mpsc::Sender<Record>> = OnceLock::new();
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static EXPORT_FAILED: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Confirmed { rejected: usize },
+    Unconfirmed,
+}
+
+#[derive(Default)]
+struct DeliveryMetrics {
+    active: AtomicBool,
+    in_flight: AtomicU64,
+    confirmed: AtomicU64,
+    rejected: AtomicU64,
+    unconfirmed: AtomicU64,
+    batches: AtomicU64,
+}
+
+static DELIVERY: DeliveryMetrics = DeliveryMetrics {
+    active: AtomicBool::new(false),
+    in_flight: AtomicU64::new(0),
+    confirmed: AtomicU64::new(0),
+    rejected: AtomicU64::new(0),
+    unconfirmed: AtomicU64::new(0),
+    batches: AtomicU64::new(0),
+};
+
+impl DeliveryMetrics {
+    fn record(&self, submitted: usize, outcome: Delivery) -> usize {
+        self.batches.fetch_add(1, Ordering::Relaxed);
+        match outcome {
+            Delivery::Confirmed { rejected } if rejected <= submitted => {
+                self.confirmed
+                    .fetch_add((submitted - rejected) as u64, Ordering::Relaxed);
+                self.rejected.fetch_add(rejected as u64, Ordering::Relaxed);
+                rejected
+            }
+            _ => {
+                self.unconfirmed
+                    .fetch_add(submitted as u64, Ordering::Relaxed);
+                submitted
+            }
+        }
+    }
+}
+
+struct WorkerGuard<'a>(&'a DeliveryMetrics);
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active.store(false, Ordering::Relaxed);
+        self.0.in_flight.store(0, Ordering::Relaxed);
+    }
+}
+
+struct BatchGuard<'a> {
+    metrics: &'a DeliveryMetrics,
+    failed: &'a AtomicU64,
+    submitted: usize,
+    outcome: Delivery,
+}
+impl Drop for BatchGuard<'_> {
+    fn drop(&mut self) {
+        let failed = self.metrics.record(self.submitted, self.outcome);
+        self.failed.fetch_add(failed as u64, Ordering::Relaxed);
+        self.metrics.in_flight.store(0, Ordering::Relaxed);
+    }
+}
+
 pub fn dropped_spans() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
@@ -174,24 +240,51 @@ pub fn start_local_export(service: Service, runtime: &tokio::runtime::Handle) {
         tracing::warn!("local trace exporter initialization failed");
         return;
     };
-    let (sender, mut receiver) = mpsc::channel(QUEUE);
+    let (sender, receiver) = mpsc::channel(QUEUE);
     if SENDER.set(sender).is_err() {
         return;
     }
-    runtime.spawn(async move {
-        while let Some(record) = receiver.recv().await {
-            let mut batch = Vec::with_capacity(BATCH);
-            batch.push(record);
-            while batch.len() < BATCH {
-                match receiver.try_recv() {
-                    Ok(next) => batch.push(next),
-                    Err(_) => break,
-                }
+    runtime.spawn(export_worker(
+        client,
+        COLLECTOR,
+        service,
+        receiver,
+        &DELIVERY,
+        &EXPORT_FAILED,
+    ));
+}
+
+async fn export_worker(
+    client: reqwest::Client,
+    endpoint: &str,
+    service: Service,
+    mut receiver: mpsc::Receiver<Record>,
+    metrics: &DeliveryMetrics,
+    failed: &AtomicU64,
+) {
+    metrics.active.store(true, Ordering::Relaxed);
+    let _worker = WorkerGuard(metrics);
+    while let Some(record) = receiver.recv().await {
+        let mut batch = Vec::with_capacity(BATCH);
+        batch.push(record);
+        while batch.len() < BATCH {
+            match receiver.try_recv() {
+                Ok(next) => batch.push(next),
+                Err(_) => break,
             }
-            let failed = send_batch(&client, COLLECTOR, service, &batch).await;
-            EXPORT_FAILED.fetch_add(failed as u64, Ordering::Relaxed);
         }
-    });
+        metrics
+            .in_flight
+            .store(batch.len() as u64, Ordering::Relaxed);
+        // Cancellation during an HTTP request cannot establish delivery.
+        let mut guard = BatchGuard {
+            metrics,
+            failed,
+            submitted: batch.len(),
+            outcome: Delivery::Unconfirmed,
+        };
+        guard.outcome = send_batch(&client, endpoint, service, &batch).await;
+    }
 }
 
 fn local_client() -> Result<reqwest::Client, reqwest::Error> {
@@ -278,23 +371,23 @@ async fn send_batch(
     endpoint: &str,
     service: Service,
     batch: &[Record],
-) -> usize {
+) -> Delivery {
     let Ok(mut response) = client
         .post(endpoint)
         .json(&payload(service, batch))
         .send()
         .await
     else {
-        return batch.len();
+        return Delivery::Unconfirmed;
     };
     if response.status() != reqwest::StatusCode::OK {
-        return batch.len();
+        return Delivery::Unconfirmed;
     }
     if response
         .content_length()
         .is_some_and(|size| size > MAX_RESPONSE_BYTES as u64)
     {
-        return batch.len();
+        return Delivery::Unconfirmed;
     }
     let mut body = Vec::new();
     loop {
@@ -303,10 +396,12 @@ async fn send_batch(
                 body.extend_from_slice(&chunk);
             }
             Ok(None) => break,
-            _ => return batch.len(),
+            _ => return Delivery::Unconfirmed,
         }
     }
-    rejected_spans(&body, batch.len()).unwrap_or(batch.len())
+    rejected_spans(&body, batch.len()).map_or(Delivery::Unconfirmed, |rejected| {
+        Delivery::Confirmed { rejected }
+    })
 }
 
 tokio::task_local! {
@@ -380,10 +475,34 @@ async fn observe_with<T>(
 
 /// Fixed-name counters for the protected metrics endpoints.
 pub fn render_export_metrics() -> String {
+    let queue = SENDER.get().map_or(0, |sender| {
+        if sender.is_closed() {
+            0
+        } else {
+            sender.max_capacity() - sender.capacity()
+        }
+    });
     format!(
-        "# TYPE apexes_trace_dropped_spans_total counter\napexes_trace_dropped_spans_total {}\n# TYPE apexes_trace_failed_export_spans_total counter\napexes_trace_failed_export_spans_total {}\n",
+        concat!(
+            "# TYPE apexes_trace_dropped_spans_total counter\napexes_trace_dropped_spans_total {}\n",
+            "# TYPE apexes_trace_failed_export_spans_total counter\napexes_trace_failed_export_spans_total {}\n",
+            "# TYPE apexes_trace_export_worker_active gauge\napexes_trace_export_worker_active {}\n",
+            "# TYPE apexes_trace_export_queued_spans gauge\napexes_trace_export_queued_spans {}\n",
+            "# TYPE apexes_trace_export_inflight_spans gauge\napexes_trace_export_inflight_spans {}\n",
+            "# TYPE apexes_trace_export_confirmed_spans_total counter\napexes_trace_export_confirmed_spans_total {}\n",
+            "# TYPE apexes_trace_export_rejected_spans_total counter\napexes_trace_export_rejected_spans_total {}\n",
+            "# TYPE apexes_trace_export_unconfirmed_spans_total counter\napexes_trace_export_unconfirmed_spans_total {}\n",
+            "# TYPE apexes_trace_export_batches_total counter\napexes_trace_export_batches_total {}\n"
+        ),
         dropped_spans(),
-        failed_export_spans()
+        failed_export_spans(),
+        u8::from(DELIVERY.active.load(Ordering::Relaxed)),
+        queue,
+        DELIVERY.in_flight.load(Ordering::Relaxed),
+        DELIVERY.confirmed.load(Ordering::Relaxed),
+        DELIVERY.rejected.load(Ordering::Relaxed),
+        DELIVERY.unconfirmed.load(Ordering::Relaxed),
+        DELIVERY.batches.load(Ordering::Relaxed)
     )
 }
 
@@ -466,6 +585,93 @@ mod tests {
         assert!(timed.is_err());
         assert!(!receiver.try_recv().unwrap().completed);
         assert_eq!(current(), None);
+    }
+
+    #[tokio::test]
+    async fn worker_batches_and_distinguishes_explicit_rejection_from_uncertainty() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let collector = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/partial"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"partialSuccess":{"rejectedSpans":"1"}})),
+            )
+            .expect(2)
+            .mount(&collector)
+            .await;
+        let (sender, receiver) = mpsc::channel(QUEUE);
+        for _ in 0..(BATCH + 2) {
+            observe_with(&sender, Operation::GatewayStream, async {}).await;
+        }
+        drop(sender);
+        let metrics = DeliveryMetrics::default();
+        let failed = AtomicU64::new(0);
+        export_worker(
+            local_client().unwrap(),
+            &format!("{}/partial", collector.uri()),
+            Service::MarketGateway,
+            receiver,
+            &metrics,
+            &failed,
+        )
+        .await;
+        collector.verify().await;
+        assert_eq!(metrics.batches.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.confirmed.load(Ordering::Relaxed), BATCH as u64);
+        assert_eq!(metrics.rejected.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.unconfirmed.load(Ordering::Relaxed), 0);
+        assert_eq!(failed.load(Ordering::Relaxed), 2);
+        assert!(!metrics.active.load(Ordering::Relaxed));
+        assert_eq!(metrics.in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.record(3, Delivery::Unconfirmed), 3);
+        assert_eq!(metrics.unconfirmed.load(Ordering::Relaxed), 3);
+        assert_eq!(metrics.record(3, Delivery::Confirmed { rejected: 3 }), 3);
+        assert_eq!(metrics.rejected.load(Ordering::Relaxed), 5);
+        assert_eq!(metrics.unconfirmed.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn cancelled_worker_accounts_for_inflight_without_claiming_delivery() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let collector = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/slow"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(5))
+                    .set_body_json(json!({})),
+            )
+            .mount(&collector)
+            .await;
+        let (sender, receiver) = mpsc::channel(QUEUE);
+        observe_with(&sender, Operation::GatewayStream, async {}).await;
+        let metrics = DeliveryMetrics::default();
+        let failed = AtomicU64::new(0);
+        let endpoint = format!("{}/slow", collector.uri());
+        let mut worker = Box::pin(export_worker(
+            local_client().unwrap(),
+            &endpoint,
+            Service::MarketGateway,
+            receiver,
+            &metrics,
+            &failed,
+        ));
+        tokio::select! {
+            _ = &mut worker => panic!("worker ended unexpectedly"),
+            _ = async { while metrics.in_flight.load(Ordering::Relaxed) == 0 { tokio::task::yield_now().await; } } => {}
+        }
+        assert!(metrics.active.load(Ordering::Relaxed));
+        assert_eq!(metrics.in_flight.load(Ordering::Relaxed), 1);
+        drop(worker);
+        assert!(!metrics.active.load(Ordering::Relaxed));
+        assert_eq!(metrics.in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.unconfirmed.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.confirmed.load(Ordering::Relaxed), 0);
+        assert_eq!(failed.load(Ordering::Relaxed), 1);
+        assert!(sender.is_closed());
     }
 
     #[test]
@@ -566,7 +772,7 @@ mod tests {
                 &batch,
             )
             .await,
-            0
+            Delivery::Confirmed { rejected: 0 }
         );
         assert_eq!(
             send_batch(
@@ -576,7 +782,7 @@ mod tests {
                 &batch,
             )
             .await,
-            1
+            Delivery::Unconfirmed
         );
         collector.verify().await;
     }
@@ -608,7 +814,7 @@ mod tests {
             ("/redirect", ResponseTemplate::new(302).insert_header("location", "/partial"), 3),
         ] {
             Mock::given(method("POST")).and(path(route)).respond_with(response).expect(1).mount(&collector).await;
-            assert_eq!(send_batch(&client, &format!("{}{route}", collector.uri()), Service::MarketGateway, &batch).await, failed);
+            assert_eq!(send_batch(&client, &format!("{}{route}", collector.uri()), Service::MarketGateway, &batch).await, if failed == 3 { Delivery::Unconfirmed } else { Delivery::Confirmed { rejected: failed } });
         }
         collector.verify().await;
     }

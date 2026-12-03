@@ -87,3 +87,26 @@ cross-process transport correlation, deployment collector retention,
 end-to-end log redaction audit and measured overhead remain open.
 Feature 10.1 stays not started in the authoritative feature table
 until its remaining scope is qualified.
+
+## Export delivery diagnostics
+
+The existing protected metrics endpoints additionally expose
+`apexes_trace_export_worker_active`, `apexes_trace_export_queued_spans`,
+`apexes_trace_export_inflight_spans`, and counters with the prefix
+`apexes_trace_export_` and suffixes `confirmed_spans_total`,
+`rejected_spans_total`, `unconfirmed_spans_total`, and `batches_total`.
+A valid collector response distinguishes explicitly rejected spans from
+confirmed non-rejected spans; malformed replies, transport failures and
+cancellation during a batch remain unconfirmed. Confirmation is protocol
+acknowledgement, not proof of durable retention. The existing failed export
+counter remains the sum of rejected and unconfirmed processed spans.
+Worker and queue gauges are diagnostic snapshots, not a transactional
+conservation record or readiness gate. Shutdown can still discard queued
+spans without a guaranteed flush. No additional payload fields, network
+endpoints, retries or disk spool are introduced.
+
+2026-12-03: all 12 telemetry tests passed, including two-batch partial
+rejection accounting and in-flight cancellation accounting. Strict
+all-target telemetry Clippy and formatting passed. Cross-process context
+propagation, deployment retention and actual collector qualification remain
+outstanding.
