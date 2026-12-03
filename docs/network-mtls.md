@@ -144,3 +144,30 @@ PKI deployments; qualify any profile expansion separately. The check does
 not prove the CRL contains every revoked identity, establish monotonic CRL
 numbers across rotations or authorize activation. Preserve independent
 issuance and revocation records.
+
+
+## Mutual TLS for JetStream client connections (#276)
+
+The shared `ConnectionConfig` also supports optional direct-issued client
+certificates for NATS/JetStream. Set the matching `*_CLIENT_CERT` and
+`*_CLIENT_KEY` variables for the capture or inbox prefix; the pair is
+all-or-nothing and only allowed with explicit TLS endpoint pools. Unix
+private keys must be owned by the connecting process and be single-link,
+non-symlink regular files with mode exactly 0400 or 0600. The client
+certificate is a nonempty single-link regular file. A client certificate
+must chain to the broker's configured client CA and carry `clientAuth`.
+The existing bearer token or scoped account credentials remain mandatory;
+mTLS is an additional transport identity, not application authorization.
+
+The isolated real-broker Rust integration test now runs a NATS server with
+client certificate verification enabled. It requires a valid client identity
+for JetStream account lookup and refuses both an absent identity and a
+server-purpose-only certificate. It retains the prior server trust, hostname,
+credential, explicit pool and reconnect checks. Run it with
+`bash scripts/check_jetstream.sh --rust` on the supported Linux qualification
+runner. The local macOS run passed all 29 message-bus library tests, strict
+Clippy, and both ignored real-broker integration scenarios using a temporary
+native NATS 2.15.3 binary. The mTLS scenario successfully connected and queried
+JetStream with a direct-issued client certificate, and refused absent and
+server-purpose-only certificates. This does not qualify VPN, leased-line,
+firewall/DDoS controls, physical multi-host behavior, or production PKI.

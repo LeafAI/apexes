@@ -88,6 +88,45 @@ async fn private_ca_and_explicit_pool() {
             "server.pem",
         ],
     );
+    // A direct-issued client identity is required by the broker's TLS policy.
+    openssl(
+        root.path(),
+        &[
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=apexes-test-client",
+            "-keyout",
+            "client.key",
+            "-out",
+            "client.csr",
+        ],
+    );
+    std::fs::write(root.path().join("client-extensions"), "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n").unwrap();
+    openssl(
+        root.path(),
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "client.csr",
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            "client-extensions",
+            "-out",
+            "client.pem",
+        ],
+    );
+
     let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
     let stalled_port = reserved.local_addr().unwrap().port();
     let port = TcpListener::bind("127.0.0.1:0")
@@ -101,9 +140,10 @@ async fn private_ca_and_explicit_pool() {
     );
     let config = root.path().join("nats.conf");
     std::fs::write(&config, format!(
-        "host: 127.0.0.1\nport: {port}\nauthorization {{ token: \"{token}\" }}\n         tls {{ cert_file: \"{}\"; key_file: \"{}\"; timeout: 3 }}\n         jetstream {{ store_dir: \"{}\"; max_mem_store: 16MB; max_file_store: 64MB }}\n",
+        "host: 127.0.0.1\nport: {port}\nauthorization {{ token: \"{token}\" }}\n         tls {{ cert_file: \"{}\"; key_file: \"{}\"; ca_file: \"{}\"; verify: true; timeout: 3 }}\n         jetstream {{ store_dir: \"{}\"; max_mem_store: 16MB; max_file_store: 64MB }}\n",
         root.path().join("server.pem").display(),
         root.path().join("server.key").display(),
+        root.path().join("ca.pem").display(),
         root.path().join("store").display(),
     )).unwrap();
     let mut server = Server(
@@ -140,11 +180,37 @@ async fn private_ca_and_explicit_pool() {
     let pool = format!("tls://127.0.0.1:{stalled_port},{endpoint}");
     let client = ConnectionConfig::new(&pool, token.clone(), Some(ca.clone()))
         .unwrap()
+        .with_client_certificate(
+            root.path().join("client.pem"),
+            root.path().join("client.key"),
+        )
+        .unwrap()
         .connect()
         .await
         .unwrap();
     let js = async_nats::jetstream::new(client);
     js.query_account().await.unwrap();
+
+    // Broker-side client authentication rejects absent and wrong-purpose identities.
+    assert!(
+        ConnectionConfig::new(&endpoint, token.clone(), Some(ca.clone()))
+            .unwrap()
+            .connect()
+            .await
+            .is_err()
+    );
+    assert!(
+        ConnectionConfig::new(&endpoint, token.clone(), Some(ca.clone()))
+            .unwrap()
+            .with_client_certificate(
+                root.path().join("server.pem"),
+                root.path().join("server.key")
+            )
+            .unwrap()
+            .connect()
+            .await
+            .is_err()
+    );
 
     // No implicit trust in a privately issued leaf, no hostname bypass,
     // and no successful connection using an incorrect token.

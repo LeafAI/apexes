@@ -17,14 +17,32 @@ Set APEXES_CAPTURE_NATS_TOKEN through the existing secret mechanism.
 Use APEXES_INBOX_NATS_URL, APEXES_INBOX_NATS_CA and
 APEXES_INBOX_NATS_TOKEN independently for the engine. The URLs above
 are examples, not running endpoints. The CA file is optional for TLS;
-when provided it is an absolute existing file containing the PEM trust
-roots for this pool. In the pinned async-nats client, configured roots
+when provided it is an absolute, nonempty, regular, single-link file
+without a symlink alias containing the PEM trust roots for this pool. In the
+pinned async-nats client, configured roots
 replace the default native roots; certificate hostname/IP verification
 remains enabled. Mount the file read-only and protect it against
 modification. Never distribute a CA private key to a client.
 Omit CA to use the default platform trust. Single IPv4 loopback plaintext
 connections remain supported for local testing, but cannot be combined
 with TLS or other plaintext endpoints.
+
+For brokers that require mutual TLS, optionally set both
+`APEXES_CAPTURE_NATS_CLIENT_CERT` and `APEXES_CAPTURE_NATS_CLIENT_KEY`
+(or the corresponding `APEXES_INBOX_NATS_...` variables). The certificate
+must be direct-issued by the broker's dedicated client CA and include
+`clientAuth`; it does not replace the token or scoped username/password.
+The client certificate and key paths must be absolute, regular, single-link
+files without symlink aliases. On Unix, the key must belong to the process
+UID and have exactly mode 0400 or 0600. Keep the key on a private read-only
+mount and protect parent directories against replacement. The NATS client
+loads the files during TLS setup; path validation is not a defense against
+concurrent privileged filesystem replacement.
+On the broker, enable client verification with its dedicated issuing CA
+(e.g. `tls { ca_file: "/etc/nats/client-ca.pem"; verify: true }` alongside
+the broker certificate and key). This server-side setting is required for
+mTLS to be mandatory; a client certificate alone cannot force the server to
+request or verify one.
 
 The policy refuses credentials in URL authorities, paths, query strings,
 fragments, escaped characters, empty/duplicate entries, zero ports,
