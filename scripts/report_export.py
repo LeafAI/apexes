@@ -59,7 +59,8 @@ def read_bytes(path, limit=MAX_BYTES, *, dir_fd=None, private=False):
         with os.fdopen(fd, "rb", closefd=False) as stream:
             data = stream.read(limit + 1)
         after = os.fstat(fd)
-        require(len(data) == before.st_size and file_identity(before) == file_identity(after),
+        require(len(data) == before.st_size and file_identity(before) == file_identity(after) ==
+                file_identity(os.stat(path, dir_fd=dir_fd, follow_symlinks=False)),
                 "input changed during read")
         return data
     finally:
@@ -77,7 +78,7 @@ def unique_pairs(pairs):
 def parse_json(data):
     def reject_number(_):
         raise ValueError("noninteger JSON number is not supported")
-    return json.loads(data, object_pairs_hook=unique_pairs,
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_pairs,
                       parse_float=reject_number, parse_constant=reject_number)
 
 
@@ -266,6 +267,8 @@ def build(source, policy_raw, expected_source, expected_policy):
 def export_bundle(directory, payloads):
     directory = Path(directory)
     require(directory.name not in ("", ".", ".."), "invalid destination")
+    require(set(payloads) == {"source.json", "policy.json", "balances.csv", "exceptions.csv", "summary.json", "manifest.json"},
+            "unexpected export inventory")
     # Pin the parent and newly created directory. Never recursively remove a
     # name that might no longer refer to our own directory after an error.
     parent = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -276,8 +279,6 @@ def export_bundle(directory, payloads):
             initial = os.fstat(root)
             require(initial.st_uid == os.geteuid() and stat.S_IMODE(initial.st_mode) == 0o700,
                     "unsafe destination directory")
-            require(set(payloads) == {"source.json", "policy.json", "balances.csv", "exceptions.csv", "summary.json", "manifest.json"},
-                    "unexpected export inventory")
             def check_directory():
                 held = os.fstat(root)
                 named = os.stat(directory.name, dir_fd=parent, follow_symlinks=False)
@@ -285,8 +286,10 @@ def export_bundle(directory, payloads):
                         (held.st_dev, held.st_ino) == (initial.st_dev, initial.st_ino) and
                         held.st_uid == os.geteuid() and stat.S_IMODE(held.st_mode) == 0o700,
                         "destination directory changed")
-                require((os.fstat(parent).st_dev, os.fstat(parent).st_ino) ==
-                        (directory.parent.lstat().st_dev, directory.parent.lstat().st_ino),
+                held_parent = os.fstat(parent)
+                named_parent = directory.parent.lstat()
+                require((held_parent.st_dev, held_parent.st_ino) ==
+                        (named_parent.st_dev, named_parent.st_ino),
                         "destination parent changed")
             check_directory()
             for name in sorted(set(payloads) - {"manifest.json"}) + ["manifest.json"]:
@@ -311,6 +314,7 @@ def export_bundle(directory, payloads):
             os.fsync(root)
             check_directory()
             os.fsync(parent)
+            check_directory()
         finally:
             os.close(root)
     finally:
