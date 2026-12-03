@@ -117,3 +117,21 @@ cargo test --locked -p apexes-market-data-gateway --lib gateway::tests
 These in-process fixtures do not measure physical network throughput,
 WebSocket client backpressure, allocator RSS or live exchange performance.
 Production cache sizing and multi-relay coherence remain open.
+
+## Capacity and snapshot workload diagnostics
+
+The protected metrics endpoint also reports the immutable configured ceilings
+(`cache_book_limit`, `cache_levels_per_book_limit`, `cache_total_levels_limit`),
+process-lifetime retained peaks (`cache_peak_books`, `cache_peak_levels`),
+and cumulative snapshot construction workload (`cache_snapshot_subscriptions_total`,
+`cache_snapshot_books_total`, `cache_snapshot_levels_total`), all with the
+`apexes_gateway_` prefix. Snapshot counters are recorded within the same
+cache lock as snapshot construction and receiver subscription, including empty
+subscriptions. They count constructed copies, not network deliveries. Peaks
+survive invalidations until process restart; individual metric reads are not
+an atomic cross-metric snapshot. No instrument labels or raw payloads are added.
+These cardinality diagnostics do not measure heap/RSS or live network latency.
+
+2026-12-03: 32 gateway library tests passed, including capacity/peak/copy
+counter regression; strict library Clippy and formatting passed. Distributed
+coherence, live-load memory and latency qualification remain open.

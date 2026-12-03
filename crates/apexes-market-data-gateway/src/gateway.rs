@@ -73,7 +73,7 @@ impl Gateway {
             sender,
             state: Mutex::new(ConnectState::NotConnected),
             books: Arc::new(Mutex::new(BookCache::new(limits))),
-            metrics: Arc::new(GatewayMetrics::default()),
+            metrics: Arc::new(GatewayMetrics::with_cache_limits(limits)),
             persistence: Arc::new(Mutex::new(None)),
         }
     }
@@ -232,7 +232,9 @@ impl Gateway {
         &self,
     ) -> (Vec<MarketEvent>, broadcast::Receiver<MarketEvent>) {
         let books = self.books.lock().await;
-        (books.snapshots(), self.sender.subscribe())
+        let snapshots = books.snapshots();
+        self.metrics.snapshot_subscription(books.occupancy());
+        (snapshots, self.sender.subscribe())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<MarketEvent> {

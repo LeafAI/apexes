@@ -1,5 +1,6 @@
 //! Feature 10.2: bounded per-gateway metrics, independent of engine state.
 
+use crate::book_cache::CacheLimits;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -13,7 +14,13 @@ pub(crate) struct GatewayMetrics {
     received: AtomicU64,
     forwarded: AtomicU64,
     rejected_depth: AtomicU64,
+    cache_limits: CacheLimits,
     cached_books: AtomicU64,
+    peak_books: AtomicU64,
+    peak_levels: AtomicU64,
+    snapshot_subscriptions: AtomicU64,
+    snapshot_books: AtomicU64,
+    snapshot_levels: AtomicU64,
     cached_levels: AtomicU64,
     cache_invalidations: AtomicU64,
     no_receivers: AtomicU64,
@@ -25,7 +32,14 @@ pub(crate) struct GatewayMetrics {
 
 impl Default for GatewayMetrics {
     fn default() -> Self {
+        Self::with_cache_limits(CacheLimits::default())
+    }
+}
+
+impl GatewayMetrics {
+    pub(crate) fn with_cache_limits(cache_limits: CacheLimits) -> Self {
         Self {
+            cache_limits,
             start: Instant::now(),
             last_forward_ms: AtomicU64::new(0),
             active: AtomicBool::new(false),
@@ -33,6 +47,11 @@ impl Default for GatewayMetrics {
             forwarded: AtomicU64::new(0),
             rejected_depth: AtomicU64::new(0),
             cached_books: AtomicU64::new(0),
+            peak_books: AtomicU64::new(0),
+            peak_levels: AtomicU64::new(0),
+            snapshot_subscriptions: AtomicU64::new(0),
+            snapshot_books: AtomicU64::new(0),
+            snapshot_levels: AtomicU64::new(0),
             cached_levels: AtomicU64::new(0),
             cache_invalidations: AtomicU64::new(0),
             no_receivers: AtomicU64::new(0),
@@ -72,6 +91,15 @@ impl GatewayMetrics {
     pub(crate) fn cache_occupancy(&self, (books, levels): (usize, usize)) {
         self.cached_books.store(books as u64, Relaxed);
         self.cached_levels.store(levels as u64, Relaxed);
+        self.peak_books.fetch_max(books as u64, Relaxed);
+        self.peak_levels.fetch_max(levels as u64, Relaxed);
+    }
+
+    /// Count snapshot construction, not delivery to a remote subscriber.
+    pub(crate) fn snapshot_subscription(&self, (books, levels): (usize, usize)) {
+        self.snapshot_subscriptions.fetch_add(1, Relaxed);
+        self.snapshot_books.fetch_add(books as u64, Relaxed);
+        self.snapshot_levels.fetch_add(levels as u64, Relaxed);
     }
 
     pub(crate) fn cache_invalidated(&self) {
@@ -163,6 +191,54 @@ impl GatewayMetrics {
             self.cached_levels.load(Relaxed)
         );
         metric!(
+            "cache_book_limit",
+            "gauge",
+            "Configured relay book identity capacity.",
+            self.cache_limits.books()
+        );
+        metric!(
+            "cache_levels_per_book_limit",
+            "gauge",
+            "Configured retained levels per book capacity.",
+            self.cache_limits.levels_per_book()
+        );
+        metric!(
+            "cache_total_levels_limit",
+            "gauge",
+            "Configured aggregate retained level capacity.",
+            self.cache_limits.total_levels()
+        );
+        metric!(
+            "cache_peak_books",
+            "gauge",
+            "Peak retained book count since process start.",
+            self.peak_books.load(Relaxed)
+        );
+        metric!(
+            "cache_peak_levels",
+            "gauge",
+            "Peak retained level count since process start.",
+            self.peak_levels.load(Relaxed)
+        );
+        metric!(
+            "cache_snapshot_subscriptions_total",
+            "counter",
+            "Atomic snapshot subscription constructions.",
+            self.snapshot_subscriptions.load(Relaxed)
+        );
+        metric!(
+            "cache_snapshot_books_total",
+            "counter",
+            "Books copied into constructed subscription snapshots.",
+            self.snapshot_books.load(Relaxed)
+        );
+        metric!(
+            "cache_snapshot_levels_total",
+            "counter",
+            "Levels copied into constructed subscription snapshots.",
+            self.snapshot_levels.load(Relaxed)
+        );
+        metric!(
             "cache_invalidations_total",
             "counter",
             "Locally generated relay invalidations.",
@@ -252,6 +328,39 @@ mod tests {
             "no_receivers_total 1",
         ] {
             assert!(text.contains(&format!("apexes_gateway_{line}\n")));
+        }
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    #[test]
+    fn capacity_peaks_and_snapshot_copy_counters_survive_invalidation() {
+        let metrics = GatewayMetrics::with_cache_limits(CacheLimits::try_new(4, 10, 25).unwrap());
+        metrics.cache_occupancy((3, 20));
+        metrics.snapshot_subscription((3, 20));
+        metrics.cache_occupancy((1, 8));
+        metrics.snapshot_subscription((1, 8));
+        metrics.cache_occupancy((0, 0));
+        metrics.snapshot_subscription((0, 0));
+        let text = metrics.render();
+        for line in [
+            "cache_book_limit 4",
+            "cache_levels_per_book_limit 10",
+            "cache_total_levels_limit 25",
+            "cached_books 0",
+            "cached_levels 0",
+            "cache_peak_books 3",
+            "cache_peak_levels 20",
+            "cache_snapshot_subscriptions_total 3",
+            "cache_snapshot_books_total 4",
+            "cache_snapshot_levels_total 28",
+        ] {
+            assert!(
+                text.contains(&format!("apexes_gateway_{line}\n")),
+                "missing {line}"
+            );
         }
     }
 }
