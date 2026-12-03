@@ -43,3 +43,47 @@ production credential validation, or production network isolation guarantee.
 Use a trusted local host and binary; other local processes are outside the
 fixture's trust boundary. Actual external notification routing, pager
 configuration, operator acknowledgement and deployment signoff remain open.
+
+## Real Alertmanager routing drill (#244)
+
+The separate `scripts/qualify_alertmanager_routing.py` drill runs a trusted
+Alertmanager 0.35.1 executable with an ephemeral JSON/YAML configuration,
+loopback HTTP listeners, private temporary storage and clustering disabled.
+It submits synthetic v2 alerts directly, rather than changing the existing
+Prometheus scrape/notification drill. It does not load deployment
+configuration, credentials, trading processes or external notification URLs.
+
+The test policy groups by job and instance, routes page and warning
+severity to distinct webhook paths, and inhibits warnings only while the
+same job/instance has a firing kill-switch alert. This is an illustrative
+test policy, not a recommendation to suppress real trading warnings.
+
+The drill verifies:
+
+- The two page alerts are delivered together in one firing notification.
+- A warning for the same instance is suppressed after the source alert
+  is established; a different instance's warning is delivered.
+- Both page alerts produce resolved notifications with the original start
+  times and the selected resolution boundary.
+- The formerly inhibited warning is subsequently delivered, and both
+  warnings produce resolved notifications.
+- Receiver names, group labels, timestamps, bounded webhook sizes and
+  fixed alert identities are checked; malformed or unexpected notifications
+  fail the drill rather than count as successful delivery.
+
+Run locally with a trusted pinned binary:
+
+```sh
+python3 -B -m unittest discover -s scripts -p test_qualify_alertmanager_routing.py -v
+python3 -B scripts/qualify_alertmanager_routing.py --alertmanager /path/to/alertmanager
+```
+
+Hosted monitoring CI downloads the upstream Linux amd64 0.35.1 release
+archive, checks its pinned SHA-256 before extracting the selected
+executable, and performs the drill. A receipt includes the exact
+generated configuration hash, observed notification count and the
+qualification flags. The hash varies with the ephemeral webhook port.
+No external delivery, live end-to-end Prometheus-to-pager integration,
+production inhibition policy, operator acknowledgement, HA or deployment
+authorization is claimed. The local host and executable are trusted;
+loopback is not a sandbox against other local processes.
