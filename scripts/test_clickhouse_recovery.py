@@ -2,7 +2,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import clickhouse_recovery_fixture as fixture
 import qualify_clickhouse_backup as recovery
@@ -38,6 +38,48 @@ class RecoveryTests(unittest.TestCase):
             with patch.object(recovery, "MAX_ARCHIVE", 8):
                 with self.assertRaises(RuntimeError):
                     recovery.archive_identity(path)
+
+    def test_qualify_retains_only_after_successful_restore(self):
+        raw = b'synthetic archive'
+        expected = (len(raw), recovery.digest(raw))
+        source, target = Mock(), Mock()
+        source.__enter__ = Mock(return_value=source)
+        source.__exit__ = Mock(return_value=False)
+        target.__enter__ = Mock(return_value=target)
+        target.__exit__ = Mock(return_value=False)
+        source.sql.return_value = b'id\tBACKUP_CREATED\n'
+        def export(path):
+            path.write_bytes(raw)
+            return expected
+        source.export_archive.side_effect = export
+        def sql(query):
+            return b'0' if query.startswith('EXISTS') else b'id\tRESTORED\n'
+        target.sql.side_effect = sql
+        target.import_archive.return_value = expected
+        snapshot = {table: (count, b'columns', b'metadata', b'rows')
+                    for table, count in fixture.COUNTS.items()}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'retained.zip'
+            with patch.object(recovery, 'image_id', return_value='sha256:'+'a'*64), \
+                 patch.object(recovery, 'Server', side_effect=[source, target]), \
+                 patch.object(recovery, 'version', return_value='25.12.1.1'), \
+                 patch.object(fixture, 'initialize'), \
+                 patch.object(recovery, 'snapshot', side_effect=[snapshot, snapshot]):
+                receipt = recovery.qualify(output)
+            self.assertEqual(output.read_bytes(), raw)
+            self.assertEqual(receipt['archive_sha256'], expected[1])
+            self.assertEqual(receipt['rows'], fixture.COUNTS)
+            self.assertIs(receipt['deployment_recovery_qualified'], False)
+            output.unlink()
+            changed = dict(snapshot, trades=(2, b'columns', b'metadata', b'changed'))
+            with patch.object(recovery, 'image_id', return_value='sha256:'+'a'*64), \
+                 patch.object(recovery, 'Server', side_effect=[source, target]), \
+                 patch.object(recovery, 'version', return_value='25.12.1.1'), \
+                 patch.object(fixture, 'initialize'), \
+                 patch.object(recovery, 'snapshot', side_effect=[snapshot, changed]):
+                with self.assertRaises(RuntimeError):
+                    recovery.qualify(output)
+            self.assertFalse(output.exists())
 
     def test_exact_restore_rejects_schema_and_row_mutations(self):
         original = {"trades": (2, b"columns", b"metadata", b"rows")}
