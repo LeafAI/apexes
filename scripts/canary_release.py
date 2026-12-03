@@ -119,6 +119,27 @@ def transition(state, command, now):
     return result
 
 
+GENESIS_SQL = "CREATE TABLE genesis (singleton INTEGER PRIMARY KEY CHECK(singleton=1), state TEXT NOT NULL)"
+EVENTS_SQL = "CREATE TABLE events (sequence INTEGER PRIMARY KEY, operation TEXT UNIQUE NOT NULL, command TEXT NOT NULL, observed_at INTEGER NOT NULL, state TEXT NOT NULL)"
+EXPECTED_SCHEMA = sorted([
+    ("table", "genesis", "genesis", GENESIS_SQL),
+    ("table", "events", "events", EVENTS_SQL),
+    ("index", "sqlite_autoindex_events_1", "events", None),
+])
+
+
+def configure_connection(db):
+    # Bound SQLite values/assembled rows before Python materializes them.
+    db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
+    db.execute("PRAGMA trusted_schema=OFF")
+
+
+def validate_schema(db, *, allow_empty=False):
+    rows = db.execute("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type,name LIMIT 4").fetchall()
+    require(rows == EXPECTED_SCHEMA or (allow_empty and not rows), "unexpected journal schema")
+    return bool(rows)
+
+
 class Journal:
     """Single-host SQLite journal, for a trusted coordinator.
 
@@ -131,10 +152,12 @@ class Journal:
         genesis = canonical(initial(stable))
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("CREATE TABLE IF NOT EXISTS genesis (singleton INTEGER PRIMARY KEY CHECK(singleton=1), state TEXT NOT NULL)")
-            db.execute("CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY, operation TEXT UNIQUE NOT NULL, command TEXT NOT NULL, observed_at INTEGER NOT NULL, state TEXT NOT NULL)")
-            db.execute("INSERT OR IGNORE INTO genesis VALUES (1, ?)", (genesis,))
-            require(db.execute("SELECT state FROM genesis WHERE singleton=1").fetchone() == (genesis,), "genesis mismatch")
+            if not validate_schema(db, allow_empty=True):
+                db.execute(GENESIS_SQL)
+                db.execute(EVENTS_SQL)
+                db.execute("INSERT INTO genesis VALUES (1, ?)", (genesis,))
+            self.replay(db, genesis)
+        self.expected_genesis = genesis
 
     @classmethod
     def open_existing(cls, path, stable):
@@ -154,6 +177,7 @@ class Journal:
             else:
                 db = sqlite3.connect(self.path, timeout=5)
             try:
+                configure_connection(db)
                 db.execute("PRAGMA synchronous=FULL")
                 with db:
                     yield db
@@ -162,11 +186,11 @@ class Journal:
         return connection()
 
     @staticmethod
-    def replay(db):
-        row = db.execute("SELECT state FROM genesis WHERE singleton=1").fetchone()
-        require(row is not None, "missing genesis")
-        state = json.loads(row[0])
-        require(canonical(initial(state["stable"])) == row[0], "invalid genesis")
+    def replay(db, expected_genesis):
+        validate_schema(db)
+        rows = db.execute("SELECT singleton, state FROM genesis LIMIT 2").fetchall()
+        require(rows == [(1, expected_genesis)], "genesis mismatch")
+        state = json.loads(expected_genesis)
         rows = db.execute("SELECT sequence, operation, command, observed_at, state FROM events ORDER BY sequence LIMIT 10001")
         for index, (seq, op, encoded, at, retained) in enumerate(rows, 1):
             require(index <= 10000 and seq == index and IDENT.fullmatch(op), "invalid journal sequence")
@@ -180,7 +204,7 @@ class Journal:
     def read(self):
         with self.connect() as db:
             db.execute("BEGIN")
-            return self.replay(db)
+            return self.replay(db, self.expected_genesis)
 
     @classmethod
     def inspect_existing(cls, path, stable):
@@ -188,11 +212,10 @@ class Journal:
         uri = Path(path).absolute().as_uri() + "?mode=ro"
         db = sqlite3.connect(uri, uri=True, timeout=5)
         try:
+            configure_connection(db)
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
-            row = db.execute("SELECT state FROM genesis WHERE singleton=1").fetchone()
-            require(row == (canonical(initial(stable)),), "genesis mismatch")
-            return cls.replay(db)
+            return cls.replay(db, canonical(initial(stable)))
         finally:
             db.close()
 
@@ -202,10 +225,7 @@ class Journal:
         require(len(encoded) <= 8192, "oversized command")
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if hasattr(self, "expected_genesis"):
-                require(db.execute("SELECT state FROM genesis WHERE singleton=1").fetchone()
-                        == (self.expected_genesis,), "genesis mismatch")
-            current = self.replay(db)
+            current = self.replay(db, self.expected_genesis)
             prior = db.execute("SELECT command, state FROM events WHERE operation=?", (operation,)).fetchone()
             if prior:
                 require(prior[0] == encoded, "operation identity conflict")
