@@ -2,8 +2,9 @@
 //! Keep the lock inode even after forget; unlinking a held advisory lock
 //! would let another process create a new inode and enter concurrently.
 
-use std::fs::{File, OpenOptions, TryLockError};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use rustix::fs::{Mode, OFlags};
+use std::fs::{File, TryLockError};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use crate::{SessionId, Supervisor, SupervisorError};
 
@@ -20,6 +21,19 @@ impl Drop for SessionLock {
     }
 }
 
+pub(crate) fn validate_private(meta: &std::fs::Metadata) -> std::io::Result<()> {
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.permissions().mode() & 0o7777 != 0o600
+    {
+        return Err(std::io::Error::other(
+            "expected owner-only singly linked regular session file",
+        ));
+    }
+    Ok(())
+}
+
 impl Supervisor {
     /// A distinct file descriptor for every operation, with explicit RAII
     /// unlock on ordinary returns and unwind.
@@ -31,35 +45,28 @@ impl Supervisor {
             source,
         };
         std::fs::create_dir_all(self.paths.sessions_dir()).map_err(io)?;
-        // The supervisor home must be private and controlled by its owner.
-        // Refuse obvious nonregular files; this is not an adversarial
-        // directory traversal defense against concurrent local writers.
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if !meta.is_file() => {
-                return Err(io(std::io::Error::other(
-                    "session lock is not a regular file",
-                )));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io(error)),
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .map_err(io)?;
+        // Trusted parents are still required; refuse unsafe leaf descriptors.
+        let fd = rustix::fs::open(
+            &path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|error| io(error.into()))?;
+        let file = File::from(fd);
         let meta = file.metadata().map_err(io)?;
-        if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 {
-            return Err(io(std::io::Error::other(
-                "session lock must be a private regular file",
-            )));
-        }
+        validate_private(&meta).map_err(io)?;
         match file.try_lock() {
-            Ok(()) => Ok(SessionLock(file)),
+            Ok(()) => {
+                let guard = SessionLock(file);
+                let held = guard.0.metadata().map_err(io)?;
+                let named = std::fs::symlink_metadata(&path).map_err(io)?;
+                validate_private(&held).map_err(io)?;
+                validate_private(&named).map_err(io)?;
+                if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+                    return Err(io(std::io::Error::other("session lock identity changed")));
+                }
+                Ok(guard)
+            }
             Err(TryLockError::WouldBlock) => Err(SupervisorError::SessionBusy {
                 session_id: id.to_string(),
             }),
