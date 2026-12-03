@@ -197,7 +197,7 @@ impl ReplayOrderBook {
         now: DateTime<Utc>,
         policy: SimulatedDepthPolicy,
     ) -> Option<apexes_strategy::BookObservation> {
-        use apexes_strategy::{BookIntegrity, BookObservation};
+        use apexes_strategy::{BookIntegrity, BookObservation, BookSource};
         if !self.fresh_at(now, policy) {
             return None;
         }
@@ -213,6 +213,7 @@ impl ReplayOrderBook {
             decision_at: now,
             max_age_ms: policy.max_age_ms,
             integrity,
+            source: BookSource::SimulatedRemainingDepth,
             sequence: self.sequence,
             best_bid: self
                 .inner
@@ -327,7 +328,7 @@ mod tests {
     #[test]
     fn observation_is_causal_read_only_and_reports_empty_sides_without_fabricating_prices() {
         use apexes_core::MarketEvent;
-        use apexes_strategy::BookIntegrity;
+        use apexes_strategy::{BookIntegrity, BookSource};
         let policy = strict_policy();
         let mut book = ReplayOrderBook::new();
         let snap = snapshot(
@@ -356,6 +357,7 @@ mod tests {
         );
         let first = book.observation(&event, at, policy).unwrap();
         assert_eq!(first.integrity, BookIntegrity::Contiguous);
+        assert_eq!(first.source, BookSource::SimulatedRemainingDepth);
         assert_eq!(first.spread(), Some(dec!(2)));
         assert_eq!(first.best_ask.unwrap().quantity, dec!(1));
         assert_eq!(book.observation(&event, at, policy).unwrap(), first);

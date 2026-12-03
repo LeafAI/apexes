@@ -96,11 +96,12 @@ fn parse_terminal(body: &str, order: &Order) -> Result<TerminalResponse, String>
     Ok(r)
 }
 
-fn parse_trades(
+/// Runtime and offline recovery must accept the same exact trade identities.
+pub(super) fn parse_selected_trades(
     body: &str,
     order: &Order,
-    remote: &TerminalResponse,
-) -> Result<Vec<ExchangeFill>, String> {
+    exchange_id: i64,
+) -> Result<(Vec<ExchangeFill>, Decimal), String> {
     let entries: Vec<StrictTrade> =
         serde_json::from_str(body).map_err(|_| "invalid trade response")?;
     // No pagination inference: a saturated response is unqualified.
@@ -113,7 +114,7 @@ fn parse_trades(
     for e in entries {
         if e.id < 0
             || !ids.insert(e.id)
-            || e.order_id != remote.order_id
+            || e.order_id != exchange_id
             || e.symbol != order.symbol
             || e.is_buyer != (order.side == Side::Buy)
             || e.price <= Decimal::ZERO
@@ -138,10 +139,10 @@ fn parse_trades(
             filled_at: millis_to_datetime(e.time)?,
         });
     }
-    if total != remote.executed_qty {
-        return Err("incomplete trade coverage".into());
+    if total > spot_order_response::wire_quantity(order)? {
+        return Err("trade quantity exceeds selected order".into());
     }
-    Ok(trades)
+    Ok((trades, total))
 }
 
 #[async_trait]
@@ -197,7 +198,10 @@ impl SpotEvidenceSource for BinanceExecutionGateway {
             if !status.is_success() {
                 return Err("terminal trades lookup failed".into());
             }
-            let trades = parse_trades(&body, order, &parsed)?;
+            let (trades, total) = parse_selected_trades(&body, order, parsed.order_id)?;
+            if total != parsed.executed_qty {
+                return Err("incomplete trade coverage".into());
+            }
             RemoteTerminalEvidence::Found {
                 exchange_order_id: parsed.order_id.to_string(),
                 execution: apexes_oms::OrderExecutionSnapshot {

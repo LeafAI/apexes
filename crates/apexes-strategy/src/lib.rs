@@ -38,7 +38,7 @@ pub mod context_market;
 pub use context_market::{HistoricalRuleContext, InstrumentContext, RuleContextSource};
 
 pub mod book_context;
-pub use book_context::{BookIntegrity, BookObservation};
+pub use book_context::{BookIntegrity, BookObservation, BookSource};
 
 pub mod funding_context;
 pub use funding_context::ObservedFundingContext;
