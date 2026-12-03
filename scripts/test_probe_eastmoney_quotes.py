@@ -39,6 +39,17 @@ class ProbeTests(unittest.TestCase):
             self.assertIn(probe.SCOPES[1], calls)
             self.assertFalse(records[-1]["both_scopes_observed"])
 
+    def test_nonfinite_receipt_time_and_untrusted_error_redaction(self):
+        for clock in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                probe.parse(body(probe.SCOPES[0]), probe.SCOPES[0], clock)
+        records = []
+        def failed(_):
+            raise OSError("untrusted upstream response detail")
+        self.assertFalse(probe.run(2, failed, lambda _: None, lambda: 1001, lambda: 0, records.append))
+        self.assertNotIn("untrusted upstream", json.dumps(records))
+        self.assertEqual(sum(r.get("error") == "observation refused" for r in records), 2)
+
     def test_regression_and_same_timestamp_conflict(self):
         for later in (body(probe.SCOPES[0], stamp=999), body(probe.SCOPES[0], f19=9)):
             records = []
