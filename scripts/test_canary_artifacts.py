@@ -187,6 +187,22 @@ class ArtifactTests(unittest.TestCase):
             gate.verify_snapshot(self.database, self.a, self.store, expected)
         self.assertEqual(calls, 2)
 
+    def test_late_release_directory_replacement_refused(self):
+        self.stage()
+        directory = self.store / identity(self.a)
+        original = gate.verify_release
+        def changed(fd, value, observed=None):
+            result = original(fd, value, observed)
+            if value == self.b:
+                saved = self.root / 'old-release'
+                directory.rename(saved)
+                directory.mkdir()
+                for name in ('artifact', 'config'):
+                    (directory / name).write_bytes((saved / name).read_bytes())
+            return result
+        with patch.object(gate, 'verify_release', side_effect=changed), self.assertRaises(ValueError):
+            self.verify()
+
     def test_observed_root_replacement_refused(self):
         original = gate.verify_release
         def replace(fd, value, observed=None):
