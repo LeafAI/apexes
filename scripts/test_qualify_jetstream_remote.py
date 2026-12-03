@@ -80,6 +80,20 @@ class HealingTest(unittest.IsolatedAsyncioTestCase):
             await wait_healed(stalled, lambda _: True, "fixture", self.members, start + 0.05)
         self.assertLess(time.monotonic() - start, 1)
 
+    async def test_transient_read_error_is_retryable_but_not_a_success(self):
+        ready = self.info(True)
+        read = AsyncMock(side_effect=[nats.errors.TimeoutError(), ready])
+        self.assertIs(await wait_healed(read, lambda v: current_cluster(v, self.members),
+                                       "fixture", self.members, time.monotonic() + 3), ready)
+        self.assertEqual(read.await_count, 2)
+
+    async def test_unexpected_programming_error_propagates(self):
+        read = AsyncMock(side_effect=ValueError("fixture"))
+        with self.assertRaisesRegex(ValueError, "fixture"):
+            await wait_healed(read, lambda _: True, "fixture", self.members,
+                              time.monotonic() + 3)
+        read.assert_awaited_once()
+
     async def test_expired_shared_deadline_does_not_start_read(self):
         read = AsyncMock(return_value=self.info(True))
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(RuntimeError):
