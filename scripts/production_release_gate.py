@@ -153,7 +153,11 @@ def check_open(manifest, root_fd, commit, release_sha256):
 def check(manifest, root, commit, release_sha256):
     fd = open_directory(root)
     try:
-        return check_open(manifest, fd, commit, release_sha256)
+        before = identity(os.fstat(fd))
+        result = check_open(manifest, fd, commit, release_sha256)
+        require(before == identity(os.fstat(fd)) == identity(os.stat(root, follow_symlinks=False)),
+                "dossier root identity changed")
+        return result
     finally:
         os.close(fd)
 
@@ -164,18 +168,24 @@ def verify_manifest(path, commit, release_sha256, expected_manifest):
     path = Path(path)
     root = open_directory(path.parent)
     try:
+        root_before = identity(os.fstat(root))
         leaf = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
         try:
             raw = bytearray()
+            before = identity(os.fstat(leaf))
             read_regular(leaf, MAX_MANIFEST, raw.extend)
+            actual = hashlib.sha256(raw).hexdigest()
+            require(actual == expected_manifest, "manifest digest mismatch")
+            dossier = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs)
+            result = check_open(dossier, root, commit, release_sha256)
+            require(before == identity(os.fstat(leaf)) == identity(os.stat(path.name, dir_fd=root, follow_symlinks=False)),
+                    "manifest identity changed")
+            require(root_before == identity(os.fstat(root)) == identity(path.parent.lstat()),
+                    "dossier root identity changed")
+            result["manifest_sha256"] = actual
+            return result
         finally:
             os.close(leaf)
-        actual = hashlib.sha256(raw).hexdigest()
-        require(actual == expected_manifest, "manifest digest mismatch")
-        dossier = json.loads(raw, object_pairs_hook=unique_pairs)
-        result = check_open(dossier, root, commit, release_sha256)
-        result["manifest_sha256"] = actual
-        return result
     finally:
         os.close(root)
 
