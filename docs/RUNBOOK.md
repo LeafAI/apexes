@@ -247,10 +247,15 @@ The generated nonsecret dashboard must also be readable by Grafana. The
 preparation helper checks the bounded repository JSON source and expected
 Prometheus dashboard/target identities before generating output. It publishes
 a complete synced 0644 file via an exclusive same-directory hard link, never
-overwriting an existing file or symlink. Use a trusted output directory on a
-local filesystem supporting hard links. A crash may leave a staging file;
-this is not a power-loss-durable directory transaction or a defense against
-untrusted directory writers. This is structural validation, not Grafana
+overwriting an existing file or symlink. The immediate source and output
+parents are pinned without following symlinks; the writer retains the
+original descriptor through a final exact-byte read and parent directory
+sync, refusing observed name or identity changes. Use trusted directories
+and ancestors on a local filesystem supporting hard links and directory
+sync. A crash may leave a staging file, and a post-publication failure
+retains the final output for inspection; use a fresh path for retry. This
+is not an atomic filesystem snapshot or a guarantee against hardware
+failures or untrusted directory writers. This is structural validation, not Grafana
 runtime rendering or PromQL qualification. Never use
 operator or exchange credentials for scraping. Do not put tokens or passwords in
 the dashboard, environment values, Compose command line, or version control.
