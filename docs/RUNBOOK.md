@@ -243,7 +243,15 @@ and Grafana's user (UID 472) to read its initial admin password. Keep these file
 private (for example, a restricted directory and 0400 files owned by the respective
 container UIDs, or equivalent ACLs). Docker Desktop and rootless UID mappings
 may require different ownership; verify the actual container can read its file.
-The generated nonsecret dashboard must also be readable by Grafana. Never use
+The generated nonsecret dashboard must also be readable by Grafana. The
+preparation helper checks the bounded repository JSON source and expected
+Prometheus dashboard/target identities before generating output. It publishes
+a complete synced 0644 file via an exclusive same-directory hard link, never
+overwriting an existing file or symlink. Use a trusted output directory on a
+local filesystem supporting hard links. A crash may leave a staging file;
+this is not a power-loss-durable directory transaction or a defense against
+untrusted directory writers. This is structural validation, not Grafana
+runtime rendering or PromQL qualification. Never use
 operator or exchange credentials for scraping. Do not put tokens or passwords in
 the dashboard, environment values, Compose command line, or version control.
 Grafana's password file initializes a **new** database only; rotate existing
