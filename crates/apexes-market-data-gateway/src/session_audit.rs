@@ -70,3 +70,59 @@ impl SessionAudit {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn all_termination_labels_are_fixed_and_serialized_without_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("audit.jsonl");
+        let audit = Arc::new(AuditLog::open(&path).unwrap());
+        let cases = [
+            (SessionEnd::PeerClose, "peer_close"),
+            (SessionEnd::PeerEof, "peer_eof"),
+            (SessionEnd::ReceiveFailed, "receive_failed"),
+            (SessionEnd::SendFailed, "send_failed"),
+            (SessionEnd::SerializationFailed, "serialization_failed"),
+            (SessionEnd::ReplayUnavailable, "replay_unavailable"),
+            (SessionEnd::ReplayFailed, "replay_failed"),
+            (SessionEnd::Lagged, "lagged"),
+            (SessionEnd::SourceClosed, "source_closed"),
+        ];
+        let mut ids = std::collections::HashSet::new();
+        for (reason, expected) in cases {
+            assert_eq!(reason.label(), expected);
+            let session = SessionAudit::new(audit.clone(), "anonymous", false);
+            assert!(ids.insert(session.id));
+            session.record("gateway_session_open", None).await;
+            session.record("gateway_session_close", Some(reason)).await;
+        }
+        let records: Vec<Value> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), cases.len() * 2);
+        for (pair, (_, expected)) in records.chunks_exact(2).zip(cases) {
+            let id = pair[0]["detail"]["session_id"].as_str().unwrap();
+            assert_eq!(pair[0]["action"], "gateway_session_open");
+            assert_eq!(pair[1]["action"], "gateway_session_close");
+            assert_eq!(
+                pair[0]["detail"],
+                json!({
+                    "route": "market", "session_id": id, "replay_requested": false
+                })
+            );
+            assert_eq!(
+                pair[1]["detail"],
+                json!({
+                    "route": "market", "session_id": id,
+                    "replay_requested": false, "reason": expected
+                })
+            );
+        }
+    }
+}

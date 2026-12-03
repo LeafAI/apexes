@@ -238,3 +238,58 @@ async fn abrupt_disconnect_is_not_reported_as_clean_peer_close() {
     assert!(matches!(reason, "peer_eof" | "receive_failed"));
     assert_pair(&records, "anonymous", false, reason);
 }
+
+#[tokio::test]
+async fn ping_pong_does_not_end_or_duplicate_a_session() {
+    let server = Server::start(true, true).await;
+    let mut ws = server.connect("", Some(TOKEN)).await;
+    server.records(2).await;
+    for payload in [b"first".as_slice(), b"second".as_slice()] {
+        ws.send(Message::Ping(payload.to_vec().into()))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame, Message::Pong(payload.to_vec().into()));
+        assert_eq!(read_records(&server.audit_path()).len(), 2);
+    }
+    ws.send(Message::Close(None)).await.unwrap();
+    assert_pair(
+        &server.records(3).await,
+        "market-shared",
+        false,
+        "peer_close",
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_audit_path_replacement_does_not_change_access_policy() {
+    let server = Server::start(true, true).await;
+    let mut first = server.connect("", Some(TOKEN)).await;
+    server.records(2).await;
+    let original = server.dir.path().join("original.jsonl");
+    std::fs::rename(server.audit_path(), &original).unwrap();
+    std::fs::write(server.audit_path(), "replacement").unwrap();
+    first.send(Message::Close(None)).await.unwrap();
+    let mut second = server.connect("", Some(TOKEN)).await;
+    second
+        .send(Message::Ping(b"still-authorized".to_vec().into()))
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(5), second.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame, Message::Pong(b"still-authorized".to_vec().into()));
+    second.send(Message::Close(None)).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(server.audit_path()).unwrap(),
+        "replacement"
+    );
+    assert_eq!(read_records(&original).len(), 2);
+}
