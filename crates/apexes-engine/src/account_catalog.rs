@@ -12,6 +12,8 @@ use crate::LiveRiskLimits;
 const BOOTSTRAP: &str = include_str!("../migrations/0000_catalog_bootstrap.sql");
 const MIGRATION: &str = include_str!("../migrations/0001_account_catalog.sql");
 const MAX_PAYLOAD: usize = 65536;
+const MAX_HISTORY_ROWS: i64 = 1024;
+const MAX_HISTORY_BYTES: i64 = 32 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {
@@ -58,6 +60,14 @@ pub struct StoredConfig {
     pub identity: AccountIdentity,
     pub receipt: ConfigReceipt,
     pub config: AccountConfig,
+}
+
+/// One coherent historical inventory, checked against independently retained
+/// receipts for every revision. Not current configuration authorization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogHistory {
+    pub identity: AccountIdentity,
+    pub revisions: Vec<StoredConfig>,
 }
 
 #[derive(Clone)]
@@ -272,6 +282,70 @@ impl AccountCatalog {
         let head = read_head(&mut tx, &identity).await?;
         tx.commit().await?;
         Ok(head)
+    }
+
+    /// Verify the entire retained revision sequence against independently
+    /// retained receipts, in a bounded read-only repeatable-read transaction.
+    /// The exact identity is required even for a registered empty catalog.
+    pub async fn verify_history(
+        &self,
+        expected_identity: &AccountIdentity,
+        expected: &[ConfigReceipt],
+    ) -> Result<CatalogHistory, CatalogError> {
+        expected_identity.validate()?;
+        if expected.len() > MAX_HISTORY_ROWS as usize
+            || expected.iter().enumerate().any(|(i, r)| {
+                r.account_id != expected_identity.account_id
+                    || r.revision != i as i64 + 1
+                    || r.sha256.len() != 64
+                    || !r
+                        .sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        {
+            return Err(CatalogError::Invalid);
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let (network, alias): (String, String) = sqlx::query_as(
+            "SELECT network,credentials_ref FROM apexes_catalog_accounts WHERE account_id=$1",
+        )
+        .bind(expected_identity.account_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(CatalogError::Missing)?;
+        if network != network_label(expected_identity.network)
+            || alias != expected_identity.credentials_ref
+        {
+            return Err(CatalogError::Conflict);
+        }
+        let (count, bytes): (i64,i64) = sqlx::query_as("SELECT count(*),COALESCE(sum(octet_length(payload)::bigint + octet_length(sha256)::bigint),0)::bigint FROM apexes_catalog_configs WHERE account_id=$1").bind(expected_identity.account_id).fetch_one(&mut *tx).await?;
+        if count > MAX_HISTORY_ROWS || bytes > MAX_HISTORY_BYTES {
+            return Err(CatalogError::Invalid);
+        }
+        if count != expected.len() as i64 {
+            return Err(CatalogError::Conflict);
+        }
+        let rows: Vec<(i64,String,String)> = sqlx::query_as("SELECT revision,payload,sha256 FROM apexes_catalog_configs WHERE account_id=$1 ORDER BY revision").bind(expected_identity.account_id).fetch_all(&mut *tx).await?;
+        let mut revisions = Vec::with_capacity(expected.len());
+        for (row, receipt) in rows.into_iter().zip(expected) {
+            let stored = decode(expected_identity.clone(), row)?;
+            if stored.receipt != *receipt {
+                return Err(CatalogError::Conflict);
+            }
+            revisions.push(stored);
+        }
+        if revisions.len() != expected.len() {
+            return Err(CatalogError::Invalid);
+        }
+        tx.commit().await?;
+        Ok(CatalogHistory {
+            identity: expected_identity.clone(),
+            revisions,
+        })
     }
 
     /// Load an explicitly selected immutable historical revision, refusing

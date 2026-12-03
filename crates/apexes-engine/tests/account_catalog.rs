@@ -36,7 +36,16 @@ fn config(notional: rust_decimal::Decimal) -> AccountConfig {
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn catalog_reopens_and_preserves_exact_revision_selection() {
-    let pool = PgPool::connect(POSTGRES_URL).await.unwrap();
+    let url = std::env::var("APEXES_CATALOG_HISTORY_TEST_POSTGRES_URL")
+        .unwrap_or_else(|_| POSTGRES_URL.into());
+    let pool = PgPool::connect(&url).await.unwrap();
+    if std::env::var_os("APEXES_CATALOG_HISTORY_TEST_POSTGRES_URL").is_some() {
+        let isolated:bool=sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'").fetch_one(&pool).await.unwrap();
+        assert!(
+            isolated,
+            "override requires disposable socket-only qualification cluster"
+        );
+    }
     let (a, b) = tokio::join!(
         AccountCatalog::new(pool.clone()),
         AccountCatalog::new(pool.clone())
@@ -61,6 +70,13 @@ async fn catalog_reopens_and_preserves_exact_revision_selection() {
     conflict.network = BinanceNetwork::Mainnet;
     a.register(&conflict).await.unwrap();
     assert!(a.head(id).await.unwrap().is_none());
+    assert!(
+        a.verify_history(&identity, &[])
+            .await
+            .unwrap()
+            .revisions
+            .is_empty()
+    );
     let original = config(dec!(100));
     let receipt = a.publish(id, None, &original).await.unwrap();
     assert_eq!(receipt.revision, 1);
@@ -85,6 +101,25 @@ async fn catalog_reopens_and_preserves_exact_revision_selection() {
     let historic = reopened.load(&receipt).await.unwrap();
     assert_eq!(historic.config, original);
     assert_eq!(historic.identity, identity);
+    let expected = [receipt.clone(), new.clone()];
+    let history = reopened.verify_history(&identity, &expected).await.unwrap();
+    assert_eq!(history.revisions, vec![historic.clone(), head.clone()]);
+    assert!(
+        reopened
+            .verify_history(&identity, &expected[..1])
+            .await
+            .is_err()
+    );
+    assert!(
+        reopened
+            .verify_history(&identity, &[new.clone(), receipt.clone()])
+            .await
+            .is_err()
+    );
+    let mut wrong = identity.clone();
+    wrong.network = BinanceNetwork::Mainnet;
+    assert!(reopened.verify_history(&wrong, &expected).await.is_err());
+
     assert!(matches!(
         reopened.publish(id, Some(&receipt), &original).await,
         Err(CatalogError::Conflict)
@@ -107,6 +142,7 @@ async fn catalog_reopens_and_preserves_exact_revision_selection() {
         Err(CatalogError::Invalid)
     ));
     assert!(reopened.head(id).await.is_err());
+    assert!(reopened.verify_history(&identity, &expected).await.is_err());
     assert_eq!(reopened.load(&receipt).await.unwrap(), historic);
 }
 
