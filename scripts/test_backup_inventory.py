@@ -188,6 +188,16 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check()
 
+    def test_duplicate_component_capture_does_not_count_as_separate_generation(self):
+        first = self.inventory["pairs"][1]
+        pair = self.pair("overlap", 1)
+        pair["postgres"]["captured_at"] -= 1
+        self.assertNotEqual(min(pair[e]["captured_at"] for e in b.ENGINES),
+                            min(first[e]["captured_at"] for e in b.ENGINES))
+        self.inventory["pairs"].append(pair)
+        with self.assertRaisesRegex(ValueError, "duplicate engine capture time"):
+            self.check()
+
     def test_cli_pinned_metadata_and_no_file_mutation(self):
         policy = b.canonical(self.policy)
         inventory = b.canonical(self.inventory)
@@ -218,8 +228,56 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(blocked.returncode, 1)
         self.assertFalse(json.loads(blocked.stdout)["inventory_ready"])
 
+    def review(self):
+        policy = b.canonical(self.policy)
+        inventory = b.canonical(self.inventory)
+        self.file("policy.json", policy)
+        self.file("inventory.json", inventory)
+        return b.review(self.root / "policy.json", b.digest(policy),
+                        self.root / "inventory.json", b.digest(inventory), self.root, NOW)
+
+    def test_policy_and_inventory_remain_pinned_during_artifact_review(self):
+        original = b.validate_inventory
+        for name in ("policy.json", "inventory.json"):
+            def changed(*args):
+                result = original(*args)
+                path = self.root / name
+                raw = path.read_bytes()
+                path.rename(self.root / (name + ".old"))
+                path.write_bytes(raw)
+                return result
+            with self.subTest(name=name), patch.object(b, "validate_inventory", side_effect=changed):
+                with self.assertRaises(ValueError):
+                    self.review()
+        self.assertTrue(self.review()["inventory_ready"])
+
+    def test_previously_checked_artifact_mutation_refused(self):
+        original = b.checked_file
+        path = self.root / "old-postgres"
+        def changed(root, spec, used, **kwargs):
+            data = original(root, spec, used, **kwargs)
+            if spec["file"] == "new-postgres":
+                path.write_bytes(b"changed after earlier read")
+            return data
+        with patch.object(b, "checked_file", side_effect=changed), self.assertRaises(ValueError):
+            self.check()
+
+    def test_metadata_parent_replacement_and_same_path_refused(self):
+        parent = self.root / "metadata"
+        parent.mkdir()
+        raw = b.canonical(self.policy)
+        path = parent / "policy.json"
+        path.write_bytes(raw)
+        with self.assertRaises(ValueError):
+            b.review(path, b.digest(raw), path, b.digest(raw), self.root, NOW)
+        with self.assertRaises(ValueError):
+            with b.pinned_metadata(path, b.digest(raw)):
+                parent.rename(self.root / "old-metadata")
+                parent.mkdir()
+                path.write_bytes(raw)
+
     def test_strict_metadata_and_reused_content(self):
-        for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', b'{"a":1.5}'):
+        for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', b'{"a":1.5}', '{"a":1}'.encode('utf-16'), b'\xff'):
             with self.assertRaises(ValueError):
                 b.parse(raw)
         pair = self.inventory["pairs"][0]

@@ -103,3 +103,17 @@ must keep the directory, its ancestors and all inputs immutable throughout
 review: these checks do not constitute an atomic filesystem snapshot or
 prevent a privileged writer changing a previously checked file. No
 retention or deletion authority is introduced.
+
+### Review-wide identity checks (#564)
+
+Policy and inventory are separate UTF-8 JSON files. Both remain pinned
+through the artifact scan and decision calculation. Observed metadata or
+parent replacement/mutation refuses the review. Each reviewed artifact
+and restore receipt is also checked again by named identity at the end of
+the inventory scan, without a second full hash pass. Duplicate capture
+timestamps for either individual engine cannot count as separate backup
+generations, even when the pair minima differ. This is intentionally
+conservative when capture timestamps are only second-resolution.
+The directory and all inputs must still remain trusted and immutable;
+there is no atomic cross-file snapshot, authenticated review or deletion
+authority. Existing per-file bounds and manual review semantics remain.
