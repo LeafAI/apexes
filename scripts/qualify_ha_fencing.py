@@ -14,28 +14,26 @@ from qualify_postgres_backup import Cluster, run
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = ROOT / "deploy/ha/fenced-journal.sql"
-SCOPE = "00000000-0000-0000-0000-000000000001"
-OWNERS = [f"00000000-0000-0000-0000-{n:012d}" for n in range(10, 14)]
-OPS = [f"00000000-0000-0000-0000-{n:012d}" for n in range(20, 26)]
-DIGESTS = [hashlib.sha256(f"synthetic-{n}".encode()).hexdigest() for n in range(8)]
+from ha_fencing_history import (SCOPE, RACE_SCOPE, OWNERS, OPS, DIGESTS, rows,
+                                check_phase, validate_history, exact)
 
 
-def activate(epoch, owner, seq, digest, new_epoch, new_owner):
+def activate(epoch, owner, seq, digest, new_epoch, new_owner, *, scope=SCOPE):
     return (
-        f"SELECT apexes_ha.activate('{SCOPE}',{epoch},'{owner}',{seq},"
+        f"SELECT apexes_ha.activate('{scope}',{epoch},'{owner}',{seq},"
         f"'{digest}',{new_epoch},'{new_owner}','{DIGESTS[7]}');"
     )
 
 
-def append(epoch, owner, seq, prior, digest, operation):
+def append(epoch, owner, seq, prior, digest, operation, *, scope=SCOPE):
     return (
-        f"SELECT apexes_ha.append('{SCOPE}',{epoch},'{owner}',{seq},"
+        f"SELECT apexes_ha.append('{scope}',{epoch},'{owner}',{seq},"
         f"'{prior}','{digest}','{operation}');"
     )
 
 
-def freeze(epoch, owner):
-    return f"SELECT apexes_ha.freeze('{SCOPE}',{epoch},'{owner}');"
+def freeze(epoch, owner, *, scope=SCOPE):
+    return f"SELECT apexes_ha.freeze('{scope}',{epoch},'{owner}');"
 
 
 def refuse(cluster, statement, code="55000"):
@@ -48,11 +46,12 @@ def refuse(cluster, statement, code="55000"):
     """)
 
 
-def snapshot(cluster):
+def snapshot(cluster, scope=None):
+    where = f" WHERE scope = '{scope}'" if scope else ""
     return {
         name: json.loads(cluster.sql(
             f"SELECT coalesce(json_agg(t ORDER BY {order}), '[]')::text "
-            f"FROM apexes_ha.{name} t;"
+            f"FROM apexes_ha.{name} t{where};"
         ))
         for name, order in [
             ("head", "scope"), ("ownership", "scope, epoch"),
@@ -61,7 +60,9 @@ def snapshot(cluster):
     }
 
 
-def race(cluster, statements):
+def race_results(cluster, statements):
+    if len(statements) != 2:
+        raise ValueError("exactly two concurrent statements required")
     def call(statement):
         result = subprocess.run(
             [cluster.tool("psql"), "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
@@ -76,7 +77,11 @@ def race(cluster, statements):
             return False
         raise RuntimeError("unexpected race failure")
     with ThreadPoolExecutor(max_workers=2) as workers:
-        results = list(workers.map(call, statements))
+        return list(workers.map(call, statements))
+
+
+def race(cluster, statements):
+    results = race_results(cluster, statements)
     if sum(results) != 1:
         raise RuntimeError("race did not admit exactly one owner or writer")
     return results.index(True)
@@ -86,6 +91,7 @@ def qualify(binaries):
     if os.geteuid() == 0:
         raise RuntimeError("run as an unprivileged user, never root")
     schema = SCHEMA.read_text()
+    history = {}
     with tempfile.TemporaryDirectory(prefix="apexes-ha-") as directory:
         root = Path(directory)
         archive = root / "frozen.dump"
@@ -100,13 +106,18 @@ def qualify(binaries):
                 GRANT USAGE ON SCHEMA apexes_ha TO wall_writer;
                 GRANT EXECUTE ON FUNCTION apexes_ha.append(uuid,bigint,uuid,bigint,text,text,uuid) TO wall_writer;
             """)
+            check_phase(primary, snapshot, history, "genesis", rows(SCOPE, [(1, 0)], [], False))
             refuse(primary, append(1, OWNERS[0], 1, DIGESTS[0], DIGESTS[1], OPS[0]))
             candidates = [activate(1, OWNERS[0], 0, DIGESTS[0], 2, owner) for owner in OWNERS[1:3]]
-            owner = OWNERS[1 + race(primary, candidates)]
+            owner_index = 1 + race(primary, candidates)
+            owner = OWNERS[owner_index]
+            ownership = [(1, 0), (2, owner_index)]
+            check_phase(primary, snapshot, history, "activated", rows(SCOPE, ownership, [], True))
             first = append(2, owner, 1, DIGESTS[0], DIGESTS[1], OPS[0])
             primary.sql("SET ROLE wall_writer; " + first)
             assert primary.sql(first).strip() == "1"
             refuse(primary, append(2, owner, 1, DIGESTS[0], DIGESTS[2], OPS[0]))
+            check_phase(primary, snapshot, history, "first_append", rows(SCOPE, ownership, [(2, 1, 0)], True))
             # The writer cannot bypass the fence or activate ownership.
             primary.sql(f"""
                 SET ROLE wall_writer;
@@ -122,11 +133,12 @@ def qualify(binaries):
             winner = 2 + race(primary, candidates)
             second_digest = DIGESTS[winner]
             primary.sql("BEGIN; " + append(2, owner, 3, second_digest, DIGESTS[4], OPS[4]) + " ROLLBACK;")
-            assert snapshot(primary)["head"][0]["sequence"] == 2
+            entries = [(2, 1, 0), (2, winner, winner)]
+            check_phase(primary, snapshot, history, "after_rollback", rows(SCOPE, ownership, entries, True))
             primary.sql(freeze(2, owner))
             refuse(primary, append(2, owner, 3, second_digest, DIGESTS[4], OPS[4]))
+            check_phase(primary, snapshot, history, "frozen", rows(SCOPE, ownership, entries, False))
             before = snapshot(primary)
-            assert before["head"][0]["active"] is False
             run(primary.tool("pg_dump"), *primary.connection(), "-Fc", "-f", str(archive))
         # Source is stopped; restore never activates the previous owner.
         backup_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -134,20 +146,22 @@ def qualify(binaries):
             run(restored.tool("pg_restore"), *restored.connection(),
                 "--exit-on-error", "--single-transaction", "--no-owner",
                 "--no-privileges", str(archive))
-            assert snapshot(restored) == before
+            exact(snapshot(restored), before, "restored rows differ")
+            check_phase(restored, snapshot, history, "restored", rows(SCOPE, ownership, entries, False))
             refuse(restored, append(2, owner, 3, second_digest, DIGESTS[4], OPS[4]))
             refuse(restored, activate(2, owner, 1, second_digest, 3, OWNERS[3]))
             refuse(restored, activate(2, owner, 2, second_digest, 2, OWNERS[3]))
             start = time.monotonic_ns()
             restored.sql(activate(2, owner, 2, second_digest, 3, OWNERS[3]))
-            handoff_ms = (time.monotonic_ns() - start) / 1_000_000
+            handoff_ns = time.monotonic_ns() - start
+            ownership = ownership + [(3, 3)]
+            check_phase(restored, snapshot, history, "reactivated", rows(SCOPE, ownership, entries, True))
             refuse(restored, append(2, owner, 3, second_digest, DIGESTS[4], OPS[4]))
             restored.sql(append(3, OWNERS[3], 3, second_digest, DIGESTS[4], OPS[4]))
-            after = snapshot(restored)
-            assert after["head"][0]["sequence"] == 3
-            assert after["head"][0]["digest"] == DIGESTS[4]
-            assert after["entries"][:2] == before["entries"]
-            assert after["ownership"][:2] == before["ownership"]
+            check_phase(restored, snapshot, history, "final",
+                        rows(SCOPE, ownership, entries + [(3, 4, 4)], True))
+            race_appended = qualify_freeze_race(restored, history)
+            validate_history(history, owner_index, winner, race_appended)
         return {
             "kind": "synthetic_frozen_postgres_handoff",
             "postgres": run(str(binaries / "postgres"), "--version").strip(),
@@ -159,7 +173,12 @@ def qualify(binaries):
             "writer_cannot_directly_mutate_head": True,
             "exact_frozen_rows_restored": True,
             "rolled_back_entry_not_retained": True,
-            "local_post_restore_activation_ms": handoff_ms,
+            "local_post_restore_activation_ms": handoff_ns // 1_000_000,
+            "local_post_restore_activation_ns": handoff_ns,
+            "activation_winner": owner_index,
+            "append_winner": winner,
+            "freeze_race_append_committed": race_appended,
+            "history": history,
             "deployment_failover_qualified": False,
             "exchange_fencing_qualified": False,
         }
