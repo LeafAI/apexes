@@ -68,3 +68,36 @@ demonstrate historical profitability, source completeness or live
 readiness. Real historical walk-forward and independently selected final
 holdout qualification remain open. Changing a plan after seeing a holdout
 requires a new, genuinely unseen holdout, not reusing the prior one.
+
+## Independent read-only reproduction
+
+`SearchReceipt::replay_check(store, result_id, execute)` validates the complete
+selected search closure before running the executor, then compares each fresh
+trial's exact retained outcome bytes. The returned evidence includes the search
+and plan identities, canonical trial indices, parameter sets, retained result
+identities and per-trial match flags. Refused and infeasible trials are checked
+as well as feasible trials. `SearchReceipt::verify` requires all trials to match;
+neither method publishes new artifacts or changes the selected search result.
+The caller remains responsible for using the pinned offline executor without
+external side effects.
+
+`SearchReceipt::copy_to(source, result_id, destination)` validates the source
+closure, transfers the fixed configuration, training dataset, strategy,
+hypothesis, search plan and every trial closure, and publishes the aggregate
+last. Destination readback checks the complete closure. Identical imports are
+idempotent; failure may leave reusable artifacts, not an atomic rollback.
+The expected aggregate identity must be retained independently of the candidate
+store. No unrelated artifacts or holdout data are transferred by this method.
+
+`ValidationReceipt::verify` now reproduces the retained training searches and
+frozen forward/holdout/stress cases in their original execution order without
+publishing results. A training mismatch stops reproduction before its associated
+forward observations or any subsequent holdout observations reach the executor.
+This is a reproduction check, not a second optimization or a new promotion
+verdict. The caller-supplied executor and synthetic fixture inputs remain
+explicit trust limitations.
+
+2026-12-03: all 27 optimization tests passed, including independent transfer
+and replay, mismatch localization, unchanged artifact inventories, and
+training-divergence refusal before forward evaluation. Strict all-target Clippy
+and formatting passed. No independent market-source validation is claimed.

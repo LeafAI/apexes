@@ -75,6 +75,72 @@ pub struct SearchReceipt {
     pub pareto: Vec<usize>,
 }
 
+/// Per-trial comparison of retained output bytes with a fresh execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrialReplayCheck {
+    pub index: usize,
+    pub result_id: String,
+    pub parameters: Parameters,
+    pub matched: bool,
+}
+
+/// Read-only replay evidence for the independently selected search result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchReplayCheck {
+    pub result_id: String,
+    pub plan_id: String,
+    pub trials: Vec<TrialReplayCheck>,
+}
+
+impl SearchReplayCheck {
+    pub fn matched(&self) -> bool {
+        !self.trials.is_empty() && self.trials.iter().all(|trial| trial.matched)
+    }
+}
+
+struct ResolvedTraining {
+    strategy: Artifact,
+    events: Vec<MarketEvent>,
+    hypothesis: Artifact,
+    configuration: Artifact,
+}
+
+impl ResolvedTraining {
+    fn load(plan: &SearchPlan, store: &ResearchStore) -> Result<Self, ResearchError> {
+        let dataset = get_kind(store, plan.base.dataset(), ArtifactKind::Dataset)?;
+        Ok(Self {
+            strategy: get_kind(store, plan.base.strategy(), ArtifactKind::Strategy)?,
+            events: plan.window.decode(dataset.content()).map_err(invalid)?,
+            hypothesis: get_kind(store, plan.base.hypothesis(), ArtifactKind::Hypothesis)?,
+            configuration: get_kind(
+                store,
+                plan.base.configuration(),
+                ArtifactKind::Configuration,
+            )?,
+        })
+    }
+
+    fn execute(
+        &self,
+        plan: &SearchPlan,
+        parameters: &Parameters,
+        execute: &mut impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
+    ) -> Result<Vec<u8>, ResearchError> {
+        let input = TrialInput {
+            strategy: &self.strategy,
+            events: &self.events,
+            hypothesis: &self.hypothesis,
+            configuration: &self.configuration,
+            params: parameters,
+            runtime: plan.base.runtime(),
+            seed: plan.base.seed(),
+            window: plan.window,
+        };
+        let outcome = plan.evaluate(execute(&input), &self.events)?;
+        Ok(serde_json::to_vec(&outcome)?)
+    }
+}
+
 #[derive(Serialize)]
 struct TrialConfiguration<'a> {
     search_plan: &'a str,
@@ -118,15 +184,7 @@ impl SearchPlan {
     ) -> Result<String, ResearchError> {
         let combinations = self.grid.combinations().map_err(invalid)?;
         self.validate_assumptions()?;
-        let strategy = get_kind(store, self.base.strategy(), ArtifactKind::Strategy)?;
-        let dataset = get_kind(store, self.base.dataset(), ArtifactKind::Dataset)?;
-        let hypothesis = get_kind(store, self.base.hypothesis(), ArtifactKind::Hypothesis)?;
-        let configuration = get_kind(
-            store,
-            self.base.configuration(),
-            ArtifactKind::Configuration,
-        )?;
-        let events = self.window.decode(dataset.content()).map_err(invalid)?;
+        let inputs = ResolvedTraining::load(self, store)?;
         let plan_id = retain(
             store,
             ArtifactKind::Configuration,
@@ -154,20 +212,9 @@ impl SearchPlan {
                 self.base.seed(),
             )?;
             let result_id = store.run(&experiment, |_| {
-                let input = TrialInput {
-                    strategy: &strategy,
-                    events: &events,
-                    hypothesis: &hypothesis,
-                    configuration: &configuration,
-                    params: &parameters,
-                    runtime: self.base.runtime(),
-                    seed: self.base.seed(),
-                    window: self.window,
-                };
-                let outcome = self
-                    .evaluate(execute(&input), &events)
-                    .map_err(|e| e.to_string())?;
-                serde_json::to_vec(&outcome).map_err(|e| e.to_string())
+                inputs
+                    .execute(self, &parameters, &mut execute)
+                    .map_err(|error| error.to_string())
             })?;
             let receipt = store.inspect_result(&result_id)?;
             let outcome: TrialOutcome = serde_json::from_slice(receipt.output())?;
@@ -343,17 +390,69 @@ impl SearchReceipt {
         Ok((receipt, plan))
     }
 
-    /// Re-execute the exact plan and compare the complete aggregate identity,
-    /// transitively covering every trial's retained result bytes.
+    /// Re-execute each retained trial without publishing any new artifacts.
+    /// The complete selected closure is validated before invoking the executor.
+    /// All outcomes (including failed and infeasible trials) must match exact
+    /// retained output bytes. No holdout data is provided to the callback.
+    pub fn replay_check(
+        store: &ResearchStore,
+        result_id: &str,
+        mut execute: impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
+    ) -> Result<SearchReplayCheck, ResearchError> {
+        let (receipt, plan) = Self::load(store, result_id)?;
+        let inputs = ResolvedTraining::load(&plan, store)?;
+        let mut trials = Vec::with_capacity(receipt.trials.len());
+        for (index, trial) in receipt.trials.into_iter().enumerate() {
+            let retained = store.inspect_result(&trial.result_id)?;
+            let actual = inputs.execute(&plan, &trial.parameters, &mut execute)?;
+            trials.push(TrialReplayCheck {
+                index,
+                result_id: trial.result_id,
+                parameters: trial.parameters,
+                matched: actual == retained.output(),
+            });
+        }
+        Ok(SearchReplayCheck {
+            result_id: result_id.to_owned(),
+            plan_id: receipt.plan_id,
+            trials,
+        })
+    }
+
+    /// Verify exact retained trial outputs without mutating the artifact store.
     pub fn verify(
         store: &ResearchStore,
         result_id: &str,
         execute: impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
     ) -> Result<(), ResearchError> {
-        let (_, plan) = Self::load(store, result_id)?;
-        if plan.run(store, execute)? != result_id {
+        if !Self::replay_check(store, result_id, execute)?.matched() {
             return Err(ResearchError::ReplayMismatch);
         }
+        Ok(())
+    }
+
+    /// Transfer a fully validated search closure to another trusted store.
+    /// The selected aggregate is published last; failed writes may leave inputs.
+    pub fn copy_to(
+        store: &ResearchStore,
+        result_id: &str,
+        destination: &ResearchStore,
+    ) -> Result<(), ResearchError> {
+        let (receipt, plan) = Self::load(store, result_id)?;
+        for id in [
+            plan.base.strategy(),
+            plan.base.dataset(),
+            plan.base.hypothesis(),
+            plan.base.configuration(),
+            &receipt.plan_id,
+        ] {
+            destination.put(&store.get(id)?)?;
+        }
+        for trial in &receipt.trials {
+            store.copy_result_to(&trial.result_id, destination)?;
+        }
+        destination.put(&store.get(result_id)?)?;
+        Self::load(destination, result_id)?;
         Ok(())
     }
 }
