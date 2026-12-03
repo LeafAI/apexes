@@ -2,6 +2,7 @@
 """Local, transactional shadow-release policy; never authorizes real trading."""
 import hashlib
 import json
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -135,12 +136,23 @@ class Journal:
             db.execute("INSERT OR IGNORE INTO genesis VALUES (1, ?)", (genesis,))
             require(db.execute("SELECT state FROM genesis WHERE singleton=1").fetchone() == (genesis,), "genesis mismatch")
 
+    @classmethod
+    def open_existing(cls, path, stable):
+        # Do not let a disappearing journal become a new generation zero.
+        instance = cls.__new__(cls)
+        instance.path = Path(path)
+        instance.expected_genesis = canonical(initial(stable))
+        return instance
+
     def connect(self):
         from contextlib import contextmanager
 
         @contextmanager
         def connection():
-            db = sqlite3.connect(self.path, timeout=5)
+            if hasattr(self, "expected_genesis"):
+                db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=5)
+            else:
+                db = sqlite3.connect(self.path, timeout=5)
             try:
                 db.execute("PRAGMA synchronous=FULL")
                 with db:
@@ -190,6 +202,9 @@ class Journal:
         require(len(encoded) <= 8192, "oversized command")
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if hasattr(self, "expected_genesis"):
+                require(db.execute("SELECT state FROM genesis WHERE singleton=1").fetchone()
+                        == (self.expected_genesis,), "genesis mismatch")
             current = self.replay(db)
             prior = db.execute("SELECT command, state FROM events WHERE operation=?", (operation,)).fetchone()
             if prior:
@@ -202,12 +217,21 @@ class Journal:
 
 
 def read_document(path):
-    from production_release_gate import unique_pairs
+    from production_release_gate import read_regular, unique_pairs
 
-    with Path(path).open("rb") as stream:
-        data = stream.read(8193)
-    require(len(data) <= 8192, "oversized document")
-    return json.loads(data, object_pairs_hook=unique_pairs)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        data = bytearray()
+        read_regular(fd, 8192, data.extend)
+    finally:
+        os.close(fd)
+    def reject_constant(_):
+        raise ValueError("nonfinite policy JSON")
+
+    value = json.loads(data.decode("utf-8"), object_pairs_hook=unique_pairs,
+                       parse_constant=reject_constant)
+    require(isinstance(value, dict), "policy document must be an object")
+    return value
 
 
 def main():
@@ -220,18 +244,25 @@ def main():
     parser.add_argument("--genesis-release", required=True, type=Path)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("inspect")
+    sub.add_parser("init")
     apply = sub.add_parser("apply")
     apply.add_argument("--operation", required=True)
     apply.add_argument("--command", required=True, type=Path)
     args = parser.parse_args()
     try:
-        journal = Journal(args.database, read_document(args.genesis_release))
+        genesis = release(read_document(args.genesis_release))
         if args.action == "inspect":
+            result = {"current_state": Journal.inspect_existing(args.database, genesis)}
+        elif args.action == "init":
+            journal = Journal(args.database, genesis)
             result = {"current_state": journal.read()}
         else:
-            result = journal.apply(args.operation, read_document(args.command), int(time.time()))
+            command = read_document(args.command)
+            require(IDENT.fullmatch(args.operation), "invalid operation ID")
+            journal = Journal.open_existing(args.database, genesis)
+            result = journal.apply(args.operation, command, int(time.time()))
         print(canonical({"deployment_authorized": False, "shadow_policy_only": True, **result}))
-    except (ValueError, TypeError, KeyError, OSError, sqlite3.Error):
+    except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, RecursionError):
         print("canary policy refused or unavailable", file=sys.stderr)
         return 1
     return 0
