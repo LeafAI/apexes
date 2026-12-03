@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import sys
 import uuid
@@ -60,7 +59,8 @@ def read_bytes(path, limit=MAX_BYTES, *, dir_fd=None, private=False):
         with os.fdopen(fd, "rb", closefd=False) as stream:
             data = stream.read(limit + 1)
         after = os.fstat(fd)
-        require(len(data) == before.st_size and file_identity(before) == file_identity(after),
+        require(len(data) == before.st_size and file_identity(before) == file_identity(after) ==
+                file_identity(os.stat(path, dir_fd=dir_fd, follow_symlinks=False)),
                 "input changed during read")
         return data
     finally:
@@ -78,7 +78,7 @@ def unique_pairs(pairs):
 def parse_json(data):
     def reject_number(_):
         raise ValueError("noninteger JSON number is not supported")
-    return json.loads(data, object_pairs_hook=unique_pairs,
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_pairs,
                       parse_float=reject_number, parse_constant=reject_number)
 
 
@@ -266,24 +266,63 @@ def build(source, policy_raw, expected_source, expected_policy):
 
 def export_bundle(directory, payloads):
     directory = Path(directory)
-    # Exclusive directory creation prevents replacement of an existing bundle.
-    # Manifest written last; an interrupted directory is incomplete, not valid.
-    directory.mkdir(mode=0o700)
+    require(directory.name not in ("", ".", ".."), "invalid destination")
+    require(set(payloads) == {"source.json", "policy.json", "balances.csv", "exceptions.csv", "summary.json", "manifest.json"},
+            "unexpected export inventory")
+    # Pin the parent and newly created directory. Never recursively remove a
+    # name that might no longer refer to our own directory after an error.
+    parent = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        for name, data in payloads.items():
-            with os.fdopen(os.open(directory / name, os.O_WRONLY | os.O_CREAT |
-                                   os.O_EXCL, 0o600), "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        os.mkdir(directory.name, mode=0o700, dir_fd=parent)
+        root = os.open(directory.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         try:
-            os.fsync(fd)
+            initial = os.fstat(root)
+            require(initial.st_uid == os.geteuid() and stat.S_IMODE(initial.st_mode) == 0o700,
+                    "unsafe destination directory")
+            def check_directory():
+                held = os.fstat(root)
+                named = os.stat(directory.name, dir_fd=parent, follow_symlinks=False)
+                require(file_identity(held) == file_identity(named) and
+                        (held.st_dev, held.st_ino) == (initial.st_dev, initial.st_ino) and
+                        held.st_uid == os.geteuid() and stat.S_IMODE(held.st_mode) == 0o700,
+                        "destination directory changed")
+                held_parent = os.fstat(parent)
+                named_parent = directory.parent.lstat()
+                require((held_parent.st_dev, held_parent.st_ino) ==
+                        (named_parent.st_dev, named_parent.st_ino),
+                        "destination parent changed")
+            check_directory()
+            for name in sorted(set(payloads) - {"manifest.json"}) + ["manifest.json"]:
+                check_directory()
+                data = payloads[name]
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=root)
+                try:
+                    with os.fdopen(fd, "wb", closefd=False) as stream:
+                        stream.write(data)
+                        stream.flush()
+                    os.fsync(fd)
+                    held = os.fstat(fd)
+                    require(stat.S_ISREG(held.st_mode) and held.st_uid == os.geteuid() and
+                            stat.S_IMODE(held.st_mode) == 0o600 and held.st_nlink == 1 and
+                            held.st_size == len(data) and file_identity(held) ==
+                            file_identity(os.stat(name, dir_fd=root, follow_symlinks=False)),
+                            "destination file changed")
+                finally:
+                    os.close(fd)
+            require(set(os.listdir(root)) == set(payloads), "destination inventory changed")
+            for name, data in payloads.items():
+                require(read_bytes(name, len(data), dir_fd=root, private=True) == data,
+                        "published file content changed")
+            require(set(os.listdir(root)) == set(payloads), "destination inventory changed")
+            os.fsync(root)
+            check_directory()
+            os.fsync(parent)
+            check_directory()
         finally:
-            os.close(fd)
-    except BaseException:
-        shutil.rmtree(directory)
-        raise
+            os.close(root)
+    finally:
+        os.close(parent)
 
 
 def verify_bundle(directory, expected_source, expected_policy):

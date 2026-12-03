@@ -54,7 +54,12 @@ The parent directory must already exist and be trusted, private and
 immutable to other writers throughout export and verification. Use an
 encrypted and access-controlled filesystem. The exporter exclusively
 creates a mode-0700 directory, with mode-0600 files and manifest last.
-It never replaces an existing directory. An interrupted bundle is not
+It never replaces an existing directory. Export uses pinned parent and
+bundle descriptors, checks named identities and rereads the complete
+contents before acknowledging success, and syncs both directories. On
+error it retains the incomplete or ambiguous directory for review instead
+of recursively deleting it. Verify and reconcile that evidence before
+removal or retry using a new directory. An interrupted bundle is not
 valid until it passes verification. The verifier reconstructs the
 expected exact inventory and bytes from the retained source and policy,
 checks both externally expected hashes and refuses extra files,

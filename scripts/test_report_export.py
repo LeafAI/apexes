@@ -110,7 +110,7 @@ class ReportExportTests(unittest.TestCase):
             export.build(source, policy + b" ", source_hash, policy_hash)
 
     def test_duplicate_and_nonfinite_json(self):
-        for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', b'{"a":1.5}'):
+        for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', b'{"a":1.5}', '{"a":1}'.encode('utf-16'), b'\xff'):
             with self.assertRaises(ValueError):
                 export.parse_json(raw)
 
@@ -232,7 +232,7 @@ class ReportExportTests(unittest.TestCase):
             original = export.read_bytes
             def replaced(path, *args, **kwargs):
                 result = original(path, *args, **kwargs)
-                if path == "manifest.json":
+                if path == "manifest.json" and not (root / "old").exists():
                     bundle.rename(root / "old")
                     export.export_bundle(bundle, payloads)
                 return result
@@ -265,13 +265,52 @@ class ReportExportTests(unittest.TestCase):
             self.assertNotIn(str(root).encode(), result.stderr)
             self.assertEqual(result.stdout, b"")
 
-    def test_interrupted_write_removes_own_incomplete_directory(self):
+    def test_export_refuses_observed_destination_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "bundle"
+            original = export.os.fsync
+            changed = False
+            def replace(fd):
+                nonlocal changed
+                original(fd)
+                if not changed:
+                    changed = True
+                    directory.rename(root / "old")
+                    directory.mkdir(mode=0o700)
+                    (directory / "sentinel").write_bytes(b"untouched")
+            with patch.object(export.os, "fsync", side_effect=replace):
+                with self.assertRaises(ValueError):
+                    export.export_bundle(directory, self.build())
+            self.assertEqual(list(directory.iterdir()), [directory / "sentinel"])
+            self.assertEqual((directory / "sentinel").read_bytes(), b"untouched")
+            self.assertTrue((root / "old").is_dir())
+            self.assertFalse((root / "old" / "manifest.json").exists())
+
+    def test_export_refuses_changed_earlier_leaf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "bundle"
+            original = export.os.fsync
+            calls = 0
+            def change(fd):
+                nonlocal calls
+                original(fd)
+                calls += 1
+                if calls == 2:
+                    (directory / "balances.csv").write_bytes(b"changed")
+            with patch.object(export.os, "fsync", side_effect=change):
+                with self.assertRaises(ValueError):
+                    export.export_bundle(directory, self.build())
+            self.assertTrue(directory.exists())
+
+    def test_interrupted_write_preserves_incomplete_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp) / "bundle"
             with patch.object(export.os, "fsync", side_effect=OSError("fixture")):
                 with self.assertRaises(OSError):
                     export.export_bundle(directory, self.build())
-            self.assertFalse(directory.exists())
+            self.assertTrue(directory.is_dir())
+            self.assertFalse((directory / "manifest.json").exists())
 
 
 if __name__ == "__main__":
