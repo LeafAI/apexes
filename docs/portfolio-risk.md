@@ -75,3 +75,23 @@ to live OMS dispatch/fill persistence remain open, as does end-to-end
 multi-strategy live qualification. A prior journal operation result is
 historical evidence, not renewed authorization to dispatch after a freeze.
 The authoritative feature row remains unchanged.
+
+## Read-only exposure review
+
+`PortfolioLimits::review` returns a per-configured-asset breakdown of
+filled balances, gross pending receipts, worst-case native quantity, native
+cap, pinned weight, weighted contribution and native breach flag, alongside
+the aggregate weighted cap and breach flag. All simultaneous breaches are
+reported; unknown assets, negative amounts and arithmetic overflow refuse
+review instead of returning partial evidence. An absent asset in the supplied
+maps is zero within that supplied snapshot, not independently verified
+exchange absence. `AccountCapitalState::exposure_review` reuses the ledger's
+existing pending-receipt integrity checks, including after a partial fill.
+No admission rule is changed; the original `check` remains authoritative
+for the opt-in policy. A review is not freshness, external reconciliation,
+margin valuation or permission to trade.
+
+2026-12-03: 88 risk unit tests and 47 OMS unit tests passed, including
+60 native/weighted boundary combinations and partial-fill reconciliation
+of filled versus pending exposure. Strict all-target Clippy passed for both
+crates. The 23 service-dependent OMS tests were not executed locally.

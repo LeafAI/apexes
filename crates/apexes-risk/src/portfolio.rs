@@ -29,6 +29,83 @@ pub struct PortfolioExposure {
     pub weighted_exposure: Decimal,
 }
 
+/// Descriptive review of one supplied exposure snapshot. No authorization
+/// or evidence of external completeness, freshness, or executable headroom.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetExposureReview {
+    pub filled: Decimal,
+    pub pending_receipts: Decimal,
+    pub worst_case: Decimal,
+    pub native_limit: Decimal,
+    pub weight: Decimal,
+    pub weighted_exposure: Decimal,
+    pub native_exceeded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortfolioExposureReview {
+    pub assets: BTreeMap<String, AssetExposureReview>,
+    pub weighted_exposure: Decimal,
+    pub weighted_limit: Decimal,
+    pub weighted_exceeded: bool,
+}
+
+impl PortfolioLimits {
+    /// Report every configured asset and all exceeded limits, including
+    /// when admission would refuse. Unknown assets, negative quantities
+    /// and arithmetic overflow fail instead of producing partial evidence.
+    /// This review does not replace `check` or change its admission policy.
+    pub fn review(
+        &self,
+        filled: &BTreeMap<String, Decimal>,
+        pending: &BTreeMap<String, Decimal>,
+    ) -> Result<PortfolioExposureReview, String> {
+        self.validate()?;
+        if filled
+            .iter()
+            .chain(pending)
+            .any(|(asset, quantity)| *quantity < Decimal::ZERO || !self.assets.contains_key(asset))
+        {
+            return Err("unknown asset or negative exposure".into());
+        }
+        let mut assets = BTreeMap::new();
+        let mut weighted_exposure = Decimal::ZERO;
+        for (asset, policy) in &self.assets {
+            let filled = filled.get(asset).copied().unwrap_or(Decimal::ZERO);
+            let pending_receipts = pending.get(asset).copied().unwrap_or(Decimal::ZERO);
+            let worst_case = filled
+                .checked_add(pending_receipts)
+                .ok_or("native exposure overflow")?;
+            let weighted = worst_case
+                .checked_mul(policy.weight)
+                .ok_or("weighted exposure overflow")?;
+            weighted_exposure = weighted_exposure
+                .checked_add(weighted)
+                .ok_or("weighted exposure overflow")?;
+            assets.insert(
+                asset.clone(),
+                AssetExposureReview {
+                    filled,
+                    pending_receipts,
+                    worst_case,
+                    native_limit: policy.max_quantity,
+                    weight: policy.weight,
+                    weighted_exposure: weighted,
+                    native_exceeded: worst_case > policy.max_quantity,
+                },
+            );
+        }
+        Ok(PortfolioExposureReview {
+            assets,
+            weighted_exposure,
+            weighted_limit: self.max_weighted_exposure,
+            weighted_exceeded: weighted_exposure > self.max_weighted_exposure,
+        })
+    }
+}
+
 impl PortfolioLimits {
     pub fn validate(&self) -> Result<(), String> {
         if self.assets.is_empty()
@@ -143,6 +220,102 @@ mod tests {
         assert!(
             limits
                 .check(&filled, &BTreeMap::from([("BTC".into(), dec!(-1))]))
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    fn policy() -> PortfolioLimits {
+        PortfolioLimits {
+            assets: BTreeMap::from([
+                (
+                    "BTC".into(),
+                    AssetExposureLimit {
+                        max_quantity: dec!(3),
+                        weight: dec!(100),
+                    },
+                ),
+                (
+                    "ETH".into(),
+                    AssetExposureLimit {
+                        max_quantity: dec!(10),
+                        weight: dec!(20),
+                    },
+                ),
+                (
+                    "USDT".into(),
+                    AssetExposureLimit {
+                        max_quantity: dec!(1000),
+                        weight: Decimal::ZERO,
+                    },
+                ),
+            ]),
+            max_weighted_exposure: dec!(300),
+        }
+    }
+    #[test]
+    fn review_retains_filled_pending_and_all_simultaneous_breaches() {
+        let policy = policy();
+        let filled = BTreeMap::from([
+            ("BTC".into(), dec!(2)),
+            ("ETH".into(), dec!(10)),
+            ("USDT".into(), dec!(1001)),
+        ]);
+        let pending = BTreeMap::from([("BTC".into(), dec!(2)), ("ETH".into(), dec!(1))]);
+        let review = policy.review(&filled, &pending).unwrap();
+        assert_eq!(review.assets["BTC"].filled, dec!(2));
+        assert_eq!(review.assets["BTC"].pending_receipts, dec!(2));
+        assert_eq!(review.assets["BTC"].worst_case, dec!(4));
+        assert_eq!(review.assets["ETH"].weighted_exposure, dec!(220));
+        assert_eq!(review.assets["USDT"].weighted_exposure, Decimal::ZERO);
+        assert!(review.assets.values().all(|a| a.native_exceeded));
+        assert_eq!(review.weighted_exposure, dec!(620));
+        assert!(review.weighted_exceeded);
+        assert!(policy.check(&filled, &pending).is_err());
+    }
+    #[test]
+    fn review_agrees_with_existing_check_at_exact_boundaries_and_empty_assets() {
+        let policy = policy();
+        for btc in 0..=4 {
+            for eth in 0..=11 {
+                let filled = BTreeMap::from([("BTC".into(), Decimal::from(btc))]);
+                let pending = BTreeMap::from([("ETH".into(), Decimal::from(eth))]);
+                let review = policy.review(&filled, &pending).unwrap();
+                let check = policy.check(&filled, &pending);
+                assert_eq!(
+                    check.is_ok(),
+                    !review.weighted_exceeded && !review.assets.values().any(|a| a.native_exceeded)
+                );
+                if let Ok(check) = check {
+                    assert_eq!(review.weighted_exposure, check.weighted_exposure);
+                    for (asset, quantity) in check.worst_case {
+                        assert_eq!(review.assets[&asset].worst_case, quantity);
+                    }
+                }
+                assert_eq!(review.assets["USDT"].worst_case, Decimal::ZERO);
+            }
+        }
+    }
+    #[test]
+    fn review_refuses_unqualified_inputs_and_overflow() {
+        let policy = policy();
+        for invalid in [
+            BTreeMap::from([("unknown".into(), Decimal::ZERO)]),
+            BTreeMap::from([("BTC".into(), dec!(-1))]),
+            BTreeMap::from([("BTC".into(), Decimal::MAX)]),
+        ] {
+            assert!(policy.review(&invalid, &BTreeMap::new()).is_err());
+        }
+        assert!(
+            policy
+                .review(
+                    &BTreeMap::from([("USDT".into(), Decimal::MAX)]),
+                    &BTreeMap::from([("USDT".into(), Decimal::ONE)])
+                )
                 .is_err()
         );
     }

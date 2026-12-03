@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use apexes_risk::portfolio::{PortfolioExposure, PortfolioLimits};
+use apexes_risk::portfolio::{PortfolioExposure, PortfolioExposureReview, PortfolioLimits};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -239,6 +239,21 @@ impl AccountCapitalState {
         let Some(risk) = &self.risk else {
             return Ok(None);
         };
+        let pending = self.pending_receipts(risk)?;
+        risk.limits.check(&self.balances, &pending).map(Some)
+    }
+
+    /// Descriptive evidence from the existing ledger, including a frozen
+    /// account. Does not grant admission or establish external completeness.
+    pub fn exposure_review(&self) -> Result<Option<PortfolioExposureReview>, String> {
+        let Some(risk) = &self.risk else {
+            return Ok(None);
+        };
+        let pending = self.pending_receipts(risk)?;
+        risk.limits.review(&self.balances, &pending).map(Some)
+    }
+
+    fn pending_receipts(&self, risk: &ExposureState) -> Result<Amounts, String> {
         let mut pending = Amounts::new();
         for (order, reservation) in &self.reservations {
             if reservation.terminal {
@@ -262,7 +277,7 @@ impl AccountCapitalState {
         {
             return Err("orphaned pending exposure".into());
         }
-        risk.limits.check(&self.balances, &pending).map(Some)
+        Ok(pending)
     }
 
     pub fn balances(&self) -> &Amounts {
@@ -795,6 +810,15 @@ mod portfolio_tests {
         assert_eq!(state.apply(&debit), CapitalOutcome::Applied);
         assert_eq!(state.apply(&debit), CapitalOutcome::Applied);
         assert_eq!(state.balances()["BTC"], dec!(1.9));
+        let review = state.exposure_review().unwrap().unwrap();
+        assert_eq!(review.assets["BTC"].filled, dec!(1.9));
+        assert_eq!(review.assets["BTC"].pending_receipts, dec!(1));
+        assert_eq!(review.assets["BTC"].worst_case, dec!(2.9));
+        assert_eq!(
+            review.weighted_exposure,
+            state.exposure().unwrap().unwrap().weighted_exposure
+        );
+
         assert_eq!(
             state.exposure().unwrap().unwrap().worst_case["BTC"],
             dec!(2.9)
