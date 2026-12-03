@@ -52,7 +52,7 @@ def parse_json(data):
     def invalid_constant(_):
         raise AcquisitionError("non-finite JSON number")
 
-    return json.loads(data, object_pairs_hook=unique, parse_constant=invalid_constant,
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant,
                       parse_float=Decimal)
 
 
@@ -91,7 +91,7 @@ def child_env():
     return {key: os.environ[key] for key in keys if key in os.environ}
 
 
-def validate_completion(completion, receipts, symbol, market):
+def validate_completion(completion, receipts, symbol, market, *, raw=None):
     run_id = completion["run_id"]
     if str(uuid.UUID(run_id)) != run_id:
         raise AcquisitionError("noncanonical run ID")
@@ -102,9 +102,10 @@ def validate_completion(completion, receipts, symbol, market):
         raise AcquisitionError("capture did not finish its requested duration")
     if completion["upstream_completeness_verified"] is not False:
         raise AcquisitionError("unexpected upstream completeness claim")
-    raw = read_bytes(journal, MAX_JOURNAL_BYTES)
+    if raw is None:
+        raw = read_bytes(journal, MAX_JOURNAL_BYTES)
     header = parse_json(raw.split(b"\n", 1)[0])
-    if (header.get("kind"), header.get("schema_version"), header.get("run_id"),
+    if type(header.get("schema_version")) is not int or (header.get("kind"), header.get("schema_version"), header.get("run_id"),
             header.get("symbol"), header.get("market")) != (
                 "header", 1, run_id, symbol, market):
         raise AcquisitionError("journal header does not match requested capture")
