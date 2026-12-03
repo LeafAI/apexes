@@ -268,25 +268,29 @@ async fn handle_socket(socket: WebSocket, query: MarketQuery, state: AppState) {
             query.replay_from.is_some(),
         )
     });
-    if let Some(session) = &session {
-        session.record("gateway_session_open", None).await;
-    }
-    let reason = forward_socket(socket, query, state).await;
-    if let Some(session) = session {
-        session.record("gateway_session_close", Some(reason)).await;
-    }
-}
-
-async fn forward_socket(socket: WebSocket, query: MarketQuery, state: AppState) -> SessionEnd {
-    // Subscribe to the live broadcast BEFORE doing anything else (in
-    // particular, before the potentially-slow `replay_since` query
-    // below) -- see this module's doc comment for why this ordering
-    // matters for replay/live continuity.
+    // Subscribe before the audit sync so events arriving during it remain
+    // buffered exactly as during a replay query.
     let (snapshots, receiver) = if query.replay_from.is_some() {
         (Vec::new(), state.gateway.subscribe())
     } else {
         state.gateway.subscribe_with_snapshots().await
     };
+    if let Some(session) = &session {
+        session.record("gateway_session_open", None).await;
+    }
+    let reason = forward_socket(socket, query, state, snapshots, receiver).await;
+    if let Some(session) = session {
+        session.record("gateway_session_close", Some(reason)).await;
+    }
+}
+
+async fn forward_socket(
+    socket: WebSocket,
+    query: MarketQuery,
+    state: AppState,
+    snapshots: Vec<apexes_core::MarketEvent>,
+    receiver: tokio::sync::broadcast::Receiver<apexes_core::MarketEvent>,
+) -> SessionEnd {
     let (mut sender, mut incoming) = socket.split();
     for snapshot in snapshots {
         if let Err(reason) = send_event(&mut sender, &snapshot).await {
