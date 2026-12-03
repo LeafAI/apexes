@@ -33,15 +33,23 @@ def hash_leaf(directory_fd, name, limit):
         os.close(fd)
 
 
+def check_directory(fd, path, before, *, dir_fd=None):
+    require(file_identity(os.fstat(fd)) == before and
+            file_identity(os.stat(path, dir_fd=dir_fd, follow_symlinks=False)) == before,
+            "release directory changed")
+
+
 def verify_release(root_fd, value):
     value = release(value)
     key = identity(value)
     fd = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
     try:
+        before = file_identity(os.fstat(fd))
         binary = hash_leaf(fd, 'artifact', MAX_ARTIFACT)
         config = hash_leaf(fd, 'config', MAX_CONFIG)
         require(binary['sha256'] == value['artifact_sha256'] and
                 config['sha256'] == value['config_sha256'], 'release digest mismatch')
+        check_directory(fd, key, before, dir_fd=root_fd)
     finally:
         os.close(fd)
     return {'release_id': key, 'artifact': binary, 'config': config}
@@ -51,6 +59,7 @@ def verify_snapshot(database, genesis, root):
     state = Journal.inspect_existing(database, genesis)
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        before = file_identity(os.fstat(fd))
         selections = {}
         verified = {}
         for role in ('stable', 'candidate', 'previous'):
@@ -62,6 +71,7 @@ def verify_snapshot(database, genesis, root):
             if key not in verified:
                 verified[key] = verify_release(fd, value)
             selections[role] = verified[key]
+        check_directory(fd, root, before)
     finally:
         os.close(fd)
     # A concurrent policy transition invalidates this observation. This is
