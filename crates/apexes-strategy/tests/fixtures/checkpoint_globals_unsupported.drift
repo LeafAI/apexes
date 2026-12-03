@@ -1,0 +1,2 @@
+export let unsupported = math.mean;
+function on_market_event(event, ctx) { return []; }

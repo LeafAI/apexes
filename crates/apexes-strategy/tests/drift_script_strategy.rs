@@ -1136,3 +1136,6 @@ fn event_margin_context_preserves_scope_and_optional_ledger_status() {
         assert!(strategy.on_market_event(&event, &ctx).is_empty());
     });
 }
+
+#[path = "checkpoint_globals/mod.rs"]
+mod checkpoint_globals;

@@ -1,0 +1,24 @@
+// Only the explicitly exported mutable globals are part of the checkpoint.
+export let event_count = 0;
+export var sequence = 0;
+export let rolling = [0, 0];
+export let stats = { count: 0, last_price: 0 };
+let unexported_seed = 17;
+
+function on_market_event(event, ctx) {
+    if (event.type != "trade") { return []; }
+    event_count = event_count + 1;
+    sequence = sequence + 1;
+    rolling[0] = rolling[1];
+    rolling[1] = event.price;
+    stats.count = stats.count + 1;
+    stats.last_price = event.price;
+    return [{
+        symbol: event.symbol,
+        venue: event.venue,
+        asset_class: "spot",
+        side: "buy",
+        order_type: "market",
+        quantity: event_count + sequence + stats.count + rolling[0] + rolling[1] + unexported_seed,
+    }];
+}
