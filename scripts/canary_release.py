@@ -211,7 +211,13 @@ def read_document(path):
         read_regular(fd, 8192, data.extend)
     finally:
         os.close(fd)
-    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_pairs)
+    def reject_constant(_):
+        raise ValueError("nonfinite policy JSON")
+
+    value = json.loads(data.decode("utf-8"), object_pairs_hook=unique_pairs,
+                       parse_constant=reject_constant)
+    require(isinstance(value, dict), "policy document must be an object")
+    return value
 
 
 def main():
@@ -235,7 +241,7 @@ def main():
         else:
             result = journal.apply(args.operation, read_document(args.command), int(time.time()))
         print(canonical({"deployment_authorized": False, "shadow_policy_only": True, **result}))
-    except (ValueError, TypeError, KeyError, OSError, sqlite3.Error):
+    except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, RecursionError):
         print("canary policy refused or unavailable", file=sys.stderr)
         return 1
     return 0
