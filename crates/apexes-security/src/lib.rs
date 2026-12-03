@@ -7,10 +7,12 @@
 //! - [`AuditLog`]: append-only JSON-lines record of who did what, synced
 //!   to disk per record (control commands are rare and each matters).
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -336,24 +338,75 @@ pub async fn require_bearer(
 
 /// Append-only JSON-lines audit trail.
 pub struct AuditLog {
-    file: Mutex<File>,
+    file: Mutex<AuditState>,
+    #[cfg(unix)]
+    path: std::path::PathBuf,
+}
+
+struct AuditState {
+    file: File,
+    failed: bool,
+}
+
+#[cfg(unix)]
+fn validate_audit_identity(file: &File, path: &Path) -> io::Result<()> {
+    let held = file.metadata()?;
+    let named = std::fs::symlink_metadata(path)?;
+    for meta in [&held, &named] {
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.mode() & 0o7037 != 0
+        {
+            return Err(io::Error::other(
+                "unsafe audit file identity or permissions",
+            ));
+        }
+    }
+    if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+        return Err(io::Error::other("audit file identity changed"));
+    }
+    Ok(())
 }
 
 impl AuditLog {
     /// Opens for append, creating parent directories as needed.
     /// New Unix files have mode 0600 (subject to umask); existing modes
-    /// are unchanged and must be secured by the operator.
+    /// are unchanged; Unix rejects unsafe identities and permissions.
     pub fn open(path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        let absolute = std::path::absolute(path)?;
+        #[cfg(unix)]
+        let path = absolute.as_path();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let mut options = OpenOptions::new();
-        options.create(true).append(true);
         #[cfg(unix)]
-        options.mode(0o600);
-        let file = options.open(path)?;
+        let file = {
+            use rustix::fs::{Mode, OFlags};
+            let fd = rustix::fs::open(
+                path,
+                OFlags::WRONLY
+                    | OFlags::APPEND
+                    | OFlags::CREATE
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?;
+            let file = File::from(fd);
+            validate_audit_identity(&file, path)?;
+            file
+        };
+        #[cfg(not(unix))]
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(Self {
-            file: Mutex::new(file),
+            file: Mutex::new(AuditState {
+                file,
+                failed: false,
+            }),
+            #[cfg(unix)]
+            path: absolute,
         })
     }
 
@@ -384,12 +437,26 @@ impl AuditLog {
         });
         let mut bytes = serde_json::to_vec(&line).map_err(io::Error::other)?;
         bytes.push(b'\n');
-        let mut file = self
+        let mut state = self
             .file
             .lock()
             .map_err(|_| io::Error::other("audit log lock poisoned"))?;
-        file.write_all(&bytes)?;
-        file.sync_data()
+        if state.failed {
+            return Err(io::Error::other("audit sink requires reconciliation"));
+        }
+        let result: io::Result<()> = (|| {
+            #[cfg(unix)]
+            validate_audit_identity(&state.file, &self.path)?;
+            state.file.write_all(&bytes)?;
+            state.file.sync_data()?;
+            #[cfg(unix)]
+            validate_audit_identity(&state.file, &self.path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            state.failed = true;
+        }
+        result
     }
 }
 
@@ -497,20 +564,86 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn audit_rejects_unsafe_leaf_without_modifying_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let alias = dir.path().join("alias");
+        drop(AuditLog::open(&path).unwrap());
+        symlink(&path, &alias).unwrap();
+        assert!(AuditLog::open(&alias).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(AuditLog::open(&path).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &alias,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        assert!(AuditLog::open(&alias).is_err());
+        for mode in [0o660, 0o644, 0o670, 0o4600] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(AuditLog::open(&path).is_err());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_replacement_latches_refusal_even_after_path_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let old = dir.path().join("old.jsonl");
+        let log = AuditLog::open(&path).unwrap();
+        log.try_record("alice", "first", &serde_json::json!({}))
+            .unwrap();
+        let retained = std::fs::read(&path).unwrap();
+        std::fs::rename(&path, &old).unwrap();
+        drop(AuditLog::open(&path).unwrap());
+        assert!(
+            log.try_record("alice", "second", &serde_json::json!({}))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        assert_eq!(std::fs::read(&old).unwrap(), retained);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&old, &path).unwrap();
+        assert!(
+            log.try_record("alice", "third", &serde_json::json!({}))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), retained);
+    }
+
     #[test]
     fn audit_write_failure_is_reported_without_panicking() {
         let dir = std::env::temp_dir().join(format!("apexes-audit-failure-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("audit.jsonl");
         std::fs::write(&path, b"existing\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let log = AuditLog {
-            file: Mutex::new(File::open(&path).unwrap()),
+            file: Mutex::new(AuditState {
+                file: File::open(&path).unwrap(),
+                failed: false,
+            }),
+            #[cfg(unix)]
+            path: path.clone(),
         };
         assert!(
             log.try_record("alice", "halt", &serde_json::json!({}))
                 .is_err()
         );
         log.record("alice", "halt", serde_json::json!({}));
+        assert!(log.file.lock().unwrap().failed);
         assert_eq!(std::fs::read(&path).unwrap(), b"existing\n");
         drop(log);
         std::fs::remove_dir_all(dir).unwrap();

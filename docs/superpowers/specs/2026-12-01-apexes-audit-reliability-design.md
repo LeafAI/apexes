@@ -25,3 +25,19 @@ No guarantee of multi-process atomicity, power-loss directory durability,
 symlink-safe traversal, tamper evidence, remote audit storage, token rotation,
 per-instrument policy or gateway-wide audit qualification. Non-Unix permission
 behavior remains platform default. Hosted CI must validate the Rust tests.
+
+## Descriptor and append hardening (#534)
+
+Unix audit logs now require an effective-user-owned, singly linked regular
+file. Existing owner-only files and group-read-only files (such as 0640)
+are accepted without chmod; group write/execute, other access and special
+permission bits are refused. Leaf opens do not follow symlinks or wait on
+FIFOs. A retained absolute path is compared to the open inode before and
+after each synced append. Rotation or replacement while a sink is open is
+not supported: reconcile the old file and restart the sink deliberately.
+A failed validation, append or sync latches the sink as unavailable until
+it is reopened after operator reconciliation. This does not change the
+best-effort control-action audit wrapper or make partial writes reversible.
+Trusted parent directories, a single cooperating writer sink, secure group
+membership and external retention remain required. No tamper-proof history,
+atomic hostile-writer protection or hardware attestation is claimed.
