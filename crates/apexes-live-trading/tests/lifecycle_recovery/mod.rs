@@ -339,8 +339,28 @@ async fn restarted_reconciliation_never_infers_terminal_from_missing_exchange_or
     let changed = manager.reconcile().await.unwrap();
     assert_eq!(changed, vec![(order, vec![])]);
     assert!(!manager.open_orders().contains_key(&order));
-    assert!(manager.terminal_evidence(order).await.unwrap().is_some());
+    let marker = manager.terminal_evidence(order).await.unwrap().unwrap();
+    assert_eq!(marker.order.id, order);
+    assert_eq!(marker.order.status, OrderStatus::Cancelled);
+    assert_eq!(marker.required_fill_sequence, 0);
+    assert_eq!(marker.intent_link.unwrap().intent_id, IntentId(1));
     assert!(manager.reconcile().await.unwrap().is_empty());
+    let repeated = manager.terminal_evidence(order).await.unwrap().unwrap();
+    assert_eq!(repeated.sequence, marker.sequence);
+    assert_eq!(repeated.intent_link, marker.intent_link);
+    assert_eq!(
+        manager
+            .terminal_delivery_progress()
+            .unwrap()
+            .notifications_returned_through,
+        None
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills WHERE order_id=$1")
+        .bind(order.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
     assert!(health.is_engaged());
     drop(manager);
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
