@@ -53,3 +53,36 @@ configurations and result receipts using F05.01 before historical comparison.
 Compare net P&L, drawdown, turnover, trade count and fees without claiming
 superiority; use untouched evaluation windows for later F05.04–05 work.
 Recovery, realistic execution sensitivity and live promotion remain unqualified.
+
+## Pinned four-candidate offline comparison
+
+The `alternative-compare` binary reuses the isolated Trend Guard comparison
+executor, but binds exactly ETHUSDT and BTCUSDT Binance Spot instruments and
+all four compiled reference scripts. Retain the version-1 selected plan
+independently: exact source hashes, observation manifest, optional coverage,
+full target and benchmark instruments, initial quote balance, maker/taker
+rates, latency, depth and execution policies, explicit positive quantity,
+notional and position limits, and a non-nil replay namespace. Both symbols
+must have actual bar observations. The complete observation sequence is
+verified without sorting, and benchmark-only fills are refused.
+
+```sh
+cargo run --locked -p apexes-backtest --bin alternative-compare -- sources
+cargo run --locked -p apexes-backtest --bin alternative-compare -- \
+  compare selected-plan.json ordered-events.json > comparison.json
+```
+
+Plan and observations are bounded to 4 MiB and 128 MiB. Each candidate gets
+fresh interpreter, risk registry, engine and ledger state under the same
+assumptions. The output retains the selected plan, canonical plan digest,
+exact source identities and all four full reports and canonical digests.
+Any input validation or execution failure prevents a success report. No
+candidate is automatically ranked, optimized, selected or promoted.
+
+2026-12-03: 361 backtest unit tests, 59 historical dataset tests and 17 Trend
+Guard/reference integration tests passed. Strict all-target backtest Clippy
+passed. The new regression verifies nonempty target-only fills with fees,
+repeated canonical digests and CLI refusal of reordered data, substituted
+source sets, wrong benchmark instruments, missing benchmark observations and
+missing risk limits. These synthetic results do not establish actual market
+coverage, live fill quality, unseen-market effectiveness or profitability.
