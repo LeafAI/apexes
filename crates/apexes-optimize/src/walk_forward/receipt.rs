@@ -1,10 +1,15 @@
-use std::{cmp::Reverse, collections::BTreeMap};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use apexes_backtest::{BacktestReport, EventLatencyPolicy, SimulatedFeeReport};
 use apexes_research::{Artifact, ArtifactKind, Experiment, ResearchError, ResearchStore};
 use serde::{Deserialize, Serialize};
 
-use crate::constrained::{ParameterGrid, Parameters, SearchPlan, SearchReceipt, TrialInput};
+use crate::constrained::{
+    ParameterGrid, Parameters, SearchPlan, SearchReceipt, SearchReplayCheck, TrialInput,
+};
 
 use super::{Period, Scenario, ValidationPlan};
 
@@ -48,6 +53,57 @@ pub struct ValidationReceipt {
     pub holdout: CaseResult,
     pub stress: Vec<CaseResult>,
     pub verdict: Verdict,
+}
+
+/// Execution order is part of the validation contract. Distinguish a skipped
+/// evaluation (no feasible retained selection) from a case blocked by divergence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReproductionStatus {
+    Matched,
+    Diverged,
+    NotEvaluated,
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum ValidationStage {
+    FoldTraining { index: usize },
+    FoldForward { index: usize },
+    FinalTraining,
+    Holdout,
+    Stress { index: usize, name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StageReplayCheck {
+    pub stage: ValidationStage,
+    pub result_id: Option<String>,
+    pub status: ReproductionStatus,
+    pub search: Option<SearchReplayCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ValidationReplayCheck {
+    pub result_id: String,
+    pub plan_id: String,
+    pub frozen_selection_id: String,
+    /// Original economic verdict, independent of reproduction success.
+    pub retained_verdict: Verdict,
+    pub stages: Vec<StageReplayCheck>,
+}
+
+impl ValidationReplayCheck {
+    pub fn matched(&self) -> bool {
+        !self.stages.is_empty()
+            && self.stages.iter().all(|stage| {
+                matches!(
+                    stage.status,
+                    ReproductionStatus::Matched | ReproductionStatus::NotEvaluated
+                )
+            })
+    }
 }
 
 fn retain(
@@ -403,34 +459,138 @@ impl ValidationReceipt {
         Ok((receipt, plan))
     }
 
+    fn stages(&self) -> Vec<(ValidationStage, Option<&str>)> {
+        let mut stages = Vec::new();
+        for (index, fold) in self.folds.iter().enumerate() {
+            stages.push((
+                ValidationStage::FoldTraining { index },
+                Some(fold.selection.training_result.as_str()),
+            ));
+            stages.push((
+                ValidationStage::FoldForward { index },
+                fold.forward.result.as_deref(),
+            ));
+        }
+        stages.push((
+            ValidationStage::FinalTraining,
+            Some(self.final_selection.training_result.as_str()),
+        ));
+        stages.push((ValidationStage::Holdout, self.holdout.result.as_deref()));
+        for (index, case) in self.stress.iter().enumerate() {
+            stages.push((
+                ValidationStage::Stress {
+                    index,
+                    name: case.name.clone(),
+                },
+                case.result.as_deref(),
+            ));
+        }
+        stages
+    }
+
+    /// Verify the complete selected closure, then replay in chronological
+    /// execution order. Never expose later evaluation data after divergence.
+    /// The structured result records blocked and originally skipped cases.
+    pub fn replay_check(
+        store: &ResearchStore,
+        result_id: &str,
+        mut execute: impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
+    ) -> Result<ValidationReplayCheck, ResearchError> {
+        let (receipt, _) = Self::load(store, result_id)?;
+        let mut blocked = false;
+        let mut stages = Vec::new();
+        for (stage, id) in receipt.stages() {
+            let (status, search) = match (blocked, id) {
+                (_, None) => (ReproductionStatus::NotEvaluated, None),
+                (true, Some(_)) => (ReproductionStatus::Blocked, None),
+                (false, Some(id)) => {
+                    let result = SearchReceipt::replay_check(store, id, &mut execute)?;
+                    blocked = !result.matched();
+                    (
+                        if blocked {
+                            ReproductionStatus::Diverged
+                        } else {
+                            ReproductionStatus::Matched
+                        },
+                        Some(result),
+                    )
+                }
+            };
+            stages.push(StageReplayCheck {
+                stage,
+                result_id: id.map(str::to_owned),
+                status,
+                search,
+            });
+        }
+        Ok(ValidationReplayCheck {
+            result_id: result_id.to_owned(),
+            plan_id: receipt.plan_id,
+            frozen_selection_id: receipt.frozen_selection_id,
+            retained_verdict: receipt.verdict,
+            stages,
+        })
+    }
+
     pub fn verify(
         store: &ResearchStore,
         result_id: &str,
         execute: impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
     ) -> Result<(), ResearchError> {
-        let (receipt, _) = Self::load(store, result_id)?;
-        let mut execute = execute;
-        // Reproduce the training selections before exposing their forward
-        // observations. Stop at the first mismatch, before subsequent cases.
-        for fold in &receipt.folds {
-            SearchReceipt::verify(store, &fold.selection.training_result, &mut execute)?;
-            if let Some(result) = &fold.forward.result {
-                SearchReceipt::verify(store, result, &mut execute)?;
+        if !Self::replay_check(store, result_id, execute)?.matched() {
+            return Err(ResearchError::ReplayMismatch);
+        }
+        Ok(())
+    }
+
+    /// Copy all selected validation inputs and nested search closures, including
+    /// periods and stress configurations that were not evaluated. Verify all
+    /// source evidence before writes and publish the final aggregate last.
+    /// Failure can leave reusable inputs, not an atomic rollback.
+    pub fn copy_to(
+        store: &ResearchStore,
+        result_id: &str,
+        destination: &ResearchStore,
+    ) -> Result<(), ResearchError> {
+        let (receipt, plan) = Self::load(store, result_id)?;
+        let base = &plan.template.base;
+        let mut inputs = BTreeSet::from([
+            base.strategy(),
+            base.dataset(),
+            base.hypothesis(),
+            base.configuration(),
+            receipt.plan_id.as_str(),
+            plan.final_training.dataset.as_str(),
+            plan.holdout.dataset.as_str(),
+        ]);
+        for fold in &plan.folds {
+            inputs.insert(&fold.training.dataset);
+            inputs.insert(&fold.forward.dataset);
+        }
+        for scenario in &plan.scenarios {
+            match scenario {
+                Scenario::Cost { configuration, .. } => {
+                    inputs.insert(configuration);
+                }
+                Scenario::Regime { period, .. } => {
+                    inputs.insert(&period.dataset);
+                }
             }
         }
-        SearchReceipt::verify(
-            store,
-            &receipt.final_selection.training_result,
-            &mut execute,
-        )?;
-        if let Some(result) = &receipt.holdout.result {
-            SearchReceipt::verify(store, result, &mut execute)?;
+        for id in inputs {
+            destination.put(&store.get(id)?)?;
         }
-        for case in &receipt.stress {
-            if let Some(result) = &case.result {
-                SearchReceipt::verify(store, result, &mut execute)?;
+        let mut copied = BTreeSet::new();
+        for (_, id) in receipt.stages() {
+            if let Some(id) = id
+                && copied.insert(id)
+            {
+                SearchReceipt::copy_to(store, id, destination)?;
             }
         }
+        destination.put(&store.get(&receipt.frozen_selection_id)?)?;
+        destination.put(&store.get(result_id)?)?;
+        Self::load(destination, result_id)?;
         Ok(())
     }
 }

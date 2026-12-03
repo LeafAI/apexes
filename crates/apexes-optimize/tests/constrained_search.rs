@@ -749,3 +749,98 @@ fn walk_forward_replay_stops_before_forward_on_training_divergence() {
     assert_eq!(calls, vec![validation.folds[0].training.window; 4]);
     assert_eq!(artifact_names(&fixture), before);
 }
+
+#[test]
+fn validation_transfer_preserves_complete_closure_and_readonly_stage_evidence() {
+    use apexes_optimize::walk_forward::{ReproductionStatus, ValidationStage};
+    let source = Fixture::new();
+    let destination = Fixture::new();
+    let validation = validation_plan(&source);
+    let script = source.root.join("source.drift");
+    let result = validation
+        .run(&source.store, |input| replay(input, &script))
+        .unwrap();
+    let unrelated = source.retain(ArtifactKind::Dataset, b"unrelated".to_vec());
+    ValidationReceipt::copy_to(&source.store, &result, &destination.store).unwrap();
+    let before = artifact_names(&destination);
+    ValidationReceipt::copy_to(&source.store, &result, &destination.store).unwrap();
+    assert_eq!(artifact_names(&destination), before);
+    assert!(destination.store.get(&unrelated).is_err());
+    drop(source);
+    let script = destination.root.join("independent.drift");
+    let mut calls = 0;
+    let check = ValidationReceipt::replay_check(&destination.store, &result, |input| {
+        calls += 1;
+        replay(input, &script)
+    })
+    .unwrap();
+    assert_eq!(calls, 17);
+    assert!(check.matched());
+    assert_eq!(check.retained_verdict, Verdict::Accepted);
+    assert_eq!(check.stages.len(), 8);
+    assert!(
+        check
+            .stages
+            .iter()
+            .all(|stage| stage.status == ReproductionStatus::Matched)
+    );
+    assert_eq!(check.stages[5].stage, ValidationStage::Holdout);
+    calls = 0;
+    let mismatch = ValidationReceipt::replay_check(&destination.store, &result, |input| {
+        calls += 1;
+        Err(format!("different executor at {}", input.window.start_ms))
+    })
+    .unwrap();
+    assert_eq!(calls, 4);
+    assert!(!mismatch.matched());
+    assert_eq!(mismatch.retained_verdict, Verdict::Accepted);
+    assert_eq!(mismatch.stages[0].status, ReproductionStatus::Diverged);
+    assert!(
+        mismatch.stages[1..]
+            .iter()
+            .all(|stage| stage.status == ReproductionStatus::Blocked && stage.search.is_none())
+    );
+    assert_eq!(artifact_names(&destination), before);
+}
+
+#[test]
+fn validation_transfer_includes_skipped_periods_and_refuses_missing_source_before_writes() {
+    use apexes_optimize::walk_forward::ReproductionStatus;
+    let source = Fixture::new();
+    let destination = Fixture::new();
+    let validation = validation_plan(&source);
+    let result = validation
+        .run(&source.store, |_| Err("fixture refusal".into()))
+        .unwrap();
+    ValidationReceipt::copy_to(&source.store, &result, &destination.store).unwrap();
+    let before = artifact_names(&destination);
+    let mut calls = 0;
+    let check = ValidationReceipt::replay_check(&destination.store, &result, |_| {
+        calls += 1;
+        Err("fixture refusal".into())
+    })
+    .unwrap();
+    assert_eq!(calls, 12);
+    assert!(check.matched());
+    assert_eq!(check.retained_verdict, Verdict::Rejected);
+    assert_eq!(
+        check
+            .stages
+            .iter()
+            .filter(|s| s.status == ReproductionStatus::NotEvaluated)
+            .count(),
+        5
+    );
+    assert!(destination.store.get(&validation.holdout.dataset).is_ok());
+    assert_eq!(artifact_names(&destination), before);
+    let empty = Fixture::new();
+    std::fs::remove_file(
+        source
+            .root
+            .join("artifacts")
+            .join(format!("{}.json", validation.holdout.dataset)),
+    )
+    .unwrap();
+    assert!(ValidationReceipt::copy_to(&source.store, &result, &empty.store).is_err());
+    assert!(artifact_names(&empty).is_empty());
+}

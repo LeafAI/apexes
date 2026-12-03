@@ -101,3 +101,30 @@ explicit trust limitations.
 and replay, mismatch localization, unchanged artifact inventories, and
 training-divergence refusal before forward evaluation. Strict all-target Clippy
 and formatting passed. No independent market-source validation is claimed.
+
+### Complete validation closure transfer and stage evidence (F05.05)
+
+`ValidationReceipt::copy_to(source, result_id, destination)` verifies the
+selected aggregate and all nested searches before writing. It transfers the
+original plan, template inputs, every training/forward/final-holdout/regime
+period, stress configuration, every evaluated search closure and the frozen
+selection. Even periods whose evaluation was skipped are retained. It publishes
+the selected aggregate last and checks destination readback. Identical copies
+are idempotent; a failed copy can leave reusable input artifacts. Both stores
+must be trusted local roots. Keep the selected result identity independently.
+
+`ValidationReceipt::replay_check` reports the original economic verdict and
+an ordered stage-by-stage reproduction record. Matched stages include exact
+per-trial comparisons; a divergent stage retains the mismatching trial evidence.
+Later evaluated stages are blocked without executing them. Originally skipped
+stages remain not evaluated. A reproducible rejected validation is distinct
+from an accepted validation. `verify` requires successful reproduction, not
+an accepted economic verdict. The verifier writes no research artifacts.
+
+2026-12-03: 29 optimization tests passed, including actual retained Drift
+execution across all 17 evaluations in an independent store after deleting the
+original temporary fixture, unchanged artifact inventories, first-stage
+mismatch gating, skipped-period retention, and refusal of incomplete source
+closures before destination writes. Strict all-target Clippy passed. Historical
+market-source authenticity and unseen-market effectiveness remain unqualified;
+reproduction is not a promotion decision.
