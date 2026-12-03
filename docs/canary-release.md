@@ -97,9 +97,17 @@ limits of 1 GiB for the artifact and 4 MiB for the configuration.
 
 ```sh
 python3 scripts/canary_artifacts.py --database /private/canary.db \
-  --genesis-release /private/genesis.json --artifact-root /private/releases
+  --genesis-release /private/genesis.json --artifact-root /private/releases \
+  --policy-state-sha256 "$EXPECTED_POLICY_STATE_SHA256"
 python3 -m unittest discover -s scripts -p test_canary_artifacts.py -v
 ```
+
+The expected policy state digest is now mandatory: select it from an
+independently retained reviewed canonical policy state (sorted compact JSON),
+not an unreviewed current journal. This is a CLI compatibility change.
+Artifact and config leaves must be singly linked regular files. Descriptor
+metadata and directory path identities are compared before and after reads
+to refuse observed changes. This is not an atomic filesystem snapshot.
 
 The deterministic receipt binds exact selected identities, file sizes,
 digests and the policy generation/state hash. A second read refuses an

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -9,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import canary_artifacts as gate
-from canary_release import Journal, identity
+from canary_release import Journal, canonical, identity
 
 
 class ArtifactTests(unittest.TestCase):
@@ -36,8 +37,11 @@ class ArtifactTests(unittest.TestCase):
         (directory / 'config').write_bytes(config)
         return value
 
+    def state_digest(self):
+        return hashlib.sha256(canonical(self.journal.read()).encode()).hexdigest()
+
     def verify(self):
-        return gate.verify_snapshot(self.database, self.a, self.store)
+        return gate.verify_snapshot(self.database, self.a, self.store, self.state_digest())
 
     def stage(self):
         self.journal.apply('stage', dict(kind='stage', generation=0, actor='operator',
@@ -115,11 +119,58 @@ class ArtifactTests(unittest.TestCase):
         with patch.object(gate, 'verify_release', side_effect=change), self.assertRaises(ValueError):
             self.verify()
 
+    def test_hardlink_fifo_and_directory_refused(self):
+        path = self.store / identity(self.a) / 'artifact'
+        alias = self.root / 'alias'
+        os.link(path, alias)
+        with self.assertRaises(ValueError):
+            self.verify()
+        alias.unlink()
+        path.unlink()
+        os.mkfifo(path)
+        with self.assertRaises(ValueError):
+            self.verify()
+        path.unlink()
+        path.mkdir()
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_observed_directory_replacement_refused(self):
+        original = gate.hash_leaf
+        directory = self.store / identity(self.a)
+        def replace(fd, name, limit):
+            result = original(fd, name, limit)
+            if name == 'config':
+                directory.rename(self.root / 'moved')
+                directory.mkdir()
+            return result
+        with patch.object(gate, 'hash_leaf', side_effect=replace), self.assertRaises(ValueError):
+            self.verify()
+
+    def test_observed_root_replacement_refused(self):
+        original = gate.verify_release
+        def replace(fd, value):
+            result = original(fd, value)
+            self.store.rename(self.root / 'old-store')
+            self.store.mkdir()
+            return result
+        with patch.object(gate, 'verify_release', side_effect=replace), self.assertRaises(ValueError):
+            self.verify()
+
+    def test_independent_state_digest_refuses_new_generation(self):
+        digest = self.state_digest()
+        self.stage()
+        with self.assertRaises(ValueError):
+            gate.verify_snapshot(self.database, self.a, self.store, digest)
+        with self.assertRaises(ValueError):
+            gate.verify_snapshot(self.database, self.a, self.store, 'bad')
+
     def test_cli_fail_closed_and_no_artifact_execution(self):
         genesis = self.root / 'genesis.json'
         genesis.write_text(json.dumps(self.a))
         cli = [sys.executable, str(Path(gate.__file__)), '--database', str(self.database),
-               '--genesis-release', str(genesis), '--artifact-root', str(self.store)]
+               '--genesis-release', str(genesis), '--artifact-root', str(self.store),
+               '--policy-state-sha256', self.state_digest()]
         result = subprocess.run(cli, capture_output=True, text=True, check=True)
         self.assertFalse(json.loads(result.stdout)['deployment_authorized'])
         genesis.write_text('{"commit":"a","commit":"b"}')

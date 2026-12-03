@@ -6,10 +6,10 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import stat
 import sys
 
-from canary_release import Journal, canonical, identity, read_document, release, require
+from canary_release import HEX, Journal, canonical, identity, read_document, release, require
+from production_release_gate import identity as file_identity, read_regular
 
 MAX_ARTIFACT = 1024 * 1024 * 1024
 MAX_CONFIG = 4 * 1024 * 1024
@@ -18,21 +18,25 @@ MAX_CONFIG = 4 * 1024 * 1024
 def hash_leaf(directory_fd, name, limit):
     # Fixed names derived from validated identities, never user paths.
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
-    with os.fdopen(fd, 'rb') as stream:
-        before = os.fstat(stream.fileno())
-        require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= limit,
-                'invalid release file')
+    try:
         digest = hashlib.sha256()
         total = 0
-        for block in iter(lambda: stream.read(65536), b''):
+
+        def consume(block):
+            nonlocal total
             total += len(block)
-            require(total <= limit, 'release file exceeds limit')
             digest.update(block)
-        after = os.fstat(stream.fileno())
-        require(total == before.st_size == after.st_size and
-                before.st_mtime_ns == after.st_mtime_ns and
-                before.st_ctime_ns == after.st_ctime_ns, 'release file changed')
+
+        read_regular(fd, limit, consume)
         return {'bytes': total, 'sha256': digest.hexdigest()}
+    finally:
+        os.close(fd)
+
+
+def check_directory(fd, path, before, *, dir_fd=None):
+    require(file_identity(os.fstat(fd)) == before and
+            file_identity(os.stat(path, dir_fd=dir_fd, follow_symlinks=False)) == before,
+            "release directory changed")
 
 
 def verify_release(root_fd, value):
@@ -40,19 +44,26 @@ def verify_release(root_fd, value):
     key = identity(value)
     fd = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
     try:
+        before = file_identity(os.fstat(fd))
         binary = hash_leaf(fd, 'artifact', MAX_ARTIFACT)
         config = hash_leaf(fd, 'config', MAX_CONFIG)
         require(binary['sha256'] == value['artifact_sha256'] and
                 config['sha256'] == value['config_sha256'], 'release digest mismatch')
+        check_directory(fd, key, before, dir_fd=root_fd)
     finally:
         os.close(fd)
     return {'release_id': key, 'artifact': binary, 'config': config}
 
 
-def verify_snapshot(database, genesis, root):
+def verify_snapshot(database, genesis, root, expected_state_sha256):
+    require(isinstance(expected_state_sha256, str) and HEX.fullmatch(expected_state_sha256),
+            "invalid expected policy digest")
     state = Journal.inspect_existing(database, genesis)
+    state_digest = hashlib.sha256(canonical(state).encode()).hexdigest()
+    require(state_digest == expected_state_sha256, "policy selection mismatch")
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        before = file_identity(os.fstat(fd))
         selections = {}
         verified = {}
         for role in ('stable', 'candidate', 'previous'):
@@ -64,6 +75,7 @@ def verify_snapshot(database, genesis, root):
             if key not in verified:
                 verified[key] = verify_release(fd, value)
             selections[role] = verified[key]
+        check_directory(fd, root, before)
     finally:
         os.close(fd)
     # A concurrent policy transition invalidates this observation. This is
@@ -73,7 +85,7 @@ def verify_snapshot(database, genesis, root):
         'schema_version': 1,
         'kind': 'shadow_release_artifact_verification',
         'generation': state['generation'],
-        'policy_state_sha256': hashlib.sha256(canonical(state).encode()).hexdigest(),
+        'policy_state_sha256': state_digest,
         'selections': selections,
         'artifact_bytes_verified': True,
         'deployment_authorized': False,
@@ -86,10 +98,11 @@ def main():
     parser.add_argument('--database', type=Path, required=True)
     parser.add_argument('--genesis-release', type=Path, required=True)
     parser.add_argument('--artifact-root', type=Path, required=True)
+    parser.add_argument('--policy-state-sha256', required=True)
     args = parser.parse_args()
     try:
         result = verify_snapshot(args.database, read_document(args.genesis_release),
-                                 args.artifact_root)
+                                 args.artifact_root, args.policy_state_sha256)
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, RecursionError):
         print('Shadow release artifact verification refused', file=sys.stderr)
         return 1
