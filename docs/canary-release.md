@@ -191,3 +191,15 @@ Keep the manifest directory and ancestors trusted and immutable, including
 unrelated entries in the immediate parent during the check. The database
 must also remain trusted. These checks are not an atomic cross-file snapshot
 or protection against later changes and do not authorize execution.
+
+### Policy input identity and resource cleanup (#575)
+
+Genesis and command JSON reads use a pinned immediate parent directory
+and a bounded singly linked regular file. The opened and named identities
+are compared before returning the parsed input; observed replacement or
+parent changes refuse the read. Only UTF-8 JSON with integer numbers is
+accepted. These checks do not hold the input descriptors across subsequent
+journal transactions; use trusted immutable input directories and files.
+SQLite journal connections are closed on successful and refused operations,
+and regression fixtures explicitly close their own connections as well.
+No execution or deployment authority is introduced.

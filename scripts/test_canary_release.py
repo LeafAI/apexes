@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,8 @@ import sys
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
+import production_release_gate as gate
 
 from canary_release import Journal, cohort, identity, read_document
 
@@ -133,6 +136,45 @@ class CanaryTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     read_document(path)
 
+    def test_document_replacement_during_read(self):
+        path = self.path.parent / "policy.json"
+        raw = json.dumps(A).encode()
+        path.write_bytes(raw)
+        original = gate.read_regular
+        def replaced(fd, limit, consume):
+            original(fd, limit, consume)
+            path.rename(path.with_name("old.json"))
+            path.write_bytes(raw)
+        with patch.object(gate, "read_regular", side_effect=replaced), self.assertRaises(ValueError):
+            read_document(path)
+        self.assertEqual(read_document(path), A)
+
+    def test_document_parent_replacement_and_symlink_refused(self):
+        parent = self.path.parent / "inputs"
+        parent.mkdir()
+        path = parent / "policy.json"
+        raw = json.dumps(A).encode()
+        path.write_bytes(raw)
+        alias = parent.with_name("alias-parent")
+        alias.symlink_to(parent, target_is_directory=True)
+        with self.assertRaises(OSError):
+            read_document(alias / path.name)
+        original = gate.read_regular
+        def replaced(fd, limit, consume):
+            original(fd, limit, consume)
+            parent.rename(parent.with_name("old-parent"))
+            parent.mkdir()
+            path.write_bytes(raw)
+        with patch.object(gate, "read_regular", side_effect=replaced), self.assertRaises(ValueError):
+            read_document(path)
+
+    def test_document_rejects_noninteger_json(self):
+        path = self.path.parent / "policy.json"
+        for raw in (b'{"a":1.0}', b'{"a":1e999}', b'{"a":1e0}'):
+            path.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                read_document(path)
+
     def test_cli_requires_explicit_init_and_inspect_is_readonly(self):
         genesis = self.path.parent / "genesis.json"
         genesis.write_text(json.dumps(A))
@@ -166,20 +208,20 @@ class CanaryTests(unittest.TestCase):
             ("CREATE INDEX surprise ON events(observed_at)", "DROP INDEX surprise"),
         ):
             with self.subTest(statement=statement):
-                with sqlite3.connect(self.path) as db:
+                with closing(sqlite3.connect(self.path)) as db, db:
                     db.execute(statement)
                 for action in (self.j.read, self.stage, lambda: Journal(self.path, A),
                                lambda: Journal.inspect_existing(self.path, A)):
                     with self.assertRaises(ValueError):
                         action()
-                with sqlite3.connect(self.path) as db:
+                with closing(sqlite3.connect(self.path)) as db, db:
                     self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone(), (0,))
                     db.execute(cleanup)
         self.stage()
         self.assertEqual(self.j.read()["generation"], 1)
 
     def test_existing_read_binds_genesis_and_missing_db_is_not_created(self):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             from canary_release import canonical, initial
             db.execute("UPDATE genesis SET state=?", (canonical(initial(C)),))
         for action in (self.j.read, self.stage, lambda: Journal.open_existing(self.path, A).read()):
@@ -192,22 +234,45 @@ class CanaryTests(unittest.TestCase):
 
     def test_replay_refuses_oversized_and_nontext_rows(self):
         self.stage()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             original = db.execute("SELECT command FROM events WHERE sequence=1").fetchone()[0]
         for bad in (b"{}", "é" * 4097, "x" * 70000, '{"kind":"stage","kind":"stage"}'):
             with self.subTest(length=len(bad)):
-                with sqlite3.connect(self.path) as db:
+                with closing(sqlite3.connect(self.path)) as db, db:
                     db.execute("UPDATE events SET command=?", (bad,))
                 for action in (self.j.read, self.stage, lambda: Journal.inspect_existing(self.path, A)):
                     with self.assertRaises((ValueError, sqlite3.Error)):
                         action()
-                with sqlite3.connect(self.path) as db:
+                with closing(sqlite3.connect(self.path)) as db, db:
                     db.execute("UPDATE events SET command=?", (original,))
         self.assertEqual(self.j.read()["generation"], 1)
 
+    def test_journal_connections_closed_on_success_and_refusal(self):
+        connect = sqlite3.connect
+        opened = []
+        def tracked(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            opened.append(db)
+            return db
+        with patch('canary_release.sqlite3.connect', side_effect=tracked):
+            self.j.read()
+            self.stage()
+            Journal.inspect_existing(self.path, A)
+            with self.assertRaises(ValueError):
+                Journal.inspect_existing(self.path, C)
+            with self.assertRaises(ValueError):
+                self.j.apply("conflict", {"kind": "stage", "generation": 0,
+                                           "actor": "a", "release": C, "basis_points": 500}, 101)
+            with self.assertRaises(ValueError):
+                Journal(self.path, C)
+        self.assertEqual(len(opened), 6)
+        for db in opened:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
+
     def test_replay_rejects_changed_retained_state(self):
         self.stage()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE events SET state='{}'")
         with self.assertRaises(ValueError):
             self.j.read()
