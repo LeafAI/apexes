@@ -58,6 +58,19 @@ pub struct TrendGuardCandidateReport {
     pub report: BacktestReport,
 }
 
+/// Receipt reconciliation is stronger than manifest hashing but is still
+/// caller-supplied evidence, not independent authentication of the venue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrendGuardReceiptReconciliation {
+    pub mode: String,
+    pub windows_verified: usize,
+    pub empty_windows: usize,
+    pub sequence_checked_streams: usize,
+    pub sequence_unavailable_streams: usize,
+    pub receipts_independently_attested: bool,
+    pub upstream_completeness_verified: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct TrendGuardComparisonReport {
     pub schema_version: u32,
@@ -65,6 +78,8 @@ pub struct TrendGuardComparisonReport {
     pub plan: TrendGuardComparisonPlan,
     pub v1: TrendGuardCandidateReport,
     pub v2: TrendGuardCandidateReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_reconciliation: Option<TrendGuardReceiptReconciliation>,
 }
 
 impl TrendGuardComparisonPlan {
@@ -128,6 +143,12 @@ impl TrendGuardComparisonPlan {
             );
         }
         self.manifest.verify(events)?;
+        // The single explicit synthetic identity is the only coverage-free
+        // exploratory path. A caller cannot relabel a synthetic replay as a
+        // historical/source-backed comparison and retain the permissive path.
+        if self.manifest.definition.source_id != "synthetic" && self.coverage.is_none() {
+            return Err("non-synthetic comparison requires source coverage receipts".into());
+        }
         if let Some(coverage) = &self.coverage {
             coverage.verify_dataset(&self.manifest, events)?;
         }
@@ -154,6 +175,68 @@ impl TrendGuardComparisonPlan {
             namespace: self.namespace,
         }
         .run_candidate(events, source, digest)
+    }
+
+    /// Compare both candidates only after reconciling explicit collector
+    /// windows against the exact sealed input. This proves consistency of the
+    /// supplied receipts, not that a venue independently attested them.
+    pub fn compare_with_receipts(
+        &self,
+        events: &[MarketEvent],
+    ) -> Result<TrendGuardComparisonReport, String> {
+        if self.coverage.is_none() {
+            return Err(
+                "receipt-reconciled comparison requires collection coverage receipts".into(),
+            );
+        }
+        let mut report = self.compare(events)?;
+        let v1 = report
+            .v1
+            .report
+            .historical_dataset
+            .as_ref()
+            .and_then(|dataset| dataset.source_coverage.as_ref())
+            .ok_or("V1 report omitted verified collection coverage")?;
+        let v2 = report
+            .v2
+            .report
+            .historical_dataset
+            .as_ref()
+            .and_then(|dataset| dataset.source_coverage.as_ref())
+            .ok_or("V2 report omitted verified collection coverage")?;
+        if v1 != v2
+            || Some(&v1.evidence) != self.coverage.as_ref()
+            || v1.independently_attested
+            || report
+                .v1
+                .report
+                .historical_dataset
+                .as_ref()
+                .is_none_or(|dataset| dataset.upstream_completeness_verified)
+            || report
+                .v2
+                .report
+                .historical_dataset
+                .as_ref()
+                .is_none_or(|dataset| dataset.upstream_completeness_verified)
+        {
+            return Err("candidate reports did not retain identical receipt evidence without overclaiming attestation".into());
+        }
+        report.receipt_reconciliation = Some(TrendGuardReceiptReconciliation {
+            mode: "caller_receipts_reconciled".into(),
+            windows_verified: v1.windows_verified,
+            empty_windows: v1.empty_windows,
+            sequence_checked_streams: v1.sequence_checked_streams,
+            sequence_unavailable_streams: v1.sequence_unavailable_streams,
+            receipts_independently_attested: v1.independently_attested,
+            upstream_completeness_verified: report
+                .v1
+                .report
+                .historical_dataset
+                .as_ref()
+                .is_some_and(|dataset| dataset.upstream_completeness_verified),
+        });
+        Ok(report)
     }
 
     /// Offline synchronous entry point; owns a fresh runtime. Do not call from
@@ -190,6 +273,7 @@ impl TrendGuardComparisonPlan {
             plan: self.clone(),
             v1,
             v2,
+            receipt_reconciliation: None,
         })
     }
 }
