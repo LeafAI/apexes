@@ -632,3 +632,23 @@ async fn final_reference_freshness_includes_exact_boundary_only() {
         "stale",
     );
 }
+
+#[tokio::test]
+async fn fixed_unit_reference_refuses_zero_collateral_even_if_price_recovers() {
+    let p = LeveragedBenchmarkPolicy {
+        entry_cost_bps: Decimal::ZERO,
+        exit_cost_bps: Decimal::ZERO,
+        holding_cost_bps_per_day: Decimal::ZERO,
+        ..policy()
+    };
+    let solvent = evaluate(
+        config(),
+        events(&[dec!(100), dec!(50.01), dec!(100)]),
+        p.clone(),
+        true,
+    )
+    .await;
+    assert_eq!(available(&solvent).final_benchmark_equity, dec!(1000));
+    let exhausted = evaluate(config(), events(&[dec!(100), dec!(50), dec!(100)]), p, true).await;
+    unavailable(exhausted, "collateral exhausted");
+}
