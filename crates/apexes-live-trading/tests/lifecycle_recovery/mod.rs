@@ -61,13 +61,14 @@ impl Strategy for RecoveredProbe {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn restarted_live_loop_seeds_owned_inventory_without_replaying_old_callbacks() {
-    let admin = sqlx::PgPool::connect(POSTGRES_URL).await.unwrap();
+    let (admin, database) = recovery_test_database().await;
     let schema = format!("live_recovery_test_{}", uuid::Uuid::new_v4().simple());
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await
         .unwrap();
-    let url = format!("{POSTGRES_URL}?options[search_path]={schema}");
+    let separator = if database.contains('?') { '&' } else { '?' };
+    let url = format!("{database}{separator}options[search_path]={schema}");
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let gateway = Arc::new(MockExecutionGateway::new());
     let registry = registry_with(gateway.clone(), Arc::new(SteadyFeed));
