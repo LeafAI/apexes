@@ -25,7 +25,16 @@ pub struct HistoricalRuleContext {
 
 impl HistoricalRuleContext {
     pub fn covers(&self, now: DateTime<Utc>) -> bool {
-        self.published_at <= self.effective_from
+        !self.source_id.is_empty()
+            && self.source_id.len() <= 256
+            && self.source_id.trim() == self.source_id
+            && !self.source_id.chars().any(char::is_control)
+            && self.expected_sha256.len() == 64
+            && self
+                .expected_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && self.published_at <= self.effective_from
             && self.effective_from <= now
             && now < self.effective_until_exclusive
     }
