@@ -244,3 +244,211 @@ tests:
             value: 1
           - labels: '{job="apexes-engine",instance="stale"}'
             value: 1
+
+  # Risk screen: exact dashboard expressions, per-instance isolation,
+  # missing metrics, failed scrape, stale sample and fresh recovery.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="apexes-engine",instance="a"}'
+        values: '1 1 1 1 0 1 1 1 1'
+      - series: 'up{job="apexes-engine",instance="b"}'
+        values: '1+0x8'
+      - series: 'up{job="apexes-engine",instance="missing"}'
+        values: '1+0x8'
+      - series: 'apexes_kill_switch_engaged{job="apexes-engine",instance="a"}'
+        values: '0 1 _ _ _ _ 1 0 0'
+      - series: 'apexes_kill_switch_engaged{job="apexes-engine",instance="b"}'
+        values: '0+0x8'
+      - series: 'apexes_stream_connected{job="apexes-engine",instance="a",family="spot"}'
+        values: '1 0 _ _ _ _ 1 1 1'
+      - series: 'apexes_stream_connected{job="apexes-engine",instance="b",family="spot"}'
+        values: '1+0x8'
+      - series: 'apexes_unflattened_positions{job="apexes-engine",instance="a"}'
+        values: '0 2 _ _ _ _ 1 0 0'
+      - series: 'apexes_unflattened_positions{job="apexes-engine",instance="b"}'
+        values: '0+0x8'
+      - series: 'apexes_reconcile_runs_total{job="apexes-engine",instance="a",result="error"}'
+        values: '0 15 _ _ _ _ 90 105 120'
+      - series: 'apexes_reconcile_runs_total{job="apexes-engine",instance="b",result="error"}'
+        values: '0+0x8'
+      - series: 'apexes_reconcile_changes_total{job="apexes-engine",instance="a"}'
+        values: '0 15 _ _ _ _ 90 105 120'
+      - series: 'apexes_reconcile_changes_total{job="apexes-engine",instance="b"}'
+        values: '0+0x8'
+      - series: 'apexes_stream_reconnects_total{job="apexes-engine",instance="a",family="spot"}'
+        values: '0 15 _ _ _ _ 90 105 120'
+      - series: 'apexes_stream_reconnects_total{job="apexes-engine",instance="b",family="spot"}'
+        values: '0+0x8'
+      - series: 'apexes_rest_rate_limited_total{job="apexes-engine",instance="a"}'
+        values: '0 15 _ _ _ _ 90 105 120'
+      - series: 'apexes_rest_rate_limited_total{job="apexes-engine",instance="b"}'
+        values: '0+0x8'
+    promql_expr_test:
+      - expr: "(apexes_kill_switch_engaged{job=\"apexes-engine\"}) and (time() - timestamp(apexes_kill_switch_engaged{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh"
+        eval_time: 45s
+        exp_samples:
+          - labels: 'apexes_kill_switch_engaged{job="apexes-engine",instance="a"}'
+            value: 1
+          - labels: 'apexes_kill_switch_engaged{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: "(apexes_kill_switch_engaged{job=\"apexes-engine\"}) and (time() - timestamp(apexes_kill_switch_engaged{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh"
+        eval_time: 1m
+        exp_samples:
+          - labels: 'apexes_kill_switch_engaged{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: "(apexes_kill_switch_engaged{job=\"apexes-engine\"}) and (time() - timestamp(apexes_kill_switch_engaged{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh"
+        eval_time: 1m15s
+        exp_samples:
+          - labels: 'apexes_kill_switch_engaged{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: "(apexes_kill_switch_engaged{job=\"apexes-engine\"}) and (time() - timestamp(apexes_kill_switch_engaged{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh"
+        eval_time: 1m30s
+        exp_samples:
+          - labels: 'apexes_kill_switch_engaged{job="apexes-engine",instance="a"}'
+            value: 1
+          - labels: 'apexes_kill_switch_engaged{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: "(apexes_stream_connected{job=\"apexes-engine\"}) and (time() - timestamp(apexes_stream_connected{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh"
+        eval_time: 45s
+        exp_samples:
+          - labels: 'apexes_stream_connected{job="apexes-engine",instance="a",family="spot"}'
+            value: 0
+          - labels: 'apexes_stream_connected{job="apexes-engine",instance="b",family="spot"}'
+            value: 1
+      - expr: "(apexes_stream_connected{job=\"apexes-engine\"}) and (time() - timestamp(apexes_stream_connected{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh"
+        eval_time: 1m
+        exp_samples:
+          - labels: 'apexes_stream_connected{job="apexes-engine",instance="b",family="spot"}'
+            value: 1
+      - expr: "(apexes_stream_connected{job=\"apexes-engine\"}) and (time() - timestamp(apexes_stream_connected{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh"
+        eval_time: 1m15s
+        exp_samples:
+          - labels: 'apexes_stream_connected{job="apexes-engine",instance="b",family="spot"}'
+            value: 1
+      - expr: "(apexes_stream_connected{job=\"apexes-engine\"}) and (time() - timestamp(apexes_stream_connected{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh"
+        eval_time: 1m30s
+        exp_samples:
+          - labels: 'apexes_stream_connected{job="apexes-engine",instance="a",family="spot"}'
+            value: 1
+          - labels: 'apexes_stream_connected{job="apexes-engine",instance="b",family="spot"}'
+            value: 1
+      - expr: "(apexes_unflattened_positions{job=\"apexes-engine\"}) and (time() - timestamp(apexes_unflattened_positions{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh"
+        eval_time: 45s
+        exp_samples:
+          - labels: 'apexes_unflattened_positions{job="apexes-engine",instance="a"}'
+            value: 2
+          - labels: 'apexes_unflattened_positions{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: "(apexes_unflattened_positions{job=\"apexes-engine\"}) and (time() - timestamp(apexes_unflattened_positions{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh"
+        eval_time: 1m
+        exp_samples:
+          - labels: 'apexes_unflattened_positions{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: "(apexes_unflattened_positions{job=\"apexes-engine\"}) and (time() - timestamp(apexes_unflattened_positions{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh"
+        eval_time: 1m15s
+        exp_samples:
+          - labels: 'apexes_unflattened_positions{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: "(apexes_unflattened_positions{job=\"apexes-engine\"}) and (time() - timestamp(apexes_unflattened_positions{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh"
+        eval_time: 1m30s
+        exp_samples:
+          - labels: 'apexes_unflattened_positions{job="apexes-engine",instance="a"}'
+            value: 1
+          - labels: 'apexes_unflattened_positions{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: "(rate(apexes_reconcile_runs_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_reconcile_runs_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 45s
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="a",result="error"}'
+            value: 1
+          - labels: '{job="apexes-engine",instance="b",result="error"}'
+            value: 0
+      - expr: "(rate(apexes_reconcile_runs_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_reconcile_runs_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 1m
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="b",result="error"}'
+            value: 0
+      - expr: "(rate(apexes_reconcile_runs_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_reconcile_runs_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 1m15s
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="b",result="error"}'
+            value: 0
+      - expr: "(rate(apexes_reconcile_runs_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_reconcile_runs_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 1m30s
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="a",result="error"}'
+            value: 1
+          - labels: '{job="apexes-engine",instance="b",result="error"}'
+            value: 0
+      - expr: "(rate(apexes_reconcile_changes_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_reconcile_changes_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 45s
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="a"}'
+            value: 1
+          - labels: '{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: "(rate(apexes_reconcile_changes_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_reconcile_changes_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 1m
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: "(rate(apexes_reconcile_changes_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_reconcile_changes_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 1m15s
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: "(rate(apexes_reconcile_changes_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_reconcile_changes_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 1m30s
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="a"}'
+            value: 1
+          - labels: '{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: "(rate(apexes_stream_reconnects_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_stream_reconnects_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 45s
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="a",family="spot"}'
+            value: 1
+          - labels: '{job="apexes-engine",instance="b",family="spot"}'
+            value: 0
+      - expr: "(rate(apexes_stream_reconnects_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_stream_reconnects_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 1m
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="b",family="spot"}'
+            value: 0
+      - expr: "(rate(apexes_stream_reconnects_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_stream_reconnects_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 1m15s
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="b",family="spot"}'
+            value: 0
+      - expr: "(rate(apexes_stream_reconnects_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_stream_reconnects_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 1m30s
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="a",family="spot"}'
+            value: 1
+          - labels: '{job="apexes-engine",instance="b",family="spot"}'
+            value: 0
+      - expr: "(rate(apexes_rest_rate_limited_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_rest_rate_limited_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 45s
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="a"}'
+            value: 1
+          - labels: '{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: "(rate(apexes_rest_rate_limited_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_rest_rate_limited_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 1m
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: "(rate(apexes_rest_rate_limited_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_rest_rate_limited_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 1m15s
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="b"}'
+            value: 0
+      - expr: "(rate(apexes_rest_rate_limited_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_rest_rate_limited_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh) > bool 0"
+        eval_time: 1m30s
+        exp_samples:
+          - labels: '{job="apexes-engine",instance="a"}'
+            value: 1
+          - labels: '{job="apexes-engine",instance="b"}'
+            value: 0

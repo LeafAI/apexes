@@ -108,3 +108,12 @@ command or automatic incident response is introduced.
 Container-backed Prometheus/Compose qualification remains required; the local
 Docker daemon was unavailable. Physical display and live telemetry review
 remain outstanding.
+
+The risk-screen qualification now includes 28 synthetic PromQL assertions
+covering all seven exact dashboard expressions (counter rates checked for
+positive versus observed zero), two independent engine instances, a missing
+metric instance, failed scrape, stale metrics after scrape recovery, and
+fresh metric recovery. The structural test binds these expressions to the
+fixture so dashboard query changes cannot silently bypass coverage. The
+PromQL assertions are prepared for the pinned Prometheus CI runner; local
+execution remains blocked by the unavailable Docker daemon.

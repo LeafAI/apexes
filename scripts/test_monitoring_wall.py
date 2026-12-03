@@ -79,10 +79,13 @@ class MonitoringWallTests(unittest.TestCase):
                     "apexes_rest_rate_limited_total"]
         self.assertEqual(len(model["panels"]), len(expected))
         cells = set()
+        rule_tests = (WALL / "rules.test.yml").read_text()
         for i, (panel, metric) in enumerate(zip(model["panels"], expected)):
             self.assertEqual(panel["id"], i + 1)
             target = panel["targets"][0]
             self.assertIn(metric + '{job="apexes-engine"}', target["expr"])
+            checked_expr = target["expr"] if i < 3 else f'({target["expr"]}) > bool 0'
+            self.assertEqual(rule_tests.count("expr: " + json.dumps(checked_expr) + "\n"), 4)
             self.assertIn("timestamp(" + metric, target["expr"])
             self.assertIn("<= 45", target["expr"])
             self.assertIn("and on(job,instance) apexes_wall:scrape_fresh", target["expr"])
