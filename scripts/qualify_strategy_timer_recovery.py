@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the real timer recovery integration tests on disposable PostgreSQL.
+"""Run strategy and lifecycle recovery integration tests on disposable PostgreSQL.
 
 The exchange and market-data interfaces are mocks; this is not live
 exchange evidence. No existing database listener is used.
@@ -53,6 +53,10 @@ LIFECYCLE_TESTS = (
     "lifecycle_recovery::restarted_live_loop_seeds_owned_inventory_without_replaying_old_callbacks",
     "strategy_recovery::coherent::incomplete_fill_and_terminal_callback_prefixes_never_publish",
     "strategy_recovery::coherent::zero_fill_terminal_callback_is_included_in_the_coherent_boundary",
+    "lifecycle_recovery::ems_dispatch::repaired_ems_child_delivers_ordered_callbacks_after_live_runner_restart",
+    "lifecycle_recovery::ems_dispatch::missing_ems_child_is_recreated_once_before_live_callbacks",
+    "lifecycle_recovery::ems_dispatch::restarted_ems_child_missing_at_exchange_remains_open_without_callbacks",
+    "lifecycle_recovery::ems_dispatch::committed_ems_child_fill_and_terminal_are_not_replayed_as_callback_receipts",
 )
 DISPATCH_TESTS = (
     "unresolved_child_marker_refuses_restart_without_submitting_replacement",
