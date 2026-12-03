@@ -18,6 +18,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler
 
+from production_release_gate import unique_pairs
+
 RULES = Path(__file__).resolve().parents[1] / 'deploy/prometheus/alerts.yml'
 VERSION = '3.16.0'
 TOKEN = 'synthetic-qualification-viewer-only'
@@ -116,7 +118,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != '/metrics':
             self.respond(404)
             return
-        body = self.server.fixture.scrape(self.headers.get('Authorization'))
+        auth = self.headers.get_all('Authorization', [])
+        body = self.server.fixture.scrape(auth[0] if len(auth) == 1 else None)
         self.respond(401 if body is None else 200, body or b'')
 
     def do_POST(self):
@@ -124,12 +127,15 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(404)
             return
         try:
-            length = int(self.headers.get('Content-Length', '0'))
+            lengths = self.headers.get_all('Content-Length', [])
+            require(len(lengths) == 1 and lengths[0].isascii() and lengths[0].isdigit(),
+                    'ambiguous notification length')
+            length = int(lengths[0])
             require(0 < length <= MAX_BODY and not self.headers.get('Transfer-Encoding'), 'invalid notification size')
             require(self.headers.get_content_type() == 'application/json', 'invalid notification media type')
             raw = self.rfile.read(length)
             require(len(raw) == length, 'incomplete notification')
-            self.server.fixture.observe(json.loads(raw.decode('utf-8')))
+            self.server.fixture.observe(json.loads(raw.decode('utf-8'), object_pairs_hook=unique_pairs))
         except (ValueError, TypeError, OSError, RecursionError, OverflowError):
             self.server.fixture.failure()
             self.respond(400)
@@ -173,12 +179,12 @@ def request_json(address, path):
     with opener.open('http://' + address + path, timeout=2) as response:
         data = response.read(MAX_BODY + 1)
         require(len(data) <= MAX_BODY, 'Prometheus response exceeds capacity')
-        return json.loads(data.decode('utf-8'))
+        return json.loads(data.decode('utf-8'), object_pairs_hook=unique_pairs)
 
 
 def query(address, expression, instance, metric):
     result = request_json(address, '/api/v1/query?' + urlencode({'query': expression}))
-    require(result.get('status') == 'success', 'Prometheus query failed')
+    require(type(result) is dict and result.get('status') == 'success', 'Prometheus query failed')
     data = result['data']
     require(data['resultType'] == 'vector', 'unexpected query result type')
     values = data['result']
@@ -201,7 +207,10 @@ def wait_for(process, deadline, description, predicate):
             result = predicate()
             if result:
                 return result
-        except (HTTPError, URLError, TimeoutError, ConnectionError):
+        except HTTPError as error:
+            if error.code not in (503, 502):
+                raise
+        except (URLError, TimeoutError, ConnectionError):
             pass
         time.sleep(0.1)
     raise RuntimeError('qualification deadline: ' + description)
