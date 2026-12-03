@@ -16,6 +16,7 @@ pub mod operator_view;
 pub mod orders_view;
 pub mod preferences;
 pub mod server;
+pub mod session_overview;
 pub mod shell;
 pub mod shell_app;
 pub mod tabs;

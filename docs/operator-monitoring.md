@@ -88,3 +88,24 @@ threshold boundaries, reconnect reset, future timestamps, conflicting duplicate
 samples and existing headless alert rendering. Strict Clippy for the operator
 binary and integration target passed. External alert delivery, durable settings
 and acknowledgement, and multi-host operational qualification remain open.
+
+## Multi-session monitoring overview (9.3)
+
+The launcher includes a collapsible read-only table of already open console
+sessions. Every row is projected from that console's independently pumped
+state at the same local observation time. It displays the console identifier,
+reported engine identity, mode/network, strategy, independent heartbeat and
+snapshot freshness, reported halt/health/resume-blocked state, priced equity,
+account and strategy P&L, and recent rejection count. Missing or stale status
+is not interpreted as an unhalted engine; stale snapshots, missing identities
+and unpriced valuation do not produce financial values. No cross-session
+financial totals or currency conversions are computed. Inspect only focuses
+an existing console; no new connection, supervision action, or trading command
+is generated. Closed/unopened sessions are not monitored by this view.
+
+2026-12-03: 176 UI unit tests, 36 operator console tests and 11 shell
+integration tests passed (one existing shell test ignored). Headless overview
+rendering and independent session state/valuation checks passed; strict
+Clippy for the UI library, operator binary and integration targets passed.
+Live SetParam behavior, managed supervision and real multi-engine deployment
+qualification remain outstanding.

@@ -1020,3 +1020,66 @@ fn conflicting_duplicate_snapshot_invalidates_pnl_interval() {
             .is_none()
     );
 }
+
+#[test]
+fn multi_session_overview_keeps_freshness_identity_and_valuation_separate() {
+    use apexes_ui::operator_monitoring::{Heartbeat, SnapshotFreshness};
+    use apexes_ui::session_overview::SessionOverview;
+    use std::time::{Duration, Instant};
+    let wall = Utc::now();
+    let mut alpha = screenshot_snapshot();
+    alpha.timestamp = wall;
+    alpha.identity.as_mut().unwrap().session_id = "engine-alpha".into();
+    alpha.equity = dec!(123);
+    let a = state_with(alpha);
+    let mut beta = screenshot_snapshot();
+    beta.timestamp = wall;
+    beta.identity.as_mut().unwrap().session_id = "engine-beta".into();
+    beta.equity_priced = false;
+    let mut b = state_with(beta);
+    let mut halted = status("viewer", true);
+    halted.resume_blocked = true;
+    b.apply(SessionMessage::Status(halted));
+    let now = Instant::now();
+    let ra = SessionOverview::from_state("alpha", &a, now, wall);
+    let rb = SessionOverview::from_state("beta", &b, now, wall);
+    assert_eq!(ra.engine_identity.as_deref(), Some("engine-alpha"));
+    assert_eq!(ra.equity, Some(dec!(123)));
+    assert!(ra.account_pnl.is_some());
+    assert_eq!(rb.engine_identity.as_deref(), Some("engine-beta"));
+    assert_eq!(rb.halted, Some(true));
+    assert_eq!(rb.resume_blocked, Some(true));
+    assert!(rb.equity.is_none() && rb.strategy_pnl.is_none());
+    let stale = SessionOverview::from_state("alpha", &a, now + Duration::from_secs(6), wall);
+    assert_eq!(stale.heartbeat, Heartbeat::Stale);
+    assert!(stale.equity.is_none() && stale.halted.is_none());
+    b.set_connection(ConnectionStatus::Reconnecting);
+    let offline = SessionOverview::from_state("beta", &b, now, wall);
+    assert_eq!(offline.freshness, SnapshotFreshness::Offline);
+    assert!(offline.engine_identity.is_none() && offline.recent_rejections.is_none());
+    let rows = [ra, rb, offline];
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1400.0, 500.0))
+        .build_ui(|ui| {
+            apexes_ui::session_overview::show(ui, &rows);
+        });
+    harness.run();
+    assert!(
+        harness
+            .query_all_by_label_contains("HALTED (reported)")
+            .next()
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("Halt state unknown")
+            .next()
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("engine-alpha")
+            .next()
+            .is_some()
+    );
+}
