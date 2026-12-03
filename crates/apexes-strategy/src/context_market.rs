@@ -111,11 +111,19 @@ impl<'a> InstrumentContext<'a> {
         evidence: &'a HistoricalRuleContext,
         now: DateTime<Utc>,
     ) -> Self {
-        if self.rules_source == Some(RuleContextSource::SimulatedBoundedSpotIoc)
-            && evidence.covers(now)
-        {
-            self.rules_source = Some(RuleContextSource::SelectedHistoricalSimulatedIoc);
-            self.historical_rules = Some(evidence);
+        if matches!(
+            self.rules_source,
+            Some(
+                RuleContextSource::SimulatedBoundedSpotIoc
+                    | RuleContextSource::SelectedHistoricalSimulatedIoc
+            )
+        ) {
+            self.historical_rules = evidence.covers(now).then_some(evidence);
+            self.rules_source = Some(if self.historical_rules.is_some() {
+                RuleContextSource::SelectedHistoricalSimulatedIoc
+            } else {
+                RuleContextSource::SimulatedBoundedSpotIoc
+            });
         }
         self
     }
