@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import canary_artifacts as gate
-from canary_release import Journal, identity
+from canary_release import Journal, canonical, identity
 
 
 class ArtifactTests(unittest.TestCase):
@@ -36,8 +36,11 @@ class ArtifactTests(unittest.TestCase):
         (directory / 'config').write_bytes(config)
         return value
 
+    def state_digest(self):
+        return hashlib.sha256(canonical(self.journal.read()).encode()).hexdigest()
+
     def verify(self):
-        return gate.verify_snapshot(self.database, self.a, self.store)
+        return gate.verify_snapshot(self.database, self.a, self.store, self.state_digest())
 
     def stage(self):
         self.journal.apply('stage', dict(kind='stage', generation=0, actor='operator',
@@ -119,7 +122,8 @@ class ArtifactTests(unittest.TestCase):
         genesis = self.root / 'genesis.json'
         genesis.write_text(json.dumps(self.a))
         cli = [sys.executable, str(Path(gate.__file__)), '--database', str(self.database),
-               '--genesis-release', str(genesis), '--artifact-root', str(self.store)]
+               '--genesis-release', str(genesis), '--artifact-root', str(self.store),
+               '--policy-state-sha256', self.state_digest()]
         result = subprocess.run(cli, capture_output=True, text=True, check=True)
         self.assertFalse(json.loads(result.stdout)['deployment_authorized'])
         genesis.write_text('{"commit":"a","commit":"b"}')

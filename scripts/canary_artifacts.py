@@ -55,8 +55,12 @@ def verify_release(root_fd, value):
     return {'release_id': key, 'artifact': binary, 'config': config}
 
 
-def verify_snapshot(database, genesis, root):
+def verify_snapshot(database, genesis, root, expected_state_sha256):
+    require(isinstance(expected_state_sha256, str) and HEX.fullmatch(expected_state_sha256),
+            "invalid expected policy digest")
     state = Journal.inspect_existing(database, genesis)
+    state_digest = hashlib.sha256(canonical(state).encode()).hexdigest()
+    require(state_digest == expected_state_sha256, "policy selection mismatch")
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         before = file_identity(os.fstat(fd))
@@ -81,7 +85,7 @@ def verify_snapshot(database, genesis, root):
         'schema_version': 1,
         'kind': 'shadow_release_artifact_verification',
         'generation': state['generation'],
-        'policy_state_sha256': hashlib.sha256(canonical(state).encode()).hexdigest(),
+        'policy_state_sha256': state_digest,
         'selections': selections,
         'artifact_bytes_verified': True,
         'deployment_authorized': False,
@@ -94,10 +98,11 @@ def main():
     parser.add_argument('--database', type=Path, required=True)
     parser.add_argument('--genesis-release', type=Path, required=True)
     parser.add_argument('--artifact-root', type=Path, required=True)
+    parser.add_argument('--policy-state-sha256', required=True)
     args = parser.parse_args()
     try:
         result = verify_snapshot(args.database, read_document(args.genesis_release),
-                                 args.artifact_root)
+                                 args.artifact_root, args.policy_state_sha256)
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, RecursionError):
         print('Shadow release artifact verification refused', file=sys.stderr)
         return 1
