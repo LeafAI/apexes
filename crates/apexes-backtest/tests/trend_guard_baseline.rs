@@ -883,3 +883,126 @@ fn alternative_relative_strength_requires_causal_aligned_benchmark() {
     let late = reference_replay(name, late, dec!(10), true, dec!(1));
     assert!(late.trades.is_empty());
 }
+
+#[test]
+fn selected_trend_guard_comparison_runs_both_strategies_with_identical_assumptions() {
+    use apexes_backtest::{
+        DepthSequence, EventLatencyPolicy, SimulatedDepthPolicy, SimulatedExecution,
+        historical_dataset::{
+            DatasetDefinition, DatasetStream, StreamKind, seal_observation_dataset,
+        },
+        trend_guard_comparison::{TrendGuardComparisonPlan, compiled_sources},
+    };
+    let mut events = v2_comparison_fixture();
+    events.sort_by_key(|event| match event {
+        MarketEvent::Trade(t) => t.timestamp,
+        MarketEvent::Depth(d) => d.timestamp,
+        MarketEvent::Bar(b) => b.close_time,
+        MarketEvent::Tick(t) => t.timestamp,
+        MarketEvent::MarkPrice(m) => m.timestamp,
+    });
+    let day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let manifest = seal_observation_dataset(
+        DatasetDefinition {
+            dataset_id: "trend-guard-comparison".into(),
+            version: "v1".into(),
+            source_id: "synthetic".into(),
+            start_day: day,
+            end_day_exclusive: day.succ_opt().unwrap(),
+            streams: [StreamKind::Trade, StreamKind::Depth, StreamKind::Bar]
+                .into_iter()
+                .map(|kind| DatasetStream {
+                    symbol: SYMBOL.into(),
+                    venue: Venue::Binance,
+                    kind,
+                })
+                .collect(),
+        },
+        &events,
+    )
+    .unwrap();
+    let plan = TrendGuardComparisonPlan {
+        schema_version: 1,
+        sources: compiled_sources(),
+        manifest,
+        coverage: None,
+        instrument: comparison_instrument(SYMBOL, "ETH"),
+        initial_quote: dec!(1000),
+        maker_bps: dec!(0),
+        taker_bps: dec!(10),
+        latency: EventLatencyPolicy { delay_ms: 500 },
+        depth: SimulatedDepthPolicy {
+            sequence: DepthSequence::SnapshotOnly,
+            max_age_ms: 30000,
+        },
+        execution: SimulatedExecution::UnrestrictedMarket,
+        risk_limits: apexes_risk::RiskLimits {
+            max_order_quantity: Some(dec!(10)),
+            max_order_notional: Some(dec!(1000)),
+            max_position_per_symbol: Some(dec!(10)),
+            ..Default::default()
+        },
+        namespace: uuid::Uuid::from_u128(42),
+    };
+    let first = plan.compare(&events).unwrap();
+    let second = plan.compare(&events).unwrap();
+    assert_eq!(first.plan_sha256, second.plan_sha256);
+    assert_eq!(
+        first.v1.canonical_report_sha256,
+        second.v1.canonical_report_sha256
+    );
+    assert_eq!(
+        first.v2.canonical_report_sha256,
+        second.v2.canonical_report_sha256
+    );
+    assert_eq!(
+        first.v1.report.historical_dataset,
+        first.v2.report.historical_dataset
+    );
+    assert!(!first.v1.report.trades.is_empty());
+    assert!(!first.v2.report.trades.is_empty());
+    let mut changed = plan.clone();
+    changed.sources.v2_sha256 = "0".repeat(64);
+    assert!(
+        changed
+            .compare(&events)
+            .unwrap_err()
+            .contains("source mismatch")
+    );
+    changed = plan.clone();
+    changed.risk_limits.max_order_quantity = None;
+    assert!(changed.compare(&events).unwrap_err().contains("limits"));
+    let mut swapped = events.clone();
+    swapped.swap(0, 1);
+    assert!(plan.compare(&swapped).is_err());
+    let root = std::env::temp_dir().join(format!("apexes-trend-compare-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let pp = root.join("plan.json");
+    let ep = root.join("events.json");
+    std::fs::write(&pp, serde_json::to_vec(&plan).unwrap()).unwrap();
+    std::fs::write(&ep, serde_json::to_vec(&events).unwrap()).unwrap();
+    let cli = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_trend-guard-compare"))
+            .arg("compare")
+            .arg(&pp)
+            .arg(&ep)
+            .output()
+            .unwrap()
+    };
+    let output = cli();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value["v2"]["canonical_report_sha256"],
+        first.v2.canonical_report_sha256
+    );
+    std::fs::write(&ep, serde_json::to_vec(&swapped).unwrap()).unwrap();
+    let refused = cli();
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}

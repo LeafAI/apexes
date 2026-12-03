@@ -47,3 +47,35 @@ reporting net P&L, drawdown, turnover, fill count and fees. Tune only on the
 training partition; reserve untouched walk-forward and sensitivity evidence.
 The synthetic fixture is not historical source coverage, realistic spread
 modeling, statistical validation, or proof of profitability. Those remain open.
+
+## Pinned offline comparison command
+
+`trend-guard-compare sources` prints the exact compiled V1/V2 source hashes.
+Retain a version-1 `TrendGuardComparisonPlan` independently of the observations:
+compiled source identities, observation-schema dataset manifest, optional source
+coverage receipts, full Binance unit-multiplier USDT Spot instrument, starting
+quote cash, maker/taker fees, causal latency, depth policy, execution policy,
+explicit positive order quantity/notional/position limits and non-nil replay
+namespace. Remaining engine settings are fixed by the version-1 implementation.
+
+```sh
+cargo run --locked -p apexes-backtest --bin trend-guard-compare -- sources
+cargo run --locked -p apexes-backtest --bin trend-guard-compare -- \
+  compare selected-plan.json ordered-events.json > comparison.json
+```
+
+The CLI bounds plan and event files to 4 MiB and 128 MiB. It checks the selected
+source identities, sealed observation order, instrument scope and assumptions
+before either strategy runs. Both unchanged compiled scripts run with fresh
+interpreter, risk registry and engine state using identical data and policies.
+The output retains the full plan, canonical plan hash, both full economic
+reports and their canonical fingerprints; any validation or execution failure
+returns no success report. This is an offline synchronous API. No live promotion,
+configuration changes, strategy optimization or new execution authority occurs.
+
+2026-12-03: 119 strategy unit, 361 backtest unit and 16 Trend Guard integration
+tests passed. The comparison regression verifies repeated fingerprints, both
+nonempty execution reports, CLI round trip and refusal of reordered observations,
+wrong source hash and missing required limits. Strict Clippy passed for all
+strategy and backtest targets. Synthetic inputs do not qualify authentic source
+coverage, actual exchange fill quality or strategy performance on unseen data.
