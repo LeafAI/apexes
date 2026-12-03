@@ -1,10 +1,11 @@
 //! Single-slot Unix-local durable producer outbox. No automatic retry.
 use crate::durable::{DurablePublisher, DurableScope, PreparedEvent, PublishReceipt};
+use crate::journal_files::{self, JournalLock};
 use apexes_core::MarketEvent;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -82,21 +83,11 @@ fn persist(path: &Path, snapshot: &Snapshot) -> Result<(), String> {
     sync_directory(path)
 }
 
-fn lock(path: &Path, create: bool) -> Result<File, String> {
+fn lock(path: &Path, create: bool) -> Result<JournalLock, String> {
     if !path.is_absolute() || !path.is_dir() {
         return Err("outbox requires an existing absolute private directory".into());
     }
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).mode(0o600);
-    if create {
-        options.create_new(true);
-    }
-    let file = options
-        .open(path.join(LOCK))
-        .map_err(|e| format!("open outbox lock: {e}"))?;
-    file.try_lock()
-        .map_err(|e| format!("exclusive outbox lock: {e}"))?;
-    Ok(file)
+    journal_files::lock(&path.join(LOCK), create)
 }
 
 /// Exclusive local producer state. The directory must be private, on a
@@ -106,7 +97,7 @@ fn lock(path: &Path, create: bool) -> Result<File, String> {
 /// File operations are synchronous; no network retry or background task.
 pub struct ProducerOutbox {
     directory: PathBuf,
-    _lock: File,
+    _lock: JournalLock,
     scope: DurableScope,
     state: Snapshot,
     poisoned: bool,
@@ -147,13 +138,7 @@ impl ProducerOutbox {
     /// committed snapshot is validated and the directory synced.
     pub fn open(directory: &Path, scope: DurableScope) -> Result<Self, String> {
         let file = lock(directory, false)?;
-        let mut bytes = Vec::new();
-        File::open(directory.join(STATE))
-            .and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes))
-            .map_err(|e| format!("read outbox state: {e}"))?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err("outbox state exceeds byte limit".into());
-        }
+        let bytes = journal_files::read_snapshot(&directory.join(STATE), MAX_BYTES)?;
         let state: Snapshot = serde_json::from_slice(&bytes).map_err(|_| "invalid outbox state")?;
         if serde_json::to_vec(&state).map_err(|_| "encode outbox state")? != bytes {
             return Err("noncanonical outbox state".into());
@@ -386,6 +371,24 @@ mod tests {
         assert_eq!(outbox.high_water().unwrap(), 1);
         assert!(outbox.pending().unwrap().is_none());
         assert_eq!(outbox.stage(event()).unwrap(), 2);
+    }
+
+    #[test]
+    fn unsafe_committed_snapshot_preserves_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        drop(ProducerOutbox::create(path, scope()).unwrap());
+        let state = path.join(STATE);
+        let original = path.join("original");
+        fs::rename(&state, &original).unwrap();
+        std::os::unix::fs::symlink(&original, &state).unwrap();
+        fs::write(path.join(STAGING), b"uncommitted").unwrap();
+        assert!(ProducerOutbox::open(path, scope()).is_err());
+        assert!(path.join(STAGING).exists());
+        fs::remove_file(&state).unwrap();
+        fs::rename(&original, &state).unwrap();
+        assert!(ProducerOutbox::open(path, scope()).is_ok());
+        assert!(!path.join(STAGING).exists());
     }
 
     #[test]

@@ -7,3 +7,17 @@
 ## Verification
 
 Unit tests cover exact replay after reopen, conflicting payload, missing sequence, wrong consumer, exclusive ownership, corrupted/missing state, staging failure recovery and full-prefix refusal. The existing real-server Rust test commits the first delivery, drops the inbox and consumer without acknowledging, reopens both, verifies exact redelivery without another append, and obtains confirmed ack; subsequent rebind sees no delivery. Local formatting, locked metadata and diff checks pass. The runner lacks the cc linker, so hosted CI must compile and execute these tests before qualification is claimed.
+
+
+## Private journal leaf qualification (#522)
+
+The lock and committed snapshot must be regular, singly linked files owned
+by the effective user with mode 0600. Open descriptors without following
+symlinks or blocking on FIFOs; verify the named lock inode and reject
+observed snapshot size, timestamp or identity changes during bounded reads.
+Normal owner drop explicitly unlocks even if a concurrent fork briefly
+retains a duplicate description. Unsafe snapshots do not authorize staging
+cleanup. Existing files with broader permissions are refused; inspect and
+reconcile them offline before any repair. The local parent directory and
+ancestors must remain trusted and immutable to other writers. This is not
+adversarial directory fencing, crash-proof ownership or distributed locking.

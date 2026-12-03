@@ -1,11 +1,12 @@
 //! Bounded Unix-local idempotent receipt journal. The durable application
 //! effect provided here is the retained event itself, not arbitrary effects.
+use crate::journal_files::{self, JournalLock};
 use crate::{durable::DurableScope, jetstream_consumer::Delivery};
 use apexes_core::MarketEvent;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -56,7 +57,7 @@ fn sync_directory(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("sync inbox directory: {e}"))
 }
 
-fn lock(path: &Path, durable: &str, create: bool) -> Result<File, String> {
+fn lock(path: &Path, durable: &str, create: bool) -> Result<JournalLock, String> {
     if !path.is_absolute()
         || !path.is_dir()
         || durable.is_empty()
@@ -69,17 +70,7 @@ fn lock(path: &Path, durable: &str, create: bool) -> Result<File, String> {
             "inbox requires an existing absolute private directory and valid durable name".into(),
         );
     }
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).mode(0o600);
-    if create {
-        options.create_new(true);
-    }
-    let file = options
-        .open(path.join(LOCK))
-        .map_err(|e| format!("open inbox lock: {e}"))?;
-    file.try_lock()
-        .map_err(|e| format!("exclusive inbox lock: {e}"))?;
-    Ok(file)
+    journal_files::lock(&path.join(LOCK), create)
 }
 
 fn persist(path: &Path, state: &Snapshot) -> Result<(), String> {
@@ -115,7 +106,7 @@ pub enum CommitOutcome {
 /// No pruning, automatic retry, distributed ownership or external effects.
 pub struct ConsumerInbox {
     directory: PathBuf,
-    _lock: File,
+    _lock: JournalLock,
     scope: DurableScope,
     state: Snapshot,
     poisoned: bool,
@@ -154,13 +145,7 @@ impl ConsumerInbox {
     /// Load and validate the full committed prefix before removing staging.
     pub fn open(directory: &Path, scope: DurableScope, durable: String) -> Result<Self, String> {
         let file = lock(directory, &durable, false)?;
-        let mut bytes = Vec::new();
-        File::open(directory.join(STATE))
-            .and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes))
-            .map_err(|e| format!("read inbox state: {e}"))?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err("inbox byte capacity exceeded".into());
-        }
+        let bytes = journal_files::read_snapshot(&directory.join(STATE), MAX_BYTES)?;
         let state: Snapshot = serde_json::from_slice(&bytes).map_err(|_| "invalid inbox state")?;
         if serde_json::to_vec(&state).map_err(|_| "encode inbox state")? != bytes {
             return Err("noncanonical inbox state".into());
@@ -401,6 +386,24 @@ mod tests {
             trade_id: Some("trade-1".into()),
             timestamp: chrono::DateTime::from_timestamp(1700000000, 0).unwrap(),
         })
+    }
+
+    #[test]
+    fn unsafe_committed_snapshot_preserves_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        drop(ConsumerInbox::create(path, scope(), "worker".into()).unwrap());
+        let state = path.join(STATE);
+        let original = path.join("original");
+        fs::rename(&state, &original).unwrap();
+        std::os::unix::fs::symlink(&original, &state).unwrap();
+        fs::write(path.join(STAGING), b"uncommitted").unwrap();
+        assert!(ConsumerInbox::open(path, scope(), "worker".into()).is_err());
+        assert!(path.join(STAGING).exists());
+        fs::remove_file(&state).unwrap();
+        fs::rename(&original, &state).unwrap();
+        assert!(ConsumerInbox::open(path, scope(), "worker".into()).is_ok());
+        assert!(!path.join(STAGING).exists());
     }
 
     #[test]
