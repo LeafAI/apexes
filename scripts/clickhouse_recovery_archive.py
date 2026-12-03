@@ -32,6 +32,8 @@ class Archive:
 
     def read(self, consume, limit=MAX_ARCHIVE):
         self.check()
+        require(stat.S_ISREG(self.before[2]) and self.before[3] == 1
+                and 0 < self.before[4] <= limit, "invalid archive file identity or size")
         os.lseek(self.fd, 0, os.SEEK_SET)
         read_regular(self.fd, limit, consume)
         self.check()
