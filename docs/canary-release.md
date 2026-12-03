@@ -166,3 +166,17 @@ execution, deployment fencing and live rollback remain unqualified.
 ```sh
 python3 -m unittest discover -s scripts -p test_canary_routing.py -v
 ```
+
+## Bounded journal schema verification (#547)
+
+All journal reads and mutations verify the exact original two-table schema
+and unique-operation autoindex, with no additional schema objects. Extra
+indexes, views, triggers and tables are refused; this is intentionally a
+narrow schema contract, not an arbitrary SQLite migration tool. Initialization
+creates the schema only in an empty database. Existing journals must already
+contain the exact independently selected canonical genesis. SQLite value/row
+length is limited to 64 KiB (Python 3.11+), individual command and retained
+state fields to 8192 UTF-8 bytes, and replay to 10,000 transitions. Duplicate
+command keys and nontext fields are refused. Existing journal handles do not
+recreate missing files. Keep the database and directory trusted: these checks
+are not SQLite sandboxing, authenticity, or bounded disk I/O guarantees.
