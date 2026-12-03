@@ -447,6 +447,30 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/binance-funding-2026-12-01/mark-price-1600.json"
         ));
+        assert_eq!(selection["schema_version"], 1);
+        assert_eq!(
+            selection["source"],
+            "Binance USDⓈ-M Futures public REST API"
+        );
+        assert_eq!(selection["symbol"], "BTCUSDT");
+        assert_eq!(selection["settlement_date_utc"], "2026-12-01");
+        let retrieval_windows = selection["retrieval_window_by_file_utc"]
+            .as_object()
+            .expect("per-response retrieval windows");
+        assert_eq!(retrieval_windows.len(), 4);
+        for (name, window) in retrieval_windows {
+            let started = DateTime::parse_from_rfc3339(
+                window["started_at_utc"].as_str().expect("retrieval start"),
+            )
+            .unwrap();
+            let completed = DateTime::parse_from_rfc3339(
+                window["completed_at_utc"]
+                    .as_str()
+                    .expect("retrieval completion"),
+            )
+            .unwrap();
+            assert!(started <= completed, "invalid retrieval window for {name}");
+        }
         for (name, bytes) in [
             ("funding-rate.json", funding_bytes.as_slice()),
             ("mark-price-0000.json", mark_0000_bytes.as_slice()),
