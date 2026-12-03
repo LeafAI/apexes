@@ -4,6 +4,7 @@ import tempfile
 from pathlib import Path
 import io
 import os
+import stat
 import json
 import struct
 import unittest
@@ -162,6 +163,28 @@ class ClockTest(unittest.TestCase):
                 path.write_bytes(raw)
             with patch.object(clock, "read_regular", side_effect=replaced), self.assertRaises(ValueError):
                 clock.read_receipt(path, digest, *scope)
+
+    def test_publication_sync_failure_and_replacement_retain_evidence(self):
+        scope = ("test", "192.0.2.1", "observation")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "clock.json"
+            original = os.fsync
+            def replaced(fd):
+                original(fd)
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raw = path.read_bytes()
+                    path.rename(path.with_name("old.json"))
+                    path.write_bytes(raw)
+            with patch.object(clock.os, "fsync", side_effect=replaced), self.assertRaises(ValueError):
+                clock.retain_receipt(path, self.selected_records(), *scope)
+            self.assertTrue(path.exists())
+            self.assertTrue(path.with_name("old.json").exists())
+            path = Path(directory) / "failure.json"
+            with patch.object(clock.os, "fsync", side_effect=OSError("sync failed")), self.assertRaises(OSError):
+                clock.retain_receipt(path, self.selected_records(), *scope)
+            self.assertTrue(path.exists())
+            with self.assertRaises(FileExistsError):
+                clock.retain_receipt(path, self.selected_records(), *scope)
 
     def test_offline_receipt_cli_never_accesses_network_or_runs_probe(self):
         records = self.selected_records()
