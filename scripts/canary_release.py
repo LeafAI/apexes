@@ -148,7 +148,7 @@ class Journal:
     """
 
     def __init__(self, path, stable):
-        self.path = Path(path)
+        self.path = Path(path).absolute()
         genesis = canonical(initial(stable))
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -163,7 +163,7 @@ class Journal:
     def open_existing(cls, path, stable):
         # Do not let a disappearing journal become a new generation zero.
         instance = cls.__new__(cls)
-        instance.path = Path(path)
+        instance.path = Path(path).absolute()
         instance.expected_genesis = canonical(initial(stable))
         return instance
 
@@ -193,9 +193,13 @@ class Journal:
         state = json.loads(expected_genesis)
         rows = db.execute("SELECT sequence, operation, command, observed_at, state FROM events ORDER BY sequence LIMIT 10001")
         for index, (seq, op, encoded, at, retained) in enumerate(rows, 1):
-            require(index <= 10000 and seq == index and IDENT.fullmatch(op), "invalid journal sequence")
-            require(len(encoded) <= 8192 and len(retained) <= 8192, "oversized journal row")
-            command = json.loads(encoded)
+            require(index <= 10000 and type(seq) is int and seq == index
+                    and type(op) is str and IDENT.fullmatch(op), "invalid journal sequence")
+            require(type(encoded) is str and type(retained) is str
+                    and len(encoded.encode("utf-8")) <= 8192
+                    and len(retained.encode("utf-8")) <= 8192, "invalid journal row")
+            from production_release_gate import unique_pairs
+            command = json.loads(encoded, object_pairs_hook=unique_pairs)
             require(canonical(command) == encoded, "noncanonical command")
             state = transition(state, command, at)
             require(canonical(state) == retained, "journal replay mismatch")
