@@ -34,24 +34,32 @@ pub struct ContinuedTimerOpening<'a> {
 }
 
 impl ContinuedTimerOpening<'_> {
+    /// Common preflight for runtime and detached execution-free verification.
+    /// Call before reading a candidate capture; this does not authenticate the
+    /// checkpoint or grant recovery authority.
+    pub fn validate(&self) -> Result<(), ApexesError> {
+        self.checkpoint.validate_metadata().map_err(refused)?;
+        self.expected.validate_metadata().map_err(refused)?;
+        self.previous
+            .verify(self.expected, self.scope)
+            .map_err(refused)?;
+        if !self.previous.rows.is_empty() {
+            return Err(refused("execution-bearing opening is unsupported"));
+        }
+        if self.previous.pending.pending.watermark < self.checkpoint.cursor.observed_at {
+            return Err(refused("opening schedule or clock mismatch"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn schedule(
         &self,
         capacity: usize,
         now: DateTime<Utc>,
     ) -> Result<TimerSchedule, ApexesError> {
-        self.previous
-            .verify(self.expected, self.scope)
-            .map_err(refused)?;
+        self.validate()?;
         let state = &self.previous.pending.pending;
-        let last = self
-            .previous
-            .rows
-            .last()
-            .map_or(state.watermark, |r| r.at.max(state.watermark));
-        if state.capacity != capacity
-            || now < last
-            || state.watermark < self.checkpoint.cursor.observed_at
-        {
+        if state.capacity != capacity || now < state.watermark {
             return Err(refused("opening schedule or clock mismatch"));
         }
         TimerSchedule::from_snapshot(state).map_err(refused)
@@ -97,20 +105,16 @@ impl ContinuedTimerCapture {
     /// Verify against independently selected opening evidence, not fields
     /// recovered from the continuation capture itself.
     pub fn verify(&self, opening: &ContinuedTimerOpening<'_>) -> Result<(), ApexesError> {
-        opening
-            .previous
-            .verify(opening.expected, opening.scope)
-            .map_err(refused)?;
+        opening.validate()?;
         self.link
             .verify(opening.previous, &self.timers, opening.scope)
             .map_err(refused)?;
-        if opening.previous.pending.pending.watermark < opening.checkpoint.cursor.observed_at
-            || crate::timer_history::advance_market_cursor(
-                opening.checkpoint.cursor,
-                &self.timers.pending.capture.turns,
-            )
-            .map_err(refused)?
-                != self.closing.cursor
+        if crate::timer_history::advance_market_cursor(
+            opening.checkpoint.cursor,
+            &self.timers.pending.capture.turns,
+        )
+        .map_err(refused)?
+            != self.closing.cursor
         {
             return Err(refused("continuation timer cursor mismatch"));
         }
@@ -134,6 +138,32 @@ impl ContinuedTimerCapture {
             return Err(refused(
                 "continuation checkpoint or execution evidence mismatch",
             ));
+        }
+        // Runtime configuration explicitly excludes registered risk, market
+        // monitors and margin tiers. A self-consistent detached capture
+        // cannot claim a policy which this diagnostic cannot run.
+        if self.market.registered_risk.is_some()
+            || self.market.market_monitor.is_some()
+            || self.market.market_monitor_unqualified
+            || self.market.margin_tiers.is_some()
+            || self.market.margin_monitor_unqualified
+            || self
+                .market
+                .opening_risk
+                .as_ref()
+                .is_some_and(|risk| risk.registered_risk.is_some() || risk.market_monitor.is_some())
+            || self
+                .market
+                .order_acceptances
+                .as_ref()
+                .is_some_and(|rows| !rows.is_empty())
+            || self
+                .market
+                .risk_fill_observations
+                .as_ref()
+                .is_some_and(|rows| !rows.is_empty())
+        {
+            return Err(refused("unsupported diagnostic policy evidence"));
         }
         let scope: HashSet<_> = opening.scope.iter().collect();
         if scope.len() != opening.scope.len()
@@ -255,13 +285,7 @@ pub async fn capture_continued_timer_diagnostic(
     stop_signal: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<ContinuedTimerCapture, ApexesError> {
     validate_continued_timer_config(&config, opening.scope)?;
-    if !opening.previous.rows.is_empty() {
-        return Err(refused("execution-bearing opening is unsupported"));
-    }
-    opening
-        .previous
-        .verify(opening.expected, opening.scope)
-        .map_err(refused)?;
+    opening.validate()?;
     let through = opening.checkpoint.cursor.observed_at;
     // Unlike the normal live subscription, this diagnostic requires the
     // caller to supply an exact continuation stream. Silently filtering
