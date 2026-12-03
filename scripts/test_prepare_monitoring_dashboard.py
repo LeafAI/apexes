@@ -99,6 +99,35 @@ class ProvisionTests(unittest.TestCase):
             dashboard.publish(alias / 'output.json', b'fixture')
         self.assertEqual(list(store.iterdir()), [])
 
+    def test_directory_sync_failure_retains_published_bytes(self):
+        import stat
+        path = self.root / 'output.json'
+        original = os.fsync
+        def failed(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError('directory sync failed')
+            original(fd)
+        with patch.object(dashboard.os, 'fsync', side_effect=failed), self.assertRaises(OSError):
+            dashboard.publish(path, b'fixture')
+        self.assertEqual(path.read_bytes(), b'fixture')
+        self.assertEqual(list(self.root.iterdir()), [path])
+        with self.assertRaises(FileExistsError):
+            dashboard.publish(path, b'replacement')
+
+    def test_output_replacement_during_sync_refused(self):
+        import stat
+        path = self.root / 'output.json'
+        original = os.fsync
+        def replaced(fd):
+            original(fd)
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                path.rename(self.root / 'old')
+                path.write_bytes(b'fixture')
+        with patch.object(dashboard.os, 'fsync', side_effect=replaced), self.assertRaises(ValueError):
+            dashboard.publish(path, b'fixture')
+        self.assertEqual(path.read_bytes(), b'fixture')
+        self.assertEqual((self.root / 'old').read_bytes(), b'fixture')
+
     def test_failed_sync_leaves_no_published_file(self):
         with patch.object(dashboard.os, 'fsync', side_effect=OSError('test failure')):
             with self.assertRaises(OSError):
