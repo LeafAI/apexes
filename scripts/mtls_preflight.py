@@ -80,14 +80,35 @@ def verify_client_trust(root, margin):
                 '-check_ss_sig', '-x509_strict', name)
         constraints = openssl(root, 'x509', '-in', name, '-noout', '-ext', 'basicConstraints')
         require(constraints.decode('ascii').splitlines()[-1].strip() == 'CA:TRUE, pathlen:0')
+        usage = openssl(root, 'x509', '-in', name, '-noout', '-ext', 'keyUsage').decode('ascii').splitlines()
+        require(len(usage) == 2 and usage[0].strip() == 'X509v3 Key Usage: critical'
+                and set(usage[1].strip().split(', ')) == {'Certificate Sign', 'CRL Sign'})
     require(openssl(root, 'x509', '-in', 'server-ca.crt', '-noout', '-pubkey') !=
             openssl(root, 'x509', '-in', 'client-ca.crt', '-noout', '-pubkey'))
+    # Bind the signed CRL to the selected client root's subject, not merely
+    # its signing key. Restrict to OpenSSL's canonical RFC2253 representation.
+    issuer = openssl(root, 'crl', '-in', 'client-ca.crl', '-noout', '-issuer', '-nameopt', 'RFC2253')
+    subject = openssl(root, 'x509', '-in', 'client-ca.crt', '-noout', '-subject', '-nameopt', 'RFC2253')
+    require(issuer.startswith(b'issuer=') and subject.startswith(b'subject=')
+            and issuer[len(b'issuer='):] == subject[len(b'subject='):])
     # OpenSSL crl historically reports verification failure via stderr even
     # with exit zero. Require the explicit success diagnostic as well.
     result = subprocess.run(['openssl', 'crl', '-in', 'client-ca.crl', '-noout', '-verify',
                              '-CAfile', 'client-ca.crt', '-no-CApath', '-no-CAstore'],
                             cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
     require(result.returncode == 0 and result.stderr.strip() == b'verify OK')
+    # This profile only accepts full direct CRLs with a CRL number and
+    # no entry extensions. Refuse delta/partitioned/indirect CRLs rather
+    # than accidentally treating a subset as the whole revocation list.
+    description = openssl(root, 'crl', '-in', 'client-ca.crl', '-noout', '-text').decode('ascii').splitlines()
+    require(sum(line.strip() == 'Version 2 (0x1)' for line in description) == 1)
+    require(sum(line.strip() == 'CRL extensions:' for line in description) == 1)
+    index = next(i for i, line in enumerate(description) if line.strip() == 'CRL extensions:')
+    require(len(description) > index + 3
+            and description[index + 1].strip() == 'X509v3 CRL Number:'
+            and re.fullmatch(r'[0-9]+', description[index + 2].strip()) is not None
+            and description[index + 3].strip() in ('Revoked Certificates:', 'No Revoked Certificates.'))
+    require(not any('extensions:' in line.lower() for line in description[index + 3:]))
     dates = openssl(root, 'crl', '-in', 'client-ca.crl', '-noout', '-lastupdate', '-nextupdate',
                     '-dateopt', 'iso_8601').decode('ascii').splitlines()
     require(len(dates) == 2 and dates[0].startswith('lastUpdate=') and dates[1].startswith('nextUpdate='))

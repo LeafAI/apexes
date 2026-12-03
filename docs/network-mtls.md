@@ -130,3 +130,17 @@ this initial profile. Run the existing live synthetic proxy drill separately.
 ```sh
 python3 -m unittest discover -s scripts -p test_mtls_preflight.py -v
 ```
+
+### Restricted CRL profile (#509)
+
+Offline preflight additionally requires both dedicated roots to have critical
+key usage containing exactly certificate signing and CRL signing. The
+client CRL issuer must match the selected client root's RFC2253 subject
+and its signature must verify against that root. Only version-2 direct,
+numbered CRLs without other CRL or entry extensions are supported; delta,
+partitioned, indirect and alternate extension profiles are refused. This
+intentionally narrow OpenSSL text profile may reject legitimate alternative
+PKI deployments; qualify any profile expansion separately. The check does
+not prove the CRL contains every revoked identity, establish monotonic CRL
+numbers across rotations or authorize activation. Preserve independent
+issuance and revocation records.
