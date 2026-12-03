@@ -140,6 +140,7 @@ def read_receipt(path):
 def combine(postgres, clickhouse, run_id, commit):
     require(matches(run_id, r'[1-9][0-9]{0,19}'))
     require(matches(commit, r'[0-9a-f]{40}'))
+    require(Path(postgres).absolute() != Path(clickhouse).absolute())
     with pinned_receipt(postgres) as (p, p_hash), pinned_receipt(clickhouse) as (c, c_hash):
         validate_postgres(p)
         validate_clickhouse(c)

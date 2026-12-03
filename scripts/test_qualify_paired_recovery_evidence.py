@@ -130,6 +130,20 @@ class EvidenceTest(unittest.TestCase):
         with patch.object(gate, 'validate_clickhouse', side_effect=changed), self.assertRaises(ValueError):
             self.combine()
 
+    def test_same_receipt_path_refused_before_read(self):
+        with patch.object(gate, 'read_regular') as reader, self.assertRaises(ValueError):
+            gate.combine(self.p, self.p, '123', 'e'*40)
+        reader.assert_not_called()
+
+    def test_late_same_bytes_replacement_refused(self):
+        original = gate.validate_clickhouse
+        def replaced(receipt):
+            original(receipt)
+            self.p.rename(self.p.with_name('old-pg.json'))
+            self.p.write_bytes(self.p.with_name('old-pg.json').read_bytes())
+        with patch.object(gate, 'validate_clickhouse', side_effect=replaced), self.assertRaises(ValueError):
+            self.combine()
+
     def test_symlink_and_wrong_ci_identity(self):
         for run, sha in [('0', 'e'*40), ('123', 'HEAD')]:
             with self.assertRaises(ValueError):
