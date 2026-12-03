@@ -60,6 +60,7 @@ fn interval_label(interval: BarInterval) -> &'static str {
 pub struct DashboardApp {
     app_state: AppState,
     chart_state: ChartState,
+    trade_heatmap: crate::trade_heatmap::TradeHeatmap,
     /// Per-(symbol, interval) accumulated CLOSED bar history --
     /// `ChartState`/`BarAggregator` only ever hand back bars that
     /// close AT THE MOMENT they close (`on_trade`'s return value),
@@ -95,6 +96,7 @@ impl DashboardApp {
         Self {
             app_state: AppState::new(symbols),
             chart_state: ChartState::new(symbols),
+            trade_heatmap: crate::trade_heatmap::TradeHeatmap::new(symbols),
             closed_bars: HashMap::new(),
             connection_status: ConnectionStatus::default(),
             event_rx: Some(event_rx),
@@ -121,6 +123,7 @@ impl DashboardApp {
         Self {
             app_state,
             chart_state: ChartState::new(&[]),
+            trade_heatmap: crate::trade_heatmap::TradeHeatmap::new(&[]),
             closed_bars: HashMap::new(),
             connection_status,
             event_rx: None,
@@ -145,6 +148,7 @@ impl DashboardApp {
                 self.app_state.apply_event(event);
                 let newly_closed = self.chart_state.apply_event(event);
                 if let MarketEvent::Trade(trade) = event {
+                    self.trade_heatmap.observe(trade);
                     // `BarAggregator::on_trade` closes bars for all
                     // six `BarInterval` variants in parallel, but
                     // `AVAILABLE_INTERVALS` only ever offers 4 of
@@ -295,6 +299,14 @@ impl DashboardApp {
                         );
                     }
                 });
+        });
+
+        ui.collapsing("Tick-by-tick trade heatmap", |ui| {
+            self.trade_heatmap.show(
+                ui,
+                &self.selected_symbol,
+                self.connection_status == ConnectionStatus::Connected,
+            );
         });
 
         let bars = self.bars_for_chart(&self.selected_symbol, self.selected_interval);
