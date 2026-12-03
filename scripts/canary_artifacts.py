@@ -15,10 +15,11 @@ MAX_ARTIFACT = 1024 * 1024 * 1024
 MAX_CONFIG = 4 * 1024 * 1024
 
 
-def hash_leaf(directory_fd, name, limit):
+def hash_leaf(directory_fd, name, limit, observed=None):
     # Fixed names derived from validated identities, never user paths.
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
     try:
+        before = file_identity(os.fstat(fd))
         digest = hashlib.sha256()
         total = 0
 
@@ -28,6 +29,11 @@ def hash_leaf(directory_fd, name, limit):
             digest.update(block)
 
         read_regular(fd, limit, consume)
+        require(before == file_identity(os.fstat(fd)) ==
+                file_identity(os.stat(name, dir_fd=directory_fd, follow_symlinks=False)),
+                "release leaf identity changed")
+        if observed is not None:
+            observed[name] = before
         return {'bytes': total, 'sha256': digest.hexdigest()}
     finally:
         os.close(fd)
@@ -39,17 +45,20 @@ def check_directory(fd, path, before, *, dir_fd=None):
             "release directory changed")
 
 
-def verify_release(root_fd, value):
+def verify_release(root_fd, value, observed=None):
     value = release(value)
     key = identity(value)
     fd = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
     try:
         before = file_identity(os.fstat(fd))
-        binary = hash_leaf(fd, 'artifact', MAX_ARTIFACT)
-        config = hash_leaf(fd, 'config', MAX_CONFIG)
+        leaves = {}
+        binary = hash_leaf(fd, 'artifact', MAX_ARTIFACT, leaves)
+        config = hash_leaf(fd, 'config', MAX_CONFIG, leaves)
         require(binary['sha256'] == value['artifact_sha256'] and
                 config['sha256'] == value['config_sha256'], 'release digest mismatch')
         check_directory(fd, key, before, dir_fd=root_fd)
+        if observed is not None:
+            observed[key] = (before, leaves)
     finally:
         os.close(fd)
     return {'release_id': key, 'artifact': binary, 'config': config}
@@ -61,11 +70,13 @@ def verify_snapshot(database, genesis, root, expected_state_sha256):
     state = Journal.inspect_existing(database, genesis)
     state_digest = hashlib.sha256(canonical(state).encode()).hexdigest()
     require(state_digest == expected_state_sha256, "policy selection mismatch")
+    root = Path(root).absolute()
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         before = file_identity(os.fstat(fd))
         selections = {}
         verified = {}
+        observed = {}
         for role in ('stable', 'candidate', 'previous'):
             value = state[role]
             if value is None:
@@ -73,14 +84,24 @@ def verify_snapshot(database, genesis, root, expected_state_sha256):
                 continue
             key = identity(value)
             if key not in verified:
-                verified[key] = verify_release(fd, value)
+                verified[key] = verify_release(fd, value, observed)
             selections[role] = verified[key]
+        # The final policy read is inside the root lifetime. This is still
+        # a sequential observation, not a deployment lock.
+        require(Journal.inspect_existing(database, genesis) == state, 'policy head changed')
+        for key, (directory_before, leaves) in observed.items():
+            child = os.open(key, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                check_directory(child, key, directory_before, dir_fd=fd)
+                for name, leaf_before in leaves.items():
+                    require(file_identity(os.stat(name, dir_fd=child, follow_symlinks=False)) == leaf_before,
+                            "previously verified release leaf changed")
+                check_directory(child, key, directory_before, dir_fd=fd)
+            finally:
+                os.close(child)
         check_directory(fd, root, before)
     finally:
         os.close(fd)
-    # A concurrent policy transition invalidates this observation. This is
-    # not a deployment lock: the head can change immediately after this read.
-    require(Journal.inspect_existing(database, genesis) == state, 'policy head changed')
     return {
         'schema_version': 1,
         'kind': 'shadow_release_artifact_verification',

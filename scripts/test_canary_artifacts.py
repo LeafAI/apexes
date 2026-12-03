@@ -112,8 +112,8 @@ class ArtifactTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Journal.inspect_existing(self.database, self.b)
         original = gate.verify_release
-        def change(fd, release):
-            result = original(fd, release)
+        def change(fd, release, observed=None):
+            result = original(fd, release, observed)
             self.stage()
             return result
         with patch.object(gate, 'verify_release', side_effect=change), self.assertRaises(ValueError):
@@ -138,8 +138,8 @@ class ArtifactTests(unittest.TestCase):
     def test_observed_directory_replacement_refused(self):
         original = gate.hash_leaf
         directory = self.store / identity(self.a)
-        def replace(fd, name, limit):
-            result = original(fd, name, limit)
+        def replace(fd, name, limit, observed=None):
+            result = original(fd, name, limit, observed)
             if name == 'config':
                 directory.rename(self.root / 'moved')
                 directory.mkdir()
@@ -147,10 +147,66 @@ class ArtifactTests(unittest.TestCase):
         with patch.object(gate, 'hash_leaf', side_effect=replace), self.assertRaises(ValueError):
             self.verify()
 
+    def test_late_artifact_mutation_during_candidate_hash_refused(self):
+        self.stage()
+        path = self.store / identity(self.a) / 'artifact'
+        original = gate.verify_release
+        def changed(fd, value, observed=None):
+            result = original(fd, value, observed)
+            if value == self.b:
+                path.write_bytes(b'late mutation')
+            return result
+        with patch.object(gate, 'verify_release', side_effect=changed), self.assertRaises(ValueError):
+            self.verify()
+
+    def test_named_leaf_replacement_during_hash_refused(self):
+        path = self.store / identity(self.a) / 'artifact'
+        original = gate.read_regular
+        def replaced(fd, limit, consume):
+            original(fd, limit, consume)
+            if limit == gate.MAX_ARTIFACT:
+                data = path.read_bytes()
+                path.rename(path.with_name('old-artifact'))
+                path.write_bytes(data)
+        with patch.object(gate, 'read_regular', side_effect=replaced), self.assertRaisesRegex(ValueError, 'release leaf identity changed'):
+            self.verify()
+
+    def test_mutation_during_final_policy_read_refused(self):
+        expected = self.state_digest()
+        path = self.store / identity(self.a) / 'config'
+        original = Journal.inspect_existing
+        calls = 0
+        def changed(*args):
+            nonlocal calls
+            result = original(*args)
+            calls += 1
+            if calls == 2:
+                path.write_bytes(b'changed during final policy read')
+            return result
+        with patch.object(Journal, 'inspect_existing', side_effect=changed), self.assertRaisesRegex(ValueError, 'previously verified release leaf changed'):
+            gate.verify_snapshot(self.database, self.a, self.store, expected)
+        self.assertEqual(calls, 2)
+
+    def test_late_release_directory_replacement_refused(self):
+        self.stage()
+        directory = self.store / identity(self.a)
+        original = gate.verify_release
+        def changed(fd, value, observed=None):
+            result = original(fd, value, observed)
+            if value == self.b:
+                saved = self.root / 'old-release'
+                directory.rename(saved)
+                directory.mkdir()
+                for name in ('artifact', 'config'):
+                    (directory / name).write_bytes((saved / name).read_bytes())
+            return result
+        with patch.object(gate, 'verify_release', side_effect=changed), self.assertRaises(ValueError):
+            self.verify()
+
     def test_observed_root_replacement_refused(self):
         original = gate.verify_release
-        def replace(fd, value):
-            result = original(fd, value)
+        def replace(fd, value, observed=None):
+            result = original(fd, value, observed)
             self.store.rename(self.root / 'old-store')
             self.store.mkdir()
             return result

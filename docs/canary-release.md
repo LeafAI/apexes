@@ -203,3 +203,15 @@ journal transactions; use trusted immutable input directories and files.
 SQLite journal connections are closed on successful and refused operations,
 and regression fixtures explicitly close their own connections as well.
 No execution or deployment authority is introduced.
+
+### Review-wide artifact identity verification (#579)
+
+The verifier compares opened and named leaf identities during hashing,
+retains bounded identity records for the selected releases, and checks
+those named directories and leaves again after the final read-only
+policy snapshot. The root remains open through these checks. No second
+full artifact hash pass is required. Observed late replacement or
+mutation invalidates verification. The checks are sequential: callers
+must keep the release store, its ancestors and inputs trusted and
+immutable. This is not an atomic snapshot, a policy lock or deployment
+authorization.
