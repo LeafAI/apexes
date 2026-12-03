@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -91,6 +92,59 @@ class RoutingTests(unittest.TestCase):
             return result
         with patch.object(routing, 'assign', side_effect=changed), self.assertRaises(ValueError):
             self.route()
+
+    def test_observed_manifest_replacement_or_mutation_refused(self):
+        original = routing.assign
+        for replace in (False, True):
+            def changed(state, manifest):
+                result = original(state, manifest)
+                raw = self.path.read_bytes()
+                if replace:
+                    self.path.rename(self.root / 'old-manifest')
+                    self.path.write_bytes(raw)
+                else:
+                    self.path.write_bytes(raw + b' ')
+                return result
+            with self.subTest(replace=replace), patch.object(routing, 'assign', side_effect=changed):
+                with self.assertRaises(ValueError):
+                    self.route()
+        self.assertEqual(self.route()['stable_count'], 200)
+
+    def test_observed_manifest_parent_replacement_refused(self):
+        parent = self.root / 'inputs'
+        parent.mkdir()
+        self.path = parent / 'manifest.json'
+        original = routing.assign
+        def changed(state, manifest):
+            result = original(state, manifest)
+            raw = self.path.read_bytes()
+            parent.rename(self.root / 'old-inputs')
+            parent.mkdir()
+            self.path.write_bytes(raw)
+            return result
+        with patch.object(routing, 'assign', side_effect=changed), self.assertRaises(ValueError):
+            self.route()
+
+    def test_manifest_unsafe_leaves_and_encoding(self):
+        raw = canonical(self.manifest()).encode()
+        self.path.write_bytes(raw)
+        alias = self.root / 'alias'
+        os.link(self.path, alias)
+        with self.assertRaises(ValueError):
+            routing.read_manifest(self.path, routing.digest(raw))
+        alias.unlink()
+        alias.symlink_to(self.path)
+        with self.assertRaises(OSError):
+            routing.read_manifest(alias, routing.digest(raw))
+        alias.unlink()
+        os.mkfifo(alias)
+        with self.assertRaises(ValueError):
+            routing.read_manifest(alias, routing.digest(raw))
+        for invalid in (raw.decode().encode('utf-16'), b'{"generation":NaN}',
+                        b'{"generation":1.0}', b'{"generation":1e999}', b'\xff'):
+            self.path.write_bytes(invalid)
+            with self.assertRaises(ValueError):
+                routing.read_manifest(self.path, routing.digest(invalid))
 
     def test_cli_digest_and_duplicate_json_refusal(self):
         genesis = self.root / 'genesis.json'
