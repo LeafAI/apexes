@@ -91,3 +91,30 @@ floors after restart). Hosted Docker and full Rust CI are required for the
 image changes. No exchange connection, real multi-host deployment, network
 partition, cross-account ACL verification, production capacity sizing,
 lossless source capture, or execution-state checkpoint is qualified here.
+
+## Exact example preflight and effective configuration checks (#595)
+
+The qualification scripts validate both checked-in scopes as one bounded
+input set before provisioning the disposable broker. All eight JSON files
+must match the exact documented example profile, including identity, paths,
+retention, replication and duration fields; unknown fields, duplicate keys,
+noninteger numbers and boolean substitutions are rejected. This is not a
+validator for arbitrary operator-customized configurations. The account
+include is retained as bounded original bytes for the ACL experiment;
+NATS itself parses that fragment. The SHA-256 map identifies all nine
+observed input files. Descriptor-relative reads reject symlinks, hardlinks,
+special files and observed late identity changes. A trusted immutable
+checkout and ancestors remain necessary; this is not an atomic snapshot.
+
+The broker qualification compares every declared stream and consumer field
+against the effective creation response and subsequent inspection, including
+after restart and after the ACL experiment. Undeclared server defaults are
+not independently qualified. The synthetic ACL matrix now verifies 100
+server-confirmed denied operations across both accounts and runtime roles,
+covering additional management, cross-role and wildcard subscription cases.
+Only exact observed operation and subject errors count, within the
+lowercase error representation exposed by pinned nats-py. The broker still
+retains the expected message count and acknowledged prefix. No real brokers,
+credentials, exchanges or trading services are used. The example profile
+and production ACLs are unchanged. Physical multi-host qualification and
+production provisioning authority remain outside this experiment.
