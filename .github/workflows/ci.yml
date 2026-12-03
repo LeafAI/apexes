@@ -43,6 +43,15 @@ jobs:
         run: |
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_acquire_depth_evidence.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_verify_depth_selection.py -v
+      - name: Test Spot Testnet launcher preflight
+        run: |
+          if ! python3 -c 'import yaml'; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
+          bash -n scripts/run-testnet.sh
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_spot_testnet_preflight.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_run_testnet.py -v
       - name: Test independent public observation clock qualification
         run: python3 -m unittest discover -s scripts -p test_qualify_public_observation_clock.py -v
       - name: Test isolated strategy recovery qualification harness

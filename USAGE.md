@@ -13,14 +13,40 @@ A short guide to getting one real session running and testing it by hand. Testne
    ```
    Generate it at <https://testnet.binance.vision/> (log in with GitHub). The launcher script reads it; you never type keys into the app.
 2. **Docker** (for Postgres, the order store). On macOS with colima: `colima start`.
-3. **Python 3 with `websockets` and `pyyaml`**, only for the script's key reading (`pip3 install pyyaml websockets`).
+3. **Python 3 with `websockets` and `pyyaml`** (`pip3 install pyyaml websockets`), plus the PostgreSQL client (`psql`) on PATH. On macOS, the client is available via Homebrew libpq; on Debian/Ubuntu, install `postgresql-client`.
 
 ## 2. Start
 
 ```sh
-scripts/run-testnet.sh --check   # verifies keys, Postgres, testnet reachability, clock and rebuilds; starts nothing
+scripts/run-testnet.sh --check   # verifies private key format, existing DB, public clock and rebuilds; provisions nothing
 scripts/run-testnet.sh           # starts Postgres if needed, rebuilds the latest code, opens the app
 ```
+
+The launcher now refuses unsafe credential permissions rather than warning:
+the file must be caller-owned, mode 0600, singly linked and regular, with a
+non-symlink immediate parent and leaf. The two selected HMAC values must be
+64-character alphanumeric strings (quote YAML values if needed). Duplicate
+keys and aliases are refused. The key pair is read once and no key fragment
+is logged. Keep the credential directory and ancestors trusted and private.
+
+`--check` checks the public Testnet clock, then authenticates **only to the
+local default PostgreSQL endpoint**, verifying database `apexes_live` and role
+`apexes`. It never starts PostgreSQL, creates a database or opens the app;
+it does run the locked release build. If the database is absent, use the normal
+launcher to provision the default managed Docker setup, or prepare the
+database yourself for an externally managed local server. The normal launcher
+creates only the missing named database; it never drops or replaces one.
+The local default connection is checked, not a custom URL subsequently
+entered in the GUI. This is not database identity attestation.
+
+The unsigned Testnet clock probe uses the fixed HTTPS host, bounded response
+size, certificate/hostname validation, address fallback and a 37-second
+outer deadline. It refuses samples with RTT above one second, inconsistent
+wall/monotonic elapsed time, or absolute offset plus half-RTT uncertainty
+above four seconds. Sync the clock and retry if refused. The launcher never
+submits an exchange order or validates the API key with an authenticated
+exchange request. A successful preflight is not Spot Testnet acceptance
+or permission to launch a strategy on mainnet.
 
 For introductory testnet exercises, two example strategies are available, neither a profit machine: `deploy/strategy.example.drift` (a trend-following toy, trades rarely) and `deploy/strategy.mean_reversion.drift` (buys dips and sells the bounce, about 25 round trips a day on ETHUSDT, with a guard against the testnet's garbage prints; its header says what the replay did and did not show). Use the second to exercise orders, fills and the Recent orders panel.
 
