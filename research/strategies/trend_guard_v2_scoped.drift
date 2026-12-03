@@ -1,0 +1,79 @@
+// Opt-in offline F04.01 migration of Trend Guard V2. Never a live default.
+// Distinct Binance USDT Spot symbols only; shared account/risk limits still apply.
+// Entry cap, bar count, indicators and time gates are per instrument.
+// No new trading policy; original single-instrument candidate remains unchanged.
+function on_market_event(event, ctx) {
+  if (event.type != "bar" || event.interval != "1m" || event.venue != "binance") {
+    return [];
+  }
+  if (ctx.market == null || ctx.market.asset_class != "spot" ||
+      ctx.market.quote_currency != "USDT" || ctx.market.multiplier != 1) {
+    return [];
+  }
+  if (!ctx.time.accept_closed_bar()) {
+    return [];
+  }
+  let price = event.close;
+  if (price <= 0 || price > 1000000000000) {
+    return [];
+  }
+  let fast = ctx.indicators.ema("fast", 3, price);
+  let slow = ctx.indicators.ema("slow", 8, price);
+  let dev = ctx.indicators.stddev("dispersion", 8, price);
+  let entries_sent = ctx.state_get("entries_sent", 0);
+  let bars_after_exit = ctx.state_get("bars_after_exit", 3) + 1;
+  ctx.state_set("bars_after_exit", bars_after_exit);
+
+  let notional = 50;
+  let step = ctx.market.lot_size;
+  if (step <= 0 || ctx.has_open_order(event.symbol)) {
+    return [];
+  }
+  let position = ctx.get_position(event.symbol);
+  let held = position.quantity;
+  if (held < 0) {
+    return [];
+  }
+
+  // Risk exits never require a fee snapshot or warmed indicators.
+  if (held > 0) {
+    let entry = position.average_entry_price;
+    let stop = entry > 0 && price <= entry * 0.994;
+    let target = entry > 0 && price >= entry * 1.015;
+    let trend_broken = fast != null && slow != null && fast < slow * 0.9997;
+    if (!stop && !target && !trend_broken && param("enabled", 1) > 0) {
+      return [];
+    }
+    let sell_qty = math.floor(held / step + 0.000001) * step;
+    if (sell_qty <= 0 || !ctx.time.try_cooldown("v2-exit", 60000)) {
+      return [];
+    }
+    ctx.state_set("bars_after_exit", 0);
+    return [{
+      symbol: event.symbol, venue: event.venue, asset_class: "spot",
+      side: "sell", order_type: "market", quantity: sell_qty,
+    }];
+  }
+
+  if (param("enabled", 1) <= 0 || entries_sent >= 15 || bars_after_exit < 3 ||
+      fast == null || slow == null || dev == null || slow <= 0 || ctx.costs == null) {
+    return [];
+  }
+  // Signal floor is round-trip taker fees plus 10 bps friction buffer.
+  // This is a screening heuristic, not a prediction of realizable profit.
+  let hurdle_pct = (2 * ctx.costs.taker_fee_bps + 10) / 100;
+  let trend_pct = (fast / slow - 1) * 100;
+  let activity_pct = dev / price * 100;
+  if (trend_pct <= hurdle_pct || activity_pct < hurdle_pct || hurdle_pct >= 1.5) {
+    return [];
+  }
+  let buy_qty = math.floor(notional / price / step + 0.000001) * step;
+  if (buy_qty <= 0 || !ctx.time.try_cooldown("v2-entry", 180000)) {
+    return [];
+  }
+  ctx.state_set("entries_sent", entries_sent + 1);
+  return [{
+    symbol: event.symbol, venue: event.venue, asset_class: "spot",
+    side: "buy", order_type: "market", quantity: buy_qty,
+  }];
+}
