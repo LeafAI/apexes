@@ -17,6 +17,8 @@ pub mod bus;
 pub mod connection;
 pub mod durable;
 #[cfg(unix)]
+mod journal_files;
+#[cfg(unix)]
 pub mod inbox;
 pub mod jetstream;
 pub mod jetstream_consumer;

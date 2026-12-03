@@ -1,5 +1,6 @@
 //! Single-slot Unix-local durable producer outbox. No automatic retry.
 use crate::durable::{DurablePublisher, DurableScope, PreparedEvent, PublishReceipt};
+use crate::journal_files::{self, JournalLock};
 use apexes_core::MarketEvent;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -82,21 +83,11 @@ fn persist(path: &Path, snapshot: &Snapshot) -> Result<(), String> {
     sync_directory(path)
 }
 
-fn lock(path: &Path, create: bool) -> Result<File, String> {
+fn lock(path: &Path, create: bool) -> Result<JournalLock, String> {
     if !path.is_absolute() || !path.is_dir() {
         return Err("outbox requires an existing absolute private directory".into());
     }
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).mode(0o600);
-    if create {
-        options.create_new(true);
-    }
-    let file = options
-        .open(path.join(LOCK))
-        .map_err(|e| format!("open outbox lock: {e}"))?;
-    file.try_lock()
-        .map_err(|e| format!("exclusive outbox lock: {e}"))?;
-    Ok(file)
+    journal_files::lock(&path.join(LOCK), create)
 }
 
 /// Exclusive local producer state. The directory must be private, on a
@@ -106,7 +97,7 @@ fn lock(path: &Path, create: bool) -> Result<File, String> {
 /// File operations are synchronous; no network retry or background task.
 pub struct ProducerOutbox {
     directory: PathBuf,
-    _lock: File,
+    _lock: JournalLock,
     scope: DurableScope,
     state: Snapshot,
     poisoned: bool,

@@ -1,5 +1,6 @@
 //! Bounded Unix-local idempotent receipt journal. The durable application
 //! effect provided here is the retained event itself, not arbitrary effects.
+use crate::journal_files::{self, JournalLock};
 use crate::{durable::DurableScope, jetstream_consumer::Delivery};
 use apexes_core::MarketEvent;
 use serde::{Deserialize, Serialize};
@@ -56,7 +57,7 @@ fn sync_directory(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("sync inbox directory: {e}"))
 }
 
-fn lock(path: &Path, durable: &str, create: bool) -> Result<File, String> {
+fn lock(path: &Path, durable: &str, create: bool) -> Result<JournalLock, String> {
     if !path.is_absolute()
         || !path.is_dir()
         || durable.is_empty()
@@ -69,17 +70,7 @@ fn lock(path: &Path, durable: &str, create: bool) -> Result<File, String> {
             "inbox requires an existing absolute private directory and valid durable name".into(),
         );
     }
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).mode(0o600);
-    if create {
-        options.create_new(true);
-    }
-    let file = options
-        .open(path.join(LOCK))
-        .map_err(|e| format!("open inbox lock: {e}"))?;
-    file.try_lock()
-        .map_err(|e| format!("exclusive inbox lock: {e}"))?;
-    Ok(file)
+    journal_files::lock(&path.join(LOCK), create)
 }
 
 fn persist(path: &Path, state: &Snapshot) -> Result<(), String> {
@@ -115,7 +106,7 @@ pub enum CommitOutcome {
 /// No pruning, automatic retry, distributed ownership or external effects.
 pub struct ConsumerInbox {
     directory: PathBuf,
-    _lock: File,
+    _lock: JournalLock,
     scope: DurableScope,
     state: Snapshot,
     poisoned: bool,
