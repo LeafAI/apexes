@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, watch};
 use crate::client::ConnectionStatus;
 use crate::number_format;
 use crate::operator::{OperatorAction, OperatorState, Requested};
-use crate::operator_monitoring::Heartbeat;
+use crate::operator_monitoring::{Heartbeat, MonitoringThresholds};
 use crate::orders_view::{self, Placement};
 use crate::theme::palette_of;
 
@@ -462,7 +462,7 @@ fn freshness(ui: &mut egui::Ui, state: &OperatorState, palette: &crate::theme::P
             if view.snapshot_stale {
                 ui.colored_label(
                     palette.warn,
-                    format!("Snapshot not current ({age}s) - check data feed and clock"),
+                    format!("{} ({age}s)", view.snapshot_freshness.message()),
                 );
             } else {
                 ui.label(crate::widgets::caption(
@@ -480,7 +480,27 @@ fn freshness(ui: &mut egui::Ui, state: &OperatorState, palette: &crate::theme::P
     }
 }
 
-fn monitoring_summary(ui: &mut egui::Ui, state: &OperatorState, palette: &crate::theme::Palette) {
+fn monitoring_summary(
+    ui: &mut egui::Ui,
+    state: &mut OperatorState,
+    palette: &crate::theme::Palette,
+) {
+    ui.collapsing("Monitoring thresholds (local display only)", |ui| {
+        let policy = state.monitoring.thresholds();
+        let mut heartbeat = policy.heartbeat_secs();
+        let mut snapshot = policy.snapshot_secs();
+        ui.add(egui::Slider::new(&mut heartbeat, 3..=60).text("Heartbeat seconds"));
+        ui.add(egui::Slider::new(&mut snapshot, 1..=60).text("Snapshot seconds"));
+        if let Some(policy) = MonitoringThresholds::new(heartbeat, snapshot) {
+            state.monitoring.set_thresholds(policy);
+        }
+        if ui.button("Restore monitoring defaults").clicked() {
+            state
+                .monitoring
+                .set_thresholds(MonitoringThresholds::default());
+        }
+        ui.label("Does not change engine health, risk policy or command authorization.");
+    });
     let view = state.monitoring.view(
         state.connected(),
         state.snapshot.as_ref(),
@@ -488,6 +508,21 @@ fn monitoring_summary(ui: &mut egui::Ui, state: &OperatorState, palette: &crate:
         Utc::now(),
     );
     let current = view.heartbeat == Heartbeat::Fresh && !view.snapshot_stale;
+    ui.collapsing("Freshness diagnostics", |ui| {
+        ui.label(format!(
+            "Status receipt age: {}",
+            view.heartbeat_age.map_or_else(
+                || "Unavailable".into(),
+                |age| format!("{} ms", age.as_millis())
+            )
+        ));
+        ui.label(format!(
+            "Snapshot timestamp age: {}",
+            view.snapshot_age_ms
+                .map_or_else(|| "Unavailable".into(), |age| format!("{age} ms"))
+        ));
+        ui.label(view.snapshot_freshness.message());
+    });
     if let Some(change) = view.pnl_change {
         ui.label(crate::widgets::caption(
             palette,

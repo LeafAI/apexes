@@ -68,3 +68,23 @@ alert acknowledgement and cross-session aggregation remain open.
 The heartbeat is receipt-time based, not a signed sequence or guarantee
 of trading-loop progress. Live exchange and multi-host incident drills
 are not qualified here. The authoritative feature row remains unchanged.
+
+## Local freshness thresholds and diagnostics
+
+The operator console provides a local display-only settings panel with
+independent heartbeat (3–60 seconds) and snapshot (1–60 seconds) thresholds.
+Defaults remain five seconds. Settings survive connection resets within the
+current console instance; they are not persisted to disk. The diagnostics
+panel separates monotonic status-receipt age from wall-clock snapshot age,
+and distinguishes disconnected, awaiting a new snapshot, future-dated,
+stale and fresh observations. Exact boundaries are inclusive; even a
+sub-millisecond future timestamp is classified as future-dated. Conflicting
+P&L values at an identical session timestamp invalidate the interval delta.
+None of these controls changes the engine's health, risk limits, command
+authorization or halt/resume behavior.
+
+2026-12-03: all 35 operator-console tests passed, including independent
+threshold boundaries, reconnect reset, future timestamps, conflicting duplicate
+samples and existing headless alert rendering. Strict Clippy for the operator
+binary and integration target passed. External alert delivery, durable settings
+and acknowledgement, and multi-host operational qualification remain open.
