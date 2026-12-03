@@ -171,3 +171,16 @@ This does not form an atomic snapshot across evidence files: all dossier
 contents and ancestors must remain trusted and immutable throughout review.
 No gate is cleared by these synthetic checks, and deployment authorization
 remains false.
+
+### Blocked dossier publication checks (#562)
+
+Initialization now checks caller ownership, exact private permissions,
+opened and named directory/file identities, and rereads the complete expected
+inventory before syncing the dossier directory and its parent. A successful
+receipt follows those syncs. Unexpected entries, observed replacements and
+sync failures refuse acknowledgement and retain the incomplete or ambiguous
+output for operator reconciliation; retry only at a fresh destination. A
+restrictive umask may cause refusal rather than a usable output. Trusted
+ancestors and an immutable destination under a cooperating writer remain
+required. These checks do not guarantee storage hardware durability or an
+atomic snapshot against hostile writers. Every initialized gate stays blocked.
