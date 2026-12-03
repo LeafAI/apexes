@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline shadow workload assignment; never executes workloads or orders."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -10,7 +11,7 @@ import sys
 
 from canary_release import (HEX, IDENT, Journal, canonical, cohort, identity,
                             number, read_document, require)
-from production_release_gate import read_regular, unique_pairs
+from production_release_gate import identity as file_identity, read_regular, unique_pairs
 
 MAX_WORKLOADS = 10000
 MAX_MANIFEST = 1024 * 1024
@@ -20,16 +21,37 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def read_manifest(path, expected):
+@contextmanager
+def pinned_manifest(path, expected):
     require(isinstance(expected, str) and HEX.fullmatch(expected), 'invalid manifest digest')
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    path = Path(path).absolute()
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        data = bytearray()
-        read_regular(fd, MAX_MANIFEST, data.extend)
+        parent_before = file_identity(os.fstat(parent))
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            before = file_identity(os.fstat(fd))
+            data = bytearray()
+            read_regular(fd, MAX_MANIFEST, data.extend)
+            require(digest(data) == expected, 'manifest digest mismatch')
+            def check_identity():
+                require(before == file_identity(os.fstat(fd)) ==
+                        file_identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)),
+                        'manifest identity changed')
+                require(parent_before == file_identity(os.fstat(parent)) ==
+                        file_identity(path.parent.lstat()), 'manifest parent identity changed')
+            check_identity()
+            yield json.loads(data.decode('utf-8'), object_pairs_hook=unique_pairs)
+            check_identity()
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
-    require(digest(data) == expected, 'manifest digest mismatch')
-    return json.loads(data, object_pairs_hook=unique_pairs)
+        os.close(parent)
+
+
+def read_manifest(path, expected):
+    with pinned_manifest(path, expected) as manifest:
+        return manifest
 
 
 def validate_manifest(value):
@@ -69,10 +91,10 @@ def assign(state, manifest):
 
 
 def route(database, genesis, manifest_path, manifest_sha256):
-    manifest = read_manifest(manifest_path, manifest_sha256)
-    state = Journal.inspect_existing(database, genesis)
-    result = assign(state, manifest)
-    require(Journal.inspect_existing(database, genesis) == state, 'policy head changed')
+    with pinned_manifest(manifest_path, manifest_sha256) as manifest:
+        state = Journal.inspect_existing(database, genesis)
+        result = assign(state, manifest)
+        require(Journal.inspect_existing(database, genesis) == state, 'policy head changed')
     result['manifest_sha256'] = manifest_sha256
     return result
 
