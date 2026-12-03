@@ -158,6 +158,11 @@ impl SupervisorPaths {
         self.session_file(id, "lock")
     }
 
+    /// Persistent ambiguity marker, not an advisory lock or a PID file.
+    pub fn session_starting(&self, id: &SessionId) -> PathBuf {
+        self.session_file(id, "starting")
+    }
+
     pub fn session_pid(&self, id: &SessionId) -> PathBuf {
         self.session_file(id, "pid")
     }

@@ -16,6 +16,7 @@ pub mod request;
 pub mod secrets;
 pub mod session;
 mod session_lock;
+mod startup_intent;
 pub mod supervisor;
 
 pub use error::{RequestError, SupervisorError};
