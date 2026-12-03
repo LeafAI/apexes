@@ -490,6 +490,38 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    fn broker_refuses_unsafe_endpoint_before_connecting() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signer.sock");
+        let alias = dir.path().join("alias.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let binding = Fixture::new(4).binding("wallet-v1", Purpose::SolanaMessage);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let broker = broker::LocalBroker::new(path.clone(), uid).unwrap();
+        assert_eq!(broker.sign(&binding, b"message"), Err(Refusal::Unavailable));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&path, &alias).unwrap();
+        let broker = broker::LocalBroker::new(alias.clone(), uid).unwrap();
+        assert_eq!(broker.sign(&binding, b"message"), Err(Refusal::Unavailable));
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        let broker = broker::LocalBroker::new(path.clone(), uid).unwrap();
+        assert_eq!(broker.sign(&binding, b"message"), Err(Refusal::Unavailable));
+        std::fs::remove_file(&alias).unwrap();
+        let broker = broker::LocalBroker::new(path, uid ^ 1).unwrap();
+        assert_eq!(broker.sign(&binding, b"message"), Err(Refusal::Unavailable));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
     fn broker_protocol_and_refusal() {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
