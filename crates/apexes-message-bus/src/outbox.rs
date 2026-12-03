@@ -374,6 +374,24 @@ mod tests {
     }
 
     #[test]
+    fn unsafe_committed_snapshot_preserves_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        drop(ProducerOutbox::create(path, scope()).unwrap());
+        let state = path.join(STATE);
+        let original = path.join("original");
+        fs::rename(&state, &original).unwrap();
+        std::os::unix::fs::symlink(&original, &state).unwrap();
+        fs::write(path.join(STAGING), b"uncommitted").unwrap();
+        assert!(ProducerOutbox::open(path, scope()).is_err());
+        assert!(path.join(STAGING).exists());
+        fs::remove_file(&state).unwrap();
+        fs::rename(&original, &state).unwrap();
+        assert!(ProducerOutbox::open(path, scope()).is_ok());
+        assert!(!path.join(STAGING).exists());
+    }
+
+    #[test]
     fn rejects_wrong_scope_missing_or_damaged_state_and_discards_staging() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path();

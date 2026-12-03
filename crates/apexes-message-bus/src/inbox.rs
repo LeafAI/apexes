@@ -389,6 +389,24 @@ mod tests {
     }
 
     #[test]
+    fn unsafe_committed_snapshot_preserves_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        drop(ConsumerInbox::create(path, scope(), "worker".into()).unwrap());
+        let state = path.join(STATE);
+        let original = path.join("original");
+        fs::rename(&state, &original).unwrap();
+        std::os::unix::fs::symlink(&original, &state).unwrap();
+        fs::write(path.join(STAGING), b"uncommitted").unwrap();
+        assert!(ConsumerInbox::open(path, scope(), "worker".into()).is_err());
+        assert!(path.join(STAGING).exists());
+        fs::remove_file(&state).unwrap();
+        fs::rename(&original, &state).unwrap();
+        assert!(ConsumerInbox::open(path, scope(), "worker".into()).is_ok());
+        assert!(!path.join(STAGING).exists());
+    }
+
+    #[test]
     fn exact_prefix_recovery_rejects_gaps_and_conflicts() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path();
