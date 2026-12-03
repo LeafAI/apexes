@@ -59,6 +59,15 @@ elif sys.argv[1] == "verify-collector-replay":
     assert "APEXES_CAPTURE_CLICKHOUSE_URL" not in os.environ
     path = pathlib.Path(sys.argv[2])
     dataset = json.loads(path.read_text())["dataset"]
+    if mode == "replaced_bundle":
+        raw = path.read_bytes()
+        path.rename(path.with_name("old-qualified.json"))
+        path.write_bytes(raw)
+    if mode == "replaced_instrument":
+        instrument = pathlib.Path(sys.argv[3])
+        raw = instrument.read_bytes()
+        instrument.rename(instrument.with_name("old-instrument.json"))
+        instrument.write_bytes(raw)
     if mode == "changed_bundle":
         path.write_text(path.read_text() + "\n")
     if mode == "changed_instrument":
@@ -139,7 +148,7 @@ class AcquisitionTests(unittest.TestCase):
         for mode in ("collector_error", "interrupted", "wrong_symbol",
                      "qualify_error", "changed_journal", "wrong_count",
                      "wrong_digest", "wrong_method", "changed_bundle",
-                     "changed_instrument", "changed_original", "replay_error",
+                     "changed_instrument", "changed_original", "replaced_bundle", "replaced_instrument", "replay_error",
                      "fill", "wrong_policy", "wrong_report"):
             with self.subTest(mode=mode):
                 result = self.run_capture(mode, output=mode)

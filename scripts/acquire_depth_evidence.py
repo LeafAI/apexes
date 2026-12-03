@@ -32,7 +32,7 @@ def sync_dir(path):
         os.close(fd)
 
 
-def read_bytes(path, limit):
+def read_bytes(path, limit, *, observed=None):
     path = Path(path).absolute()
     parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -46,6 +46,11 @@ def read_bytes(path, limit):
                 raise AcquisitionError("artifact identity changed")
             if parent_before != identity(os.fstat(parent)) or parent_before != identity(path.parent.lstat()):
                 raise AcquisitionError("artifact parent changed")
+            if observed is not None:
+                snapshot = (before, parent_before[:2])
+                if path in observed and observed[path] != snapshot:
+                    raise AcquisitionError("previously read artifact replaced")
+                observed[path] = snapshot
             return bytes(data)
         finally:
             os.close(fd)
@@ -149,7 +154,7 @@ def child_env():
     return {key: os.environ[key] for key in keys if key in os.environ}
 
 
-def validate_completion(completion, receipts, symbol, market, *, raw=None):
+def validate_completion(completion, receipts, symbol, market, *, raw=None, observed=None):
     run_id = completion["run_id"]
     if str(uuid.UUID(run_id)) != run_id:
         raise AcquisitionError("noncanonical run ID")
@@ -161,7 +166,7 @@ def validate_completion(completion, receipts, symbol, market, *, raw=None):
     if completion["upstream_completeness_verified"] is not False:
         raise AcquisitionError("unexpected upstream completeness claim")
     if raw is None:
-        raw = read_bytes(journal, MAX_JOURNAL_BYTES)
+        raw = read_bytes(journal, MAX_JOURNAL_BYTES, observed=observed)
     header = parse_json(raw.split(b"\n", 1)[0])
     if type(header.get("schema_version")) is not int or (header.get("kind"), header.get("schema_version"), header.get("run_id"),
             header.get("symbol"), header.get("market")) != (
@@ -226,18 +231,21 @@ def acquire(args):
     sync_dir(root.parent)
     instrument_path = root / "instrument.json"
     write_bytes(instrument_path, instrument)
+    observed = {}
+    if read_bytes(instrument_path, MAX_INSTRUMENT_BYTES, observed=observed) != instrument:
+        raise AcquisitionError("instrument publication changed")
     completion_path = root / "completion.json"
     run_stage([str(collector), "--symbol", args.symbol, "--market", args.market,
                "--duration-seconds", str(args.duration_seconds),
                "--receipt-dir", str(receipts)], completion_path,
               args.duration_seconds + 180, env)
-    completion_bytes = read_bytes(completion_path, MAX_INSTRUMENT_BYTES)
+    completion_bytes = read_bytes(completion_path, MAX_INSTRUMENT_BYTES, observed=observed)
     run_id, journal, raw = validate_completion(
-        parse_json(completion_bytes), receipts, args.symbol, args.market)
+        parse_json(completion_bytes), receipts, args.symbol, args.market, observed=observed)
     qualified = root / "qualified.json"
     run_stage([str(manifest), "qualify-collector", str(journal)], qualified, 120, env)
     # Preserve the exact bytes that the offline replay is about to consume.
-    qualified_bytes = read_bytes(qualified, MAX_ARTIFACT_BYTES)
+    qualified_bytes = read_bytes(qualified, MAX_ARTIFACT_BYTES, observed=observed)
     dataset = validate_bundle(parse_json(qualified_bytes), raw, run_id,
                               args.symbol, args.market)
     replay_path = root / "replay.json"
@@ -246,14 +254,24 @@ def acquire(args):
                    if key != "APEXES_CAPTURE_CLICKHOUSE_URL"}
     run_stage([str(manifest), "verify-collector-replay", str(qualified),
                str(instrument_path)], replay_path, 120, offline_env)
-    replay_bytes = read_bytes(replay_path, MAX_ARTIFACT_BYTES)
+    replay_bytes = read_bytes(replay_path, MAX_ARTIFACT_BYTES, observed=observed)
     validate_replay(parse_json(replay_bytes), dataset)
-    if read_bytes(journal, MAX_JOURNAL_BYTES) != raw:
+    if read_bytes(journal, MAX_JOURNAL_BYTES, observed=observed) != raw:
         raise AcquisitionError("original journal changed during qualification")
-    if (read_bytes(qualified, MAX_ARTIFACT_BYTES) != qualified_bytes
-            or read_bytes(instrument_path, MAX_INSTRUMENT_BYTES) != instrument
-            or read_bytes(completion_path, MAX_INSTRUMENT_BYTES) != completion_bytes):
+    if (read_bytes(qualified, MAX_ARTIFACT_BYTES, observed=observed) != qualified_bytes
+            or read_bytes(instrument_path, MAX_INSTRUMENT_BYTES, observed=observed) != instrument
+            or read_bytes(completion_path, MAX_INSTRUMENT_BYTES, observed=observed) != completion_bytes):
         raise AcquisitionError("replay inputs changed during qualification")
+    # Check every previously observed leaf again after the final reads.
+    for path, (before, parent_id) in observed.items():
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if (identity(os.fstat(parent))[:2] != parent_id
+                    or identity(path.parent.lstat())[:2] != parent_id
+                    or identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != before):
+                raise AcquisitionError("previously read artifact changed")
+        finally:
+            os.close(parent)
     # This is a local byte commitment, NOT independent upstream attestation.
     selection = {
         "schema_version": 1, "run_id": run_id, "symbol": args.symbol,
