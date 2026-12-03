@@ -190,6 +190,21 @@ class CanaryTests(unittest.TestCase):
             self.j.read()
         self.assertFalse(self.path.exists())
 
+    def test_replay_refuses_oversized_and_nontext_rows(self):
+        self.stage()
+        with sqlite3.connect(self.path) as db:
+            original = db.execute("SELECT command FROM events WHERE sequence=1").fetchone()[0]
+        for bad in (b"{}", "é" * 4097, "x" * 70000, '{"kind":"stage","kind":"stage"}'):
+            with self.subTest(length=len(bad)):
+                with sqlite3.connect(self.path) as db:
+                    db.execute("UPDATE events SET command=?", (bad,))
+                for action in (self.j.read, self.stage, lambda: Journal.inspect_existing(self.path, A)):
+                    with self.assertRaises((ValueError, sqlite3.Error)):
+                        action()
+                with sqlite3.connect(self.path) as db:
+                    db.execute("UPDATE events SET command=?", (original,))
+        self.assertEqual(self.j.read()["generation"], 1)
+
     def test_replay_rejects_changed_retained_state(self):
         self.stage()
         with sqlite3.connect(self.path) as db:
