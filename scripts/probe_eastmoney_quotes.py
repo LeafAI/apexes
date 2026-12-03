@@ -12,6 +12,7 @@ import math
 from pathlib import Path
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -115,8 +116,13 @@ def run(samples, fetcher=fetch, sleep=time.sleep, wall=time.time, monotonic=time
                 previous = data
                 if observation is not None:
                     observation(scope, sample, body, received, start, ended)
-            except (OSError, ValueError) as error:
-                output({"scope": scope, "sample": sample, "error": str(error)})
+            except (OSError, ValueError, RecursionError, OverflowError) as error:
+                # Keep validation diagnostics fixed; urllib errors can carry
+                # arbitrary upstream-controlled reason text.
+                reason = (f"HTTP {error.code}" if isinstance(error, urllib.error.HTTPError)
+                          else str(error) if type(error) is ValueError and str(error) == "regressed or conflicting source observation"
+                          else "observation refused")
+                output({"scope": scope, "sample": sample, "error": reason})
                 complete = False
                 break
         ok = complete and advanced
