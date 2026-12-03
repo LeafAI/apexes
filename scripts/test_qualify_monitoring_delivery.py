@@ -124,6 +124,23 @@ class DeliveryTests(unittest.TestCase):
             finally:
                 connection.close()
 
+    def test_http_rejects_oversized_notification_and_bad_media_type(self):
+        for headers, body in [({'Content-Type': 'text/plain'}, '[]'),
+                              ({'Content-Type': 'application/json', 'Content-Length': str(delivery.MAX_BODY + 1)}, '[]')]:
+            fixture = delivery.Fixture()
+            with delivery.serve_fixture(fixture) as instance:
+                host, port = instance.split(':')
+                connection = http.client.HTTPConnection(host, int(port), timeout=3)
+                try:
+                    connection.request('POST', '/api/v2/alerts', body=body, headers=headers)
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 400)
+                    response.read()
+                    with self.assertRaises(ValueError):
+                        fixture.snapshot()
+                finally:
+                    connection.close()
+
     def test_config_only_points_to_selected_loopback_fixture(self):
         config = delivery.config_for(self.fixture.instance, Path('/fixture/rules'), Path('/fixture/token'))
         self.assertEqual(config['rule_files'], ['/fixture/rules'])

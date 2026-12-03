@@ -278,11 +278,16 @@ def qualify(binary):
             require(not fixture.snapshot()[2], 'unexpected initial alert')
             fixture.set_state(deny=True)
             wait('rejected scrape', lambda: fixture.snapshot()[1] > 0 and sample('up') == 0)
+            accepted_before_recovery = fixture.snapshot()[0]
             fixture.set_state()
-            wait('scrape recovery', lambda: sample('up') == 1 and sample('apexes_kill_switch_engaged') == 0)
+            wait('scrape recovery', lambda: fixture.snapshot()[0] > accepted_before_recovery
+                 and sample('up') == 1 and sample('apexes_kill_switch_engaged') == 0)
+            require(not fixture.snapshot()[2], 'unexpected alert before engagement')
+            engaged_at = datetime.now(timezone.utc)
             fixture.set_state(engaged=True)
             wait('engaged scrape', lambda: sample('apexes_kill_switch_engaged') == 1)
             first = wait('firing notification', lambda: firing(fixture.snapshot()[2]))
+            require(first[0] >= engaged_at, 'firing predates selected engagement')
             fixture.set_state()
             wait('cleared scrape', lambda: sample('up') == 1 and sample('apexes_kill_switch_engaged') == 0)
             wait('resolved notification', lambda: resolved(fixture.snapshot()[2], first))
