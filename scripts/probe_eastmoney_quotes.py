@@ -8,6 +8,9 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
+from pathlib import Path
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -47,7 +50,7 @@ def integer(data, key):
 
 
 def parse(body, scope, received):
-    if scope not in SCOPES or len(body) > MAX_BODY:
+    if scope not in SCOPES or not 0 < len(body) <= MAX_BODY or not math.isfinite(received):
         raise ValueError("invalid scope or oversized response")
     response = json.loads(body.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=invalid_constant)
     if not isinstance(response, dict) or integer(response, "rc") != 0:
@@ -86,8 +89,8 @@ def emit(record):
     print(json.dumps(record, sort_keys=True, allow_nan=False), flush=True)
 
 
-def run(samples, fetcher=fetch, sleep=time.sleep, wall=time.time, monotonic=time.monotonic, output=emit):
-    if not 2 <= samples <= 6:
+def run(samples, fetcher=fetch, sleep=time.sleep, wall=time.time, monotonic=time.monotonic, output=emit, *, observation=None):
+    if type(samples) is not int or not 2 <= samples <= 6:
         raise ValueError("samples must be 2..6")
     output({"endpoint": ENDPOINT, "requested_fields": FIELDS, "samples_per_scope": samples, "min_interval_seconds": INTERVAL, "max_source_age_seconds": MAX_AGE})
     all_ok = True
@@ -103,12 +106,15 @@ def run(samples, fetcher=fetch, sleep=time.sleep, wall=time.time, monotonic=time
                 body = fetcher(scope)
                 received = wall()
                 data = parse(body, scope, received)
-                output({"scope": scope, "sample": sample, "received_utc": datetime.datetime.fromtimestamp(received, datetime.timezone.utc).isoformat(), "elapsed_seconds": monotonic() - start, "sha256": hashlib.sha256(body).hexdigest(), "fields": data, "source_age_seconds": received - data["f86"]})
+                ended = monotonic()
+                output({"scope": scope, "sample": sample, "received_utc": datetime.datetime.fromtimestamp(received, datetime.timezone.utc).isoformat(), "elapsed_seconds": ended - start, "sha256": hashlib.sha256(body).hexdigest(), "fields": data, "source_age_seconds": received - data["f86"]})
                 if previous is not None:
                     if data["f86"] < previous["f86"] or (data["f86"] == previous["f86"] and data != previous):
                         raise ValueError("regressed or conflicting source observation")
                     advanced |= data["f86"] > previous["f86"]
                 previous = data
+                if observation is not None:
+                    observation(scope, sample, body, received, start, ended)
             except (OSError, ValueError) as error:
                 output({"scope": scope, "sample": sample, "error": str(error)})
                 complete = False
@@ -123,8 +129,29 @@ def run(samples, fetcher=fetch, sleep=time.sleep, wall=time.time, monotonic=time
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--samples", type=int, choices=range(2, 7), default=3)
+    parser.add_argument("--receipt", type=Path, help="new private raw observation receipt")
+    parser.add_argument("--read-receipt", type=Path, help="offline review only")
+    parser.add_argument("--sha256", help="independently retained receipt digest")
     args = parser.parse_args()
-    raise SystemExit(0 if run(args.samples) else 1)
+    import eastmoney_observation_receipt as evidence
+    try:
+        if args.read_receipt is not None:
+            if args.receipt is not None or args.sha256 is None:
+                parser.error("offline review requires --read-receipt and --sha256")
+            emit(evidence.verify(args.read_receipt, args.sha256, args.samples))
+            return
+        if args.sha256 is not None:
+            parser.error("--sha256 is offline only")
+        records = []
+        observe = (lambda *values: records.append(evidence.record(*values))) if args.receipt else None
+        if not run(args.samples, observation=observe):
+            raise SystemExit(1)
+        if args.receipt:
+            digest = evidence.retain(args.receipt, evidence.encode(args.samples, records))
+            emit({"receipt_sha256": digest, "sample_count": len(records)})
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        print("Eastmoney observation receipt refused", file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
