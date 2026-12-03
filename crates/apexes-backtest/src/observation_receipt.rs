@@ -1620,6 +1620,31 @@ mod tests {
     }
 
     #[test]
+    fn scope_preflight_preserves_existing_shape_limits() {
+        let valid = vec![(Venue::Binance, "BTCUSDT".into())];
+        assert_eq!(ObservationReceipt::validate_scope(&valid), Ok(()));
+        for invalid in [
+            vec![],
+            vec![valid[0].clone(), valid[0].clone()],
+            vec![(Venue::Binance, String::new())],
+            vec![(Venue::Binance, "bad\nsymbol".into())],
+            vec![(Venue::Binance, "a".repeat(129))],
+            (0..129)
+                .map(|i| (Venue::Binance, format!("S{i}")))
+                .collect(),
+        ] {
+            assert_eq!(
+                ObservationReceipt::validate_scope(&invalid),
+                Err(ObservationError::Scope)
+            );
+        }
+        let max = (0..128)
+            .map(|i| (Venue::Binance, format!("S{i}")))
+            .collect::<Vec<_>>();
+        assert_eq!(ObservationReceipt::validate_scope(&max), Ok(()));
+    }
+
+    #[test]
     fn bounded_history_and_independently_selected_scope() {
         let scope = scope();
         let records = vec![trade(11, 1, 1); MAX_RECORDS + 1];
