@@ -35,7 +35,9 @@ pub struct ContinuedTimerOpening<'a> {
 
 impl ContinuedTimerOpening<'_> {
     /// Common preflight for runtime and detached execution-free verification.
-    fn validate(&self) -> Result<(), ApexesError> {
+    /// Call before reading a candidate capture; this does not authenticate the
+    /// checkpoint or grant recovery authority.
+    pub fn validate(&self) -> Result<(), ApexesError> {
         self.checkpoint.validate_metadata().map_err(refused)?;
         self.expected.validate_metadata().map_err(refused)?;
         self.previous

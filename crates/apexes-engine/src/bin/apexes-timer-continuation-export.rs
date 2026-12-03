@@ -64,6 +64,7 @@ fn retain(cli: Cli) -> io::Result<()> {
         previous: &previous,
         scope: &scope,
     };
+    opening.validate().map_err(io::Error::other)?;
     let capture = ContinuedTimerCapture::decode_verified(
         &read_bounded_regular(&cli.capture, ContinuedTimerCapture::MAX_DURABLE_BYTES)?,
         &cli.expected_sha256,
