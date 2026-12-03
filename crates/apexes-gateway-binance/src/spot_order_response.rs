@@ -84,6 +84,7 @@ pub(super) fn cancel(body: &str, order: &Order) -> Result<i64, String> {
 struct Execution {
     symbol: String,
     order_id: i64,
+    client_order_id: String,
     side: String,
     status: String,
     orig_qty: Decimal,
@@ -110,6 +111,9 @@ pub(super) fn execution(
                 Side::Buy => "BUY",
                 Side::Sell => "SELL",
             }
+        || response.client_order_id.is_empty()
+        || response.client_order_id.len() > 36
+        || (response.status != "CANCELED" && response.client_order_id != order.id.0.to_string())
         || response.orig_qty != quantity
         || response.executed_qty < Decimal::ZERO
         || response.executed_qty > quantity

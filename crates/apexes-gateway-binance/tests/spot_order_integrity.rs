@@ -76,8 +76,8 @@ fn cancel_reply(order: &Order) -> Value {
            "clientOrderId":"exchange-generated-cancel-id","status":"CANCELED"})
 }
 
-fn execution_reply() -> Value {
-    json!({"symbol":"BTCUSDT","orderId":123,"side":"BUY","origQty":"1",
+fn execution_reply(order: &Order) -> Value {
+    json!({"symbol":"BTCUSDT","orderId":123,"clientOrderId":order.id.0.to_string(),"side":"BUY","origQty":"1",
            "status":"PARTIALLY_FILLED","executedQty":"0.25"})
 }
 
@@ -198,7 +198,7 @@ async fn invalid_scope_and_exchange_id_do_not_send_order_requests() {
 #[tokio::test]
 async fn status_and_execution_refuse_same_invalid_snapshot() {
     let order = selected();
-    let reply = execution_reply();
+    let reply = execution_reply(&order);
     let mut missing = reply.clone();
     missing.as_object_mut().unwrap().remove("origQty");
     for value in [
@@ -206,6 +206,7 @@ async fn status_and_execution_refuse_same_invalid_snapshot() {
         mutate(&reply, "symbol", json!("ETHUSDT")),
         mutate(&reply, "orderId", json!(124)),
         mutate(&reply, "side", json!("SELL")),
+        mutate(&reply, "clientOrderId", json!("other")),
         mutate(&reply, "origQty", json!("2")),
         mutate(&reply, "executedQty", json!("-0.01")),
         mutate(&reply, "executedQty", json!("1.01")),
@@ -242,11 +243,13 @@ async fn valid_execution_states_include_cancelled_partial_fill() {
         ("REJECTED", "0", OrderStatus::Rejected),
     ] {
         let (server, gateway) = setup().await;
-        let mut response = execution_reply();
+        let mut response = execution_reply(&order);
         response["status"] = json!(wire_status);
         response["executedQty"] = json!(quantity);
         // Query by exchange ID: cancellation may have changed client ID.
-        response["clientOrderId"] = json!("exchange-generated-cancel-id");
+        if wire_status == "CANCELED" {
+            response["clientOrderId"] = json!("exchange-generated-cancel-id");
+        }
         Mock::given(method("GET"))
             .and(path("/api/v3/order"))
             .and(query_param("orderId", "123"))

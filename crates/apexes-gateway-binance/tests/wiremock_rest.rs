@@ -68,7 +68,7 @@ async fn authoritative_execution_snapshot_requires_identity_and_cumulative_quant
     Mock::given(method("GET")).and(path("/api/v3/order"))
         .and(query_param("symbol", "BTCUSDT")).and(query_param("orderId", "12345"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "orderId": 12345, "symbol": "BTCUSDT", "side": "BUY", "origQty": "1", "status": "PARTIALLY_FILLED", "executedQty": "0.25"
+            "orderId": 12345, "symbol": "BTCUSDT", "clientOrderId": order.id.0.to_string(), "side": "BUY", "origQty": "1", "status": "PARTIALLY_FILLED", "executedQty": "0.25"
         }))).expect(1).mount(&server).await;
     let gateway = gateway_against(&server).await;
     let snapshot = gateway.query_order_execution(&order).await.unwrap();
