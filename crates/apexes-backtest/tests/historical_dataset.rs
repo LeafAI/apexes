@@ -2012,6 +2012,148 @@ mod collector_reconciliation {
         assert!(verify_capture_replay(bundle, wrong).await.is_err());
     }
 
+    #[tokio::test]
+    async fn selected_capture_repeatability_pins_inputs_and_callback_order() {
+        use apexes_backtest::collector_replay::{
+            CaptureReplaySelection, qualify_capture_repeatability,
+        };
+        let (journal, batches, events, _) = reconnect_fixture();
+        let bundle =
+            apexes_backtest::collector_receipts::qualify_export(&journal, &batches).unwrap();
+        let raw = serde_json::to_vec(&bundle).unwrap();
+        let instrument = serde_json::to_vec(&config().instruments[0]).unwrap();
+        let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let selection = CaptureReplaySelection {
+            schema_version: 1,
+            bundle_sha256: hash(&raw),
+            instrument_sha256: hash(&instrument),
+            namespace: uuid::Uuid::from_u128(42),
+            runs: 3,
+        };
+        let receipt = qualify_capture_repeatability(selection.clone(), &raw, &instrument)
+            .await
+            .unwrap();
+        assert_eq!(receipt.runs_verified, 3);
+        assert_eq!(receipt.replay.events_observed, events.len());
+        assert_eq!(receipt.replay.fills, 0);
+        assert_eq!(receipt.selection, selection);
+        assert!(!receipt.replay.independently_attested);
+        assert_eq!(receipt.canonical_report_sha256.len(), 64);
+        assert_eq!(receipt.callback_trace_sha256.len(), 64);
+        assert_eq!(
+            receipt,
+            qualify_capture_repeatability(selection.clone(), &raw, &instrument)
+                .await
+                .unwrap()
+        );
+        let mut altered = raw.clone();
+        altered.push(b' ');
+        assert!(
+            qualify_capture_repeatability(selection.clone(), &altered, &instrument)
+                .await
+                .unwrap_err()
+                .contains("digest mismatch")
+        );
+        let mut altered_instrument = instrument.clone();
+        altered_instrument.push(b' ');
+        assert!(
+            qualify_capture_repeatability(selection.clone(), &raw, &altered_instrument)
+                .await
+                .unwrap_err()
+                .contains("digest mismatch")
+        );
+        for invalid in [
+            CaptureReplaySelection {
+                runs: 1,
+                ..selection.clone()
+            },
+            CaptureReplaySelection {
+                runs: 6,
+                ..selection.clone()
+            },
+            CaptureReplaySelection {
+                namespace: uuid::Uuid::nil(),
+                ..selection.clone()
+            },
+            CaptureReplaySelection {
+                schema_version: 2,
+                ..selection.clone()
+            },
+        ] {
+            assert!(
+                qualify_capture_repeatability(invalid, b"", b"")
+                    .await
+                    .unwrap_err()
+                    .contains("invalid capture replay selection")
+            );
+        }
+        let mut tampered = bundle;
+        tampered.events.swap(0, 4);
+        let changed = serde_json::to_vec(&tampered).unwrap();
+        assert!(
+            qualify_capture_repeatability(
+                CaptureReplaySelection {
+                    bundle_sha256: hash(&changed),
+                    ..selection
+                },
+                &changed,
+                &instrument
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn selected_capture_repeatability_cli_emits_receipt_only_on_success() {
+        use apexes_backtest::collector_replay::CaptureReplaySelection;
+        let (journal, batches, _, _) = reconnect_fixture();
+        let bundle =
+            apexes_backtest::collector_receipts::qualify_export(&journal, &batches).unwrap();
+        let raw = serde_json::to_vec(&bundle).unwrap();
+        let instrument = serde_json::to_vec(&config().instruments[0]).unwrap();
+        let selection = CaptureReplaySelection {
+            schema_version: 1,
+            bundle_sha256: format!("{:x}", Sha256::digest(&raw)),
+            instrument_sha256: format!("{:x}", Sha256::digest(&instrument)),
+            namespace: uuid::Uuid::from_u128(42),
+            runs: 2,
+        };
+        let dir =
+            std::env::temp_dir().join(format!("apexes-repeatability-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let sp = dir.join("selection.json");
+        let bp = dir.join("bundle.json");
+        let ip = dir.join("instrument.json");
+        std::fs::write(&sp, serde_json::to_vec(&selection).unwrap()).unwrap();
+        std::fs::write(&bp, &raw).unwrap();
+        std::fs::write(&ip, &instrument).unwrap();
+        let run = || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_historical-manifest"))
+                .arg("qualify-collector-repeatability")
+                .arg(&sp)
+                .arg(&bp)
+                .arg(&ip)
+                .output()
+                .unwrap()
+        };
+        let result = run();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(receipt["runs_verified"], 2);
+        assert_eq!(receipt["replay"]["events_observed"], 5);
+        assert_eq!(result.stdout, run().stdout);
+        std::fs::write(&sp, vec![b' '; 4097]).unwrap();
+        let refused = run();
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn smoke_replay_cli_round_trip_and_no_success_for_tampered_receipt() {
         use apexes_backtest::collector_receipts::qualify_export;

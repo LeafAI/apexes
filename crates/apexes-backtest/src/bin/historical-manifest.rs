@@ -15,8 +15,53 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Box<dyn std::e
     ))?)
 }
 
+fn read_bounded(path: &Path, maximum: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(maximum as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > maximum {
+        return Err(io::Error::other("capture replay input exceeds capacity"));
+    }
+    Ok(bytes)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == "qualify-collector-repeatability")
+    {
+        use apexes_backtest::collector_replay::{
+            CaptureReplaySelection, MAX_CAPTURE_REPLAY_BUNDLE_BYTES,
+            MAX_CAPTURE_REPLAY_INSTRUMENT_BYTES, MAX_CAPTURE_REPLAY_SELECTION_BYTES,
+            qualify_capture_repeatability,
+        };
+        if args.len() != 4 {
+            return Err("usage: historical-manifest qualify-collector-repeatability <selection.json> <qualified.json> <instrument.json>".into());
+        }
+        let selection: CaptureReplaySelection = serde_json::from_slice(&read_bounded(
+            Path::new(&args[1]),
+            MAX_CAPTURE_REPLAY_SELECTION_BYTES,
+        )?)?;
+        selection.validate().map_err(io::Error::other)?;
+        let bundle = read_bounded(Path::new(&args[2]), MAX_CAPTURE_REPLAY_BUNDLE_BYTES)?;
+        let instrument = read_bounded(Path::new(&args[3]), MAX_CAPTURE_REPLAY_INSTRUMENT_BYTES)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let receipt = runtime
+            .block_on(qualify_capture_repeatability(
+                selection,
+                &bundle,
+                &instrument,
+            ))
+            .map_err(io::Error::other)?;
+        let mut out = io::stdout().lock();
+        serde_json::to_writer_pretty(&mut out, &receipt)?;
+        writeln!(out)?;
+        return Ok(());
+    }
     if args.first().is_some_and(|arg| arg == "qualify-collector") {
         if args.len() != 2 {
             return Err("usage: historical-manifest qualify-collector <journal.jsonl> (APEXES_CAPTURE_CLICKHOUSE_URL required)".into());
@@ -85,7 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || args[0] == "build-ranges"
                 || args[0] == "migrate-observation"))
     {
-        return Err("usage: historical-manifest seal <definition.json> <events.json> | seal-observation <definition.json> <ordered-events.json> | migrate-observation <v1-manifest.json> <v1-events.json> <new-version> | verify <manifest.json> <events.json> | verify-coverage <manifest.json> <events.json> <coverage.json> | normalize <definition.json> <events.json> <identity-policy.json> | verify-ranges <manifest.json> <events.json> <ranges.json> | build-ranges <manifest.json> <events.json> <contracts.json> | reconcile-collector <journal.jsonl> <batches.json> | qualify-collector <journal.jsonl> | verify-collector-replay <qualified.json> <instrument.json> | fingerprint-replay <backtest-report.json>".into());
+        return Err("usage: historical-manifest seal <definition.json> <events.json> | seal-observation <definition.json> <ordered-events.json> | migrate-observation <v1-manifest.json> <v1-events.json> <new-version> | verify <manifest.json> <events.json> | verify-coverage <manifest.json> <events.json> <coverage.json> | normalize <definition.json> <events.json> <identity-policy.json> | verify-ranges <manifest.json> <events.json> <ranges.json> | build-ranges <manifest.json> <events.json> <contracts.json> | reconcile-collector <journal.jsonl> <batches.json> | qualify-collector <journal.jsonl> | verify-collector-replay <qualified.json> <instrument.json> | qualify-collector-repeatability <selection.json> <qualified.json> <instrument.json> | fingerprint-replay <backtest-report.json>".into());
     }
     if args[0] == "reconcile-collector" && args.len() == 3 {
         let journal = std::fs::read_to_string(Path::new(&args[1]))?;
