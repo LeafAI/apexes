@@ -569,12 +569,33 @@ fn monitoring_summary(
             ),
         ));
     }
-    if view.valuation_unavailable && state.snapshot.as_ref().is_some_and(|s| !s.equity_priced) {
-        ui.colored_label(
-            palette.warn,
-            "Valuation incomplete - check missing asset prices",
-        );
+    let session_scope = state
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.identity.as_ref())
+        .map(|identity| identity.session_id.as_str())
+        .filter(|session_id| !session_id.is_empty())
+        .unwrap_or(&state.engine_url);
+    let alerts = view.alerts(session_scope, state.snapshot.as_ref());
+    let active_ids: std::collections::BTreeSet<_> =
+        alerts.iter().map(|alert| alert.id.as_str()).collect();
+    state.retain_active_alerts(&active_ids);
+    if !alerts.is_empty() {
+        ui.collapsing("Actionable alerts (local acknowledgement only)", |ui| {
+            for alert in &alerts {
+                ui.horizontal(|ui| {
+                    ui.colored_label(palette.warn, &alert.message);
+                    if state.acknowledged_alerts.contains(&alert.id) {
+                        ui.label("Acknowledged");
+                    } else if ui.button("Acknowledge").clicked() {
+                        state.acknowledge_alert(alert.id.clone());
+                    }
+                });
+            }
+        });
     }
+    // Keep the compact at-a-glance warnings visible even while the detailed
+    // acknowledgement panel is collapsed.
     let prefix = if current { "" } else { "Last known: " };
     if let Some(reason) = view.latest_rejection {
         ui.colored_label(
@@ -592,6 +613,12 @@ fn monitoring_summary(
                 "{prefix}Limits reached: {} - review exposure before resuming",
                 view.exhausted_limits.join(", ")
             ),
+        );
+    }
+    if view.valuation_unavailable && state.snapshot.as_ref().is_some_and(|s| !s.equity_priced) {
+        ui.colored_label(
+            palette.warn,
+            "Valuation incomplete - check missing asset prices",
         );
     }
 }
@@ -917,6 +944,7 @@ impl OperatorApp {
         state
             .monitoring
             .set_thresholds(preferences.monitoring_thresholds());
+        state.acknowledged_alerts = preferences.acknowledged_alerts().clone();
         Self {
             state,
             events: Some(events),
@@ -964,14 +992,15 @@ impl OperatorApp {
 impl OperatorApp {
     /// Draws the console and forwards the operator's commands. Used by the
     /// standalone binary (via `eframe::App`) and by the launcher shell.
-    fn persist_monitoring_thresholds(&self, thresholds: MonitoringThresholds) {
+    fn persist_monitoring_preferences(&self) {
         let Some(path) = &self.preferences_path else {
             return;
         };
         let mut preferences = crate::preferences::UiPreferences::load(path);
-        preferences.set_monitoring_thresholds(thresholds);
+        preferences.set_monitoring_thresholds(self.state.monitoring.thresholds());
+        preferences.set_acknowledged_alerts(self.state.acknowledged_alerts.clone());
         if let Err(error) = preferences.save(path) {
-            tracing::warn!(%error, path = %path.display(), "could not save monitoring thresholds");
+            tracing::warn!(%error, path = %path.display(), "could not save monitoring preferences");
         }
     }
 
@@ -981,11 +1010,13 @@ impl OperatorApp {
         if self.state.engine_url != self.engine_url {
             self.state.engine_url.clone_from(&self.engine_url);
         }
-        let before = self.state.monitoring.thresholds();
+        let before_thresholds = self.state.monitoring.thresholds();
+        let before_acknowledgements = self.state.acknowledged_alerts.clone();
         let commands = show(ui, &mut self.state);
-        let after = self.state.monitoring.thresholds();
-        if before != after {
-            self.persist_monitoring_thresholds(after);
+        if before_thresholds != self.state.monitoring.thresholds()
+            || before_acknowledgements != self.state.acknowledged_alerts
+        {
+            self.persist_monitoring_preferences();
         }
         if let Some(tx) = &self.commands {
             for command in commands {
@@ -1045,6 +1076,9 @@ mod monitoring_preferences_tests {
         let mut preferences = crate::preferences::UiPreferences::default();
         let initial = MonitoringThresholds::new(24, 17).unwrap();
         preferences.set_monitoring_thresholds(initial);
+        let existing_ack = "session-a:heartbeat:stale".to_string();
+        preferences
+            .set_acknowledged_alerts(std::collections::BTreeSet::from([existing_ack.clone()]));
         preferences.save(&path).unwrap();
 
         let (_event_tx, event_rx) = mpsc::unbounded_channel();
@@ -1058,13 +1092,20 @@ mod monitoring_preferences_tests {
             Some(path.clone()),
         );
         assert_eq!(app.state().monitoring.thresholds(), initial);
+        assert!(app.state().acknowledged_alerts.contains(&existing_ack));
 
         let changed = MonitoringThresholds::new(41, 9).unwrap();
         app.state.monitoring.set_thresholds(changed);
-        app.persist_monitoring_thresholds(changed);
-        assert_eq!(
-            crate::preferences::UiPreferences::load(&path).monitoring_thresholds(),
-            changed
+        app.state
+            .acknowledged_alerts
+            .insert("session-a:heartbeat:stale".into());
+        app.persist_monitoring_preferences();
+        let saved = crate::preferences::UiPreferences::load(&path);
+        assert_eq!(saved.monitoring_thresholds(), changed);
+        assert!(
+            saved
+                .acknowledged_alerts()
+                .contains("session-a:heartbeat:stale")
         );
         std::fs::remove_file(path).ok();
     }

@@ -12,7 +12,7 @@
 //! - **Nothing is sent while disconnected**, so a stale click can never be
 //!   replayed against a reconnected engine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use apexes_backtest::{SessionCommand, SessionSnapshot};
 use apexes_engine::{EngineStatus, SessionMessage};
@@ -100,6 +100,8 @@ pub struct OperatorState {
     pub snapshot: Option<SessionSnapshot>,
     pub status: Option<EngineStatus>,
     pub monitoring: crate::operator_monitoring::OperatorMonitoring,
+    /// Local acknowledgements for currently active monitoring alerts.
+    pub acknowledged_alerts: BTreeSet<String>,
     /// Latest refusal/engine error, shown until the next successful action.
     pub notice: Option<String>,
     /// An action awaiting the operator's confirmation.
@@ -153,6 +155,17 @@ impl OperatorState {
 
     pub fn connected(&self) -> bool {
         self.connection == ConnectionStatus::Connected
+    }
+
+    pub fn acknowledge_alert(&mut self, id: String) {
+        if !id.trim().is_empty() && id.len() <= 512 {
+            self.acknowledged_alerts.insert(id);
+        }
+    }
+
+    pub fn retain_active_alerts(&mut self, active_ids: &BTreeSet<&str>) {
+        self.acknowledged_alerts
+            .retain(|id| active_ids.contains(id.as_str()));
     }
 
     /// True only once the engine has said this connection is an operator.
@@ -470,5 +483,21 @@ mod tests {
         assert!(!s.paused());
         s.apply(SessionMessage::Snapshot(snapshot(&[], true)));
         assert!(s.paused());
+    }
+}
+
+#[cfg(test)]
+mod alert_acknowledgement_tests {
+    use super::*;
+
+    #[test]
+    fn acknowledgement_is_retained_until_its_alert_clears() {
+        let mut state = OperatorState::default();
+        let id = "session-a:heartbeat:stale".to_string();
+        state.acknowledge_alert(id.clone());
+        state.retain_active_alerts(&BTreeSet::from([id.as_str()]));
+        assert!(state.acknowledged_alerts.contains(&id));
+        state.retain_active_alerts(&BTreeSet::new());
+        assert!(!state.acknowledged_alerts.contains(&id));
     }
 }
