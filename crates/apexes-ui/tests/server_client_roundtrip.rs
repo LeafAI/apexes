@@ -161,3 +161,55 @@ async fn client_exits_when_event_receiver_is_dropped_while_feed_idle() {
     assert_eq!(*status_rx.borrow(), ConnectionStatus::Disconnected);
     server.abort();
 }
+
+#[tokio::test]
+async fn depth_endpoint_resets_then_delivers_observations_in_order() {
+    use apexes_core::{DepthUpdate, PriceLevel};
+    let mock = MockMarketDataProvider::new();
+    let handle = mock.handle();
+    let bus = Arc::new(MarketEventBus::new(Box::new(mock)));
+    let app = apexes_ui::server::build_app(bus, vec![btc_usdt()]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws/depth", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (status_tx, _status_rx) = watch::channel(ConnectionStatus::default());
+    let client = tokio::spawn(apexes_ui::client::run(url, tx, status_tx));
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(event, MarketEvent::Depth(d) if d.symbol == "BTCUSDT" && d.is_invalidation()));
+    let snapshot = DepthUpdate {
+        symbol: "BTCUSDT".into(),
+        venue: Venue::Binance,
+        bids: vec![PriceLevel {
+            price: dec!(99),
+            quantity: dec!(1),
+        }],
+        asks: vec![PriceLevel {
+            price: dec!(101),
+            quantity: dec!(2),
+        }],
+        sequence: Some(1),
+        source_range: None,
+        is_snapshot: true,
+        timestamp: chrono::Utc::now(),
+    };
+    let mut delta = snapshot.clone();
+    delta.is_snapshot = false;
+    delta.sequence = Some(2);
+    delta.bids[0].quantity = dec!(0);
+    for depth in [snapshot, delta] {
+        handle.push_event(MarketEvent::Depth(depth.clone()));
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, MarketEvent::Depth(depth));
+    }
+    client.abort();
+    server.abort();
+}

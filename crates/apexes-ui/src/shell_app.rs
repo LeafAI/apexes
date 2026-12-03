@@ -241,6 +241,28 @@ impl ShellApp {
     fn body(&mut self, ui: &mut egui::Ui) {
         match self.tabs.active().clone() {
             View::Launcher => {
+                let now = Instant::now();
+                let wall = chrono::Utc::now();
+                let rows: Vec<_> = self
+                    .consoles
+                    .iter()
+                    .map(|c| {
+                        crate::session_overview::SessionOverview::from_state(
+                            &c.id,
+                            c.app.state(),
+                            now,
+                            wall,
+                        )
+                    })
+                    .collect();
+                let mut focus = None;
+                ui.collapsing("Multi-session monitoring", |ui| {
+                    focus = crate::session_overview::show(ui, &rows);
+                });
+                if let Some(id) = focus {
+                    self.tabs.focus(View::Console(id));
+                    return;
+                }
                 let pending = self.shell.pending_stop.clone();
                 let actions =
                     crate::launcher_view::show(ui, &mut self.shell.launcher, pending.as_deref());
