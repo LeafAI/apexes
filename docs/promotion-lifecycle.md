@@ -67,3 +67,42 @@ actual executable/configuration at dispatch without a race, independently
 qualifying historical datasets and live rollback/position reconciliation
 remain open. There is no deployment side effect in this module. The
 authoritative feature row remains unchanged.
+
+## Portable historical authorization audit
+
+`PromotionStore::export_audit` reads an existing strategy stream in a
+repeatable-read, read-only PostgreSQL transaction. It does not create a
+missing strategy or alter the authorization journal. The export is bounded
+to 10,000 entries and 32 MiB of raw operation/entry text. Preserve its
+`AuditSelection` (strategy, sequence and SHA-256 digest) independently of the
+serialized `PromotionAudit` JSON. The digest binds the strategy, each ordinal,
+operation identity and exact retained entry bytes using length framing.
+
+```sh
+cargo run --locked -p apexes-strategy-registry --bin verify-promotion-audit -- \
+  selected-audit.json promotion-audit.json
+```
+
+The verifier bounds the selection to 4 KiB and bundle to 128 MiB, checks
+contiguous ordinals, distinct operation identities, matching strategy and
+replayed historical decisions, then matches the independently selected digest.
+It emits historical state and applied/refused counts, not a fresh approval,
+artifact revalidation, deployment authorization or externally authenticated
+attestation. A valid historical prefix remains historical after later changes.
+Transfer sensitive journal contents securely.
+
+2026-12-03: 13 registry unit tests and one real synthetic validation receipt
+integration test passed; the new export test passed against a disposable
+socket-only PostgreSQL qualification cluster. Strict all-target Clippy and
+formatting passed. Seven pre-existing service-dependent tests were not run
+locally. Live deployment enforcement and actual rollback remain open.
+
+Use `PromotionAudit::encode(&selection)` for a verified, bounded wire bundle;
+the encoder refuses a mismatched selection and caps serialized output at
+128 MiB, including JSON escaping. The offline CLI also passed an end-to-end
+check with an actual PostgreSQL-exported empty historical stream, refusing
+an independently mismatched digest and oversized selection without stdout.
+The nonempty promotion/rollback replay fixture and database export/extension
+case remain separately qualified. Final local results: 13 registry unit,
+one validation receipt integration and two disposable PostgreSQL tests passed;
+strict all-target Clippy passed.
