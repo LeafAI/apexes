@@ -183,14 +183,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m unittest discover -s scripts -p test_clickhouse_recovery.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p "test_clickhouse_recovery*.py" -v
           mkdir -p qualification-evidence
-          python3 scripts/qualify_clickhouse_backup.py | tee qualification-evidence/synthetic-clickhouse-recovery.json
+          python3 scripts/qualify_clickhouse_backup.py --retain-archive qualification-evidence/synthetic-clickhouse.zip | tee qualification-evidence/synthetic-clickhouse-recovery.json
+          receipt=qualification-evidence/synthetic-clickhouse-recovery.json
+          digest=$(sha256sum "$receipt" | cut -d ' ' -f 1)
+          python3 scripts/verify_clickhouse_recovery_archive.py --receipt "$receipt" --archive qualification-evidence/synthetic-clickhouse.zip --sha256 "$digest" | tee qualification-evidence/synthetic-clickhouse-archive-review.json
       - uses: actions/upload-artifact@v4
         with:
           name: synthetic-clickhouse-recovery
           overwrite: true
-          path: qualification-evidence/synthetic-clickhouse-recovery.json
+          path: |
+            qualification-evidence/synthetic-clickhouse-recovery.json
+            qualification-evidence/synthetic-clickhouse.zip
+            qualification-evidence/synthetic-clickhouse-archive-review.json
           if-no-files-found: error
           retention-days: 30
       - name: Retain ClickHouse receipt for cross-job binding
