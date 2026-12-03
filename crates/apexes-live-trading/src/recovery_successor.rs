@@ -608,6 +608,7 @@ mod tests {
                 fill_count: 0,
                 journal_sha256: "b".repeat(64),
                 capture_sha256: Some("c".repeat(64)),
+                ems: None,
             },
         )
         .unwrap()

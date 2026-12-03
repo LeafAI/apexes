@@ -589,6 +589,7 @@ mod tests {
             fill_count: 3,
             journal_sha256: "c".repeat(64),
             capture_sha256: Some("d".repeat(64)),
+            ems: None,
         }
     }
     fn rows() -> Vec<FeeReferenceObservation> {

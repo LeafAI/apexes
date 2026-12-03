@@ -55,6 +55,7 @@ impl RecoveryTurnoverReceipt {
             fill_count: 0,
             journal_sha256: previous.journal_sha256.clone(),
             capture_sha256: Some(attachment_sha256.to_owned()),
+            ems: None,
         };
         let bytes = serde_json::to_vec(&(owner_sha256, original_claim, previous, &next))
             .map_err(|_| E::Corrupt)?;

@@ -53,6 +53,8 @@ LIFECYCLE_TESTS = (
     "lifecycle_recovery::restarted_live_loop_seeds_owned_inventory_without_replaying_old_callbacks",
     "strategy_recovery::coherent::incomplete_fill_and_terminal_callback_prefixes_never_publish",
     "strategy_recovery::coherent::zero_fill_terminal_callback_is_included_in_the_coherent_boundary",
+    "strategy_recovery::coherent::ems_checkpoint::completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary",
+    "strategy_recovery::coherent::ems_checkpoint::ems_checkpoint_refuses_parent_callback_phase_mismatch_and_preserves_head",
     "lifecycle_recovery::ems_dispatch::repaired_ems_child_delivers_ordered_callbacks_after_live_runner_restart",
     "lifecycle_recovery::ems_dispatch::missing_ems_child_is_recreated_once_before_live_callbacks",
     "lifecycle_recovery::ems_dispatch::restarted_ems_child_missing_at_exchange_remains_open_without_callbacks",
@@ -60,7 +62,7 @@ LIFECYCLE_TESTS = (
 )
 DISPATCH_TESTS = (
     "unresolved_child_marker_refuses_restart_without_submitting_replacement",
-    "child_link_write_failure_latches_halt_and_preserves_pending_marker",
+    "child_link_write_failure_is_repaired_on_restart_without_duplicate_submission",
 )
 EMS_TEST_DATABASE = "APEXES_EMS_TEST_POSTGRES_URL"
 TEST_DATABASE = "APEXES_STRATEGY_RECOVERY_TEST_POSTGRES_URL"

@@ -30,7 +30,7 @@ class QualificationTests(unittest.TestCase):
                   recovery.SCHEMA_GUARD_TESTS, recovery.CANCELLATION_TESTS,
                   recovery.CONCURRENCY_TESTS, recovery.LIFECYCLE_TESTS, recovery.DISPATCH_TESTS)
         all_tests = sum(suites, ())
-        self.assertEqual([len(s) for s in suites], [6, 4, 2, 4, 4, 8, 2])
+        self.assertEqual([len(s) for s in suites], [6, 4, 2, 4, 4, 10, 2])
         self.assertEqual(len(all_tests), len(set(all_tests)))
         for name, expected in zip(("timer", "transport", "schema-guard", "cancellation", "concurrency", "lifecycle", "dispatch", "all"),
                                   suites + (all_tests,)):

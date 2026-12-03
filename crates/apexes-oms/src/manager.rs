@@ -340,7 +340,7 @@ impl OrderManager {
         .await
     }
 
-    /// Same stop-only checkpoint contract, retaining optional inspection bytes
+    /// Same direct-only stop contract as before, retaining optional inspection bytes
     /// atomically. The bytes are evidence, never a startup authorization.
     pub async fn publish_coherent_strategy_checkpoint_with_capture(
         &mut self,
@@ -351,15 +351,69 @@ impl OrderManager {
         envelope: &[u8],
         capture: Option<&[u8]>,
     ) -> Result<crate::CoherentCheckpointReceipt, crate::CheckpointStoreError> {
+        self.publish_coherent_strategy_checkpoint_with_capture_and_parent_callbacks(
+            previous,
+            cursor,
+            run_scope,
+            last_intent,
+            envelope,
+            capture,
+            &[],
+        )
+        .await
+    }
+
+    /// Publish a stop checkpoint whose complete current-run EMS parent
+    /// callback prefix is supplied by the unified loop after callbacks return.
+    pub async fn publish_coherent_strategy_checkpoint_with_parent_callbacks(
+        &mut self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        run_scope: Uuid,
+        last_intent: u64,
+        envelope: &[u8],
+        parents: &[apexes_strategy::ParentCallbackCheckpoint],
+    ) -> Result<crate::CoherentCheckpointReceipt, crate::CheckpointStoreError> {
+        self.publish_coherent_strategy_checkpoint_with_capture_and_parent_callbacks(
+            previous,
+            cursor,
+            run_scope,
+            last_intent,
+            envelope,
+            None,
+            parents,
+        )
+        .await
+    }
+
+    /// Capture variant. Strategy state, its returned EMS parent callback
+    /// prefix and the locked OMS/EMS journal are committed in one transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_coherent_strategy_checkpoint_with_capture_and_parent_callbacks(
+        &mut self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        run_scope: Uuid,
+        last_intent: u64,
+        envelope: &[u8],
+        capture: Option<&[u8]>,
+        parents: &[apexes_strategy::ParentCallbackCheckpoint],
+    ) -> Result<crate::CoherentCheckpointReceipt, crate::CheckpointStoreError> {
         use crate::{CheckpointStoreError, store::CompletedPrefix};
         let healthy = self.kill_switch.as_ref().is_some_and(|gate| {
             gate.phase() == Some(crate::SessionPhase::Running) && !gate.is_engaged()
         });
-        // The existing preflight prunes cached reservations for orders
-        // which have left the working set. Do the same here; the durable
-        // witness independently refuses every unresolved/working order.
         self.spot_reservations
             .retain(|id, _| self.open_orders.contains_key(id));
+        let mut parent_callbacks = parents
+            .iter()
+            .map(|parent| crate::EmsParentCallbackReceipt {
+                parent_id: parent.parent_id.0,
+                intent_ordinal: parent.intent_id.0,
+                phase: parent.phase.as_str().to_owned(),
+            })
+            .collect::<Vec<_>>();
+        parent_callbacks.sort_by_key(|parent| parent.parent_id);
         let prefix = self
             .fill_delivery
             .as_ref()
@@ -386,6 +440,7 @@ impl OrderManager {
                 last_intent,
                 fill_sequence: d.notification_checkpoint,
                 terminal_sequence: d.terminal_checkpoint,
+                parent_callbacks,
             });
         let result = match prefix {
             Some(prefix) => {
@@ -395,8 +450,6 @@ impl OrderManager {
             }
             None => Err(CheckpointStoreError::Boundary),
         };
-        // One publication attempt per claimed manager, even after an
-        // uncertain result. The independent verifier can inspect evidence.
         self.claimed_checkpoint = None;
         if result.is_err() {
             self.report_health_fault("coherent strategy checkpoint publication refused");
@@ -460,6 +513,7 @@ impl OrderManager {
             last_intent,
             fill_sequence: d.notification_checkpoint,
             terminal_sequence: d.terminal_checkpoint,
+            parent_callbacks: Vec::new(),
         })
     }
 

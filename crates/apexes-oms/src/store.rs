@@ -20,7 +20,8 @@ mod checkpoint_store;
 pub(crate) use checkpoint_store::CompletedPrefix;
 pub use checkpoint_store::{
     BatchCommitState, BatchPublicationError, CheckpointStoreError, CoherentCheckpointReceipt,
-    CoherentRecoverySnapshot, RecoveryTurnoverReceipt, RollbackBatchMember,
+    CoherentRecoverySnapshot, EmsCheckpointReceipt, EmsParentCallbackReceipt,
+    RecoveryTurnoverReceipt, RollbackBatchMember,
 };
 
 #[path = "fill_reconciliation.rs"]
@@ -1226,6 +1227,7 @@ mod connected_identity_tests {
             fill_count: 0,
             journal_sha256: "c".repeat(64),
             capture_sha256: None,
+            ems: None,
         };
         assert!(matches!(
             store.verify_coherent_boundary(&receipt).await,

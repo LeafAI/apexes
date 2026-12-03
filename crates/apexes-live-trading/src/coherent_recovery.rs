@@ -2064,6 +2064,7 @@ mod tests {
             fill_count: 1,
             journal_sha256: "e".repeat(64),
             capture_sha256: None,
+            ems: None,
         };
         (selection, boundary)
     }

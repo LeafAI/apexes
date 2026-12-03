@@ -1699,8 +1699,6 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                                 if let (Some(queue), Some(hold)) = (&mut arrivals, admitted_hold) {
                                     queue.reserve_parent(parent_id, &intent, hold);
                                 }
-                                open_parent_orders
-                                    .insert(parent_id, apexes_strategy::ParentOrderStatus::Scheduling);
                                 // The parent order is what the strategy asked for and
                                 // what counts against the daily allowance; its child
                                 // orders are the executor's business.
@@ -1715,6 +1713,8 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                                 }
                                 correlation.bind_parent(parent_id,intent_id);
                                 strategy.on_parent_outcome(&ParentOutcome { intent_id, at: timestamp, kind: ParentOutcomeKind::Submitted { id: parent_id, intent: &intent } });
+                                open_parent_orders
+                                    .insert(parent_id, apexes_strategy::ParentOrderStatus::Scheduling);
                             }
                             Err(_) => {
                                 if let Some(journal)=submission_journal.as_deref_mut() {journal.end(crate::submission_journal::SubmissionResult::UncertainError)?;}
@@ -2108,6 +2108,19 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 .map_err(|error| ApexesError::InvalidBacktestConfig {
                     reason: format!("completed strategy checkpoint capture refused: {error}"),
                 })?;
+        let mut parent_callbacks = open_parent_orders
+            .iter()
+            .filter_map(|(id, status)| {
+                correlation
+                    .parent(*id)
+                    .map(|intent_id| apexes_strategy::ParentCallbackCheckpoint {
+                        parent_id: *id,
+                        intent_id,
+                        phase: apexes_strategy::ParentPhase::from(status),
+                    })
+            })
+            .collect::<Vec<_>>();
+        parent_callbacks.sort_by_key(|parent| parent.parent_id.0);
         let mut captured = observation_capture
             .map(|capture| capture.finish(cursor))
             .transpose()
@@ -2257,22 +2270,24 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 };
             if !published {
                 executor
-                    .publish_completed_checkpoint_with_capture(
+                    .publish_completed_checkpoint_with_capture_and_parent_callbacks(
                         &previous,
                         cursor,
                         correlation.last_intent(),
                         &envelope,
                         &bytes,
+                        &parent_callbacks,
                     )
                     .await?;
             }
         } else {
             executor
-                .publish_completed_checkpoint(
+                .publish_completed_checkpoint_with_parent_callbacks(
                     &previous,
                     cursor,
                     correlation.last_intent(),
                     &envelope,
+                    &parent_callbacks,
                 )
                 .await?;
         }
@@ -2739,7 +2754,6 @@ async fn preempt_simulated_orders(
     for id in ids {
         match ems.cancel_parent_order(id).await {
             Ok(()) => {
-                parents.insert(id, ParentOrderStatus::Cancelled);
                 queue.report.emergency_parents_cancelled += 1;
                 cancelled_parents.push(id);
             }
@@ -2777,7 +2791,9 @@ async fn preempt_simulated_orders(
                 current: ParentPhase::Cancelled,
             },
         });
+        parents.insert(id, ParentOrderStatus::Cancelled);
     }
+    queue.reconcile_parents(parents);
 }
 
 async fn refresh_open_parent_orders(
@@ -2794,8 +2810,7 @@ async fn refresh_open_parent_orders(
         match ems.parent_order_status(id).await {
             Ok(Some(status)) => {
                 let current = ParentPhase::from(&status);
-                if let Some(previous) = open_parent_orders.insert(id, status) {
-                    let previous = ParentPhase::from(&previous);
+                if let Some(previous) = open_parent_orders.get(&id).map(ParentPhase::from) {
                     if previous != current {
                         strategy.on_parent_outcome(&ParentOutcome {
                             intent_id: correlation.parent(id),
@@ -2807,15 +2822,17 @@ async fn refresh_open_parent_orders(
                             },
                         });
                     }
+                    open_parent_orders.insert(id, status);
                 }
             }
             Ok(None) => {
-                if open_parent_orders.remove(&id).is_some() {
+                if open_parent_orders.contains_key(&id) {
                     strategy.on_parent_outcome(&ParentOutcome {
                         intent_id: correlation.parent(id),
                         at,
                         kind: ParentOutcomeKind::Unavailable { id },
                     });
+                    open_parent_orders.remove(&id);
                 }
             }
             Err(_) => {

@@ -271,6 +271,7 @@ pub fn expected_batch_terminal(
         fill_count: m.fill_count,
         journal_sha256: m.journal_sha256.clone(),
         capture_sha256: Some(m.capture_sha256.clone()),
+        ems: None,
     }
 }
 

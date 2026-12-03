@@ -422,6 +422,7 @@ mod opening_tests {
             fill_count: 0,
             journal_sha256: "d".repeat(64),
             capture_sha256: None,
+            ems: None,
         };
         let scope = vec![(Venue::Binance, "BTCUSDT".into())];
         let records = [CompletedObservation {

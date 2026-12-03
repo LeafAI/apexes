@@ -4,6 +4,7 @@
 use super::*;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 const MAX_JOURNAL_ROWS: i64 = 100_000;
@@ -23,17 +24,40 @@ pub struct CoherentCheckpointReceipt {
     pub journal_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_sha256: Option<String>,
+    /// Exact EMS parents whose final synchronous strategy callbacks returned.
+    /// Absent for legacy direct-only boundaries, preserving their encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ems: Option<EmsCheckpointReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmsCheckpointReceipt {
+    pub parent_count: i64,
+    pub child_count: i64,
+    pub allocation_count: i64,
+    pub journal_sha256: String,
+    pub parent_callbacks: Vec<EmsParentCallbackReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmsParentCallbackReceipt {
+    pub parent_id: Uuid,
+    pub intent_ordinal: u64,
+    pub phase: String,
 }
 
 /// Constructed only from the manager's contiguous, process-local progress.
 /// The caller still owns the actual synchronous strategy observation and
 /// attempt callback boundary, not inferred from database rows.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct CompletedPrefix {
     pub run_scope: Uuid,
     pub last_intent: u64,
     pub fill_sequence: i64,
     pub terminal_sequence: i64,
+    pub parent_callbacks: Vec<EmsParentCallbackReceipt>,
 }
 
 pub(super) async fn migrate(pool: &PgPool) -> std::result::Result<(), OmsError> {
@@ -89,15 +113,15 @@ pub(super) async fn require_absent(tx: &mut Transaction<'_, Postgres>) -> Result
 // Locks prevent background writes between verification and publication.
 // NOWAIT deliberately refuses a busy boundary instead of holding the
 // manager lock while waiting on a competing database writer.
-async fn lock_journal(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+async fn lock_journal(tx: &mut Transaction<'_, Postgres>) -> Result<bool> {
     sqlx::query("SET LOCAL statement_timeout = '5s'")
         .execute(&mut **tx)
         .await?;
-    super::lock_execution_journal(tx, CheckpointStoreError::Boundary).await?;
+    let has_ems_schema = super::lock_checkpoint_journal(tx).await?;
     sqlx::query("SET LOCAL TIME ZONE 'UTC'")
         .execute(&mut **tx)
         .await?;
-    Ok(())
+    Ok(has_ems_schema)
 }
 
 async fn hash_rows(
@@ -137,6 +161,433 @@ async fn hash_rows(
         return Err(CheckpointStoreError::Corrupt);
     }
     Ok(())
+}
+
+async fn hash_child_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    count: i64,
+    digest: &mut Sha256,
+) -> Result<()> {
+    if !(0..=MAX_JOURNAL_ROWS).contains(&count) {
+        return Err(CheckpointStoreError::Boundary);
+    }
+    let mut after: Option<(Uuid, Uuid)> = None;
+    let mut seen = 0;
+    loop {
+        let rows: Vec<(Uuid, Uuid, Vec<u8>)> = sqlx::query_as(
+            "SELECT parent_order_id,child_order_id,sha256(convert_to(to_jsonb(t)::text,'UTF8'))
+             FROM parent_order_children t
+             WHERE ($1::uuid IS NULL OR (parent_order_id,child_order_id)>($1,$2))
+             ORDER BY parent_order_id,child_order_id LIMIT $3",
+        )
+        .bind(after.map(|key| key.0))
+        .bind(after.map(|key| key.1))
+        .bind(PAGE)
+        .fetch_all(&mut **tx)
+        .await?;
+        if rows.is_empty() {
+            break;
+        }
+        for (parent, child, hash) in rows {
+            if hash.len() != 32 || after.is_some_and(|previous| (parent, child) <= previous) {
+                return Err(CheckpointStoreError::Corrupt);
+            }
+            digest.update(parent.as_bytes());
+            digest.update(child.as_bytes());
+            digest.update(hash);
+            after = Some((parent, child));
+            seen += 1;
+            if seen > count {
+                return Err(CheckpointStoreError::Corrupt);
+            }
+        }
+    }
+    if seen != count {
+        return Err(CheckpointStoreError::Corrupt);
+    }
+    Ok(())
+}
+
+#[allow(clippy::type_complexity)]
+async fn ems_checkpoint_witness(
+    tx: &mut Transaction<'_, Postgres>,
+    prefix: &CompletedPrefix,
+    has_ems_schema: bool,
+) -> Result<Option<EmsCheckpointReceipt>> {
+    if !has_ems_schema {
+        let orphaned_oms_child: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM orders WHERE ems_parent_id IS NOT NULL OR ems_dispatch_id IS NOT NULL)
+               OR EXISTS(SELECT 1 FROM spot_parent_allocations)",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        return if prefix.parent_callbacks.is_empty() && !orphaned_oms_child {
+            Ok(None)
+        } else {
+            Err(CheckpointStoreError::Boundary)
+        };
+    }
+    let required_ems_columns: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+           SELECT 1 FROM (VALUES
+             ('parent_orders','intent_scope'),
+             ('parent_orders','intent_ordinal'),
+             ('parent_orders','dispatch_pending'),
+             ('parent_orders','pending_dispatch_id'),
+             ('parent_orders','pending_dispatch_quantity'),
+             ('parent_order_children','dispatch_id'),
+             ('orders','ems_parent_id'),
+             ('orders','ems_dispatch_id')
+           ) AS required(table_name,column_name)
+           WHERE NOT EXISTS (
+             SELECT 1 FROM information_schema.columns c
+             WHERE c.table_schema=current_schema()
+               AND c.table_name=required.table_name
+               AND c.column_name=required.column_name
+           )
+         )",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if !required_ems_columns {
+        let parent_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM parent_orders")
+            .fetch_one(&mut **tx)
+            .await?;
+        let child_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM parent_order_children")
+            .fetch_one(&mut **tx)
+            .await?;
+        let allocation_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM spot_parent_allocations")
+                .fetch_one(&mut **tx)
+                .await?;
+        let oms_link_columns: bool = sqlx::query_scalar(
+            "SELECT COUNT(*)=2 FROM information_schema.columns
+             WHERE table_schema=current_schema() AND table_name='orders'
+               AND column_name IN ('ems_parent_id','ems_dispatch_id')",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        let has_oms_child_markers = if oms_link_columns {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM orders WHERE ems_parent_id IS NOT NULL OR ems_dispatch_id IS NOT NULL)",
+            )
+            .fetch_one(&mut **tx)
+            .await?
+        } else {
+            false
+        };
+        return if parent_count == 0
+            && child_count == 0
+            && allocation_count == 0
+            && !has_oms_child_markers
+            && prefix.parent_callbacks.is_empty()
+        {
+            Ok(None)
+        } else {
+            Err(CheckpointStoreError::Boundary)
+        };
+    }
+    let orphaned: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM parent_order_children c
+           LEFT JOIN orders o ON o.id=c.child_order_id
+           WHERE o.id IS NULL OR c.dispatch_id IS NULL OR o.ems_parent_id IS DISTINCT FROM c.parent_order_id
+              OR o.ems_dispatch_id IS DISTINCT FROM c.dispatch_id
+         ) OR EXISTS(
+           SELECT 1 FROM orders o WHERE (o.ems_parent_id IS NOT NULL OR o.ems_dispatch_id IS NOT NULL)
+             AND NOT EXISTS (SELECT 1 FROM parent_order_children c
+               WHERE c.parent_order_id=o.ems_parent_id AND c.child_order_id=o.id
+                 AND c.dispatch_id=o.ems_dispatch_id)
+         )",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if orphaned {
+        return Err(CheckpointStoreError::Boundary);
+    }
+    let parent_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM parent_orders")
+        .fetch_one(&mut **tx)
+        .await?;
+    let child_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM parent_order_children")
+        .fetch_one(&mut **tx)
+        .await?;
+    let allocation_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spot_parent_allocations")
+        .fetch_one(&mut **tx)
+        .await?;
+    if parent_count == 0 && child_count == 0 && allocation_count == 0 {
+        return if prefix.parent_callbacks.is_empty() {
+            Ok(None)
+        } else {
+            Err(CheckpointStoreError::Boundary)
+        };
+    }
+    if parent_count <= 0
+        || parent_count > 2048
+        || !(0..=MAX_JOURNAL_ROWS).contains(&child_count)
+        || allocation_count != parent_count
+        || prefix.parent_callbacks.len() as i64 != parent_count
+        || prefix
+            .parent_callbacks
+            .windows(2)
+            .any(|w| w[0].parent_id >= w[1].parent_id)
+    {
+        return Err(CheckpointStoreError::Boundary);
+    }
+
+    use rust_decimal::prelude::ToPrimitive;
+    let parents: Vec<(
+        Uuid,
+        Option<Uuid>,
+        Option<Decimal>,
+        String,
+        Decimal,
+        Decimal,
+        bool,
+        Option<Uuid>,
+        Option<Decimal>,
+    )> = sqlx::query_as(
+        "SELECT id,intent_scope,intent_ordinal,status,total_quantity,filled_quantity,
+                dispatch_pending,pending_dispatch_id,pending_dispatch_quantity
+         FROM parent_orders ORDER BY id",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    if parents.len() as i64 != parent_count {
+        return Err(CheckpointStoreError::Corrupt);
+    }
+    let allocations: Vec<(
+        Uuid,
+        String,
+        String,
+        Decimal,
+        Decimal,
+        Decimal,
+        Decimal,
+        Decimal,
+        Decimal,
+        bool,
+    )> = sqlx::query_as(
+        "SELECT id,symbol,side,total_quantity,allocated_quantity,budget,allocated_amount,
+                discount_budget,allocated_discount_amount,release_requested
+         FROM spot_parent_allocations ORDER BY id",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    if allocations.len() as i64 != allocation_count {
+        return Err(CheckpointStoreError::Corrupt);
+    }
+    let allocations: HashMap<Uuid, _> = allocations.into_iter().map(|row| (row.0, row)).collect();
+    if allocations.len() as i64 != allocation_count {
+        return Err(CheckpointStoreError::Corrupt);
+    }
+    let mut parent_totals = HashMap::with_capacity(parents.len());
+    let mut callback_ordinals = HashSet::with_capacity(parents.len());
+    for ((id, scope, ordinal, status, total, submitted, pending, dispatch, quantity), callback) in
+        parents.iter().zip(&prefix.parent_callbacks)
+    {
+        let intent = ordinal
+            .and_then(|value| value.to_u64().filter(|n| Decimal::from(*n) == value))
+            .filter(|value| *value > 0 && *value <= prefix.last_intent)
+            .ok_or(CheckpointStoreError::Boundary)?;
+        let phase = match status.as_str() {
+            "Completed" if submitted == total => "completed",
+            "Cancelled" => "cancelled",
+            "Failed" => "failed",
+            _ => return Err(CheckpointStoreError::Boundary),
+        };
+        if *scope != Some(prefix.run_scope)
+            || callback.parent_id != *id
+            || callback.intent_ordinal != intent
+            || !callback_ordinals.insert(intent)
+            || callback.phase != phase
+            || *pending
+            || dispatch.is_some()
+            || quantity.is_some()
+            || *total <= Decimal::ZERO
+            || *submitted < Decimal::ZERO
+            || *submitted > *total
+        {
+            return Err(CheckpointStoreError::Boundary);
+        }
+        if parent_totals.insert(*id, (*total, *submitted)).is_some() {
+            return Err(CheckpointStoreError::Corrupt);
+        }
+    }
+    let children: Vec<(
+        Uuid,
+        Uuid,
+        i32,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        String,
+        String,
+        String,
+        String,
+        Decimal,
+        String,
+        String,
+        Option<String>,
+        Option<i64>,
+    )> = sqlx::query_as(
+        "SELECT c.parent_order_id,c.child_order_id,c.sequence_number,c.dispatch_id,
+                o.ems_parent_id,o.ems_dispatch_id,o.symbol,o.venue,o.side,o.asset_class,o.quantity,
+                o.status,o.submission_state,o.exchange_order_id,o.terminal_delivery_seq
+         FROM parent_order_children c JOIN orders o ON o.id=c.child_order_id
+         ORDER BY c.parent_order_id,c.sequence_number,c.child_order_id",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    if children.len() as i64 != child_count {
+        return Err(CheckpointStoreError::Corrupt);
+    }
+    let settlements: Vec<(
+        Uuid,
+        Option<Uuid>,
+        bool,
+        Option<Decimal>,
+        Option<Decimal>,
+        Option<Decimal>,
+    )> = sqlx::query_as(
+        "SELECT id,parent_allocation_id,parent_budget_settled,parent_consumed_quantity,
+                parent_consumed_amount,parent_consumed_discount_amount
+         FROM orders WHERE ems_parent_id IS NOT NULL ORDER BY id",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    if settlements.len() as i64 != child_count {
+        return Err(CheckpointStoreError::Boundary);
+    }
+    let settlements: HashMap<Uuid, _> = settlements.into_iter().map(|row| (row.0, row)).collect();
+    let parent_specs: HashMap<Uuid, (String, String, String)> =
+        sqlx::query_as("SELECT id,symbol,venue,side FROM parent_orders ORDER BY id")
+            .fetch_all(&mut **tx)
+            .await?
+            .into_iter()
+            .map(|(id, symbol, venue, side)| (id, (symbol, venue, side)))
+            .collect();
+    let mut submitted_by_parent: HashMap<Uuid, Decimal> = HashMap::new();
+    let mut consumed_by_parent: HashMap<Uuid, (Decimal, Decimal, Decimal)> = HashMap::new();
+    let mut sequences = HashMap::<Uuid, HashSet<i32>>::new();
+    for (
+        parent,
+        child,
+        sequence,
+        dispatch,
+        oms_parent,
+        oms_dispatch,
+        symbol,
+        venue,
+        side,
+        asset_class,
+        quantity,
+        status,
+        submission,
+        exchange_id,
+        terminal_sequence,
+    ) in children
+    {
+        let link = parent_specs
+            .get(&parent)
+            .ok_or(CheckpointStoreError::Boundary)?;
+        let allocation = allocations
+            .get(&parent)
+            .ok_or(CheckpointStoreError::Boundary)?;
+        let settlement = settlements
+            .get(&child)
+            .ok_or(CheckpointStoreError::Boundary)?;
+        let dispatch = dispatch.ok_or(CheckpointStoreError::Boundary)?;
+        if sequence < 0
+            || !sequences.entry(parent).or_default().insert(sequence)
+            || oms_parent != Some(parent)
+            || oms_dispatch != Some(dispatch)
+            || symbol != link.0
+            || venue != link.1
+            || side != link.2
+            || allocation.1 != *link.0
+            || allocation.2 != *link.2
+            || asset_class != "Spot"
+            || quantity <= Decimal::ZERO
+            || !matches!(status.as_str(), "Filled" | "Cancelled" | "Rejected")
+            || submission != "Accepted"
+            || exchange_id.as_deref().is_none_or(str::is_empty)
+            || !terminal_sequence.is_some_and(|sequence| sequence > 0)
+            || settlement.1 != Some(parent)
+            || !settlement.2
+            || settlement.3.is_none()
+            || settlement.4.is_none()
+            || settlement.5.is_none()
+        {
+            return Err(CheckpointStoreError::Boundary);
+        }
+        *submitted_by_parent.entry(parent).or_default() += quantity;
+        let totals = consumed_by_parent.entry(parent).or_default();
+        totals.0 += settlement.3.ok_or(CheckpointStoreError::Boundary)?;
+        totals.1 += settlement.4.ok_or(CheckpointStoreError::Boundary)?;
+        totals.2 += settlement.5.ok_or(CheckpointStoreError::Boundary)?;
+        let _ = child;
+    }
+    for (id, (total, submitted)) in parent_totals {
+        if submitted_by_parent.get(&id).copied().unwrap_or_default() != submitted {
+            return Err(CheckpointStoreError::Boundary);
+        }
+        let allocation = allocations.get(&id).ok_or(CheckpointStoreError::Boundary)?;
+        let parent_spec = parent_specs
+            .get(&id)
+            .ok_or(CheckpointStoreError::Boundary)?;
+        let consumed = consumed_by_parent.get(&id).copied().unwrap_or_default();
+        if allocation.1 != parent_spec.0
+            || allocation.2 != parent_spec.2
+            || allocation.3 != total
+            || !allocation.9
+            || allocation.3 <= Decimal::ZERO
+            || allocation.4 != consumed.0
+            || allocation.5 <= Decimal::ZERO
+            || allocation.6 != consumed.1
+            || allocation.7 < Decimal::ZERO
+            || allocation.8 != consumed.2
+            || allocation.8 > allocation.7
+        {
+            return Err(CheckpointStoreError::Boundary);
+        }
+        let sequence_count = sequences.get(&id).map_or(0, HashSet::len);
+        if sequences
+            .get(&id)
+            .is_some_and(|set| (0..sequence_count as i32).any(|n| !set.contains(&n)))
+        {
+            return Err(CheckpointStoreError::Boundary);
+        }
+    }
+
+    let mut digest = Sha256::new();
+    digest.update(b"apexes-coherent-ems-journal-v1\0parents\0");
+    digest.update(parent_count.to_be_bytes());
+    hash_rows(
+        tx,
+        "SELECT id,sha256(convert_to(to_jsonb(t)::text,'UTF8')) FROM parent_orders t WHERE ($1::uuid IS NULL OR id>$1) ORDER BY id LIMIT $2",
+        parent_count,
+        &mut digest,
+    )
+    .await?;
+    digest.update(b"\0children\0");
+    digest.update(child_count.to_be_bytes());
+    hash_child_rows(tx, child_count, &mut digest).await?;
+    digest.update(b"\0allocations\0");
+    digest.update(allocation_count.to_be_bytes());
+    hash_rows(
+        tx,
+        "SELECT id,sha256(convert_to(to_jsonb(t)::text,'UTF8')) FROM spot_parent_allocations t WHERE ($1::uuid IS NULL OR id>$1) ORDER BY id LIMIT $2",
+        allocation_count,
+        &mut digest,
+    )
+    .await?;
+    Ok(Some(EmsCheckpointReceipt {
+        parent_count,
+        child_count,
+        allocation_count,
+        journal_sha256: format!("{:x}", digest.finalize()),
+        parent_callbacks: prefix.parent_callbacks.clone(),
+    }))
 }
 
 // Read row commitments while the v1 witness's journal locks are held.
@@ -197,24 +648,33 @@ async fn witness(
     if prefix.run_scope.is_nil() || prefix.fill_sequence < 0 || prefix.terminal_sequence < 0 {
         return Err(CheckpointStoreError::Boundary);
     }
-    lock_journal(tx).await?;
-    // No old, unlinked, working, uncertain, breached, or EMS executions.
-    // Every accepted direct order must have an authoritative terminal
-    // marker; definite submission refusals have only the attempt callback.
+    let has_ems_schema = lock_journal(tx).await?;
+    // Direct orders retain their original intent contract. EMS children
+    // instead prove terminal acceptance through an exact parent/dispatch
+    // link, qualified again below against both EMS tables.
     let invalid_orders: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM orders o WHERE
-          o.intent_scope IS DISTINCT FROM $1 OR o.intent_ordinal IS NULL
-          OR o.intent_ordinal <= 0 OR o.intent_ordinal > $2
-          OR o.asset_class <> 'Spot' OR o.venue <> 'Binance'
-          OR o.parent_allocation_id IS NOT NULL OR o.ems_parent_id IS NOT NULL
-          OR o.ems_dispatch_id IS NOT NULL OR o.reservation_breached
-          OR NOT (
-            (o.status IN ('Filled','Cancelled','Rejected') AND o.submission_state='Accepted'
-             AND o.exchange_order_id IS NOT NULL AND o.exchange_order_id <> ''
-             AND o.terminal_delivery_seq IS NOT NULL AND o.terminal_delivery_seq > 0)
-            OR (o.status='Rejected' AND o.submission_state='Rejected'
-             AND o.exchange_order_id IS NULL AND o.filled_quantity=0 AND o.terminal_delivery_seq IS NULL)
-          )
+          o.asset_class <> 'Spot' OR o.venue <> 'Binance'
+          OR o.reservation_breached
+          OR (o.ems_parent_id IS NULL AND (
+            o.ems_dispatch_id IS NOT NULL OR o.parent_allocation_id IS NOT NULL
+            OR o.intent_scope IS DISTINCT FROM $1 OR o.intent_ordinal IS NULL
+            OR o.intent_ordinal <= 0 OR o.intent_ordinal > $2
+            OR NOT (
+              (o.status IN ('Filled','Cancelled','Rejected') AND o.submission_state='Accepted'
+               AND o.exchange_order_id IS NOT NULL AND o.exchange_order_id <> ''
+               AND o.terminal_delivery_seq IS NOT NULL AND o.terminal_delivery_seq > 0)
+              OR (o.status='Rejected' AND o.submission_state='Rejected'
+               AND o.exchange_order_id IS NULL AND o.filled_quantity=0 AND o.terminal_delivery_seq IS NULL)
+            )
+          ))
+          OR ((o.ems_parent_id IS NULL) <> (o.ems_dispatch_id IS NULL))
+          OR (o.ems_parent_id IS NOT NULL AND o.parent_allocation_id IS DISTINCT FROM o.ems_parent_id)
+          OR (o.ems_parent_id IS NOT NULL AND NOT (
+            o.status IN ('Filled','Cancelled','Rejected') AND o.submission_state='Accepted'
+            AND o.exchange_order_id IS NOT NULL AND o.exchange_order_id <> ''
+            AND o.terminal_delivery_seq IS NOT NULL AND o.terminal_delivery_seq > 0
+          ))
           OR o.filled_quantity <> COALESCE((SELECT SUM(f.quantity) FROM fills f WHERE f.order_id=o.id),0)
         )",
     ).bind(prefix.run_scope).bind(Decimal::from(prefix.last_intent)).fetch_one(&mut **tx).await?;
@@ -245,8 +705,9 @@ async fn witness(
     digest.update(b"\0fills\0");
     digest.update(fills.to_be_bytes());
     hash_rows(tx, "SELECT id, sha256(convert_to(to_jsonb(t)::text,'UTF8')) FROM fills t WHERE ($1::uuid IS NULL OR id>$1) ORDER BY id LIMIT $2", fills, &mut digest).await?;
+    let ems = ems_checkpoint_witness(tx, &prefix, has_ems_schema).await?;
     Ok(CoherentCheckpointReceipt {
-        version: 1,
+        version: if ems.is_some() { 2 } else { 1 },
         checkpoint,
         run_scope: prefix.run_scope,
         last_intent: prefix.last_intent,
@@ -256,6 +717,7 @@ async fn witness(
         fill_count: fills,
         journal_sha256: format!("{:x}", digest.finalize()),
         capture_sha256: None,
+        ems,
     })
 }
 
@@ -523,6 +985,7 @@ fn terminal_receipt(member: &RollbackBatchMember<'_>) -> CoherentCheckpointRecei
         fill_count: e.fill_count,
         journal_sha256: e.journal_sha256.clone(),
         capture_sha256: Some(hash_bytes(member.capture)),
+        ems: None,
     }
 }
 
@@ -890,6 +1353,7 @@ impl OrderStore {
                 let actual = witness(&mut tx,CompletedPrefix {
                     run_scope:expected.run_scope,last_intent:expected.last_intent,
                     fill_sequence:expected.fill_sequence,terminal_sequence:expected.terminal_sequence,
+                    parent_callbacks: Vec::new(),
                 }, expected.checkpoint.clone()).await?;
                 if actual.journal_sha256 != expected.journal_sha256
                     || periodic_rows(&mut tx,&actual).await? != final_member.execution.rows {
@@ -1021,6 +1485,12 @@ impl OrderStore {
         owner_sha256: &str,
         ems_postgres_url: &str,
     ) -> Result<CoherentRecoverySnapshot> {
+        // Version 2 proves an atomic EMS callback boundary, but its state
+        // application/replay protocol is intentionally not part of this
+        // read-only direct-order snapshot API.
+        if expected.version != 1 || expected.ems.is_some() {
+            return Err(CheckpointStoreError::Boundary);
+        }
         let url_hash: [u8; 32] = Sha256::digest(ems_postgres_url.as_bytes()).into();
         if self.checkpoint_database_sha256 != url_hash {
             return Err(CheckpointStoreError::DatabaseScope);
@@ -1144,7 +1614,10 @@ async fn verify_boundary(
     owner: &str,
     expected: &CoherentCheckpointReceipt,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-    if expected.version != 1 {
+    if !matches!(expected.version, 1 | 2)
+        || (expected.version == 1 && expected.ems.is_some())
+        || (expected.version == 2 && expected.ems.is_none())
+    {
         return Err(CheckpointStoreError::Corrupt);
     }
     let envelope = select_head(tx, owner, Some(&expected.checkpoint))
@@ -1182,6 +1655,11 @@ async fn verify_boundary(
         last_intent: expected.last_intent,
         fill_sequence: expected.fill_sequence,
         terminal_sequence: expected.terminal_sequence,
+        parent_callbacks: expected
+            .ems
+            .as_ref()
+            .map(|ems| ems.parent_callbacks.clone())
+            .unwrap_or_default(),
     };
     let mut actual = witness(tx, prefix, expected.checkpoint.clone()).await?;
     actual.capture_sha256 = capture

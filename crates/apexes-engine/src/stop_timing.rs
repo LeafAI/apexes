@@ -139,6 +139,7 @@ mod tests {
             fill_count: 0,
             journal_sha256: "c".repeat(64),
             capture_sha256: Some("d".repeat(64)),
+            ems: None,
         };
         let error = output
             .finish(&receipt, Err(io::Error::other("timing failed")))

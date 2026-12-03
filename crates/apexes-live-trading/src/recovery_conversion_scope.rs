@@ -330,6 +330,7 @@ mod tests {
             fill_count: 1,
             journal_sha256: "c".repeat(64),
             capture_sha256: Some("d".repeat(64)),
+            ems: None,
         };
         let evidence = ConversionScopeEvidence {
             version: 1,

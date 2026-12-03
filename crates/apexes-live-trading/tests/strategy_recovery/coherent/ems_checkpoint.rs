@@ -1,0 +1,426 @@
+//! F04.04: atomic strategy/OMS/EMS callback boundary qualification.
+//! PostgreSQL, PostgresEms and the managed live runner are real; the
+//! exchange and market transport are deterministic mocks.
+use super::*;
+use apexes_live_trading::run_live_trading_with_checkpoint_on_stop;
+use apexes_strategy::{
+    ExecutionAlgoSpec, FillOutcome, OrderRouting, ParentOutcome, ParentOutcomeKind, ParentPhase,
+    TerminalKind, TerminalOutcome,
+};
+
+struct EmsBoundaryProbe {
+    value: u64,
+    submitted: bool,
+    parent: Option<apexes_strategy::ParentOrderId>,
+    parent_completed: bool,
+    fill_seen: bool,
+    terminal_seen: bool,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+impl EmsBoundaryProbe {
+    fn new(stop: Option<oneshot::Sender<()>>) -> Self {
+        Self {
+            value: 0,
+            submitted: false,
+            parent: None,
+            parent_completed: false,
+            fill_seen: false,
+            terminal_seen: false,
+            stop,
+        }
+    }
+
+    fn stop_when_complete(&mut self) {
+        if self.parent_completed
+            && self.terminal_seen
+            && let Some(stop) = self.stop.take()
+        {
+            let _ = stop.send(());
+        }
+    }
+}
+
+impl Strategy for EmsBoundaryProbe {
+    fn on_market_event(&mut self, event: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
+        if self.submitted || !matches!(event, MarketEvent::Trade(_)) {
+            return Vec::new();
+        }
+        self.submitted = true;
+        vec![OrderIntent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            asset_class: AssetClass::Spot,
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            quantity: dec!(1),
+            price: None,
+            stop_price: None,
+            execution_algo: Some(ExecutionAlgoSpec::Twap {
+                duration: Duration::from_millis(50),
+                slices: 1,
+            }),
+            routing: OrderRouting::Fixed,
+            leverage: None,
+            margin_mode: None,
+        }]
+    }
+
+    fn on_parent_outcome(&mut self, outcome: &ParentOutcome<'_>) {
+        match outcome.kind {
+            ParentOutcomeKind::Submitted { id, .. } => {
+                assert!(self.parent.replace(id).is_none());
+                self.value += 10;
+            }
+            ParentOutcomeKind::StatusChanged {
+                id,
+                current: ParentPhase::Completed,
+                ..
+            } => {
+                assert_eq!(self.parent, Some(id));
+                self.parent_completed = true;
+                self.value += 100;
+                self.stop_when_complete();
+            }
+            ParentOutcomeKind::StatusChanged { id, .. } | ParentOutcomeKind::Unavailable { id } => {
+                assert_eq!(self.parent, Some(id));
+                panic!("unexpected non-completed EMS parent outcome: {outcome:?}");
+            }
+            ParentOutcomeKind::SubmissionFailed { .. } => {
+                panic!("EMS parent submission failed: {outcome:?}");
+            }
+        }
+    }
+
+    fn on_fill(&mut self, outcome: &FillOutcome<'_>) {
+        assert_eq!(outcome.intent_id, Some(apexes_strategy::IntentId(1)));
+        assert_eq!(outcome.parent_id, self.parent);
+        assert_eq!(outcome.fill.quantity, dec!(1));
+        assert!(
+            !self.fill_seen,
+            "one child execution must be delivered once"
+        );
+        self.fill_seen = true;
+        self.value += 1_000;
+    }
+
+    fn on_order_terminal(&mut self, outcome: &TerminalOutcome<'_>) {
+        let TerminalKind::Live {
+            order,
+            status,
+            parent_id,
+            dispatch_id,
+        } = outcome.kind
+        else {
+            panic!("expected EMS child live terminal: {outcome:?}");
+        };
+        assert_eq!(status, apexes_strategy::LiveTerminalStatus::Filled);
+        assert_eq!(outcome.intent_id, Some(apexes_strategy::IntentId(1)));
+        assert_eq!(parent_id, self.parent);
+        assert!(dispatch_id.is_some());
+        assert!(
+            self.fill_seen,
+            "fill callback must return before terminal callback"
+        );
+        assert_eq!(order.filled_quantity, dec!(1));
+        assert!(
+            !self.terminal_seen,
+            "child terminal callback must be unique"
+        );
+        self.terminal_seen = true;
+        self.value += 10_000;
+        self.stop_when_complete();
+    }
+
+    fn checkpoint_schema_version(&self) -> Option<u32> {
+        Some(1)
+    }
+
+    fn checkpoint_payload(&self) -> Result<String, CheckpointError> {
+        Ok(self.value.to_string())
+    }
+
+    fn restore_checkpoint(&mut self, state: &ValidatedState<'_>) -> Result<(), CheckpointError> {
+        self.value = state
+            .payload()
+            .parse()
+            .map_err(|_| CheckpointError::Payload)?;
+        Ok(())
+    }
+}
+
+async fn wait_for_linked_ems_child(
+    pool: &sqlx::PgPool,
+) -> (OrderId, String, rust_decimal::Decimal) {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let schema_ready: bool =
+                sqlx::query_scalar("SELECT to_regclass('parent_order_children') IS NOT NULL")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            if !schema_ready {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            let row: Option<(uuid::Uuid, Option<String>, rust_decimal::Decimal)> = sqlx::query_as(
+                "SELECT o.id,o.exchange_order_id,o.quantity
+                 FROM parent_order_children c JOIN orders o ON o.id=c.child_order_id
+                 WHERE o.submission_state='Accepted' AND o.exchange_order_id IS NOT NULL
+                 ORDER BY o.created_at LIMIT 1",
+            )
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            if let Some((id, Some(exchange), quantity)) = row {
+                break (OrderId(id), exchange, quantity);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("TWAP child must be durably linked and exchange-identified")
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary() {
+    let fixture = Fixture::new().await;
+    let selection = fixture.seed().await;
+    let previous = selection.receipt().clone();
+    let gateway = Arc::new(MockExecutionGateway::new());
+    let registry = registry_with(gateway.clone(), Arc::new(SteadyFeed));
+    let (manager, mut config, health) = fixture.manager(&registry).await;
+    config.reconcile_interval = Duration::from_millis(25);
+    config.kill_switch = Some(health.clone());
+
+    let (updates, stream) = futures::channel::mpsc::unbounded();
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    let driver_pool = pool.clone();
+    let driver_gateway = gateway.clone();
+    let driver = tokio::spawn(async move {
+        let (child, exchange_id, quantity) = wait_for_linked_ems_child(&driver_pool).await;
+        assert_eq!(quantity, dec!(1));
+        driver_gateway.set_fills_for_order(
+            child,
+            vec![ExchangeFill {
+                exchange_trade_id: "atomic-ems-checkpoint-fill".into(),
+                price: dec!(100),
+                quantity,
+                fee: dec!(0),
+                fee_currency: None,
+                filled_at: Utc::now(),
+            }],
+        );
+        driver_gateway.set_exchange_state(child, OrderStatus::Filled);
+        updates
+            .unbounded_send(ExchangeUpdate {
+                client_order_id: child,
+                exchange_order_id: Some(exchange_id),
+                status: OrderStatus::Filled,
+            })
+            .unwrap();
+        child
+    });
+
+    let (stop, receiver) = oneshot::channel();
+    let run_result = tokio::time::timeout(
+        Duration::from_secs(30),
+        run_live_trading_with_checkpoint_on_stop(
+            config,
+            &registry,
+            StrategyStartup::Restore {
+                active: EmsBoundaryProbe::new(None),
+                candidate: EmsBoundaryProbe::new(Some(stop)),
+                selection: Box::new(selection),
+            },
+            manager,
+            stream,
+            receiver,
+        ),
+    )
+    .await
+    .expect("EMS stop checkpoint runner must complete");
+    let (report, receipt) = match run_result {
+        Ok(value) => value,
+        Err(error) => {
+            let parents: Vec<serde_json::Value> =
+                sqlx::query_scalar("SELECT to_jsonb(t) FROM parent_orders t ORDER BY id")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            let links: Vec<serde_json::Value> = sqlx::query_scalar(
+                "SELECT to_jsonb(t) FROM parent_order_children t ORDER BY parent_order_id,sequence_number",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let allocations: Vec<serde_json::Value> =
+                sqlx::query_scalar("SELECT to_jsonb(t) FROM spot_parent_allocations t ORDER BY id")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            let orders: Vec<serde_json::Value> =
+                sqlx::query_scalar("SELECT to_jsonb(t) FROM orders t ORDER BY id")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            panic!(
+                "stop publication failed: {error:?}; parents={parents:#?}; links={links:#?}; allocations={allocations:#?}; orders={orders:#?}"
+            );
+        }
+    };
+    let child = driver.await.unwrap();
+
+    assert_eq!(report.trades.len(), 1);
+    assert_eq!(report.trades[0].order_id, child);
+    assert_eq!(receipt.version, 2);
+    let ems_receipt = receipt.ems.as_ref().expect("EMS witness must be retained");
+    assert_eq!(
+        (
+            ems_receipt.parent_count,
+            ems_receipt.child_count,
+            ems_receipt.allocation_count,
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(ems_receipt.parent_callbacks.len(), 1);
+    assert_eq!(ems_receipt.parent_callbacks[0].intent_ordinal, 1);
+    assert_eq!(ems_receipt.parent_callbacks[0].phase, "completed");
+    let parent =
+        uuid::Uuid::parse_str(&ems_receipt.parent_callbacks[0].parent_id.to_string()).unwrap();
+    let parent_row: (String, rust_decimal::Decimal, bool, Option<uuid::Uuid>, Option<rust_decimal::Decimal>) = sqlx::query_as(
+        "SELECT status,filled_quantity,dispatch_pending,pending_dispatch_id,pending_dispatch_quantity FROM parent_orders WHERE id=$1",
+    )
+    .bind(parent)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(parent_row.0, "Completed");
+    assert_eq!(parent_row.1, dec!(1));
+    assert_eq!(
+        (parent_row.2, parent_row.3, parent_row.4),
+        (false, None, None)
+    );
+    let links: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM parent_order_children WHERE parent_order_id=$1 AND child_order_id=$2",
+    )
+    .bind(parent)
+    .bind(child.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(links, 1);
+
+    let mut verifier = fixture.store().await;
+    assert!(matches!(
+        verifier
+            .inspect_coherent_recovery(&previous, &receipt, OWNER_SHA256, &fixture.url)
+            .await,
+        Err(apexes_oms::CheckpointStoreError::Boundary)
+    ));
+    verifier.verify_coherent_boundary(&receipt).await.unwrap();
+    sqlx::query("UPDATE parent_orders SET failure_reason='post-publication mutation' WHERE id=$1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        verifier.verify_coherent_boundary(&receipt).await,
+        Err(apexes_oms::CheckpointStoreError::JournalChanged)
+    ));
+    drop(verifier);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn ems_checkpoint_refuses_parent_callback_phase_mismatch_and_preserves_head() {
+    use apexes_ems::PostgresEms;
+    use apexes_ems::postgres::OrderManagerChildOrderSink;
+    use apexes_strategy::{ParentCallbackCheckpoint, PriceAndFeeScorer};
+
+    let fixture = Fixture::new().await;
+    let selection = fixture.seed().await;
+    let registry = registry();
+    let (mut manager, config, health) = fixture.manager(&registry).await;
+    let scope = uuid::Uuid::new_v4();
+    let parent = apexes_strategy::ParentOrderId(uuid::Uuid::new_v4());
+    manager
+        .claim_strategy_startup(selection.receipt(), OWNER_SHA256, &config.ems_postgres_url)
+        .await
+        .unwrap();
+    let manager = Arc::new(tokio::sync::Mutex::new(manager));
+    let sink = Arc::new(OrderManagerChildOrderSink::new(manager.clone()));
+    let ems = PostgresEms::new(
+        &config.ems_postgres_url,
+        sink.clone(),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    {
+        let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        sqlx::query(
+            "INSERT INTO parent_orders
+             (id,symbol,venue,side,total_quantity,filled_quantity,algo_spec,routing,status,
+              failure_reason,created_at,updated_at,intent_scope,intent_ordinal)
+             VALUES ($1,'BTCUSDT','Binance','Buy',1,0,
+                     '{\"kind\":\"Twap\",\"duration_secs\":1,\"slices\":1}'::jsonb,
+                     '{\"kind\":\"Fixed\"}'::jsonb,'Failed','fixture failure',now(),now(),$2,1)",
+        )
+        .bind(parent.0)
+        .bind(scope)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO spot_parent_allocations
+             (id,symbol,side,total_quantity,allocated_quantity,budget,allocated_amount,
+              spend_asset,receipt_asset,commission_rate,commission_at,reference_price,
+              discount_budget,allocated_discount_amount,release_requested)
+             VALUES ($1,'BTCUSDT','Buy',1,0,1,0,'USDT','BTC',0.01,now(),100,0,0,TRUE)",
+        )
+        .bind(parent.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+    health.startup_ready();
+    let next = apexes_strategy::checkpoint::StateCursor {
+        ordinal: cursor().ordinal + 1,
+        observed_at: cursor().observed_at + chrono::TimeDelta::seconds(1),
+    };
+    let envelope = capture(&Probe::new(43), identity(), next).unwrap();
+    let refused = manager
+        .lock()
+        .await
+        .publish_coherent_strategy_checkpoint_with_parent_callbacks(
+            selection.receipt(),
+            next,
+            scope,
+            1,
+            &envelope,
+            &[ParentCallbackCheckpoint {
+                parent_id: parent,
+                intent_id: IntentId(1),
+                phase: ParentPhase::Completed,
+            }],
+        )
+        .await;
+    assert!(matches!(
+        refused,
+        Err(apexes_oms::CheckpointStoreError::Boundary)
+    ));
+    assert!(health.is_engaged());
+    assert_eq!(fixture.claim_count().await, 1);
+    drop(ems);
+    drop(sink);
+    drop(manager);
+    assert_old_head(&fixture, &selection).await;
+    fixture.cleanup().await;
+}

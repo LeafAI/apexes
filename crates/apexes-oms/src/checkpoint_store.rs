@@ -13,10 +13,12 @@ mod coherent_checkpoint;
 #[path = "recovery_turnover.rs"]
 mod recovery_turnover;
 use crate::OmsError;
-pub use coherent_checkpoint::CoherentCheckpointReceipt;
 pub(crate) use coherent_checkpoint::CompletedPrefix;
 pub use coherent_checkpoint::{
     BatchCommitState, BatchPublicationError, CoherentRecoverySnapshot, RollbackBatchMember,
+};
+pub use coherent_checkpoint::{
+    CoherentCheckpointReceipt, EmsCheckpointReceipt, EmsParentCallbackReceipt,
 };
 pub use recovery_turnover::RecoveryTurnoverReceipt;
 
@@ -283,10 +285,7 @@ async fn require_unclaimed(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
 
 // Shared by opening qualification and coherent journal witnesses. Keep
 // optional EMS relation checks and lock order identical across both paths.
-async fn lock_execution_journal(
-    tx: &mut Transaction<'_, Postgres>,
-    unsupported: CheckpointStoreError,
-) -> Result<()> {
+pub(super) async fn lock_checkpoint_journal(tx: &mut Transaction<'_, Postgres>) -> Result<bool> {
     // A missing EMS relation cannot be protected by a relation lock.
     // Refuse concurrent cooperating schema initialization before lookup.
     let schema_guard: bool = sqlx::query_scalar(
@@ -301,36 +300,45 @@ async fn lock_execution_journal(
     sqlx::query("LOCK TABLE orders, fills, spot_parent_allocations IN SHARE MODE NOWAIT")
         .execute(&mut **tx)
         .await?;
-    for (exists, lock, rows) in [
-        (
-            "SELECT to_regclass('parent_orders') IS NOT NULL",
-            "LOCK TABLE parent_orders IN SHARE MODE NOWAIT",
-            "SELECT EXISTS(SELECT 1 FROM parent_orders)",
-        ),
-        (
-            "SELECT to_regclass('parent_order_children') IS NOT NULL",
-            "LOCK TABLE parent_order_children IN SHARE MODE NOWAIT",
-            "SELECT EXISTS(SELECT 1 FROM parent_order_children)",
-        ),
-    ] {
-        if sqlx::query_scalar::<_, bool>(exists)
-            .fetch_one(&mut **tx)
-            .await?
-        {
-            sqlx::query(lock).execute(&mut **tx).await?;
-            if sqlx::query_scalar::<_, bool>(rows)
-                .fetch_one(&mut **tx)
-                .await?
-            {
-                return Err(unsupported);
-            }
-        }
-    }
-    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM spot_parent_allocations)")
+    let parent_orders: bool = sqlx::query_scalar("SELECT to_regclass('parent_orders') IS NOT NULL")
         .fetch_one(&mut **tx)
-        .await?
-    {
+        .await?;
+    let parent_children: bool =
+        sqlx::query_scalar("SELECT to_regclass('parent_order_children') IS NOT NULL")
+            .fetch_one(&mut **tx)
+            .await?;
+    if parent_orders != parent_children {
+        return Err(CheckpointStoreError::Boundary);
+    }
+    if parent_orders {
+        sqlx::query("LOCK TABLE parent_orders, parent_order_children IN SHARE MODE NOWAIT")
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(parent_orders)
+}
+
+async fn lock_execution_journal(
+    tx: &mut Transaction<'_, Postgres>,
+    unsupported: CheckpointStoreError,
+) -> Result<()> {
+    let has_ems_schema = lock_checkpoint_journal(tx).await?;
+    let has_parent_allocations: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM spot_parent_allocations)")
+            .fetch_one(&mut **tx)
+            .await?;
+    if has_parent_allocations {
         return Err(unsupported);
+    }
+    if has_ems_schema {
+        let has_ems_history: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM parent_orders) OR EXISTS(SELECT 1 FROM parent_order_children)",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        if has_ems_history {
+            return Err(unsupported);
+        }
     }
     Ok(())
 }
