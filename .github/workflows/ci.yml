@@ -73,6 +73,13 @@ jobs:
           mkdir -p qualification-evidence
           python3 -m unittest discover -s scripts -p test_postgres_execution_fixture.py -v
           python3 scripts/qualify_postgres_backup.py --pg-bindir "$(pg_config --bindir)" | tee qualification-evidence/synthetic-postgres-recovery.json
+      - name: Qualify isolated PostgreSQL named point-in-time recovery
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s scripts -p test_qualify_postgres_pitr.py -v
+          python3 scripts/qualify_postgres_pitr.py --pg-bindir "$(pg_config --bindir)" | tee qualification-evidence/synthetic-postgres-pitr.json
       - name: Test independent recovery evidence binding
         run: python3 -m unittest discover -s scripts -p test_qualify_paired_recovery_evidence.py -v
       - name: Retain PostgreSQL receipt for cross-job binding
@@ -106,6 +113,7 @@ jobs:
           name: synthetic-postgres-recovery-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             qualification-evidence/synthetic-postgres-recovery.json
+            qualification-evidence/synthetic-postgres-pitr.json
             qualification-evidence/synthetic-ha-fencing.json
             qualification-evidence/synthetic-mtls.json
           if-no-files-found: error
