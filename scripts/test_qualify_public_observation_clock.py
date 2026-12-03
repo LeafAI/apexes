@@ -3,6 +3,7 @@ import hashlib
 import tempfile
 from pathlib import Path
 import io
+import os
 import json
 import struct
 import unittest
@@ -123,6 +124,44 @@ class ClockTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 clock.retain_receipt(refused, records[:-1], *scope)
             self.assertFalse(refused.exists())
+
+    def test_replay_refuses_hardlink_fifo_and_parent_symlink(self):
+        scope = ("test", "192.0.2.1", "observation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = root / "store"
+            store.mkdir()
+            path = store / "clock.json"
+            digest = clock.retain_receipt(path, self.selected_records(), *scope)
+            alias = store / "alias"
+            os.link(path, alias)
+            with self.assertRaises(ValueError):
+                clock.read_receipt(path, digest, *scope)
+            alias.unlink()
+            os.mkfifo(alias)
+            with self.assertRaises(ValueError):
+                clock.read_receipt(alias, digest, *scope)
+            linked = root / "linked"
+            linked.symlink_to(store, target_is_directory=True)
+            with self.assertRaises(OSError):
+                clock.read_receipt(linked / path.name, digest, *scope)
+            with self.assertRaises(OSError):
+                clock.retain_receipt(linked / "new.json", self.selected_records(), *scope)
+            self.assertFalse((store / "new.json").exists())
+
+    def test_replay_observed_same_bytes_replacement_refused(self):
+        scope = ("test", "192.0.2.1", "observation")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "clock.json"
+            digest = clock.retain_receipt(path, self.selected_records(), *scope)
+            original = clock.read_regular
+            def replaced(fd, limit, consume):
+                original(fd, limit, consume)
+                raw = path.read_bytes()
+                path.rename(path.with_name("old.json"))
+                path.write_bytes(raw)
+            with patch.object(clock, "read_regular", side_effect=replaced), self.assertRaises(ValueError):
+                clock.read_receipt(path, digest, *scope)
 
     def test_offline_receipt_cli_never_accesses_network_or_runs_probe(self):
         records = self.selected_records()
