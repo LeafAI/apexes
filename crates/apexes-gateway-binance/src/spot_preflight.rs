@@ -179,6 +179,35 @@ fn notional_limits(row: &Value, market: bool) -> Result<Vec<(Decimal, Decimal, u
     Ok(limits)
 }
 
+fn percent_price_limits(row: &Value, side: Side) -> Result<Vec<(Decimal, Decimal, u64)>, String> {
+    let filters = row["filters"]
+        .as_array()
+        .ok_or("missing exchange filters")?;
+    let mut limits = Vec::new();
+    for f in filters {
+        let (down, up) = match f["filterType"].as_str() {
+            Some("PERCENT_PRICE") => (number(f, "multiplierDown")?, number(f, "multiplierUp")?),
+            Some("PERCENT_PRICE_BY_SIDE") => {
+                let (up, down) = if side == Side::Buy {
+                    ("bidMultiplierUp", "bidMultiplierDown")
+                } else {
+                    ("askMultiplierUp", "askMultiplierDown")
+                };
+                (number(f, down)?, number(f, up)?)
+            }
+            _ => continue,
+        };
+        if down <= Decimal::ZERO || up < down {
+            return Err("invalid exchange percent-price bounds".into());
+        }
+        let mins = f["avgPriceMins"]
+            .as_u64()
+            .ok_or("invalid percent-price averaging window")?;
+        limits.push((down, up, mins));
+    }
+    Ok(limits)
+}
+
 fn commission_evidence(body: &Value, symbol: &str, side: Side) -> Result<SpotCommission, String> {
     if body["symbol"].as_str() != Some(symbol) {
         return Err("commission symbol mismatch".into());
@@ -219,20 +248,40 @@ fn commission_evidence(body: &Value, symbol: &str, side: Side) -> Result<SpotCom
     let symbol_enabled = discount["enabledForSymbol"]
         .as_bool()
         .ok_or("missing symbol fee discount state")?;
-    let asset = discount["discountAsset"]
-        .as_str()
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 24
-                && s.bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        })
-        .ok_or("invalid discount asset")?;
-    let discount_rate = number(discount, "discount")?;
-    if discount_rate > Decimal::ONE {
-        return Err("invalid discount rate".into());
-    }
     let discount_enabled = account && symbol_enabled;
+    // Binance may omit discountAsset and discount entirely when the account
+    // or symbol is not eligible. Those fields are required only when the
+    // exchange says the third-asset discount is actually enabled.
+    let asset = if discount_enabled {
+        Some(
+            discount["discountAsset"]
+                .as_str()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 24
+                        && s.bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "invalid discount asset for enabled discount (account={account}, symbol={symbol_enabled}, value={:?})",
+                        discount["discountAsset"]
+                    )
+                })?
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    let discount_rate = if discount_enabled {
+        let rate = number(discount, "discount")?;
+        if rate > Decimal::ONE {
+            return Err("invalid discount rate".into());
+        }
+        rate
+    } else {
+        Decimal::ZERO
+    };
     let discounted_rate = if discount_enabled {
         let maker_discounted = standard
             .0
@@ -254,11 +303,51 @@ fn commission_evidence(body: &Value, symbol: &str, side: Side) -> Result<SpotCom
         rate,
         discounted_rate,
         observed_at: chrono::Utc::now(),
-        discount_asset: discount_enabled.then(|| asset.to_owned()),
+        discount_asset: asset,
     })
 }
 
 impl BinanceExecutionGateway {
+    async fn average_price(&self, symbol: &str, mins: u64) -> Result<Decimal, String> {
+        if mins == 0 {
+            return self.last_price(symbol).await;
+        }
+        let body = self
+            .rest
+            .public_get("/api/v3/avgPrice", &format!("symbol={symbol}"))
+            .await?;
+        let average: Value = serde_json::from_str(&body).map_err(|_| "invalid average price")?;
+        if average["mins"].as_u64() != Some(mins) {
+            return Err("exchange averaging window unavailable".into());
+        }
+        let close = average["closeTime"]
+            .as_i64()
+            .ok_or("missing average price time")?;
+        let age = chrono::Utc::now().timestamp_millis().saturating_sub(close);
+        if !(-5000..=30000).contains(&age) {
+            return Err("stale average price".into());
+        }
+        let price = number(&average, "price")?;
+        if price <= Decimal::ZERO {
+            return Err("invalid average price".into());
+        }
+        Ok(price)
+    }
+
+    async fn cached_average_price(
+        &self,
+        symbol: &str,
+        mins: u64,
+        cache: &mut std::collections::HashMap<u64, Decimal>,
+    ) -> Result<Decimal, String> {
+        if let Some(price) = cache.get(&mins) {
+            return Ok(*price);
+        }
+        let price = self.average_price(symbol, mins).await?;
+        cache.insert(mins, price);
+        Ok(price)
+    }
+
     async fn spot_commission(&self, symbol: &str, side: Side) -> Result<SpotCommission, String> {
         let (status, body) = self
             .rest
@@ -339,6 +428,7 @@ impl BinanceExecutionGateway {
         } else {
             None
         };
+        let mut average_prices = std::collections::HashMap::new();
         let limits = notional_limits(row, market)?;
         for (min, max, mins) in limits {
             if min.is_zero() && max.is_zero() {
@@ -347,23 +437,8 @@ impl BinanceExecutionGateway {
             let price = if mins == 0 {
                 reference_price
             } else {
-                let body = self
-                    .rest
-                    .public_get("/api/v3/avgPrice", &format!("symbol={symbol}"))
-                    .await?;
-                let average: Value =
-                    serde_json::from_str(&body).map_err(|_| "invalid average price")?;
-                if average["mins"].as_u64() != Some(mins) {
-                    return Err("exchange averaging window unavailable".into());
-                }
-                let close = average["closeTime"]
-                    .as_i64()
-                    .ok_or("missing average price time")?;
-                let age = chrono::Utc::now().timestamp_millis().saturating_sub(close);
-                if !(-5000..=30000).contains(&age) {
-                    return Err("stale average price".into());
-                }
-                number(&average, "price")?
+                self.cached_average_price(symbol, mins, &mut average_prices)
+                    .await?
             };
             let value = intent
                 .quantity
@@ -373,6 +448,30 @@ impl BinanceExecutionGateway {
                 return Err("order violates current exchange notional limits".into());
             }
         }
+        // Managed MARKET buys are submitted as bounded LIMIT IOC orders,
+        // so validate their actual limit price against the same dynamic
+        // percentage filters as ordinary LIMIT orders. MARKET sells have no
+        // exchange-side price and are deliberately not assigned one here.
+        if let Some(order_price) = market_buy_cap.or(intent.price) {
+            for (down, up, mins) in percent_price_limits(row, intent.side)? {
+                let average = if mins == 0 && intent.price.is_none() {
+                    reference_price
+                } else {
+                    self.cached_average_price(symbol, mins, &mut average_prices)
+                        .await?
+                };
+                let minimum = average
+                    .checked_mul(down)
+                    .ok_or("percent-price lower bound overflow")?;
+                let maximum = average
+                    .checked_mul(up)
+                    .ok_or("percent-price upper bound overflow")?;
+                if order_price < minimum || order_price > maximum {
+                    return Err("order violates current exchange percent-price bounds".into());
+                }
+            }
+        }
+
         let commission = self.spot_commission(symbol, intent.side).await?;
         let discount_pair = commission
             .discount_asset
