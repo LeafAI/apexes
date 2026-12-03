@@ -186,6 +186,24 @@ class ClockTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 clock.retain_receipt(path, self.selected_records(), *scope)
 
+    def test_replay_parent_replacement_refused(self):
+        scope = ("test", "192.0.2.1", "observation")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = root / "store"
+            store.mkdir()
+            path = store / "clock.json"
+            digest = clock.retain_receipt(path, self.selected_records(), *scope)
+            original = clock.read_regular
+            def replaced(fd, limit, consume):
+                original(fd, limit, consume)
+                raw = path.read_bytes()
+                store.rename(root / "old")
+                store.mkdir()
+                path.write_bytes(raw)
+            with patch.object(clock, "read_regular", side_effect=replaced), self.assertRaises(ValueError):
+                clock.read_receipt(path, digest, *scope)
+
     def test_offline_receipt_cli_never_accesses_network_or_runs_probe(self):
         records = self.selected_records()
         with tempfile.TemporaryDirectory() as directory:
