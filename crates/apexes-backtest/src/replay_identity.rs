@@ -9,6 +9,25 @@ pub struct ReplayIdentityPolicy {
     pub namespace: Uuid,
 }
 
+impl ReplayIdentityPolicy {
+    /// Derive stable, domain-separated matching identities from an explicit
+    /// replay seed. This does not seed strategy-owned randomness; factories
+    /// must pass the same seed to each fresh strategy instance.
+    pub fn from_seed(seed: u64) -> Self {
+        let mut digest = Sha256::new();
+        digest.update(b"apexes-replay-seed-identity-v1\0");
+        digest.update(seed.to_be_bytes());
+        let digest = digest.finalize();
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        bytes[6] = (bytes[6] & 0x0f) | 0x80;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Self {
+            namespace: Uuid::from_bytes(bytes),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct MatchingIds {
     policy: Option<ReplayIdentityPolicy>,
@@ -96,6 +115,15 @@ pub fn canonical_report_sha256(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seed_identity_is_stable_domain_separated_and_non_nil() {
+        let first = ReplayIdentityPolicy::from_seed(42);
+        assert_eq!(first, ReplayIdentityPolicy::from_seed(42));
+        assert_ne!(first, ReplayIdentityPolicy::from_seed(43));
+        assert!(!first.namespace.is_nil());
+        assert_eq!(first.namespace.get_version_num(), 8);
+    }
 
     #[test]
     fn allocator_is_run_local_domain_separated_and_opt_in() {

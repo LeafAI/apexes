@@ -73,6 +73,7 @@ pub mod performance;
 pub mod replay_identity;
 pub mod report;
 pub mod runner;
+pub mod strategy_replay;
 
 pub mod periodic_capture;
 pub mod periodic_commitment;
