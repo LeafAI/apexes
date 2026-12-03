@@ -203,7 +203,10 @@ pub mod broker {
 
     impl LocalBroker {
         pub fn new(socket: PathBuf, expected_uid: u32) -> Result<Self, Refusal> {
-            if !socket.is_absolute() {
+            if !cfg!(any(target_os = "linux", target_os = "macos"))
+                || !socket.is_absolute()
+                || expected_uid == u32::MAX
+            {
                 return Err(Refusal::InvalidBinding);
             }
             SockAddr::unix(&socket).map_err(|_| Refusal::InvalidBinding)?;
@@ -236,6 +239,25 @@ pub mod broker {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn peer_uid(_: &UnixStream) -> Result<u32, Refusal> {
         Err(Refusal::Unavailable)
+    }
+
+    fn authenticate_peer(stream: &UnixStream, expected_uid: u32) -> Result<(), Refusal> {
+        if peer_uid(stream)? != expected_uid {
+            return Err(Refusal::Unavailable);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn kernel_peer_identity_must_match() {
+        let (client, _peer) = UnixStream::pair().unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        assert_eq!(authenticate_peer(&client, uid), Ok(()));
+        assert_eq!(
+            authenticate_peer(&client, uid ^ 1),
+            Err(Refusal::Unavailable)
+        );
     }
 
     fn socket_identity(
@@ -295,9 +317,8 @@ pub mod broker {
                 )
                 .map_err(|_| Refusal::Unavailable)?;
             let mut stream: UnixStream = socket.into();
-            if peer_uid(&stream)? != self.expected_uid
-                || socket_identity(&self.socket, self.expected_uid)? != identity
-            {
+            authenticate_peer(&stream, self.expected_uid)?;
+            if socket_identity(&self.socket, self.expected_uid)? != identity {
                 return Err(Refusal::Unavailable);
             }
             let mut sent = 0;
@@ -467,7 +488,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn broker_protocol_and_refusal() {
         use std::io::{Read, Write};
