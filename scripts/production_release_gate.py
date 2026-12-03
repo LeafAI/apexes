@@ -40,6 +40,10 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
+def refuse_noninteger(_):
+    raise ValueError("noninteger manifest number")
+
+
 def unique_pairs(pairs):
     result = {}
     for key, value in pairs:
@@ -206,7 +210,8 @@ def verify_manifest(path, commit, release_sha256, expected_manifest):
             read_regular(leaf, MAX_MANIFEST, raw.extend)
             actual = hashlib.sha256(raw).hexdigest()
             require(actual == expected_manifest, "manifest digest mismatch")
-            dossier = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs)
+            dossier = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs,
+                                 parse_float=refuse_noninteger, parse_constant=refuse_noninteger)
             result = check_open(dossier, root, commit, release_sha256)
             require(before == identity(os.fstat(leaf)) == identity(os.stat(path.name, dir_fd=root, follow_symlinks=False)),
                     "manifest identity changed")

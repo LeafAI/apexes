@@ -220,6 +220,16 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertFalse(result["dossier_complete"])
         self.assertEqual(result["failures"], [{"gate": "workspace_ci", "reason": "previously reviewed evidence changed"}])
 
+    def test_manifest_rejects_noninteger_numbers_before_gate_review(self):
+        path = self.root / "dossier.json"
+        for token in ("1.0", "NaN", "Infinity", "1e999"):
+            raw = json.dumps(self.manifest).replace('"schema_version": 1', '"schema_version": ' + token).encode()
+            path.write_bytes(raw)
+            with self.subTest(token=token), patch.object(gate, "check_open") as review:
+                with self.assertRaises(ValueError):
+                    verify_manifest(path, COMMIT, RELEASE, hashlib.sha256(raw).hexdigest())
+                review.assert_not_called()
+
     def test_manifest_replacement_and_non_utf8_refused(self):
         path = self.root / "dossier.json"
         raw = json.dumps(self.manifest).encode()
