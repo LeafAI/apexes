@@ -37,9 +37,11 @@ The private output retains stdout and stderr for each stage and the
 instrument input. Treat diagnostics as sensitive because underlying
 programs may emit connection details. The wrapper does not print them.
 On timeout, interruption, mismatches or failure, keep the incomplete
-directory and never resume or overwrite it. Only success publishes the
-synced selection.json, which records exact SHA-256 digests of all five
-evidence files. Copy that selection to separate trusted storage before
+directory and never resume or overwrite it. Successful acquisition requires an exclusively published and synced
+selection.json, recording SHA-256 digests of all five evidence files.
+Publication failure can leave a staging file or a final marker with
+ambiguous durability; do not treat a marker from a failed invocation
+as successful evidence. Retain it and use a fresh path for retry. Copy that selection to separate trusted storage before
 any subsequent use; the selection itself is local evidence, not a
 signature or independent upstream attestation. Keep the capture store
 immutable and the original journal separately. This wrapper assumes
@@ -58,3 +60,39 @@ No genuine public-feed capture or ClickHouse execution is established by
 these tests. Independent reference coverage, provenance for existing
 recovery boundaries, production qualification and empirical execution
 calibration remain separate. Do not mark F03.03 complete from this slice.
+
+## Independently selected offline review (#590)
+
+Preserve the successful selection's SHA-256 digest independently. The
+reviewer can check an unchanged copy of the retained directory:
+
+```sh
+python3 scripts/verify_depth_selection.py /private/copied-acquisition \
+  --sha256 "$EXPECTED_SELECTION_SHA256"
+```
+
+The expected digest is mandatory; do not compute it from untrusted
+bytes at review time. The selection schema and exact five relative
+artifact paths are checked before reading evidence. The original
+completion path is only a provenance label, not a filesystem locator.
+The reviewer pins the capture root and receipts directory, bounds
+individual artifact reads using the existing limits, verifies the
+selected raw digests and rechecks observed identities after validation.
+It reruns the existing Python completion, bundle and no-order report
+contract checks without starting a binary or accessing ClickHouse.
+The instrument must be a JSON object; its deeper semantic validation
+remains the Rust replay's responsibility.
+
+Acquisition itself now checks previously observed leaf identities across
+stages and publishes its marker with an exclusive same-directory link,
+exact-byte reread and parent sync. This requires a local filesystem with
+hard-link and directory-sync support. The immediate evidence directories
+and trusted ancestors must remain immutable during review; these
+sequential checks cannot provide an atomic snapshot or defend against
+a hostile directory writer. Stage diagnostic output remains sensitive
+and is not part of the selected five-file commitment.
+
+The offline receipt confirms selected bytes and retained Python contract
+assertions, not actual replay execution, upstream completeness, publisher
+authenticity, or deployment authority. No real capture or trading is
+performed by the regression tests.

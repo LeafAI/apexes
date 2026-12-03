@@ -13,6 +13,8 @@ import subprocess
 import sys
 import uuid
 
+from production_release_gate import identity, read_regular
+
 MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
 MAX_JOURNAL_BYTES = 64 * 1024 * 1024
 MAX_INSTRUMENT_BYTES = 1024 * 1024
@@ -30,14 +32,30 @@ def sync_dir(path):
         os.close(fd)
 
 
-def read_bytes(path, limit):
-    if not stat.S_ISREG(path.lstat().st_mode):
-        raise AcquisitionError(f"not a regular file: {path.name}")
-    with path.open("rb") as stream:
-        data = stream.read(limit + 1)
-    if not data or len(data) > limit:
-        raise AcquisitionError(f"empty or oversized artifact: {path.name}")
-    return data
+def read_bytes(path, limit, *, observed=None):
+    path = Path(path).absolute()
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parent_before = identity(os.fstat(parent))
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            before = identity(os.fstat(fd))
+            data = bytearray()
+            read_regular(fd, limit, data.extend)
+            if before != identity(os.fstat(fd)) or before != identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)):
+                raise AcquisitionError("artifact identity changed")
+            if parent_before != identity(os.fstat(parent)) or parent_before != identity(path.parent.lstat()):
+                raise AcquisitionError("artifact parent changed")
+            if observed is not None:
+                snapshot = (before, parent_before[:2])
+                if path in observed and observed[path] != snapshot:
+                    raise AcquisitionError("previously read artifact replaced")
+                observed[path] = snapshot
+            return bytes(data)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
 
 
 def parse_json(data):
@@ -52,15 +70,60 @@ def parse_json(data):
     def invalid_constant(_):
         raise AcquisitionError("non-finite JSON number")
 
-    return json.loads(data, object_pairs_hook=unique, parse_constant=invalid_constant,
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant,
                       parse_float=Decimal)
 
 
 def write_bytes(path, data):
-    with path.open("xb") as stream:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
+
+
+def publish_selection(root, selection):
+    """Publish complete bytes exclusively; retain ambiguous output on failure."""
+    data = (json.dumps(selection, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    root = Path(root).absolute()
+    parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(".selection.tmp", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "wb", closefd=False) as stream:
+                stream.write(data)
+                stream.flush()
+            os.fsync(fd)
+            meta = os.fstat(fd)
+            before = identity(meta)
+            if (meta.st_uid != os.geteuid() or stat.S_IMODE(meta.st_mode) != 0o600
+                    or before != identity(os.stat(".selection.tmp", dir_fd=parent, follow_symlinks=False))):
+                raise AcquisitionError("selection staging identity changed")
+            os.link(".selection.tmp", "selection.json", src_dir_fd=parent, dst_dir_fd=parent,
+                    follow_symlinks=False)
+            linked = os.fstat(fd)
+            if (linked.st_nlink != 2 or identity(linked) != identity(os.stat("selection.json", dir_fd=parent, follow_symlinks=False))
+                    or identity(linked) != identity(os.stat(".selection.tmp", dir_fd=parent, follow_symlinks=False))):
+                raise AcquisitionError("selection publication identity changed")
+            os.unlink(".selection.tmp", dir_fd=parent)
+            final = identity(os.fstat(fd))
+            os.lseek(fd, 0, os.SEEK_SET)
+            raw = bytearray()
+            read_regular(fd, MAX_INSTRUMENT_BYTES, raw.extend)
+            if raw != data:
+                raise AcquisitionError("selection bytes changed")
+            parent_before = identity(os.fstat(parent))
+            os.fsync(parent)
+            if (final != identity(os.fstat(fd))
+                    or final != identity(os.stat("selection.json", dir_fd=parent, follow_symlinks=False))
+                    or parent_before != identity(os.fstat(parent)) or parent_before != identity(root.lstat())):
+                raise AcquisitionError("selection publication changed")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+    return root / "selection.json"
 
 
 def run_stage(command, output, timeout, env):
@@ -91,7 +154,7 @@ def child_env():
     return {key: os.environ[key] for key in keys if key in os.environ}
 
 
-def validate_completion(completion, receipts, symbol, market):
+def validate_completion(completion, receipts, symbol, market, *, raw=None, observed=None):
     run_id = completion["run_id"]
     if str(uuid.UUID(run_id)) != run_id:
         raise AcquisitionError("noncanonical run ID")
@@ -102,9 +165,10 @@ def validate_completion(completion, receipts, symbol, market):
         raise AcquisitionError("capture did not finish its requested duration")
     if completion["upstream_completeness_verified"] is not False:
         raise AcquisitionError("unexpected upstream completeness claim")
-    raw = read_bytes(journal, MAX_JOURNAL_BYTES)
+    if raw is None:
+        raw = read_bytes(journal, MAX_JOURNAL_BYTES, observed=observed)
     header = parse_json(raw.split(b"\n", 1)[0])
-    if (header.get("kind"), header.get("schema_version"), header.get("run_id"),
+    if type(header.get("schema_version")) is not int or (header.get("kind"), header.get("schema_version"), header.get("run_id"),
             header.get("symbol"), header.get("market")) != (
                 "header", 1, run_id, symbol, market):
         raise AcquisitionError("journal header does not match requested capture")
@@ -167,18 +231,21 @@ def acquire(args):
     sync_dir(root.parent)
     instrument_path = root / "instrument.json"
     write_bytes(instrument_path, instrument)
+    observed = {}
+    if read_bytes(instrument_path, MAX_INSTRUMENT_BYTES, observed=observed) != instrument:
+        raise AcquisitionError("instrument publication changed")
     completion_path = root / "completion.json"
     run_stage([str(collector), "--symbol", args.symbol, "--market", args.market,
                "--duration-seconds", str(args.duration_seconds),
                "--receipt-dir", str(receipts)], completion_path,
               args.duration_seconds + 180, env)
-    completion_bytes = read_bytes(completion_path, MAX_INSTRUMENT_BYTES)
+    completion_bytes = read_bytes(completion_path, MAX_INSTRUMENT_BYTES, observed=observed)
     run_id, journal, raw = validate_completion(
-        parse_json(completion_bytes), receipts, args.symbol, args.market)
+        parse_json(completion_bytes), receipts, args.symbol, args.market, observed=observed)
     qualified = root / "qualified.json"
     run_stage([str(manifest), "qualify-collector", str(journal)], qualified, 120, env)
     # Preserve the exact bytes that the offline replay is about to consume.
-    qualified_bytes = read_bytes(qualified, MAX_ARTIFACT_BYTES)
+    qualified_bytes = read_bytes(qualified, MAX_ARTIFACT_BYTES, observed=observed)
     dataset = validate_bundle(parse_json(qualified_bytes), raw, run_id,
                               args.symbol, args.market)
     replay_path = root / "replay.json"
@@ -187,14 +254,24 @@ def acquire(args):
                    if key != "APEXES_CAPTURE_CLICKHOUSE_URL"}
     run_stage([str(manifest), "verify-collector-replay", str(qualified),
                str(instrument_path)], replay_path, 120, offline_env)
-    replay_bytes = read_bytes(replay_path, MAX_ARTIFACT_BYTES)
+    replay_bytes = read_bytes(replay_path, MAX_ARTIFACT_BYTES, observed=observed)
     validate_replay(parse_json(replay_bytes), dataset)
-    if read_bytes(journal, MAX_JOURNAL_BYTES) != raw:
+    if read_bytes(journal, MAX_JOURNAL_BYTES, observed=observed) != raw:
         raise AcquisitionError("original journal changed during qualification")
-    if (read_bytes(qualified, MAX_ARTIFACT_BYTES) != qualified_bytes
-            or read_bytes(instrument_path, MAX_INSTRUMENT_BYTES) != instrument
-            or read_bytes(completion_path, MAX_INSTRUMENT_BYTES) != completion_bytes):
+    if (read_bytes(qualified, MAX_ARTIFACT_BYTES, observed=observed) != qualified_bytes
+            or read_bytes(instrument_path, MAX_INSTRUMENT_BYTES, observed=observed) != instrument
+            or read_bytes(completion_path, MAX_INSTRUMENT_BYTES, observed=observed) != completion_bytes):
         raise AcquisitionError("replay inputs changed during qualification")
+    # Check every previously observed leaf again after the final reads.
+    for path, (before, parent_id) in observed.items():
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if (identity(os.fstat(parent))[:2] != parent_id
+                    or identity(path.parent.lstat())[:2] != parent_id
+                    or identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != before):
+                raise AcquisitionError("previously read artifact changed")
+        finally:
+            os.close(parent)
     # This is a local byte commitment, NOT independent upstream attestation.
     selection = {
         "schema_version": 1, "run_id": run_id, "symbol": args.symbol,
@@ -208,16 +285,7 @@ def acquire(args):
     }
     sync_dir(receipts)
     sync_dir(root)
-    temp = root / ".selection.tmp"
-    marker = root / "selection.json"
-    write_bytes(temp, (json.dumps(selection, sort_keys=True, indent=2) + "\n").encode())
-    os.rename(temp, marker)
-    try:
-        sync_dir(root)
-    except OSError:
-        marker.unlink()
-        raise
-    return marker
+    return publish_selection(root, selection)
 
 
 def main():
@@ -232,7 +300,7 @@ def main():
     args = parser.parse_args()
     try:
         marker = acquire(args)
-    except (AcquisitionError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    except (AcquisitionError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError) as error:
         # Avoid printing exception details from arbitrary malformed subprocess JSON.
         message = str(error) if isinstance(error, AcquisitionError) else type(error).__name__
         print(f"Acquisition refused: {message}", file=sys.stderr)
