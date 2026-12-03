@@ -335,7 +335,7 @@ async fn fill_above_cap_latches_breach_even_when_total_spend_is_under_budget() {
 
 #[tokio::test]
 #[ignore]
-async fn parent_budget_is_exclusive_and_children_consume_it_durably() {
+async fn parent_budget_reuses_unspent_child_reservation_after_partial_cancel() {
     let fixture = Fixture::new().await;
     let mut manager = fixture.manager().await;
     let parent = Uuid::new_v4();
@@ -363,14 +363,65 @@ async fn parent_budget_is_exclusive_and_children_consume_it_durably() {
     );
     let mut child = intent();
     child.quantity = dec!(1);
+    let mut rejected_child = child.clone();
+    rejected_child.quantity = dec!(0.5);
+    fixture
+        .gateway
+        .program_next_submit_outcome(apexes_oms::GatewayOutcome::Rejected {
+            reason: "definite local refusal".into(),
+        });
+    assert!(
+        manager
+            .submit_allocated_child(parent, rejected_child)
+            .await
+            .is_err()
+    );
+    manager
+        .verify_ems_parent(parent, "BTCUSDT", Side::Buy, dec!(3), Decimal::ZERO)
+        .await
+        .unwrap();
     let id = manager
         .submit_allocated_child(parent, child.clone())
         .await
         .unwrap();
+    let mut partial = fill("parent-partial", dec!(0.4), 0);
+    partial.fee = dec!(0.004);
+    partial.fee_currency = Some("USDT".into());
+    fixture
+        .gateway
+        .set_exchange_state(id, OrderStatus::PartiallyFilled);
+    fixture.gateway.set_fills_for_order(id, vec![partial]);
     manager.cancel_order(id).await.unwrap();
-    // No recycling of allocated budgets on cancellation.
+    // Simulate a crash after the terminal order write but before settlement.
+    // Startup migration must settle the still-marked terminal reservation once.
+    let recovery_pool = PgPool::connect(&fixture.url).await.unwrap();
+    sqlx::query(
+        "UPDATE spot_parent_allocations SET allocated_amount=reserved_amount
+         FROM orders WHERE spot_parent_allocations.id=orders.parent_allocation_id AND orders.id=$1",
+    )
+    .bind(id.0)
+    .execute(&recovery_pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE orders SET parent_budget_settled=FALSE,parent_consumed_quantity=NULL,
+         parent_consumed_amount=NULL,parent_consumed_discount_amount=NULL WHERE id=$1",
+    )
+    .bind(id.0)
+    .execute(&recovery_pool)
+    .await
+    .unwrap();
+    recovery_pool.close().await;
     drop(manager);
     let mut manager = fixture.manager().await;
+    let settled: Decimal =
+        sqlx::query_scalar("SELECT allocated_amount FROM spot_parent_allocations WHERE id=$1")
+            .bind(parent)
+            .fetch_one(&PgPool::connect(&fixture.url).await.unwrap())
+            .await
+            .unwrap();
+    assert_eq!(settled, dec!(40.004));
+    // Terminal settlement keeps actual spend but releases unused reservation.
     manager
         .verify_ems_parent(parent, "BTCUSDT", Side::Buy, dec!(3), dec!(1))
         .await
@@ -387,8 +438,10 @@ async fn parent_budget_is_exclusive_and_children_consume_it_durably() {
             .await
             .is_err()
     );
-    fixture.gateway.set_spot_commission(dec!(0.02), None);
+    fixture.gateway.set_spot_commission(dec!(0.06), None);
     child.quantity = dec!(2);
+    child.order_type = apexes_core::OrderType::Limit;
+    child.price = Some(dec!(125));
     assert!(
         manager
             .submit_allocated_child(parent, child.clone())
@@ -397,12 +450,12 @@ async fn parent_budget_is_exclusive_and_children_consume_it_durably() {
             .to_string()
             .contains("parent allocation")
     );
-    fixture.gateway.set_spot_commission(dec!(0.01), None);
+    fixture.gateway.set_spot_commission(dec!(0.05), None);
     let second = manager.submit_allocated_child(parent, child).await.unwrap();
     let pool = PgPool::connect(&fixture.url).await.unwrap();
     let allocation:(Decimal,Decimal,Decimal) = sqlx::query_as("SELECT budget,allocated_amount,allocated_quantity FROM spot_parent_allocations WHERE id=$1")
         .bind(parent).fetch_one(&pool).await.unwrap();
-    assert_eq!(allocation, (dec!(303), dec!(303), dec!(3)));
+    assert_eq!(allocation, (dec!(303), dec!(302.504), dec!(3)));
     let link: Uuid = sqlx::query_scalar("SELECT parent_allocation_id FROM orders WHERE id=$1")
         .bind(second.0)
         .fetch_one(&pool)
@@ -474,6 +527,14 @@ async fn third_asset_parent_budget_tracks_child_fee_reservations_durably() {
         .await
         .unwrap();
     manager.cancel_order(id).await.unwrap();
+    let released: Decimal = sqlx::query_scalar(
+        "SELECT allocated_discount_amount FROM spot_parent_allocations WHERE id=$1",
+    )
+    .bind(parent)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(released, Decimal::ZERO);
     manager.release_ems_parent(parent).await.unwrap();
     drop(manager);
     pool.close().await;

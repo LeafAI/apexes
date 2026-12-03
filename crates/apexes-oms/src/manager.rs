@@ -1518,7 +1518,9 @@ impl OrderManager {
             order.status = OrderStatus::Rejected;
             order.updated_at = Utc::now();
             self.store.upsert_order(&order).await?;
+            self.store.settle_parent_capital(order_id.0).await?;
             self.open_orders.remove(&order_id);
+            self.spot_reservations.remove(&order_id);
             return Err(OmsError::TradingHalted {
                 reason: ks
                     .reason()
@@ -1561,7 +1563,9 @@ impl OrderManager {
                 order.status = OrderStatus::Rejected;
                 order.updated_at = Utc::now();
                 self.store.upsert_order(&order).await?;
+                self.store.settle_parent_capital(order_id.0).await?;
                 self.open_orders.remove(&order_id);
+                self.spot_reservations.remove(&order_id);
                 Err(OmsError::OrderRejected { reason })
             }
             GatewayOutcome::Uncertain { .. } => {
@@ -1772,6 +1776,7 @@ impl OrderManager {
             OrderStatus::Filled | OrderStatus::Cancelled | OrderStatus::Rejected
         ) {
             self.open_orders.remove(&client_order_id);
+            self.spot_reservations.remove(&client_order_id);
             if managed && !was_terminal {
                 self.terminal_wakeup.notify_one();
             }

@@ -188,6 +188,12 @@ impl OrderStore {
         .bind(candidate.id.0)
         .fetch_one(&mut *tx)
         .await?;
+        if matches!(
+            candidate.status,
+            OrderStatus::Filled | OrderStatus::Cancelled | OrderStatus::Rejected
+        ) {
+            OrderStore::settle_parent_capital_on(&mut tx, candidate.id.0).await?;
+        }
         tx.commit().await?;
         candidate.filled_quantity = total;
         if expected.is_some() {
