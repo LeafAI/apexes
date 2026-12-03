@@ -988,10 +988,10 @@ fn millis_to_datetime(millis: i64) -> Result<DateTime<Utc>, String> {
 
 impl BinanceExecutionGateway {
     async fn submit_order_wire(&self, order: &Order, immediate_or_cancel: bool) -> GatewayOutcome {
-        if order.asset_class == AssetClass::Spot {
-            if let Err(reason) = spot_order_response::validate_scope(order) {
-                return GatewayOutcome::Rejected { reason };
-            }
+        if order.asset_class == AssetClass::Spot
+            && let Err(reason) = spot_order_response::validate_scope(order)
+        {
+            return GatewayOutcome::Rejected { reason };
         }
         if let (Some(leverage), Some(margin_mode)) = (order.leverage, order.margin_mode)
             && let Err(reason) = self
@@ -1175,12 +1175,16 @@ impl ExecutionGateway for BinanceExecutionGateway {
                 reason: "cannot cancel an order with no known exchange_order_id".to_string(),
             };
         };
-        if family == ApiFamily::Spot {
-            if let Err(reason) = spot_order_response::selected_exchange_id(order) {
-                return GatewayOutcome::Rejected { reason };
-            }
+        if family == ApiFamily::Spot
+            && let Err(reason) = spot_order_response::selected_exchange_id(order)
+        {
+            return GatewayOutcome::Rejected { reason };
         }
-        let params = format!("symbol={}&orderId={exchange_order_id}", order.symbol);
+        let mut params = format!("symbol={}&orderId={exchange_order_id}", order.symbol);
+        if family == ApiFamily::Spot {
+            // Match both IDs at Binance before changing state.
+            params.push_str(&format!("&origClientOrderId={}", order.id.0));
+        }
 
         let response = self
             .rest

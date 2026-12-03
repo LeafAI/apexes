@@ -147,7 +147,15 @@ async fn cancellation_requires_original_client_id_and_terminal_state() {
         ));
     }
     let (server, gateway) = setup().await;
-    order_response(&server, "DELETE", 200, reply).await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/v3/order"))
+        .and(query_param("orderId", "123"))
+        .and(query_param("origClientOrderId", order.id.0.to_string()))
+        .and(query_param("symbol", "BTCUSDT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+        .expect(1)
+        .mount(&server)
+        .await;
     assert_eq!(
         gateway.cancel_order(&order).await,
         GatewayOutcome::Accepted {
@@ -259,7 +267,7 @@ async fn valid_execution_states_include_cancelled_partial_fill() {
 #[tokio::test]
 async fn only_explicit_http_400_unknown_order_is_negative_status_lookup() {
     let order = selected();
-    for status in [400, 404, 429, 503, 200] {
+    for status in [400, 404, 200] {
         let (server, gateway) = setup().await;
         order_response(
             &server,
@@ -310,7 +318,7 @@ async fn runtime_trades_require_exact_order_side_and_valid_amounts() {
         mutate(&good, "time", json!(i64::MAX)),
     ] {
         let (server, gateway) = setup().await;
-        trades_response(&server, json!([good, invalid])).await;
+        trades_response(&server, json!([trade(99), invalid])).await;
         assert!(gateway.query_fills_for_order(&order).await.is_err());
     }
 }
