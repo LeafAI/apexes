@@ -45,6 +45,11 @@ CONCURRENCY_TESTS = (
     "strategy_recovery::coherent::atomic_writer_refuses_journal_committed_during_head_wait",
     "strategy_recovery::coherent::opening_admission_rechecks_history_committed_during_owner_wait",
 )
+LIFECYCLE_TESTS = (
+    "lifecycle_recovery::restarted_live_loop_seeds_owned_inventory_without_replaying_old_callbacks",
+    "strategy_recovery::coherent::incomplete_fill_and_terminal_callback_prefixes_never_publish",
+    "strategy_recovery::coherent::zero_fill_terminal_callback_is_included_in_the_coherent_boundary",
+)
 TEST_DATABASE = "APEXES_STRATEGY_RECOVERY_TEST_POSTGRES_URL"
 
 
@@ -93,6 +98,7 @@ def main():
         "schema-guard": SCHEMA_GUARD_TESTS,
         "cancellation": CANCELLATION_TESTS,
         "concurrency": CONCURRENCY_TESTS,
+        "lifecycle": LIFECYCLE_TESTS,
     }
     suites["all"] = tuple(name for suite in suites.values() for name in suite)
     parser = argparse.ArgumentParser(description=__doc__)
