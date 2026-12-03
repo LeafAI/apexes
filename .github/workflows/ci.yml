@@ -79,7 +79,11 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest discover -s scripts -p test_qualify_postgres_pitr.py -v
+          python3 -m unittest discover -s scripts -p test_verify_postgres_pitr_receipt.py -v
           python3 scripts/qualify_postgres_pitr.py --pg-bindir "$(pg_config --bindir)" | tee qualification-evidence/synthetic-postgres-pitr.json
+          receipt=qualification-evidence/synthetic-postgres-pitr.json
+          digest=$(sha256sum "$receipt" | cut -d " " -f 1)
+          python3 scripts/verify_postgres_pitr_receipt.py "$receipt" --sha256 "$digest" | tee qualification-evidence/synthetic-postgres-pitr-review.json
       - name: Test independent recovery evidence binding
         run: python3 -m unittest discover -s scripts -p test_qualify_paired_recovery_evidence.py -v
       - name: Retain PostgreSQL receipt for cross-job binding
@@ -114,6 +118,7 @@ jobs:
           path: |
             qualification-evidence/synthetic-postgres-recovery.json
             qualification-evidence/synthetic-postgres-pitr.json
+            qualification-evidence/synthetic-postgres-pitr-review.json
             qualification-evidence/synthetic-ha-fencing.json
             qualification-evidence/synthetic-mtls.json
           if-no-files-found: error
