@@ -262,6 +262,20 @@ class InventoryTests(unittest.TestCase):
         with patch.object(b, "checked_file", side_effect=changed), self.assertRaises(ValueError):
             self.check()
 
+    def test_metadata_parent_replacement_and_same_path_refused(self):
+        parent = self.root / "metadata"
+        parent.mkdir()
+        raw = b.canonical(self.policy)
+        path = parent / "policy.json"
+        path.write_bytes(raw)
+        with self.assertRaises(ValueError):
+            b.review(path, b.digest(raw), path, b.digest(raw), self.root, NOW)
+        with self.assertRaises(ValueError):
+            with b.pinned_metadata(path, b.digest(raw)):
+                parent.rename(self.root / "old-metadata")
+                parent.mkdir()
+                path.write_bytes(raw)
+
     def test_strict_metadata_and_reused_content(self):
         for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', b'{"a":1.5}', '{"a":1}'.encode('utf-16'), b'\xff'):
             with self.assertRaises(ValueError):

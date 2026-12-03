@@ -274,6 +274,8 @@ def read_metadata(path, expected):
 
 
 def review(policy_path, policy_sha, inventory_path, inventory_sha, root, as_of):
+    require(Path(policy_path).absolute() != Path(inventory_path).absolute(),
+            "policy and inventory must be separate files")
     with pinned_metadata(policy_path, policy_sha) as policy, \
             pinned_metadata(inventory_path, inventory_sha) as inventory:
         policy = validate_policy(policy, as_of)
