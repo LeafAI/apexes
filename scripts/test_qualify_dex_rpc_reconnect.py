@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Deterministic qualification fixtures, without network or Cargo execution."""
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -125,6 +127,43 @@ class QualificationTest(unittest.TestCase):
             trace.observe(*step)
         with self.assertRaises(ValueError):
             trace.verify()
+
+    def test_loopback_handler_refuses_ambiguous_json_and_latches(self):
+        with qualification.Proxy('http://127.0.0.1:1', self.fixture) as proxy:
+            proxy.opener.open = MagicMock()
+            worker = threading.Thread(target=proxy.serve_forever, daemon=True)
+            worker.start()
+            connection = http.client.HTTPConnection('127.0.0.1', proxy.server_port, timeout=3)
+            try:
+                connection.request('POST', '/', body=b'{"id":1,"id":1}',
+                                   headers={'Content-Type': 'application/json'})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 502)
+                self.assertEqual(response.read(), b'{}')
+                connection.request('POST', '/', body=json.dumps(rpc('eth_chainId', [])))
+                response = connection.getresponse()
+                self.assertEqual(response.status, 502)
+                response.read()
+                proxy.opener.open.assert_not_called()
+            finally:
+                connection.close()
+                proxy.shutdown()
+                worker.join(timeout=3)
+
+    def test_offline_cli_needs_no_rpc_environment_or_build(self):
+        trace = contract.Trace(self.fixture)
+        for step in sequence(self.fixture, []):
+            trace.observe(*step)
+        raw = evidence.encode('v2', self.raw, trace.records, output('v2'))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'receipt.json'
+            selected = evidence.retain(path, raw)
+            args = ['qualify', '--read-receipt', str(path), '--sha256', selected]
+            with patch('sys.argv', args), patch.dict('os.environ', {}, clear=True), \
+                 patch.object(qualification, 'run') as run, patch('builtins.print') as print_result:
+                qualification.main()
+                run.assert_not_called()
+                self.assertTrue(json.loads(print_result.call_args.args[0])['recorded_trace_contract_verified'])
 
     def test_trace_receipt_offline_contract_and_wrong_selection(self):
         trace = contract.Trace(self.fixture)
