@@ -3,7 +3,6 @@
   "source": "Binance USDⓈ-M Futures public REST API",
   "symbol": "BTCUSDT",
   "settlement_date_utc": "2026-12-01",
-  "retrieved_at_utc": "2026-12-03T12:03:35Z",
   "funding_rate_endpoint": "https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&startTime=1796083200000&endTime=1796169599999&limit=10",
   "mark_price_kline_endpoints": [
     "https://fapi.binance.com/fapi/v1/markPriceKlines?symbol=BTCUSDT&interval=1m&startTime=1796083200000&endTime=1796083260000&limit=2",
@@ -32,6 +31,24 @@
     "mark-price-1600.json": {
       "sha256": "c71a732bf5ab69b7b33d8451a47e3463ef67fa0b44f6277fceaddab9dd5abf07",
       "bytes": 243
+    }
+  },
+  "retrieval_window_by_file_utc": {
+    "funding-rate.json": {
+      "started_at_utc": "2026-12-03T12:26:41Z",
+      "completed_at_utc": "2026-12-03T12:26:42Z"
+    },
+    "mark-price-0000.json": {
+      "started_at_utc": "2026-12-03T12:26:42Z",
+      "completed_at_utc": "2026-12-03T12:26:42Z"
+    },
+    "mark-price-0800.json": {
+      "started_at_utc": "2026-12-03T12:26:42Z",
+      "completed_at_utc": "2026-12-03T12:26:43Z"
+    },
+    "mark-price-1600.json": {
+      "started_at_utc": "2026-12-03T12:26:43Z",
+      "completed_at_utc": "2026-12-03T12:26:44Z"
     }
   }
 }
