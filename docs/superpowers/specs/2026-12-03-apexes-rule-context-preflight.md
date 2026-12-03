@@ -1,0 +1,3 @@
+# F04.03 — Historical rule context preflight
+
+The native callback context rejects empty, oversized, whitespace-padded or control-bearing source identifiers and noncanonical SHA-256 strings before marking modeled rules as selected historical evidence. Re-selection evaluates the half-open interval again and downgrades expired or malformed provenance to modeled IOC rules without altering the constraints. Session-supplied rules cannot be upgraded. These checks enforce metadata consistency only; independent evidence verification is still required at the executor boundary. No live exchange authority is established.
