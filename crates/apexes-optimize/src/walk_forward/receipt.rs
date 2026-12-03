@@ -408,9 +408,28 @@ impl ValidationReceipt {
         result_id: &str,
         execute: impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
     ) -> Result<(), ResearchError> {
-        let (_, plan) = Self::load(store, result_id)?;
-        if plan.run(store, execute)? != result_id {
-            return Err(ResearchError::ReplayMismatch);
+        let (receipt, _) = Self::load(store, result_id)?;
+        let mut execute = execute;
+        // Reproduce the training selections before exposing their forward
+        // observations. Stop at the first mismatch, before subsequent cases.
+        for fold in &receipt.folds {
+            SearchReceipt::verify(store, &fold.selection.training_result, &mut execute)?;
+            if let Some(result) = &fold.forward.result {
+                SearchReceipt::verify(store, result, &mut execute)?;
+            }
+        }
+        SearchReceipt::verify(
+            store,
+            &receipt.final_selection.training_result,
+            &mut execute,
+        )?;
+        if let Some(result) = &receipt.holdout.result {
+            SearchReceipt::verify(store, result, &mut execute)?;
+        }
+        for case in &receipt.stress {
+            if let Some(result) = &case.result {
+                SearchReceipt::verify(store, result, &mut execute)?;
+            }
         }
         Ok(())
     }

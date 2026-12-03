@@ -657,3 +657,95 @@ fn walk_forward_no_feasible_training_skips_unseen_evaluations_and_rejects() {
     );
     assert_eq!(receipt.verdict, Verdict::Rejected);
 }
+
+fn artifact_names(fixture: &Fixture) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = std::fs::read_dir(fixture.root.join("artifacts"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn search_replay_check_reports_each_divergence_without_publishing() {
+    let fixture = Fixture::new();
+    let plan = plan(&fixture, &training_events());
+    let script = fixture.root.join("readonly.drift");
+    let result = plan
+        .run(&fixture.store, |input| replay(input, &script))
+        .unwrap();
+    let before = artifact_names(&fixture);
+    let verified =
+        SearchReceipt::replay_check(&fixture.store, &result, |input| replay(input, &script))
+            .unwrap();
+    assert!(verified.matched());
+    assert_eq!(verified.trials.len(), 4);
+    assert_eq!(verified.result_id, result);
+    let changed = SearchReceipt::replay_check(&fixture.store, &result, |input| {
+        if input.params["threshold"] == dec!(105) {
+            return Err("different executor".into());
+        }
+        replay(input, &script)
+    })
+    .unwrap();
+    assert!(!changed.matched());
+    assert_eq!(
+        changed
+            .trials
+            .iter()
+            .map(|trial| trial.matched)
+            .collect::<Vec<_>>(),
+        vec![true, false, true, true]
+    );
+    assert_eq!(changed.trials[1].parameters["threshold"], dec!(105));
+    assert_eq!(changed.trials[1].result_id, verified.trials[1].result_id);
+    assert_eq!(artifact_names(&fixture), before);
+}
+
+#[test]
+fn search_transfer_preserves_complete_transitive_closure_for_independent_replay() {
+    let source = Fixture::new();
+    let destination = Fixture::new();
+    let plan = plan(&source, &training_events());
+    let script = source.root.join("source.drift");
+    let result = plan
+        .run(&source.store, |input| replay(input, &script))
+        .unwrap();
+    let unrelated = source.retain(ArtifactKind::Dataset, b"unrelated".to_vec());
+    SearchReceipt::copy_to(&source.store, &result, &destination.store).unwrap();
+    let before = artifact_names(&destination);
+    SearchReceipt::copy_to(&source.store, &result, &destination.store).unwrap();
+    assert_eq!(artifact_names(&destination), before);
+    assert!(destination.store.get(&unrelated).is_err());
+    drop(source);
+    let script = destination.root.join("independent.drift");
+    SearchReceipt::verify(&destination.store, &result, |input| replay(input, &script)).unwrap();
+    assert_eq!(artifact_names(&destination), before);
+}
+
+#[test]
+fn walk_forward_replay_stops_before_forward_on_training_divergence() {
+    let fixture = Fixture::new();
+    let validation = validation_plan(&fixture);
+    let script = fixture.root.join("readonly-walk.drift");
+    let result = validation
+        .run(&fixture.store, |input| replay(input, &script))
+        .unwrap();
+    let before = artifact_names(&fixture);
+    let mut calls = Vec::new();
+    let verified = ValidationReceipt::verify(&fixture.store, &result, |input| {
+        calls.push(input.window);
+        replay(input, &script)
+    });
+    verified.unwrap();
+    assert_eq!(calls.len(), 17);
+    calls.clear();
+    let mismatch = ValidationReceipt::verify(&fixture.store, &result, |input| {
+        calls.push(input.window);
+        Err("different executor".into())
+    });
+    assert!(matches!(mismatch, Err(ResearchError::ReplayMismatch)));
+    assert_eq!(calls, vec![validation.folds[0].training.window; 4]);
+    assert_eq!(artifact_names(&fixture), before);
+}
