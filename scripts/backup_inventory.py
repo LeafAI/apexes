@@ -88,33 +88,39 @@ def validate_policy(policy, as_of):
     return policy
 
 
+def file_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def read_regular(root, name, size, *, metadata=False):
     name = ident(name)
     require(name not in (".", ".."), "invalid file name")
     limit = MAX_METADATA if metadata else MAX_ARTIFACT
     integer(size, 1, limit)
-    # O_NONBLOCK also avoids blocking on a malicious FIFO before fstat.
-    fd = os.open(root / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        before = os.fstat(stream.fileno())
-        require(stat.S_ISREG(before.st_mode) and before.st_size == size,
-                "unexpected file type or size")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+    try:
+        before = os.fstat(fd)
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                and before.st_size == size, "unexpected file type or size")
         hasher = hashlib.sha256()
         remaining = size
         pieces = []
-        while remaining:
-            chunk = stream.read(min(1024 * 1024, remaining))
-            require(bool(chunk), "short read")
-            hasher.update(chunk)
-            if metadata:
-                pieces.append(chunk)
-            remaining -= len(chunk)
-        require(not stream.read(1), "unexpected trailing bytes")
-        after = os.fstat(stream.fileno())
-        require((before.st_size, before.st_mtime_ns, before.st_ctime_ns) ==
-                (after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            while remaining:
+                chunk = stream.read(min(1024 * 1024, remaining))
+                require(bool(chunk), "short read")
+                hasher.update(chunk)
+                if metadata:
+                    pieces.append(chunk)
+                remaining -= len(chunk)
+            require(not stream.read(1), "unexpected trailing bytes")
+        require(file_identity(before) == file_identity(os.fstat(fd)) ==
+                file_identity(os.stat(name, dir_fd=root, follow_symlinks=False)),
                 "file changed while reading")
-    return hasher.hexdigest(), b"".join(pieces)
+        return hasher.hexdigest(), b"".join(pieces)
+    finally:
+        os.close(fd)
 
 
 def checked_file(root, spec, used, *, metadata=False):
@@ -128,6 +134,14 @@ def checked_file(root, spec, used, *, metadata=False):
 
 
 def validate_inventory(inventory, policy, as_of, root):
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return validate_inventory_fd(inventory, policy, as_of, fd)
+    finally:
+        os.close(fd)
+
+
+def validate_inventory_fd(inventory, policy, as_of, root):
     fields(inventory, ("schema_version", "deployment", "pairs"))
     integer(inventory["schema_version"], 1, 1)
     require(inventory["deployment"] == policy["deployment"], "deployment mismatch")
@@ -205,8 +219,12 @@ def plan(pairs, policy, as_of):
 
 def read_metadata(path, expected):
     path = Path(path)
-    actual, data = read_regular(path.parent, path.name, path.lstat().st_size,
-                                metadata=True)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        size = os.stat(path.name, dir_fd=fd, follow_symlinks=False).st_size
+        actual, data = read_regular(fd, path.name, size, metadata=True)
+    finally:
+        os.close(fd)
     require(actual == sha(expected), "metadata digest mismatch")
     return parse(data)
 
