@@ -3,7 +3,7 @@
 # Apexes operator app (launcher + console). Safe to run repeatedly.
 #
 #   scripts/run-testnet.sh                          # check, build the latest code, open the app
-#   scripts/run-testnet.sh --check                  # check and build the latest code, start nothing
+#   scripts/run-testnet.sh --check                  # check existing DB and build; provision nothing
 #   scripts/run-testnet.sh --strategy FILE.drift    # pre-fill the launcher with this strategy
 #
 # Every run rebuilds the release binaries from the current source first
@@ -117,7 +117,7 @@ ok "default local apexes_live database and role verified"
 # nothing changed this is a quick no-op.
 BIN="$ROOT/target/release"
 command -v cargo >/dev/null || fail "cargo is not installed or not on PATH; it is needed to build the latest code (https://rustup.rs)"
-echo "  ..  building the latest code (cargo build --release; quick when nothing changed)"
+echo "  ..  building the latest code (cargo build --locked --release; quick when nothing changed)"
 if ! (cd "$ROOT" && cargo build --locked --release -p apexes-engine -p apexes-market-data-gateway -p apexes-ui); then
   fail "the build failed, so nothing was started (running old binaries against new source is exactly what this stops). Fix the errors above and run again."
 fi
