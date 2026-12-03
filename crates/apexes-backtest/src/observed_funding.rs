@@ -277,6 +277,34 @@ mod tests {
     }
 
     #[test]
+    fn invalid_funding_source_labels_are_refused_at_policy_admission() {
+        for source_id in [
+            String::new(),
+            " ".into(),
+            " source".into(),
+            "source ".into(),
+            "bad\nsource".into(),
+            "a".repeat(257),
+        ] {
+            let policy = ObservedFundingPolicy {
+                source_id,
+                observations: vec![observation()],
+            };
+            assert!(policy.validate(&[instrument()]).is_err());
+        }
+        let valid = ObservedFundingPolicy {
+            source_id: "fixture final settlement rates v1".into(),
+            observations: vec![observation()],
+        };
+        assert!(valid.validate(&[instrument()]).is_ok());
+        assert!(
+            valid
+                .callback_observation(&instrument(), boundary())
+                .is_some()
+        );
+    }
+
+    #[test]
     fn invalid_future_duplicate_and_unaligned_observations_fail_closed() {
         let policy = |observations| ObservedFundingPolicy {
             source_id: "fixture-v1".into(),

@@ -74,6 +74,24 @@ mod tests {
     use rust_decimal_macros::dec;
 
     #[test]
+    fn funding_source_metadata_requires_bounded_unpadded_control_free_label() {
+        for invalid in [
+            String::new(),
+            " ".into(),
+            " source".into(),
+            "source ".into(),
+            "bad\nsource".into(),
+            "a".repeat(257),
+        ] {
+            assert!(!ObservedFundingContext::valid_source_id(&invalid));
+        }
+        assert!(ObservedFundingContext::valid_source_id(
+            "fixture final settlement rates v1"
+        ));
+        assert!(ObservedFundingContext::valid_source_id(&"a".repeat(256)));
+    }
+
+    #[test]
     fn final_funding_scope_and_arithmetic_fail_closed() {
         let boundary = DateTime::from_timestamp(28800, 0).unwrap();
         let mut context = ObservedFundingContext {
