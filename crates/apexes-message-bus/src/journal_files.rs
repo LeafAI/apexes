@@ -99,3 +99,51 @@ pub(crate) fn read_snapshot(path: &Path, limit: u64) -> Result<Vec<u8>, String> 
     }
     Ok(bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn normal_drop_unlocks_even_with_inherited_description() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("lock");
+        let guard = lock(&path, true).unwrap();
+        let inherited = guard.0.try_clone().unwrap();
+        assert!(lock(&path, false).is_err());
+        drop(guard);
+        let next = lock(&path, false).unwrap();
+        assert!(lock(&path, false).is_err());
+        drop(inherited);
+        drop(next);
+        assert!(lock(&path, false).is_ok());
+    }
+
+    #[test]
+    fn unsafe_leaves_and_bounds_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state");
+        let alias = root.path().join("alias");
+        fs::write(&path, b"abc").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_snapshot(&path, 3).unwrap(), b"abc");
+        assert!(read_snapshot(&path, 2).is_err());
+        symlink(&path, &alias).unwrap();
+        assert!(read_snapshot(&alias, 3).is_err());
+        assert!(lock(&alias, false).is_err());
+        fs::remove_file(&alias).unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(read_snapshot(&path, 3).is_err());
+        assert!(lock(&path, false).is_err());
+        fs::remove_file(&alias).unwrap();
+        rustix::fs::mkfifoat(rustix::fs::CWD, &alias, Mode::RUSR | Mode::WUSR).unwrap();
+        assert!(read_snapshot(&alias, 3).is_err());
+        assert!(lock(&alias, false).is_err());
+        assert!(read_snapshot(root.path(), 3).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_snapshot(&path, 3).is_err());
+        assert!(lock(&path, false).is_err());
+    }
+}
