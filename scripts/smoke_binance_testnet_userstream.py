@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import signal
 import time
 import urllib.error
 import urllib.parse
@@ -39,7 +40,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def decode(raw):
     require(0 < len(raw) <= MAX_BODY, "invalid response size")
-    return json.loads(raw, object_pairs_hook=unique_pairs)
+    return json.loads(raw, object_pairs_hook=unique_pairs, parse_constant=lambda _: require(False, "invalid JSON constant"))
 
 
 class Rest:
@@ -63,12 +64,21 @@ class Rest:
         if signed:
             query += "&signature=" + sign(self.secret, query)
         request = urllib.request.Request(REST + path + "?" + query, headers=headers, method=method)
+        # A per-read timeout alone permits trickle responses indefinitely.
+        # The POSIX CLI executes all REST calls on its main thread.
+        def expired(*_):
+            raise TimeoutError("REST observation deadline")
+        previous = signal.signal(signal.SIGALRM, expired)
+        signal.alarm(12)
         try:
             with self.opener.open(request, timeout=8) as response:
                 return response.status, decode(response.read(MAX_BODY+1))
         except urllib.error.HTTPError as error:
             with error:
                 return error.code, decode(error.read(MAX_BODY+1))
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
 
 
 def successful(rest, method, path, params=None, **kwargs):
@@ -126,6 +136,10 @@ def reconcile(rest, selected, order_id, cancel_id):
     for attempt in range(MAX_LOOKUPS):
         params = {"symbol": SYMBOL, "orderId": order_id} if order_id is not None else selected.lookup()
         status, value = rest("GET", "/api/v3/order", params)
+        # A cancel can replace the client identifier. If the submit or
+        # cancel response was lost, try the preselected cancel ID, too.
+        if order_id is None and status == 400 and type(value) is dict and value.get("code") == -2013:
+            status, value = rest("GET", "/api/v3/order", {"symbol": SYMBOL, "origClientOrderId": cancel_id})
         if status == 200:
             order_id, state, filled = query_order(value, selected, order_id, cancel_id=cancel_id)
             if state in TERMINAL:
@@ -158,7 +172,7 @@ async def qualify(rest, stream, key, secret, intent_path):
             and result["subscriptionId"] >= 0, "invalid subscription identity")
     subscription = result["subscriptionId"]
     ticker = successful(rest, "GET", "/api/v3/ticker/price", {"symbol": SYMBOL}, signed=False)
-    selected = select_price(ticker, "apexes-smoke-" + uuid.uuid4().hex[:24])
+    selected = select_price(ticker, "apexes-smoke-" + uuid.uuid4().hex[:23])
     cancel_id = "apexes-cancel-" + uuid.uuid4().hex[:22]
     successful(rest, "POST", "/api/v3/order/test", selected.params())
     empty_orders(rest)
@@ -195,12 +209,16 @@ async def qualify(rest, stream, key, secret, intent_path):
 
 async def run(args):
     # Import lazily so synthetic tests have no external dependency.
-    import websockets
+    from websockets.asyncio.client import connect
+    # Never follow a redirect to another WebSocket host before signing.
+    class FixedTestnetConnect(connect):
+        def process_redirect(self, exc):
+            return exc
     key = os.environ.get("APEXES_TESTNET_API_KEY", "")
     secret = os.environ.get("APEXES_TESTNET_API_SECRET", "")
     require(len(key) == len(secret) == 64 and key.isascii() and secret.isascii()
             and key.isalnum() and secret.isalnum(), "invalid Testnet credential format")
-    async with websockets.connect(WS_API, open_timeout=10, close_timeout=5,
+    async with FixedTestnetConnect(WS_API, proxy=None, open_timeout=10, close_timeout=5,
                                   max_size=MAX_BODY, max_queue=16) as ws:
         return await qualify(Rest(key, secret), Stream(ws), key, secret, args.intent)
 

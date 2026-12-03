@@ -6,7 +6,7 @@ import re
 SYMBOL = "BTCUSDT"
 QUANTITY = Decimal("0.001")
 MAX_NOTIONAL = Decimal("100")
-CLIENT_ID = re.compile(r"apexes-smoke-[0-9a-f]{24}")
+CLIENT_ID = re.compile(r"apexes-smoke-[0-9a-f]{23}")
 TERMINAL = {"CANCELED", "FILLED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"}
 
 
