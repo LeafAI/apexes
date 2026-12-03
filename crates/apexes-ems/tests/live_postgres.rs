@@ -25,14 +25,28 @@ struct TestSchema {
 
 impl TestSchema {
     async fn new() -> Self {
-        let admin = sqlx::PgPool::connect(POSTGRES_URL).await.unwrap();
+        let (database, isolated) = match std::env::var("APEXES_EMS_TEST_POSTGRES_URL") {
+            Ok(url) => (url, true),
+            Err(std::env::VarError::NotPresent) => (POSTGRES_URL.to_owned(), false),
+            Err(error) => panic!("invalid EMS test database selection: {error}"),
+        };
+        let admin = sqlx::PgPool::connect(&database).await.unwrap();
+        if isolated {
+            let private_fixture: bool = sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'")
+                .fetch_one(&admin).await.unwrap();
+            assert!(
+                private_fixture,
+                "EMS override must select a socket-only qualification cluster"
+            );
+        }
         // SQL identifier is generated exclusively from a fixed prefix and UUID hex.
         let name = format!("ems_test_{}", uuid::Uuid::new_v4().simple());
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {name}")))
             .execute(&admin)
             .await
             .unwrap();
-        let url = format!("{POSTGRES_URL}?options[search_path]={name}");
+        let separator = if database.contains('?') { '&' } else { '?' };
+        let url = format!("{database}{separator}options[search_path]={name}");
         Self { admin, name, url }
     }
 
