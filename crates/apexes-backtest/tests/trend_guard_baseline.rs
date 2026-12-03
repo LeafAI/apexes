@@ -639,7 +639,12 @@ fn research_receipt_replays_retained_strategy_dataset_and_costs() {
     assert_eq!(reopened.run(&experiment, execute).unwrap(), result);
     // A portable closure must be replayable without the original store.
     let transferred = ResearchStore::new(root.join("transferred")).unwrap();
-    reopened.copy_result_to(&result, &transferred).unwrap();
+    let portable = apexes_research::ResearchClosure::export(&reopened, &result)
+        .unwrap()
+        .encode(&result)
+        .unwrap();
+    let closure = apexes_research::ResearchClosure::decode(portable.as_slice(), &result).unwrap();
+    closure.import(&transferred, &result).unwrap();
     std::fs::remove_dir_all(root.join("artifacts")).unwrap();
     let receipt = transferred.inspect_result(&result).unwrap();
     assert_eq!(receipt.experiment(), &experiment);

@@ -145,3 +145,45 @@ normalized economic report (random correlation IDs removed), including fees and
 equity. The fixture also copies the complete closure to an independent store,
 removes the original store and verifies replay using the unchanged executor. Synthetic results are reproducibility evidence, not profitability, verified
 historical-source coverage, production readiness or external-service qualification.
+
+## Portable offline result closure
+
+Transfer a complete experiment between independent workstations without requiring
+both stores to be mounted. Retain the expected result identity separately from
+the transported bundle (for example, in an independently maintained experiment
+record). The receiving workstation must not derive its expected result identity
+from an untrusted candidate bundle.
+
+```sh
+cargo run --locked -p apexes-research --bin research-artifacts -- \
+  export-result ./research-artifacts "$RESULT_ID" > result-bundle.json
+cargo run --locked -p apexes-research --bin research-artifacts -- \
+  inspect-bundle "$RESULT_ID" result-bundle.json
+cargo run --locked -p apexes-research --bin research-artifacts -- \
+  import-result ./independent-store "$RESULT_ID" result-bundle.json
+```
+
+The version-1 bundle contains exactly the retained result and four typed input
+artifacts; no unrelated objects or executable installation files are included.
+`ResearchClosure::decode` bounds the wire input to 128 MiB before decoding and
+checks the independently selected result identity, receipt schema, nonempty
+output, and each exact typed input identity. Encoding is bounded while writing.
+The original per-artifact limits still apply. Export opens an existing store
+without creating it; inspection is storage-independent and read-only. The CLI
+validates the bundle before creating an import destination. Import verifies the
+complete closure, publishes inputs first and the result last, and verifies
+readback. Identical imports are idempotent; corrupt existing entries are refused.
+A storage failure may leave reusable inputs, not an atomic rollback. An error
+writing redirected output may leave a partial file, which must not be treated as
+a valid bundle; verify the command exit status and inspect before importing.
+
+The inspection receipt reports the selected result ID, experiment manifest,
+output size and SHA-256 of the retained output bytes. It is integrity evidence,
+not proof of execution, source authenticity or profitability. Run the existing
+`ResearchStore::verify` using the pinned executor separately. The retained V1
+Drift integration test now exports, encodes, decodes and imports this portable
+closure, removes the original temporary fixture store, and independently reruns
+the actual backtest with the retained inputs. No live orders or production data
+are accessed. On 2026-12-03, all 24 research tests and 15 Trend Guard integration
+tests passed, with strict Clippy for both targets. Synthetic inputs and the
+caller-provided executor identity remain explicit limitations.
