@@ -163,6 +163,7 @@ impl ObservationBoundaryEvidence {
         if !digest_valid(sha256) {
             return Err(ObservationEvidenceError::Encoding);
         }
+        ObservationReceipt::validate_scope(scope)?;
         let bytes = read_bounded_receipt_file(path, ObservationTimingExport::MAX_BYTES)
             .map_err(|_| ObservationEvidenceError::Encoding)?;
         if format!("{:x}", Sha256::digest(&bytes)) != sha256 {
@@ -345,6 +346,7 @@ impl OpeningObservationEvidence {
         if !digest_valid(sha256) {
             return Err(ObservationEvidenceError::Encoding);
         }
+        ObservationReceipt::validate_scope(scope)?;
         let bytes = read_bounded_receipt_file(path, ObservationTimingExport::MAX_BYTES)
             .map_err(|_| ObservationEvidenceError::Encoding)?;
         if format!("{:x}", Sha256::digest(&bytes)) != sha256 {
@@ -384,6 +386,97 @@ mod opening_tests {
     use apexes_strategy::checkpoint::{StateCursor, StateIdentity};
     use chrono::{TimeDelta, Utc};
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn boundary_timing_scope_preflight_precedes_candidate_file_access() {
+        let at = chrono::DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let predecessor = CheckpointReceipt {
+            identity: StateIdentity {
+                strategy: "test".into(),
+                revision: "1".into(),
+                config_sha256: "a".repeat(64),
+                scope: "scope".into(),
+                payload_version: 1,
+            },
+            cursor: StateCursor {
+                ordinal: 1,
+                observed_at: at,
+            },
+            envelope_sha256: "b".repeat(64),
+        };
+        let checkpoint = CheckpointReceipt {
+            cursor: StateCursor {
+                ordinal: 2,
+                observed_at: at + TimeDelta::seconds(1),
+            },
+            ..predecessor.clone()
+        };
+        let boundary = CoherentCheckpointReceipt {
+            version: 1,
+            checkpoint: checkpoint.clone(),
+            run_scope: uuid::Uuid::new_v4(),
+            last_intent: 0,
+            fill_sequence: 0,
+            terminal_sequence: 0,
+            order_count: 0,
+            fill_count: 0,
+            journal_sha256: "d".repeat(64),
+            capture_sha256: None,
+        };
+        let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+        let records = [CompletedObservation {
+            cursor: checkpoint.cursor,
+            event: MarketEvent::Trade(TradeEvent {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                price: dec!(100),
+                quantity: dec!(1),
+                side: None,
+                trade_id: None,
+                timestamp: checkpoint.cursor.observed_at,
+            }),
+        }];
+        let history = ObservationReceipt::build(
+            predecessor.cursor,
+            checkpoint.cursor,
+            ObservationClock::SourceAvailability,
+            &scope,
+            &records,
+        )
+        .unwrap();
+        let owner = "c".repeat(64);
+        let evidence = ObservationBoundaryEvidence::new(
+            owner.clone(),
+            predecessor.clone(),
+            boundary.clone(),
+            history,
+        )
+        .unwrap();
+        let path = std::env::temp_dir().join(format!("apexes-absent-{}", uuid::Uuid::new_v4()));
+        let digest = "e".repeat(64);
+        assert!(matches!(
+            evidence.read_selected_timing_export(
+                &path,
+                &digest,
+                &owner,
+                &predecessor,
+                &boundary,
+                &[]
+            ),
+            Err(ObservationEvidenceError::History(ObservationError::Scope))
+        ));
+        assert!(matches!(
+            evidence.read_selected_timing_export(
+                &path,
+                &digest,
+                &owner,
+                &predecessor,
+                &boundary,
+                &scope
+            ),
+            Err(ObservationEvidenceError::Encoding)
+        ));
+    }
 
     #[test]
     fn opening_receipt_requires_exact_checkpoint_owner_scope_and_lookback() {

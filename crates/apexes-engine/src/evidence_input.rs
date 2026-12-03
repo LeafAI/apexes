@@ -42,15 +42,8 @@ pub fn read_observation_scope(path: &Path) -> io::Result<Vec<(apexes_core::Venue
     let scope: Vec<(apexes_core::Venue, String)> =
         serde_json::from_slice(&read_bounded_regular(path, 128 * 1024)?)
             .map_err(io::Error::other)?;
-    if scope.is_empty()
-        || scope.len() > 128
-        || scope.iter().any(|(_, symbol)| {
-            symbol.is_empty() || symbol.len() > 128 || symbol.chars().any(char::is_control)
-        })
-        || scope.iter().collect::<std::collections::HashSet<_>>().len() != scope.len()
-    {
-        return Err(io::Error::other("invalid selected observation scope"));
-    }
+    apexes_backtest::observation_receipt::ObservationReceipt::validate_scope(&scope)
+        .map_err(io::Error::other)?;
     Ok(scope)
 }
 
