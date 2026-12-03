@@ -593,3 +593,24 @@ async fn independent_fixed_unit_gain_and_loss_examples_reconcile() {
         assert_eq!(c.excess_vs_benchmark, (dec!(1000) - equity) / dec!(1000));
     }
 }
+
+#[tokio::test]
+async fn independent_half_day_and_full_day_holding_charges() {
+    for (elapsed, expected_charge, expected_equity) in [
+        (43_200_000, dec!(0.5), dec!(993.5)),
+        (86_400_000, dec!(1), dec!(993)),
+    ] {
+        let mut input = events(&[dec!(100), dec!(100)]);
+        let MarketEvent::Trade(last) = &mut input[1] else {
+            unreachable!()
+        };
+        last.timestamp = at(elapsed);
+        let mut cfg = config();
+        cfg.date_range.end = cfg.date_range.end.succ_opt().unwrap();
+        let evidence = evaluate(cfg, input, policy(), true).await;
+        let c = available(&evidence);
+        assert_eq!(c.holding_cost, expected_charge);
+        assert_eq!(c.final_benchmark_equity, expected_equity);
+        assert_eq!(c.gross_pnl, Decimal::ZERO);
+    }
+}
