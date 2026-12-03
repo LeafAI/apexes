@@ -179,7 +179,33 @@ class ReleaseGateTests(unittest.TestCase):
         with patch.object(gate.os, "fstat", side_effect=changed):
             result = self.check()
         self.assertFalse(result["dossier_complete"])
-        self.assertEqual(result["failures"], [{"gate": "workspace_ci", "reason": "file changed during read"}])
+        self.assertEqual(result["failures"], [{"gate": "workspace_ci", "reason": "evidence leaf identity changed"}])
+
+    def test_nested_leaf_and_directory_replacement_refused(self):
+        entry = self.manifest["gates"]["workspace_ci"]
+        nested = self.root / "nested"
+        nested.mkdir()
+        target = nested / "evidence"
+        (self.root / entry["evidence"]).rename(target)
+        entry["evidence"] = "nested/evidence"
+        original = gate.read_regular
+        def replace_leaf(fd, limit, consume):
+            original(fd, limit, consume)
+            if os.fstat(fd).st_ino == target.stat().st_ino:
+                data = target.read_bytes()
+                target.rename(nested / "old")
+                target.write_bytes(data)
+        with patch.object(gate, "read_regular", side_effect=replace_leaf):
+            self.assertFalse(self.check()["dossier_complete"])
+        def replace_directory(fd, limit, consume):
+            original(fd, limit, consume)
+            if os.fstat(fd).st_ino == target.stat().st_ino:
+                data = target.read_bytes()
+                nested.rename(self.root / "old-directory")
+                nested.mkdir()
+                target.write_bytes(data)
+        with patch.object(gate, "read_regular", side_effect=replace_directory), self.assertRaises(ValueError):
+            self.check()
 
     def test_duplicate_json_keys_refused(self):
         with self.assertRaises(ValueError):
