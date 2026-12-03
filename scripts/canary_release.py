@@ -136,12 +136,23 @@ class Journal:
             db.execute("INSERT OR IGNORE INTO genesis VALUES (1, ?)", (genesis,))
             require(db.execute("SELECT state FROM genesis WHERE singleton=1").fetchone() == (genesis,), "genesis mismatch")
 
+    @classmethod
+    def open_existing(cls, path, stable):
+        # Do not let a disappearing journal become a new generation zero.
+        instance = cls.__new__(cls)
+        instance.path = Path(path)
+        instance.expected_genesis = canonical(initial(stable))
+        return instance
+
     def connect(self):
         from contextlib import contextmanager
 
         @contextmanager
         def connection():
-            db = sqlite3.connect(self.path, timeout=5)
+            if hasattr(self, "expected_genesis"):
+                db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=5)
+            else:
+                db = sqlite3.connect(self.path, timeout=5)
             try:
                 db.execute("PRAGMA synchronous=FULL")
                 with db:
@@ -191,6 +202,9 @@ class Journal:
         require(len(encoded) <= 8192, "oversized command")
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if hasattr(self, "expected_genesis"):
+                require(db.execute("SELECT state FROM genesis WHERE singleton=1").fetchone()
+                        == (self.expected_genesis,), "genesis mismatch")
             current = self.replay(db)
             prior = db.execute("SELECT command, state FROM events WHERE operation=?", (operation,)).fetchone()
             if prior:
@@ -245,10 +259,7 @@ def main():
         else:
             command = read_document(args.command)
             require(IDENT.fullmatch(args.operation), "invalid operation ID")
-            # Apply only to an explicitly initialized journal. The preliminary
-            # read is not authorization; apply replays under its write lock.
-            Journal.inspect_existing(args.database, genesis)
-            journal = Journal(args.database, genesis)
+            journal = Journal.open_existing(args.database, genesis)
             result = journal.apply(args.operation, command, int(time.time()))
         print(canonical({"deployment_authorized": False, "shadow_policy_only": True, **result}))
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, RecursionError):
