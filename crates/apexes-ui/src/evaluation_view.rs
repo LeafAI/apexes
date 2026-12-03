@@ -194,31 +194,76 @@ pub fn bar_fill_width(track: f32, fraction: f32, min_visible: f32) -> f32 {
     (track * fraction.min(1.0)).max(min_visible.min(track))
 }
 
-fn limit_row(ui: &mut egui::Ui, usage: &LimitUsage) {
+/// Read-only classification of a reported limit, not a risk decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitEvidence {
+    Invalid,
+    Stale,
+    Below,
+    AtLimit,
+    Exceeded,
+}
+
+pub fn limit_evidence(usage: &LimitUsage, duplicate: bool, current: bool) -> LimitEvidence {
+    if duplicate
+        || usage.name.trim().is_empty()
+        || usage.used < Decimal::ZERO
+        || usage.limit <= Decimal::ZERO
+    {
+        LimitEvidence::Invalid
+    } else if !current {
+        LimitEvidence::Stale
+    } else {
+        match usage.used.cmp(&usage.limit) {
+            std::cmp::Ordering::Less => LimitEvidence::Below,
+            std::cmp::Ordering::Equal => LimitEvidence::AtLimit,
+            std::cmp::Ordering::Greater => LimitEvidence::Exceeded,
+        }
+    }
+}
+
+fn limit_row(ui: &mut egui::Ui, usage: &LimitUsage, duplicate: bool, current: bool) {
     let palette = palette_of(ui.ctx());
-    let fraction = usage.fraction();
-    let severity = limit_severity(fraction);
+    let evidence = limit_evidence(usage, duplicate, current);
     let width = ui.available_width();
     crate::widgets::pair_row(
         ui,
         &palette,
         width,
         &usage.name,
-        &format!(
-            "{} / {}  ({})",
-            number_format::amount(usage.used),
-            number_format::amount(usage.limit),
-            percent(fraction)
-        ),
+        &format!("{} / {}", usage.used, usage.limit),
         crate::widgets::LabelStyle::Normal,
     );
-    // A bar as wide as its card, so every limit lines up with the next. Drawn
-    // by hand: `ProgressBar` rounds a short bar into a dot and ignores the
-    // width of a card it is placed in.
+    let label = match evidence {
+        LimitEvidence::Invalid => "Invalid or ambiguous reported limit",
+        LimitEvidence::Stale => "Last known / stale limit evidence",
+        LimitEvidence::Below => "Below reported limit",
+        LimitEvidence::AtLimit => "At reported limit",
+        LimitEvidence::Exceeded => "Reported limit exceeded",
+    };
+    ui.label(label);
+    if matches!(evidence, LimitEvidence::Invalid | LimitEvidence::Stale) {
+        return;
+    }
+    // Classification uses exact comparison, never rounded utilization.
+    // Clamp before rendering, and do not multiply an unbounded ratio.
+    let fraction = if usage.used >= usage.limit {
+        Decimal::ONE
+    } else {
+        usage.used.checked_div(usage.limit).unwrap_or(Decimal::ZERO)
+    };
+    let ratio = usage
+        .used
+        .checked_div(usage.limit)
+        .and_then(|f| f.checked_mul(Decimal::ONE_HUNDRED));
+    ui.label(ratio.map_or_else(
+        || "Utilization percentage unavailable".into(),
+        |p| format!("{}%", p.round_dp(2).normalize()),
+    ));
     limit_bar(
         ui,
         fraction.to_f32().unwrap_or(0.0),
-        severity.color(&palette),
+        limit_severity(fraction).color(&palette),
         palette.track,
     );
 }
@@ -477,16 +522,24 @@ pub fn details_card(ui: &mut egui::Ui, e: &EvaluationSummary) {
 pub const DETAILS_TWO_COLUMN_FROM: f32 = 520.0;
 
 /// The risk-limits card: each limit as a bar with its numbers.
-pub fn limits_card(ui: &mut egui::Ui, usages: &[LimitUsage]) {
+pub fn limits_card(ui: &mut egui::Ui, usages: &[LimitUsage], current: bool) {
     let palette = palette_of(ui.ctx());
     crate::widgets::card(ui, &palette, |ui| {
         crate::widgets::section_title(ui, "Risk limits");
         if usages.is_empty() {
-            ui.label(crate::widgets::caption(&palette, "no limits configured"));
+            ui.label(crate::widgets::caption(
+                &palette,
+                "No limits reported — not proof of unrestricted risk",
+            ));
             return;
         }
+        ui.label("Reported limits only — not a readiness or order admission verdict");
+        let mut counts = std::collections::BTreeMap::new();
         for usage in usages {
-            limit_row(ui, usage);
+            *counts.entry(usage.name.as_str()).or_insert(0usize) += 1;
+        }
+        for usage in usages {
+            limit_row(ui, usage, counts[usage.name.as_str()] > 1, current);
             ui.add_space(4.0);
         }
     });

@@ -131,6 +131,7 @@ fn body(
         snapshot.evaluation.as_ref(),
     );
     let layout = crate::console_layout::layout(width, tiles.len());
+    let risk_current = risk_evidence_current(state, &snapshot);
 
     key_figures(ui, &palette, &tiles, layout.tiles_per_row);
     monitoring_summary(ui, state, &palette);
@@ -173,7 +174,7 @@ fn body(
                 ui.add_space(crate::widgets::GAP);
                 positions_card(ui, &palette, &snapshot);
             },
-            |ui| limits_and_balances(ui, &palette, &snapshot),
+            |ui| limits_and_balances(ui, &palette, &snapshot, risk_current),
         );
     }
 
@@ -203,14 +204,30 @@ fn positions_card(
     });
 }
 
+fn risk_evidence_current(
+    state: &OperatorState,
+    snapshot: &apexes_backtest::SessionSnapshot,
+) -> bool {
+    let monitoring = state.monitoring.view(
+        state.connected(),
+        Some(snapshot),
+        std::time::Instant::now(),
+        Utc::now(),
+    );
+    snapshot.identity.is_some()
+        && monitoring.heartbeat == crate::operator_monitoring::Heartbeat::Fresh
+        && !monitoring.snapshot_stale
+}
+
 /// Risk limits, then balances: what constrains the session and what it holds.
 fn limits_and_balances(
     ui: &mut egui::Ui,
     palette: &crate::theme::Palette,
     snapshot: &apexes_backtest::SessionSnapshot,
+    current: bool,
 ) {
     if let Some(evaluation) = &snapshot.evaluation {
-        crate::evaluation_view::limits_card(ui, &evaluation.limit_usage);
+        crate::evaluation_view::limits_card(ui, &evaluation.limit_usage, current);
         ui.add_space(crate::widgets::GAP);
     }
     crate::widgets::card(ui, palette, |ui| balances(ui, snapshot));
@@ -234,7 +251,12 @@ fn side_column(ui: &mut egui::Ui, state: &mut OperatorState, palette: &crate::th
     ui.add_space(crate::widgets::GAP);
     positions_card(ui, palette, &snapshot);
     ui.add_space(crate::widgets::GAP);
-    limits_and_balances(ui, palette, &snapshot);
+    limits_and_balances(
+        ui,
+        palette,
+        &snapshot,
+        risk_evidence_current(state, &snapshot),
+    );
 }
 
 /// Why the details card is empty: a session still waiting for a price of an

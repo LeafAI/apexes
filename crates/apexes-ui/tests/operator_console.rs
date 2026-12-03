@@ -1158,3 +1158,57 @@ fn open_order_inspection_refuses_inconsistent_rows_and_keeps_exact_quantities() 
             .is_some()
     );
 }
+
+#[test]
+fn reported_risk_limits_distinguish_invalid_stale_and_breached_evidence() {
+    use apexes_backtest::evaluation::LimitUsage;
+    use apexes_ui::evaluation_view::{LimitEvidence, limit_evidence, limits_card};
+    use rust_decimal::Decimal;
+    let usage = |name: &str, used, limit| LimitUsage {
+        name: name.into(),
+        used,
+        limit,
+    };
+    let valid = usage("position", dec!(1), dec!(2));
+    let zero = usage("zero", dec!(1), Decimal::ZERO);
+    let at = usage("at", dec!(2), dec!(2));
+    let huge = usage(
+        "extreme",
+        Decimal::MAX,
+        dec!(0.0000000000000000000000000001),
+    );
+    let negative = usage("negative", dec!(-1), dec!(2));
+    assert_eq!(limit_evidence(&valid, false, true), LimitEvidence::Below);
+    assert_eq!(limit_evidence(&valid, false, false), LimitEvidence::Stale);
+    assert_eq!(limit_evidence(&valid, true, true), LimitEvidence::Invalid);
+    assert_eq!(limit_evidence(&zero, false, true), LimitEvidence::Invalid);
+    assert_eq!(
+        limit_evidence(&negative, false, true),
+        LimitEvidence::Invalid
+    );
+    assert_eq!(limit_evidence(&at, false, true), LimitEvidence::AtLimit);
+    assert_eq!(limit_evidence(&huge, false, true), LimitEvidence::Exceeded);
+    let rows = vec![valid.clone(), valid, zero, at, huge, negative];
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(900.0, 700.0))
+        .build_ui(|ui| limits_card(ui, &rows, true));
+    h.run();
+    for label in [
+        "Invalid or ambiguous reported limit",
+        "At reported limit",
+        "Reported limit exceeded",
+        "Utilization percentage unavailable",
+    ] {
+        assert!(
+            h.query_all_by_label_contains(label).next().is_some(),
+            "{label}"
+        );
+    }
+    let mut h = Harness::builder().build_ui(|ui| limits_card(ui, &rows, false));
+    h.run();
+    assert!(
+        h.query_all_by_label_contains("Last known / stale limit evidence")
+            .next()
+            .is_some()
+    );
+}

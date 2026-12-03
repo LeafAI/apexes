@@ -130,3 +130,17 @@ headless inspection rendering, exact partial-fill arithmetic and inconsistent
 row refusal. Strict Clippy for the library, operator binary and console
 integration target passed. Individual order command authorization, validated
 risk-limit editing and live audit qualification remain outstanding.
+
+The existing risk-limit card now classifies reported values by exact decimal
+comparison: below, at, exceeded, invalid/ambiguous, or stale. Empty reports
+are not treated as proof that risk is unrestricted. Duplicate names,
+nonpositive limits and negative usage do not produce utilization bars.
+Freshness requires a reported engine identity and current heartbeat and
+snapshot. The utilization percentage uses checked arithmetic; even a ratio
+outside decimal capacity retains its exact breach classification without
+panicking or fabricating a percentage. This is display-only and never changes
+engine risk or admission policy.
+
+2026-12-03: 176 UI unit tests and 37 operator console tests passed, including
+headless malformed, stale, duplicate, exact-boundary and extreme-ratio risk
+report cases. Strict targeted Clippy and formatting passed.
