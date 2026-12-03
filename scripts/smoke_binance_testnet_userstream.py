@@ -1,237 +1,250 @@
 #!/usr/bin/env python3
-"""Smoke test: does Binance's NEW user-data-stream API work for us?
-
-Binance removed the listenKey endpoints (HTTP 410 since 2026-02-20). The
-replacement is `userDataStream.subscribe.signature` on the WebSocket API.
-This script checks, against the Binance Spot TEST NETWORK only, the exact
-things the engine will depend on:
-
-  1. the WebSocket API is reachable                      (public `time`)
-  2. your testnet keys are valid                         (signed GET /account)
-  3. a signature-based subscription is accepted          (the thing to prove)
-  4. order events arrive on that subscription, in what
-     envelope and with which fields: a tiny limit order is placed far below
-     the market (it cannot fill), then cancelled         (NEW, then CANCELED)
-
-It only ever talks to testnet hosts (hard-coded; there is no flag to change
-that), spends only virtual funds, never prints your key or secret, and
-cancels the order it placed even if something fails.
-
-Usage (zsh; `read -s` keeps the secret out of your shell history):
-
-    read -s "APEXES_TESTNET_API_KEY?testnet API key: "; export APEXES_TESTNET_API_KEY
-    read -s "APEXES_TESTNET_API_SECRET?testnet API secret: "; export APEXES_TESTNET_API_SECRET
-    python3 scripts/smoke_binance_testnet_userstream.py
-
-Keys come from https://testnet.binance.vision/ (log in with GitHub, then
-"Generate HMAC_SHA256 Key"). They are NOT your Binance account's keys.
-"""
-
+"""Explicitly authorized isolated Spot Testnet smoke; never use mainnet keys."""
+import argparse
 import asyncio
 import hashlib
 import hmac
 import json
 import os
+from pathlib import Path
 import sys
+import signal
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
-try:
-    import websockets
-except ImportError:
-    sys.exit("This script needs the `websockets` package: pip3 install websockets")
+from production_release_gate import unique_pairs
+from strategy_recovery_receipt import retain
+from spot_stream_contract import (SYMBOL, TERMINAL, ack, event_matches,
+                                  query_order, require, select_price)
 
-# Testnet only. Deliberately not configurable.
 REST = "https://testnet.binance.vision"
 WS_API = "wss://ws-api.testnet.binance.vision/ws-api/v3"
-SYMBOL = "BTCUSDT"
 RECV_WINDOW = 5000
-EVENT_TIMEOUT = 20.0
-
-results: list[tuple[str, bool, str]] = []
-
-
-def record(name: str, ok: bool, detail: str = "") -> bool:
-    results.append((name, ok, detail))
-    print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f": {detail}" if detail else ""))
-    return ok
+EVENT_TIMEOUT = 20
+MAX_BODY = 1024 * 1024
+MAX_EVENTS = 256
+MAX_LOOKUPS = 5
 
 
-def sign(secret: str, payload: str) -> str:
+def sign(secret, payload):
     return hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
 
 
-def rest(method: str, path: str, key: str, secret: str | None, params: dict | None = None):
-    """One REST call. Signed when `secret` is given. Returns (status, json|text)."""
-    params = dict(params or {})
-    if secret is not None:
-        params["timestamp"] = int(time.time() * 1000)
-        params["recvWindow"] = RECV_WINDOW
-    query = urllib.parse.urlencode(params)
-    if secret is not None:
-        query += "&signature=" + sign(secret, query)
-    url = f"{REST}{path}" + (f"?{query}" if query else "")
-    request = urllib.request.Request(url, method=method, headers={"X-MBX-APIKEY": key})
-    try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            body = response.read().decode()
-            status = response.status
-    except urllib.error.HTTPError as error:
-        body = error.read().decode()
-        status = error.code
-    try:
-        return status, json.loads(body)
-    except json.JSONDecodeError:
-        return status, body[:200]
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
-async def call(ws, method: str, params: dict | None = None) -> dict:
-    """Send one WebSocket-API request and wait for its reply (events that
-    arrive meanwhile are not lost: they are handed to `pending_events`)."""
-    request_id = uuid.uuid4().hex
-    await ws.send(json.dumps({"id": request_id, "method": method, "params": params or {}}))
-    while True:
-        message = json.loads(await asyncio.wait_for(ws.recv(), 20))
-        if message.get("id") == request_id:
-            return message
-        pending_events.append(message)
+def decode(raw):
+    require(0 < len(raw) <= MAX_BODY, "invalid response size")
+    return json.loads(raw, object_pairs_hook=unique_pairs, parse_constant=lambda _: require(False, "invalid JSON constant"))
 
 
-pending_events: list[dict] = []
+class Rest:
+    def __init__(self, key, secret):
+        self.key, self.secret = key, secret
+        self.opener = urllib.request.build_opener(NoRedirect(), urllib.request.ProxyHandler({}))
 
-
-async def next_event(ws, wanted) -> dict | None:
-    """The next pushed event for which `wanted(event_dict)` is true."""
-    deadline = time.monotonic() + EVENT_TIMEOUT
-    while True:
-        for index, message in enumerate(pending_events):
-            if wanted(message):
-                return pending_events.pop(index)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
+    def __call__(self, method, path, params=None, *, signed=True):
+        allowed = {("GET", "/api/v3/account"), ("GET", "/api/v3/openOrders"),
+                   ("GET", "/api/v3/ticker/price"), ("GET", "/api/v3/order"),
+                   ("POST", "/api/v3/order/test"), ("POST", "/api/v3/order"),
+                   ("DELETE", "/api/v3/order")}
+        require((method, path) in allowed, "unexpected Testnet request")
+        require(signed == (path != "/api/v3/ticker/price"), "unexpected authentication scope")
+        params = dict(params or {})
+        headers = {}
+        if signed:
+            params.update(timestamp=int(time.time()*1000), recvWindow=RECV_WINDOW)
+            headers["X-MBX-APIKEY"] = self.key
+        query = urllib.parse.urlencode(params)
+        if signed:
+            query += "&signature=" + sign(self.secret, query)
+        request = urllib.request.Request(REST + path + "?" + query, headers=headers, method=method)
+        # A per-read timeout alone permits trickle responses indefinitely.
+        # The POSIX CLI executes all REST calls on its main thread.
+        def expired(*_):
+            raise TimeoutError("REST observation deadline")
+        previous = signal.signal(signal.SIGALRM, expired)
+        signal.alarm(12)
         try:
-            message = json.loads(await asyncio.wait_for(ws.recv(), remaining))
-        except asyncio.TimeoutError:
-            return None
-        pending_events.append(message)
+            with self.opener.open(request, timeout=8) as response:
+                return response.status, decode(response.read(MAX_BODY+1))
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code, decode(error.read(MAX_BODY+1))
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
 
 
-def event_of(message: dict) -> dict:
-    """Pushed events arrive wrapped: {"subscriptionId": N, "event": {...}}."""
-    return message.get("event", {}) if isinstance(message, dict) else {}
+def successful(rest, method, path, params=None, **kwargs):
+    status, value = rest(method, path, params, **kwargs)
+    require(status == 200, "Testnet request refused")
+    return value
 
 
-async def main() -> int:
-    key = os.environ.get("APEXES_TESTNET_API_KEY", "").strip()
-    secret = os.environ.get("APEXES_TESTNET_API_SECRET", "").strip()
-    if not key or not secret:
-        print(__doc__)
-        print("\nAPEXES_TESTNET_API_KEY / APEXES_TESTNET_API_SECRET are not set.")
-        return 2
-    print(f"Testnet only: {REST} and {WS_API}")
-    print(f"Key: ...{key[-4:]} (length {len(key)}); secret never printed\n")
+class Stream:
+    def __init__(self, ws):
+        self.ws = ws
+        self.pending = []
+        self.received = 0
 
+    async def receive(self, deadline):
+        require(self.received < MAX_EVENTS, "stream observation budget exhausted")
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "stream observation deadline")
+        raw = await asyncio.wait_for(self.ws.recv(), remaining)
+        self.received += 1
+        value = decode(raw)
+        require(type(value) is dict, "invalid stream envelope")
+        return value
+
+    async def call(self, method, params):
+        request_id = uuid.uuid4().hex
+        deadline = time.monotonic() + EVENT_TIMEOUT
+        await asyncio.wait_for(self.ws.send(json.dumps(
+            {"id": request_id, "method": method, "params": params})), EVENT_TIMEOUT)
+        while True:
+            message = await self.receive(deadline)
+            if message.get("id") == request_id:
+                require(type(message.get("status")) is int and message["status"] == 200
+                        and "error" not in message, "stream request refused")
+                return message.get("result")
+            self.pending.append(message)
+
+    async def wait_event(self, subscription, selected, order_id, status):
+        deadline = time.monotonic() + EVENT_TIMEOUT
+        while True:
+            for index, message in enumerate(self.pending):
+                if event_matches(message, subscription, selected, order_id, status):
+                    self.pending.pop(index)
+                    return
+            self.pending.append(await self.receive(deadline))
+
+
+def empty_orders(rest):
+    value = successful(rest, "GET", "/api/v3/openOrders")
+    require(type(value) is list and not value, "account-wide open orders not empty")
+
+
+def reconcile(rest, selected, order_id, cancel_id):
+    """Read the selected order only; never resubmit an ambiguous POST."""
+    for attempt in range(MAX_LOOKUPS):
+        params = {"symbol": SYMBOL, "orderId": order_id} if order_id is not None else selected.lookup()
+        status, value = rest("GET", "/api/v3/order", params)
+        # A cancel can replace the client identifier. If the submit or
+        # cancel response was lost, try the preselected cancel ID, too.
+        if order_id is None and status == 400 and type(value) is dict and value.get("code") == -2013:
+            status, value = rest("GET", "/api/v3/order", {"symbol": SYMBOL, "origClientOrderId": cancel_id})
+        if status == 200:
+            order_id, state, filled = query_order(value, selected, order_id, cancel_id=cancel_id)
+            if state in TERMINAL:
+                empty_orders(rest)
+                return order_id, state, filled
+            # Cancel only the selected identity. Keep the known exchange ID
+            # across retries, even when the cancel response is lost.
+            try:
+                rest("DELETE", "/api/v3/order", {"symbol": SYMBOL, "orderId": order_id,
+                                                 "newClientOrderId": cancel_id})
+            except (OSError, ValueError, TimeoutError):
+                pass
+        elif not (status == 400 and type(value) is dict and value.get("code") == -2013):
+            raise ValueError("selected lookup refused")
+        if attempt+1 < MAX_LOOKUPS:
+            time.sleep(0.5)
+    raise ValueError("selected order cleanup unconfirmed")
+
+
+async def qualify(rest, stream, key, secret, intent_path):
+    account = successful(rest, "GET", "/api/v3/account")
+    require(type(account) is dict and account.get("canTrade") is True, "Testnet account not trade enabled")
+    empty_orders(rest)
+    await stream.call("time", {})
+    ts = int(time.time()*1000)
+    params = {"apiKey": key, "recvWindow": RECV_WINDOW, "timestamp": ts}
+    params["signature"] = sign(secret, urllib.parse.urlencode(params))
+    result = await stream.call("userDataStream.subscribe.signature", params)
+    require(type(result) is dict and type(result.get("subscriptionId")) is int
+            and result["subscriptionId"] >= 0, "invalid subscription identity")
+    subscription = result["subscriptionId"]
+    ticker = successful(rest, "GET", "/api/v3/ticker/price", {"symbol": SYMBOL}, signed=False)
+    selected = select_price(ticker, "apexes-smoke-" + uuid.uuid4().hex[:23])
+    cancel_id = "apexes-cancel-" + uuid.uuid4().hex[:22]
+    successful(rest, "POST", "/api/v3/order/test", selected.params())
+    empty_orders(rest)
+    # Persist the identity BEFORE making a possibly ambiguous POST.
+    intent = {"kind": "spot_testnet_smoke_intent", "network": "testnet",
+              "symbol": SYMBOL, "client_order_id": selected.client_id,
+              "cancel_client_order_id": cancel_id, "price": str(selected.price),
+              "quantity": str(selected.quantity), "deployment_authorized": False}
+    retain(intent_path, (json.dumps(intent, sort_keys=True)+"\n").encode())
     order_id = None
+    passed = False
     try:
-        print("1. WebSocket API reachable")
-        async with websockets.connect(WS_API, open_timeout=20) as ws:
-            reply = await call(ws, "time")
-            record("public `time` request", reply.get("status") == 200,
-                   f"status {reply.get('status')}")
-
-            print("2. Keys valid (signed REST GET /api/v3/account)")
-            status, account = rest("GET", "/api/v3/account", key, secret)
-            if not record("account endpoint accepts the key", status == 200,
-                          f"HTTP {status}" + ("" if status == 200 else f" {account}")):
-                print("\nStopping: fix the keys first (testnet keys, HMAC type).")
-                return 1
-            balances = {b["asset"]: b["free"] for b in account.get("balances", [])
-                        if float(b["free"]) > 0}
-            print(f"     canTrade={account.get('canTrade')}  funded assets: "
-                  f"{ {a: balances[a] for a in list(balances)[:6]} }")
-
-            print("3. Signature-based user-data subscription")
-            ts = int(time.time() * 1000)
-            payload = f"apiKey={key}&recvWindow={RECV_WINDOW}&timestamp={ts}"
-            reply = await call(ws, "userDataStream.subscribe.signature", {
-                "apiKey": key, "recvWindow": RECV_WINDOW, "timestamp": ts,
-                "signature": sign(secret, payload),
-            })
-            subscribed = reply.get("status") == 200
-            record("subscribe.signature accepted", subscribed,
-                   f"status {reply.get('status')} result={reply.get('result')} "
-                   f"error={reply.get('error')}")
-            if not subscribed:
-                print("\nThe new API did not accept the subscription; see the error above.")
-                return 1
-
-            print("4. Order events arrive on the subscription")
-            status, ticker = rest("GET", "/api/v3/ticker/price", key, None, {"symbol": SYMBOL})
-            if status != 200:
-                record("fetch current price", False, f"HTTP {status} {ticker}")
-                return 1
-            last = float(ticker["price"])
-            price = f"{last * 0.8:.2f}"  # far below market: rests, never fills
-            quantity = "0.001"
-            print(f"     last price {last}; resting BUY {quantity} {SYMBOL} @ {price} (virtual funds)")
-            status, order = rest("POST", "/api/v3/order", key, secret, {
-                "symbol": SYMBOL, "side": "BUY", "type": "LIMIT", "timeInForce": "GTC",
-                "quantity": quantity, "price": price, "newOrderRespType": "ACK",
-            })
-            if not record("order accepted by testnet", status == 200,
-                          f"HTTP {status}" + ("" if status == 200 else f" {order}")):
-                return 1
-            order_id = order["orderId"]
-
-            new_event = await next_event(
-                ws, lambda m: event_of(m).get("e") == "executionReport"
-                and event_of(m).get("i") == order_id and event_of(m).get("X") == "NEW")
-            record("executionReport NEW received", new_event is not None,
-                   "none within %ds" % EVENT_TIMEOUT if new_event is None else "")
-            if new_event:
-                e = event_of(new_event)
-                print(f"     envelope keys: {sorted(new_event.keys())}")
-                print(f"     event fields:  e={e.get('e')} s={e.get('s')} c={e.get('c')} "
-                      f"i={e.get('i')} X={e.get('X')} x={e.get('x')} S={e.get('S')} "
-                      f"q={e.get('q')} p={e.get('p')}")
-                print(f"     subscriptionId={new_event.get('subscriptionId')}")
-
-            status, cancelled = rest("DELETE", "/api/v3/order", key, secret,
-                                     {"symbol": SYMBOL, "orderId": order_id})
-            record("order cancelled", status == 200, f"HTTP {status}")
-            if status == 200:
-                order_id = None
-
-            cancel_event = await next_event(
-                ws, lambda m: event_of(m).get("e") == "executionReport"
-                and event_of(m).get("X") == "CANCELED")
-            record("executionReport CANCELED received", cancel_event is not None,
-                   "none within %ds" % EVENT_TIMEOUT if cancel_event is None else "")
-            if cancel_event:
-                e = event_of(cancel_event)
-                print(f"     event fields:  X={e.get('X')} x={e.get('x')} c={e.get('c')} "
-                      f"C(orig client id)={e.get('C')}")
-
-            other = sorted({event_of(m).get("e") for m in pending_events if event_of(m)})
-            if other:
-                print(f"     other event types seen: {other}")
-    except Exception as error:  # report, then fall through to cleanup
-        record("unexpected error", False, f"{type(error).__name__}: {error}")
+        order_id = ack(successful(rest, "POST", "/api/v3/order", selected.params()), selected)
+        await stream.wait_event(subscription, selected, order_id, "NEW")
+        # Reconcile checks the exact selected identity and zero fills below.
+        # No assertion or stream timeout can bypass the finally cleanup.
+        order_id, state, filled = reconcile(rest, selected, order_id, cancel_id)
+        require(state == "CANCELED" and filled == 0, "selected order not canceled unfilled")
+        await stream.wait_event(subscription, selected, order_id, "CANCELED")
+        passed = True
     finally:
-        if order_id is not None:
-            status, _ = rest("DELETE", "/api/v3/order", key, secret,
-                             {"symbol": SYMBOL, "orderId": order_id})
-            print(f"  cleanup: cancelled leftover order {order_id} (HTTP {status})")
+        try:
+            order_id, state, filled = reconcile(rest, selected, order_id, cancel_id)
+            require(state == "CANCELED" and filled == 0, "cleanup not zero-fill cancellation")
+        except Exception:
+            print("Selected order cleanup UNCONFIRMED; inspect retained intent before retrying.", file=sys.stderr)
+            raise ValueError("cleanup unconfirmed") from None
+    require(passed, "stream qualification incomplete")
+    return {"kind": "spot_testnet_userstream_smoke", "network": "testnet",
+            "new_event_verified": True, "cancel_event_verified": True,
+            "terminal_zero_fill_verified": True, "account_open_orders_empty": True,
+            "deployment_authorized": False}
 
-    print("\nSummary")
-    for name, ok, _ in results:
-        print(f"  {'PASS' if ok else 'FAIL'}  {name}")
-    return 0 if results and all(ok for _, ok, _ in results) else 1
+
+def fixed_connect(uri):
+    # The redirect hook is version-specific. Refuse an unreviewed version.
+    import websockets
+    require(websockets.__version__ == "15.0.1", "use reviewed websockets 15.0.1")
+    from websockets.asyncio.client import connect
+    # Never follow a redirect to another WebSocket host before signing.
+    class FixedTestnetConnect(connect):
+        def process_redirect(self, exc):
+            return exc
+    return FixedTestnetConnect(uri, proxy=None, open_timeout=10, close_timeout=5,
+                               max_size=MAX_BODY, max_queue=16)
+
+
+async def run(args):
+    key = os.environ.get("APEXES_TESTNET_API_KEY", "")
+    secret = os.environ.get("APEXES_TESTNET_API_SECRET", "")
+    require(len(key) == len(secret) == 64 and key.isascii() and secret.isascii()
+            and key.isalnum() and secret.isalnum(), "invalid Testnet credential format")
+    async with fixed_connect(WS_API) as ws:
+        return await qualify(Rest(key, secret), Stream(ws), key, secret, args.intent)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--intent", type=Path, required=True, help="new private retained recovery intent")
+    parser.add_argument("--approve-isolated-testnet", action="store_true",
+                        help="confirm isolated account, virtual funds and cleanup responsibility")
+    args = parser.parse_args()
+    if not args.approve_isolated_testnet:
+        parser.error("explicit isolated Testnet approval required")
+    try:
+        require(not os.path.lexists(args.intent), "intent path already exists")
+        print(json.dumps(asyncio.run(run(args)), sort_keys=True))
+        return 0
+    except Exception:
+        print("Spot Testnet smoke refused; if intent exists, inspect selected order before retrying.", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    sys.exit(main())
