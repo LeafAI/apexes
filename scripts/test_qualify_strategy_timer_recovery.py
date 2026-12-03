@@ -46,6 +46,14 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             recovery.test_target("unknown_test")
 
+    def test_invalid_suite_refused_before_cluster_provisioning(self):
+        known = recovery.DISPATCH_TESTS[0]
+        for cases in ((), (known, known), (known, "unknown_test")):
+            with self.subTest(cases=cases), patch.object(recovery.os, "geteuid", return_value=1000), patch.object(recovery, "Cluster") as cluster:
+                with self.assertRaises(ValueError):
+                    recovery.qualify(Path("/tmp"), cases)
+                cluster.assert_not_called()
+
     def test_exact_pass_required_not_empty_success_or_wrong_test(self):
         name = recovery.TESTS[0]
         summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;\n"
