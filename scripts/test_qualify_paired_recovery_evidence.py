@@ -122,6 +122,75 @@ class EvidenceTest(unittest.TestCase):
         with patch.object(gate, 'read_regular', side_effect=replace), self.assertRaises(ValueError):
             gate.read_receipt(path)
 
+    def test_observed_mutation_during_second_receipt_validation(self):
+        original = gate.validate_clickhouse
+        def changed(receipt):
+            original(receipt)
+            self.p.write_bytes(self.p.read_bytes() + b' ')
+        with patch.object(gate, 'validate_clickhouse', side_effect=changed), self.assertRaises(ValueError):
+            self.combine()
+
+    def test_same_receipt_path_refused_before_read(self):
+        with patch.object(gate, 'read_regular') as reader, self.assertRaises(ValueError):
+            gate.combine(self.p, self.p, '123', 'e'*40)
+        reader.assert_not_called()
+
+    def test_late_same_bytes_replacement_refused(self):
+        original = gate.validate_clickhouse
+        def replaced(receipt):
+            original(receipt)
+            self.p.rename(self.p.with_name('old-pg.json'))
+            self.p.write_bytes(self.p.with_name('old-pg.json').read_bytes())
+        with patch.object(gate, 'validate_clickhouse', side_effect=replaced), self.assertRaises(ValueError):
+            self.combine()
+
+    def test_late_second_receipt_mutation_refused(self):
+        original = gate.validate_clickhouse
+        def changed(receipt):
+            original(receipt)
+            self.c.write_bytes(self.c.read_bytes() + b' ')
+        with patch.object(gate, 'validate_clickhouse', side_effect=changed), self.assertRaises(ValueError):
+            self.combine()
+
+    def test_distinct_parent_replacement_during_combination_refused(self):
+        root = self.p.parent
+        store = root / 'postgres'
+        store.mkdir()
+        self.p.rename(store / self.p.name)
+        self.p = store / self.p.name
+        original = gate.validate_clickhouse
+        def replaced(receipt):
+            original(receipt)
+            raw = self.p.read_bytes()
+            store.rename(root / 'old-postgres')
+            store.mkdir()
+            self.p.write_bytes(raw)
+        with patch.object(gate, 'validate_clickhouse', side_effect=replaced), self.assertRaises(ValueError):
+            self.combine()
+
+    def test_pinned_descriptors_closed_on_success_and_validation_failure(self):
+        original = os.open
+        opened = []
+        def tracked(*args, **kwargs):
+            fd = original(*args, **kwargs)
+            opened.append(fd)
+            return fd
+        for valid in (True, False):
+            opened.clear()
+            if not valid:
+                self.ch['archive_transfer_verified'] = False
+                self.write()
+            with patch.object(gate.os, 'open', side_effect=tracked):
+                if valid:
+                    self.assertTrue(self.combine()['independent_receipts_validated'])
+                else:
+                    with self.assertRaises(ValueError):
+                        self.combine()
+            self.assertEqual(len(opened), 4)
+            for fd in opened:
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+
     def test_symlink_and_wrong_ci_identity(self):
         for run, sha in [('0', 'e'*40), ('123', 'HEAD')]:
             with self.assertRaises(ValueError):

@@ -48,3 +48,13 @@ JSON numbers. Trusted, immutable input directories and ancestors remain
 required throughout the review. These checks are not an atomic snapshot
 across both receipts, authentication or a defense against privileged
 writers. The same-workflow-run CI binding remains unchanged.
+
+## Combined review lifetime (#567)
+
+The two distinct receipt paths, opened leaves and immediate parents remain
+pinned until both validations and combined receipt construction finish.
+The final identity checks detect observed late mutation and replacement,
+including a replacement with identical bytes. The same-run CI provenance
+and receipt fields remain unchanged. Keep inputs and ancestors trusted
+and immutable: this is not an atomic snapshot or proof of authenticity,
+physical recovery or retention authority.
