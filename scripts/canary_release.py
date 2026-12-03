@@ -230,16 +230,26 @@ def main():
     parser.add_argument("--genesis-release", required=True, type=Path)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("inspect")
+    sub.add_parser("init")
     apply = sub.add_parser("apply")
     apply.add_argument("--operation", required=True)
     apply.add_argument("--command", required=True, type=Path)
     args = parser.parse_args()
     try:
-        journal = Journal(args.database, read_document(args.genesis_release))
+        genesis = release(read_document(args.genesis_release))
         if args.action == "inspect":
+            result = {"current_state": Journal.inspect_existing(args.database, genesis)}
+        elif args.action == "init":
+            journal = Journal(args.database, genesis)
             result = {"current_state": journal.read()}
         else:
-            result = journal.apply(args.operation, read_document(args.command), int(time.time()))
+            command = read_document(args.command)
+            require(IDENT.fullmatch(args.operation), "invalid operation ID")
+            # Apply only to an explicitly initialized journal. The preliminary
+            # read is not authorization; apply replays under its write lock.
+            Journal.inspect_existing(args.database, genesis)
+            journal = Journal(args.database, genesis)
+            result = journal.apply(args.operation, command, int(time.time()))
         print(canonical({"deployment_authorized": False, "shadow_policy_only": True, **result}))
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, RecursionError):
         print("canary policy refused or unavailable", file=sys.stderr)
