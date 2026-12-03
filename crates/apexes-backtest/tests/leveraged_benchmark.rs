@@ -533,3 +533,122 @@ async fn nonzero_cost_must_change_reference_equity() {
         "precision",
     );
 }
+
+#[tokio::test]
+async fn independent_fixed_unit_gain_and_loss_examples_reconcile() {
+    // Hand-calculated results from initial cash 1000 and entry price 100.
+    // No holding charge: fixed units, opening fee 10 bps, closing fee 20 bps.
+    for (leverage, price, units, pnl, entry, exit, equity) in [
+        (
+            dec!(1),
+            dec!(120),
+            dec!(10),
+            dec!(200),
+            dec!(1),
+            dec!(2.4),
+            dec!(1196.6),
+        ),
+        (
+            dec!(2),
+            dec!(80),
+            dec!(20),
+            dec!(-400),
+            dec!(2),
+            dec!(3.2),
+            dec!(594.8),
+        ),
+        (
+            dec!(3),
+            dec!(110),
+            dec!(30),
+            dec!(300),
+            dec!(3),
+            dec!(6.6),
+            dec!(1290.4),
+        ),
+    ] {
+        let evidence = evaluate(
+            config(),
+            events(&[dec!(100), price]),
+            LeveragedBenchmarkPolicy {
+                leverage,
+                holding_cost_bps_per_day: Decimal::ZERO,
+                ..policy()
+            },
+            true,
+        )
+        .await;
+        let c = available(&evidence);
+        assert_eq!(
+            (
+                c.units,
+                c.gross_pnl,
+                c.entry_cost,
+                c.exit_cost,
+                c.final_benchmark_equity
+            ),
+            (units, pnl, entry, exit, equity)
+        );
+        assert_eq!(c.final_strategy_equity, dec!(1000));
+        assert_eq!(c.excess_vs_benchmark, (dec!(1000) - equity) / dec!(1000));
+    }
+}
+
+#[tokio::test]
+async fn independent_half_day_and_full_day_holding_charges() {
+    for (elapsed, expected_charge, expected_equity) in [
+        (43_200_000, dec!(0.5), dec!(993.5)),
+        (86_400_000, dec!(1), dec!(993)),
+    ] {
+        let mut input = events(&[dec!(100), dec!(100)]);
+        let MarketEvent::Trade(last) = &mut input[1] else {
+            unreachable!()
+        };
+        last.timestamp = at(elapsed);
+        let mut cfg = config();
+        cfg.date_range.end = cfg.date_range.end.succ_opt().unwrap();
+        let evidence = evaluate(cfg, input, policy(), true).await;
+        let c = available(&evidence);
+        assert_eq!(c.holding_cost, expected_charge);
+        assert_eq!(c.final_benchmark_equity, expected_equity);
+        assert_eq!(c.gross_pnl, Decimal::ZERO);
+    }
+}
+
+#[tokio::test]
+async fn final_reference_freshness_includes_exact_boundary_only() {
+    let first = events(&[dec!(100)]).remove(0);
+    let p = LeveragedBenchmarkPolicy {
+        holding_cost_bps_per_day: Decimal::ZERO,
+        ..policy()
+    };
+    let boundary = evaluate(config(), vec![first.clone(), depth(1000)], p.clone(), true).await;
+    let c = available(&boundary);
+    assert_eq!(c.last_reference_at, at(0));
+    assert_eq!(c.end_at, at(1000));
+    assert_eq!(c.final_benchmark_equity, dec!(994));
+    unavailable(
+        evaluate(config(), vec![first, depth(1001)], p, true).await,
+        "stale",
+    );
+}
+
+#[tokio::test]
+async fn fixed_unit_reference_refuses_zero_collateral_even_if_price_recovers() {
+    let p = LeveragedBenchmarkPolicy {
+        entry_cost_bps: Decimal::ZERO,
+        exit_cost_bps: Decimal::ZERO,
+        holding_cost_bps_per_day: Decimal::ZERO,
+        ..policy()
+    };
+    let solvent = evaluate(
+        config(),
+        events(&[dec!(100), dec!(50.01), dec!(100)]),
+        p.clone(),
+        true,
+    )
+    .await;
+    assert_eq!(available(&solvent).final_benchmark_equity, dec!(1000));
+    let exhausted = evaluate(config(), events(&[dec!(100), dec!(50), dec!(100)]), p, true).await;
+    unavailable(exhausted, "collateral exhausted");
+}
