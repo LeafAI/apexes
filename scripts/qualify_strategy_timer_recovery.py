@@ -8,11 +8,11 @@ import argparse
 import os
 from pathlib import Path
 import re
-import subprocess
 import tempfile
 from urllib.parse import urlencode
 
 from qualify_postgres_backup import Cluster
+from strategy_recovery_process import run_case
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = (
@@ -99,13 +99,11 @@ def qualify(binaries, tests=TESTS):
         # Cluster configures no TCP listener and a private socket directory.
         with tempfile.TemporaryDirectory(prefix="apx-r-", dir="/tmp") as directory:
             with Cluster(Path(directory), binaries, "recovery") as cluster:
-                result = subprocess.run(
+                result = run_case(
                     ["cargo", "+1.99.0", "test", "--locked", "-p", package,
                      "--test", target, name, "--", "--ignored",
                      "--exact", "--test-threads=1"],
-                    cwd=ROOT, env=test_environment(cluster.socket), text=True,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240,
-                    check=False,
+                    cwd=ROOT, env=test_environment(cluster.socket),
                 )
                 require_exact_pass(result.stdout, name, result.returncode)
                 # Do not echo connection strings or unrelated build output.
