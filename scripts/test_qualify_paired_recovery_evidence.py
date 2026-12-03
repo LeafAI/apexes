@@ -168,6 +168,29 @@ class EvidenceTest(unittest.TestCase):
         with patch.object(gate, 'validate_clickhouse', side_effect=replaced), self.assertRaises(ValueError):
             self.combine()
 
+    def test_pinned_descriptors_closed_on_success_and_validation_failure(self):
+        original = os.open
+        opened = []
+        def tracked(*args, **kwargs):
+            fd = original(*args, **kwargs)
+            opened.append(fd)
+            return fd
+        for valid in (True, False):
+            opened.clear()
+            if not valid:
+                self.ch['archive_transfer_verified'] = False
+                self.write()
+            with patch.object(gate.os, 'open', side_effect=tracked):
+                if valid:
+                    self.assertTrue(self.combine()['independent_receipts_validated'])
+                else:
+                    with self.assertRaises(ValueError):
+                        self.combine()
+            self.assertEqual(len(opened), 4)
+            for fd in opened:
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+
     def test_symlink_and_wrong_ci_identity(self):
         for run, sha in [('0', 'e'*40), ('123', 'HEAD')]:
             with self.assertRaises(ValueError):
