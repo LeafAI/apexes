@@ -76,3 +76,19 @@ no automatic unfreeze. The full retained state/journal is intended for
 bounded qualification workloads; compaction and large-account
 operational testing remain outstanding. No existing production feature
 row is promoted by this increment.
+
+## Read-only capital review
+
+`AccountCapitalStore::capital_review(account)` returns a replay-verified
+snapshot of native balances, remaining reserved amounts, cancellation-pending
+reserved amounts, unencumbered balances and reservation ownership by strategy.
+Cancellation-pending capital is a subset of reserved capital, never an
+additional debit. Terminal evidence releases it; a frozen ledger preserves
+encumbrances but suppresses unencumbered values. Negative or inconsistent
+budgets and arithmetic overflow refuse the review. This is local ledger
+arithmetic, not a claim of exchange availability or dispatch authorization.
+
+2026-12-03: 48 OMS unit tests, one concurrent capital admission/restart
+integration test and all three strategy attribution integration cases passed
+(the service-dependent cases ran on isolated PostgreSQL 17). Strict all-target
+Clippy and formatting passed. Live dispatch integration remains open.
