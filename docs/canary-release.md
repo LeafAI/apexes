@@ -180,3 +180,14 @@ state fields to 8192 UTF-8 bytes, and replay to 10,000 transitions. Duplicate
 command keys and nontext fields are refused. Existing journal handles do not
 recreate missing files. Keep the database and directory trusted: these checks
 are not SQLite sandboxing, authenticity, or bounded disk I/O guarantees.
+
+### Workload manifest identity checks (#560)
+
+The offline assignment retains both the manifest descriptor and its parent
+throughout the policy reads and assignment calculation. The exact selected
+bytes must be UTF-8 JSON with integer numbers; observed file mutation,
+replacement or parent identity changes cause refusal before receipt output.
+Keep the manifest directory and ancestors trusted and immutable, including
+unrelated entries in the immediate parent during the check. The database
+must also remain trusted. These checks are not an atomic cross-file snapshot
+or protection against later changes and do not authorize execution.
