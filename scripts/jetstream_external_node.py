@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import stat
+import signal
 import subprocess
 import tempfile
 
@@ -113,6 +114,32 @@ def validate_node(root, name):
     return manifest, credentials
 
 
+def acquire_node_lock(root):
+    path = root / "node.lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+            raise ValueError("invalid qualification lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check_lock_path(root, fd)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def check_lock_path(root, fd):
+    info = os.fstat(fd)
+    named = (root / "node.lock").lstat()
+    if (not stat.S_ISREG(named.st_mode) or info.st_nlink != 1
+            or named.st_nlink != 1 or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino)):
+        raise ValueError("qualification lock identity changed")
+
+
 def launch(root, name, binary, restart, check):
     manifest, credentials = validate_node(root, name)
     version = subprocess.check_output([binary, "-v"], text=True, timeout=5).strip()
@@ -126,9 +153,8 @@ def launch(root, name, binary, restart, check):
         return
     if os.getuid() == 0:
         raise ValueError("run dedicated broker as an unprivileged user")
-    lock = os.open(root / "node.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    lock = acquire_node_lock(root)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         marker = root / "started.json"
         store = root / "store"
         identity = {"run": manifest["run"], "node": name}
@@ -141,6 +167,7 @@ def launch(root, name, binary, restart, check):
                 raise ValueError("first launch refuses existing store or marker")
             store.mkdir(mode=0o700)
             private_write(marker, json.dumps(identity))
+        check_lock_path(root, lock)
         # Hold the exclusive lock over exec and the lifetime of the broker.
         os.set_inheritable(lock, True)
         os.chdir(root)
