@@ -25,7 +25,16 @@ pub struct HistoricalRuleContext {
 
 impl HistoricalRuleContext {
     pub fn covers(&self, now: DateTime<Utc>) -> bool {
-        self.published_at <= self.effective_from
+        !self.source_id.is_empty()
+            && self.source_id.len() <= 256
+            && self.source_id.trim() == self.source_id
+            && !self.source_id.chars().any(char::is_control)
+            && self.expected_sha256.len() == 64
+            && self
+                .expected_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && self.published_at <= self.effective_from
             && self.effective_from <= now
             && now < self.effective_until_exclusive
     }
@@ -102,11 +111,19 @@ impl<'a> InstrumentContext<'a> {
         evidence: &'a HistoricalRuleContext,
         now: DateTime<Utc>,
     ) -> Self {
-        if self.rules_source == Some(RuleContextSource::SimulatedBoundedSpotIoc)
-            && evidence.covers(now)
-        {
-            self.rules_source = Some(RuleContextSource::SelectedHistoricalSimulatedIoc);
-            self.historical_rules = Some(evidence);
+        if matches!(
+            self.rules_source,
+            Some(
+                RuleContextSource::SimulatedBoundedSpotIoc
+                    | RuleContextSource::SelectedHistoricalSimulatedIoc
+            )
+        ) {
+            self.historical_rules = evidence.covers(now).then_some(evidence);
+            self.rules_source = Some(if self.historical_rules.is_some() {
+                RuleContextSource::SelectedHistoricalSimulatedIoc
+            } else {
+                RuleContextSource::SimulatedBoundedSpotIoc
+            });
         }
         self
     }
@@ -151,6 +168,109 @@ impl<'a> InstrumentContext<'a> {
 mod tests {
     use super::*;
     use chrono::TimeDelta;
+
+    #[test]
+    fn historical_provenance_requires_bounded_source_and_canonical_digest() {
+        let start = DateTime::from_timestamp(100, 0).unwrap();
+        let valid = HistoricalRuleContext {
+            source_id: "fixture".into(),
+            expected_sha256: "a".repeat(64),
+            published_at: start,
+            effective_from: start,
+            effective_until_exclusive: start + TimeDelta::seconds(1),
+        };
+        for source_id in [
+            String::new(),
+            " fixture".into(),
+            "bad\nsource".into(),
+            "a".repeat(257),
+        ] {
+            assert!(
+                !HistoricalRuleContext {
+                    source_id,
+                    ..valid.clone()
+                }
+                .covers(start)
+            );
+        }
+        for expected_sha256 in ["a".repeat(63), "A".repeat(64), "g".repeat(64)] {
+            assert!(
+                !HistoricalRuleContext {
+                    expected_sha256,
+                    ..valid.clone()
+                }
+                .covers(start)
+            );
+        }
+        assert!(
+            HistoricalRuleContext {
+                source_id: "a".repeat(256),
+                ..valid
+            }
+            .covers(start)
+        );
+    }
+
+    #[test]
+    fn reselection_refuses_expired_provenance_without_overwriting_session_rules() {
+        use apexes_core::{AssetClass, MarketType, Venue};
+        use rust_decimal::Decimal;
+        let start = DateTime::from_timestamp(100, 0).unwrap();
+        let end = start + TimeDelta::seconds(1);
+        let evidence = HistoricalRuleContext {
+            source_id: "fixture".into(),
+            expected_sha256: "a".repeat(64),
+            published_at: start,
+            effective_from: start,
+            effective_until_exclusive: end,
+        };
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            Decimal::ONE,
+            Decimal::ONE,
+            Decimal::ONE,
+        )
+        .unwrap();
+        let rules = SymbolRules {
+            quantity_step: Decimal::ONE,
+            min_quantity: Decimal::ONE,
+            max_quantity: Decimal::ZERO,
+            price_tick: Decimal::ONE,
+            min_notional: Decimal::ONE,
+        };
+        let base = InstrumentContext {
+            instrument: &instrument,
+            rules: Some(&rules),
+            rules_source: Some(RuleContextSource::SimulatedBoundedSpotIoc),
+            historical_rules: None,
+            margin_input_coverage: None,
+            observed_funding: None,
+        };
+        let selected = base.with_historical_ioc_evidence(&evidence, start);
+        assert_eq!(selected.historical_rules(), Some(&evidence));
+        let expired = selected.with_historical_ioc_evidence(&evidence, end);
+        assert_eq!(expired.historical_rules(), None);
+        assert_eq!(
+            expired.rules_source(),
+            Some(RuleContextSource::SimulatedBoundedSpotIoc)
+        );
+        assert_eq!(expired.rules(), Some(&rules));
+        let session = InstrumentContext {
+            rules_source: Some(RuleContextSource::SessionSupplied),
+            ..base
+        }
+        .with_historical_ioc_evidence(&evidence, start);
+        assert_eq!(
+            session.rules_source(),
+            Some(RuleContextSource::SessionSupplied)
+        );
+        assert_eq!(session.historical_rules(), None);
+    }
 
     #[test]
     fn historical_provenance_interval_is_half_open_and_causal() {

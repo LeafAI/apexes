@@ -36,8 +36,7 @@ pub(crate) fn invalid(reason: impl Into<String>) -> ApexesError {
 
 impl ObservedFundingPolicy {
     pub fn validate(&self, instruments: &[Instrument]) -> Result<(), ApexesError> {
-        if self.source_id.trim().is_empty()
-            || self.source_id.len() > 256
+        if !apexes_strategy::ObservedFundingContext::valid_source_id(&self.source_id)
             || self.observations.is_empty()
         {
             return Err(invalid(
@@ -275,6 +274,34 @@ mod tests {
         movement(observation, &instrument(), &position(quantity))
             .unwrap()
             .balance_delta
+    }
+
+    #[test]
+    fn invalid_funding_source_labels_are_refused_at_policy_admission() {
+        for source_id in [
+            String::new(),
+            " ".into(),
+            " source".into(),
+            "source ".into(),
+            "bad\nsource".into(),
+            "a".repeat(257),
+        ] {
+            let policy = ObservedFundingPolicy {
+                source_id,
+                observations: vec![observation()],
+            };
+            assert!(policy.validate(&[instrument()]).is_err());
+        }
+        let valid = ObservedFundingPolicy {
+            source_id: "fixture final settlement rates v1".into(),
+            observations: vec![observation()],
+        };
+        assert!(valid.validate(&[instrument()]).is_ok());
+        assert!(
+            valid
+                .callback_observation(&instrument(), boundary())
+                .is_some()
+        );
     }
 
     #[test]

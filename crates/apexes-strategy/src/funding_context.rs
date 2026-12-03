@@ -16,9 +16,17 @@ pub struct ObservedFundingContext {
 }
 
 impl ObservedFundingContext {
+    /// Shared source-label preflight for offline policy admission and callback views.
+    /// This checks metadata, not source authenticity.
+    pub fn valid_source_id(source_id: &str) -> bool {
+        !source_id.is_empty()
+            && source_id.len() <= 256
+            && source_id.trim() == source_id
+            && !source_id.chars().any(char::is_control)
+    }
+
     fn valid(&self) -> bool {
-        !self.source_id.trim().is_empty()
-            && self.source_id.len() <= 256
+        Self::valid_source_id(&self.source_id)
             && !self.symbol.is_empty()
             && !self.quote_currency.is_empty()
             && self.boundary.timestamp().rem_euclid(28800) == 0
@@ -64,6 +72,24 @@ mod tests {
     use apexes_core::MarketType;
     use chrono::TimeDelta;
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn funding_source_metadata_requires_bounded_unpadded_control_free_label() {
+        for invalid in [
+            String::new(),
+            " ".into(),
+            " source".into(),
+            "source ".into(),
+            "bad\nsource".into(),
+            "a".repeat(257),
+        ] {
+            assert!(!ObservedFundingContext::valid_source_id(&invalid));
+        }
+        assert!(ObservedFundingContext::valid_source_id(
+            "fixture final settlement rates v1"
+        ));
+        assert!(ObservedFundingContext::valid_source_id(&"a".repeat(256)));
+    }
 
     #[test]
     fn final_funding_scope_and_arithmetic_fail_closed() {
