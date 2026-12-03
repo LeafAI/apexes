@@ -113,6 +113,39 @@ class ManifestTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 acquire_node_lock(root)
 
+    def test_parent_holds_lock_until_child_exits_even_when_child_closes_fd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            script = root / "fake-broker"
+            script.write_text(f"#!{sys.executable}\n" +
+                "import os, signal, time\n"
+                "os.closerange(3, 1024)\n"
+                "signal.signal(signal.SIGTERM, lambda *_: exit(0))\n"
+                "open('ready', 'w').close()\n"
+                "while True: time.sleep(0.05)\n")
+            script.chmod(0o700)
+            code = ("import os, pathlib, sys; from jetstream_external_node import acquire_node_lock, supervise_broker; "
+                    "root=pathlib.Path(sys.argv[1]); fd=acquire_node_lock(root); "
+                    "sys.exit(supervise_broker(root, str(root/'fake-broker'), os.environ.copy(), fd))")
+            env = os.environ.copy()
+            env['PYTHONPATH'] = str(pathlib.Path(__file__).resolve().parent) + os.pathsep + env.get('PYTHONPATH', '')
+            process = subprocess.Popen([sys.executable, '-B', '-c', code, str(root)], env=env)
+            try:
+                deadline = time.monotonic() + 5
+                while not (root / 'ready').exists() and time.monotonic() < deadline:
+                    self.assertIsNone(process.poll())
+                    time.sleep(0.02)
+                self.assertTrue((root / 'ready').exists())
+                with self.assertRaises(BlockingIOError):
+                    acquire_node_lock(root)
+                process.send_signal(signal.SIGTERM)
+                self.assertEqual(process.wait(timeout=5), 0)
+                os.close(acquire_node_lock(root))
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=5)
+
     def test_generated_pki_and_wrong_node_certificate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory) / "bundle"
