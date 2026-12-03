@@ -29,9 +29,15 @@ asset and authority migration is a separate reviewed operation.
 
 ## Local broker integration
 
-On Unix, LocalBroker accepts an explicit absolute Unix-domain socket
-path. Use a private, operator-controlled directory, restrictive socket
-permissions and a broker that authenticates peers, enforces the allowed
+On Linux and macOS, `LocalBroker::new(path, expected_uid)` requires an
+explicit absolute Unix-domain socket path and independently configured
+expected broker UID. Other Unix platforms refuse construction. Before
+sending any signing bytes, the client verifies kernel peer credentials
+(Linux SO_PEERCRED or macOS getpeereid), checks the named socket is singly
+linked, owned by that UID, not a symlink and has no other-user permissions,
+and refuses observed endpoint replacement during connection. Use a
+private, operator-controlled directory, restrictive socket permissions
+and a broker that authenticates peers, enforces the allowed
 key version and purpose, validates transaction intent and rate limits
 requests. Do not expose the socket to an untrusted process. The protocol
 is intentionally small:
@@ -56,10 +62,13 @@ executor without appropriate isolation and qualification.
 
 An actual HSM/KMS-backed broker must be implemented and independently
 verified before production use. The provider trait itself does not
-attest to hardware custody. The local transport protects neither
-message confidentiality against an authorized socket peer nor a broker
-from unauthorized callers: the deployment must establish those
-boundaries. Purpose tags are routing metadata, not cryptographic domain
+attest to hardware custody. The peer UID check authenticates an OS account, not an individual
+process, binary, hardware key or authorization decision. Use a dedicated
+broker account, trusted directory ancestors, controlled group membership
+and separately enforced client authorization. It does not defend against
+a compromised broker account, descriptor transfer or privileged host
+writers. The broker must still authenticate clients before processing
+requests. Purpose tags are routing metadata, not cryptographic domain
 separation; use distinct keys and enforce message semantics at the broker.
 
 ## Audit

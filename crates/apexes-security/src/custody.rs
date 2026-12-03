@@ -189,6 +189,7 @@ pub mod broker {
     use super::{KeyBinding, MAX_MESSAGE_BYTES, Provider, Refusal};
     use socket2::{Domain, SockAddr, Socket, Type};
     use std::io::{Read, Write};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -197,16 +198,89 @@ pub mod broker {
 
     pub struct LocalBroker {
         socket: PathBuf,
+        expected_uid: u32,
     }
 
     impl LocalBroker {
-        pub fn new(socket: PathBuf) -> Result<Self, Refusal> {
-            if !socket.is_absolute() {
+        pub fn new(socket: PathBuf, expected_uid: u32) -> Result<Self, Refusal> {
+            if !cfg!(any(target_os = "linux", target_os = "macos"))
+                || !socket.is_absolute()
+                || expected_uid == u32::MAX
+            {
                 return Err(Refusal::InvalidBinding);
             }
             SockAddr::unix(&socket).map_err(|_| Refusal::InvalidBinding)?;
-            Ok(Self { socket })
+            Ok(Self {
+                socket,
+                expected_uid,
+            })
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn peer_uid(stream: &UnixStream) -> Result<u32, Refusal> {
+        rustix::net::sockopt::socket_peercred(stream)
+            .map(|credentials| credentials.uid.as_raw())
+            .map_err(|_| Refusal::Unavailable)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn peer_uid(stream: &UnixStream) -> Result<u32, Refusal> {
+        use std::os::fd::AsRawFd;
+        let (mut uid, mut gid) = (0, 0);
+        // SAFETY: the stream owns a live descriptor and both output pointers
+        // reference initialized, writable uid_t/gid_t storage for this call.
+        if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+            return Err(Refusal::Unavailable);
+        }
+        Ok(uid)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn peer_uid(_: &UnixStream) -> Result<u32, Refusal> {
+        Err(Refusal::Unavailable)
+    }
+
+    fn authenticate_peer(stream: &UnixStream, expected_uid: u32) -> Result<(), Refusal> {
+        if peer_uid(stream)? != expected_uid {
+            return Err(Refusal::Unavailable);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn kernel_peer_identity_must_match() {
+        let (client, _peer) = UnixStream::pair().unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        assert_eq!(authenticate_peer(&client, uid), Ok(()));
+        assert_eq!(
+            authenticate_peer(&client, uid ^ 1),
+            Err(Refusal::Unavailable)
+        );
+    }
+
+    fn socket_identity(
+        path: &std::path::Path,
+        expected_uid: u32,
+    ) -> Result<(u64, u64, u32, i64, i64), Refusal> {
+        let meta = std::fs::symlink_metadata(path).map_err(|_| Refusal::Unavailable)?;
+        // Group access can be necessary for a distinct client UID. The
+        // operator controls group membership; never allow other-user access.
+        if !meta.file_type().is_socket()
+            || meta.uid() != expected_uid
+            || meta.nlink() != 1
+            || meta.mode() & 0o007 != 0
+        {
+            return Err(Refusal::Unavailable);
+        }
+        Ok((
+            meta.dev(),
+            meta.ino(),
+            meta.mode(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        ))
     }
 
     fn remaining(deadline: Instant) -> Result<Duration, Refusal> {
@@ -233,6 +307,7 @@ pub mod broker {
             request.extend_from_slice(version);
             request.extend_from_slice(message);
             let deadline = Instant::now() + TIMEOUT;
+            let identity = socket_identity(&self.socket, self.expected_uid)?;
             let socket =
                 Socket::new(Domain::UNIX, Type::STREAM, None).map_err(|_| Refusal::Unavailable)?;
             socket
@@ -242,6 +317,10 @@ pub mod broker {
                 )
                 .map_err(|_| Refusal::Unavailable)?;
             let mut stream: UnixStream = socket.into();
+            authenticate_peer(&stream, self.expected_uid)?;
+            if socket_identity(&self.socket, self.expected_uid)? != identity {
+                return Err(Refusal::Unavailable);
+            }
             let mut sent = 0;
             while sent < request.len() {
                 stream
@@ -409,7 +488,39 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn broker_refuses_unsafe_endpoint_before_connecting() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signer.sock");
+        let alias = dir.path().join("alias.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let binding = Fixture::new(4).binding("wallet-v1", Purpose::SolanaMessage);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let broker = broker::LocalBroker::new(path.clone(), uid).unwrap();
+        assert_eq!(broker.sign(&binding, b"message"), Err(Refusal::Unavailable));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&path, &alias).unwrap();
+        let broker = broker::LocalBroker::new(alias.clone(), uid).unwrap();
+        assert_eq!(broker.sign(&binding, b"message"), Err(Refusal::Unavailable));
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        let broker = broker::LocalBroker::new(path.clone(), uid).unwrap();
+        assert_eq!(broker.sign(&binding, b"message"), Err(Refusal::Unavailable));
+        std::fs::remove_file(&alias).unwrap();
+        let broker = broker::LocalBroker::new(path, uid ^ 1).unwrap();
+        assert_eq!(broker.sign(&binding, b"message"), Err(Refusal::Unavailable));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn broker_protocol_and_refusal() {
         use std::io::{Read, Write};
@@ -418,6 +529,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("signer.sock");
         let listener = UnixListener::bind(&path).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let fixture = Fixture::new(4);
         let binding = fixture.binding("wallet-v1", Purpose::SolanaMessage);
         let worker = std::thread::spawn(move || {
@@ -443,7 +556,10 @@ mod tests {
                 }
             }
         });
-        let signer = VerifiedSigner::new(binding, broker::LocalBroker::new(path).unwrap());
+        let signer = VerifiedSigner::new(
+            binding,
+            broker::LocalBroker::new(path, rustix::process::geteuid().as_raw()).unwrap(),
+        );
         assert!(signer.sign(Purpose::SolanaMessage, b"test-message").is_ok());
         assert_eq!(
             signer.sign(Purpose::SolanaMessage, b"test-message"),
