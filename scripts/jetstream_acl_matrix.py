@@ -53,4 +53,4 @@ def confirms_denial(error, case):
     # that could accidentally credit a neighboring subject or wrong verb.
     action = {'publish': 'publish', 'subscribe': 'subscription'}[case.operation]
     pattern = r'permissions violation for ' + action + r' to [\"\']' + re.escape(case.subject) + r'[\"\'](?:\s|$)'
-    return re.search(pattern, str(error), re.IGNORECASE) is not None
+    return re.search(pattern, str(error)) is not None
