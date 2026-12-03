@@ -207,19 +207,25 @@ async def qualify(rest, stream, key, secret, intent_path):
             "deployment_authorized": False}
 
 
-async def run(args):
-    # Import lazily so synthetic tests have no external dependency.
+def fixed_connect(uri):
+    # The redirect hook is version-specific. Refuse an unreviewed version.
+    import websockets
+    require(websockets.__version__ == "15.0.1", "use reviewed websockets 15.0.1")
     from websockets.asyncio.client import connect
     # Never follow a redirect to another WebSocket host before signing.
     class FixedTestnetConnect(connect):
         def process_redirect(self, exc):
             return exc
+    return FixedTestnetConnect(uri, proxy=None, open_timeout=10, close_timeout=5,
+                               max_size=MAX_BODY, max_queue=16)
+
+
+async def run(args):
     key = os.environ.get("APEXES_TESTNET_API_KEY", "")
     secret = os.environ.get("APEXES_TESTNET_API_SECRET", "")
     require(len(key) == len(secret) == 64 and key.isascii() and secret.isascii()
             and key.isalnum() and secret.isalnum(), "invalid Testnet credential format")
-    async with FixedTestnetConnect(WS_API, proxy=None, open_timeout=10, close_timeout=5,
-                                  max_size=MAX_BODY, max_queue=16) as ws:
+    async with fixed_connect(WS_API) as ws:
         return await qualify(Rest(key, secret), Stream(ws), key, secret, args.intent)
 
 
