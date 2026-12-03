@@ -80,6 +80,9 @@ def verify_client_trust(root, margin):
                 '-check_ss_sig', '-x509_strict', name)
         constraints = openssl(root, 'x509', '-in', name, '-noout', '-ext', 'basicConstraints')
         require(constraints.decode('ascii').splitlines()[-1].strip() == 'CA:TRUE, pathlen:0')
+        usage = openssl(root, 'x509', '-in', name, '-noout', '-ext', 'keyUsage').decode('ascii').splitlines()
+        require(len(usage) == 2 and usage[0].strip() == 'X509v3 Key Usage: critical'
+                and set(usage[1].strip().split(', ')) == {'Certificate Sign', 'CRL Sign'})
     require(openssl(root, 'x509', '-in', 'server-ca.crt', '-noout', '-pubkey') !=
             openssl(root, 'x509', '-in', 'client-ca.crt', '-noout', '-pubkey'))
     # OpenSSL crl historically reports verification failure via stderr even
