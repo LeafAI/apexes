@@ -27,11 +27,11 @@ class QualificationTests(unittest.TestCase):
     def test_all_suites_are_disjoint_and_selected_exactly(self):
         suites = (recovery.TESTS, recovery.TRANSPORT_TESTS,
                   recovery.SCHEMA_GUARD_TESTS, recovery.CANCELLATION_TESTS,
-                  recovery.CONCURRENCY_TESTS)
+                  recovery.CONCURRENCY_TESTS, recovery.LIFECYCLE_TESTS)
         all_tests = sum(suites, ())
-        self.assertEqual([len(s) for s in suites], [6, 4, 2, 4, 4])
+        self.assertEqual([len(s) for s in suites], [6, 4, 2, 4, 4, 3])
         self.assertEqual(len(all_tests), len(set(all_tests)))
-        for name, expected in zip(("timer", "transport", "schema-guard", "cancellation", "concurrency", "all"),
+        for name, expected in zip(("timer", "transport", "schema-guard", "cancellation", "concurrency", "lifecycle", "all"),
                                   suites + (all_tests,)):
             with self.subTest(suite=name), patch("sys.argv", ["qualify", "--pg-bindir", "/tmp", "--suite", name]), patch.object(recovery, "qualify") as qualify:
                 recovery.main()
