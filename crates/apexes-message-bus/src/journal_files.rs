@@ -138,9 +138,13 @@ mod tests {
         assert!(read_snapshot(&path, 3).is_err());
         assert!(lock(&path, false).is_err());
         fs::remove_file(&alias).unwrap();
-        rustix::fs::mkfifoat(rustix::fs::CWD, &alias, Mode::RUSR | Mode::WUSR).unwrap();
-        assert!(read_snapshot(&alias, 3).is_err());
-        assert!(lock(&alias, false).is_err());
+        // rustix intentionally does not expose mkfifoat on Apple targets.
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            rustix::fs::mkfifoat(rustix::fs::CWD, &alias, Mode::RUSR | Mode::WUSR).unwrap();
+            assert!(read_snapshot(&alias, 3).is_err());
+            assert!(lock(&alias, false).is_err());
+        }
         assert!(read_snapshot(root.path(), 3).is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(read_snapshot(&path, 3).is_err());
