@@ -91,3 +91,15 @@ recovery, actual paired restore/reconciliation, capacity, RPO/RTO,
 retention signoff and any deletion workflow remain separate open
 qualification tasks. A captured-at skew check does not establish an
 application-consistent recovery point.
+
+## Evidence file identity hardening (#526)
+
+The review pins the artifact directory descriptor and reads all flat names
+relative to it. Artifacts, receipts and policy/inventory metadata must be
+singly linked regular files. Symlink and nonblocking opens refuse unsafe
+leaves before wrapping descriptors. Observed file metadata, named inode
+and directory identity changes invalidate the review. The caller still
+must keep the directory, its ancestors and all inputs immutable throughout
+review: these checks do not constitute an atomic filesystem snapshot or
+prevent a privileged writer changing a previously checked file. No
+retention or deletion authority is introduced.
