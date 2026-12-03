@@ -13,7 +13,6 @@ import sys
 import tempfile
 import time
 
-from qualify_postgres_backup import run
 
 
 def pg_literal(value):
@@ -23,6 +22,18 @@ def pg_literal(value):
 
 
 MAX_TREE_BYTES = 512 * 1024 * 1024
+
+
+def run(*args, input_text=None, timeout=60):
+    result = subprocess.run(
+        args, input=input_text, text=True, capture_output=True, timeout=timeout,
+        env={"PATH": os.defpath, "LC_ALL": "C", "TZ": "UTC"}, check=False,
+    )
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip().splitlines()[-8:]
+        safe_detail = " | ".join(detail)[:2048]
+        raise RuntimeError(f"{Path(args[0]).name} unexpected exit {result.returncode}: {safe_detail}")
+    return result.stdout
 
 
 def tree_digest(root):
@@ -241,8 +252,8 @@ def main():
     args = parser.parse_args()
     try:
         print(json.dumps(qualify(args.pg_bindir), indent=2, sort_keys=True))
-    except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError):
-        print("Isolated PostgreSQL PITR drill failed", file=sys.stderr)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError) as error:
+        print(f"Isolated PostgreSQL PITR drill failed: {type(error).__name__}: {error}", file=sys.stderr)
         return 1
     return 0
 
