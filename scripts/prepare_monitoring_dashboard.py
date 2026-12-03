@@ -5,6 +5,8 @@ import json
 import math
 import os
 import stat
+import tempfile
+import sys
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1] / "deploy/grafana/apexes-engine.json"
@@ -99,15 +101,33 @@ def prepare(source):
     return encoded
 
 
+def publish(path, data):
+    # Same-directory hard link publishes a complete file exclusively. The
+    # temporary file remains private until all bytes have been synced.
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".dashboard-", delete=False) as stream:
+        staging = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o644)  # Nonsecret Grafana input.
+            os.fsync(stream.fileno())
+            os.link(staging, path, follow_symlinks=False)
+        finally:
+            staging.unlink()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new dashboard JSON file")
     args = parser.parse_args()
-    dashboard = prepare(read_source(SOURCE))
-    # Never overwrite another deployment's dashboard or follow an existing symlink.
-    with args.output.open("xb") as output:
-        output.write(dashboard)
+    try:
+        dashboard = prepare(read_source(SOURCE))
+        publish(args.output, dashboard)
+    except (OSError, ValueError, RecursionError, OverflowError):
+        print("Dashboard preparation refused; check trusted source and new output path.", file=sys.stderr)
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
