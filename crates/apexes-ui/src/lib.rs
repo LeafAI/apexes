@@ -14,6 +14,7 @@ pub mod operator;
 pub mod operator_client;
 pub mod operator_monitoring;
 pub mod operator_view;
+pub mod order_inspection;
 pub mod orders_view;
 pub mod preferences;
 pub mod server;

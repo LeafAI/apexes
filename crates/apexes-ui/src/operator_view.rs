@@ -134,6 +134,20 @@ fn body(
 
     key_figures(ui, &palette, &tiles, layout.tiles_per_row);
     monitoring_summary(ui, state, &palette);
+    ui.collapsing("Inspect reported open orders", |ui| {
+        let monitoring = state.monitoring.view(
+            state.connected(),
+            Some(&snapshot),
+            std::time::Instant::now(),
+            Utc::now(),
+        );
+        crate::order_inspection::show(
+            ui,
+            &snapshot,
+            monitoring.heartbeat == crate::operator_monitoring::Heartbeat::Fresh
+                && !monitoring.snapshot_stale,
+        );
+    });
     ui.add_space(crate::widgets::GAP);
     crate::chart_view::chart_card(ui, &mut state.chart, &snapshot);
     ui.add_space(crate::widgets::GAP);
