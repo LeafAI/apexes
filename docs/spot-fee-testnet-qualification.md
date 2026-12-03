@@ -55,3 +55,13 @@ side-specific bid/ask bounds, before any order can be dispatched.
 This qualification does not authorize live trading or mark F02.05 complete.
 Full live-service behavior and the third-asset sell maximum-execution-price
 bound remain separate acceptance constraints.
+
+## Latest qualification attempt
+
+The named ignored test was attempted on 2026-12-03 using the local Spot
+Test Network HMAC credentials. It stopped before the first authenticated
+request because the Rust REST client's `/api/v3/time` sample exceeded its
+one-second request deadline (`time_request_failed`); the signed request was
+not sent. A separate unauthenticated `curl` probe reached the same endpoint,
+but that does not qualify authenticated account, commission, or order-test
+behavior. The live-service acceptance therefore remains open.
