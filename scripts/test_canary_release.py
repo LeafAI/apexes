@@ -149,6 +149,25 @@ class CanaryTests(unittest.TestCase):
             read_document(path)
         self.assertEqual(read_document(path), A)
 
+    def test_document_parent_replacement_and_symlink_refused(self):
+        parent = self.path.parent / "inputs"
+        parent.mkdir()
+        path = parent / "policy.json"
+        raw = json.dumps(A).encode()
+        path.write_bytes(raw)
+        alias = parent.with_name("alias-parent")
+        alias.symlink_to(parent, target_is_directory=True)
+        with self.assertRaises(OSError):
+            read_document(alias / path.name)
+        original = gate.read_regular
+        def replaced(fd, limit, consume):
+            original(fd, limit, consume)
+            parent.rename(parent.with_name("old-parent"))
+            parent.mkdir()
+            path.write_bytes(raw)
+        with patch.object(gate, "read_regular", side_effect=replaced), self.assertRaises(ValueError):
+            read_document(path)
+
     def test_document_rejects_noninteger_json(self):
         path = self.path.parent / "policy.json"
         for raw in (b'{"a":1.0}', b'{"a":1e999}', b'{"a":1e0}'):
