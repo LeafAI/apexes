@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bind independent synthetic recovery receipts; not a paired restore."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -101,9 +102,11 @@ def refuse_noninteger(_):
     raise ValueError("noninteger recovery receipt number")
 
 
-def read_receipt(path):
-    # CI downloads into private directories. Pin the parent while reading.
-    path = Path(path)
+@contextmanager
+def pinned_receipt(path):
+    # CI downloads into private directories. Retain the opened identities
+    # until the caller finishes combining and validating both receipts.
+    path = Path(path).absolute()
     root = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         before = identity(os.fstat(root))
@@ -112,37 +115,48 @@ def read_receipt(path):
             raw = bytearray()
             leaf = identity(os.fstat(fd))
             read_regular(fd, MAX_RECEIPT, raw.extend)
-            require(leaf == identity(os.fstat(fd)) == identity(os.stat(path.name, dir_fd=root, follow_symlinks=False)))
+
+            def check_identity():
+                require(leaf == identity(os.fstat(fd)) ==
+                        identity(os.stat(path.name, dir_fd=root, follow_symlinks=False)))
+                require(before == identity(os.fstat(root)) == identity(path.parent.lstat()))
+
+            check_identity()
+            yield (json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object,
+                              parse_float=refuse_noninteger, parse_constant=refuse_noninteger),
+                   digest(raw))
+            check_identity()
         finally:
             os.close(fd)
-        require(before == identity(os.fstat(root)) == identity(path.parent.lstat()))
     finally:
         os.close(root)
-    return json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object,
-                      parse_float=refuse_noninteger, parse_constant=refuse_noninteger), digest(raw)
+
+
+def read_receipt(path):
+    with pinned_receipt(path) as receipt:
+        return receipt
 
 
 def combine(postgres, clickhouse, run_id, commit):
     require(matches(run_id, r'[1-9][0-9]{0,19}'))
     require(matches(commit, r'[0-9a-f]{40}'))
-    p, p_hash = read_receipt(postgres)
-    c, c_hash = read_receipt(clickhouse)
-    validate_postgres(p)
-    validate_clickhouse(c)
-    return {
-        'schema_version': 1,
-        'kind': 'independent_synthetic_recovery_evidence',
-        'ci_run_id': run_id,
-        'commit': commit,
-        'postgres_receipt_sha256': p_hash,
-        'clickhouse_receipt_sha256': c_hash,
-        'postgres_backup_sha256': p['backup_sha256'],
-        'clickhouse_archive_sha256': c['archive_sha256'],
-        'independent_receipts_validated': True,
-        'application_consistent_paired_restore_qualified': False,
-        'deployment_recovery_qualified': False,
-        'retention_authorized': False,
-    }
+    with pinned_receipt(postgres) as (p, p_hash), pinned_receipt(clickhouse) as (c, c_hash):
+        validate_postgres(p)
+        validate_clickhouse(c)
+        return {
+            'schema_version': 1,
+            'kind': 'independent_synthetic_recovery_evidence',
+            'ci_run_id': run_id,
+            'commit': commit,
+            'postgres_receipt_sha256': p_hash,
+            'clickhouse_receipt_sha256': c_hash,
+            'postgres_backup_sha256': p['backup_sha256'],
+            'clickhouse_archive_sha256': c['archive_sha256'],
+            'independent_receipts_validated': True,
+            'application_consistent_paired_restore_qualified': False,
+            'deployment_recovery_qualified': False,
+            'retention_authorized': False,
+        }
 
 
 def main():

@@ -122,6 +122,14 @@ class EvidenceTest(unittest.TestCase):
         with patch.object(gate, 'read_regular', side_effect=replace), self.assertRaises(ValueError):
             gate.read_receipt(path)
 
+    def test_observed_mutation_during_second_receipt_validation(self):
+        original = gate.validate_clickhouse
+        def changed(receipt):
+            original(receipt)
+            self.p.write_bytes(self.p.read_bytes() + b' ')
+        with patch.object(gate, 'validate_clickhouse', side_effect=changed), self.assertRaises(ValueError):
+            self.combine()
+
     def test_symlink_and_wrong_ci_identity(self):
         for run, sha in [('0', 'e'*40), ('123', 'HEAD')]:
             with self.assertRaises(ValueError):
