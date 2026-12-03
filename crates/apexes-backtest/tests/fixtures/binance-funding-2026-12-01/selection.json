@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "source": "Binance USDⓈ-M Futures public REST API",
+  "symbol": "BTCUSDT",
+  "settlement_date_utc": "2026-12-01",
+  "retrieved_at_utc": "2026-12-03T12:03:35Z",
+  "funding_rate_endpoint": "https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&startTime=1796083200000&endTime=1796169599999&limit=10",
+  "mark_price_kline_endpoints": [
+    "https://fapi.binance.com/fapi/v1/markPriceKlines?symbol=BTCUSDT&interval=1m&startTime=1796083200000&endTime=1796083260000&limit=2",
+    "https://fapi.binance.com/fapi/v1/markPriceKlines?symbol=BTCUSDT&interval=1m&startTime=1796112000000&endTime=1796112060000&limit=2",
+    "https://fapi.binance.com/fapi/v1/markPriceKlines?symbol=BTCUSDT&interval=1m&startTime=1796140800000&endTime=1796140860000&limit=2"
+  ],
+  "selected_funding_boundaries_utc": [
+    "2026-12-01T00:00:00Z",
+    "2026-12-01T08:00:00Z",
+    "2026-12-01T16:00:00Z"
+  ],
+  "publication_time_note": "The historical funding endpoint exposes fundingTime but no separate publication timestamp. One record has fundingTime 7 ms after the scheduled 16:00 UTC boundary; the retained minute mark-price kline opens exactly at the scheduled boundary and matches the reported markPrice. The backtest fixture models final-rate availability at the scheduled settlement boundary only; it does not claim pre-boundary availability.",
+  "files": {
+    "funding-rate.json": {
+      "sha256": "0b4b4fd6bfa6eb17f4477dccc3906d93b0d972f253730895e50b85533bf265f6",
+      "bytes": 379
+    },
+    "mark-price-0000.json": {
+      "sha256": "2ecf469de37ae9223fe9b2d020e9c1270e1c5b286a895bde49bc7552fdefc957",
+      "bytes": 243
+    },
+    "mark-price-0800.json": {
+      "sha256": "6e39069f7c7a8b5101ac1b1721cdb19018a289a790033142d13db7987438934d",
+      "bytes": 243
+    },
+    "mark-price-1600.json": {
+      "sha256": "c71a732bf5ab69b7b33d8451a47e3463ef67fa0b44f6277fceaddab9dd5abf07",
+      "bytes": 243
+    }
+  }
+}
