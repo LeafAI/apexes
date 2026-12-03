@@ -533,3 +533,63 @@ async fn nonzero_cost_must_change_reference_equity() {
         "precision",
     );
 }
+
+#[tokio::test]
+async fn independent_fixed_unit_gain_and_loss_examples_reconcile() {
+    // Hand-calculated results from initial cash 1000 and entry price 100.
+    // No holding charge: fixed units, opening fee 10 bps, closing fee 20 bps.
+    for (leverage, price, units, pnl, entry, exit, equity) in [
+        (
+            dec!(1),
+            dec!(120),
+            dec!(10),
+            dec!(200),
+            dec!(1),
+            dec!(2.4),
+            dec!(1196.6),
+        ),
+        (
+            dec!(2),
+            dec!(80),
+            dec!(20),
+            dec!(-400),
+            dec!(2),
+            dec!(3.2),
+            dec!(594.8),
+        ),
+        (
+            dec!(3),
+            dec!(110),
+            dec!(30),
+            dec!(300),
+            dec!(3),
+            dec!(6.6),
+            dec!(1290.4),
+        ),
+    ] {
+        let evidence = evaluate(
+            config(),
+            events(&[dec!(100), price]),
+            LeveragedBenchmarkPolicy {
+                leverage,
+                holding_cost_bps_per_day: Decimal::ZERO,
+                ..policy()
+            },
+            true,
+        )
+        .await;
+        let c = available(&evidence);
+        assert_eq!(
+            (
+                c.units,
+                c.gross_pnl,
+                c.entry_cost,
+                c.exit_cost,
+                c.final_benchmark_equity
+            ),
+            (units, pnl, entry, exit, equity)
+        );
+        assert_eq!(c.final_strategy_equity, dec!(1000));
+        assert_eq!(c.excess_vs_benchmark, (dec!(1000) - equity) / dec!(1000));
+    }
+}
