@@ -185,3 +185,54 @@ No production recovery, RPO/RTO, retention or deletion authority follows.
 ```sh
 python3 -m unittest discover -s scripts -p 'test_*postgres_pitr*.py' -v
 ```
+
+## Exact synthetic transition history and restored role isolation (#602)
+
+The frozen handoff drill now verifies every field of the nine recorded
+phase snapshots against fixed expected synthetic rows. It retains the
+actual observed head, ownership and checkpoint entries, including genesis,
+activation, first append, rolled-back transaction boundary, frozen head,
+restored head, reactivation, final append and an independent freeze race.
+Both possible activation and append winners are explicitly represented;
+the restored head and prefix must exactly match the frozen source.
+
+**Restore privilege boundary:** `pg_restore --no-privileges` does not
+preserve the source revocations. In particular, PostgreSQL functions
+normally grant EXECUTE to PUBLIC by default. Do not grant schema access
+to runtime roles on a restored journal until an independently verified
+deny-by-default privilege policy is installed. The isolated drill
+restores into a private administrator-only destination and explicitly
+revokes PUBLIC schema/table/function privileges before installing its
+synthetic writer, coordinator and outsider roles. It verifies denied
+function calls, reads and deletes with SQLSTATE 42501, even for an
+outsider granted schema usage. The coordinator can activate and freeze
+but not append; the writer cannot activate or freeze.
+
+On a distinct synthetic scope, a writer append races a coordinator
+freeze. Either the append commits before freeze or it is refused by
+the fence. Freeze must succeed in both cases, leaving a frozen head
+with exactly the expected zero or one entries. Post-freeze retry is
+refused and the first scope remains unchanged. This demonstrates the
+local database serialization boundary, not external execution fencing.
+
+The receipt includes the integer nanosecond sample of the local
+post-restore activation call and its truncated whole-millisecond
+projection; neither is an end-to-end failover measurement. Save the
+successful receipt digest independently and review using the same
+checkout:
+
+```sh
+python3 scripts/verify_ha_fencing_history.py /private/fencing.json \
+  --sha256 "$EXPECTED_RECEIPT_SHA256"
+```
+
+The offline verifier requires a bounded singly linked regular receipt,
+a strict unique-key schema, the selected digest and matching schema
+hash. It checks every retained phase against the selected winners and
+race outcome, and requires the synthetic assertion flags. It does not
+connect to PostgreSQL, verify dump bytes, independently authenticate
+the producer or prove the claimed execution occurred. Trusted immutable
+input directories and ancestors are required. Hosted CI retains its
+same-run review; this is not independent producer authentication.
+No production failover, exchange fencing or deployment authorization
+is conferred.

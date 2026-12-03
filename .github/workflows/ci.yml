@@ -107,7 +107,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_ha_fencing_history.py -v
           python3 scripts/qualify_ha_fencing.py --pg-bindir "$(pg_config --bindir)" | tee qualification-evidence/synthetic-ha-fencing.json
+          receipt=qualification-evidence/synthetic-ha-fencing.json
+          digest=$(sha256sum "$receipt" | cut -d ' ' -f 1)
+          python3 scripts/verify_ha_fencing_history.py "$receipt" --sha256 "$digest" | tee qualification-evidence/synthetic-ha-history-review.json
       - name: Qualify isolated mTLS and WebSocket access policy
         timeout-minutes: 5
         shell: bash
@@ -128,6 +132,7 @@ jobs:
             qualification-evidence/synthetic-postgres-pitr.json
             qualification-evidence/synthetic-postgres-pitr-review.json
             qualification-evidence/synthetic-ha-fencing.json
+            qualification-evidence/synthetic-ha-history-review.json
             qualification-evidence/synthetic-mtls.json
           if-no-files-found: error
           retention-days: 30
