@@ -578,13 +578,17 @@ mod tests {
         std::fs::hard_link(&path, &alias).unwrap();
         assert!(AuditLog::open(&path).is_err());
         std::fs::remove_file(&alias).unwrap();
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &alias,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        )
-        .unwrap();
-        assert!(AuditLog::open(&alias).is_err());
+        // rustix intentionally omits mkfifoat on Apple targets.
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            rustix::fs::mkfifoat(
+                rustix::fs::CWD,
+                &alias,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            )
+            .unwrap();
+            assert!(AuditLog::open(&alias).is_err());
+        }
         for mode in [0o660, 0o644, 0o670, 0o4600] {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
             assert!(AuditLog::open(&path).is_err());
@@ -889,3 +893,5 @@ mod credential_identity_tests {
 }
 
 pub mod custody;
+#[cfg(unix)]
+pub mod custody_rotation;

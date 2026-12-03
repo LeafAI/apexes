@@ -27,6 +27,91 @@ authority, explicitly activate the new binding and revoke old access.
 For a Solana account, changing the public key changes the address:
 asset and authority migration is a separate reviewed operation.
 
+## Durable approved rotation journal (#275)
+
+`apexes_security::custody_rotation` adds a local, append-only public-key
+rotation journal. It is a durable approval gate, not a KMS/HSM provider. The
+operator independently configures 2–16 trusted Ed25519 approval public keys
+with unique IDs; every rotation requires exactly two distinct allowlisted
+keys. Each approver signs a domain-separated digest of the exact prior head,
+next immutable binding, generation and operation ID. An approval key used
+for a rotation may not also be any custody key in that journal history. The
+library does not prove
+that two IDs represent two different humans; external identity enrollment
+and separation of duties remain mandatory.
+
+Select the genesis `KeyBinding` independently and create
+`RotationHead::genesis(binding)`. Open the journal only under an existing
+owner-controlled directory with mode 0700 and a singly linked leaf file
+owned by the effective user with mode 0600. The path must be absolute; leaf
+symlinks, hard links, special files, unsafe parent permissions and replacement
+are refused. Use a local filesystem with working advisory `flock` semantics,
+not NFS or an unqualified network mount. Ancestor directories must also be
+private and controlled. The journal is bounded to 8 MiB, 4,096 records and
+16 KiB per record.
+
+Build `RotationProposal::new(operation_id, expected_head, next_binding)`.
+Give each independently enrolled approver its exact
+`proposal.approval_message(approver_id)` bytes to sign outside this process,
+then construct two `RotationApproval` values and call `authorize`. The
+journal replays and verifies the complete canonical JSONL hash chain under an
+exclusive file lock, compares the supplied external head exactly, verifies
+both approval signatures and synchronizes the accepted record before returning
+the new `RotationHead`. Retain `head.encode()` independently (for example, in a
+separate access-controlled control plane or immutable audit system); pass the
+same receipt to `verify` after restart. A restored/rolled-back journal whose
+head disagrees with that independent receipt refuses. Never regenerate an
+expected head from the journal being checked.
+
+```rust,ignore
+let genesis = RotationHead::genesis(selected_genesis_binding);
+let journal = RotationJournal::open(&absolute_private_path, genesis.binding().clone(), policy)?;
+let expected = journal.verify(&independently_retained_head)?;
+let proposal = RotationProposal::new("wallet-rotate-42".into(), expected, next_binding)?;
+let message_a = proposal.approval_message("approver-a")?;
+let message_b = proposal.approval_message("approver-b")?;
+// Obtain signatures over these exact bytes from the independently enrolled approvers.
+let command = proposal.authorize(vec![
+    RotationApproval::new("approver-a".into(), signature_a)?,
+    RotationApproval::new("approver-b".into(), signature_b)?,
+])?;
+let next_head = journal.append(&command)?;
+let independently_retained_receipt = next_head.encode()?;
+```
+
+Exact operation retries return the original accepted head even after later
+rotations; changed retries, stale generations, duplicate operation IDs,
+reused key versions/public keys, concurrent competing updates, bad signatures,
+truncated tails and altered hash-chain records refuse. The journal never
+repairs a partial or corrupt tail. If a write or sync reports an error, the
+append may already have reached storage; retry only the exact same command
+and operation ID. The approval allowlist is fixed for the lifetime of a
+journal; changing approvers requires a separately reviewed migration and
+independent retention of the historical trust policy.
+
+This does not store or revoke private keys, provision hardware, attest an
+HSM, authenticate human identities, automatically activate a signer, or
+switch a wallet address. It returns a new public binding only after the
+approved transition is durably acknowledged; the caller must independently
+retain the returned head and explicitly construct/activate a new
+`VerifiedSigner`, quiesce the old consumer, reconcile external authority and
+revoke the old provider key. The existing `Provider` trait and local broker
+remain external signing boundaries; an actual HSM/KMS-backed provider and
+hardware attestation are still required before production use. The head
+receipt is a hash-chain checkpoint, not a signature; its independent store
+must itself be trusted and protected from rollback.
+
+```sh
+cargo test --locked -p apexes-security custody_rotation --lib
+cargo test --locked -p apexes-gateway-binance custody_tests --lib
+```
+
+Six synthetic tests cover two-key signatures, exact retries across later
+rotations, stale-head CAS, concurrent journal handles, key/version reuse,
+rollback receipts, tampering, partial records, unsafe paths and approval
+refusal. No production key or HSM is used. Feature 11.1 remains unchanged in
+the authoritative feature table.
+
 ## Local broker integration
 
 On Linux and macOS, `LocalBroker::new(path, expected_uid)` requires an
