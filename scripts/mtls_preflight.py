@@ -85,6 +85,12 @@ def verify_client_trust(root, margin):
                 and set(usage[1].strip().split(', ')) == {'Certificate Sign', 'CRL Sign'})
     require(openssl(root, 'x509', '-in', 'server-ca.crt', '-noout', '-pubkey') !=
             openssl(root, 'x509', '-in', 'client-ca.crt', '-noout', '-pubkey'))
+    # Bind the signed CRL to the selected client root's subject, not merely
+    # its signing key. Restrict to OpenSSL's canonical RFC2253 representation.
+    issuer = openssl(root, 'crl', '-in', 'client-ca.crl', '-noout', '-issuer', '-nameopt', 'RFC2253')
+    subject = openssl(root, 'x509', '-in', 'client-ca.crt', '-noout', '-subject', '-nameopt', 'RFC2253')
+    require(issuer.startswith(b'issuer=') and subject.startswith(b'subject=')
+            and issuer[len(b'issuer='):] == subject[len(b'subject='):])
     # OpenSSL crl historically reports verification failure via stderr even
     # with exit zero. Require the explicit success diagnostic as well.
     result = subprocess.run(['openssl', 'crl', '-in', 'client-ca.crl', '-noout', '-verify',
