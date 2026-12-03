@@ -58,10 +58,12 @@ bound remain separate acceptance constraints.
 
 ## Latest qualification attempt
 
-The named ignored test was attempted on 2026-12-03 using the local Spot
-Test Network HMAC credentials. It stopped before the first authenticated
-request because the Rust REST client's `/api/v3/time` sample exceeded its
-one-second request deadline (`time_request_failed`); the signed request was
-not sent. A separate unauthenticated `curl` probe reached the same endpoint,
-but that does not qualify authenticated account, commission, or order-test
-behavior. The live-service acceptance therefore remains open.
+The first named-test attempt on 2026-12-03 stopped before the first
+authenticated request because a cold TLS connection made the Rust REST
+client's `/api/v3/time` sample exceed its one-second request deadline
+(`time_request_failed`); no signed request was sent. The test now warms the
+same REST client's Testnet connection with an unsigned public price read and
+asserts that the read succeeded before starting signed requests. A subsequent
+run passed against the live Spot Test Network, including authenticated
+account/commission reads, the non-matching order-test response, and unchanged
+account-wide open-order counts. No order was created or canceled.

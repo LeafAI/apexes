@@ -299,6 +299,15 @@ async fn spot_fee_preflight_matches_testnet_order_test_without_creating_an_order
         margin_mode: None,
     };
 
+    // Warm the shared HTTP client's Testnet TLS connection before the
+    // signed clock preflight; a cold handshake can exceed the client's
+    // deliberately strict one-second clock-sample deadline.
+    let warmup_prices = gateway.last_prices(&["BTCUSDT".to_string()]).await;
+    assert!(
+        warmup_prices.contains_key("BTCUSDT"),
+        "fetch a public Testnet price before signed clock sampling"
+    );
+
     let open_before = gateway
         .account_open_order_count()
         .await
