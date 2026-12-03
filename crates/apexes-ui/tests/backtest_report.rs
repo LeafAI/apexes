@@ -163,3 +163,74 @@ fn retained_report_and_comparison_render_headlessly() {
         Harness::builder().build_eframe(|_cc| ReportApp::new(primary, Some(comparison)).unwrap());
     harness.step();
 }
+
+#[test]
+fn retained_fill_window_and_native_fee_attribution_are_exact() {
+    use apexes_ui::backtest_report::FillAttribution;
+    let fixture = Fixture::new();
+    let mut data = output();
+    let fills = data["trades"].as_array_mut().unwrap();
+    let first = fills[0].clone();
+    let mut second = first.clone();
+    second["side"] = json!("Sell");
+    second["fee"] = json!("-0.0005");
+    fills.push(second);
+    let mut third = first.clone();
+    third["filled_at"] = json!("2026-01-01T00:02:00Z");
+    third["fee_currency"] = json!("USDT");
+    third["fee"] = json!("2.5");
+    fills.push(third);
+    let mut fourth = first;
+    fourth["filled_at"] = json!("2026-01-01T00:03:00Z");
+    fourth["fee_currency"] = Value::Null;
+    fourth["fee"] = json!("123");
+    fills.push(fourth);
+    let id = fixture.result(&fixture.experiment("alpha", "dataset"), &data);
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    assert_eq!(model.overall().total_pnl, dec!(10));
+    assert_eq!(model.overall().trade_count, 1); // source metric, not fill count
+    let range = model.sample_window(1, 2).unwrap();
+    let selected = model.fills_in_window(range);
+    assert_eq!(selected.len(), 3);
+    let summary = FillAttribution::summarize(selected.iter()).unwrap();
+    assert_eq!((summary.fills, summary.buys, summary.sells), (3, 2, 1));
+    assert_eq!(
+        summary.native_fees,
+        BTreeMap::from([("BNB".into(), dec!(0.002)), ("USDT".into(), dec!(2.5))])
+    );
+    assert_eq!(
+        model
+            .fills_in_window(model.sample_window(1, 1).unwrap())
+            .len(),
+        2
+    );
+    assert!(
+        model
+            .fills_in_window(model.sample_window(0, 0).unwrap())
+            .is_empty()
+    );
+    assert!(model.sample_window(2, 1).is_none());
+    assert!(model.sample_window(0, 4).is_none());
+    let all = FillAttribution::summarize(model.trades().iter()).unwrap();
+    assert_eq!(all.unknown_fee_currency, 1);
+    assert_eq!(all.native_fees, summary.native_fees);
+}
+
+#[test]
+fn native_fee_overflow_refuses_summary_without_fabricating_total() {
+    use apexes_ui::backtest_report::FillAttribution;
+    let fixture = Fixture::new();
+    let mut data = output();
+    let fills = data["trades"].as_array_mut().unwrap();
+    fills[0]["fee"] = json!(rust_decimal::Decimal::MAX.to_string());
+    let mut other = fills[0].clone();
+    other["fee"] = json!("1");
+    fills.push(other);
+    let id = fixture.result(&fixture.experiment("alpha", "dataset"), &data);
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    assert_eq!(model.trades().len(), 2);
+    assert_eq!(
+        FillAttribution::summarize(model.trades().iter()),
+        Err(ReportError::InvalidSeries)
+    );
+}

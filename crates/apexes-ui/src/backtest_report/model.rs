@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const MAX_POINTS: usize = 100_000;
@@ -51,6 +52,60 @@ struct ReportOutput {
     trades: Vec<TradeRow>,
 }
 
+/// Fees are kept in their native recorded currencies. Unknown currencies
+/// are counted, never summed into an assumed asset or quote currency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FillAttribution {
+    pub fills: usize,
+    pub buys: usize,
+    pub sells: usize,
+    pub native_fees: BTreeMap<String, Decimal>,
+    pub unknown_fee_currency: usize,
+}
+
+impl FillAttribution {
+    pub fn summarize<'a>(trades: impl Iterator<Item = &'a TradeRow>) -> Result<Self, ReportError> {
+        let mut summary = Self {
+            fills: 0,
+            buys: 0,
+            sells: 0,
+            native_fees: BTreeMap::new(),
+            unknown_fee_currency: 0,
+        };
+        for trade in trades {
+            summary.fills += 1;
+            match trade.side {
+                Side::Buy => summary.buys += 1,
+                Side::Sell => summary.sells += 1,
+            }
+            if let Some(asset) = &trade.fee_currency {
+                let total = summary.native_fees.entry(asset.clone()).or_default();
+                *total = total
+                    .checked_add(trade.fee)
+                    .ok_or(ReportError::InvalidSeries)?;
+            } else {
+                summary.unknown_fee_currency += 1;
+            }
+        }
+        Ok(summary)
+    }
+}
+
+/// Inclusive UTC range selected from exact equity sample indices.
+/// Equal timestamps are intentionally included together, without inventing
+/// a chronological relation between independent equity and fill arrays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FillWindow {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+}
+
+impl FillWindow {
+    pub fn contains(&self, at: DateTime<Utc>) -> bool {
+        at >= self.start && at <= self.end
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ReportModel {
     id: String,
@@ -59,7 +114,7 @@ pub struct ReportModel {
     drawdown: Vec<Decimal>,
     returns: Vec<Decimal>,
     trades: Vec<TradeRow>,
-    reported_max_drawdown: Decimal,
+    overall: apexes_backtest::report::SerializablePerformanceSummary,
 }
 
 impl ReportModel {
@@ -119,7 +174,7 @@ impl ReportModel {
             drawdown,
             returns,
             trades: report.trades,
-            reported_max_drawdown: report.overall.max_drawdown,
+            overall: report.overall,
         })
     }
 
@@ -148,7 +203,32 @@ impl ReportModel {
     }
 
     pub fn reported_max_drawdown(&self) -> Decimal {
-        self.reported_max_drawdown
+        self.overall.max_drawdown
+    }
+
+    pub fn overall(&self) -> &apexes_backtest::report::SerializablePerformanceSummary {
+        &self.overall
+    }
+
+    pub fn sample_window(&self, first: usize, last: usize) -> Option<FillWindow> {
+        if first > last {
+            return None;
+        }
+        Some(FillWindow {
+            start: self.equity.get(first)?.0,
+            end: self.equity.get(last)?.0,
+        })
+    }
+
+    /// Borrow the matching chronological fill slice without allocating a
+    /// filtered copy or scanning all preceding observations.
+    pub fn fills_in_window(&self, window: FillWindow) -> &[TradeRow] {
+        if window.start > window.end {
+            return &[];
+        }
+        let first = self.trades.partition_point(|t| t.filled_at < window.start);
+        let end = self.trades.partition_point(|t| t.filled_at <= window.end);
+        &self.trades[first..end]
     }
 
     pub fn compare(&self, other: &Self) -> Result<(), ReportError> {

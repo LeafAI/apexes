@@ -1,4 +1,5 @@
-use super::{ReportError, ReportModel};
+use super::{FillAttribution, ReportError, ReportModel};
+use apexes_core::Side;
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 
 const PAGE_SIZE: usize = 25;
@@ -11,6 +12,10 @@ pub struct ReportApp {
     page: usize,
     secondary_trades: bool,
     sample: usize,
+    filter_window: bool,
+    first_sample: usize,
+    last_sample: usize,
+    side: Option<Side>,
 }
 
 impl ReportApp {
@@ -18,6 +23,7 @@ impl ReportApp {
         if let Some(other) = &comparison {
             primary.compare(other)?;
         }
+        let last_sample = primary.equity().len() - 1;
         Ok(Self {
             primary,
             relative: comparison.is_some(),
@@ -26,6 +32,10 @@ impl ReportApp {
             page: 0,
             secondary_trades: false,
             sample: 0,
+            filter_window: false,
+            first_sample: 0,
+            last_sample,
+            side: None,
         })
     }
 
@@ -57,6 +67,58 @@ impl ReportApp {
         } else {
             ui.checkbox(&mut self.relative, "Normalize to first equity sample (%)");
         }
+        ui.collapsing("Retained performance metrics", |ui| {
+            ui.label("Source values; no cross-currency conversion or performance ranking.");
+            egui::Grid::new("report-performance")
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.strong("Metric");
+                    ui.strong("Primary");
+                    if self.comparison.is_some() {
+                        ui.strong("Comparison");
+                    }
+                    ui.end_row();
+                    let metrics = |model: &ReportModel| {
+                        let m = model.overall();
+                        [
+                            m.total_pnl.to_string(),
+                            m.sharpe.to_string(),
+                            m.sortino.to_string(),
+                            m.calmar.to_string(),
+                            m.max_drawdown.to_string(),
+                            m.win_rate.to_string(),
+                            m.profit_factor.to_string(),
+                            m.turnover.to_string(),
+                            m.trade_count.to_string(),
+                            model.returns().last().unwrap().to_string(),
+                        ]
+                    };
+                    let primary = metrics(&self.primary);
+                    let comparison = self.comparison.as_ref().map(metrics);
+                    for (index, label) in [
+                        "Total P&L (reported unit)",
+                        "Sharpe",
+                        "Sortino",
+                        "Calmar",
+                        "Reported maximum drawdown",
+                        "Win rate (source)",
+                        "Profit factor",
+                        "Turnover (source)",
+                        "Reported trade count",
+                        "Change from first sample (%)",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        ui.label(label);
+                        ui.label(&primary[index]);
+                        if let Some(other) = &comparison {
+                            ui.label(&other[index]);
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
         let start = self.primary.equity()[0].0;
         ui.label(format!("Time origin (UTC): {start}"));
         let relative = self.relative;
@@ -130,13 +192,91 @@ impl ReportApp {
                 self.page = 0;
             }
         });
+        ui.horizontal(|ui| {
+            ui.label("Side");
+            let previous = self.side;
+            ui.selectable_value(&mut self.side, None, "All sides");
+            ui.selectable_value(&mut self.side, Some(Side::Buy), "Buy");
+            ui.selectable_value(&mut self.side, Some(Side::Sell), "Sell");
+            if self.side != previous {
+                self.page = 0;
+            }
+        });
+        if ui
+            .checkbox(
+                &mut self.filter_window,
+                "Filter fills by equity sample window (inclusive UTC)",
+            )
+            .changed()
+        {
+            self.page = 0;
+        }
+        if self.filter_window {
+            let last = self.primary.equity().len() - 1;
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.first_sample, 0..=self.last_sample)
+                        .text("First sample"),
+                )
+                .changed()
+            {
+                self.page = 0;
+            }
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.last_sample, self.first_sample..=last)
+                        .text("Last sample"),
+                )
+                .changed()
+            {
+                self.page = 0;
+            }
+            if let Some(window) = self
+                .primary
+                .sample_window(self.first_sample, self.last_sample)
+            {
+                ui.label(format!("{} through {}", window.start, window.end));
+            }
+        }
         let report = if self.secondary_trades {
             self.comparison.as_ref().unwrap_or(&self.primary)
         } else {
             &self.primary
         };
-        let matches = |trade: &&super::TradeRow| trade.symbol.contains(&self.symbol);
-        let count = report.trades().iter().filter(matches).count();
+        let selected = if self.filter_window {
+            report.fills_in_window(
+                report
+                    .sample_window(self.first_sample, self.last_sample)
+                    .expect("bounded sample indices"),
+            )
+        } else {
+            report.trades()
+        };
+        let matches = |trade: &&super::TradeRow| {
+            trade.symbol.contains(&self.symbol) && self.side.is_none_or(|side| side == trade.side)
+        };
+        let count = selected.iter().filter(matches).count();
+        match FillAttribution::summarize(selected.iter().filter(matches)) {
+            Ok(summary) => {
+                ui.label(format!(
+                    "Filtered fills: {} ({} buys, {} sells)",
+                    summary.fills, summary.buys, summary.sells
+                ));
+                ui.collapsing("Filtered native fee totals", |ui| {
+                    ui.label("No currency conversion; rebates retain their sign.");
+                    for (asset, amount) in summary.native_fees {
+                        ui.label(format!("{asset}: {amount}"));
+                    }
+                    ui.label(format!(
+                        "Fee currency unrecorded: {} fills (excluded from totals)",
+                        summary.unknown_fee_currency
+                    ));
+                });
+            }
+            Err(_) => {
+                ui.label("Native fee totals unavailable: decimal arithmetic overflow");
+            }
+        }
         let last = count.saturating_sub(1) / PAGE_SIZE;
         self.page = self.page.min(last);
         ui.horizontal(|ui| {
@@ -176,8 +316,7 @@ impl ReportApp {
                         ui.strong(heading);
                     }
                     ui.end_row();
-                    for trade in report
-                        .trades()
+                    for trade in selected
                         .iter()
                         .filter(matches)
                         .skip(self.page * PAGE_SIZE)

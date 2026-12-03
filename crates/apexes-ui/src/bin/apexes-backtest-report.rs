@@ -17,7 +17,7 @@ struct Args {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let store = ResearchStore::new(args.store)?;
+    let store = ResearchStore::open(args.store)?;
     let primary = ReportModel::load(&store, &args.result)?;
     let comparison = args
         .compare

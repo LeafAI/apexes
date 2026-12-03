@@ -66,3 +66,25 @@ with the operator launcher, full performance attribution/benchmark and
 walk-forward views, producer-specific schema versioning, large-report
 render latency and real-run visual review remain open. Feature 9.5
 is not marked done.
+
+## Comparative performance and fill attribution
+
+The retained performance table exposes source P&L, Sharpe, Sortino, Calmar,
+maximum drawdown, win rate, profit factor, turnover and trade count beside
+change from the first recorded equity sample. These are descriptive values,
+not cross-currency comparisons or a ranking. Reported trade count remains
+separate from the number of executed fill rows.
+
+The fill table supports combined symbol, side and optional inclusive UTC
+sample-window filtering for either selected run. Equal-time fills at either
+boundary remain included. Unfiltered mode still includes fills outside the
+recorded equity interval. Native fee totals are grouped by recorded currency,
+preserve signed rebates, and exclude fills with unknown currency while counting
+them separately. Overflow makes totals unavailable rather than fabricating a
+value. The viewer opens an existing store without creating it.
+
+2026-12-03: all five report integration tests passed, including headless
+comparison rendering, exact time boundaries, multiple native fee currencies,
+rebates, unknown currency and overflow refusal. Strict Clippy for the report
+binary and integration target passed. Manual visual review and large-report
+render performance remain outstanding.
