@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -7,7 +8,7 @@ import sqlite3
 import tempfile
 import unittest
 
-from canary_release import Journal, cohort, identity
+from canary_release import Journal, cohort, identity, read_document
 
 A = {"commit": "a"*40, "artifact_sha256": "a"*64, "config_sha256": "b"*64}
 B = {"commit": "b"*40, "artifact_sha256": "c"*64, "config_sha256": "d"*64}
@@ -106,6 +107,56 @@ class CanaryTests(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.j.read()["generation"], 0)
+
+    def test_document_rejects_unsafe_leaves_and_invalid_json(self):
+        root = self.path.parent
+        path = root / "input.json"
+        path.write_text(json.dumps(A))
+        self.assertEqual(read_document(path), A)
+        alias = root / "alias"
+        alias.symlink_to(path)
+        with self.assertRaises(OSError):
+            read_document(alias)
+        alias.unlink()
+        os.link(path, alias)
+        with self.assertRaises(ValueError):
+            read_document(path)
+        alias.unlink()
+        os.mkfifo(alias)
+        with self.assertRaises(ValueError):
+            read_document(alias)
+        with self.assertRaises(ValueError):
+            read_document(root)
+        for data in (b"", b"[]", b"null", b'{"a":NaN}', b'{"a":Infinity}', b"\xff", b" " * 8193):
+            with self.subTest(data=data[:20]):
+                path.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    read_document(path)
+
+    def test_cli_requires_explicit_init_and_inspect_is_readonly(self):
+        genesis = self.path.parent / "genesis.json"
+        genesis.write_text(json.dumps(A))
+        missing = self.path.parent / "missing.db"
+        cmd = self.path.parent / "command.json"
+        cmd.write_text(json.dumps({"kind": "stage", "generation": 0, "actor": "a", "release": B, "basis_points": 500}))
+        cli = [sys.executable, str(Path(__file__).with_name("canary_release.py")),
+               "--database", str(missing), "--genesis-release", str(genesis)]
+        apply = ["apply", "--operation", "stage", "--command", str(cmd)]
+        for action in (["inspect"], apply):
+            result = subprocess.run(cli + action, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, b"")
+            self.assertFalse(missing.exists())
+        subprocess.run(cli + ["init"], capture_output=True, check=True, timeout=5)
+        before = missing.read_bytes()
+        result = subprocess.run(cli + ["inspect"], capture_output=True, check=True, timeout=5)
+        self.assertEqual(json.loads(result.stdout)["current_state"]["generation"], 0)
+        self.assertEqual(missing.read_bytes(), before)
+        subprocess.run(cli + apply, capture_output=True, check=True, timeout=5)
+        self.assertEqual(Journal.inspect_existing(missing, A)["generation"], 1)
+        genesis.write_text(json.dumps(C))
+        self.assertEqual(subprocess.run(cli + apply, capture_output=True, timeout=5).returncode, 1)
+        self.assertEqual(Journal.inspect_existing(missing, A)["generation"], 1)
 
     def test_replay_rejects_changed_retained_state(self):
         self.stage()
