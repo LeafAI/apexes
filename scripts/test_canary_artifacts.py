@@ -171,6 +171,22 @@ class ArtifactTests(unittest.TestCase):
         with patch.object(gate, 'read_regular', side_effect=replaced), self.assertRaisesRegex(ValueError, 'release leaf identity changed'):
             self.verify()
 
+    def test_mutation_during_final_policy_read_refused(self):
+        expected = self.state_digest()
+        path = self.store / identity(self.a) / 'config'
+        original = Journal.inspect_existing
+        calls = 0
+        def changed(*args):
+            nonlocal calls
+            result = original(*args)
+            calls += 1
+            if calls == 2:
+                path.write_bytes(b'changed during final policy read')
+            return result
+        with patch.object(Journal, 'inspect_existing', side_effect=changed), self.assertRaisesRegex(ValueError, 'previously verified release leaf changed'):
+            gate.verify_snapshot(self.database, self.a, self.store, expected)
+        self.assertEqual(calls, 2)
+
     def test_observed_root_replacement_refused(self):
         original = gate.verify_release
         def replace(fd, value, observed=None):
