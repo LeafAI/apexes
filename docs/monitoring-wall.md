@@ -90,3 +90,21 @@ complete scrape history or actual end-to-end latency.
 
 Synthetic rule tests cover a positive observation, missing bucket, stale
 bucket and recovery, count mismatch, and nonmonotonic bucket rates.
+
+### Screen 3 — risk and reconciliation
+
+The additional authenticated dashboard `/d/apexes-wall-risk` retains the
+same 15-second refresh, protected data source and read-only provisioning.
+It shows reported kill switch, user-stream connectivity by family, positions
+remaining after flatten, reconciliation runs by result, corrections,
+reconnects and REST rate limiting. Each signal is scoped to its original
+instance and labels and gated on current scrape and metric freshness.
+Missing metrics remain unknown; a reported disconnected stream is distinct
+from a missing stream. A reported disengaged kill switch or connected stream
+is not a green readiness verdict. No aggregate across accounts, control
+command or automatic incident response is introduced.
+
+2026-12-03: all three offline dashboard structure/provisioning tests passed.
+Container-backed Prometheus/Compose qualification remains required; the local
+Docker daemon was unavailable. Physical display and live telemetry review
+remain outstanding.

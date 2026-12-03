@@ -68,9 +68,50 @@ class MonitoringWallTests(unittest.TestCase):
                 self.assertTrue(signals <= expressions)
                 self.assertLessEqual(max(y for _, y in occupied), 27)
 
+    def test_risk_screen_preserves_unknown_and_native_metric_scope(self):
+        model = json.loads((WALL / "risk.json").read_text())
+        self.assertEqual(model["uid"], "apexes-wall-risk")
+        self.assertFalse(model["editable"])
+        self.assertEqual(model["refresh"], "15s")
+        expected = ["apexes_kill_switch_engaged", "apexes_stream_connected",
+                    "apexes_unflattened_positions", "apexes_reconcile_runs_total",
+                    "apexes_reconcile_changes_total", "apexes_stream_reconnects_total",
+                    "apexes_rest_rate_limited_total"]
+        self.assertEqual(len(model["panels"]), len(expected))
+        cells = set()
+        for i, (panel, metric) in enumerate(zip(model["panels"], expected)):
+            self.assertEqual(panel["id"], i + 1)
+            target = panel["targets"][0]
+            self.assertIn(metric + '{job="apexes-engine"}', target["expr"])
+            self.assertIn("timestamp(" + metric, target["expr"])
+            self.assertIn("<= 45", target["expr"])
+            self.assertIn("and on(job,instance) apexes_wall:scrape_fresh", target["expr"])
+            self.assertNotIn("vector(0)", target["expr"])
+            self.assertNotIn("sum(", target["expr"])
+            self.assertIn("instance", target["legendFormat"])
+            self.assertEqual(target["datasource"]["uid"], "apexes-prometheus")
+            defaults = panel["fieldConfig"]["defaults"]
+            self.assertEqual(defaults["noValue"], "UNKNOWN")
+            pos = panel["gridPos"]
+            self.assertGreater(pos["w"], 0)
+            self.assertGreater(pos["h"], 0)
+            self.assertGreaterEqual(pos["x"], 0)
+            self.assertGreaterEqual(pos["y"], 0)
+            self.assertLessEqual(pos["x"] + pos["w"], 24)
+            current = {(x, y) for x in range(pos["x"], pos["x"] + pos["w"]) for y in range(pos["y"], pos["y"] + pos["h"])}
+            self.assertFalse(cells & current)
+            cells |= current
+            if i < 3:
+                self.assertTrue(target["instant"])
+                self.assertFalse(target["range"])
+            else:
+                self.assertIn("[5m]", target["expr"])
+                self.assertFalse(defaults["custom"]["spanNulls"])
+        self.assertLessEqual(max(y for _, y in cells), 27)
+
     def test_provisioning_does_not_change_security_boundary(self):
         compose = (ROOT / "docker-compose.monitoring.yml").read_text()
-        for screen in ("execution", "gateway"):
+        for screen in ("execution", "gateway", "risk"):
             self.assertIn(f"./deploy/monitoring/wall/{screen}.json:/var/lib/apexes/dashboards/wall-{screen}.json:ro", compose)
         self.assertIn("127.0.0.1:3000:3000", compose)
         self.assertIn("127.0.0.1:9090:9090", compose)

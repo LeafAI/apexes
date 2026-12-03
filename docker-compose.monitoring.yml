@@ -36,6 +36,7 @@ services:
       - ${APEXES_MONITORING_DASHBOARD_FILE:?prepare a provisioned dashboard JSON}:/var/lib/apexes/dashboards/apexes-engine.json:ro
       - ./deploy/monitoring/wall/execution.json:/var/lib/apexes/dashboards/wall-execution.json:ro
       - ./deploy/monitoring/wall/gateway.json:/var/lib/apexes/dashboards/wall-gateway.json:ro
+      - ./deploy/monitoring/wall/risk.json:/var/lib/apexes/dashboards/wall-risk.json:ro
     secrets:
       - grafana_admin_password
     restart: unless-stopped
