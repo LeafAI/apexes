@@ -134,3 +134,28 @@ inspect it before retrying at a new destination. The gate checker returns exit
 2026-12-03: all five initializer tests and all eleven existing gate tests passed.
 CI runs both suites. Actual testnet drills, physical GPU, live network and
 independent policy and production release reviews remain unqualified.
+
+## Physical Metal rendering smoke qualification
+
+On an authorized macOS workstation with a physical GPU, run:
+
+```sh
+cargo test --locked -p apexes-ui --test charts_and_layout \
+  physical_metal_operator_chart_render -- --ignored --exact --nocapture
+```
+
+This opt-in test selects only the Metal backend and an integrated or discrete
+GPU. It refuses CPU, virtual and unknown adapters. Three synthetic operator
+console cases (light/dark 1500x1250 and narrow light 760x1700) require actual
+render/readback, exact output dimensions and nonuniform pixels. It reports the
+adapter, backend, device type and available driver fields. The existing hosted
+software-rendering gate is unchanged. The test is headless and never sends
+trading commands or connects to an exchange.
+
+2026-12-03: all three cases passed on a physical Apple M5 Pro integrated GPU
+using Metal (system hardware report: Metal 4). Wgpu did not report driver
+strings. Strict Clippy for the charts/layout target passed. This is a
+synthetic physical-GPU smoke result, not independent visual acceptance or
+qualification of an exact production release manifest. The physical GPU gate
+remains blocked until the intended release and hardware are independently
+reviewed; no other production gate is cleared by this test.

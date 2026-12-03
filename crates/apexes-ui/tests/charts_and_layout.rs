@@ -879,3 +879,66 @@ fn the_resize_handle_is_in_the_middle_of_the_gap_between_the_columns() {
         );
     }
 }
+
+/// Explicit physical Metal qualification on an operator-authorized macOS
+/// workstation. Never substitute a software or virtual adapter for this test.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires physical Metal GPU; run on a qualified workstation"]
+fn physical_metal_operator_chart_render() {
+    use apexes_ui::chrome::Chrome;
+    use apexes_ui::operator_view::{OperatorApp, StandaloneConsole};
+    use apexes_ui::theme::ThemeChoice;
+    use eframe::egui_wgpu::{RendererOptions, WgpuSetup, WgpuSetupCreateNew, wgpu};
+    use egui_kittest::wgpu::{WgpuTestRenderer, create_render_state};
+    use std::sync::Arc;
+
+    for (theme, width, height) in [
+        (ThemeChoice::Light, 1500, 1250),
+        (ThemeChoice::Dark, 1500, 1250),
+        (ThemeChoice::Light, 760, 1700),
+    ] {
+        let mut setup = WgpuSetupCreateNew::without_display_handle();
+        setup.instance_descriptor.backends = wgpu::Backends::METAL;
+        setup.native_adapter_selector = Some(Arc::new(|adapters, _| {
+            adapters
+                .iter()
+                .find(|adapter| {
+                    let info = adapter.get_info();
+                    info.backend == wgpu::Backend::Metal
+                        && matches!(
+                            info.device_type,
+                            wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
+                        )
+                })
+                .cloned()
+                .ok_or_else(|| "physical Metal adapter required".into())
+        }));
+        let render_state =
+            create_render_state(WgpuSetup::CreateNew(setup), RendererOptions::PREDICTABLE);
+        let info = render_state.adapter.get_info();
+        assert_eq!(info.backend, wgpu::Backend::Metal);
+        assert!(matches!(
+            info.device_type,
+            wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
+        ));
+        let mut s = state(snapshot(&["BTCUSDT", "ETHUSDT", "BNBUSDT"], true));
+        s.chart = ChartView::All;
+        let mut chrome = Chrome::load(None);
+        chrome.set(theme);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(width as f32, height as f32))
+            .renderer(WgpuTestRenderer::from_render_state(render_state))
+            .build_eframe(move |_| StandaloneConsole::new(OperatorApp::new_for_test(s), chrome));
+        h.step();
+        h.step();
+        let image = h.render().expect("physical Metal render and readback");
+        assert_eq!(image.dimensions(), (width, height));
+        let first = image.get_pixel(0, 0);
+        assert!(image.pixels().any(|pixel| pixel != first), "uniform frame");
+        println!(
+            "physical_gpu_render: backend={:?} device_type={:?} adapter={:?} driver={:?} driver_info={:?} theme={theme:?} dimensions={width}x{height}",
+            info.backend, info.device_type, info.name, info.driver, info.driver_info
+        );
+    }
+}
