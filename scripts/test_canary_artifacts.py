@@ -159,6 +159,18 @@ class ArtifactTests(unittest.TestCase):
         with patch.object(gate, 'verify_release', side_effect=changed), self.assertRaises(ValueError):
             self.verify()
 
+    def test_named_leaf_replacement_during_hash_refused(self):
+        path = self.store / identity(self.a) / 'artifact'
+        original = gate.read_regular
+        def replaced(fd, limit, consume):
+            original(fd, limit, consume)
+            if limit == gate.MAX_ARTIFACT:
+                data = path.read_bytes()
+                path.rename(path.with_name('old-artifact'))
+                path.write_bytes(data)
+        with patch.object(gate, 'read_regular', side_effect=replaced), self.assertRaisesRegex(ValueError, 'release leaf identity changed'):
+            self.verify()
+
     def test_observed_root_replacement_refused(self):
         original = gate.verify_release
         def replace(fd, value, observed=None):
