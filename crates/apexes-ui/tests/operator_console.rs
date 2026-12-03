@@ -1083,3 +1083,132 @@ fn multi_session_overview_keeps_freshness_identity_and_valuation_separate() {
             .is_some()
     );
 }
+
+#[test]
+fn open_order_inspection_refuses_inconsistent_rows_and_keeps_exact_quantities() {
+    use apexes_ui::order_inspection::{OrderIssue, inspect};
+    let mut s = snapshot();
+    s.identity = Some(identity("live", Some("testnet")));
+    let mut valid = s.open_orders[0].clone();
+    valid.created_at = s.timestamp;
+    let mut duplicate = valid.clone();
+    duplicate.id = "duplicate".into();
+    let mut overfill = valid.clone();
+    overfill.id = "overfill".into();
+    overfill.filled_quantity = dec!(2);
+    let mut terminal = valid.clone();
+    terminal.id = "terminal".into();
+    terminal.status = "Cancelled".into();
+    let mut future = valid.clone();
+    future.id = "future".into();
+    future.created_at = s.timestamp + chrono::Duration::seconds(1);
+    let mut unknown = valid.clone();
+    unknown.id = "unknown".into();
+    unknown.side = "Unknown".into();
+    unknown.price = None;
+    s.open_orders = vec![
+        valid,
+        duplicate.clone(),
+        duplicate,
+        overfill,
+        terminal,
+        future,
+        unknown,
+    ];
+    let rows = inspect(&s.open_orders, s.timestamp);
+    assert_eq!(rows.iter().filter(|r| r.remaining.is_some()).count(), 1);
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.order.id == "id-1")
+            .unwrap()
+            .remaining,
+        Some(dec!(0.75))
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.issues.contains(&OrderIssue::DuplicateIdentity))
+            .count(),
+        2
+    );
+    for (id, issue) in [
+        ("overfill", OrderIssue::InvalidQuantity),
+        ("terminal", OrderIssue::InconsistentStatus),
+        ("future", OrderIssue::FutureCreation),
+        ("unknown", OrderIssue::InvalidSide),
+        ("unknown", OrderIssue::InvalidPrice),
+    ] {
+        let row = rows.iter().find(|r| r.order.id == id).unwrap();
+        assert!(row.issues.contains(&issue));
+        assert!(row.remaining.is_none());
+    }
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1400.0, 500.0))
+        .build_ui(|ui| apexes_ui::order_inspection::show(ui, &s, false));
+    harness.run();
+    assert!(
+        harness
+            .query_all_by_label_contains("remaining quantities suppressed")
+            .next()
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("6 inconsistent")
+            .next()
+            .is_some()
+    );
+}
+
+#[test]
+fn reported_risk_limits_distinguish_invalid_stale_and_breached_evidence() {
+    use apexes_backtest::evaluation::LimitUsage;
+    use apexes_ui::evaluation_view::{LimitEvidence, limit_evidence, limits_card};
+    use rust_decimal::Decimal;
+    let usage = |name: &str, used, limit| LimitUsage {
+        name: name.into(),
+        used,
+        limit,
+    };
+    let valid = usage("position", dec!(1), dec!(2));
+    let zero = usage("zero", dec!(1), Decimal::ZERO);
+    let at = usage("at", dec!(2), dec!(2));
+    let huge = usage(
+        "extreme",
+        Decimal::MAX,
+        dec!(0.0000000000000000000000000001),
+    );
+    let negative = usage("negative", dec!(-1), dec!(2));
+    assert_eq!(limit_evidence(&valid, false, true), LimitEvidence::Below);
+    assert_eq!(limit_evidence(&valid, false, false), LimitEvidence::Stale);
+    assert_eq!(limit_evidence(&valid, true, true), LimitEvidence::Invalid);
+    assert_eq!(limit_evidence(&zero, false, true), LimitEvidence::Invalid);
+    assert_eq!(
+        limit_evidence(&negative, false, true),
+        LimitEvidence::Invalid
+    );
+    assert_eq!(limit_evidence(&at, false, true), LimitEvidence::AtLimit);
+    assert_eq!(limit_evidence(&huge, false, true), LimitEvidence::Exceeded);
+    let rows = vec![valid.clone(), valid, zero, at, huge, negative];
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(900.0, 700.0))
+        .build_ui(|ui| limits_card(ui, &rows, true));
+    h.run();
+    for label in [
+        "Invalid or ambiguous reported limit",
+        "At reported limit",
+        "Reported limit exceeded",
+        "Utilization percentage unavailable",
+    ] {
+        assert!(
+            h.query_all_by_label_contains(label).next().is_some(),
+            "{label}"
+        );
+    }
+    let mut h = Harness::builder().build_ui(|ui| limits_card(ui, &rows, false));
+    h.run();
+    assert!(
+        h.query_all_by_label_contains("Last known / stale limit evidence")
+            .next()
+            .is_some()
+    );
+}

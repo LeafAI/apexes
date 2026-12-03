@@ -109,3 +109,38 @@ rendering and independent session state/valuation checks passed; strict
 Clippy for the UI library, operator binary and integration targets passed.
 Live SetParam behavior, managed supervision and real multi-engine deployment
 qualification remain outstanding.
+
+## Read-only open order evidence inspection (9.4)
+
+The operator console includes a collapsible inspection panel for reported
+local open orders. Each row preserves the local identifier, symbol, side,
+status, exact quantities and price. Remaining quantity is shown only when
+status, quantity, identity, side, price and creation timestamp are locally
+consistent and both heartbeat and snapshot are fresh, with an engine
+identity present. Duplicate identifiers invalidate every corresponding row.
+Terminal or inconsistent status, overfilled orders, negative quantities,
+missing limit prices and future creation timestamps are flagged rather than
+silently normalized. An empty snapshot is not evidence of no exchange orders.
+This is descriptive local evidence, not an exchange reconciliation result,
+capital reservation or executable quantity. No new commands or risk-limit
+editing are introduced; existing HALT controls remain unchanged.
+
+2026-12-03: 176 UI unit and 36 operator console tests passed, including
+headless inspection rendering, exact partial-fill arithmetic and inconsistent
+row refusal. Strict Clippy for the library, operator binary and console
+integration target passed. Individual order command authorization, validated
+risk-limit editing and live audit qualification remain outstanding.
+
+The existing risk-limit card now classifies reported values by exact decimal
+comparison: below, at, exceeded, invalid/ambiguous, or stale. Empty reports
+are not treated as proof that risk is unrestricted. Duplicate names,
+nonpositive limits and negative usage do not produce utilization bars.
+Freshness requires a reported engine identity and current heartbeat and
+snapshot. The utilization percentage uses checked arithmetic; even a ratio
+outside decimal capacity retains its exact breach classification without
+panicking or fabricating a percentage. This is display-only and never changes
+engine risk or admission policy.
+
+2026-12-03: 176 UI unit tests and 37 operator console tests passed, including
+headless malformed, stale, duplicate, exact-boundary and extreme-ratio risk
+report cases. Strict targeted Clippy and formatting passed.
