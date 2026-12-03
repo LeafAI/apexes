@@ -5,4 +5,7 @@ mod plan;
 mod receipt;
 
 pub use plan::{Acceptance, Fold, Period, Scenario, ValidationPlan};
-pub use receipt::{CaseResult, FoldResult, Selection, ValidationReceipt, Verdict};
+pub use receipt::{
+    CaseResult, FoldResult, ReproductionStatus, Selection, StageReplayCheck, ValidationReceipt,
+    ValidationReplayCheck, ValidationStage, Verdict,
+};
