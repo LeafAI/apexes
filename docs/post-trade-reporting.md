@@ -74,3 +74,37 @@ external venue reconciliation, time-window reporting, historical market
 marks, explicit recorded risk refusal reasons, independent signing and
 regulatory policy/report delivery. No regulatory conclusion is asserted.
 The authoritative feature row remains unchanged until full qualification.
+
+## Portable offline audit evidence
+
+`AccountCapitalStore::export_post_trade_evidence` captures a verified bounded
+account journal under the same row lock as the existing report. The export
+contains the exact stored genesis, closing state, ordered raw commands and
+outcomes. Retain its returned `JournalSelection` (account, head sequence and
+journal digest) independently of the candidate evidence. Use `encode` with
+that selection to serialize the bundle; `decode` and `verify` reconstruct the
+report without connecting to a database or exchange.
+
+```sh
+cargo run --locked -p apexes-oms --bin verify-post-trade-evidence -- \
+  selected-journal.json evidence.json
+```
+
+The verifier requires a matching independently selected account, sequence
+and digest, validates genesis, contiguous ordinals, distinct nonnil operation
+IDs, every command outcome and the reconstructed closing state. It reuses the
+same pure report builder as database reporting. Limits are 10,000 operations,
+64 MiB combined raw state and journal content, 128 MiB encoded evidence and
+4 KiB CLI selection. A refusal produces no success report. The evidence may
+contain confidential financial records and must be transferred securely.
+This is integrity evidence for the selected cooperating-account prefix, not an
+exchange signature, completeness or freshness attestation, legal compliance
+certification or authorization to restore or trade. No production account
+admission, dispatch or recovery behavior is enabled by this export.
+
+2026-12-03: 47 OMS unit tests passed (23 service-dependent tests ignored),
+plus both PostgreSQL post-trade report integration tests on a disposable
+socket-only qualification cluster. Tests cover replay agreement with the
+stored report, offline CLI verification, exact selection refusal, malformed
+or incomplete evidence and tampering. Strict all-target OMS Clippy passed.
+Independent live exchange reconciliation remains outstanding.
