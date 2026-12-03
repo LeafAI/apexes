@@ -115,3 +115,15 @@ sync; the marker is not an exchange-side fence.
 cargo test --locked -p apexes-supervisor --test launch
 cargo test --locked -p apexes-supervisor startup_intent::tests
 ```
+
+### Local file identity hardening (#538)
+
+Operation locks must be singly linked, effective-user-owned regular files
+with mode 0600. Descriptor opens do not follow symlinks or block on FIFOs;
+the named inode must match the acquired lock. A startup intent retains
+its original descriptor and recorded metadata until cleanup. Observed
+replacement, modification or unsafe permissions refuse marker removal.
+The supervisor directory and its ancestors must remain private and trusted;
+these checks cannot fence concurrent hostile directory writers or guarantee
+atomic check-and-unlink. Do not replace or unlink held operation locks or
+unresolved markers. Reconcile interrupted startup independently.

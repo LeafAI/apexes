@@ -1,25 +1,44 @@
 //! Persistent fail-closed intent for the spawn-to-PID-publication window.
 //! No Drop cleanup: an interrupted or ambiguous startup must remain blocked.
+use crate::session_lock::validate_private;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 
 use crate::{SessionId, Supervisor, SupervisorError};
 
-pub(crate) struct StartupIntent(PathBuf);
+pub(crate) struct StartupIntent {
+    path: PathBuf,
+    file: File,
+    identity: MarkerIdentity,
+}
+
+type MarkerIdentity = (u64, u64, u64, i64, i64, i64, i64);
+
+fn identity(meta: &std::fs::Metadata) -> MarkerIdentity {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    )
+}
 
 impl StartupIntent {
     fn io(&self, action: &'static str, source: std::io::Error) -> SupervisorError {
         SupervisorError::Io {
             action,
-            path: self.0.clone(),
+            path: self.path.clone(),
             source,
         }
     }
 
     fn sync_parent(&self) -> Result<(), SupervisorError> {
-        let parent = self.0.parent().ok_or_else(|| {
+        let parent = self.path.parent().ok_or_else(|| {
             self.io(
                 "sync startup marker directory",
                 std::io::Error::other("missing parent"),
@@ -31,7 +50,23 @@ impl StartupIntent {
     }
 
     pub(crate) fn clear(self) -> Result<(), SupervisorError> {
-        std::fs::remove_file(&self.0).map_err(|error| self.io("remove startup marker", error))?;
+        let held = self
+            .file
+            .metadata()
+            .map_err(|e| self.io("inspect startup marker", e))?;
+        let named = std::fs::symlink_metadata(&self.path)
+            .map_err(|e| self.io("inspect startup marker", e))?;
+        for meta in [&held, &named] {
+            validate_private(meta).map_err(|e| self.io("validate startup marker", e))?;
+            if identity(meta) != self.identity {
+                return Err(self.io(
+                    "validate startup marker",
+                    std::io::Error::other("startup marker identity changed"),
+                ));
+            }
+        }
+        std::fs::remove_file(&self.path)
+            .map_err(|error| self.io("remove startup marker", error))?;
         self.sync_parent()
     }
 }
@@ -58,16 +93,39 @@ impl Supervisor {
         &self,
         id: &SessionId,
     ) -> Result<StartupIntent, SupervisorError> {
-        let intent = StartupIntent(self.paths.session_starting(id));
+        let path = self.paths.session_starting(id);
+        let io = |action, source| SupervisorError::Io {
+            action,
+            path: path.clone(),
+            source,
+        };
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&intent.0)
-            .map_err(|error| intent.io("create startup marker", error))?;
+            .open(&path)
+            .map_err(|error| io("create startup marker", error))?;
         file.write_all(b"startup unresolved\n")
             .and_then(|()| file.sync_all())
-            .map_err(|error| intent.io("persist startup marker", error))?;
+            .map_err(|error| io("persist startup marker", error))?;
+        let meta = file
+            .metadata()
+            .map_err(|error| io("inspect startup marker", error))?;
+        validate_private(&meta).map_err(|error| io("validate startup marker", error))?;
+        let named = std::fs::symlink_metadata(&path)
+            .map_err(|error| io("inspect startup marker", error))?;
+        validate_private(&named).map_err(|error| io("validate startup marker", error))?;
+        if identity(&meta) != identity(&named) {
+            return Err(io(
+                "validate startup marker",
+                std::io::Error::other("startup marker identity changed"),
+            ));
+        }
+        let intent = StartupIntent {
+            path,
+            file,
+            identity: identity(&meta),
+        };
         intent.sync_parent()?;
         Ok(intent)
     }
@@ -77,6 +135,31 @@ impl Supervisor {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn changed_or_replaced_marker_cannot_be_cleared() {
+        let home = std::env::temp_dir().join(format!("apexes-intent-{}", uuid::Uuid::new_v4()));
+        let supervisor = Supervisor::new(&home);
+        let id = SessionId::parse("fixture").unwrap();
+        let _lock = supervisor.lock_session(&id).unwrap();
+        let path = supervisor.paths.session_starting(&id);
+        let intent = supervisor.begin_startup_intent(&id).unwrap();
+        std::fs::write(&path, b"changed evidence").unwrap();
+        assert!(intent.clear().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"changed evidence");
+        assert!(supervisor.check_startup_intent(&id).is_err());
+        std::fs::remove_file(&path).unwrap();
+        let intent = supervisor.begin_startup_intent(&id).unwrap();
+        let old = home.join("old-marker");
+        std::fs::rename(&path, &old).unwrap();
+        let replacement = supervisor.begin_startup_intent(&id).unwrap();
+        assert!(intent.clear().is_err());
+        assert!(supervisor.check_startup_intent(&id).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"startup unresolved\n");
+        replacement.clear().unwrap();
+        assert!(old.exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn unresolved_intent_survives_drop_and_refuses_replacement() {
