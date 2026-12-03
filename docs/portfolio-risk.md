@@ -95,3 +95,11 @@ margin valuation or permission to trade.
 60 native/weighted boundary combinations and partial-fill reconciliation
 of filled versus pending exposure. Strict all-target Clippy passed for both
 crates. The 23 service-dependent OMS tests were not executed locally.
+
+The concurrent portfolio admission integration test also passed against
+an isolated PostgreSQL 17 qualification cluster with two independent pools.
+The review agrees with persisted filled and gross pending receipts after
+competing admissions, partial fill and restart, and remains descriptive
+when reconciliation freezes the account. The local override is guarded
+by the disposable socket-only qualification cluster contract. The other
+service-dependent OMS tests were not executed locally.
