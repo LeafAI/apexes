@@ -137,6 +137,31 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn changed_or_replaced_marker_cannot_be_cleared() {
+        let home = std::env::temp_dir().join(format!("apexes-intent-{}", uuid::Uuid::new_v4()));
+        let supervisor = Supervisor::new(&home);
+        let id = SessionId::parse("fixture").unwrap();
+        let _lock = supervisor.lock_session(&id).unwrap();
+        let path = supervisor.paths.session_starting(&id);
+        let intent = supervisor.begin_startup_intent(&id).unwrap();
+        std::fs::write(&path, b"changed evidence").unwrap();
+        assert!(intent.clear().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"changed evidence");
+        assert!(supervisor.check_startup_intent(&id).is_err());
+        std::fs::remove_file(&path).unwrap();
+        let intent = supervisor.begin_startup_intent(&id).unwrap();
+        let old = home.join("old-marker");
+        std::fs::rename(&path, &old).unwrap();
+        let replacement = supervisor.begin_startup_intent(&id).unwrap();
+        assert!(intent.clear().is_err());
+        assert!(supervisor.check_startup_intent(&id).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"startup unresolved\n");
+        replacement.clear().unwrap();
+        assert!(old.exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn unresolved_intent_survives_drop_and_refuses_replacement() {
         let home = std::env::temp_dir().join(format!("apexes-intent-{}", uuid::Uuid::new_v4()));
         let supervisor = Supervisor::new(&home);
