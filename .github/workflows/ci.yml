@@ -40,7 +40,9 @@ jobs:
       - name: Check monitoring overlay and alert rules
         run: bash scripts/check_monitoring.sh
       - name: Test public depth acquisition workflow
-        run: python3 -m unittest discover -s scripts -p test_acquire_depth_evidence.py -v
+        run: |
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_acquire_depth_evidence.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_verify_depth_selection.py -v
       - name: Test independent public observation clock qualification
         run: python3 -m unittest discover -s scripts -p test_qualify_public_observation_clock.py -v
       - name: Test deterministic DEX RPC qualification harness
