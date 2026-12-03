@@ -39,6 +39,12 @@ CANCELLATION_TESTS = (
     "strategy_recovery::coherent::atomic_writer_cancellation_consumes_claim_and_preserves_head",
     "strategy_recovery::coherent::managed_startup_cancellation_faults_before_readiness",
 )
+CONCURRENCY_TESTS = (
+    "strategy_recovery::coherent::atomic_batch_publication_refuses_competing_batch_writers",
+    "strategy_recovery::coherent::atomic_writer_refuses_observed_claim_head_cycle",
+    "strategy_recovery::coherent::atomic_writer_refuses_journal_committed_during_head_wait",
+    "strategy_recovery::coherent::opening_admission_rechecks_history_committed_during_owner_wait",
+)
 TEST_DATABASE = "APEXES_STRATEGY_RECOVERY_TEST_POSTGRES_URL"
 
 
@@ -86,6 +92,7 @@ def main():
         "transport": TRANSPORT_TESTS,
         "schema-guard": SCHEMA_GUARD_TESTS,
         "cancellation": CANCELLATION_TESTS,
+        "concurrency": CONCURRENCY_TESTS,
     }
     suites["all"] = tuple(name for suite in suites.values() for name in suite)
     parser = argparse.ArgumentParser(description=__doc__)
