@@ -9,6 +9,7 @@ on:
       - '.github/workflows/dex-rpc-qualification.yml'
       - 'scripts/qualify_dex_rpc_reconnect.py'
       - 'scripts/test_qualify_dex_rpc_reconnect.py'
+      - 'scripts/dex_rpc_trace*.py'
       - 'crates/apexes-market-data-chain/tests/public_dex_reconnect.rs'
       - 'crates/apexes-market-data-chain/tests/fixtures/uniswap-v2-finalized-swap.json'
       - 'crates/apexes-market-data-chain/tests/fixtures/uniswap-v3-finalized-swap.json'
@@ -36,7 +37,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
       - name: Check deterministic qualification harness
-        run: python3 -m unittest discover -s scripts -p test_qualify_dex_rpc_reconnect.py -v
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_dex_rpc_reconnect.py -v
       - name: Qualify live Rust poller retry and journal recovery
         shell: bash
         run: |
@@ -47,8 +48,12 @@ jobs:
             printf 'utc_started=%s\n' "$(date -u +%FT%TZ)"
             printf 'endpoint=%s\n' "$APEXES_DEX_RPC_URL"
             rustc --version
-            python3 scripts/qualify_dex_rpc_reconnect.py --protocol v2
-            python3 scripts/qualify_dex_rpc_reconnect.py --protocol v3
+            for protocol in v2 v3; do
+              receipt="qualification-evidence/${protocol}-retry-trace.json"
+              python3 scripts/qualify_dex_rpc_reconnect.py --protocol "$protocol" --receipt "$receipt"
+              digest=$(sha256sum "$receipt" | cut -d ' ' -f 1)
+              python3 scripts/qualify_dex_rpc_reconnect.py --protocol "$protocol" --read-receipt "$receipt" --sha256 "$digest" | tee "qualification-evidence/${protocol}-retry-review.json"
+            done
             printf 'utc_completed=%s\n' "$(date -u +%FT%TZ)"
           } 2>&1 | tee qualification-evidence/live-dex-rpc.log
       - name: Retain qualification evidence
@@ -56,6 +61,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: dex-rpc-qualification-${{ github.run_id }}-${{ github.run_attempt }}
-          path: qualification-evidence/live-dex-rpc.log
+          path: |
+            qualification-evidence/live-dex-rpc.log
+            qualification-evidence/*-retry-trace.json
+            qualification-evidence/*-retry-review.json
           if-no-files-found: warn
           retention-days: 30

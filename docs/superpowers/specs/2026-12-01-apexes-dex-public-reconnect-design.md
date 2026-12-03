@@ -40,3 +40,58 @@ The [V2/V3 hosted qualification run 46559977974, attempt 1](https://github.com/L
 | Reproducible verification | Explicit protocol commands above, pinned Rust version, CI and artifact identifiers, source fixtures retained in git; hosted run logs have finite retention |
 
 The scoped remaining work in issue #230 is qualified through the opt-in finalized, single-pool V2/V3 capture path. The legacy `DexMarketDataProvider::subscribe()` is still an empty-stream placeholder, not the qualified delivery API; use the explicit capture companion and gateway routes instead. No The Graph client, unfinalized/reorg subscription, arbitrary multi-pool orchestration, or automatic journal retention is claimed. These are separate extensions, not prerequisites of the enumerated finalized polling acceptance criteria. A hosted qualification success is not a guarantee of future RPC availability or general production readiness.
+
+## Exact historical retry trace and independent receipt review (#599)
+
+The proxy now requires the complete selected request sequence, not just
+three log reads. Each poll starts with chain ID, finalized tip, exact anchor
+and next header, and a single pool/topic log query pinned to the selected
+block hash. For a nonempty log result it then requires pool token0/token1,
+base and quote decimal reads in order, pinned to the canonical block.
+The first poll injects its single 503 at the final quote decimal read;
+all other observed responses must be HTTP 200 with valid JSON-RPC result
+envelopes. The retry starts from the same anchor and the successor poll
+requires an adjacent header with the expected parent; an empty successor
+has no metadata requests. Unexpected requests or malformed responses latch
+refusal, even if the caller subsequently succeeds. This intentionally
+qualifies exactly one controlled failure rather than arbitrary extra
+upstream retries. Rust retains the semantic trade and journal assertions.
+
+The test subprocess has bounded output and execution time, requires the
+exact named libtest pass rather than merely an exit code, and captures
+rather than prints test output. The build remains a separate bounded-time
+Cargo invocation. The trusted local build environment is required; the
+explicit endpoint is removed from the child environment. No new endpoint
+or production configuration is introduced.
+
+Optionally retain the exact trace evidence after successful qualification:
+
+```sh
+python3 scripts/qualify_dex_rpc_reconnect.py --protocol v2 \
+  --receipt /private/new-v2-trace.json
+```
+
+Save the printed receipt digest independently. The canonical receipt binds
+the selected fixture bytes, exact requests, sanitized header/log-count/
+metadata summaries, statuses, response byte lengths and SHA-256 digests,
+and the exact named Rust test output commitment. It does not retain raw
+responses, credentials, endpoint URLs or raw test output. Exclusive private
+publication is synced and reread; a failed publication can leave ambiguous
+bytes, so use a new path and trust only successful invocations.
+
+Offline review uses the same source revision and protocol:
+
+```sh
+python3 scripts/qualify_dex_rpc_reconnect.py --protocol v2 \
+  --read-receipt /private/new-v2-trace.json --sha256 "$EXPECTED_RECEIPT_SHA256"
+```
+
+It requires the independently selected receipt digest, verifies the strict
+canonical schema and replays the recorded trace contract without Cargo or
+RPC access. It cannot independently verify the original response bodies,
+Rust output, actual execution or endpoint authenticity. No deployment or
+trading authority follows. Trusted immutable input directories and ancestors
+are required; the descriptor identity checks are not an atomic snapshot.
+Hosted qualification retains both protocol receipts and same-run offline
+reviews; same-run hashing is not independent producer authentication.
+Ordinary workspace CI still runs only synthetic proxy fixtures.
