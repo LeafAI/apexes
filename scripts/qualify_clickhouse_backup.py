@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Qualify native backup/restore on two disposable local ClickHouse servers."""
+import argparse
 import hashlib
 import json
 import re
-import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 import clickhouse_recovery_fixture as fixture
+from clickhouse_recovery_archive import pinned_archive, retain_archive
 from clickhouse_recovery_container import ARCHIVE, CONFIG, MAX_ARCHIVE, Server, image_id
 
 
@@ -18,13 +19,11 @@ def digest(data):
 
 
 def archive_identity(path):
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_ARCHIVE:
-        raise RuntimeError("invalid synthetic archive")
-    data = path.read_bytes()
-    if len(data) != info.st_size:
-        raise RuntimeError("archive length changed")
-    return len(data), digest(data)
+    try:
+        with pinned_archive(path) as archive:
+            return archive.digest(MAX_ARCHIVE)
+    except (OSError, ValueError) as error:
+        raise RuntimeError("invalid synthetic archive") from error
 
 
 def snapshot(server):
@@ -67,7 +66,7 @@ def require_status(result, expected):
         raise RuntimeError("native backup or restore did not complete")
 
 
-def qualify():
+def qualify(retained=None):
     image = image_id()
     with tempfile.TemporaryDirectory(prefix="apexes-clickhouse-recovery-") as directory:
         root = Path(directory)
@@ -84,17 +83,26 @@ def qualify():
             expected = source.export_archive(archive)
             if archive_identity(archive) != expected:
                 raise RuntimeError("exported archive differs from source")
-        with Server(image, config) as target:
-            if version(target) != source_version:
-                raise RuntimeError("source and target version mismatch")
-            if target.sql("EXISTS DATABASE synthetic").strip() != b"0":
-                raise RuntimeError("restore target is not fresh")
-            if archive_identity(archive) != expected or target.import_archive(archive) != expected:
-                raise RuntimeError("imported archive differs from source")
-            require_status(target.sql(f"RESTORE DATABASE synthetic FROM File('{ARCHIVE}')"),
-                           "RESTORED")
-            after = snapshot(target)
-            require_equal(before, after)
+        with pinned_archive(archive) as selected:
+            if selected.digest() != expected:
+                raise RuntimeError("exported archive differs from source")
+            with Server(image, config) as target:
+                if version(target) != source_version:
+                    raise RuntimeError("source and target version mismatch")
+                if target.sql("EXISTS DATABASE synthetic").strip() != b"0":
+                    raise RuntimeError("restore target is not fresh")
+                selected.check()
+                if target.import_archive(archive) != expected:
+                    raise RuntimeError("imported archive differs from source")
+                selected.check()
+                require_status(target.sql(f"RESTORE DATABASE synthetic FROM File('{ARCHIVE}')"),
+                               "RESTORED")
+                after = snapshot(target)
+                require_equal(before, after)
+            if selected.digest() != expected:
+                raise RuntimeError("archive changed during restore")
+            if retained is not None:
+                retain_archive(selected, retained, expected)
         return {
             "kind": "synthetic_clickhouse_native_recovery",
             "clickhouse": source_version, "local_image_id": image,
@@ -110,8 +118,11 @@ def qualify():
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--retain-archive", type=Path, help="exclusive synthetic archive output")
+    args = parser.parse_args()
     try:
-        print(json.dumps(qualify(), indent=2, sort_keys=True))
+        print(json.dumps(qualify(args.retain_archive), indent=2, sort_keys=True))
     except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired, KeyError):
         print("Isolated ClickHouse native recovery drill failed", file=sys.stderr)
         return 1

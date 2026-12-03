@@ -9,8 +9,11 @@
 //!   cargo test -p apexes-gateway-binance --test live_testnet -- --ignored
 
 use apexes_core::{AssetClass, Order, OrderId, OrderStatus, OrderType, Side, Venue};
-use apexes_gateway_binance::{BinanceExecutionGateway, BinanceGatewayConfig};
-use apexes_oms::{ExecutionGateway, GatewayOutcome};
+use apexes_gateway_binance::{
+    ApiFamily, BinanceExecutionGateway, BinanceGatewayConfig, BinanceNetwork, BinanceRestClient,
+};
+use apexes_oms::{ExecutionGateway, GatewayOutcome, SpotEvidenceSource};
+use apexes_strategy::{OrderIntent, OrderRouting};
 use chrono::Utc;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -262,4 +265,158 @@ async fn spot_user_data_stream_delivers_updates_for_our_order_through_the_gatewa
     })
     .await
     .expect("a CANCELED update keyed by OUR order id within 15s");
+}
+
+/// Qualifies the managed Spot fee preflight against the real Testnet account
+/// and the exchange's order-test endpoint. POST /api/v3/order/test validates
+/// the exact LIMIT/IOC parameters and returns per-order commission evidence,
+/// but Binance does not send the order to its matching engine. This test never
+/// calls POST /api/v3/order, so it cannot create or fill an order.
+#[tokio::test]
+#[ignore]
+async fn spot_fee_preflight_matches_testnet_order_test_without_creating_an_order() {
+    let config = testnet_config();
+    let gateway = BinanceExecutionGateway::for_network(
+        BinanceNetwork::Testnet,
+        config.api_key.clone(),
+        config.api_secret.clone(),
+    );
+    let rest = BinanceRestClient::new(config);
+    let quantity = dec!(0.001);
+    let price = safe_resting_limit_price("https://testnet.binance.vision", quantity).await;
+    let intent = OrderIntent {
+        symbol: "BTCUSDT".into(),
+        venue: Venue::Binance,
+        asset_class: AssetClass::Spot,
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        quantity,
+        price: Some(price),
+        stop_price: None,
+        execution_algo: None,
+        routing: OrderRouting::Fixed,
+        leverage: None,
+        margin_mode: None,
+    };
+
+    // Warm the shared HTTP client's Testnet TLS connection before the
+    // signed clock preflight; a cold handshake can exceed the client's
+    // deliberately strict one-second clock-sample deadline.
+    let warmup_prices = gateway.last_prices(&["BTCUSDT".to_string()]).await;
+    assert!(
+        warmup_prices.contains_key("BTCUSDT"),
+        "fetch a public Testnet price before signed clock sampling"
+    );
+
+    let open_before = gateway
+        .account_open_order_count()
+        .await
+        .expect("read account-wide open-order count before qualification");
+    let preflight = gateway.spot_preflight(&intent).await;
+
+    let (status, commission_body) = rest
+        .signed_request(
+            "GET",
+            ApiFamily::Spot,
+            "/api/v3/account/commission",
+            "symbol=BTCUSDT",
+        )
+        .await
+        .expect("read the authenticated Testnet commission schedule");
+    assert!(status.is_success(), "commission query returned {status}");
+    let account_commission: serde_json::Value =
+        serde_json::from_str(&commission_body).expect("valid account commission JSON");
+
+    match preflight {
+        Ok(evidence) => {
+            assert_eq!(evidence.base, "BTC");
+            assert_eq!(evidence.quote, "USDT");
+            assert_eq!(evidence.quantity, quantity);
+            assert_eq!(evidence.price, Some(price));
+            let discount = &account_commission["discount"];
+            let discount_enabled =
+                discount["enabledForAccount"] == true && discount["enabledForSymbol"] == true;
+            if discount_enabled {
+                let asset = discount["discountAsset"]
+                    .as_str()
+                    .expect("enabled discount has an asset");
+                assert_eq!(evidence.commission.discount_asset.as_deref(), Some(asset));
+                assert!(evidence.discount_balance.is_some());
+            } else {
+                assert!(evidence.commission.discount_asset.is_none());
+                assert!(evidence.discount_balance.is_none());
+            }
+        }
+        Err(reason)
+            if reason.contains("invalid discount asset for enabled discount")
+                && reason.contains("account=true, symbol=true") =>
+        {
+            // Some Testnet accounts advertise discount eligibility without
+            // returning a usable asset. The managed gateway must refuse this
+            // evidence rather than guess which third-asset balance to reserve.
+        }
+        Err(reason) => panic!("unexpected managed Spot preflight refusal: {reason}"),
+    }
+
+    // Mirror a managed bounded LIMIT IOC. The order-test endpoint validates
+    // the exact parameters and returns commissions without matching or
+    // creating an exchange order.
+    let params = format!(
+        "symbol=BTCUSDT&side=BUY&type=LIMIT&timeInForce=IOC&quantity={}&price={}&newClientOrderId={}&computeCommissionRates=true",
+        quantity.normalize(),
+        price.normalize(),
+        Uuid::new_v4(),
+    );
+    let (status, order_test_body) = rest
+        .signed_request("POST", ApiFamily::Spot, "/api/v3/order/test", &params)
+        .await
+        .expect("validate the bounded LIMIT IOC using Testnet order-test");
+    assert!(
+        status.is_success(),
+        "order-test returned {status}: {order_test_body}"
+    );
+    let order_test: serde_json::Value =
+        serde_json::from_str(&order_test_body).expect("valid order-test commission JSON");
+
+    for (account_key, order_key) in [
+        ("standardCommission", "standardCommissionForOrder"),
+        ("specialCommission", "specialCommissionForOrder"),
+        ("taxCommission", "taxCommissionForOrder"),
+    ] {
+        for role in ["maker", "taker"] {
+            // Binance's order-test response folds the side-specific buyer
+            // component into each maker/taker rate; the account endpoint
+            // reports those components separately.
+            let liquidity_rate = account_commission[account_key][role]
+                .as_str()
+                .expect("account liquidity commission rate")
+                .parse::<Decimal>()
+                .expect("decimal account commission");
+            let buyer_rate = account_commission[account_key]["buyer"]
+                .as_str()
+                .expect("account buyer commission rate")
+                .parse::<Decimal>()
+                .expect("decimal buyer commission");
+            let account_rate = liquidity_rate + buyer_rate;
+            let order_rate = order_test[order_key][role]
+                .as_str()
+                .expect("order-test commission rate")
+                .parse::<Decimal>()
+                .expect("decimal order-test commission");
+            assert_eq!(
+                account_rate, order_rate,
+                "{account_key}.{role} must match the exchange's order-specific rate"
+            );
+        }
+    }
+    assert_eq!(account_commission["discount"], order_test["discount"]);
+
+    let open_after = gateway
+        .account_open_order_count()
+        .await
+        .expect("read account-wide open-order count after qualification");
+    assert_eq!(
+        open_before, open_after,
+        "the test-only validation must not create, fill, or cancel an order"
+    );
 }

@@ -16,7 +16,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Test deterministic probe
-        run: python3 -m unittest discover -s scripts -p test_probe_eastmoney_quotes.py -v
+        run: |
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_probe_eastmoney_quotes.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_eastmoney_observation_receipt.py -v
       - name: Sample SSE and SZSE candidate fields
         shell: bash
         run: |
@@ -25,13 +27,23 @@ jobs:
           {
             printf 'commit=%s\n' "$(git rev-parse HEAD)"
             printf 'utc_started=%s\n' "$(date -u +%FT%TZ)"
-            timeout 180s python3 scripts/probe_eastmoney_quotes.py --samples 3
+            timeout 180s python3 scripts/probe_eastmoney_quotes.py --samples 3 --receipt qualification-evidence/eastmoney-observations.json
           } 2>&1 | tee qualification-evidence/eastmoney-candidates.log
+      - name: Review selected same-run observation bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt=qualification-evidence/eastmoney-observations.json
+          digest=$(sha256sum "$receipt" | cut -d " " -f 1)
+          python3 scripts/probe_eastmoney_quotes.py --samples 3 --read-receipt "$receipt" --sha256 "$digest" | tee qualification-evidence/eastmoney-review.json
       - name: Retain successful or failed probe evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: eastmoney-candidate-fields-${{ github.run_id }}-${{ github.run_attempt }}
-          path: qualification-evidence/eastmoney-candidates.log
+          path: |
+            qualification-evidence/eastmoney-candidates.log
+            qualification-evidence/eastmoney-observations.json
+            qualification-evidence/eastmoney-review.json
           if-no-files-found: warn
           retention-days: 30

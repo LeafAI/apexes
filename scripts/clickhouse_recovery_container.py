@@ -3,8 +3,9 @@ import json
 import os
 import re
 import secrets
-import subprocess
 import time
+
+from clickhouse_recovery_process import capture
 
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 IMAGE = "clickhouse/clickhouse-server:25.12"
@@ -23,14 +24,10 @@ CONFIG = """<clickhouse>
 
 
 def docker(*args, timeout=60, check=True):
-    result = subprocess.run(
-        (*DOCKER, *args), capture_output=True, timeout=timeout, check=False,
-        env={"PATH": os.defpath, "LC_ALL": "C", "TZ": "UTC"},
-    )
+    result = capture((*DOCKER, *args), timeout=timeout,
+                     env={"PATH": os.defpath, "LC_ALL": "C", "TZ": "UTC"})
     if check and result.returncode:
         raise RuntimeError(f"isolated Docker {args[0]} failed")
-    if len(result.stdout) > MAX_ARCHIVE:
-        raise RuntimeError("unexpected Docker output size")
     return result
 
 

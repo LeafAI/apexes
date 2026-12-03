@@ -29,9 +29,10 @@ temporary host directory, and fresh target before native RESTORE.
 The target must not already contain the synthetic database. The
 qualification compares the exact table inventory, ordered column
 metadata, engine/key metadata, per-table counts and deterministic
-ordered RowBinary bytes against the source. Only the sanitized
-receipt is retained by CI, with the version, image ID, schema and
-archive hashes, row counts, and per-table data digests.
+ordered RowBinary bytes against the source. CI retains the synthetic archive, sanitized receipt (version, image ID,
+schema and archive hashes, row counts, per-table data digests), and
+offline review in the existing synthetic recovery artifact. The separate
+paired-recovery receipt artifact remains receipt-only.
 
 This is SQL-only synthetic data. It is not a Rust codec/replay test,
 multi-node ClickHouse consistency test, paired PostgreSQL/ClickHouse
@@ -40,3 +41,55 @@ measurement. No production data may be supplied. The local runner
 has no Docker binary; unit guards ran locally, while real native
 backup/restore must pass in hosted CI. See the official ClickHouse
 [local-disk backup documentation](https://clickhouse.com/docs/operations/backup_restore/local_disk).
+
+## Bounded transfer and independently selected archive review (#597)
+
+Docker command capture drains binary stdout and stderr separately with
+hard byte budgets (64 MiB and 1 MiB respectively) and a monotonic deadline
+of at most 60 seconds per invocation. Overflow or timeout terminates the
+CLI process group and reaps the child; a Docker daemon may still retain
+resources from an ambiguous invocation. Use the dedicated disposable host
+and inspect it after failures; this is not a daemon-wide cancellation or
+cleanup guarantee. Neither captured diagnostic stream is echoed on refusal.
+
+The host archive is opened without following its immediate parent or leaf
+symlink, must be a bounded singly linked regular file, and is streamed into
+SHA-256 without loading the entire archive. The pinned archive is rechecked
+around the named Docker import and after exact restore verification. The
+parent and leaf checks are sequential; use trusted private immutable
+inputs and ancestors. They do not provide an atomic snapshot or protect
+against hostile local writers or a compromised Docker daemon.
+
+To retain the original synthetic archive after a successful restore, use
+an existing private output directory and a previously unused filename:
+
+```sh
+python3 scripts/qualify_clickhouse_backup.py \
+  --retain-archive /private/synthetic-clickhouse.zip \
+  > /private/synthetic-clickhouse-recovery.json
+```
+
+The optional archive copy is exclusively created with mode 0600, checked
+against the pinned source digest and size, reread and synced together with
+its directory. A publication failure can leave incomplete or ambiguous
+bytes; retain them for inspection and use a fresh filename on retry.
+Only a successful exit and receipt mark the completed experiment. Preserve
+the SHA-256 of the successful receipt independently using trusted storage.
+
+Review the selected receipt and matching archive without Docker:
+
+```sh
+python3 scripts/verify_clickhouse_recovery_archive.py \
+  --receipt /private/synthetic-clickhouse-recovery.json \
+  --archive /private/synthetic-clickhouse.zip \
+  --sha256 "$EXPECTED_RECEIPT_SHA256"
+```
+
+The offline reviewer checks the existing receipt schema against the checked
+out DDL, selected receipt hash, exact archive size and hash, and both file
+identities. Use the matching source revision. It never opens ZIP entries,
+executes a restore or authenticates the producer. The explicit output flags
+leave archive-content validation, deployment recovery and retention authority
+false. CI's same-run hash is a reproducibility check, not independent
+producer authentication. Only the fixed SQL fixture is retained; no real
+backup, production data or credentials are accepted by the drill.
