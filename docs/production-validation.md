@@ -195,3 +195,60 @@ JSON rejects noninteger and nonfinite numbers. Trusted immutable inputs
 and ancestors are still required: the checks are sequential, not an
 atomic snapshot, and cannot establish evidence authenticity or authorize
 any deployment.
+
+## Explicit isolated Spot user-stream qualification (#607)
+
+This manual probe sends a real **Testnet-only** limit order with virtual
+funds, so do not run it as part of ordinary CI or against a shared account.
+Obtain approval for an isolated Testnet account and confirm no other
+session or operator is trading on it. Install the reviewed WebSocket
+client (`python3 -m pip install websockets==15.0.1`); the redirect refusal
+hook is version-specific. Both REST and WebSocket transports refuse
+redirects and disable configured proxies. Provide the HMAC Testnet keys
+via `APEXES_TESTNET_API_KEY` and `APEXES_TESTNET_API_SECRET` securely, never
+on the command line. Select an existing private directory and unused path.
+
+```sh
+python3 scripts/smoke_binance_testnet_userstream.py \
+  --approve-isolated-testnet --intent /private/new-userstream-intent.json
+```
+
+The probe checks account trade eligibility and zero account-wide open
+orders, then subscribes using the signed Spot WebSocket API. It selects
+a fixed 0.001 BTC limit BUY priced at 60% of the observed ticker price,
+capped at 100 USDT notional; a non-matching order-test validates current
+filters before submission. **No resting price guarantees no fill.**
+If the candidate violates filters or exceeds the cap, the test refuses;
+it does not increase size or relax the bound. It checks account-wide
+open orders again before publishing a private exclusive intent file
+containing the selected client and cancel IDs and order parameters.
+
+Only after intent publication succeeds does the probe submit once.
+Both execution reports must match the selected subscription, symbol,
+order ID, original client ID and exact order parameters, with zero
+execution. The cancellation uses the selected exchange order ID and
+preselected cancellation client ID. The final REST observations must
+establish terminal CANCELED status, zero cumulative execution and an
+empty account-wide open-order list. A missing or ambiguous lookup is
+not proof of cleanup. The probe never retries order submission, cancels
+another order, cancels all orders, or tries to sell any unexpected fill.
+
+On failure, preserve the private intent even if no response was received.
+Before any retry, have the authorized operator independently look up the
+original and cancellation client IDs on Testnet, verify the selected
+parameters and exchange order ID, cancel only the selected order if it
+is still open, check cumulative fills and balances, and reconcile the
+account-wide open-order inventory. Unexpected fills need separate
+operator disposition, not automatic unwind. A crash or prolonged
+provider failure can leave an outstanding order despite the bounded
+cleanup attempts. Never interpret the intent file as successful evidence.
+
+The successful JSON output contains only fixed qualification assertions;
+the retained intent has no credentials but contains account-specific
+order identifiers and must remain private. REST calls use finite body and
+time budgets; WebSocket observations are bounded in time, message size
+and count. These checks are a narrow manual order/event/cleanup smoke,
+not an engine restart/reconnect test, fill/fee qualification, independent
+account attestation, risk-policy approval or deployment authorization.
+Ordinary CI uses synthetic REST and stream fixtures plus a local loopback
+redirect test; it never makes Testnet orders.
