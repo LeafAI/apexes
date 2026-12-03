@@ -72,6 +72,9 @@ echo "Apexes testnet launcher"
 PREFLIGHT="$ROOT/scripts/spot_testnet_preflight.py"
 command -v python3 >/dev/null || fail "python3 is required"
 command -v psql >/dev/null || fail "install the PostgreSQL client (psql)"
+# An inherited exported variable must not turn a local assignment into
+# an environment export to subsequent clock, database or build children.
+unset KEY_PAIR API_KEY API_SECRET APEXES_CRED_BINANCE_MAIN_TESTNET_API_KEY APEXES_CRED_BINANCE_MAIN_TESTNET_API_SECRET
 KEY_PAIR="$(python3 "$PREFLIGHT" credentials "$CONFIG")" || fail "invalid private Testnet credential file (mode 0600 required)"
 API_KEY="${KEY_PAIR%%$'\n'*}"
 API_SECRET="${KEY_PAIR#*$'\n'}"

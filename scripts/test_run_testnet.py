@@ -56,6 +56,7 @@ echo "docker $1" >> "$FIXTURE_ROOT/calls"
 """)
         self.fake("cargo", """#!/bin/bash
 set -eu
+[[ -z "${API_KEY+x}${API_SECRET+x}${KEY_PAIR+x}${APEXES_CRED_BINANCE_MAIN_TESTNET_API_KEY+x}${APEXES_CRED_BINANCE_MAIN_TESTNET_API_SECRET+x}" ]] || exit 98
 echo build >> "$FIXTURE_ROOT/calls"
 [[ "$*" == *--locked* ]] || exit 1
 [ "${BUILD_FAIL:-0}" = 0 ] || exit 1
@@ -92,6 +93,14 @@ chmod +x target/release/apexes-operator
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, ["clock", "ready", "build"])
         self.assertIn("no service, database or app started", result.stdout)
+
+    def test_inherited_exported_credentials_not_passed_to_build(self):
+        self.state.touch()
+        result, calls = self.run_launcher(API_KEY="old", API_SECRET="old", KEY_PAIR="old",
+                                          APEXES_CRED_BINANCE_MAIN_TESTNET_API_KEY="old",
+                                          APEXES_CRED_BINANCE_MAIN_TESTNET_API_SECRET="old")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["clock", "ready", "build", "operator"])
 
     def test_check_not_ready_never_starts_or_creates(self):
         result, calls = self.run_launcher("--check")
