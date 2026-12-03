@@ -138,6 +138,23 @@ class InventoryTests(unittest.TestCase):
         with patch.object(b.os, "fstat", side_effect=replace), self.assertRaises(ValueError):
             self.check()
 
+    def test_observed_root_replacement_refused(self):
+        original = b.validate_inventory_fd
+        moved = self.root / "moved"
+        # Rename a dedicated artifact directory, keeping the descriptor valid.
+        store = self.root / "store"
+        store.mkdir()
+        for path in list(self.root.iterdir()):
+            if path != store:
+                path.rename(store / path.name)
+        def replace(inventory, policy, as_of, fd):
+            result = original(inventory, policy, as_of, fd)
+            store.rename(moved)
+            store.mkdir()
+            return result
+        with patch.object(b, "validate_inventory_fd", side_effect=replace), self.assertRaises(ValueError):
+            b.validate_inventory(self.inventory, self.policy, NOW, store)
+
     def test_pair_identity_and_capture_skew(self):
         original = copy.deepcopy(self.inventory)
         for key, value in (("kind", "incremental"), ("captured_at", NOW + 1),
