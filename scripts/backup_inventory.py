@@ -124,12 +124,17 @@ def read_regular(root, name, size, *, metadata=False):
         os.close(fd)
 
 
-def checked_file(root, spec, used, *, metadata=False):
+def checked_file(root, spec, used, *, metadata=False, observed=None):
     fields(spec, ("file", "bytes", "sha256"))
     name = ident(spec["file"])
     require(name not in used, "reused evidence path")
     used.add(name)
+    before = file_identity(os.stat(name, dir_fd=root, follow_symlinks=False))
     actual, data = read_regular(root, name, spec["bytes"], metadata=metadata)
+    require(before == file_identity(os.stat(name, dir_fd=root, follow_symlinks=False)),
+            "evidence identity changed")
+    if observed is not None:
+        observed[name] = before
     require(actual == sha(spec["sha256"]), "artifact digest mismatch")
     return data
 
@@ -156,6 +161,7 @@ def validate_inventory_fd(inventory, policy, as_of, root):
             "invalid inventory size")
     used, ids, hashes, captures = set(), set(), set(), set()
     validated = []
+    observed = {}
     for pair in pairs:
         fields(pair, ("id", "postgres", "clickhouse", "restore_evidence"))
         pair_id = ident(pair["id"])
@@ -168,7 +174,7 @@ def validate_inventory_fd(inventory, policy, as_of, root):
             require(artifact["kind"] == "full", "only full backups supported")
             times.append(integer(artifact["captured_at"], 1, as_of))
             spec = {key: artifact[key] for key in ("file", "bytes", "sha256")}
-            checked_file(root, spec, used)
+            checked_file(root, spec, used, observed=observed)
             key = spec["sha256"]
             require(key not in hashes, "backup reused in another pair")
             hashes.add(key)
@@ -177,7 +183,7 @@ def validate_inventory_fd(inventory, policy, as_of, root):
                 "pair time skew exceeds policy")
         require(min(times) not in captures, "duplicate generation capture time")
         captures.add(min(times))
-        evidence = parse(checked_file(root, pair["restore_evidence"], used, metadata=True))
+        evidence = parse(checked_file(root, pair["restore_evidence"], used, metadata=True, observed=observed))
         fields(evidence, ("schema_version", "deployment", "pair_id", "artifacts",
                           "restored_at", "reviewer", "result"))
         integer(evidence["schema_version"], 1, 1)
@@ -190,6 +196,9 @@ def validate_inventory_fd(inventory, policy, as_of, root):
         validated.append({"id": pair_id, "captured_at": min(times),
                           "restored_at": restored,
                           "restore_fresh": as_of - restored <= policy["max_restore_age_days"] * DAY})
+    for name, before in observed.items():
+        require(before == file_identity(os.stat(name, dir_fd=root, follow_symlinks=False)),
+                "previously reviewed evidence changed")
     require(set(policy["holds"]) <= ids, "hold refers to absent inventory pair")
     return sorted(validated, key=lambda pair: (-pair["captured_at"], pair["id"]))
 

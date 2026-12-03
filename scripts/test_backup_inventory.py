@@ -241,6 +241,17 @@ class InventoryTests(unittest.TestCase):
                     self.review()
         self.assertTrue(self.review()["inventory_ready"])
 
+    def test_previously_checked_artifact_mutation_refused(self):
+        original = b.checked_file
+        path = self.root / "old-postgres"
+        def changed(root, spec, used, **kwargs):
+            data = original(root, spec, used, **kwargs)
+            if spec["file"] == "new-postgres":
+                path.write_bytes(b"changed after earlier read")
+            return data
+        with patch.object(b, "checked_file", side_effect=changed), self.assertRaises(ValueError):
+            self.check()
+
     def test_strict_metadata_and_reused_content(self):
         for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', b'{"a":1.5}', '{"a":1}'.encode('utf-16'), b'\xff'):
             with self.assertRaises(ValueError):
