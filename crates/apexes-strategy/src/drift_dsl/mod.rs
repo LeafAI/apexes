@@ -4,6 +4,7 @@
 
 mod bindings;
 mod convert;
+mod global_state;
 mod indicators;
 mod params;
 mod signals;

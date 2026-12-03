@@ -3,10 +3,11 @@
 //! logic, so researchers can iterate on strategy behavior without a Rust
 //! compile cycle.
 
+use super::global_state::GlobalCheckpoint;
 use super::params::ParamCheckpoint;
 use super::symbol_state::{InstrumentKey, ScriptCheckpoint};
 use crate::checkpoint::{CheckpointError, ValidatedState};
-use drift_script::{DriftValue, Interpreter, ScriptParser};
+use drift_script::{DriftValue, Interpreter, ScriptParser, Stmt};
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -35,6 +36,22 @@ struct ScopedPayload {
     state: ScriptCheckpoint,
 }
 
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedGlobalConfig {
+    scoped: ScopedConfig,
+    global_names: Vec<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedGlobalPayload {
+    config: ScopedGlobalConfig,
+    params: ParamCheckpoint,
+    state: ScriptCheckpoint,
+    globals: GlobalCheckpoint,
+}
+
 /// Runs a `.drift` script's top-level `on_market_event(event, ctx)`
 /// function as a [`Strategy`] implementation. The script is parsed and its
 /// top-level statements executed exactly once, at construction
@@ -57,6 +74,7 @@ pub struct DriftScriptStrategy {
     symbol_state: super::symbol_state::ScriptState,
     checkpoint_config: Option<ScopedConfig>,
     checkpoint_config_sha256: Option<String>,
+    checkpoint_global_config: Option<ScopedGlobalConfig>,
 }
 
 impl DriftScriptStrategy {
@@ -68,7 +86,7 @@ impl DriftScriptStrategy {
     /// level -- construction fails closed, never producing a
     /// partially-usable instance.
     pub fn from_file(path: &Path) -> Result<Self, StrategyError> {
-        Self::from_file_inner(path, std::collections::HashMap::new(), None, None)
+        Self::from_file_inner(path, std::collections::HashMap::new(), None, None, false)
     }
 
     /// Like `from_file`, but registers a `param(name, default)` native
@@ -81,7 +99,7 @@ impl DriftScriptStrategy {
         path: &Path,
         overrides: std::collections::HashMap<String, rust_decimal::Decimal>,
     ) -> Result<Self, StrategyError> {
-        Self::from_file_inner(path, overrides, None, None)
+        Self::from_file_inner(path, overrides, None, None, false)
     }
 
     /// Explicitly opt in for a script whose complete risk-relevant mutable
@@ -95,7 +113,40 @@ impl DriftScriptStrategy {
         overrides: HashMap<String, Decimal>,
         instruments: &[apexes_core::Instrument],
     ) -> Result<Self, StrategyError> {
-        Self::from_file_inner(path, overrides, Some(instruments), None)
+        Self::from_file_inner(path, overrides, Some(instruments), None, false)
+    }
+
+    /// Opt in to checkpointing bounded, explicitly exported mutable globals
+    /// in addition to scoped instrument state, indicators, time gates and
+    /// parameters. Only `export let` / `export var` bindings with plain
+    /// serializable values are included; functions, closures and other
+    /// interpreter internals remain excluded. The source must still be
+    /// deterministic at construction, and restore is only for an isolated
+    /// candidate strategy, not live startup authority.
+    pub fn from_file_with_scoped_global_checkpoints(
+        path: &Path,
+        overrides: HashMap<String, Decimal>,
+        instruments: &[apexes_core::Instrument],
+    ) -> Result<Self, StrategyError> {
+        Self::from_file_inner(path, overrides, Some(instruments), None, true)
+    }
+
+    /// Verified-source variant of the explicit exported-global checkpoint
+    /// constructor. The supplied digest is checked against the exact bytes
+    /// parsed by this constructor, before interpreter evaluation.
+    pub fn from_file_with_verified_scoped_global_checkpoints(
+        path: &Path,
+        overrides: HashMap<String, Decimal>,
+        instruments: &[apexes_core::Instrument],
+        expected_source_sha256: &str,
+    ) -> Result<Self, StrategyError> {
+        Self::from_file_inner(
+            path,
+            overrides,
+            Some(instruments),
+            Some(expected_source_sha256),
+            true,
+        )
     }
 
     /// Construct only from exact independently selected source bytes. The
@@ -111,6 +162,7 @@ impl DriftScriptStrategy {
             overrides,
             Some(instruments),
             Some(expected_source_sha256),
+            false,
         )
     }
 
@@ -134,6 +186,7 @@ impl DriftScriptStrategy {
         overrides: std::collections::HashMap<String, rust_decimal::Decimal>,
         checkpoint_instruments: Option<&[apexes_core::Instrument]>,
         expected_source_sha256: Option<&str>,
+        checkpoint_globals: bool,
     ) -> Result<Self, StrategyError> {
         let source = std::fs::read_to_string(path).map_err(|source| StrategyError::Io {
             path: PathBuf::from(path),
@@ -144,6 +197,7 @@ impl DriftScriptStrategy {
             overrides,
             checkpoint_instruments,
             expected_source_sha256,
+            checkpoint_globals,
         )
     }
 
@@ -153,7 +207,13 @@ impl DriftScriptStrategy {
         source: &str,
         expected_source_sha256: &str,
     ) -> Result<Self, StrategyError> {
-        Self::from_source_inner(source, HashMap::new(), None, Some(expected_source_sha256))
+        Self::from_source_inner(
+            source,
+            HashMap::new(),
+            None,
+            Some(expected_source_sha256),
+            false,
+        )
     }
 
     fn from_source_inner(
@@ -161,6 +221,7 @@ impl DriftScriptStrategy {
         overrides: HashMap<String, Decimal>,
         checkpoint_instruments: Option<&[apexes_core::Instrument]>,
         expected_source_sha256: Option<&str>,
+        checkpoint_globals: bool,
     ) -> Result<Self, StrategyError> {
         let checkpoint_scope = checkpoint_instruments
             .map(InstrumentKey::from_instruments)
@@ -172,6 +233,12 @@ impl DriftScriptStrategy {
         let stmts = ScriptParser::new()
             .parse(source)
             .map_err(|e| StrategyError::Parse(e.to_string()))?;
+
+        let global_names = if checkpoint_globals {
+            Some(exported_mutable_globals(&stmts)?)
+        } else {
+            None
+        };
 
         let mut interpreter = Interpreter::new();
         drift_script_math::register_to(&interpreter);
@@ -234,17 +301,36 @@ impl DriftScriptStrategy {
             }),
             None => None,
         };
-        let checkpoint_config_sha256 = match (&checkpoint_config, checkpoint_instruments) {
-            (Some(config), Some(instruments)) => {
-                let mut instruments = instruments.iter().collect::<Vec<_>>();
-                instruments.sort_by_key(|i| (format!("{:?}", i.venue), i.symbol.as_str()));
-                let bytes =
-                    serde_json::to_vec(&("apexes.scoped-drift-config.v1", config, instruments))
-                        .map_err(|_| CheckpointError::Payload)?;
-                Some(format!("{:x}", Sha256::digest(bytes)))
-            }
-            _ => None,
-        };
+        let (checkpoint_config_sha256, checkpoint_global_config) =
+            match (&checkpoint_config, checkpoint_instruments, global_names) {
+                (Some(config), Some(instruments), Some(global_names)) => {
+                    let mut instruments = instruments.iter().collect::<Vec<_>>();
+                    instruments.sort_by_key(|i| (format!("{:?}", i.venue), i.symbol.as_str()));
+                    let global_config = ScopedGlobalConfig {
+                        scoped: config.clone(),
+                        global_names,
+                    };
+                    let bytes = serde_json::to_vec(&(
+                        "apexes.scoped-drift-global-config.v1",
+                        &global_config,
+                        instruments,
+                    ))
+                    .map_err(|_| CheckpointError::Payload)?;
+                    (
+                        Some(format!("{:x}", Sha256::digest(bytes))),
+                        Some(global_config),
+                    )
+                }
+                (Some(config), Some(instruments), None) => {
+                    let mut instruments = instruments.iter().collect::<Vec<_>>();
+                    instruments.sort_by_key(|i| (format!("{:?}", i.venue), i.symbol.as_str()));
+                    let bytes =
+                        serde_json::to_vec(&("apexes.scoped-drift-config.v1", config, instruments))
+                            .map_err(|_| CheckpointError::Payload)?;
+                    (Some(format!("{:x}", Sha256::digest(bytes))), None)
+                }
+                _ => (None, None),
+            };
         Ok(Self {
             interpreter,
             on_parent_outcome_fn,
@@ -256,8 +342,31 @@ impl DriftScriptStrategy {
             symbol_state: Default::default(),
             checkpoint_config,
             checkpoint_config_sha256,
+            checkpoint_global_config,
         })
     }
+}
+
+fn exported_mutable_globals(stmts: &[Stmt]) -> Result<Vec<String>, CheckpointError> {
+    let mut names = stmts
+        .iter()
+        .filter_map(|stmt| {
+            let Stmt::ExportDecl { decl, .. } = stmt else {
+                return None;
+            };
+            match decl.as_ref() {
+                Stmt::VariableDecl {
+                    name,
+                    mutable: true,
+                    ..
+                } => Some(name.clone()),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    GlobalCheckpoint::validate_names(&names)?;
+    Ok(names)
 }
 
 /// Explicit offline warm-up failure. A failed candidate must be discarded;
@@ -447,7 +556,11 @@ impl Strategy for DriftScriptStrategy {
     }
 
     fn checkpoint_schema_version(&self) -> Option<u32> {
-        self.checkpoint_config.as_ref().map(|_| 1)
+        if self.checkpoint_global_config.is_some() {
+            Some(2)
+        } else {
+            self.checkpoint_config.as_ref().map(|_| 1)
+        }
     }
 
     fn checkpoint_config_sha256(&self) -> Option<&str> {
@@ -459,6 +572,15 @@ impl Strategy for DriftScriptStrategy {
     }
 
     fn checkpoint_payload(&self) -> Result<String, CheckpointError> {
+        if let Some(config) = &self.checkpoint_global_config {
+            let payload = ScopedGlobalPayload {
+                config: config.clone(),
+                params: self.params.checkpoint()?,
+                state: self.symbol_state.checkpoint()?,
+                globals: GlobalCheckpoint::capture(&self.interpreter, &config.global_names)?,
+            };
+            return serde_json::to_string(&payload).map_err(|_| CheckpointError::Payload);
+        }
         let config = self
             .checkpoint_config
             .as_ref()
@@ -472,6 +594,38 @@ impl Strategy for DriftScriptStrategy {
     }
 
     fn restore_checkpoint(&mut self, state: &ValidatedState<'_>) -> Result<(), CheckpointError> {
+        if state.identity().payload_version == 2 {
+            let config = self
+                .checkpoint_global_config
+                .as_ref()
+                .ok_or(CheckpointError::Unsupported)?;
+            let payload: ScopedGlobalPayload =
+                serde_json::from_str(state.payload()).map_err(|_| CheckpointError::Payload)?;
+            if serde_json::to_string(&payload).map_err(|_| CheckpointError::Payload)?
+                != state.payload()
+            {
+                return Err(CheckpointError::Payload);
+            }
+            if &payload.config != config {
+                return Err(CheckpointError::Identity);
+            }
+            let restored = payload
+                .state
+                .restore(&config.scoped.instruments, state.cursor().observed_at)?;
+            // All global bytes and target binding mutability are checked before
+            // any strategy-owned state is applied to this isolated candidate.
+            self.params
+                .restore_checkpoint(payload.params, &config.scoped.initial_params)?;
+            payload
+                .globals
+                .restore(&self.interpreter, &config.global_names)?;
+            self.symbol_state = restored;
+            return Ok(());
+        }
+
+        if state.identity().payload_version != 1 {
+            return Err(CheckpointError::Identity);
+        }
         let config = self
             .checkpoint_config
             .as_ref()
