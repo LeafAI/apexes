@@ -136,7 +136,12 @@ def checked_file(root, spec, used, *, metadata=False):
 def validate_inventory(inventory, policy, as_of, root):
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        return validate_inventory_fd(inventory, policy, as_of, fd)
+        before = file_identity(os.fstat(fd))
+        result = validate_inventory_fd(inventory, policy, as_of, fd)
+        require(before == file_identity(os.fstat(fd)) ==
+                file_identity(os.stat(root, follow_symlinks=False)),
+                "artifact root changed while reading")
+        return result
     finally:
         os.close(fd)
 
@@ -221,8 +226,12 @@ def read_metadata(path, expected):
     path = Path(path)
     fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        before = file_identity(os.fstat(fd))
         size = os.stat(path.name, dir_fd=fd, follow_symlinks=False).st_size
         actual, data = read_regular(fd, path.name, size, metadata=True)
+        require(before == file_identity(os.fstat(fd)) ==
+                file_identity(os.stat(path.parent, follow_symlinks=False)),
+                "metadata parent changed while reading")
     finally:
         os.close(fd)
     require(actual == sha(expected), "metadata digest mismatch")
