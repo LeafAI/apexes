@@ -68,3 +68,25 @@ docker rm "$container" >/dev/null
 trap 'rm -rf "$tmp"' EXIT
 chmod 0700 "$tmp/prometheus"
 python3 -B scripts/qualify_monitoring_delivery.py --prometheus "$tmp/prometheus"
+
+# Real Alertmanager, isolated from external notification systems. Pin the
+# upstream Linux amd64 release archive by content, not merely the tag.
+python3 -B -m unittest discover -s scripts -p test_qualify_alertmanager_routing.py -v
+alertmanager_version=0.35.1
+alertmanager_archive="$tmp/alertmanager.tar.gz"
+curl --fail --silent --show-error --location --max-time 120 \
+    "https://github.com/prometheus/alertmanager/releases/download/v${alertmanager_version}/alertmanager-${alertmanager_version}.linux-amd64.tar.gz" \
+    -o "$alertmanager_archive"
+python3 - "$alertmanager_archive" <<'PY'
+import hashlib
+import sys
+
+with open(sys.argv[1], "rb") as archive:
+    actual = hashlib.file_digest(archive, "sha256").hexdigest()
+if actual != "626bb9ae4486e14044705a6d6a0394f2ad8e3bf40df918f18f15b3d3775aa069":
+    raise SystemExit("Alertmanager archive digest mismatch")
+PY
+tar -xzf "$alertmanager_archive" -C "$tmp" --strip-components=1 \
+    "alertmanager-${alertmanager_version}.linux-amd64/alertmanager"
+chmod 0700 "$tmp/alertmanager"
+python3 -B scripts/qualify_alertmanager_routing.py --alertmanager "$tmp/alertmanager"
