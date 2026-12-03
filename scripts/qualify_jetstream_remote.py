@@ -88,18 +88,22 @@ def replica_diagnostics(info, members):
 async def wait_healed(operation, predicate, label, members, deadline):
     """Read-only convergence polls under a shared monotonic healing deadline."""
     last = None
+    polls = errors = 0
     while (remaining := deadline - time.monotonic()) > 0:
         try:
+            polls += 1
             value = await asyncio.wait_for(operation(), timeout=min(5, remaining))
             last = replica_diagnostics(value, members)
             if predicate(value):
-                return value
+                if time.monotonic() < deadline:
+                    return value
+                break
         except (APIError, nats.errors.Error, OSError, asyncio.TimeoutError):
-            pass
+            errors += 1
         remaining = deadline - time.monotonic()
         if remaining > 0:
             await asyncio.sleep(min(0.2, remaining))
-    print(f"{label}: last observed replica state {json.dumps(last, sort_keys=True)}",
+    print(f"{label}: {polls} polls, {errors} read errors; last observed replica state {json.dumps(last, sort_keys=True)}",
           file=sys.stderr, flush=True)
     raise RuntimeError(f"timed out waiting for {label}")
 
@@ -317,7 +321,8 @@ async def exercise(cluster, topology, rust_test):
                           lambda v: current_cluster(v, members)
                           and v.ack_floor.stream_seq == 3 and v.num_ack_pending == 0,
                           "healed consumer replicas", members, heal_deadline)
-        print(f"stream and consumer converged in {time.monotonic() - heal_started:.3f}s",
+        heal_elapsed_ms = int((time.monotonic() - heal_started) * 1000)
+        print(f"stream and consumer converged in {heal_elapsed_ms / 1000:.3f}s",
               file=sys.stderr, flush=True)
         replay = await verify_replay(survivor, test, payloads, members)
         await wait_for(lambda: survivor.stream_info(name),
@@ -335,7 +340,8 @@ async def exercise(cluster, topology, rust_test):
         return {"isolated_leader": isolated, "broker_namespaces": 3,
                 "route_drops": route_drops, "client_drops": client_drops,
                 "original_clients_reconnected": True, "rust_adapter": rust_test is not None, "cross_account_denied_after_reconnect": True,
-                "healed_replicas_current": True, "replayed_sequences": replay,
+                "healed_replicas_current": True, "heal_convergence_ms": heal_elapsed_ms,
+                "heal_convergence_budget_ms": HEAL_CONVERGENCE_SECONDS * 1000, "replayed_sequences": replay,
                 "physical_multi_host_qualified": False}
     finally:
         # Preserve the original failure when cleanup itself fails. Healing the
