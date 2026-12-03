@@ -338,7 +338,14 @@ pub async fn require_bearer(
 
 /// Append-only JSON-lines audit trail.
 pub struct AuditLog {
-    file: Mutex<File>,
+    file: Mutex<AuditState>,
+    #[cfg(unix)]
+    path: std::path::PathBuf,
+}
+
+struct AuditState {
+    file: File,
+    failed: bool,
 }
 
 #[cfg(unix)]
@@ -390,7 +397,12 @@ impl AuditLog {
         #[cfg(not(unix))]
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(Self {
-            file: Mutex::new(file),
+            file: Mutex::new(AuditState {
+                file,
+                failed: false,
+            }),
+            #[cfg(unix)]
+            path: std::path::absolute(path)?,
         })
     }
 
@@ -421,12 +433,26 @@ impl AuditLog {
         });
         let mut bytes = serde_json::to_vec(&line).map_err(io::Error::other)?;
         bytes.push(b'\n');
-        let mut file = self
+        let mut state = self
             .file
             .lock()
             .map_err(|_| io::Error::other("audit log lock poisoned"))?;
-        file.write_all(&bytes)?;
-        file.sync_data()
+        if state.failed {
+            return Err(io::Error::other("audit sink requires reconciliation"));
+        }
+        let result = (|| {
+            #[cfg(unix)]
+            validate_audit_identity(&state.file, &self.path)?;
+            state.file.write_all(&bytes)?;
+            state.file.sync_data()?;
+            #[cfg(unix)]
+            validate_audit_identity(&state.file, &self.path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            state.failed = true;
+        }
+        result
     }
 }
 
@@ -541,7 +567,12 @@ mod tests {
         let path = dir.join("audit.jsonl");
         std::fs::write(&path, b"existing\n").unwrap();
         let log = AuditLog {
-            file: Mutex::new(File::open(&path).unwrap()),
+            file: Mutex::new(AuditState {
+                file: File::open(&path).unwrap(),
+                failed: false,
+            }),
+            #[cfg(unix)]
+            path: path.clone(),
         };
         assert!(
             log.try_record("alice", "halt", &serde_json::json!({}))
