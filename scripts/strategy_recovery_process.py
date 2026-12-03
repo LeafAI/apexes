@@ -54,6 +54,9 @@ def run_case(args, *, cwd, env, timeout=CASE_TIMEOUT, limit=MAX_OUTPUT):
                     if len(data) + len(block) > limit:
                         raise RuntimeError("qualification case output exceeds capacity")
                     data.extend(block)
+        # Decode before reaping the leader, so any failure cleanup still
+        # addresses the original child process group.
+        output = data.decode("utf-8")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise RuntimeError("qualification case deadline exceeded")
@@ -63,7 +66,7 @@ def run_case(args, *, cwd, env, timeout=CASE_TIMEOUT, limit=MAX_OUTPUT):
             raise RuntimeError("qualification case deadline exceeded") from error
         # Reject invalid UTF-8 rather than replacing bytes that might affect
         # the exact pass parser. Do not expose captured output on refusal.
-        return CaseResult(returncode, data.decode("utf-8"))
+        return CaseResult(returncode, output)
     except BaseException:
         stop_group(process)
         raise
