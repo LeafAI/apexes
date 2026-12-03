@@ -97,6 +97,18 @@ def verify_client_trust(root, margin):
                              '-CAfile', 'client-ca.crt', '-no-CApath', '-no-CAstore'],
                             cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
     require(result.returncode == 0 and result.stderr.strip() == b'verify OK')
+    # This profile only accepts full direct CRLs with a CRL number and
+    # no entry extensions. Refuse delta/partitioned/indirect CRLs rather
+    # than accidentally treating a subset as the whole revocation list.
+    description = openssl(root, 'crl', '-in', 'client-ca.crl', '-noout', '-text').decode('ascii').splitlines()
+    require(sum(line.strip() == 'Version 2 (0x1)' for line in description) == 1)
+    require(sum(line.strip() == 'CRL extensions:' for line in description) == 1)
+    index = next(i for i, line in enumerate(description) if line.strip() == 'CRL extensions:')
+    require(len(description) > index + 3
+            and description[index + 1].strip() == 'X509v3 CRL Number:'
+            and re.fullmatch(r'[0-9]+', description[index + 2].strip()) is not None
+            and description[index + 3].strip() in ('Revoked Certificates:', 'No Revoked Certificates.'))
+    require(not any('extensions:' in line.lower() for line in description[index + 3:]))
     dates = openssl(root, 'crl', '-in', 'client-ca.crl', '-noout', '-lastupdate', '-nextupdate',
                     '-dateopt', 'iso_8601').decode('ascii').splitlines()
     require(len(dates) == 2 and dates[0].startswith('lastUpdate=') and dates[1].startswith('nextUpdate='))
