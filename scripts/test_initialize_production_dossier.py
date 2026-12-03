@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -78,6 +79,36 @@ class DossierInitializerTests(unittest.TestCase):
         self.assertFalse((self.destination / "dossier.json").exists())
         with self.assertRaises(FileExistsError):
             initialize(self.destination, COMMIT, RELEASE)
+
+    def test_output_mutation_and_extra_inventory_refused(self):
+        original = initializer.write_new
+        for mutation in ("content", "mode", "extra"):
+            destination = self.root / mutation
+            def changed(root, name, data):
+                digest = original(root, name, data)
+                if name == "dossier.json":
+                    target = destination / (next(iter(GATES)) + ".txt")
+                    if mutation == "content":
+                        target.write_bytes(b"tampered")
+                    elif mutation == "mode":
+                        target.chmod(0o644)
+                    else:
+                        (destination / "extra").touch()
+                return digest
+            with self.subTest(mutation=mutation), patch.object(initializer, "write_new", side_effect=changed):
+                with self.assertRaises(ValueError):
+                    initialize(destination, COMMIT, RELEASE)
+                self.assertTrue(destination.is_dir())
+
+    def test_restrictive_umask_refused_without_acknowledgement(self):
+        old = os.umask(0o777)
+        try:
+            with self.assertRaises((ValueError, OSError)):
+                initialize(self.destination, COMMIT, RELEASE)
+        finally:
+            os.umask(old)
+            if self.destination.exists():
+                self.destination.chmod(0o700)
 
     def test_cli_receipt_and_gate_exit_code(self):
         run = subprocess.run([sys.executable, initializer.__file__, str(self.destination),
