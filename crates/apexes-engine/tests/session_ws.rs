@@ -608,6 +608,70 @@ async fn viewers_can_watch_but_not_command_and_actions_are_attributed_to_people(
         !text.contains(ALICE) && !text.contains(BOB),
         "secrets in audit log"
     );
+
+    // Verify the actual server-emitted records against independently
+    // selected, credential-free expected roles. The fixture is synthetic.
+    #[cfg(unix)]
+    {
+        use sha2::{Digest, Sha256};
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let policy = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "actors": {"alice": "operator", "bob": "viewer"},
+        }))
+        .unwrap();
+        let policy_path = dir.join("roles.json");
+        std::fs::write(&policy_path, &policy).unwrap();
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/review_engine_audit.py");
+        let run = |selected: &str| {
+            std::process::Command::new("python3")
+                .arg("-B")
+                .arg(&script)
+                .arg(&audit_path)
+                .arg("--sha256")
+                .arg(selected)
+                .arg("--roles")
+                .arg(&policy_path)
+                .arg("--roles-sha256")
+                .arg(sha(&policy))
+                .output()
+                .unwrap()
+        };
+        let selected = sha(text.as_bytes());
+        let result = run(&selected);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(receipt["audit_sha256"], selected);
+        assert_eq!(receipt["role_manifest_sha256"], sha(&policy));
+        assert_eq!(
+            receipt["by_expected_role"]["operator"]["pre_effect_commands"]["Halt"],
+            1
+        );
+        assert_eq!(
+            receipt["by_expected_role"]["viewer"]["role_denied_commands"]["Halt"],
+            1
+        );
+        assert_eq!(
+            receipt["by_expected_role"]["viewer"]["pre_effect_commands"]["Halt"],
+            0
+        );
+        assert_eq!(receipt["discrepancies"]["connection_role_mismatches"], 0);
+        assert_eq!(receipt["command_application_verified"], false);
+        assert_eq!(receipt["audit_completeness_verified"], false);
+        let summary = String::from_utf8(result.stdout.clone()).unwrap();
+        for private in ["alice", "bob", "alice halts", "viewer tries", ALICE, BOB] {
+            assert!(!summary.contains(private));
+        }
+        assert_eq!(run(&selected).stdout, result.stdout);
+        let refused = run(&"0".repeat(64));
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
