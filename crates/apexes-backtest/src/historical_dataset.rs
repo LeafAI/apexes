@@ -10,6 +10,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+mod comparison;
+pub use comparison::{
+    MAX_CHANGE_EXAMPLES, ManifestComparison, PartitionChange, PartitionChangeKind, PartitionCounts,
+    compare_selected_manifests,
+};
+
 const SCHEMA: u32 = 1;
 pub const OBSERVATION_SCHEMA: u32 = 2;
 const MAX_PARTITIONS: usize = 100_000;

@@ -26,8 +26,38 @@ fn read_bounded(path: &Path, maximum: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn read_selected(path: &Path) -> io::Result<Vec<u8>> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.len() > DatasetManifest::MAX_SELECTED_MANIFEST_BYTES as u64 {
+        return Err(io::Error::other(
+            "selected manifest must be a bounded regular file",
+        ));
+    }
+    read_bounded(path, DatasetManifest::MAX_SELECTED_MANIFEST_BYTES)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "compare-selected") {
+        if args.len() != 5 {
+            return Err("usage: historical-manifest compare-selected <baseline.json> <baseline-digest> <candidate.json> <candidate-digest>".into());
+        }
+        let baseline_sha = args[2].to_str().ok_or("baseline digest must be UTF-8")?;
+        let candidate_sha = args[4].to_str().ok_or("candidate digest must be UTF-8")?;
+        let baseline = read_selected(Path::new(&args[1]))?;
+        let candidate = read_selected(Path::new(&args[3]))?;
+        let result = apexes_backtest::historical_dataset::compare_selected_manifests(
+            &baseline,
+            baseline_sha,
+            &candidate,
+            candidate_sha,
+        )
+        .map_err(io::Error::other)?;
+        let mut out = io::stdout().lock();
+        serde_json::to_writer_pretty(&mut out, &result)?;
+        writeln!(out)?;
+        return Ok(());
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "qualify-collector-repeatability")
