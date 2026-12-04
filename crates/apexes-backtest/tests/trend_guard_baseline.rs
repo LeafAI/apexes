@@ -1085,6 +1085,417 @@ fn alternative_relative_strength_requires_causal_aligned_benchmark() {
     assert!(late.trades.is_empty());
 }
 
+fn receipt_reconciled_comparison_plan(
+    events: &[MarketEvent],
+) -> apexes_backtest::trend_guard_comparison::TrendGuardComparisonPlan {
+    use apexes_backtest::{
+        DepthSequence, EventLatencyPolicy, SimulatedDepthPolicy, SimulatedExecution,
+        historical_dataset::{
+            DatasetDefinition, DatasetStream, StreamKind, seal_observation_dataset,
+        },
+        source_coverage::{
+            CollectionWindow, SequenceContract, SequenceRange, SourceCoverage, StreamCoverage,
+        },
+        trend_guard_comparison::{TrendGuardComparisonPlan, compiled_sources},
+    };
+
+    let day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let manifest = seal_observation_dataset(
+        DatasetDefinition {
+            dataset_id: "trend-guard-receipt-comparison".into(),
+            version: "v1".into(),
+            source_id: "synthetic-fixture-receipts-not-exchange-attestation".into(),
+            start_day: day,
+            end_day_exclusive: day.succ_opt().unwrap(),
+            streams: [StreamKind::Trade, StreamKind::Depth, StreamKind::Bar]
+                .into_iter()
+                .map(|kind| DatasetStream {
+                    symbol: SYMBOL.into(),
+                    venue: Venue::Binance,
+                    kind,
+                })
+                .collect(),
+        },
+        events,
+    )
+    .unwrap();
+    let start = day.and_hms_opt(0, 0, 0).unwrap().and_utc();
+    let end = day
+        .succ_opt()
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    // The final window is intentionally empty, but its explicit complete
+    // receipt closes the requested range instead of inferring absence from
+    // the last event timestamp.
+    let boundaries = [
+        start,
+        start + Duration::minutes(14),
+        start + Duration::minutes(30),
+        end,
+    ];
+    let mut coverage_streams = Vec::new();
+    for stream in &manifest.definition.streams {
+        let sequence_contract = if stream.kind == StreamKind::Depth {
+            SequenceContract::ContiguousDepthUpdate
+        } else {
+            SequenceContract::Unavailable
+        };
+        let mut sequence_cursor = 0_u64;
+        let mut windows = Vec::new();
+        for (index, pair) in boundaries.windows(2).enumerate() {
+            let (window_start, window_end) = (pair[0], pair[1]);
+            let expected_count = events
+                .iter()
+                .filter(|event| {
+                    let matches_stream = matches!(
+                        (stream.kind, event),
+                        (StreamKind::Trade, MarketEvent::Trade(_))
+                            | (StreamKind::Depth, MarketEvent::Depth(_))
+                            | (StreamKind::Bar, MarketEvent::Bar(_))
+                    );
+                    let observed_at = match event {
+                        MarketEvent::Trade(trade) => trade.timestamp,
+                        MarketEvent::Depth(depth) => depth.timestamp,
+                        MarketEvent::Bar(bar) => bar.open_time,
+                        MarketEvent::Tick(tick) => tick.timestamp,
+                        MarketEvent::MarkPrice(mark) => mark.timestamp,
+                    };
+                    matches_stream && observed_at >= window_start && observed_at < window_end
+                })
+                .count() as u64;
+            let sequence_range = if stream.kind == StreamKind::Depth && expected_count > 0 {
+                let first = sequence_cursor + 1;
+                sequence_cursor += expected_count;
+                Some(SequenceRange {
+                    first,
+                    last: sequence_cursor,
+                })
+            } else {
+                None
+            };
+            windows.push(CollectionWindow {
+                receipt_id: format!("synthetic-{:?}-window-{index}", stream.kind),
+                start: window_start,
+                end_exclusive: window_end,
+                complete: true,
+                expected_count,
+                sequence_range,
+            });
+        }
+        coverage_streams.push(StreamCoverage {
+            stream: stream.clone(),
+            bar_interval: (stream.kind == StreamKind::Bar)
+                .then_some(apexes_core::BarInterval::OneMinute),
+            sequence_contract,
+            windows,
+        });
+    }
+    let coverage = SourceCoverage {
+        schema_version: 2,
+        dataset_id: manifest.definition.dataset_id.clone(),
+        dataset_version: manifest.definition.version.clone(),
+        source_id: manifest.definition.source_id.clone(),
+        replay_sha256: manifest.replay_sha256.clone(),
+        streams: coverage_streams,
+    };
+    TrendGuardComparisonPlan {
+        schema_version: 1,
+        sources: compiled_sources(),
+        manifest,
+        coverage: Some(coverage),
+        instrument: comparison_instrument(SYMBOL, "ETH"),
+        initial_quote: dec!(1000),
+        maker_bps: dec!(0),
+        taker_bps: dec!(10),
+        latency: EventLatencyPolicy { delay_ms: 500 },
+        depth: SimulatedDepthPolicy {
+            sequence: DepthSequence::SnapshotOnly,
+            max_age_ms: 30000,
+        },
+        execution: SimulatedExecution::UnrestrictedMarket,
+        risk_limits: apexes_risk::RiskLimits {
+            max_order_quantity: Some(dec!(10)),
+            max_order_notional: Some(dec!(1000)),
+            max_position_per_symbol: Some(dec!(10)),
+            ..Default::default()
+        },
+        namespace: uuid::Uuid::from_u128(20261204),
+    }
+}
+
+#[test]
+fn receipt_reconciled_trend_guard_comparison_requires_and_retains_complete_coverage() {
+    let mut events = v2_comparison_fixture();
+    events.sort_by_key(|event| match event {
+        MarketEvent::Trade(t) => t.timestamp,
+        MarketEvent::Depth(d) => d.timestamp,
+        MarketEvent::Bar(b) => b.close_time,
+        MarketEvent::Tick(t) => t.timestamp,
+        MarketEvent::MarkPrice(m) => m.timestamp,
+    });
+    let mut plan = receipt_reconciled_comparison_plan(&events);
+
+    let mut exploratory = plan.clone();
+    exploratory.coverage = None;
+    assert!(
+        exploratory
+            .compare_with_receipts(&events)
+            .unwrap_err()
+            .contains("requires collection coverage receipts")
+    );
+
+    let mut incomplete = plan.clone();
+    incomplete.coverage.as_mut().unwrap().streams[0].windows[0].complete = false;
+    assert!(incomplete.compare_with_receipts(&events).is_err());
+
+    // The ordinary comparison API also accepts the source-backed plan only
+    // after receipt validation; its legacy output remains receipt-summary-free.
+    let ordinary_report = plan.compare(&events).unwrap();
+    assert!(ordinary_report.receipt_reconciliation.is_none());
+    for candidate in [&ordinary_report.v1.report, &ordinary_report.v2.report] {
+        let dataset = candidate.historical_dataset.as_ref().unwrap();
+        assert!(!dataset.upstream_completeness_verified);
+        assert!(
+            !dataset
+                .source_coverage
+                .as_ref()
+                .unwrap()
+                .independently_attested
+        );
+    }
+
+    let report = plan.compare_with_receipts(&events).unwrap();
+    let reconciliation = report.receipt_reconciliation.as_ref().unwrap();
+    assert_eq!(reconciliation.mode, "caller_receipts_reconciled");
+    assert_eq!(reconciliation.windows_verified, 9);
+    assert_eq!(reconciliation.empty_windows, 3);
+    assert_eq!(reconciliation.sequence_checked_streams, 1);
+    assert_eq!(reconciliation.sequence_unavailable_streams, 2);
+    assert!(!reconciliation.receipts_independently_attested);
+    assert!(!reconciliation.upstream_completeness_verified);
+    let v1_data = report.v1.report.historical_dataset.as_ref().unwrap();
+    let v2_data = report.v2.report.historical_dataset.as_ref().unwrap();
+    assert_eq!(v1_data.source_coverage, v2_data.source_coverage);
+    assert_eq!(
+        v1_data.source_coverage.as_ref().unwrap().evidence,
+        plan.coverage.clone().unwrap()
+    );
+    assert!(!v1_data.upstream_completeness_verified);
+    assert!(!v2_data.upstream_completeness_verified);
+
+    // The CLI exposes a distinct fail-closed mode; exploratory `compare`
+    // remains available for synthetic fixtures without collector receipts.
+    let root = std::env::temp_dir().join(format!("apexes-trend-receipts-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let plan_path = root.join("plan.json");
+    let events_path = root.join("events.json");
+    std::fs::write(&plan_path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    std::fs::write(&events_path, serde_json::to_vec(&events).unwrap()).unwrap();
+    let run_cli = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_trend-guard-compare"))
+            .arg("compare-with-receipts")
+            .arg(&plan_path)
+            .arg(&events_path)
+            .output()
+            .unwrap()
+    };
+    let output = run_cli();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let repeated_output = run_cli();
+    assert!(repeated_output.status.success());
+    assert_eq!(output.stdout, repeated_output.stdout);
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value["receipt_reconciliation"]["mode"],
+        "caller_receipts_reconciled"
+    );
+    assert_eq!(
+        value["receipt_reconciliation"]["receipts_independently_attested"],
+        false
+    );
+    plan.coverage.as_mut().unwrap().streams[0].windows[0].complete = false;
+    std::fs::write(&plan_path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    let refused = run_cli();
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn historical_trend_guard_comparison_requires_receipts_even_through_legacy_api_and_cli() {
+    use apexes_backtest::historical_dataset::seal_observation_dataset;
+
+    let mut events = v2_comparison_fixture();
+    events.sort_by_key(|event| match event {
+        MarketEvent::Trade(t) => t.timestamp,
+        MarketEvent::Depth(d) => d.timestamp,
+        MarketEvent::Bar(b) => b.close_time,
+        MarketEvent::Tick(t) => t.timestamp,
+        MarketEvent::MarkPrice(m) => m.timestamp,
+    });
+    let mut plan = receipt_reconciled_comparison_plan(&events);
+    plan.coverage = None;
+    let mut definition = plan.manifest.definition.clone();
+    definition.source_id = "binance-spot-public".into();
+    plan.manifest = seal_observation_dataset(definition, &events).unwrap();
+    assert!(
+        plan.compare(&events)
+            .unwrap_err()
+            .contains("non-synthetic comparison requires source coverage receipts")
+    );
+
+    let mut mismatched = plan.clone();
+    mismatched.coverage = Some(apexes_backtest::source_coverage::SourceCoverage {
+        schema_version: 2,
+        dataset_id: "substituted-dataset".into(),
+        dataset_version: "v1".into(),
+        source_id: "binance-spot-public".into(),
+        replay_sha256: mismatched.manifest.replay_sha256.clone(),
+        streams: Vec::new(),
+    });
+    assert!(
+        mismatched
+            .compare(&events)
+            .unwrap_err()
+            .contains("coverage identity differs from sealed dataset")
+    );
+
+    let root = std::env::temp_dir().join(format!(
+        "apexes-trend-history-gate-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let plan_path = root.join("plan.json");
+    let events_path = root.join("events.json");
+    std::fs::write(&plan_path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    std::fs::write(&events_path, serde_json::to_vec(&events).unwrap()).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_trend-guard-compare"))
+        .arg("compare")
+        .arg(&plan_path)
+        .arg(&events_path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("non-synthetic comparison requires source coverage receipts")
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn receipt_reconciled_comparison_refuses_coverage_substitution_and_scope_gaps() {
+    let mut events = v2_comparison_fixture();
+    events.sort_by_key(|event| match event {
+        MarketEvent::Trade(t) => t.timestamp,
+        MarketEvent::Depth(d) => d.timestamp,
+        MarketEvent::Bar(b) => b.close_time,
+        MarketEvent::Tick(t) => t.timestamp,
+        MarketEvent::MarkPrice(m) => m.timestamp,
+    });
+    let plan = receipt_reconciled_comparison_plan(&events);
+
+    let mut changed = plan.clone();
+    changed.coverage.as_mut().unwrap().replay_sha256 = "0".repeat(64);
+    assert!(changed.compare_with_receipts(&events).is_err());
+
+    let mut changed = plan.clone();
+    changed.coverage.as_mut().unwrap().streams.pop();
+    assert!(changed.compare_with_receipts(&events).is_err());
+
+    let mut changed = plan.clone();
+    changed.coverage.as_mut().unwrap().streams[2].bar_interval =
+        Some(apexes_core::BarInterval::FiveMinutes);
+    assert!(changed.compare_with_receipts(&events).is_err());
+
+    let mut changed = plan.clone();
+    changed.coverage.as_mut().unwrap().streams[1].windows[0].expected_count -= 1;
+    assert!(changed.compare_with_receipts(&events).is_err());
+
+    let mut changed = plan;
+    let depth = &mut changed.coverage.as_mut().unwrap().streams[1];
+    let range = depth.windows[1].sequence_range.as_mut().unwrap();
+    range.first += 1;
+    range.last += 1;
+    assert!(changed.compare_with_receipts(&events).is_err());
+}
+
+#[test]
+fn receipt_reconciled_comparison_refuses_reordered_tampered_and_out_of_scope_events() {
+    let mut events = v2_comparison_fixture();
+    events.sort_by_key(|event| match event {
+        MarketEvent::Trade(t) => t.timestamp,
+        MarketEvent::Depth(d) => d.timestamp,
+        MarketEvent::Bar(b) => b.close_time,
+        MarketEvent::Tick(t) => t.timestamp,
+        MarketEvent::MarkPrice(m) => m.timestamp,
+    });
+    let plan = receipt_reconciled_comparison_plan(&events);
+
+    let mut reordered = events.clone();
+    reordered.swap(0, 1);
+    assert!(plan.compare_with_receipts(&reordered).is_err());
+
+    let mut tampered = events.clone();
+    let MarketEvent::Depth(depth) = &mut tampered[0] else {
+        panic!("fixture begins with a depth observation");
+    };
+    depth.bids[0].price += Decimal::ONE;
+    assert!(plan.compare_with_receipts(&tampered).is_err());
+
+    let mut out_of_scope = events;
+    let MarketEvent::Trade(mut extra) = out_of_scope[1].clone() else {
+        panic!("fixture's second observation is a trade");
+    };
+    extra.symbol = "BTCUSDT".into();
+    extra.trade_id = Some("out-of-scope-trade".into());
+    out_of_scope.push(MarketEvent::Trade(extra));
+    out_of_scope.sort_by_key(|event| match event {
+        MarketEvent::Trade(t) => t.timestamp,
+        MarketEvent::Depth(d) => d.timestamp,
+        MarketEvent::Bar(b) => b.close_time,
+        MarketEvent::Tick(t) => t.timestamp,
+        MarketEvent::MarkPrice(m) => m.timestamp,
+    });
+    assert!(plan.compare_with_receipts(&out_of_scope).is_err());
+}
+
+#[test]
+fn receipt_reconciled_comparison_repeats_canonical_plan_and_candidate_fingerprints() {
+    let mut events = v2_comparison_fixture();
+    events.sort_by_key(|event| match event {
+        MarketEvent::Trade(t) => t.timestamp,
+        MarketEvent::Depth(d) => d.timestamp,
+        MarketEvent::Bar(b) => b.close_time,
+        MarketEvent::Tick(t) => t.timestamp,
+        MarketEvent::MarkPrice(m) => m.timestamp,
+    });
+    let plan = receipt_reconciled_comparison_plan(&events);
+    let first = plan.compare_with_receipts(&events).unwrap();
+    let second = plan.compare_with_receipts(&events).unwrap();
+    assert_eq!(first.plan_sha256, second.plan_sha256);
+    assert_eq!(
+        first.v1.canonical_report_sha256,
+        second.v1.canonical_report_sha256
+    );
+    assert_eq!(
+        first.v2.canonical_report_sha256,
+        second.v2.canonical_report_sha256
+    );
+    assert_eq!(first.receipt_reconciliation, second.receipt_reconciliation);
+    assert_eq!(
+        first.v1.report.historical_dataset,
+        first.v2.report.historical_dataset
+    );
+}
+
 #[test]
 fn selected_trend_guard_comparison_runs_both_strategies_with_identical_assumptions() {
     use apexes_backtest::{
@@ -1197,6 +1608,7 @@ fn selected_trend_guard_comparison_runs_both_strategies_with_identical_assumptio
         String::from_utf8_lossy(&output.stderr)
     );
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(value.get("receipt_reconciliation").is_none());
     assert_eq!(
         value["v2"]["canonical_report_sha256"],
         first.v2.canonical_report_sha256
