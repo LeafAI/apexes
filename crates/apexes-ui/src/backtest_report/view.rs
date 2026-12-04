@@ -1,5 +1,5 @@
 use super::projection::{FillCache, PlotCache};
-use super::{FillFilter, PLOT_POINT_LIMIT, ReportError, ReportModel, SampleRange};
+use super::{FillFilter, GroupFee, PLOT_POINT_LIMIT, ReportError, ReportModel, SampleRange};
 use apexes_core::Side;
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 
@@ -9,6 +9,8 @@ pub struct ReportApp {
     relative: bool,
     symbol: String,
     page: usize,
+    group_page: usize,
+    native_fee_page: usize,
     secondary_trades: bool,
     sample: usize,
     filter_window: bool,
@@ -39,6 +41,8 @@ impl ReportApp {
             comparison,
             symbol: String::new(),
             page: 0,
+            group_page: 0,
+            native_fee_page: 0,
             secondary_trades: false,
             sample: 0,
             filter_window: false,
@@ -49,6 +53,12 @@ impl ReportApp {
             plot_cache,
             fill_cache: FillCache::default(),
         })
+    }
+
+    fn reset_fill_pages(&mut self) {
+        self.page = 0;
+        self.group_page = 0;
+        self.native_fee_page = 0;
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
@@ -218,12 +228,12 @@ impl ReportApp {
                 .checkbox(&mut self.secondary_trades, "Show comparison fills")
                 .changed()
         {
-            self.page = 0;
+            self.reset_fill_pages();
         }
         ui.horizontal(|ui| {
             ui.label("Symbol contains");
             if ui.text_edit_singleline(&mut self.symbol).changed() {
-                self.page = 0;
+                self.reset_fill_pages();
             }
         });
         ui.horizontal(|ui| {
@@ -233,7 +243,7 @@ impl ReportApp {
             ui.selectable_value(&mut self.side, Some(Side::Buy), "Buy");
             ui.selectable_value(&mut self.side, Some(Side::Sell), "Sell");
             if self.side != previous {
-                self.page = 0;
+                self.reset_fill_pages();
             }
         });
         if ui
@@ -243,7 +253,7 @@ impl ReportApp {
             )
             .changed()
         {
-            self.page = 0;
+            self.reset_fill_pages();
         }
         if self.filter_window {
             let last = self.primary.equity().len() - 1;
@@ -254,7 +264,7 @@ impl ReportApp {
                 )
                 .changed()
             {
-                self.page = 0;
+                self.reset_fill_pages();
             }
             if ui
                 .add(
@@ -263,7 +273,7 @@ impl ReportApp {
                 )
                 .changed()
             {
-                self.page = 0;
+                self.reset_fill_pages();
             }
             if let Some(window) = self
                 .primary
@@ -296,7 +306,17 @@ impl ReportApp {
                 ));
                 ui.collapsing("Filtered native fee totals", |ui| {
                     ui.label("No currency conversion; rebates retain their sign.");
-                    for (asset, amount) in &summary.native_fees {
+                    page_controls(
+                        ui,
+                        &mut self.native_fee_page,
+                        selection.native_fee_last_page(),
+                        summary.native_fees.len(),
+                        "currencies",
+                    );
+                    for (asset, amount) in selection
+                        .native_fee_page(self.native_fee_page)
+                        .expect("available native fee totals")
+                    {
                         ui.label(format!("{asset}: {amount}"));
                     }
                     ui.label(format!(
@@ -309,6 +329,35 @@ impl ReportApp {
                 ui.label("Native fee totals unavailable: decimal arithmetic overflow");
             }
         }
+        let groups = selection.breakdown();
+        ui.collapsing("Filtered fill breakdown", |ui| {
+            ui.label("Groups use recorded venue, symbol, side and fee currency only; asset class and full instrument identity are unavailable. No quantity, notional or currency conversion is inferred.");
+            ui.label(format!("{} fills across {} groups; {} fills without recorded fee currency; {} groups with unavailable fee totals", groups.fills(), groups.len(), groups.unknown_fee_currency(), groups.overflow_groups()));
+            page_controls(ui, &mut self.group_page, groups.last_page(), groups.len(), "groups");
+            egui::ScrollArea::horizontal().id_salt("report-fill-breakdown-scroll").show(ui, |ui| {
+                egui::Grid::new("report-fill-breakdown").striped(true).show(ui, |ui| {
+                    for title in ["Venue", "Symbol", "Side", "Fee asset", "Fills", "First UTC", "Last UTC", "Signed fees"] {
+                        ui.strong(title);
+                    }
+                    ui.end_row();
+                    for group in groups.page(self.group_page) {
+                        ui.label(format!("{:?}", group.venue));
+                        ui.label(&group.symbol);
+                        ui.label(format!("{:?}", group.side));
+                        ui.label(group.fee_currency.as_deref().unwrap_or("Unrecorded"));
+                        ui.label(group.fills.to_string());
+                        ui.label(group.first_utc.to_string());
+                        ui.label(group.last_utc.to_string());
+                        ui.label(match group.fee {
+                            GroupFee::Unrecorded => "Unrecorded".to_owned(),
+                            GroupFee::Total(value) => value.to_string(),
+                            GroupFee::Overflow => "Overflow — unavailable".to_owned(),
+                        });
+                        ui.end_row();
+                    }
+                });
+            });
+        });
         let last = selection.last_page();
         self.page = self.page.min(last);
         ui.horizontal(|ui| {
@@ -362,6 +411,30 @@ impl ReportApp {
                 });
         });
     }
+}
+
+fn page_controls(ui: &mut egui::Ui, page: &mut usize, last: usize, count: usize, noun: &str) {
+    *page = (*page).min(last);
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(*page > 0, egui::Button::new("Previous"))
+            .clicked()
+        {
+            *page -= 1;
+        }
+        ui.label(format!(
+            "Page {} / {} — {} {noun}",
+            *page + 1,
+            last + 1,
+            count
+        ));
+        if ui
+            .add_enabled(*page < last, egui::Button::new("Next"))
+            .clicked()
+        {
+            *page += 1;
+        }
+    });
 }
 
 impl eframe::App for ReportApp {
