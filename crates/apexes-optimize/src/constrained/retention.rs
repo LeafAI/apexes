@@ -1,10 +1,13 @@
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap};
 
 use apexes_backtest::{
     BacktestReport, EventLatencyPolicy, SimulatedFeeReport, historical_dataset::OBSERVATION_SCHEMA,
 };
 use apexes_core::MarketEvent;
-use apexes_research::{Artifact, ArtifactKind, Experiment, ResearchError, ResearchStore};
+use apexes_research::{
+    Artifact, ArtifactKind, Experiment, ResearchError, ResearchExecutor, ResearchStore,
+    ResolvedExperiment, RuntimeManifest,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -32,8 +35,19 @@ pub struct TrialInput<'a> {
     pub configuration: &'a Artifact,
     pub params: &'a Parameters,
     pub runtime: &'a str,
+    /// Present for version-2 experiments whose runtime is an immutable
+    /// content-addressed Runtime artifact; absent for legacy version 1.
+    pub runtime_manifest: Option<&'a RuntimeManifest>,
     pub seed: u64,
     pub window: TrainingWindow,
+}
+
+/// Executor for version-2 search plans. Its manifest must describe the exact
+/// executable and dependency lock used by `execute_trial`; the store compares
+/// it with the immutable Runtime artifact before invoking any trial.
+pub trait PinnedTrialExecutor {
+    fn runtime_manifest(&self) -> &RuntimeManifest;
+    fn execute_trial(&mut self, input: &TrialInput<'_>) -> Result<BacktestReport, String>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,11 +117,21 @@ struct ResolvedTraining {
     events: Vec<MarketEvent>,
     hypothesis: Artifact,
     configuration: Artifact,
+    runtime_manifest: Option<RuntimeManifest>,
 }
 
 impl ResolvedTraining {
     fn load(plan: &SearchPlan, store: &ResearchStore) -> Result<Self, ResearchError> {
         let dataset = get_kind(store, plan.base.dataset(), ArtifactKind::Dataset)?;
+        let runtime_artifact = plan
+            .base
+            .runtime_artifact_id()
+            .map(|id| get_kind(store, id, ArtifactKind::Runtime))
+            .transpose()?;
+        let runtime_manifest = runtime_artifact
+            .as_ref()
+            .map(RuntimeManifest::from_artifact)
+            .transpose()?;
         Ok(Self {
             strategy: get_kind(store, plan.base.strategy(), ArtifactKind::Strategy)?,
             events: plan.window.decode(dataset.content()).map_err(invalid)?,
@@ -117,6 +141,7 @@ impl ResolvedTraining {
                 plan.base.configuration(),
                 ArtifactKind::Configuration,
             )?,
+            runtime_manifest,
         })
     }
 
@@ -133,11 +158,64 @@ impl ResolvedTraining {
             configuration: &self.configuration,
             params: parameters,
             runtime: plan.base.runtime(),
+            runtime_manifest: self.runtime_manifest.as_ref(),
             seed: plan.base.seed(),
             window: plan.window,
         };
         let outcome = plan.evaluate(execute(&input), &self.events)?;
         Ok(serde_json::to_vec(&outcome)?)
+    }
+}
+
+struct PinnedTrialAdapter<'a, E> {
+    executor: RefCell<&'a mut E>,
+    runtime_manifest: RuntimeManifest,
+    plan: &'a SearchPlan,
+    parameters: &'a Parameters,
+    fixed_configuration: &'a Artifact,
+    events: &'a [MarketEvent],
+}
+
+impl<E: PinnedTrialExecutor> ResearchExecutor for PinnedTrialAdapter<'_, E> {
+    fn runtime_manifest(&self) -> &RuntimeManifest {
+        &self.runtime_manifest
+    }
+
+    fn execute(&self, resolved: &ResolvedExperiment) -> Result<Vec<u8>, String> {
+        let manifest = resolved
+            .runtime_manifest
+            .as_ref()
+            .ok_or_else(|| "resolved experiment omitted pinned runtime".to_owned())?;
+        if manifest != &self.runtime_manifest
+            || self.executor.borrow().runtime_manifest() != &self.runtime_manifest
+        {
+            return Err(
+                "resolved runtime differs from the executor identity admitted for this trial"
+                    .into(),
+            );
+        }
+        let input = TrialInput {
+            strategy: &resolved.strategy,
+            events: self.events,
+            hypothesis: &resolved.hypothesis,
+            // The trial's immutable Experiment configuration is a wrapper
+            // binding plan ID + parameter values. Preserve the established
+            // TrialInput contract: the offline adapter receives the exact
+            // retained fixed execution configuration and tuned parameters
+            // separately, never the wrapper in place of fixed config.
+            configuration: self.fixed_configuration,
+            params: self.parameters,
+            runtime: &resolved.runtime,
+            runtime_manifest: Some(manifest),
+            seed: resolved.seed,
+            window: self.plan.window,
+        };
+        let result = self.executor.borrow_mut().execute_trial(&input);
+        let outcome = self
+            .plan
+            .evaluate(result, self.events)
+            .map_err(|error| error.to_string())?;
+        serde_json::to_vec(&outcome).map_err(|error| error.to_string())
     }
 }
 
@@ -182,6 +260,9 @@ impl SearchPlan {
         store: &ResearchStore,
         mut execute: impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
     ) -> Result<String, ResearchError> {
+        if self.base.uses_pinned_runtime() {
+            return Err(ResearchError::RuntimeIdentityRequired);
+        }
         let combinations = self.grid.combinations().map_err(invalid)?;
         self.validate_assumptions()?;
         let inputs = ResolvedTraining::load(self, store)?;
@@ -218,6 +299,90 @@ impl SearchPlan {
             })?;
             let receipt = store.inspect_result(&result_id)?;
             let outcome: TrialOutcome = serde_json::from_slice(receipt.output())?;
+            let metrics = outcome.metrics();
+            trials.push(TrialRecord {
+                parameters,
+                result_id,
+                metrics,
+                feasible: metrics.is_some_and(|metrics| self.constraints.accepts(metrics)),
+            });
+        }
+        let metrics: Vec<_> = trials.iter().map(|trial| trial.metrics).collect();
+        let receipt = SearchReceipt {
+            plan_id,
+            trials,
+            pareto: pareto_front(&metrics, self.constraints),
+        };
+        retain(
+            store,
+            ArtifactKind::Result,
+            "constrained-search-result",
+            serde_json::to_vec(&receipt)?,
+        )
+    }
+
+    /// Execute a version-2 search only after matching the executor's runtime
+    /// manifest to the retained Runtime artifact. Each trial result is stored
+    /// as a version-2 experiment with the same immutable runtime dependency.
+    pub fn run_pinned(
+        &self,
+        store: &ResearchStore,
+        executor: &mut impl PinnedTrialExecutor,
+    ) -> Result<String, ResearchError> {
+        if !self.base.uses_pinned_runtime() {
+            return Err(ResearchError::RuntimeIdentityRequired);
+        }
+        let combinations = self.grid.combinations().map_err(invalid)?;
+        self.validate_assumptions()?;
+        let inputs = ResolvedTraining::load(self, store)?;
+        let expected_runtime = inputs
+            .runtime_manifest
+            .as_ref()
+            .ok_or(ResearchError::RuntimeIdentityRequired)?;
+        if executor.runtime_manifest() != expected_runtime {
+            return Err(ResearchError::RuntimeIdentityMismatch);
+        }
+        let runtime_id = self
+            .base
+            .runtime_artifact_id()
+            .ok_or(ResearchError::RuntimeIdentityRequired)?;
+        let plan_id = retain(
+            store,
+            ArtifactKind::Configuration,
+            "constrained-search-plan",
+            serde_json::to_vec(self)?,
+        )?;
+        let mut trials = Vec::with_capacity(combinations.len());
+        for parameters in combinations {
+            let config_id = retain(
+                store,
+                ArtifactKind::Configuration,
+                "constrained-trial-config",
+                serde_json::to_vec(&TrialConfiguration {
+                    search_plan: &plan_id,
+                    fixed_configuration: self.base.configuration(),
+                    parameters: &parameters,
+                })?,
+            )?;
+            let experiment = Experiment::new_with_runtime_artifact(
+                self.base.strategy().to_owned(),
+                self.base.dataset().to_owned(),
+                self.base.hypothesis().to_owned(),
+                config_id,
+                runtime_id.to_owned(),
+                self.base.seed(),
+            )?;
+            let adapter = PinnedTrialAdapter {
+                executor: RefCell::new(executor),
+                runtime_manifest: expected_runtime.clone(),
+                plan: self,
+                parameters: &parameters,
+                fixed_configuration: &inputs.configuration,
+                events: &inputs.events,
+            };
+            let result_id = store.run_pinned(&experiment, &adapter)?;
+            let result = store.inspect_result(&result_id)?;
+            let outcome: TrialOutcome = serde_json::from_slice(result.output())?;
             let metrics = outcome.metrics();
             trials.push(TrialRecord {
                 parameters,
@@ -376,6 +541,7 @@ impl SearchReceipt {
                 || experiment.dataset() != plan.base.dataset()
                 || experiment.hypothesis() != plan.base.hypothesis()
                 || experiment.runtime() != plan.base.runtime()
+                || experiment.uses_pinned_runtime() != plan.base.uses_pinned_runtime()
                 || experiment.seed() != plan.base.seed()
                 || trial.metrics != outcome.metrics()
                 || trial.feasible != trial.metrics.is_some_and(|m| plan.constraints.accepts(m))
@@ -400,6 +566,9 @@ impl SearchReceipt {
         mut execute: impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
     ) -> Result<SearchReplayCheck, ResearchError> {
         let (receipt, plan) = Self::load(store, result_id)?;
+        if plan.base.uses_pinned_runtime() {
+            return Err(ResearchError::RuntimeIdentityRequired);
+        }
         let inputs = ResolvedTraining::load(&plan, store)?;
         let mut trials = Vec::with_capacity(receipt.trials.len());
         for (index, trial) in receipt.trials.into_iter().enumerate() {
@@ -417,6 +586,67 @@ impl SearchReceipt {
             plan_id: receipt.plan_id,
             trials,
         })
+    }
+
+    /// Re-execute a version-2 search using the same pinned executable identity
+    /// for every retained trial. A divergent trial is reported without allowing
+    /// later trials to change the selected source/runtime identity.
+    pub fn replay_check_pinned(
+        store: &ResearchStore,
+        result_id: &str,
+        executor: &mut impl PinnedTrialExecutor,
+    ) -> Result<SearchReplayCheck, ResearchError> {
+        let (receipt, plan) = Self::load(store, result_id)?;
+        if !plan.base.uses_pinned_runtime() {
+            return Err(ResearchError::RuntimeIdentityRequired);
+        }
+        let inputs = ResolvedTraining::load(&plan, store)?;
+        let expected_runtime = inputs
+            .runtime_manifest
+            .as_ref()
+            .ok_or(ResearchError::RuntimeIdentityRequired)?;
+        if executor.runtime_manifest() != expected_runtime {
+            return Err(ResearchError::RuntimeIdentityMismatch);
+        }
+        let mut trials = Vec::with_capacity(receipt.trials.len());
+        for (index, trial) in receipt.trials.into_iter().enumerate() {
+            let adapter = PinnedTrialAdapter {
+                executor: RefCell::new(executor),
+                runtime_manifest: expected_runtime.clone(),
+                plan: &plan,
+                parameters: &trial.parameters,
+                fixed_configuration: &inputs.configuration,
+                events: &inputs.events,
+            };
+            let matched = match store.verify_pinned(&trial.result_id, &adapter) {
+                Ok(()) => true,
+                Err(ResearchError::ReplayMismatch) => false,
+                Err(error) => return Err(error),
+            };
+            trials.push(TrialReplayCheck {
+                index,
+                result_id: trial.result_id,
+                parameters: trial.parameters,
+                matched,
+            });
+        }
+        Ok(SearchReplayCheck {
+            result_id: result_id.to_owned(),
+            plan_id: receipt.plan_id,
+            trials,
+        })
+    }
+
+    /// Verify exact version-2 retained trial outputs without mutating storage.
+    pub fn verify_pinned(
+        store: &ResearchStore,
+        result_id: &str,
+        executor: &mut impl PinnedTrialExecutor,
+    ) -> Result<(), ResearchError> {
+        if !Self::replay_check_pinned(store, result_id, executor)?.matched() {
+            return Err(ResearchError::ReplayMismatch);
+        }
+        Ok(())
     }
 
     /// Verify exact retained trial outputs without mutating the artifact store.
@@ -439,14 +669,18 @@ impl SearchReceipt {
         destination: &ResearchStore,
     ) -> Result<(), ResearchError> {
         let (receipt, plan) = Self::load(store, result_id)?;
-        for id in [
-            plan.base.strategy(),
-            plan.base.dataset(),
-            plan.base.hypothesis(),
-            plan.base.configuration(),
-            &receipt.plan_id,
-        ] {
-            destination.put(&store.get(id)?)?;
+        let mut input_ids = vec![
+            plan.base.strategy().to_owned(),
+            plan.base.dataset().to_owned(),
+            plan.base.hypothesis().to_owned(),
+            plan.base.configuration().to_owned(),
+            receipt.plan_id.clone(),
+        ];
+        if let Some(runtime_id) = plan.base.runtime_artifact_id() {
+            input_ids.push(runtime_id.to_owned());
+        }
+        for id in input_ids {
+            destination.put(&store.get(&id)?)?;
         }
         for trial in &receipt.trials {
             store.copy_result_to(&trial.result_id, destination)?;

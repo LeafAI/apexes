@@ -94,6 +94,12 @@ fn invalid(reason: &str) -> ResearchError {
 
 impl ValidationPlan {
     pub(super) fn validate(&self, store: &ResearchStore) -> Result<(), ResearchError> {
+        // Walk-forward's version-1 stage executor has not yet gained a
+        // runtime-attesting API. Do not downgrade a version-2 template while
+        // rebinding per-period experiments; keep this boundary fail-closed.
+        if self.template.base.uses_pinned_runtime() {
+            return Err(ResearchError::RuntimeIdentityRequired);
+        }
         let grid = self
             .template
             .grid

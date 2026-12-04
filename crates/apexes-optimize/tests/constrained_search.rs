@@ -15,13 +15,15 @@ use apexes_core::{
     TradeEvent, Venue, registry::Registry,
 };
 use apexes_optimize::constrained::{
-    Constraints, Metrics, ParameterGrid, SearchPlan, SearchReceipt, TrainingWindow, TrialInput,
-    TrialOutcome, pareto_front,
+    Constraints, Metrics, ParameterGrid, Parameters, PinnedTrialExecutor, SearchPlan,
+    SearchReceipt, TrainingWindow, TrialInput, TrialOutcome, pareto_front,
 };
 use apexes_optimize::walk_forward::{
     Acceptance, Fold, Period, Scenario, ValidationPlan, ValidationReceipt, Verdict,
 };
-use apexes_research::{Artifact, ArtifactKind, Experiment, ResearchError, ResearchStore};
+use apexes_research::{
+    Artifact, ArtifactKind, Experiment, ResearchError, ResearchStore, RuntimeManifest,
+};
 use apexes_strategy::drift_dsl::DriftScriptStrategy;
 use chrono::{Duration, NaiveDate, TimeZone, Utc};
 use rust_decimal::Decimal;
@@ -271,8 +273,93 @@ fn plan(fixture: &Fixture, events: &[MarketEvent]) -> SearchPlan {
     }
 }
 
+fn pinned_runtime_manifest(executable: &[u8]) -> RuntimeManifest {
+    RuntimeManifest::from_bytes(
+        executable,
+        include_bytes!("../../../Cargo.lock"),
+        "rustc 1.99.0",
+        &format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+        &["apexes-optimize".into()],
+    )
+    .unwrap()
+}
+
+fn pinned_test_runtime_manifest() -> RuntimeManifest {
+    let compiler = std::process::Command::new("rustc")
+        .args(["+1.99.0", "-vV"])
+        .output()
+        .unwrap();
+    assert!(compiler.status.success(), "pinned Rust 1.99.0 is required");
+    let compiler = String::from_utf8(compiler.stdout).unwrap();
+    let release = compiler
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .map(|release| format!("rustc {release}"))
+        .unwrap();
+    let target = compiler
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .unwrap()
+        .to_owned();
+    let lockfile = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+    RuntimeManifest::from_files(
+        std::env::current_exe().unwrap(),
+        lockfile,
+        &release,
+        &target,
+        &["apexes-optimize".into()],
+    )
+    .unwrap()
+}
+
+fn pinned_search_plan(
+    fixture: &Fixture,
+    events: &[MarketEvent],
+    manifest: &RuntimeManifest,
+) -> SearchPlan {
+    let mut plan = plan(fixture, events);
+    let runtime_id = fixture.store.put(&manifest.to_artifact().unwrap()).unwrap();
+    plan.base = Experiment::new_with_runtime_artifact(
+        plan.base.strategy().to_owned(),
+        plan.base.dataset().to_owned(),
+        plan.base.hypothesis().to_owned(),
+        plan.base.configuration().to_owned(),
+        runtime_id,
+        plan.base.seed(),
+    )
+    .unwrap();
+    plan
+}
+
+struct PinnedFixtureExecutor {
+    manifest: RuntimeManifest,
+    script: PathBuf,
+    calls: Vec<Parameters>,
+    rotate_after_first: bool,
+}
+
+impl PinnedTrialExecutor for PinnedFixtureExecutor {
+    fn runtime_manifest(&self) -> &RuntimeManifest {
+        &self.manifest
+    }
+
+    fn execute_trial(&mut self, input: &TrialInput<'_>) -> Result<BacktestReport, String> {
+        self.calls.push(input.params.clone());
+        let result = replay(input, &self.script);
+        if self.rotate_after_first && self.calls.len() == 1 {
+            self.manifest = pinned_runtime_manifest(b"runtime-changed-after-first-trial");
+        }
+        result
+    }
+}
+
 fn replay(input: &TrialInput<'_>, script: &std::path::Path) -> Result<BacktestReport, String> {
-    assert_eq!(input.runtime, "fixture-v1");
+    if let Some(runtime_manifest) = input.runtime_manifest {
+        assert_eq!(input.runtime.len(), 64);
+        assert_eq!(runtime_manifest.toolchain(), "rustc 1.99.0");
+    } else {
+        assert_eq!(input.runtime, "fixture-v1");
+    }
     assert_eq!(input.seed, 42);
     assert!(input.window.start_ms >= at(0).timestamp_millis());
     // Simulate a deterministic evaluator refusal for one candidate.
@@ -436,6 +523,211 @@ fn reports_with_unpinned_fees_or_outside_training_are_never_selected() {
     let (receipt, _) = SearchReceipt::load(&fixture.store, &result).unwrap();
     assert!(receipt.pareto.is_empty());
     assert!(receipt.trials.iter().all(|trial| !trial.feasible));
+}
+
+#[test]
+fn pinned_search_checks_runtime_before_execution_and_retains_version_two_for_every_trial() {
+    let fixture = Fixture::new();
+    let events = training_events();
+    let manifest = pinned_test_runtime_manifest();
+    let plan = pinned_search_plan(&fixture, &events, &manifest);
+
+    let before_admission = artifact_names(&fixture);
+    let mut legacy_calls = 0;
+    assert!(matches!(
+        plan.run(&fixture.store, |_| {
+            legacy_calls += 1;
+            panic!("legacy closure must not bypass runtime attestation")
+        }),
+        Err(ResearchError::RuntimeIdentityRequired)
+    ));
+    assert_eq!(legacy_calls, 0);
+    assert_eq!(artifact_names(&fixture), before_admission);
+
+    let mut legacy_plan = plan.clone();
+    legacy_plan.base = Experiment::new(
+        legacy_plan.base.strategy().to_owned(),
+        legacy_plan.base.dataset().to_owned(),
+        legacy_plan.base.hypothesis().to_owned(),
+        legacy_plan.base.configuration().to_owned(),
+        "legacy-runtime-label",
+        legacy_plan.base.seed(),
+    )
+    .unwrap();
+    assert!(matches!(
+        legacy_plan.run_pinned(
+            &fixture.store,
+            &mut PinnedFixtureExecutor {
+                manifest: manifest.clone(),
+                script: fixture.root.join("wrong-mode.drift"),
+                calls: Vec::new(),
+                rotate_after_first: false,
+            }
+        ),
+        Err(ResearchError::RuntimeIdentityRequired)
+    ));
+
+    let mut mismatched = PinnedFixtureExecutor {
+        manifest: pinned_runtime_manifest(b"different-optimizer-executable"),
+        script: fixture.root.join("mismatched.drift"),
+        calls: Vec::new(),
+        rotate_after_first: false,
+    };
+    let before_mismatched_runtime = artifact_names(&fixture);
+    assert!(matches!(
+        plan.run_pinned(&fixture.store, &mut mismatched),
+        Err(ResearchError::RuntimeIdentityMismatch)
+    ));
+    assert!(mismatched.calls.is_empty());
+    assert_eq!(artifact_names(&fixture), before_mismatched_runtime);
+
+    let mut executor = PinnedFixtureExecutor {
+        manifest: manifest.clone(),
+        script: fixture.root.join("pinned-search.drift"),
+        calls: Vec::new(),
+        rotate_after_first: false,
+    };
+    let result = plan.run_pinned(&fixture.store, &mut executor).unwrap();
+    assert_eq!(executor.calls.len(), 4);
+    let (receipt, retained_plan) = SearchReceipt::load(&fixture.store, &result).unwrap();
+    assert_eq!(retained_plan, plan);
+    assert_eq!(receipt.trials.len(), 4);
+    for trial in &receipt.trials {
+        let experiment = fixture.store.inspect_result(&trial.result_id).unwrap();
+        assert!(experiment.experiment().uses_pinned_runtime());
+        assert_eq!(
+            experiment.experiment().runtime_artifact_id(),
+            plan.base.runtime_artifact_id()
+        );
+    }
+    assert_eq!(
+        receipt
+            .trials
+            .iter()
+            .filter(|trial| trial.metrics.is_none())
+            .count(),
+        1
+    );
+    assert!(!receipt.trials.iter().all(|trial| trial.feasible));
+
+    // A caller cannot replace one retained v2 trial with an otherwise valid
+    // v1 result whose free-form runtime label happens to contain the same ID.
+    let retained = fixture
+        .store
+        .inspect_result(&receipt.trials[0].result_id)
+        .unwrap();
+    let experiment = retained.experiment();
+    let downgraded = Experiment::new(
+        experiment.strategy().to_owned(),
+        experiment.dataset().to_owned(),
+        experiment.hypothesis().to_owned(),
+        experiment.configuration().to_owned(),
+        experiment.runtime(),
+        experiment.seed(),
+    )
+    .unwrap();
+    let downgraded_result = fixture
+        .store
+        .run(&downgraded, |_| Ok(retained.output().to_vec()))
+        .unwrap();
+    let mut forged_receipt = receipt.clone();
+    forged_receipt.trials[0].result_id = downgraded_result;
+    let forged_search = fixture
+        .store
+        .put(
+            &Artifact::new(
+                ArtifactKind::Result,
+                "constrained-search-result",
+                "1",
+                BTreeMap::new(),
+                serde_json::to_vec(&forged_receipt).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        SearchReceipt::load(&fixture.store, &forged_search),
+        Err(ResearchError::Integrity)
+    ));
+
+    assert!(matches!(
+        SearchReceipt::replay_check(&fixture.store, &result, |_| {
+            panic!("legacy replay must not bypass pinned runtime identity")
+        }),
+        Err(ResearchError::RuntimeIdentityRequired)
+    ));
+    let mut replay_mismatch = PinnedFixtureExecutor {
+        manifest: pinned_runtime_manifest(b"wrong-replay-executable"),
+        script: fixture.root.join("wrong-replay.drift"),
+        calls: Vec::new(),
+        rotate_after_first: false,
+    };
+    assert!(matches!(
+        SearchReceipt::replay_check_pinned(&fixture.store, &result, &mut replay_mismatch),
+        Err(ResearchError::RuntimeIdentityMismatch)
+    ));
+    assert!(replay_mismatch.calls.is_empty());
+
+    let before_replay = artifact_names(&fixture);
+    let replay =
+        SearchReceipt::replay_check_pinned(&fixture.store, &result, &mut executor).unwrap();
+    assert!(replay.matched());
+    assert_eq!(replay.trials.len(), 4);
+    assert_eq!(artifact_names(&fixture), before_replay);
+
+    let destination = ResearchStore::new(fixture.root.join("independent-search-store")).unwrap();
+    SearchReceipt::copy_to(&fixture.store, &result, &destination).unwrap();
+    let (copied, copied_plan) = SearchReceipt::load(&destination, &result).unwrap();
+    assert_eq!(copied, receipt);
+    assert_eq!(
+        copied_plan.base.runtime_artifact_id(),
+        plan.base.runtime_artifact_id()
+    );
+    std::fs::remove_dir_all(fixture.root.join("artifacts")).unwrap();
+    SearchReceipt::verify_pinned(&destination, &result, &mut executor).unwrap();
+}
+
+#[test]
+fn pinned_search_rechecks_executor_runtime_before_every_trial() {
+    let fixture = Fixture::new();
+    let events = training_events();
+    let manifest = pinned_test_runtime_manifest();
+    let plan = pinned_search_plan(&fixture, &events, &manifest);
+    let mut executor = PinnedFixtureExecutor {
+        manifest,
+        script: fixture.root.join("rotating-runtime.drift"),
+        calls: Vec::new(),
+        rotate_after_first: true,
+    };
+    let error = plan.run_pinned(&fixture.store, &mut executor).unwrap_err();
+    assert!(matches!(error, ResearchError::Execution(_)));
+    assert_eq!(executor.calls.len(), 1);
+}
+
+#[test]
+fn walk_forward_refuses_pinned_templates_until_all_rebound_stages_are_runtime_attested() {
+    let fixture = Fixture::new();
+    let mut validation = validation_plan(&fixture);
+    let manifest = pinned_runtime_manifest(b"walk-forward-executable-v1");
+    let runtime_id = fixture.store.put(&manifest.to_artifact().unwrap()).unwrap();
+    validation.template.base = Experiment::new_with_runtime_artifact(
+        validation.template.base.strategy().to_owned(),
+        validation.template.base.dataset().to_owned(),
+        validation.template.base.hypothesis().to_owned(),
+        validation.template.base.configuration().to_owned(),
+        runtime_id,
+        validation.template.base.seed(),
+    )
+    .unwrap();
+    let mut invocations = 0;
+    assert!(matches!(
+        validation.run(&fixture.store, |_| {
+            invocations += 1;
+            panic!("walk-forward must not downgrade pinned stages to v1")
+        }),
+        Err(ResearchError::RuntimeIdentityRequired)
+    ));
+    assert_eq!(invocations, 0);
 }
 
 fn period(fixture: &Fixture, start: i64, flat: bool) -> Period {
