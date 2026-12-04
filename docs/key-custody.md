@@ -201,3 +201,80 @@ credentials. Rotate any token that may already have been disclosed.
 ```sh
 cargo test --locked -p apexes-supervisor secrets::tests
 ```
+
+## Direct KMS/HSM gateway provider (#275)
+
+`apexes_security::custody::HttpKmsProvider` implements the existing
+`Provider` contract for an independently operated HTTPS KMS/HSM gateway.
+It is a protocol adapter, not a cloud-vendor SDK or a claim of hardware
+attestation. The gateway must map an immutable `key_version` to a non-exportable
+Ed25519 key in its KMS/HSM, authorize the caller for the requested purpose,
+and return a signature produced by that exact key. The client pins the
+independently enrolled 32-byte public key in `KeyBinding` and
+`VerifiedSigner` verifies every exact-message signature locally.
+
+The adapter sends one authenticated JSON request:
+
+```json
+{
+  "algorithm": "Ed25519",
+  "purpose": "solana_message",
+  "key_version": "wallet-prod-v7",
+  "message_base64": "<base64 of the exact message bytes>"
+}
+```
+
+The only accepted response is HTTP 200 with `application/json` and this
+strict shape (unknown or duplicate fields are refused):
+
+```json
+{
+  "key_version": "wallet-prod-v7",
+  "signature_base64": "<base64 of the raw 64-byte Ed25519 signature>"
+}
+```
+
+Use `binance_subscription` for the Binance WebSocket subscription purpose.
+The returned key version must exactly match the configured immutable binding;
+a mismatched version, malformed signature, wrong public key or signature over
+changed bytes is refused. The bearer credential is held in a zeroizing
+container, sent only in the Authorization header, and excluded from debug
+output and provider errors. The client enforces TLS except for loopback HTTP,
+disables redirects and ambient proxies, applies a two-second total timeout,
+bounds response bodies to 4 KiB, and never returns provider diagnostic text.
+Keep the bearer credential in a private secret store and pass it to the
+constructor from a trusted secret resolver; never put it in a launch config,
+command line, audit record or source file.
+
+`HttpKmsProvider` uses synchronous HTTP because the existing `Provider` and
+Binance `ParamSigner` interfaces are synchronous. The Binance WebSocket
+subscription path now dispatches signing through Tokio's blocking worker pool;
+other async callers must do the same and must not invoke it directly on a
+latency-critical executor. The blocking HTTP client is initialized and
+retired on plain worker threads so provider construction and drop are safe
+when application configuration is managed from async code. The included
+Binance integration test exercises the real adapter through the async
+subscription path against a local synthetic KMS endpoint and verifies the
+resulting Binance subscription payload. The security crate tests exercise exact message bytes,
+key-version binding, purpose binding, authorization, redirects, non-success
+responses, malformed/duplicate/oversized JSON and token redaction. No live
+cloud KMS, HSM, hardware attestation or production key is used.
+
+The endpoint's TLS identity and bearer authentication protect transport and
+caller access, not the gateway's implementation. Before production, qualify
+the actual provider's non-exportability controls, key policy, caller identity,
+rate limits, audit retention, backup/restore, rotation and disaster recovery.
+The client cannot prove that the remote service is backed by hardware, that
+the key is non-exportable, or that a distinct human approved each operation.
+The durable two-approver rotation journal remains a separate public-key
+approval gate; operators must explicitly construct a new signer after
+rotation and reconcile external authority before revoking the old key. No
+wallet transaction parser, transaction-intent approval engine, automatic
+signer activation or live wallet integration is introduced. Feature 11.1
+remains unchanged until those remaining controls are independently qualified.
+
+```sh
+cargo test --locked -p apexes-security custody::tests::kms -- --test-threads=1
+cargo test --locked -p apexes-gateway-binance kms_backed_custody_signer -- --test-threads=1
+cargo test --locked -p apexes-gateway-binance kms_signing_runs_off -- --test-threads=1
+```

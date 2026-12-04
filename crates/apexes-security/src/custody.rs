@@ -1,7 +1,12 @@
 //! Explicit Ed25519 custody binding. No private key enters this client.
 //! Provider authorization and hardware attestation are external concerns.
 
+use base64::Engine;
 use ring::signature::{ED25519, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::time::Duration;
+use zeroize::Zeroizing;
 
 pub const MAX_MESSAGE_BYTES: usize = 4096;
 
@@ -119,6 +124,206 @@ impl KeyBinding {
 
 pub trait Provider: Send + Sync {
     fn sign(&self, binding: &KeyBinding, message: &[u8]) -> Result<[u8; 64], Refusal>;
+}
+
+const KMS_RESPONSE_LIMIT: usize = 4096;
+const KMS_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Serialize)]
+struct KmsSignRequest<'a> {
+    algorithm: &'static str,
+    purpose: &'static str,
+    key_version: &'a str,
+    message_base64: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KmsSignResponse {
+    key_version: String,
+    signature_base64: String,
+}
+
+/// HTTP adapter for an independently operated KMS/HSM signing gateway.
+///
+/// The gateway contract is intentionally narrow: accept the exact message
+/// bytes and immutable provider key-version, then return one raw Ed25519
+/// signature. The public key remains pinned in [`KeyBinding`] and every
+/// returned signature is verified locally by [`VerifiedSigner`]. This type
+/// never accepts or stores private-key material.
+pub struct HttpKmsProvider {
+    endpoint: reqwest::Url,
+    key_version: String,
+    bearer_token: Zeroizing<String>,
+    client: Option<reqwest::blocking::Client>,
+}
+
+impl std::fmt::Debug for HttpKmsProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpKmsProvider")
+            .field("configured", &true)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpKmsProvider {
+    /// Construct a provider for a single immutable key version.
+    ///
+    /// HTTPS is mandatory except for loopback HTTP endpoints used by local
+    /// broker deployments and tests. Redirects and ambient proxies are
+    /// disabled so the bearer token cannot be forwarded to another host.
+    pub fn new(
+        endpoint: &str,
+        key_version: impl Into<String>,
+        bearer_token: String,
+    ) -> Result<Self, Refusal> {
+        let endpoint = reqwest::Url::parse(endpoint).map_err(|_| Refusal::InvalidBinding)?;
+        let host = endpoint.host_str().unwrap_or_default();
+        let loopback = host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback());
+        if (endpoint.scheme() != "https" && !(endpoint.scheme() == "http" && loopback))
+            || endpoint.username() != ""
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+        {
+            return Err(Refusal::InvalidBinding);
+        }
+        let key_version = key_version.into();
+        if !valid_key_version(&key_version)
+            || !(16..=4096).contains(&bearer_token.len())
+            || !bearer_token.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(Refusal::InvalidBinding);
+        }
+        // reqwest's blocking client internally creates a Tokio runtime and
+        // refuses to initialize it from within an async executor. Construct
+        // it on a plain worker so callers may configure custody at startup
+        // from either sync or async application code.
+        let builder = std::thread::Builder::new()
+            .name("apexes-kms-client-init".into())
+            .spawn(|| {
+                reqwest::blocking::Client::builder()
+                    .connect_timeout(Duration::from_secs(1))
+                    .timeout(KMS_TIMEOUT)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .build()
+            })
+            .map_err(|_| Refusal::Unavailable)?;
+        let client = builder
+            .join()
+            .map_err(|_| Refusal::Unavailable)?
+            .map_err(|_| Refusal::Unavailable)?;
+        Ok(Self {
+            endpoint,
+            key_version,
+            bearer_token: Zeroizing::new(bearer_token),
+            client: Some(client),
+        })
+    }
+}
+
+impl Drop for HttpKmsProvider {
+    fn drop(&mut self) {
+        let Some(client) = self.client.take() else {
+            return;
+        };
+        // reqwest's blocking client owns a Tokio runtime. Dropping it from an
+        // async executor panics, so move its destructor to a plain OS thread.
+        let holder = std::sync::Arc::new(std::sync::Mutex::new(Some(client)));
+        let worker_holder = std::sync::Arc::clone(&holder);
+        match std::thread::Builder::new()
+            .name("apexes-kms-client-drop".into())
+            .spawn(move || {
+                let client = worker_holder
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                drop(client);
+            }) {
+            Ok(worker) => {
+                let _ = worker.join();
+            }
+            Err(_) => {
+                // Do not trigger reqwest's async-context destructor on thread
+                // creation failure; a bounded process-lifetime leak is safer.
+                let _ = std::sync::Arc::into_raw(holder);
+            }
+        }
+    }
+}
+
+fn valid_key_version(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+impl Provider for HttpKmsProvider {
+    fn sign(&self, binding: &KeyBinding, message: &[u8]) -> Result<[u8; 64], Refusal> {
+        if message.is_empty() || message.len() > MAX_MESSAGE_BYTES {
+            return Err(Refusal::InvalidMessage);
+        }
+        if binding.version() != self.key_version {
+            return Err(Refusal::InvalidBinding);
+        }
+        let purpose = match binding.purpose() {
+            Purpose::BinanceSubscription => "binance_subscription",
+            Purpose::SolanaMessage => "solana_message",
+        };
+        let request = KmsSignRequest {
+            algorithm: "Ed25519",
+            purpose,
+            key_version: binding.version(),
+            message_base64: base64::engine::general_purpose::STANDARD.encode(message),
+        };
+        let client = self.client.as_ref().ok_or(Refusal::Unavailable)?;
+        let response = client
+            .post(self.endpoint.clone())
+            .bearer_auth(self.bearer_token.as_str())
+            .json(&request)
+            .send()
+            .map_err(|_| Refusal::Unavailable)?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(Refusal::Unavailable);
+        }
+        if !response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.split(';').next() == Some("application/json"))
+        {
+            return Err(Refusal::Unavailable);
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > KMS_RESPONSE_LIMIT as u64)
+        {
+            return Err(Refusal::Unavailable);
+        }
+        let mut bytes = Vec::new();
+        response
+            .take((KMS_RESPONSE_LIMIT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Refusal::Unavailable)?;
+        if bytes.is_empty() || bytes.len() > KMS_RESPONSE_LIMIT {
+            return Err(Refusal::Unavailable);
+        }
+        let decoded: KmsSignResponse =
+            serde_json::from_slice(&bytes).map_err(|_| Refusal::Unavailable)?;
+        if decoded.key_version != self.key_version {
+            return Err(Refusal::InvalidBinding);
+        }
+        let signature = base64::engine::general_purpose::STANDARD
+            .decode(decoded.signature_base64)
+            .map_err(|_| Refusal::InvalidSignature)?;
+        signature.try_into().map_err(|_| Refusal::InvalidSignature)
+    }
 }
 
 pub struct VerifiedSigner<P> {
@@ -400,6 +605,262 @@ mod tests {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(self.pair.sign(message).as_ref().try_into().unwrap())
         }
+    }
+
+    fn serve_kms_once(
+        status: u16,
+        content_type: &str,
+        body: Vec<u8>,
+        location: Option<&str>,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/sign", listener.local_addr().unwrap());
+        let content_type = content_type.to_owned();
+        let location = location.map(str::to_owned);
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut headers = String::new();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap();
+                }
+                headers.push_str(&line);
+            }
+            let mut request_body = vec![0; content_length];
+            reader.read_exact(&mut request_body).unwrap();
+            let mut response = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            if let Some(location) = location {
+                response.push_str(&format!("Location: {location}\r\n"));
+            }
+            response.push_str("\r\n");
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.write_all(&body).unwrap();
+            headers
+        });
+        (endpoint, worker)
+    }
+
+    #[test]
+    fn kms_provider_signs_exact_message_with_pinned_version_and_purpose() {
+        let key = Ed25519KeyPair::from_seed_unchecked(&[41; 32]).unwrap();
+        let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let binding =
+            KeyBinding::new("kms-wallet-v7".into(), public, Purpose::SolanaMessage).unwrap();
+        let signature_key = Ed25519KeyPair::from_seed_unchecked(&[41; 32]).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/sign", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut headers = String::new();
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+                headers.push_str(&line);
+            }
+            let mut raw = vec![0; length];
+            reader.read_exact(&mut raw).unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(request["algorithm"], "Ed25519");
+            assert_eq!(request["purpose"], "solana_message");
+            assert_eq!(request["key_version"], "kms-wallet-v7");
+            let message = base64::engine::general_purpose::STANDARD
+                .decode(request["message_base64"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(message, b"exact wallet message bytes");
+            let signature = signature_key.sign(&message);
+            let response_body = serde_json::json!({
+                "key_version": "kms-wallet-v7",
+                "signature_base64": base64::engine::general_purpose::STANDARD.encode(signature.as_ref()),
+            }).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            headers
+        });
+        let provider = HttpKmsProvider::new(
+            &endpoint,
+            "kms-wallet-v7",
+            "kms-token-not-for-logs-123".into(),
+        )
+        .unwrap();
+        let provider_debug = format!("{provider:?}");
+        let signer = VerifiedSigner::new(binding.clone(), provider);
+        let message = b"exact wallet message bytes";
+        let signature = signer.sign(Purpose::SolanaMessage, message).unwrap();
+        binding.verify(message, &signature).unwrap();
+        let headers = worker.join().unwrap();
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer kms-token-not-for-logs-123")
+        );
+        assert!(!provider_debug.contains("kms-token-not-for-logs-123"));
+    }
+
+    #[test]
+    fn kms_provider_rejects_key_version_mismatch_before_network_access() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/sign", listener.local_addr().unwrap());
+        let provider =
+            HttpKmsProvider::new(&endpoint, "kms-v2", "kms-token-not-for-logs-123".into()).unwrap();
+        let binding = Fixture::new(42).binding("kms-v1", Purpose::SolanaMessage);
+        assert_eq!(
+            provider.sign(&binding, b"message"),
+            Err(Refusal::InvalidBinding)
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn kms_provider_refuses_non_success_and_redirect_responses() {
+        for (status, location) in [(401, None), (302, Some("https://attacker.invalid/collect"))] {
+            let (endpoint, worker) =
+                serve_kms_once(status, "application/json", b"{}".to_vec(), location);
+            let provider =
+                HttpKmsProvider::new(&endpoint, "kms-v1", "kms-token-not-for-logs-123".into())
+                    .unwrap();
+            let binding = Fixture::new(43).binding("kms-v1", Purpose::SolanaMessage);
+            assert_eq!(
+                provider.sign(&binding, b"message"),
+                Err(Refusal::Unavailable)
+            );
+            assert!(
+                worker
+                    .join()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer")
+            );
+        }
+    }
+
+    #[test]
+    fn kms_provider_refuses_mismatched_version_and_malformed_signature() {
+        let (endpoint, worker) = serve_kms_once(200, "application/json",
+            br#"{"key_version":"kms-v2","signature_base64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}"#.to_vec(), None);
+        let provider =
+            HttpKmsProvider::new(&endpoint, "kms-v1", "kms-token-not-for-logs-123".into()).unwrap();
+        let binding = Fixture::new(44).binding("kms-v1", Purpose::SolanaMessage);
+        assert_eq!(
+            provider.sign(&binding, b"message"),
+            Err(Refusal::InvalidBinding)
+        );
+        worker.join().unwrap();
+
+        let (endpoint, worker) = serve_kms_once(
+            200,
+            "application/json",
+            br#"{"key_version":"kms-v1","signature_base64":"not-base64"}"#.to_vec(),
+            None,
+        );
+        let provider =
+            HttpKmsProvider::new(&endpoint, "kms-v1", "kms-token-not-for-logs-123".into()).unwrap();
+        assert_eq!(
+            provider.sign(&binding, b"message"),
+            Err(Refusal::InvalidSignature)
+        );
+        worker.join().unwrap();
+
+        let body = serde_json::json!({
+            "key_version": "kms-v1",
+            "signature_base64": base64::engine::general_purpose::STANDARD.encode([0u8; 64]),
+        })
+        .to_string()
+        .into_bytes();
+        let (endpoint, worker) = serve_kms_once(200, "application/json", body, None);
+        let signer = VerifiedSigner::new(
+            binding,
+            HttpKmsProvider::new(&endpoint, "kms-v1", "kms-token-not-for-logs-123".into()).unwrap(),
+        );
+        assert_eq!(
+            signer.sign(Purpose::SolanaMessage, b"message"),
+            Err(Refusal::InvalidSignature)
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn kms_provider_refuses_duplicate_oversized_and_non_json_responses() {
+        for (body, content_type) in [
+            (br#"{"key_version":"kms-v1","key_version":"kms-v1","signature_base64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}"#.to_vec(), "application/json"),
+            (vec![b'x'; KMS_RESPONSE_LIMIT + 1], "application/json"),
+            (b"{}".to_vec(), "text/plain"),
+        ] {
+            let (endpoint, worker) = serve_kms_once(200, content_type, body, None);
+            let provider = HttpKmsProvider::new(&endpoint, "kms-v1", "kms-token-not-for-logs-123".into()).unwrap();
+            let binding = Fixture::new(45).binding("kms-v1", Purpose::SolanaMessage);
+            assert_eq!(provider.sign(&binding, b"message"), Err(Refusal::Unavailable));
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn kms_provider_rejects_untrusted_urls_and_redacts_token() {
+        for endpoint in [
+            "http://example.com/sign",
+            "https://user:password@example.com/sign",
+            "https://kms.example.com/sign?token=secret",
+            "https://kms.example.com/sign#fragment",
+        ] {
+            assert_eq!(
+                HttpKmsProvider::new(endpoint, "kms-v1", "kms-token-not-for-logs-123".into()).err(),
+                Some(Refusal::InvalidBinding)
+            );
+        }
+        assert_eq!(
+            HttpKmsProvider::new(
+                "https://kms.example.com/sign",
+                "bad/version",
+                "kms-token-not-for-logs-123".into()
+            )
+            .err(),
+            Some(Refusal::InvalidBinding)
+        );
+        assert_eq!(
+            HttpKmsProvider::new("https://kms.example.com/sign", "kms-v1", "short".into()).err(),
+            Some(Refusal::InvalidBinding)
+        );
     }
 
     #[test]

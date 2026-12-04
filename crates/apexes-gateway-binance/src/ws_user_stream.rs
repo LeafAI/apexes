@@ -143,12 +143,21 @@ pub(crate) async fn connect_and_subscribe_with_clock(
                 None => chrono::Utc::now().timestamp_millis(),
             };
             let request_id = uuid::Uuid::new_v4().to_string();
-            let request = subscribe_request(
-                config.signer.as_ref(),
-                config.recv_window_ms,
-                timestamp_ms,
-                &request_id,
-            )?;
+            // ParamSigner is synchronous and may perform a bounded KMS/HSM
+            // round trip. Never block the Tokio reactor during subscription.
+            let signer = Arc::clone(&config.signer);
+            let recv_window_ms = config.recv_window_ms;
+            let signing_request_id = request_id.clone();
+            let request = tokio::task::spawn_blocking(move || {
+                subscribe_request(
+                    signer.as_ref(),
+                    recv_window_ms,
+                    timestamp_ms,
+                    &signing_request_id,
+                )
+            })
+            .await
+            .map_err(|_| "the subscription signer worker failed".to_string())??;
             socket
                 .send(Message::Text(request.into()))
                 .await
@@ -634,6 +643,95 @@ mod tests {
             crate::signing::sign_query_string(SECRET, &payload),
             "the server can verify the signature with the shared secret"
         );
+    }
+
+    #[tokio::test]
+    async fn kms_signing_runs_off_the_tokio_reactor_and_verifies_the_subscription() {
+        use apexes_security::custody::{HttpKmsProvider, KeyBinding, Purpose, VerifiedSigner};
+        use base64::Engine;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener as StdTcpListener;
+
+        let key = Ed25519KeyPair::from_seed_unchecked(&[51; 32]).unwrap();
+        let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/sign", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut raw = vec![0; length];
+            reader.read_exact(&mut raw).unwrap();
+            let request: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(request["purpose"], "binance_subscription");
+            let message = base64::engine::general_purpose::STANDARD
+                .decode(request["message_base64"].as_str().unwrap())
+                .unwrap();
+            let body = json!({
+                "key_version": "binance-sub-v2",
+                "signature_base64": base64::engine::general_purpose::STANDARD.encode(key.sign(&message).as_ref()),
+            }).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let binding = KeyBinding::new(
+            "binance-sub-v2".into(),
+            public,
+            Purpose::BinanceSubscription,
+        )
+        .unwrap();
+        let provider = HttpKmsProvider::new(
+            &endpoint,
+            "binance-sub-v2",
+            "kms-token-not-for-logs-456".into(),
+        )
+        .unwrap();
+        let signer = crate::auth::CustodySubscriptionSigner::new(
+            "SyntheticApiKey".into(),
+            VerifiedSigner::new(binding.clone(), provider),
+        )
+        .unwrap();
+        let server = fake_ws_api(vec![Behaviour::Accept(vec![])]).await;
+        let config = SpotStreamConfig {
+            url: server.url.clone(),
+            signer: Arc::new(signer),
+            recv_window_ms: 5000,
+        };
+        connect_and_subscribe(&config)
+            .await
+            .expect("KMS-backed subscription");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let params = &requests[0]["params"];
+        let timestamp = params["timestamp"].as_i64().unwrap();
+        let payload = format!("apiKey=SyntheticApiKey&recvWindow=5000&timestamp={timestamp}");
+        let signature: [u8; 64] = base64::engine::general_purpose::STANDARD
+            .decode(params["signature"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        binding.verify(payload.as_bytes(), &signature).unwrap();
+        worker.join().unwrap();
     }
 
     #[tokio::test]
