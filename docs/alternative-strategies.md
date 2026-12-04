@@ -79,6 +79,29 @@ exact source identities and all four full reports and canonical digests.
 Any input validation or execution failure prevents a success report. No
 candidate is automatically ranked, optimized, selected or promoted.
 
+The coverage-free exploratory path is reserved for the exact dataset source
+identity `synthetic`. Every other source ID must include `SourceCoverage`
+receipts matching the selected manifest and event bytes; a source-labelled
+plan cannot bypass receipt admission through the original API or CLI. For a
+report with an explicit receipt-reconciliation summary, use the distinct mode:
+
+```sh
+cargo run --locked -p apexes-backtest --bin alternative-compare -- \
+  compare-with-receipts selected-plan-with-coverage.json ordered-events.json \
+  > receipt-reconciled-alternative-comparison.json
+```
+
+This mode requires complete adjacent windows over the full half-open range,
+unique receipt IDs, exact counts, interval-specific bar coverage and matching
+stream identities. All four independently executed candidate reports must
+retain exactly equal coverage evidence. The summary identifies all four
+verified candidates, windows, empty windows and sequence coverage. It always
+reports `receipts_independently_attested=false` and
+`upstream_completeness_verified=false`: this reconciles caller-supplied claims
+to the selected bytes but does not authenticate an exchange or prove that a
+collector returned every event. Synthetic receipt tests do not qualify actual
+historical data or unseen-market performance.
+
 2026-12-03: 361 backtest unit tests, 59 historical dataset tests and 17 Trend
 Guard/reference integration tests passed. Strict all-target backtest Clippy
 passed. The new regression verifies nonempty target-only fills with fees,
