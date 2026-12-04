@@ -1,5 +1,8 @@
 use super::projection::{FillCache, PlotCache};
-use super::{FillFilter, GroupFee, PLOT_POINT_LIMIT, ReportError, ReportModel, SampleRange};
+use super::{
+    DrawdownEpisodes, EpisodeFilter, FillFilter, GroupFee, PLOT_POINT_LIMIT, ReportError,
+    ReportModel, SampleRange,
+};
 use apexes_core::Side;
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 
@@ -19,6 +22,11 @@ pub struct ReportApp {
     side: Option<Side>,
     plot_range: SampleRange,
     plot_cache: PlotCache,
+    primary_episodes: DrawdownEpisodes,
+    comparison_episodes: Option<DrawdownEpisodes>,
+    secondary_episodes: bool,
+    episode_filter: EpisodeFilter,
+    episode_page: usize,
     fill_cache: FillCache,
 }
 
@@ -35,6 +43,8 @@ impl ReportApp {
             plot_range,
             comparison.is_some(),
         );
+        let primary_episodes = DrawdownEpisodes::build(&primary);
+        let comparison_episodes = comparison.as_ref().map(DrawdownEpisodes::build);
         Ok(Self {
             primary,
             relative: comparison.is_some(),
@@ -51,6 +61,11 @@ impl ReportApp {
             side: None,
             plot_range,
             plot_cache,
+            primary_episodes,
+            comparison_episodes,
+            secondary_episodes: false,
+            episode_filter: EpisodeFilter::All,
+            episode_page: 0,
             fill_cache: FillCache::default(),
         })
     }
@@ -140,6 +155,38 @@ impl ReportApp {
                         ui.end_row();
                     }
                 });
+        });
+        // Apply navigation before updating the plot projection this frame.
+        ui.collapsing("Sampled drawdown episodes", |ui| {
+            if self.comparison_episodes.is_some()
+                && ui
+                    .checkbox(&mut self.secondary_episodes, "Inspect comparison episodes")
+                    .changed()
+            {
+                self.episode_page = 0;
+            }
+            let (model, episodes) = if self.secondary_episodes {
+                (
+                    self.comparison.as_ref().expect("comparison model"),
+                    self.comparison_episodes
+                        .as_ref()
+                        .expect("comparison episodes"),
+                )
+            } else {
+                (&self.primary, &self.primary_episodes)
+            };
+            let action = super::episodes::show_episodes(
+                ui,
+                model,
+                episodes,
+                &mut self.episode_filter,
+                &mut self.episode_page,
+                self.sample,
+            );
+            if let Some((range, sample)) = action {
+                self.plot_range = range;
+                self.sample = sample;
+            }
         });
         let start = self.primary.equity()[0].0;
         ui.label(format!("Time origin (UTC): {start}"));

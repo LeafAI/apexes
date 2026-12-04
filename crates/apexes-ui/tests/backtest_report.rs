@@ -75,6 +75,74 @@ fn output() -> Value {
 }
 
 #[test]
+fn drawdown_episodes_use_exact_retained_indices_including_equal_times() {
+    use apexes_ui::backtest_report::{DrawdownEpisodes, EpisodeFilter};
+    let fixture = Fixture::new();
+    let mut data = output();
+    data["equity_curve"] = json!([
+        ["2026-01-01T00:00:00Z", "100"],
+        ["2026-01-01T00:00:00Z", "100"],
+        ["2026-01-01T00:00:00Z", "80"],
+        ["2026-01-01T00:01:00Z", "100"],
+        ["2026-01-01T00:01:00Z", "90"],
+        ["2026-01-01T00:03:00Z", "85"]
+    ]);
+    let id = fixture.result(&fixture.experiment("episodes", "dataset"), &data);
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    let episodes = DrawdownEpisodes::build(&model);
+    assert!(episodes.matches(&model));
+    assert_eq!(episodes.len(), 2);
+    let recovered = &episodes.page(EpisodeFilter::Recovered, 0)[0];
+    assert_eq!(
+        (recovered.peak, recovered.trough, recovered.recovery),
+        (1, 2, Some(3))
+    );
+    assert_eq!(
+        model.equity()[recovered.peak].0,
+        model.equity()[recovered.trough].0
+    );
+    assert_eq!(recovered.trough_percent, model.drawdown()[2]);
+    let final_episode = episodes.unrecovered().unwrap();
+    assert_eq!(
+        (final_episode.peak, final_episode.trough, final_episode.last),
+        (3, 5, 5)
+    );
+    assert_eq!(episodes.containing(3), Some(final_episode));
+    assert_eq!(episodes.underwater_samples(), 3);
+    assert_eq!(episodes.worst(), Some(recovered));
+    assert_eq!(episodes.longest_completed(), Some(recovered));
+    assert_eq!(final_episode.range().first, 3);
+    assert_eq!(final_episode.range().last, 5);
+}
+
+#[test]
+fn aligned_comparison_episodes_are_independently_bound_to_each_receipt() {
+    use apexes_ui::backtest_report::{DrawdownEpisodes, EpisodeFilter};
+    let fixture = Fixture::new();
+    let primary_id = fixture.result(&fixture.experiment("primary", "dataset"), &output());
+    let primary = ReportModel::load(&fixture.store, &primary_id).unwrap();
+    let mut data = output();
+    data["equity_curve"][1][1] = json!("80");
+    data["equity_curve"][2][1] = json!("110");
+    data["equity_curve"][3][1] = json!("120");
+    let other_id = fixture.result(&fixture.experiment("other", "dataset"), &data);
+    let other = ReportModel::load(&fixture.store, &other_id).unwrap();
+    assert!(primary.compare(&other).is_ok());
+    let p = DrawdownEpisodes::build(&primary);
+    let q = DrawdownEpisodes::build(&other);
+    assert!(p.matches(&primary) && q.matches(&other));
+    assert!(!p.matches(&other) && !q.matches(&primary));
+    assert_eq!(p.unrecovered().unwrap().trough, 2);
+    assert_eq!(q.page(EpisodeFilter::Recovered, 0)[0].recovery, Some(2));
+    assert!(q.unrecovered().is_none());
+    let mut harness =
+        Harness::builder().build_eframe(|_cc| ReportApp::new(primary, Some(other)).unwrap());
+    for _ in 0..3 {
+        harness.step();
+    }
+}
+
+#[test]
 fn exact_receipt_series_and_comparison_guards() {
     let fixture = Fixture::new();
     let experiment = fixture.experiment("alpha", "dataset");
