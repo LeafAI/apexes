@@ -25,12 +25,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let mut value = match args.first().and_then(|a| a.to_str()) {
         Some("sources") if args.len() == 1 => serde_json::to_value(compiled_sources())?,
-        Some("compare") if args.len() == 3 => {
+        Some("compare") | Some("compare-with-receipts") if args.len() == 3 => {
             let plan: TrendGuardComparisonPlan = read_bounded(&args[1], 4 * 1024 * 1024)?;
             let events: Vec<MarketEvent> = read_bounded(&args[2], 128 * 1024 * 1024)?;
-            serde_json::to_value(plan.compare(&events)?)?
+            if args[0] == "compare-with-receipts" {
+                serde_json::to_value(plan.compare_with_receipts(&events)?)?
+            } else {
+                serde_json::to_value(plan.compare(&events)?)?
+            }
         }
-        _ => return Err("usage: trend-guard-compare sources | compare <selected-plan.json> <ordered-events.json>".into()),
+        _ => return Err("usage: trend-guard-compare sources | compare <selected-plan.json> <ordered-events.json> | compare-with-receipts <selected-plan-with-coverage.json> <ordered-events.json>".into()),
     };
     value.sort_all_objects();
     let mut out = io::stdout().lock();

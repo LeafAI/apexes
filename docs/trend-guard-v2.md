@@ -52,8 +52,8 @@ modeling, statistical validation, or proof of profitability. Those remain open.
 
 `trend-guard-compare sources` prints the exact compiled V1/V2 source hashes.
 Retain a version-1 `TrendGuardComparisonPlan` independently of the observations:
-compiled source identities, observation-schema dataset manifest, optional source
-coverage receipts, full Binance unit-multiplier USDT Spot instrument, starting
+compiled source identities, observation-schema dataset manifest, source-coverage
+receipts for every non-synthetic source identity, full Binance unit-multiplier USDT Spot instrument, starting
 quote cash, maker/taker fees, causal latency, depth policy, execution policy,
 explicit positive order quantity/notional/position limits and non-nil replay
 namespace. Remaining engine settings are fixed by the version-1 implementation.
@@ -72,6 +72,34 @@ The output retains the full plan, canonical plan hash, both full economic
 reports and their canonical fingerprints; any validation or execution failure
 returns no success report. This is an offline synchronous API. No live promotion,
 configuration changes, strategy optimization or new execution authority occurs.
+
+### Receipt-reconciled comparison mode
+
+For datasets with explicit collection receipts, use the separate fail-closed
+entry point:
+
+```sh
+cargo run --locked -p apexes-backtest --bin trend-guard-compare -- \
+  compare-with-receipts selected-plan-with-coverage.json ordered-events.json \
+  > receipt-reconciled-comparison.json
+```
+
+This mode requires a `SourceCoverage` value that covers every declared stream
+for the entire selected time range, with complete non-overlapping windows,
+unique receipt IDs, exact event counts and any declared contiguous source
+sequences. Bar receipts must identify their interval. The sealed dataset,
+receipt manifest and observations are verified before either candidate runs.
+V1 and V2 must retain exactly the same reconciled coverage report, in addition
+to the same manifest, fees, depth, execution and latency assumptions.
+
+The result's `receipt_reconciliation` block reports checked/empty windows and
+sequence availability. Both `receipts_independently_attested` and
+`upstream_completeness_verified` deliberately remain false: these receipts are
+caller-supplied claims reconciled against the selected bytes, not an independent
+exchange attestation. This is an evidence-strength improvement over manifest
+hashing alone, not proof that an upstream collector returned every market event.
+Do not describe a synthetic fixture as historical evidence, and do not promote
+F05.02 until a genuine, independently qualified source dataset becomes available.
 
 2026-12-03: 119 strategy unit, 361 backtest unit and 16 Trend Guard integration
 tests passed. The comparison regression verifies repeated fingerprints, both
