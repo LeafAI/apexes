@@ -16,7 +16,8 @@ use apexes_core::{
 };
 use apexes_optimize::constrained::{
     Constraints, Metrics, ParameterGrid, Parameters, PinnedTrialExecutor, SearchPlan,
-    SearchReceipt, TrainingWindow, TrialInput, TrialOutcome, pareto_front,
+    SearchReceipt, TrainingWindow, TrialInput, TrialOutcome, TrialStatus, pareto_front,
+    review_selected_trial,
 };
 use apexes_optimize::walk_forward::{
     Acceptance, Fold, Period, Scenario, ValidationPlan, ValidationReceipt, Verdict,
@@ -479,6 +480,32 @@ fn retained_search_replays_real_drift_trials_and_refuses_missing_evidence() {
     assert!(receipt.trials[2].feasible);
     assert!(!receipt.trials[3].feasible);
     assert!(!receipt.pareto.is_empty());
+    let before = artifact_names(&fixture);
+    let sensitivity = review_selected_trial(&fixture.store, &result, 1).unwrap();
+    assert_eq!(sensitivity.selected_trial, receipt.trials[1]);
+    assert_eq!(sensitivity.search_result_id, result);
+    assert_eq!(sensitivity.plan_id, receipt.plan_id);
+    assert!(!sensitivity.pinned_runtime);
+    assert_eq!(sensitivity.axes.len(), 1);
+    assert_eq!(sensitivity.axes[0].axis, "threshold");
+    let lower = sensitivity.axes[0].lower.as_ref().unwrap();
+    let upper = sensitivity.axes[0].upper.as_ref().unwrap();
+    assert_eq!(lower.trial_index, 0);
+    assert_eq!(lower.status, TrialStatus::Refused);
+    assert_eq!(lower.result_id, receipt.trials[0].result_id);
+    assert_eq!(upper.trial_index, 2);
+    assert_eq!(upper.status, TrialStatus::Feasible);
+    assert_eq!(upper.metrics, receipt.trials[2].metrics);
+    assert!(upper.objective_relation.is_some());
+    assert_eq!(sensitivity.neighbor_count, 2);
+    assert_eq!(sensitivity.feasible_neighbors, 1);
+    assert_eq!(sensitivity.refused_neighbors, 1);
+    assert_eq!(
+        sensitivity,
+        review_selected_trial(&fixture.store, &result, 1).unwrap()
+    );
+    assert!(review_selected_trial(&fixture.store, &result, 4).is_err());
+    assert_eq!(artifact_names(&fixture), before);
     let retained = fixture
         .store
         .inspect_result(&receipt.trials[1].result_id)
@@ -503,6 +530,7 @@ fn retained_search_replays_real_drift_trials_and_refuses_missing_evidence() {
     )
     .unwrap();
     assert!(SearchReceipt::load(&fixture.store, &result).is_err());
+    assert!(review_selected_trial(&fixture.store, &result, 3).is_err());
 }
 
 #[test]
@@ -631,6 +659,17 @@ fn pinned_search_checks_runtime_before_execution_and_retains_version_two_for_eve
         1
     );
     assert!(!receipt.trials.iter().all(|trial| trial.feasible));
+
+    let before = artifact_names(&fixture);
+    let review = review_selected_trial(&fixture.store, &result, 1).unwrap();
+    assert!(review.pinned_runtime);
+    assert_eq!(review.selected_trial, receipt.trials[1]);
+    assert_eq!(
+        review.axes[0].lower.as_ref().unwrap().result_id,
+        receipt.trials[0].result_id
+    );
+    assert_eq!(executor.calls.len(), 4);
+    assert_eq!(artifact_names(&fixture), before);
 
     // A caller cannot replace one retained v2 trial with an otherwise valid
     // v1 result whose free-form runtime label happens to contain the same ID.

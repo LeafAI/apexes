@@ -6,11 +6,16 @@
 
 mod grid;
 mod retention;
+mod sensitivity;
 mod training;
 
 pub use grid::{Constraints, Metrics, ParameterGrid, Parameters, pareto_front};
 pub use retention::{
     PinnedTrialExecutor, SearchPlan, SearchReceipt, SearchReplayCheck, TrialInput, TrialOutcome,
     TrialRecord, TrialReplayCheck,
+};
+pub use sensitivity::{
+    AxisNeighborhood, Direction, MetricDeltas, Neighbor, ObjectiveRelation, SensitivityReview,
+    TrialStatus, review_selected_trial,
 };
 pub use training::TrainingWindow;
