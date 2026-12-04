@@ -17,7 +17,7 @@ use apexes_core::{
 use apexes_optimize::constrained::{
     Constraints, Metrics, ParameterGrid, Parameters, PinnedTrialExecutor, SearchPlan,
     SearchReceipt, TrainingWindow, TrialInput, TrialOutcome, TrialStatus, pareto_front,
-    review_selected_trial,
+    profile_selected_axis, review_selected_trial,
 };
 use apexes_optimize::walk_forward::{
     Acceptance, Fold, Period, Scenario, ValidationPlan, ValidationReceipt, Verdict,
@@ -505,6 +505,40 @@ fn retained_search_replays_real_drift_trials_and_refuses_missing_evidence() {
         review_selected_trial(&fixture.store, &result, 1).unwrap()
     );
     assert!(review_selected_trial(&fixture.store, &result, 4).is_err());
+    let profile = profile_selected_axis(&fixture.store, &result, "threshold").unwrap();
+    assert_eq!(profile.search_result_id, result);
+    assert_eq!(profile.plan_id, receipt.plan_id);
+    assert!(!profile.pinned_runtime);
+    assert_eq!(profile.overall.trials, 4);
+    assert_eq!(profile.overall.refused, 1);
+    assert_eq!(profile.overall.feasible, 2);
+    assert_eq!(profile.overall.infeasible, 1);
+    assert_eq!(profile.overall.violations.total(), 1);
+    assert_eq!(profile.overall.on_global_pareto_front, receipt.pareto.len());
+    assert_eq!(profile.trials_per_level, 1);
+    for (index, level) in profile.levels.iter().enumerate() {
+        let trial = &receipt.trials[index];
+        assert_eq!(level.value, trial.parameters["threshold"]);
+        assert_eq!(level.summary.feasible, usize::from(trial.feasible));
+        assert_eq!(
+            level.summary.on_global_pareto_front,
+            usize::from(receipt.pareto.contains(&index))
+        );
+        assert_eq!(
+            level
+                .summary
+                .evaluated_ranges
+                .map(|range| range.net_pnl.min),
+            trial.metrics.map(|m| m.net_pnl)
+        );
+    }
+    assert!(profile.retained_training_closure_verified);
+    assert!(!profile.strategy_reexecuted && !profile.holdout_evaluated);
+    assert_eq!(
+        profile,
+        profile_selected_axis(&fixture.store, &result, "threshold").unwrap()
+    );
+    assert!(profile_selected_axis(&fixture.store, &result, "unknown").is_err());
     assert_eq!(artifact_names(&fixture), before);
     let retained = fixture
         .store
@@ -531,6 +565,7 @@ fn retained_search_replays_real_drift_trials_and_refuses_missing_evidence() {
     .unwrap();
     assert!(SearchReceipt::load(&fixture.store, &result).is_err());
     assert!(review_selected_trial(&fixture.store, &result, 3).is_err());
+    assert!(profile_selected_axis(&fixture.store, &result, "threshold").is_err());
 }
 
 #[test]
@@ -663,6 +698,15 @@ fn pinned_search_checks_runtime_before_execution_and_retains_version_two_for_eve
     let before = artifact_names(&fixture);
     let review = review_selected_trial(&fixture.store, &result, 1).unwrap();
     assert!(review.pinned_runtime);
+    let profile = profile_selected_axis(&fixture.store, &result, "threshold").unwrap();
+    assert!(profile.pinned_runtime);
+    assert_eq!(profile.overall.trials, receipt.trials.len());
+    assert_eq!(profile.overall.refused, 1);
+    assert_eq!(profile.overall.on_global_pareto_front, receipt.pareto.len());
+    assert_eq!(
+        profile.overall.violations.total(),
+        profile.overall.infeasible
+    );
     assert_eq!(review.selected_trial, receipt.trials[1]);
     assert_eq!(
         review.axes[0].lower.as_ref().unwrap().result_id,
