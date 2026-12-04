@@ -110,6 +110,10 @@ async fn quiet_closed_bar_crosses_real_gateway_and_stale_close_halts_engine() {
     .unwrap();
     assert!(kill_switch.reason().unwrap().contains("stale event"));
     assert!(
+        !kill_switch.flatten_requested(),
+        "stale market data halts submissions but never initiates unattended flattening"
+    );
+    assert!(
         tokio::time::timeout(Duration::from_millis(100), events.next())
             .await
             .is_err()
