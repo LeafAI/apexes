@@ -1180,3 +1180,455 @@ fn the_shipped_mean_reversion_script_runs_in_the_real_engine() {
     assert!(snapshot.equity_priced && snapshot.evaluation.is_some());
     assert!(!snapshot.paused);
 }
+
+const TESTNET_DRILL_ACK: &str = "I_AUTHORIZE_TESTNET_LIFECYCLE_AND_SPOT_FLATTEN_TEST";
+const TESTNET_DRILL_DATABASE: &str = "apexes_testnet_drill";
+
+fn validate_testnet_drill_authorization(ack: &str, database_url: &str) -> Result<(), String> {
+    if ack != TESTNET_DRILL_ACK {
+        return Err("explicit testnet lifecycle drill approval is missing".into());
+    }
+    let Some((scheme, rest)) = database_url.split_once("://") else {
+        return Err("drill database URL must be a PostgreSQL URL".into());
+    };
+    if scheme != "postgres" && scheme != "postgresql" {
+        return Err("drill database URL must use postgres or postgresql".into());
+    }
+    let authority = rest
+        .split('/')
+        .next()
+        .ok_or("drill database URL has no authority")?;
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.contains(',') {
+        return Err("drill database URL may not contain multiple hosts".into());
+    }
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    if !matches!(host, "localhost" | "127.0.0.1" | "::1") {
+        return Err("drill database must be a local isolated PostgreSQL instance".into());
+    }
+    let database = rest
+        .split_once('/')
+        .map(|(_, path)| path.split(['?', '#']).next().unwrap_or_default())
+        .unwrap_or_default();
+    if database != TESTNET_DRILL_DATABASE {
+        return Err(format!(
+            "drill database must be named {TESTNET_DRILL_DATABASE}; refusing shared or production database"
+        ));
+    }
+    if let Some((_, query)) = rest.split_once('?')
+        && query.split('&').any(|parameter| {
+            !parameter
+                .split_once('=')
+                .map(|(name, _)| name.eq_ignore_ascii_case("sslmode"))
+                .unwrap_or(false)
+        })
+    {
+        return Err(
+            "drill database URL may only override sslmode; host and database overrides are refused"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn testnet_drill_requires_explicit_approval_and_a_local_dedicated_database() {
+    let valid = "postgres://apexes:apexes@localhost:5432/apexes_testnet_drill";
+    assert!(validate_testnet_drill_authorization(TESTNET_DRILL_ACK, valid).is_ok());
+    assert!(validate_testnet_drill_authorization("", valid).is_err());
+    assert!(validate_testnet_drill_authorization(TESTNET_DRILL_ACK, "postgres://db/prod").is_err());
+    assert!(
+        validate_testnet_drill_authorization(
+            TESTNET_DRILL_ACK,
+            "postgres://user:secret@db.example.com:5432/apexes_testnet_drill"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_testnet_drill_authorization(
+            TESTNET_DRILL_ACK,
+            "postgres://localhost:5432,db.example.com:5432/apexes_testnet_drill"
+        )
+        .is_err(),
+        "a failover host list must not escape the loopback database"
+    );
+    assert!(
+        validate_testnet_drill_authorization(
+            TESTNET_DRILL_ACK,
+            "postgres://localhost:5432/apexes_testnet_drill?host=db.example.com"
+        )
+        .is_err(),
+        "query parameters must not redirect the database connection"
+    );
+    assert!(
+        validate_testnet_drill_authorization(
+            TESTNET_DRILL_ACK,
+            "postgres://localhost:5432/apexes_testnet_drill?dbname=production"
+        )
+        .is_err(),
+        "query parameters must not override the dedicated database name"
+    );
+    assert!(
+        validate_testnet_drill_authorization(
+            TESTNET_DRILL_ACK,
+            "postgresql://operator@[::1]:5432/apexes_testnet_drill?sslmode=disable"
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_testnet_drill_authorization(
+            TESTNET_DRILL_ACK,
+            "postgres://localhost:5432/apexes_testnet_drill?sslmode=disable"
+        )
+        .is_ok()
+    );
+}
+
+/// Credentials alone are not enough to start the lifecycle drill. It must be
+/// explicitly opted into for a disposable Spot Testnet account; this test
+/// never accepts mainnet credentials or a mainnet launch request.
+fn authorized_testnet_drill_credentials() -> (String, String) {
+    let key = std::env::var("APEXES_TESTNET_API_KEY")
+        .expect("set APEXES_TESTNET_API_KEY to a dedicated Spot Testnet key");
+    let secret = std::env::var("APEXES_TESTNET_API_SECRET")
+        .expect("set APEXES_TESTNET_API_SECRET to the matching Spot Testnet secret");
+    assert!(
+        !key.is_empty() && !secret.is_empty(),
+        "testnet credentials must not be empty"
+    );
+    (key, secret)
+}
+
+fn no_order_strategy(home: &std::path::Path) -> PathBuf {
+    let path = home.join("no-order.drift");
+    std::fs::write(
+        &path,
+        "function on_market_event(event, ctx) { return []; }\n",
+    )
+    .expect("write no-order strategy");
+    path
+}
+
+/// Opens a fresh authenticated WebSocket for each call. Calling this twice
+/// on one SessionInfo qualifies a dropped-client reconnect independently of
+/// the engine process lifecycle.
+fn read_testnet_snapshot(
+    info: &apexes_supervisor::SessionInfo,
+) -> Result<apexes_backtest::SessionSnapshot, String> {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let token = info
+        .token
+        .as_deref()
+        .ok_or("session has no control token")?;
+    let url = info.control_url.clone();
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    runtime.block_on(async move {
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|error| error.to_string())?;
+        request.headers_mut().insert(
+            "Authorization",
+            apexes_security::bearer_header_value(token)
+                .parse()
+                .map_err(|_| "invalid bearer header")?,
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .map_err(|error| format!("reconnect control websocket: {error}"))?;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                if let Ok(apexes_engine::SessionMessage::Snapshot(snapshot)) =
+                    serde_json::from_str::<apexes_engine::SessionMessage>(&text)
+                    && !snapshot.is_placeholder()
+                {
+                    return Ok(snapshot);
+                }
+            }
+            Err("websocket closed before a real snapshot".to_string())
+        })
+        .await
+        .map_err(|_| "no real testnet snapshot within 60s".to_string())?
+    })
+}
+
+fn halt_testnet_session(
+    info: &apexes_supervisor::SessionInfo,
+    flatten: bool,
+) -> Result<apexes_engine::protocol::EngineStatus, String> {
+    use apexes_backtest::SessionCommand;
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let token = info
+        .token
+        .as_deref()
+        .ok_or("session has no control token")?;
+    let url = info.control_url.clone();
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    runtime.block_on(async move {
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|error| error.to_string())?;
+        request.headers_mut().insert(
+            "Authorization",
+            apexes_security::bearer_header_value(token)
+                .parse()
+                .map_err(|_| "invalid bearer header")?,
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .map_err(|error| error.to_string())?;
+        let command = apexes_engine::SessionMessage::Command(SessionCommand::Halt {
+            reason: "authorized production-validation lifecycle drill".into(),
+            flatten,
+        });
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&command)
+                    .map_err(|error| error.to_string())?
+                    .into(),
+            ))
+            .await
+            .map_err(|error| format!("send Halt: {error}"))?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                if let Ok(apexes_engine::SessionMessage::Status(status)) =
+                    serde_json::from_str::<apexes_engine::SessionMessage>(&text)
+                    && status.halted
+                    && status.flatten_requested == flatten
+                {
+                    return Ok(status);
+                }
+            }
+            Err("websocket closed before the requested halt was acknowledged".into())
+        })
+        .await
+        .map_err(|_| "Halt was not acknowledged within 30s".to_string())?
+    })
+}
+
+struct DrillCleanup<'a> {
+    supervisor: &'a Supervisor,
+    home: &'a std::path::Path,
+}
+
+impl Drop for DrillCleanup<'_> {
+    fn drop(&mut self) {
+        // A failed drill must not hide an unclean process behind forced
+        // termination. Attempt only the normal Stop path; if it does not
+        // complete, retain the private home and gateway for operator review.
+        for session in self.supervisor.discover() {
+            if session.alive
+                && let Err(error) =
+                    self.supervisor
+                        .request_stop(&session.id, Duration::from_secs(30), false)
+            {
+                eprintln!(
+                    "testnet drill cleanup could not gracefully stop {}: {error}; retaining {}",
+                    session.id.as_str(),
+                    self.home.display()
+                );
+                return;
+            }
+            if let Err(error) = self.supervisor.forget(&session.id) {
+                eprintln!(
+                    "testnet drill cleanup could not forget {}: {error}; retaining {}",
+                    session.id.as_str(),
+                    self.home.display()
+                );
+                return;
+            }
+        }
+        if let Err(error) = self.supervisor.stop_gateway(BinanceNetwork::Testnet) {
+            eprintln!(
+                "testnet drill cleanup could not stop gateway: {error}; retaining {}",
+                self.home.display()
+            );
+            return;
+        }
+        let _ = std::fs::remove_dir_all(self.home);
+    }
+}
+
+/// Opt-in real testnet drill: startup, authenticated reconnect, operator halt,
+/// graceful stop, same-ID restart/reconciliation, and the explicit Spot
+/// flatten policy. The strategy is intentionally a
+/// no-op, so this drill never creates a Spot order. `Halt(flatten=true)` only
+/// targets derivative positions; Spot balances are expected to remain intact.
+/// It requires a dedicated account and an isolated Postgres database.
+#[test]
+#[allow(clippy::result_large_err)] // tungstenite's handshake callback owns its response type.
+fn halt_testnet_session_sends_and_waits_for_the_exact_flatten_request() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    for flatten in [false, true] {
+        let (address_tx, address_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                address_tx.send(listener.local_addr().unwrap()).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket =
+                    tokio_tungstenite::accept_hdr_async(
+                        stream,
+                        |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                         response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        assert_eq!(
+                            request.headers().get("authorization").unwrap(),
+                            "Bearer local-test-token"
+                        );
+                            Ok(response)
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let Message::Text(text) = message else {
+                    panic!("client must send a text command")
+                };
+                let command: apexes_engine::SessionMessage = serde_json::from_str(&text).unwrap();
+                assert!(matches!(
+                    command,
+                    apexes_engine::SessionMessage::Command(
+                        apexes_backtest::SessionCommand::Halt { flatten: requested, .. }
+                    ) if requested == flatten
+                ));
+                let status =
+                    apexes_engine::SessionMessage::Status(apexes_engine::protocol::EngineStatus {
+                        actor: "test-operator".into(),
+                        role: "operator".into(),
+                        halted: true,
+                        halt_reason: Some("authorized test".into()),
+                        flatten_requested: flatten,
+                        health_state: None,
+                        health_reason: None,
+                        resume_blocked: false,
+                    });
+                socket
+                    .send(Message::Text(
+                        serde_json::to_string(&status).unwrap().into(),
+                    ))
+                    .await
+                    .unwrap();
+            });
+        });
+        let address = address_rx.recv().unwrap();
+        let info = apexes_supervisor::SessionInfo {
+            id: SessionId::parse("t-local-halt-test").unwrap(),
+            pid: std::process::id(),
+            port: address.port(),
+            network: Some(BinanceNetwork::Testnet),
+            alive: true,
+            control_url: format!("ws://{address}/session/ws"),
+            token: Some("local-test-token".into()),
+            log_path: std::env::temp_dir().join("apexes-local-halt-test.log"),
+        };
+        let status = halt_testnet_session(&info, flatten).unwrap();
+        assert!(status.halted);
+        assert_eq!(status.flatten_requested, flatten);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires explicit APEXES_TESTNET_DRILL_ACK, dedicated Spot Testnet credentials, Postgres and built binaries"]
+fn authorized_testnet_lifecycle_reconnect_restart_halt_and_spot_flatten_policy() {
+    let (key, secret) = authorized_testnet_drill_credentials();
+    let ack = std::env::var("APEXES_TESTNET_DRILL_ACK").unwrap_or_default();
+    let database_url = std::env::var("APEXES_TESTNET_DRILL_POSTGRES_URL")
+        .expect("set APEXES_TESTNET_DRILL_POSTGRES_URL to local apexes_testnet_drill database");
+    validate_testnet_drill_authorization(&ack, &database_url)
+        .expect("testnet drill preflight refused the requested environment");
+    let home = temp_home("lifecycle-drill");
+    let strategy = no_order_strategy(&home);
+    let sup = supervisor(&home, &key, &secret);
+    let id = SessionId::parse("t-lifecycle-drill").unwrap();
+    let mut launch = request(id.as_str());
+    launch.strategy = StrategyRef::DriftScript { path: strategy };
+    launch.ems_postgres_url = database_url;
+    launch.stale_data_timeout_secs = Some(5);
+
+    let _cleanup = DrillCleanup {
+        supervisor: &sup,
+        home: &home,
+    };
+    let first = sup.launch(launch.clone()).expect("first testnet startup");
+    let first_snapshot = read_testnet_snapshot(&first.info).expect("first real snapshot");
+    let identity = first_snapshot.identity.as_ref().expect("engine identity");
+    assert_eq!(identity.network.as_deref(), Some("testnet"));
+    assert!(first_snapshot.equity > rust_decimal::Decimal::ZERO);
+    assert!(
+        first_snapshot.open_orders.is_empty(),
+        "no-op strategy must leave no open orders"
+    );
+
+    // A second authenticated connection proves the server survives a client
+    // disconnect and resumes the same engine session without relaunching it.
+    let reconnected = read_testnet_snapshot(&first.info).expect("authenticated reconnect");
+    assert_eq!(
+        reconnected
+            .identity
+            .as_ref()
+            .map(|identity| identity.session_id.as_str()),
+        Some(id.as_str())
+    );
+    let halted = halt_testnet_session(&first.info, false).expect("operator halt");
+    assert!(halted.halted);
+    assert!(!halted.flatten_requested);
+    sup.request_stop(&id, Duration::from_secs(30), false)
+        .expect("graceful stop after halt");
+    sup.forget(&id)
+        .expect("remove stopped session before restart");
+
+    // Reusing the exact session ID proves a clean new process can reconcile
+    // the account after a previous process has exited.
+    let second = sup
+        .launch(launch.clone())
+        .expect("restart same testnet session ID");
+    let before_flatten = read_testnet_snapshot(&second.info).expect("post-restart snapshot");
+    assert_eq!(
+        before_flatten
+            .identity
+            .as_ref()
+            .map(|identity| identity.session_id.as_str()),
+        Some(id.as_str())
+    );
+    assert!(before_flatten.open_orders.is_empty());
+    let balances_before = before_flatten.balances.clone();
+
+    // Explicit operator flatten is exercised only on this Spot-only session.
+    // The production policy is derivative-only: no Spot holding may be sold.
+    let flatten_halt =
+        halt_testnet_session(&second.info, true).expect("explicit Spot flatten-policy request");
+    assert!(flatten_halt.flatten_requested);
+    let after_flatten = read_testnet_snapshot(&second.info).expect("post-flatten policy snapshot");
+    assert_eq!(
+        after_flatten.balances, balances_before,
+        "Spot holdings are not auto-unwound"
+    );
+    assert!(after_flatten.open_orders.is_empty());
+    sup.request_stop(&id, Duration::from_secs(30), false)
+        .expect("graceful stop after Spot flatten-policy drill");
+    sup.forget(&id)
+        .expect("remove stopped session after Spot flatten-policy drill");
+}

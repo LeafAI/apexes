@@ -300,3 +300,117 @@ responses without making an exchange request. Real Spot Testnet
 reconciliation, restart qualification, exchange price bounds for
 third-asset-funded sells and deployment authorization remain separate
 acceptance gates.
+
+## Explicitly authorized Spot Testnet lifecycle drill
+
+The ignored supervisor integration test
+`authorized_testnet_lifecycle_reconnect_restart_halt_and_spot_flatten_policy`
+exercises the real supervisor, engine, gateway and authenticated session
+WebSocket through startup, client reconnect, operator halt, graceful stop,
+same-session-ID restart/account reconciliation and an explicit
+`Halt(flatten=true)` request. It uses a temporary no-op Drift strategy, so it
+never creates a Spot order. The Spot flatten policy is deliberately
+non-liquidating: the existing flatten implementation targets derivative
+positions only, and the test asserts that Spot balances remain byte-for-byte
+equal across the flatten request. This does not qualify derivative flattening
+or prove exchange-side reconciliation beyond the observed session snapshot.
+
+This is an opt-in testnet action, not part of CI. It refuses to start unless
+the operator supplies all of the following for a dedicated disposable Spot
+Testnet account and isolated Postgres database:
+
+```sh
+export APEXES_TESTNET_API_KEY='...'
+export APEXES_TESTNET_API_SECRET='...'
+export APEXES_TESTNET_DRILL_POSTGRES_URL='postgres://apexes:apexes@localhost:5432/apexes_testnet_drill'
+export APEXES_TESTNET_DRILL_ACK='I_AUTHORIZE_TESTNET_LIFECYCLE_AND_SPOT_FLATTEN_TEST'
+cargo test --locked -p apexes-supervisor --test real_binaries \
+  authorized_testnet_lifecycle_reconnect_restart_halt_and_spot_flatten_policy \
+  -- --ignored --exact --test-threads=1 --nocapture
+```
+
+The test itself refuses a non-loopback database host or a database name other
+than `apexes_testnet_drill`. The dedicated account must have no unrelated
+working orders, and the database must not be shared with unit/integration test
+suites or another live session.
+The test stops and forgets its sessions and stops its gateway through the
+supervisor cleanup guard, including on assertion failure. Cleanup attempts only
+the graceful Stop path; if it cannot verify process exit, it retains the private
+home and gateway for operator reconciliation rather than sending a signal to a
+possibly live trading process. Never substitute mainnet credentials or a
+production database. This code change adds the
+reproducible drill harness only; it does not execute it or claim testnet
+qualification. A separate approved run must retain sanitized session logs,
+engine identity, before/after balances, order reconciliation and the exact
+commit as private evidence. A deterministic guarded-subscriber test also asserts that a stale market-data
+event engages the halt without setting `flatten_requested`; this is a synthetic
+fault injection, not a live feed-loss drill. Exchange-side resting-order policy,
+physical GPU, live network and production recovery gates remain separately
+unqualified.
+
+### Sanitized testnet evidence handoff
+
+A completed manual drill is evidence for one exact commit and one dedicated
+virtual-funds account only. Retain the evidence in a private operator-owned
+directory with restrictive permissions; never commit it or upload it as a
+public CI artifact. The minimum record should include:
+
+| Artifact | Required observation |
+| --- | --- |
+| `release-identity.txt` | Full Git commit, binary SHA-256 values, target OS/architecture and toolchain |
+| `environment.json` | Explicit `testnet`, account label chosen by the operator, isolated Postgres database name, UTC start time; no key or secret |
+| `startup.json` | Supervisor session ID, engine-reported `testnet` identity, strategy source digest, positive priced equity, empty/known open-order inventory |
+| `reconnect.json` | Second authenticated WebSocket connection, same engine session ID, current status/snapshot and no process restart |
+| `halt.json` | Operator Halt acknowledgement, halt reason, `flatten_requested=false`, outstanding-order reconciliation |
+| `restart.json` | First process stopped, same session ID relaunched, new process identity and reconciled account snapshot |
+| `spot-flatten-before.json` | Exact asset balances and open-order inventory immediately before the explicit flatten-policy request |
+| `spot-flatten-after.json` | Halt acknowledgement with `flatten_requested=true`, unchanged Spot asset quantities, post-request open-order inventory |
+| `cleanup.json` | Final process/gateway state, exchange open-order check, account balance observation and any unresolved discrepancy |
+| `sha256sums.txt` | SHA-256 for each sanitized evidence file and the exact release manifest |
+
+The supervisor integration test automates the local process and authenticated
+WebSocket observations. It does not independently query the exchange after
+cleanup, prove that the exchange has no unknown orders, or establish that the
+operator's selected account is dedicated. The operator must independently
+reconcile exchange open orders and balances before and after the drill, then
+record those observations in the private evidence directory. If the test
+account contains unrelated working orders, unexpected inventory or a
+non-empty order journal from another session, stop before launching and
+reconcile it separately.
+
+A run passes only when all of the following hold: the engine itself reports
+Testnet; the authenticated reconnect returns the same session identity; the
+first process exits cleanly; the restarted process adopts the same session
+identity and a reconciled account; Halt is acknowledged; the explicit Spot
+flatten request does not change Spot asset quantities; no unexpected order is
+created by the no-op strategy; and the operator's independent exchange check
+matches the recorded local state. A timeout, missing snapshot, unknown order,
+non-empty unexplained inventory, database mismatch, process that cannot stop,
+or any balance/order discrepancy is a failed drill. Preserve partial evidence
+and describe the failure; do not edit it into a passing result or retry over
+the same evidence directory.
+
+### Current stop and flatten decision boundary
+
+The code's conservative defaults are observable but are not a final
+operator-approved production policy:
+
+- A graceful supervisor Stop requests engine shutdown and waits for process
+  exit; it does not authorize an automatic Spot asset sale. Never force-kill a
+  live engine merely to make a drill pass.
+- A live Halt engages the kill switch, blocks new submissions and repeatedly
+  cancels open orders. A plain Halt leaves positions/holdings in place.
+- An explicit `flatten=true` request runs the configured derivative-position
+  flatten routine after the cancel sweep. Spot balances are not positions for
+  this routine and are not automatically unwound.
+- A stale market-data watchdog engages the kill switch and cancel sweep. It
+  does not implicitly request flattening. Whether stale data should flatten
+  derivatives or unwind Spot must be a separately approved policy decision.
+- A stopped session is not automatically respawned. Restart requires an
+  operator-visible new launch and successful startup reconciliation.
+
+The opt-in Spot drill verifies only the existing Spot-preserving behavior; it
+does not decide whether a future product should offer a separate, explicitly
+confirmed Spot unwind. Resting-order cancellation and exchange-side reconciliation
+must still be verified against the dedicated account. Do not change these
+defaults or infer an authorization from a successful testnet run.
