@@ -234,3 +234,220 @@ fn native_fee_overflow_refuses_summary_without_fabricating_total() {
         Err(ReportError::InvalidSeries)
     );
 }
+
+fn large_output(count: usize) -> Value {
+    let mut data = output();
+    let base = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let timestamp = |i: usize| (base + chrono::TimeDelta::seconds((i / 2) as i64)).to_rfc3339();
+    data["equity_curve"] = Value::Array(
+        (0..count)
+            .map(|i| {
+                let equity = match i {
+                    1234 => "500",
+                    4321 => "-50",
+                    _ => "100",
+                };
+                json!([timestamp(i), equity])
+            })
+            .collect(),
+    );
+    data["trades"] = Value::Array((0..count).map(|i| json!({
+        "filled_at": timestamp(i),
+        "symbol": if i % 2 == 0 { "BTCUSDT" } else { "ETHUSDT" },
+        "venue": "Binance",
+        "side": if i % 4 < 2 { "Buy" } else { "Sell" },
+        "price": "100",
+        "quantity": "1",
+        "fee": if i % 4 == 0 { "-0.5" } else { "1" },
+        "fee_currency": if i % 3 == 0 { Some("BNB") } else if i % 3 == 1 { Some("USDT") } else { None },
+    })).collect());
+    data
+}
+
+#[test]
+fn plot_projection_preserves_extrema_and_exact_decimals_and_window() {
+    use apexes_ui::backtest_report::{PLOT_POINT_LIMIT, PlotProjection, PlotSeries, SampleRange};
+    let fixture = Fixture::new();
+    let id = fixture.result(
+        &fixture.experiment("large", "dataset"),
+        &large_output(10_000),
+    );
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    let range = SampleRange::all(&model);
+    for series in [PlotSeries::Equity, PlotSeries::Return, PlotSeries::Drawdown] {
+        let projection = PlotProjection::new(&model, series, range).unwrap();
+        assert!(projection.reduced());
+        assert_eq!(projection.selected_samples, 10_000);
+        assert!(projection.points.len() <= PLOT_POINT_LIMIT);
+        assert_eq!(projection.points.len(), projection.indices.len());
+        assert_eq!(projection.indices[0], 0);
+        assert_eq!(projection.indices.last(), Some(&9999));
+        assert!(projection.indices.contains(&4321));
+        assert!(
+            projection
+                .points
+                .windows(2)
+                .all(|pair| pair[0][0] <= pair[1][0])
+        );
+        for (&index, point) in projection.indices.iter().zip(&projection.points) {
+            assert_eq!(point[0], (index / 2) as f64);
+            let expected = match series {
+                PlotSeries::Equity => model.equity()[index].1,
+                PlotSeries::Return => model.returns()[index],
+                PlotSeries::Drawdown => model.drawdown()[index],
+            };
+            use rust_decimal::prelude::ToPrimitive;
+            assert_eq!(point[1], expected.to_f64().unwrap());
+        }
+    }
+    let equity = PlotProjection::new(&model, PlotSeries::Equity, range).unwrap();
+    assert!(equity.indices.contains(&1234));
+    assert_eq!(model.equity()[4321].1, dec!(-50));
+    assert_eq!(model.drawdown()[4321], dec!(-110));
+    let detail = PlotProjection::new(
+        &model,
+        PlotSeries::Equity,
+        SampleRange {
+            first: 4320,
+            last: 4322,
+        },
+    )
+    .unwrap();
+    assert!(!detail.reduced());
+    assert_eq!(detail.indices, [4320, 4321, 4322]);
+    assert_eq!(detail.points[0][0], detail.points[1][0]);
+    assert_eq!(detail.points[1][1], -50.0);
+    assert!(
+        PlotProjection::new(
+            &model,
+            PlotSeries::Return,
+            SampleRange { first: 9, last: 8 }
+        )
+        .is_none()
+    );
+    assert!(
+        PlotProjection::new(
+            &model,
+            PlotSeries::Return,
+            SampleRange {
+                first: 0,
+                last: 10_000
+            }
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn cached_fill_selection_preserves_chronology_exact_pages_and_native_fees() {
+    use apexes_core::Side;
+    use apexes_ui::backtest_report::{FILL_PAGE_SIZE, FillAttribution, FillFilter, FillSelection};
+    let fixture = Fixture::new();
+    let id = fixture.result(
+        &fixture.experiment("large", "dataset"),
+        &large_output(10_000),
+    );
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    let filter = FillFilter {
+        symbol: "BTC".into(),
+        side: Some(Side::Buy),
+        window: model.sample_window(101, 3000),
+    };
+    let selection = FillSelection::new(&model, &filter);
+    let expected: Vec<_> = model
+        .trades()
+        .iter()
+        .filter(|trade| {
+            trade.symbol.contains("BTC")
+                && trade.side == Side::Buy
+                && filter.window.unwrap().contains(trade.filled_at)
+        })
+        .collect();
+    assert_eq!(selection.len(), expected.len());
+    assert_eq!(
+        selection.summary(),
+        &FillAttribution::summarize(expected.iter().copied())
+    );
+    for page in 0..=selection.last_page() {
+        let rows: Vec<_> = selection.page(&model, page).unwrap().collect();
+        let first = page * FILL_PAGE_SIZE;
+        let end = (first + FILL_PAGE_SIZE).min(expected.len());
+        assert_eq!(rows.len(), end - first);
+        for (actual, expected) in rows.iter().zip(&expected[first..end]) {
+            assert!(std::ptr::eq(*actual, *expected));
+        }
+    }
+    let last: Vec<_> = selection.page(&model, usize::MAX).unwrap().collect();
+    assert_eq!(
+        last.len(),
+        expected.len() - selection.last_page() * FILL_PAGE_SIZE
+    );
+    let other_id = fixture.result(&fixture.experiment("other", "dataset"), &output());
+    let other = ReportModel::load(&fixture.store, &other_id).unwrap();
+    assert!(selection.page(&other, 0).is_none());
+    let empty = FillSelection::new(
+        &model,
+        &FillFilter {
+            symbol: "missing".into(),
+            side: None,
+            window: None,
+        },
+    );
+    assert!(empty.is_empty());
+    assert_eq!(empty.last_page(), 0);
+    assert_eq!(empty.page(&model, usize::MAX).unwrap().count(), 0);
+}
+
+#[test]
+fn large_comparison_renders_with_bounded_overview_and_repeated_frames() {
+    use apexes_ui::backtest_report::{PLOT_POINT_LIMIT, PlotProjection, PlotSeries, SampleRange};
+    let fixture = Fixture::new();
+    let data = large_output(12_000);
+    let alpha = fixture.result(&fixture.experiment("alpha-large", "dataset"), &data);
+    let mut changed = data;
+    changed["equity_curve"][1234][1] = json!("900");
+    let beta = fixture.result(&fixture.experiment("beta-large", "dataset"), &changed);
+    let primary = ReportModel::load(&fixture.store, &alpha).unwrap();
+    let comparison = ReportModel::load(&fixture.store, &beta).unwrap();
+    primary.compare(&comparison).unwrap();
+    let range = SampleRange::all(&primary);
+    let first = PlotProjection::new(&primary, PlotSeries::Return, range).unwrap();
+    let second = PlotProjection::new(&comparison, PlotSeries::Return, range).unwrap();
+    assert!(first.points.len() <= PLOT_POINT_LIMIT && second.points.len() <= PLOT_POINT_LIMIT);
+    assert_ne!(first.points, second.points);
+    let started = std::time::Instant::now();
+    let mut harness =
+        Harness::builder().build_eframe(|_cc| ReportApp::new(primary, Some(comparison)).unwrap());
+    for _ in 0..5 {
+        harness.step();
+    }
+    eprintln!(
+        "synthetic large-report render: samples=12000 fills=12000 per report, five frames, elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+}
+
+#[test]
+fn filtered_overflow_keeps_exact_rows_and_no_fabricated_summary() {
+    use apexes_ui::backtest_report::{FillFilter, FillSelection};
+    let fixture = Fixture::new();
+    let mut data = output();
+    let fills = data["trades"].as_array_mut().unwrap();
+    fills[0]["fee"] = json!(rust_decimal::Decimal::MAX.to_string());
+    let mut other = fills[0].clone();
+    other["fee"] = json!("1");
+    fills.push(other);
+    let id = fixture.result(&fixture.experiment("overflow", "dataset"), &data);
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    let selection = FillSelection::new(
+        &model,
+        &FillFilter {
+            symbol: String::new(),
+            side: None,
+            window: None,
+        },
+    );
+    assert_eq!(selection.summary(), &Err(ReportError::InvalidSeries));
+    assert_eq!(selection.len(), 2);
+    assert_eq!(selection.page(&model, 0).unwrap().count(), 2);
+}

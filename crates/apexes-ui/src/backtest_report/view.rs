@@ -1,8 +1,7 @@
-use super::{FillAttribution, ReportError, ReportModel};
+use super::projection::{FillCache, PlotCache};
+use super::{FillFilter, PLOT_POINT_LIMIT, ReportError, ReportModel, SampleRange};
 use apexes_core::Side;
 use egui_plot::{Legend, Line, Plot, PlotPoints};
-
-const PAGE_SIZE: usize = 25;
 
 pub struct ReportApp {
     primary: ReportModel,
@@ -16,6 +15,9 @@ pub struct ReportApp {
     first_sample: usize,
     last_sample: usize,
     side: Option<Side>,
+    plot_range: SampleRange,
+    plot_cache: PlotCache,
+    fill_cache: FillCache,
 }
 
 impl ReportApp {
@@ -24,6 +26,13 @@ impl ReportApp {
             primary.compare(other)?;
         }
         let last_sample = primary.equity().len() - 1;
+        let plot_range = SampleRange::all(&primary);
+        let plot_cache = PlotCache::new(
+            &primary,
+            comparison.as_ref(),
+            plot_range,
+            comparison.is_some(),
+        );
         Ok(Self {
             primary,
             relative: comparison.is_some(),
@@ -36,6 +45,9 @@ impl ReportApp {
             first_sample: 0,
             last_sample,
             side: None,
+            plot_range,
+            plot_cache,
+            fill_cache: FillCache::default(),
         })
     }
 
@@ -121,6 +133,34 @@ impl ReportApp {
         });
         let start = self.primary.equity()[0].0;
         ui.label(format!("Time origin (UTC): {start}"));
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Slider::new(&mut self.plot_range.first, 0..=self.plot_range.last)
+                    .text("Plot first sample"),
+            );
+            ui.add(
+                egui::Slider::new(
+                    &mut self.plot_range.last,
+                    self.plot_range.first..=self.primary.equity().len() - 1,
+                )
+                .text("Plot last sample"),
+            );
+            if ui.button("Full plot range").clicked() {
+                self.plot_range = SampleRange::all(&self.primary);
+            }
+        });
+        self.plot_cache.update(
+            &self.primary,
+            self.comparison.as_ref(),
+            self.plot_range,
+            self.relative,
+        );
+        let count = self.plot_range.len().expect("valid plot range");
+        if count > PLOT_POINT_LIMIT {
+            ui.label(format!("Overview of {count} samples: at most {PLOT_POINT_LIMIT} points per curve, retaining bucket extrema. Narrow the plot range for all samples; exact inspector is unchanged."));
+        } else {
+            ui.label(format!("All {count} selected samples plotted."));
+        }
         let relative = self.relative;
         let equity_label = if relative {
             "Change from first sample (%)"
@@ -133,15 +173,11 @@ impl ReportApp {
             .x_axis_label("Seconds from origin")
             .y_axis_label(equity_label)
             .show(ui, |plot| {
-                for (name, report) in std::iter::once(("Primary", &self.primary))
-                    .chain(self.comparison.as_ref().map(|r| ("Comparison", r)))
+                for (name, projection) in ["Primary", "Comparison"]
+                    .into_iter()
+                    .zip(&self.plot_cache.equity)
                 {
-                    let points = if relative {
-                        report.points(report.returns().iter().copied())
-                    } else {
-                        report.points(report.equity().iter().map(|x| x.1))
-                    };
-                    plot.line(Line::new(name, PlotPoints::from(points)));
+                    plot.line(Line::new(name, PlotPoints::from(projection.points.clone())));
                 }
             });
         Plot::new(("report-drawdown", self.primary.id()))
@@ -150,13 +186,11 @@ impl ReportApp {
             .x_axis_label("Seconds from origin")
             .y_axis_label("From running peak (%)")
             .show(ui, |plot| {
-                for (name, report) in std::iter::once(("Primary", &self.primary))
-                    .chain(self.comparison.as_ref().map(|r| ("Comparison", r)))
+                for (name, projection) in ["Primary", "Comparison"]
+                    .into_iter()
+                    .zip(&self.plot_cache.drawdown)
                 {
-                    plot.line(Line::new(
-                        name,
-                        PlotPoints::from(report.points(report.drawdown().iter().copied())),
-                    ));
+                    plot.line(Line::new(name, PlotPoints::from(projection.points.clone())));
                 }
             });
         ui.add(
@@ -243,20 +277,18 @@ impl ReportApp {
         } else {
             &self.primary
         };
-        let selected = if self.filter_window {
-            report.fills_in_window(
+        let filter = FillFilter {
+            symbol: self.symbol.clone(),
+            side: self.side,
+            window: self.filter_window.then(|| {
                 report
                     .sample_window(self.first_sample, self.last_sample)
-                    .expect("bounded sample indices"),
-            )
-        } else {
-            report.trades()
+                    .expect("bounded sample indices")
+            }),
         };
-        let matches = |trade: &&super::TradeRow| {
-            trade.symbol.contains(&self.symbol) && self.side.is_none_or(|side| side == trade.side)
-        };
-        let count = selected.iter().filter(matches).count();
-        match FillAttribution::summarize(selected.iter().filter(matches)) {
+        let selection = self.fill_cache.get(report, filter);
+        let count = selection.len();
+        match selection.summary() {
             Ok(summary) => {
                 ui.label(format!(
                     "Filtered fills: {} ({} buys, {} sells)",
@@ -264,7 +296,7 @@ impl ReportApp {
                 ));
                 ui.collapsing("Filtered native fee totals", |ui| {
                     ui.label("No currency conversion; rebates retain their sign.");
-                    for (asset, amount) in summary.native_fees {
+                    for (asset, amount) in &summary.native_fees {
                         ui.label(format!("{asset}: {amount}"));
                     }
                     ui.label(format!(
@@ -277,7 +309,7 @@ impl ReportApp {
                 ui.label("Native fee totals unavailable: decimal arithmetic overflow");
             }
         }
-        let last = count.saturating_sub(1) / PAGE_SIZE;
+        let last = selection.last_page();
         self.page = self.page.min(last);
         ui.horizontal(|ui| {
             if ui
@@ -316,12 +348,7 @@ impl ReportApp {
                         ui.strong(heading);
                     }
                     ui.end_row();
-                    for trade in selected
-                        .iter()
-                        .filter(matches)
-                        .skip(self.page * PAGE_SIZE)
-                        .take(PAGE_SIZE)
-                    {
+                    for trade in selection.page(report, self.page).expect("selected report") {
                         ui.label(trade.filled_at.to_string());
                         ui.label(&trade.symbol);
                         ui.label(format!("{:?}", trade.venue));
