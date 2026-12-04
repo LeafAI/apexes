@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+mod queue;
+use queue::{QueueCounts, TraceReceiver, TraceSender};
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -152,8 +153,7 @@ fn payload(service: Service, batch: &[Record]) -> Value {
     }]})
 }
 
-static SENDER: OnceLock<mpsc::Sender<Record>> = OnceLock::new();
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+static SENDER: OnceLock<TraceSender> = OnceLock::new();
 static EXPORT_FAILED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,7 +223,7 @@ impl Drop for BatchGuard<'_> {
 }
 
 pub fn dropped_spans() -> u64 {
-    DROPPED.load(Ordering::Relaxed)
+    SENDER.get().map_or(0, |sender| sender.counts().dropped())
 }
 
 pub fn failed_export_spans() -> u64 {
@@ -240,7 +240,7 @@ pub fn start_local_export(service: Service, runtime: &tokio::runtime::Handle) {
         tracing::warn!("local trace exporter initialization failed");
         return;
     };
-    let (sender, receiver) = mpsc::channel(QUEUE);
+    let (sender, receiver) = queue::channel(QUEUE);
     if SENDER.set(sender).is_err() {
         return;
     }
@@ -258,7 +258,7 @@ async fn export_worker(
     client: reqwest::Client,
     endpoint: &str,
     service: Service,
-    mut receiver: mpsc::Receiver<Record>,
+    mut receiver: TraceReceiver,
     metrics: &DeliveryMetrics,
     failed: &AtomicU64,
 ) {
@@ -266,10 +266,10 @@ async fn export_worker(
     let _worker = WorkerGuard(metrics);
     while let Some(record) = receiver.recv().await {
         let mut batch = Vec::with_capacity(BATCH);
-        batch.push(record);
+        batch.push(record.into_record());
         while batch.len() < BATCH {
             match receiver.try_recv() {
-                Ok(next) => batch.push(next),
+                Ok(next) => batch.push(next.into_record()),
                 Err(_) => break,
             }
         }
@@ -413,7 +413,7 @@ pub fn current() -> Option<Context> {
 }
 
 struct SpanGuard {
-    sender: mpsc::Sender<Record>,
+    sender: TraceSender,
     context: Context,
     parent: Option<Context>,
     operation: &'static str,
@@ -432,9 +432,7 @@ impl Drop for SpanGuard {
             duration_ns: self.started.elapsed().as_nanos(),
             completed: self.completed,
         };
-        if self.sender.try_send(record).is_err() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-        }
+        self.sender.send(record);
     }
 }
 
@@ -465,7 +463,7 @@ pub async fn observe_from<T>(
 }
 
 async fn observe_with<T>(
-    sender: &mpsc::Sender<Record>,
+    sender: &TraceSender,
     operation: Operation,
     future: impl Future<Output = T>,
 ) -> T {
@@ -473,7 +471,7 @@ async fn observe_with<T>(
 }
 
 async fn observe_with_parent<T>(
-    sender: &mpsc::Sender<Record>,
+    sender: &TraceSender,
     parent: Option<Context>,
     operation: Operation,
     future: impl Future<Output = T>,
@@ -499,13 +497,10 @@ async fn observe_with_parent<T>(
 
 /// Fixed-name counters for the protected metrics endpoints.
 pub fn render_export_metrics() -> String {
-    let queue = SENDER.get().map_or(0, |sender| {
-        if sender.is_closed() {
-            0
-        } else {
-            sender.max_capacity() - sender.capacity()
-        }
-    });
+    let queued = SENDER.get().map_or(0, TraceSender::queued);
+    let counts = SENDER
+        .get()
+        .map_or(QueueCounts::default(), TraceSender::counts);
     format!(
         concat!(
             "# TYPE apexes_trace_dropped_spans_total counter\napexes_trace_dropped_spans_total {}\n",
@@ -516,17 +511,25 @@ pub fn render_export_metrics() -> String {
             "# TYPE apexes_trace_export_confirmed_spans_total counter\napexes_trace_export_confirmed_spans_total {}\n",
             "# TYPE apexes_trace_export_rejected_spans_total counter\napexes_trace_export_rejected_spans_total {}\n",
             "# TYPE apexes_trace_export_unconfirmed_spans_total counter\napexes_trace_export_unconfirmed_spans_total {}\n",
-            "# TYPE apexes_trace_export_batches_total counter\napexes_trace_export_batches_total {}\n"
+            "# TYPE apexes_trace_export_batches_total counter\napexes_trace_export_batches_total {}\n",
+            "# TYPE apexes_trace_queue_admitted_spans_total counter\napexes_trace_queue_admitted_spans_total {}\n",
+            "# TYPE apexes_trace_queue_full_spans_total counter\napexes_trace_queue_full_spans_total {}\n",
+            "# TYPE apexes_trace_queue_closed_spans_total counter\napexes_trace_queue_closed_spans_total {}\n",
+            "# TYPE apexes_trace_queue_abandoned_spans_total counter\napexes_trace_queue_abandoned_spans_total {}\n"
         ),
-        dropped_spans(),
+        counts.dropped(),
         failed_export_spans(),
         u8::from(DELIVERY.active.load(Ordering::Relaxed)),
-        queue,
+        queued,
         DELIVERY.in_flight.load(Ordering::Relaxed),
         DELIVERY.confirmed.load(Ordering::Relaxed),
         DELIVERY.rejected.load(Ordering::Relaxed),
         DELIVERY.unconfirmed.load(Ordering::Relaxed),
-        DELIVERY.batches.load(Ordering::Relaxed)
+        DELIVERY.batches.load(Ordering::Relaxed),
+        counts.admitted,
+        counts.full,
+        counts.closed,
+        counts.abandoned
     )
 }
 
@@ -555,7 +558,7 @@ mod tests {
 
     #[tokio::test]
     async fn awaited_ems_oms_exchange_chain_exports_only_allowlisted_fields() {
-        let (sender, mut receiver) = mpsc::channel(8);
+        let (sender, mut receiver) = queue::channel(8);
         let secret = "PRIVATE-EXCHANGE-TOKEN";
         let result = observe_with(&sender, Operation::EmsDispatch, async {
             let parent = current().unwrap();
@@ -571,9 +574,9 @@ mod tests {
         .await;
         assert_eq!(result, secret);
         assert_eq!(current(), None);
-        let exchange = receiver.try_recv().unwrap();
-        let oms = receiver.try_recv().unwrap();
-        let ems = receiver.try_recv().unwrap();
+        let exchange = receiver.try_recv().unwrap().into_record();
+        let oms = receiver.try_recv().unwrap().into_record();
+        let ems = receiver.try_recv().unwrap().into_record();
         assert_eq!(exchange.parent, Some(oms.context));
         assert_eq!(oms.parent, Some(ems.context));
         assert_eq!(ems.parent, None);
@@ -591,7 +594,7 @@ mod tests {
 
     #[tokio::test]
     async fn selected_parent_overrides_ambient_and_restores_it_after_await() {
-        let (sender, mut receiver) = mpsc::channel(8);
+        let (sender, mut receiver) = queue::channel(8);
         let remote = Context::root();
         let ambient = Context::root();
         CURRENT
@@ -614,8 +617,8 @@ mod tests {
             })
             .await;
         assert_eq!(current(), None);
-        let nested = receiver.try_recv().unwrap();
-        let local = receiver.try_recv().unwrap();
+        let nested = receiver.try_recv().unwrap().into_record();
+        let local = receiver.try_recv().unwrap().into_record();
         assert_eq!(local.parent, Some(remote));
         assert_eq!(nested.parent, Some(local.context));
         assert!(local.completed && nested.completed);
@@ -624,7 +627,7 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_parent_survives_spawn_and_cancellation_without_context_leak() {
-        let (sender, mut receiver) = mpsc::channel(8);
+        let (sender, mut receiver) = queue::channel(8);
         let remote = Context::root();
         let task = tokio::spawn(async move {
             assert!(current().is_none());
@@ -640,7 +643,7 @@ mod tests {
             assert!(current().is_none());
         });
         task.await.unwrap();
-        let record = receiver.try_recv().unwrap();
+        let record = receiver.try_recv().unwrap().into_record();
         assert_eq!(record.parent, Some(remote));
         assert_eq!(record.context.trace, remote.trace);
         assert!(!record.completed);
@@ -648,11 +651,11 @@ mod tests {
 
     #[tokio::test]
     async fn full_queue_does_not_block_operation_and_cancelled_span_is_recorded() {
-        let (sender, mut receiver) = mpsc::channel(1);
+        let (sender, mut receiver) = queue::channel(1);
         observe_with(&sender, Operation::OmsSubmit, async {}).await;
         let returned = observe_with(&sender, Operation::OmsSubmit, async { 42 }).await;
         assert_eq!(returned, 42);
-        assert!(receiver.try_recv().unwrap().completed);
+        assert!(receiver.try_recv().unwrap().into_record().completed);
         assert!(receiver.try_recv().is_err());
         let timed = tokio::time::timeout(
             Duration::from_millis(1),
@@ -664,8 +667,193 @@ mod tests {
         )
         .await;
         assert!(timed.is_err());
-        assert!(!receiver.try_recv().unwrap().completed);
+        assert!(!receiver.try_recv().unwrap().into_record().completed);
         assert_eq!(current(), None);
+    }
+
+    #[tokio::test]
+    async fn admission_full_queue_and_closed_queue_are_independent() {
+        let (sender, mut receiver) = queue::channel(2);
+        for _ in 0..2 {
+            observe_with(&sender, Operation::GatewayStream, async {}).await;
+        }
+        assert_eq!(sender.queued(), 2);
+        assert_eq!(
+            sender.counts(),
+            QueueCounts {
+                admitted: 2,
+                ..Default::default()
+            }
+        );
+        let result = observe_with(&sender, Operation::EngineCommand, async { 42 }).await;
+        assert_eq!(result, 42);
+        assert_eq!(sender.counts().full, 1);
+        assert_eq!(sender.counts().dropped(), 1);
+        let consumed = receiver.try_recv().unwrap().into_record();
+        assert!(consumed.completed);
+        drop(consumed);
+        assert_eq!(sender.counts().abandoned, 0);
+        observe_with(&sender, Operation::OmsSubmit, async {}).await;
+        assert_eq!(sender.counts().admitted, 3);
+        drop(receiver);
+        assert_eq!(sender.queued(), 0);
+        assert!(sender.is_closed());
+        assert_eq!(sender.counts().abandoned, 2);
+        observe_with(&sender, Operation::ExchangeSubmit, async {}).await;
+        assert_eq!(
+            sender.counts(),
+            QueueCounts {
+                admitted: 3,
+                full: 1,
+                closed: 1,
+                abandoned: 2
+            }
+        );
+        assert_eq!(sender.counts().dropped(), 2);
+    }
+
+    #[tokio::test]
+    async fn never_polled_worker_abandons_all_queued_spans_without_export_attempt() {
+        let (sender, receiver) = queue::channel(4);
+        for _ in 0..4 {
+            observe_with(&sender, Operation::GatewayStream, async {}).await;
+        }
+        let metrics = DeliveryMetrics::default();
+        let failed = AtomicU64::new(0);
+        let worker = export_worker(
+            local_client().unwrap(),
+            COLLECTOR,
+            Service::MarketGateway,
+            receiver,
+            &metrics,
+            &failed,
+        );
+        drop(worker);
+        assert_eq!(sender.counts().admitted, 4);
+        assert_eq!(sender.counts().abandoned, 4);
+        assert_eq!(sender.counts().dropped(), 0);
+        assert_eq!(sender.queued(), 0);
+        assert!(!metrics.active.load(Ordering::Relaxed));
+        assert_eq!(metrics.batches.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.unconfirmed.load(Ordering::Relaxed), 0);
+        assert_eq!(failed.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_with_a_full_batch_and_queued_tail_reconciles_separately() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let collector = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/slow"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .mount(&collector)
+            .await;
+        let (sender, receiver) = queue::channel(BATCH + 3);
+        for _ in 0..BATCH + 3 {
+            observe_with(&sender, Operation::GatewayStream, async {}).await;
+        }
+        observe_with(&sender, Operation::GatewayStream, async {}).await;
+        let metrics = DeliveryMetrics::default();
+        let failed = AtomicU64::new(0);
+        let endpoint = format!("{}/slow", collector.uri());
+        let mut worker = Box::pin(export_worker(
+            local_client().unwrap(),
+            &endpoint,
+            Service::MarketGateway,
+            receiver,
+            &metrics,
+            &failed,
+        ));
+        tokio::select! {
+            _ = &mut worker => panic!("worker ended unexpectedly"),
+            _ = async { while metrics.in_flight.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            } } => {}
+        }
+        assert_eq!(metrics.in_flight.load(Ordering::Relaxed), BATCH as u64);
+        assert_eq!(sender.queued(), 3);
+        observe_with(&sender, Operation::EngineCommand, async {}).await;
+        drop(worker);
+        observe_with(&sender, Operation::EngineCommand, async {}).await;
+        let counts = sender.counts();
+        assert_eq!(
+            counts,
+            QueueCounts {
+                admitted: BATCH as u64 + 4,
+                full: 1,
+                closed: 1,
+                abandoned: 4
+            }
+        );
+        assert_eq!(metrics.unconfirmed.load(Ordering::Relaxed), BATCH as u64);
+        assert_eq!(failed.load(Ordering::Relaxed), BATCH as u64);
+        assert_eq!(metrics.batches.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.confirmed.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.rejected.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            counts.admitted,
+            counts.abandoned + metrics.unconfirmed.load(Ordering::Relaxed)
+        );
+        assert_eq!(sender.queued(), 0);
+        assert_eq!(metrics.in_flight.load(Ordering::Relaxed), 0);
+        assert!(!metrics.active.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_producers_and_receiver_drop_reconcile_every_attempt() {
+        let (sender, receiver) = queue::channel(32);
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(5));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let sender = sender.clone();
+            let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                // Ensure some queued observations before concurrent shutdown.
+                for _ in 0..8 {
+                    observe_with(&sender, Operation::OmsSubmit, async {}).await;
+                }
+                barrier.wait().await;
+                for i in 0..256 {
+                    assert_eq!(
+                        observe_with(&sender, Operation::OmsSubmit, async { i }).await,
+                        i
+                    );
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+        barrier.wait().await;
+        drop(receiver);
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let counts = sender.counts();
+        assert_eq!(counts.admitted, 32);
+        assert_eq!(counts.abandoned, counts.admitted);
+        assert_eq!(counts.admitted + counts.dropped(), 4 * (8 + 256));
+        assert!(counts.closed > 0);
+        assert_eq!(sender.queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_span_is_admitted_and_abandoned_like_completed_span() {
+        let (sender, receiver) = queue::channel(2);
+        let timed = tokio::time::timeout(
+            Duration::from_millis(1),
+            observe_with(
+                &sender,
+                Operation::EngineCommand,
+                std::future::pending::<()>(),
+            ),
+        )
+        .await;
+        assert!(timed.is_err());
+        observe_with(&sender, Operation::EngineCommand, async {}).await;
+        assert_eq!(sender.counts().admitted, 2);
+        drop(receiver);
+        assert_eq!(sender.counts().abandoned, 2);
+        assert_eq!(sender.counts().dropped(), 0);
     }
 
     #[tokio::test]
@@ -682,10 +870,13 @@ mod tests {
             .expect(2)
             .mount(&collector)
             .await;
-        let (sender, receiver) = mpsc::channel(QUEUE);
+        let (sender, receiver) = queue::channel(QUEUE);
         for _ in 0..(BATCH + 2) {
             observe_with(&sender, Operation::GatewayStream, async {}).await;
         }
+        let counts = sender.counts();
+        assert_eq!(counts.admitted, (BATCH + 2) as u64);
+        assert_eq!(counts.abandoned, 0);
         drop(sender);
         let metrics = DeliveryMetrics::default();
         let failed = AtomicU64::new(0);
@@ -727,7 +918,7 @@ mod tests {
             )
             .mount(&collector)
             .await;
-        let (sender, receiver) = mpsc::channel(QUEUE);
+        let (sender, receiver) = queue::channel(QUEUE);
         observe_with(&sender, Operation::GatewayStream, async {}).await;
         let metrics = DeliveryMetrics::default();
         let failed = AtomicU64::new(0);
@@ -827,9 +1018,9 @@ mod tests {
         use wiremock::matchers::{body_json, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let (sender, mut receiver) = mpsc::channel(1);
+        let (sender, mut receiver) = queue::channel(1);
         observe_with(&sender, Operation::GatewayStream, async {}).await;
-        let batch = [receiver.try_recv().unwrap()];
+        let batch = [receiver.try_recv().unwrap().into_record()];
         let collector = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/traces"))
@@ -873,14 +1064,14 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let (sender, mut receiver) = mpsc::channel(3);
+        let (sender, mut receiver) = queue::channel(3);
         for _ in 0..3 {
             observe_with(&sender, Operation::GatewayStream, async {}).await;
         }
         let batch = [
-            receiver.try_recv().unwrap(),
-            receiver.try_recv().unwrap(),
-            receiver.try_recv().unwrap(),
+            receiver.try_recv().unwrap().into_record(),
+            receiver.try_recv().unwrap().into_record(),
+            receiver.try_recv().unwrap().into_record(),
         ];
         let collector = MockServer::start().await;
         let client = local_client().unwrap();
