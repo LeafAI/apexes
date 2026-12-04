@@ -171,3 +171,62 @@ native NATS 2.15.3 binary. The mTLS scenario successfully connected and queried
 JetStream with a direct-issued client certificate, and refused absent and
 server-purpose-only certificates. This does not qualify VPN, leased-line,
 firewall/DDoS controls, physical multi-host behavior, or production PKI.
+
+## Native engine mTLS listener (#276)
+
+The engine now supports direct mutual TLS on its own `/session/ws` and
+`/metrics` HTTP listener. The default remains loopback HTTP so existing local
+launches and the separately qualified Nginx edge are unchanged. To enable
+direct mTLS, stage a server certificate/key, a dedicated client issuing CA
+and that CA's current signed CRL, then set all four variables together:
+
+```sh
+export APEXES_ENGINE_BIND=127.0.0.1:9100
+export APEXES_ENGINE_TLS_CERT_FILE=/private/apexes-engine/tls/server.crt
+export APEXES_ENGINE_TLS_KEY_FILE=/private/apexes-engine/tls/server.key
+export APEXES_ENGINE_TLS_CLIENT_CA_FILE=/private/apexes-engine/tls/client-ca.crt
+export APEXES_ENGINE_TLS_CLIENT_CRL_FILE=/private/apexes-engine/tls/client-ca.crl
+```
+
+All four TLS variables must be set or all omitted. Partial configuration,
+malformed PEM, mismatched server key/certificate, an invalid CA/CRL or unsafe
+file metadata fails engine startup. The four files must be absolute paths in a
+private parent directory owned by the engine identity. Files must be owned by
+that identity, singly linked, non-symlink regular files; the server private
+key must be mode `0400` or `0600`. The loader opens with no-follow semantics,
+bounds each file to 256 KiB and verifies the file identity did not change
+while being read. The client CA and CRL must each contain exactly one PEM
+object. Keep issuing CA keys off the engine host.
+
+The listener requires a client certificate chaining to the dedicated client
+CA, with revocation checked against the supplied CRL and CRL expiry enforced.
+Unknown revocation status is an error. TLS 1.2/1.3 are enabled; the listener
+uses HTTP/1.1 for the existing WebSocket route, disables session caching,
+TLS 1.3 tickets and early data so a new connection must re-present a currently
+valid client certificate. Handshakes time out after five seconds, HTTP headers
+are capped at 32 and 16 KiB with a ten-second read timeout, and the listener
+caps concurrent TLS connections at 256. The application bearer token
+remains mandatory for `/session/ws` and `/metrics`; a client certificate is
+transport identity, not an operator role or trading permission.
+
+The TLS configuration is loaded once at process startup. To apply a new CRL
+or certificate, stage and preflight the replacement bundle, stop the engine,
+replace the bundle, restart, then verify both an authorized client and a
+revoked/absent client. Terminate old upgraded connections during revocation;
+replacing files does not reauthenticate established sessions. Do not point the
+existing Nginx edge's `proxy_pass http://...` upstream at this native mTLS
+listener: that template intentionally terminates TLS at Nginx and uses a
+loopback HTTP upstream. Nginx-to-engine upstream mTLS, direct TLS for every
+market-data gateway path, remote VPN/firewall/DDoS infrastructure, automated
+certificate issuance/rotation and physical multi-host qualification remain
+open. The feature row remains In Progress.
+
+The synthetic engine test generates a fresh local PKI and verifies the direct
+TLS transport, WebSocket upgrade, independent bearer authorization, wrong
+server CA/hostname, absent/foreign/expired/revoked/wrong-purpose client
+certificates, and unsafe key-file hardlink/symlink/permission refusals:
+
+```sh
+cargo test --locked -p apexes-engine mtls::tests --lib -- --test-threads=1
+cargo clippy --locked -p apexes-engine --all-targets -- -D warnings
+```
