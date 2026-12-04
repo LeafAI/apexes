@@ -12,6 +12,9 @@ use super::attribution::{
 
 pub type Amounts = BTreeMap<String, Decimal>;
 
+/// Bound on executions carried by one atomic account journal command.
+pub const MAX_FILL_BATCH_SIZE: usize = 512;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reservation {
@@ -65,6 +68,14 @@ pub enum CapitalCommand {
         order: Uuid,
         strategy: String,
         execution: ExecutionDebit,
+    },
+    /// One authoritative order snapshot containing multiple executions.
+    /// The batch is applied atomically: any conflicting or over-budget fill
+    /// freezes admission without committing a partial balance update.
+    FillBatch {
+        order: Uuid,
+        strategy: String,
+        executions: Vec<ExecutionDebit>,
     },
     RequestCancel {
         order: Uuid,
@@ -573,6 +584,25 @@ impl AccountCapitalState {
                 self.fills
                     .insert(execution.fill_id.clone(), (*order, execution.clone()));
             }
+            CapitalCommand::FillBatch {
+                order,
+                strategy,
+                executions,
+            } => {
+                if executions.is_empty() || executions.len() > MAX_FILL_BATCH_SIZE {
+                    return CapitalOutcome::Refused;
+                }
+                for execution in executions {
+                    let outcome = self.transition(&CapitalCommand::Fill {
+                        order: *order,
+                        strategy: strategy.clone(),
+                        execution: execution.clone(),
+                    });
+                    if outcome != CapitalOutcome::Applied {
+                        return outcome;
+                    }
+                }
+            }
             CapitalCommand::RequestCancel { order, strategy } => {
                 let Some(r) = self.reservations.get_mut(order) else {
                     return CapitalOutcome::Refused;
@@ -768,6 +798,149 @@ mod tests {
             }),
             CapitalOutcome::Refused
         );
+    }
+    #[test]
+    fn fill_batch_commits_all_native_fees_and_deduplicates_exact_retries() {
+        let mut state = AccountCapitalState::new(Amounts::from([
+            ("USDT".into(), dec!(100)),
+            ("BNB".into(), dec!(2)),
+        ]))
+        .unwrap();
+        let order = Uuid::from_u128(31);
+        assert_eq!(
+            state.apply(&reserve(order, "alpha", dec!(80))),
+            CapitalOutcome::Applied
+        );
+        let executions = vec![
+            ExecutionDebit {
+                fill_id: "venue/BTCUSDT/31".into(),
+                spent: dec!(20),
+                received: dec!(1),
+                fees: Amounts::from([("USDT".into(), dec!(1)), ("BNB".into(), dec!(0.1))]),
+            },
+            ExecutionDebit {
+                fill_id: "venue/BTCUSDT/32".into(),
+                spent: dec!(20),
+                received: dec!(1),
+                fees: Amounts::from([("USDT".into(), dec!(1)), ("BNB".into(), dec!(0.1))]),
+            },
+        ];
+        let batch = CapitalCommand::FillBatch {
+            order,
+            strategy: "alpha".into(),
+            executions: executions.clone(),
+        };
+        assert_eq!(state.apply(&batch), CapitalOutcome::Applied);
+        let after = state.clone();
+        assert_eq!(state.apply(&batch), CapitalOutcome::Applied);
+        assert_eq!(state, after);
+        assert_eq!(state.balances()["USDT"], dec!(58));
+        assert_eq!(state.balances()["BTC"], dec!(2));
+        assert_eq!(state.balances()["BNB"], dec!(1.8));
+        assert_eq!(state.reservations()[&order].fills.len(), 2);
+        assert_eq!(state.available("USDT"), Some(dec!(20)));
+    }
+
+    #[test]
+    fn over_budget_later_fill_freezes_batch_without_partial_debits() {
+        let opening = Amounts::from([("USDT".into(), dec!(100)), ("BNB".into(), dec!(2))]);
+        let mut state = AccountCapitalState::new(opening.clone()).unwrap();
+        let order = Uuid::from_u128(32);
+        assert_eq!(
+            state.apply(&reserve(order, "alpha", dec!(50))),
+            CapitalOutcome::Applied
+        );
+        let batch = CapitalCommand::FillBatch {
+            order,
+            strategy: "alpha".into(),
+            executions: vec![
+                ExecutionDebit {
+                    fill_id: "venue/BTCUSDT/33".into(),
+                    spent: dec!(10),
+                    received: dec!(1),
+                    fees: Amounts::new(),
+                },
+                ExecutionDebit {
+                    fill_id: "venue/BTCUSDT/34".into(),
+                    spent: dec!(45),
+                    received: dec!(1),
+                    fees: Amounts::new(),
+                },
+            ],
+        };
+        assert_eq!(state.apply(&batch), CapitalOutcome::Frozen);
+        assert!(state.frozen());
+        assert_eq!(state.balances(), &opening);
+        assert!(state.reservations()[&order].fills.is_empty());
+        assert_eq!(state.reservations()[&order].remaining["USDT"], dec!(50));
+    }
+
+    #[test]
+    fn conflicting_fill_identity_in_batch_freezes_without_partial_debits() {
+        let opening = Amounts::from([("USDT".into(), dec!(100)), ("BNB".into(), dec!(2))]);
+        let mut state = AccountCapitalState::new(opening.clone()).unwrap();
+        let order = Uuid::from_u128(34);
+        assert_eq!(
+            state.apply(&reserve(order, "alpha", dec!(50))),
+            CapitalOutcome::Applied
+        );
+        let command = CapitalCommand::FillBatch {
+            order,
+            strategy: "alpha".into(),
+            executions: vec![
+                ExecutionDebit {
+                    fill_id: "venue/BTCUSDT/conflict".into(),
+                    spent: dec!(10),
+                    received: dec!(1),
+                    fees: Amounts::new(),
+                },
+                ExecutionDebit {
+                    fill_id: "venue/BTCUSDT/conflict".into(),
+                    spent: dec!(11),
+                    received: dec!(1),
+                    fees: Amounts::new(),
+                },
+            ],
+        };
+        assert_eq!(state.apply(&command), CapitalOutcome::Frozen);
+        assert!(state.frozen());
+        assert_eq!(state.balances(), &opening);
+        assert!(state.reservations()[&order].fills.is_empty());
+    }
+
+    #[test]
+    fn invalid_batch_size_is_refused_without_freezing_account() {
+        let mut state = AccountCapitalState::new(Amounts::from([
+            ("USDT".into(), dec!(100)),
+            ("BNB".into(), dec!(2)),
+        ]))
+        .unwrap();
+        let order = Uuid::from_u128(33);
+        assert_eq!(
+            state.apply(&reserve(order, "alpha", dec!(50))),
+            CapitalOutcome::Applied
+        );
+        let command = CapitalCommand::FillBatch {
+            order,
+            strategy: "alpha".into(),
+            executions: Vec::new(),
+        };
+        assert_eq!(state.apply(&command), CapitalOutcome::Refused);
+        let oversized = CapitalCommand::FillBatch {
+            order,
+            strategy: "alpha".into(),
+            executions: (0..=MAX_FILL_BATCH_SIZE)
+                .map(|index| ExecutionDebit {
+                    fill_id: format!("venue/BTCUSDT/{index}"),
+                    spent: dec!(1),
+                    received: dec!(1),
+                    fees: Amounts::new(),
+                })
+                .collect(),
+        };
+        assert_eq!(state.apply(&oversized), CapitalOutcome::Refused);
+        assert!(!state.frozen());
+        assert_eq!(state.balances()["USDT"], dec!(100));
     }
 }
 

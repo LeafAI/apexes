@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use apexes_oms::account_capital::{
-    AccountCapitalState, AccountCapitalStore, Amounts, CapitalCommand, CapitalOutcome,
-    ExecutionDebit, StrategyAllocations, StrategyCapitalClient, StrategyReservation,
+    AccountCapitalState, AccountCapitalStore, Amounts, CapitalOutcome, ExecutionDebit,
+    StrategyAllocations, StrategyCapitalClient, StrategyReservation,
 };
 use apexes_risk::portfolio::{AssetExposureLimit, PortfolioLimits};
 use rust_decimal::Decimal;
@@ -166,12 +166,40 @@ async fn strategy_isolation_fee_attribution_and_restart() {
     let other = Uuid::new_v4();
     let mut buy = request(order, dec!(30), dec!(1));
     buy.budget.insert("BNB".into(), dec!(0.5));
+    let reservation_operation = alpha.reservation_operation_id(order);
     assert_eq!(
-        alpha.reserve(Uuid::new_v4(), buy).await.unwrap(),
+        alpha.reserve(buy.clone()).await.unwrap(),
         CapitalOutcome::Applied
     );
     assert_eq!(
-        beta.reserve(Uuid::new_v4(), request(other, dec!(51), dec!(0.1)))
+        alpha.reserve(buy.clone()).await.unwrap(),
+        CapitalOutcome::Applied
+    );
+    let mut changed_budget = buy;
+    changed_budget.budget.insert("USDT".into(), dec!(31));
+    assert!(alpha.reserve(changed_budget).await.is_err());
+    assert_ne!(
+        alpha.fill_batch_operation_id(
+            order,
+            &[ExecutionDebit {
+                fill_id: "venue/BTCUSDT/attribution".into(),
+                spent: dec!(1),
+                received: dec!(0.1),
+                fees: Amounts::new(),
+            }]
+        ),
+        beta.fill_batch_operation_id(
+            order,
+            &[ExecutionDebit {
+                fill_id: "venue/BTCUSDT/attribution".into(),
+                spent: dec!(1),
+                received: dec!(0.1),
+                fees: Amounts::new(),
+            }]
+        )
+    );
+    assert_eq!(
+        beta.reserve(request(other, dec!(51), dec!(0.1)))
             .await
             .unwrap(),
         CapitalOutcome::Refused
@@ -180,37 +208,51 @@ async fn strategy_isolation_fee_attribution_and_restart() {
     let mut wrong_fee_asset = request(other, dec!(20), dec!(0.1));
     wrong_fee_asset.budget.insert("BNB".into(), dec!(0.1));
     assert_eq!(
-        beta.reserve(Uuid::new_v4(), wrong_fee_asset).await.unwrap(),
+        beta.reserve(wrong_fee_asset).await.unwrap(),
         CapitalOutcome::Refused
     );
     // Sufficient strategy cash, but combined pending exposure is excessive.
     assert_eq!(
-        beta.reserve(Uuid::new_v4(), request(other, dec!(20), dec!(0.6)))
+        beta.reserve(request(other, dec!(20), dec!(0.6)))
             .await
             .unwrap(),
         CapitalOutcome::Refused
     );
     assert_eq!(
-        beta.request_cancel(Uuid::new_v4(), order).await.unwrap(),
+        beta.request_cancel(order).await.unwrap(),
         CapitalOutcome::Refused
     );
-    let fill = CapitalCommand::Fill {
-        order,
-        strategy: "alpha".into(),
-        execution: ExecutionDebit {
-            fill_id: "venue/BTCUSDT/attribution".into(),
-            spent: dec!(20),
-            received: dec!(0.2),
+    let fills = vec![
+        ExecutionDebit {
+            fill_id: "venue/BTCUSDT/attribution-1".into(),
+            spent: dec!(10),
+            received: dec!(0.1),
             fees: Amounts::from([
-                ("USDT".into(), dec!(1)),
-                ("BTC".into(), dec!(0.01)),
-                ("BNB".into(), dec!(0.1)),
+                ("USDT".into(), dec!(0.5)),
+                ("BTC".into(), dec!(0.005)),
+                ("BNB".into(), dec!(0.05)),
             ]),
         },
-    };
+        ExecutionDebit {
+            fill_id: "venue/BTCUSDT/attribution-2".into(),
+            spent: dec!(10),
+            received: dec!(0.1),
+            fees: Amounts::from([
+                ("USDT".into(), dec!(0.5)),
+                ("BTC".into(), dec!(0.005)),
+                ("BNB".into(), dec!(0.05)),
+            ]),
+        },
+    ];
+    let fill_operation = alpha.fill_batch_operation_id(order, &fills);
+    let reversed_fills = fills.iter().cloned().rev().collect::<Vec<_>>();
+    assert_eq!(
+        fill_operation,
+        alpha.fill_batch_operation_id(order, &reversed_fills)
+    );
     for _ in 0..2 {
         assert_eq!(
-            store.apply(&account, Uuid::new_v4(), &fill).await.unwrap(),
+            alpha.record_fills(order, fills.clone()).await.unwrap(),
             CapitalOutcome::Applied
         );
     }
@@ -220,7 +262,7 @@ async fn strategy_isolation_fee_attribution_and_restart() {
     assert_eq!(report.balances["BNB"], dec!(0.9));
     assert_eq!(report.available["USDT"], dec!(20));
     assert_eq!(report.reference_pnl, dec!(-3));
-    assert_eq!(report.fills.len(), 1);
+    assert_eq!(report.fills.len(), 2);
     assert_eq!(report.fees["BNB"], dec!(0.1));
     let untouched = beta.inspect().await.unwrap();
     assert_eq!(untouched.balances, untouched.opening);
@@ -228,32 +270,43 @@ async fn strategy_isolation_fee_attribution_and_restart() {
     assert!(untouched.fills.is_empty());
     assert_eq!(untouched.reference_pnl, Decimal::ZERO);
     assert_eq!(
-        alpha.request_cancel(Uuid::new_v4(), order).await.unwrap(),
+        alpha.request_cancel(order).await.unwrap(),
         CapitalOutcome::Applied
     );
     assert_eq!(
-        beta.reserve(Uuid::new_v4(), request(other, dec!(20), dec!(0.6)))
+        beta.reserve(request(other, dec!(20), dec!(0.6)))
             .await
             .unwrap(),
         CapitalOutcome::Refused
     );
+    let incomplete_fills = BTreeSet::new();
     assert_eq!(
-        store
-            .apply(
-                &account,
-                Uuid::new_v4(),
-                &CapitalCommand::Terminal {
-                    order,
-                    strategy: "alpha".into(),
-                    expected_fills: BTreeSet::from(["venue/BTCUSDT/attribution".into()]),
-                }
-            )
+        alpha
+            .confirm_terminal(order, incomplete_fills)
+            .await
+            .unwrap(),
+        CapitalOutcome::Refused
+    );
+    assert_eq!(alpha.inspect().await.unwrap().available["USDT"], dec!(20));
+    let expected_fills = BTreeSet::from([
+        "venue/BTCUSDT/attribution-1".into(),
+        "venue/BTCUSDT/attribution-2".into(),
+    ]);
+    let terminal_operation = alpha.terminal_operation_id(order, &expected_fills);
+    assert_eq!(
+        alpha
+            .confirm_terminal(order, expected_fills.clone())
             .await
             .unwrap(),
         CapitalOutcome::Applied
     );
+    let settled = alpha.reservation(order).await.unwrap().unwrap();
+    assert!(settled.terminal);
+    assert!(settled.remaining.is_empty());
+    assert_eq!(settled.fills, expected_fills);
+    assert!(beta.reservation(order).await.unwrap().is_none());
     assert_eq!(
-        beta.reserve(Uuid::new_v4(), request(other, dec!(20), dec!(0.6)))
+        beta.reserve(request(other, dec!(20), dec!(0.6)))
             .await
             .unwrap(),
         CapitalOutcome::Applied
@@ -284,6 +337,37 @@ async fn strategy_isolation_fee_attribution_and_restart() {
         .await
         .unwrap();
     let state = restarted.verify(&account).await.unwrap();
+    let restarted_alpha =
+        StrategyCapitalClient::bind(restarted.clone(), account.clone(), "alpha".into())
+            .await
+            .unwrap();
+    assert_eq!(
+        restarted_alpha.reservation_operation_id(order),
+        reservation_operation
+    );
+    assert_eq!(
+        restarted_alpha.fill_batch_operation_id(order, &fills),
+        fill_operation
+    );
+    assert_eq!(
+        restarted_alpha.terminal_operation_id(order, &expected_fills),
+        terminal_operation
+    );
+    assert_eq!(
+        restarted_alpha
+            .record_fills(order, reversed_fills.clone())
+            .await
+            .unwrap(),
+        CapitalOutcome::Applied
+    );
+    assert_eq!(
+        restarted_alpha
+            .confirm_terminal(order, expected_fills.clone())
+            .await
+            .unwrap(),
+        CapitalOutcome::Applied
+    );
+    assert_eq!(restarted.verify(&account).await.unwrap(), state);
     assert_eq!(state.strategy_attribution("alpha").unwrap(), expected_alpha);
     assert_eq!(
         restarted.attribution_review(&account).await.unwrap(),
@@ -315,8 +399,8 @@ async fn independent_clients_race_under_shared_portfolio_limit() {
         .await
         .unwrap();
     let (a, b) = tokio::join!(
-        alpha.reserve(Uuid::new_v4(), request(Uuid::new_v4(), dec!(20), dec!(1))),
-        beta.reserve(Uuid::new_v4(), request(Uuid::new_v4(), dec!(20), dec!(1)))
+        alpha.reserve(request(Uuid::new_v4(), dec!(20), dec!(1))),
+        beta.reserve(request(Uuid::new_v4(), dec!(20), dec!(1)))
     );
     assert!(matches!(
         (a.unwrap(), b.unwrap()),

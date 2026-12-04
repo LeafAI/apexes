@@ -22,6 +22,55 @@ Available capital is the sum of current ledger balances less all
 nonterminal reservations, per native asset. There is no conversion
 between assets or use of nominal portfolio value as available funds.
 
+## Bound strategy command surface
+
+`StrategyCapitalClient::bind` verifies the account journal and fixes one
+strategy identity for the client's lifetime. Its `reserve`, `record_fill`,
+`record_fills`, `request_cancel`, and `confirm_terminal` methods are the only strategy-scoped
+command surface; callers do not pass a strategy name on each transition.
+Operation IDs are derived from the account, strategy, command domain, and
+stable order/fill identity. A restart or uncertain commit can therefore retry
+the same operation without generating a new journal effect. Terminal IDs also
+commit to the complete sorted fill set, so a retry with incomplete or changed
+execution evidence cannot reuse a prior terminal receipt.
+
+`record_fills` applies a bounded authoritative order snapshot as one journal
+transition. A conflicting duplicate fill ID or over-budget member freezes
+the account without committing earlier members of the batch. Identical
+duplicate rows are canonicalized away, and the batch
+operation identity is stable regardless of input ordering.
+
+`request_cancel` is deliberately not a release operation. `confirm_terminal`
+requires the exact complete account-wide fill identity set and releases only
+the remaining reservation after the ledger validates it. Clients must pass
+venue-authoritative executions, including every native fee debit; a caller's
+strategy identity is bound at client construction and cannot be changed by a
+per-command argument.
+
+The client also exposes `available_balances()` and `reservation(order)` as
+strategy-scoped recovery reads. The latter returns the same durable order
+reservation after a process restart, including its complete fill identities,
+cancellation marker and terminal state. An order owned by another strategy
+is reported as absent rather than leaking its reservation details.
+
+A typical cooperating-client lifecycle is:
+
+```rust
+let client = StrategyCapitalClient::bind(store, account_id, strategy_id).await?;
+let admission = client.reserve(reservation).await?;
+if admission != CapitalOutcome::Applied {
+    return Err("capital admission refused".into());
+}
+// Dispatch is owned by the integrating application, not this ledger.
+client.record_fills(order_id, authoritative_execution_batch).await?;
+client.request_cancel(order_id).await?; // does not free capital
+client.confirm_terminal(order_id, complete_account_fill_ids).await?;
+```
+
+This API makes journal retries stable and strategy-scoped, but the caller
+still owns exchange dispatch ordering and must not treat a reservation as a
+proof that the exchange accepted an order.
+
 ## Reservation, fill and terminal boundaries
 
 - Reserve an immutable order ID, stable strategy identity, spend asset,

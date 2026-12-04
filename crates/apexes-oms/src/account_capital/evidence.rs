@@ -129,7 +129,7 @@ impl CapitalJournalEvidence {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account_capital::{AccountCapitalState, Amounts, CapitalCommand};
+    use crate::account_capital::{AccountCapitalState, Amounts, CapitalCommand, ExecutionDebit};
     use rust_decimal::Decimal;
 
     fn fixture() -> (CapitalJournalEvidence, JournalSelection) {
@@ -144,6 +144,16 @@ mod tests {
                 spend_asset: "USDT".into(),
                 receive_asset: "BTC".into(),
                 budget: Amounts::from([("USDT".into(), Decimal::from(10))]),
+            },
+            CapitalCommand::FillBatch {
+                order,
+                strategy: "fixture".into(),
+                executions: vec![ExecutionDebit {
+                    fill_id: "venue/BTCUSDT/fixture".into(),
+                    spent: Decimal::from(2),
+                    received: Decimal::ONE,
+                    fees: Amounts::from([("USDT".into(), Decimal::new(1, 1))]),
+                }],
             },
             CapitalCommand::RequestCancel {
                 order,
@@ -165,7 +175,7 @@ mod tests {
         let evidence = CapitalJournalEvidence {
             schema_version: 1,
             account: "offline-fixture".into(),
-            sequence: 2,
+            sequence: 3,
             genesis,
             stored: serde_json::to_string(&state).unwrap(),
             journal,
@@ -191,9 +201,14 @@ mod tests {
     fn offline_report_round_trip_and_selected_identity() {
         let (evidence, selected) = fixture();
         let report = evidence.verify(&selected).unwrap();
-        assert_eq!(report.sequence, 2);
+        assert_eq!(report.sequence, 3);
         assert_eq!(report.working_orders, 1);
-        assert_eq!(report.applied, 2);
+        assert_eq!(report.applied, 3);
+        assert_eq!(report.unique_fills, 1);
+        assert_eq!(report.gross_spent["USDT"], Decimal::from(2));
+        assert_eq!(report.fees["USDT"], Decimal::new(1, 1));
+        assert_eq!(report.closing["USDT"], Decimal::new(979, 1));
+        assert_eq!(report.closing["BTC"], Decimal::ONE);
         let raw = evidence.encode(&selected).unwrap();
         let decoded = CapitalJournalEvidence::decode(raw.as_slice(), &selected).unwrap();
         assert_eq!(decoded.verify(&selected).unwrap(), report);
