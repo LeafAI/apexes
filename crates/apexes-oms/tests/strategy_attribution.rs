@@ -309,7 +309,7 @@ async fn strategy_isolation_fee_attribution_and_restart() {
     assert_eq!(settled.fills, expected_fills);
     assert!(beta.reservation(order).await.unwrap().is_none());
     assert_eq!(
-        beta.reserve(request(other, dec!(20), dec!(0.6)))
+        beta.reserve(request(final_order, dec!(20), dec!(0.6)))
             .await
             .unwrap(),
         CapitalOutcome::Applied
