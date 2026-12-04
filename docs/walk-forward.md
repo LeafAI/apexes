@@ -128,3 +128,40 @@ mismatch gating, skipped-period retention, and refusal of incomplete source
 closures before destination writes. Strict all-target Clippy passed. Historical
 market-source authenticity and unseen-market effectiveness remain unqualified;
 reproduction is not a promotion decision.
+
+## Pinned executor runtime for constrained search (F05.04)
+
+A version-2 `Experiment` base now pins a typed, content-addressed
+`RuntimeManifest` containing the exact executor-binary and dependency-lock
+hashes, toolchain release, target triple and canonical enabled-feature set.
+Use `SearchPlan::run_pinned(store, executor)` for version-2 constrained
+searches. The supplied `PinnedTrialExecutor::runtime_manifest()` must match
+the retained Runtime artifact before the first parameter combination is
+invoked. Each trial remains a version-2 experiment referencing that same
+Runtime artifact; the per-trial configuration wrapper still binds the search
+plan and parameter values, while the trusted evaluator receives the original
+fixed execution configuration and tuned parameters separately.
+
+The version-1 `SearchPlan::run` / `SearchReceipt::replay_check` closure APIs
+continue to support version-1 experiments. They refuse version-2 bases rather
+than falling back to an unchecked runtime string. Use
+`SearchReceipt::replay_check_pinned` / `verify_pinned` for read-only version-2
+reproduction. Search closure transfer also retains the Runtime artifact, so the
+full trial set can be replayed in an independently opened store after the
+source store is removed.
+
+`ValidationPlan` currently rejects version-2 pinned-runtime templates with
+`RuntimeIdentityRequired` before invoking any evaluator. Its stage-rebinding
+and holdout/stress execution path has not yet gained a
+`PinnedTrialExecutor`-attested API, so it deliberately refuses instead of
+reconstructing a version-1 experiment and silently losing runtime identity.
+Version-1 walk-forward behaviour is unchanged. F05.05 must add pinned runtime
+attestation at every training, forward, holdout and stress stage before
+version-2 walk-forward plans can be enabled.
+
+The executor trait remains a trust boundary: its manifest is a caller
+assertion, not hardware attestation or a cryptographic signature over the
+callback. The offline adapter must truthfully identify the executable it runs,
+use fresh strategy/engine/risk state per trial, and use no holdout data during
+training. Synthetic integration tests prove the identity and retention
+contract, not historical market authenticity or production suitability.

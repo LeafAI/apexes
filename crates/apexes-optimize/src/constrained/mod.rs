@@ -10,7 +10,7 @@ mod training;
 
 pub use grid::{Constraints, Metrics, ParameterGrid, Parameters, pareto_front};
 pub use retention::{
-    SearchPlan, SearchReceipt, SearchReplayCheck, TrialInput, TrialOutcome, TrialRecord,
-    TrialReplayCheck,
+    PinnedTrialExecutor, SearchPlan, SearchReceipt, SearchReplayCheck, TrialInput, TrialOutcome,
+    TrialRecord, TrialReplayCheck,
 };
 pub use training::TrainingWindow;
