@@ -336,6 +336,9 @@ struct PinnedFixtureExecutor {
     script: PathBuf,
     calls: Vec<Parameters>,
     rotate_after_first: bool,
+    diverge_first_trial: bool,
+    diverged: bool,
+    refuse_all: bool,
 }
 
 impl PinnedTrialExecutor for PinnedFixtureExecutor {
@@ -345,7 +348,17 @@ impl PinnedTrialExecutor for PinnedFixtureExecutor {
 
     fn execute_trial(&mut self, input: &TrialInput<'_>) -> Result<BacktestReport, String> {
         self.calls.push(input.params.clone());
-        let result = replay(input, &self.script);
+        if self.refuse_all {
+            return Err("fixture evaluator refusal".into());
+        }
+        let mut result = replay(input, &self.script);
+        if self.diverge_first_trial
+            && !self.diverged
+            && let Ok(report) = &mut result
+        {
+            report.overall.total_pnl += dec!(1);
+            self.diverged = true;
+        }
         if self.rotate_after_first && self.calls.len() == 1 {
             self.manifest = pinned_runtime_manifest(b"runtime-changed-after-first-trial");
         }
@@ -562,6 +575,9 @@ fn pinned_search_checks_runtime_before_execution_and_retains_version_two_for_eve
                 script: fixture.root.join("wrong-mode.drift"),
                 calls: Vec::new(),
                 rotate_after_first: false,
+                diverge_first_trial: false,
+                diverged: false,
+                refuse_all: false,
             }
         ),
         Err(ResearchError::RuntimeIdentityRequired)
@@ -572,6 +588,9 @@ fn pinned_search_checks_runtime_before_execution_and_retains_version_two_for_eve
         script: fixture.root.join("mismatched.drift"),
         calls: Vec::new(),
         rotate_after_first: false,
+        diverge_first_trial: false,
+        diverged: false,
+        refuse_all: false,
     };
     let before_mismatched_runtime = artifact_names(&fixture);
     assert!(matches!(
@@ -586,6 +605,9 @@ fn pinned_search_checks_runtime_before_execution_and_retains_version_two_for_eve
         script: fixture.root.join("pinned-search.drift"),
         calls: Vec::new(),
         rotate_after_first: false,
+        diverge_first_trial: false,
+        diverged: false,
+        refuse_all: false,
     };
     let result = plan.run_pinned(&fixture.store, &mut executor).unwrap();
     assert_eq!(executor.calls.len(), 4);
@@ -661,6 +683,9 @@ fn pinned_search_checks_runtime_before_execution_and_retains_version_two_for_eve
         script: fixture.root.join("wrong-replay.drift"),
         calls: Vec::new(),
         rotate_after_first: false,
+        diverge_first_trial: false,
+        diverged: false,
+        refuse_all: false,
     };
     assert!(matches!(
         SearchReceipt::replay_check_pinned(&fixture.store, &result, &mut replay_mismatch),
@@ -698,6 +723,9 @@ fn pinned_search_rechecks_executor_runtime_before_every_trial() {
         script: fixture.root.join("rotating-runtime.drift"),
         calls: Vec::new(),
         rotate_after_first: true,
+        diverge_first_trial: false,
+        diverged: false,
+        refuse_all: false,
     };
     let error = plan.run_pinned(&fixture.store, &mut executor).unwrap_err();
     assert!(matches!(error, ResearchError::Execution(_)));
@@ -705,7 +733,7 @@ fn pinned_search_rechecks_executor_runtime_before_every_trial() {
 }
 
 #[test]
-fn walk_forward_refuses_pinned_templates_until_all_rebound_stages_are_runtime_attested() {
+fn walk_forward_legacy_executor_refuses_pinned_templates_before_invocation() {
     let fixture = Fixture::new();
     let mut validation = validation_plan(&fixture);
     let manifest = pinned_runtime_manifest(b"walk-forward-executable-v1");
@@ -728,6 +756,22 @@ fn walk_forward_refuses_pinned_templates_until_all_rebound_stages_are_runtime_at
         Err(ResearchError::RuntimeIdentityRequired)
     ));
     assert_eq!(invocations, 0);
+
+    let legacy = validation_plan(&fixture);
+    let mut pinned_calls = PinnedFixtureExecutor {
+        manifest: pinned_runtime_manifest(b"walk-forward-runtime-v1"),
+        script: fixture.root.join("legacy-base-pinned-api.drift"),
+        calls: Vec::new(),
+        rotate_after_first: false,
+        diverge_first_trial: false,
+        diverged: false,
+        refuse_all: false,
+    };
+    assert!(matches!(
+        legacy.run_pinned(&fixture.store, &mut pinned_calls),
+        Err(ResearchError::RuntimeIdentityRequired)
+    ));
+    assert!(pinned_calls.calls.is_empty());
 }
 
 fn period(fixture: &Fixture, start: i64, flat: bool) -> Period {
@@ -822,6 +866,57 @@ fn validation_plan(fixture: &Fixture) -> ValidationPlan {
     }
 }
 
+fn pinned_validation_plan(fixture: &Fixture) -> (ValidationPlan, RuntimeManifest) {
+    let mut validation = validation_plan(fixture);
+    let manifest = pinned_test_runtime_manifest();
+    let runtime_id = fixture.store.put(&manifest.to_artifact().unwrap()).unwrap();
+    validation.template.base = Experiment::new_with_runtime_artifact(
+        validation.template.base.strategy().to_owned(),
+        validation.template.base.dataset().to_owned(),
+        validation.template.base.hypothesis().to_owned(),
+        validation.template.base.configuration().to_owned(),
+        runtime_id,
+        validation.template.base.seed(),
+    )
+    .unwrap();
+    (validation, manifest)
+}
+
+fn assert_validation_searches_are_pinned(
+    store: &ResearchStore,
+    receipt: &ValidationReceipt,
+    runtime_id: &str,
+) {
+    let mut result_ids = Vec::new();
+    for fold in &receipt.folds {
+        result_ids.push(fold.selection.training_result.as_str());
+        if let Some(result) = &fold.forward.result {
+            result_ids.push(result);
+        }
+    }
+    result_ids.push(receipt.final_selection.training_result.as_str());
+    if let Some(result) = &receipt.holdout.result {
+        result_ids.push(result);
+    }
+    for case in &receipt.stress {
+        if let Some(result) = &case.result {
+            result_ids.push(result);
+        }
+    }
+    assert!(!result_ids.is_empty());
+    for result_id in result_ids {
+        let (search, plan) = SearchReceipt::load(store, result_id).unwrap();
+        assert!(plan.base.uses_pinned_runtime());
+        assert_eq!(plan.base.runtime_artifact_id(), Some(runtime_id));
+        assert!(!search.trials.is_empty());
+        for trial in &search.trials {
+            let result = store.inspect_result(&trial.result_id).unwrap();
+            assert!(result.experiment().uses_pinned_runtime());
+            assert_eq!(result.experiment().runtime_artifact_id(), Some(runtime_id));
+        }
+    }
+}
+
 #[test]
 fn walk_forward_freezes_final_selection_before_holdout_and_replays_all_cases() {
     let fixture = Fixture::new();
@@ -907,6 +1002,280 @@ fn walk_forward_unseen_regime_refusal_does_not_retune_final_candidate() {
     assert_eq!(receipt.holdout, baseline.holdout);
     assert_eq!(receipt.stress[1].verdict, Verdict::Rejected);
     assert_eq!(receipt.verdict, Verdict::Rejected);
+}
+
+#[test]
+fn pinned_walk_forward_preserves_runtime_across_every_stage_and_independent_transfer() {
+    use apexes_optimize::walk_forward::{ReproductionStatus, ValidationStage};
+
+    let source = Fixture::new();
+    let destination = Fixture::new();
+    let (validation, manifest) = pinned_validation_plan(&source);
+    let runtime_id = validation
+        .template
+        .base
+        .runtime_artifact_id()
+        .unwrap()
+        .to_owned();
+
+    let before_legacy = artifact_names(&source);
+    let mut legacy_calls = 0;
+    assert!(matches!(
+        validation.run(&source.store, |_| {
+            legacy_calls += 1;
+            panic!("legacy closure must not run a pinned walk-forward plan")
+        }),
+        Err(ResearchError::RuntimeIdentityRequired)
+    ));
+    assert_eq!(legacy_calls, 0);
+    assert_eq!(artifact_names(&source), before_legacy);
+
+    let mut mismatched = PinnedFixtureExecutor {
+        manifest: pinned_runtime_manifest(b"wrong-walk-forward-executable"),
+        script: source.root.join("wrong-walk.drift"),
+        calls: Vec::new(),
+        rotate_after_first: false,
+        diverge_first_trial: false,
+        diverged: false,
+        refuse_all: false,
+    };
+    assert!(matches!(
+        validation.run_pinned(&source.store, &mut mismatched),
+        Err(ResearchError::RuntimeIdentityMismatch)
+    ));
+    assert!(mismatched.calls.is_empty());
+    assert_eq!(artifact_names(&source), before_legacy);
+
+    let mut executor = PinnedFixtureExecutor {
+        manifest: manifest.clone(),
+        script: source.root.join("pinned-walk.drift"),
+        calls: Vec::new(),
+        rotate_after_first: false,
+        diverge_first_trial: false,
+        diverged: false,
+        refuse_all: false,
+    };
+    let result = validation.run_pinned(&source.store, &mut executor).unwrap();
+    assert_eq!(executor.calls.len(), 17);
+
+    let (receipt, retained_plan) = ValidationReceipt::load(&source.store, &result).unwrap();
+    assert_eq!(retained_plan, validation);
+    assert_eq!(receipt.verdict, Verdict::Accepted);
+    assert_eq!(receipt.folds.len(), 2);
+    assert_eq!(receipt.stress.len(), 2);
+    assert!(
+        receipt
+            .folds
+            .iter()
+            .all(|fold| fold.forward.result.is_some())
+    );
+    assert!(receipt.holdout.result.is_some());
+    assert!(receipt.stress.iter().all(|case| case.result.is_some()));
+    assert_validation_searches_are_pinned(&source.store, &receipt, &runtime_id);
+
+    assert!(matches!(
+        ValidationReceipt::replay_check(&source.store, &result, |_| {
+            panic!("legacy replay must refuse a pinned validation receipt")
+        }),
+        Err(ResearchError::RuntimeIdentityRequired)
+    ));
+    let mut wrong_replay = PinnedFixtureExecutor {
+        manifest: pinned_runtime_manifest(b"another-walk-forward-executable"),
+        script: source.root.join("wrong-replay.drift"),
+        calls: Vec::new(),
+        rotate_after_first: false,
+        diverge_first_trial: false,
+        diverged: false,
+        refuse_all: false,
+    };
+    assert!(matches!(
+        ValidationReceipt::replay_check_pinned(&source.store, &result, &mut wrong_replay),
+        Err(ResearchError::RuntimeIdentityMismatch)
+    ));
+    assert!(wrong_replay.calls.is_empty());
+
+    let before_replay = artifact_names(&source);
+    let check =
+        ValidationReceipt::replay_check_pinned(&source.store, &result, &mut executor).unwrap();
+    assert!(check.matched());
+    assert_eq!(check.retained_verdict, Verdict::Accepted);
+    assert_eq!(check.stages.len(), 8);
+    assert_eq!(check.stages[5].stage, ValidationStage::Holdout);
+    assert!(
+        check
+            .stages
+            .iter()
+            .all(|stage| stage.status == ReproductionStatus::Matched)
+    );
+    assert_eq!(executor.calls.len(), 34);
+    assert_eq!(artifact_names(&source), before_replay);
+
+    ValidationReceipt::copy_to(&source.store, &result, &destination.store).unwrap();
+    let copied_before = artifact_names(&destination);
+    ValidationReceipt::copy_to(&source.store, &result, &destination.store).unwrap();
+    assert_eq!(artifact_names(&destination), copied_before);
+    assert!(destination.store.get(&runtime_id).is_ok());
+    std::fs::remove_dir_all(source.root.join("artifacts")).unwrap();
+    drop(source);
+    let mut independent = PinnedFixtureExecutor {
+        manifest,
+        script: destination.root.join("independent-pinned-walk.drift"),
+        calls: Vec::new(),
+        rotate_after_first: false,
+        diverge_first_trial: false,
+        diverged: false,
+        refuse_all: false,
+    };
+    ValidationReceipt::verify_pinned(&destination.store, &result, &mut independent).unwrap();
+    assert_eq!(independent.calls.len(), 17);
+    assert_eq!(artifact_names(&destination), copied_before);
+}
+
+#[test]
+fn pinned_walk_forward_blocks_holdout_and_stress_after_training_replay_diverges() {
+    use apexes_optimize::walk_forward::{ReproductionStatus, ValidationStage};
+
+    let fixture = Fixture::new();
+    let (validation, manifest) = pinned_validation_plan(&fixture);
+    let mut executor = PinnedFixtureExecutor {
+        manifest: manifest.clone(),
+        script: fixture.root.join("walk-divergence.drift"),
+        calls: Vec::new(),
+        rotate_after_first: false,
+        diverge_first_trial: false,
+        diverged: false,
+        refuse_all: false,
+    };
+    let result = validation
+        .run_pinned(&fixture.store, &mut executor)
+        .unwrap();
+    let before_replay = artifact_names(&fixture);
+
+    let mut divergent = PinnedFixtureExecutor {
+        manifest,
+        script: fixture.root.join("walk-divergence-replay.drift"),
+        calls: Vec::new(),
+        rotate_after_first: false,
+        diverge_first_trial: true,
+        diverged: false,
+        refuse_all: false,
+    };
+    let check =
+        ValidationReceipt::replay_check_pinned(&fixture.store, &result, &mut divergent).unwrap();
+    assert!(!check.matched());
+    assert_eq!(check.retained_verdict, Verdict::Accepted);
+    assert_eq!(divergent.calls.len(), 4);
+    assert_eq!(
+        check.stages[0].stage,
+        ValidationStage::FoldTraining { index: 0 }
+    );
+    assert_eq!(check.stages[0].status, ReproductionStatus::Diverged);
+    assert!(
+        check.stages[0]
+            .search
+            .as_ref()
+            .is_some_and(|search| !search.matched())
+    );
+    assert!(
+        check.stages[1..]
+            .iter()
+            .all(|stage| stage.status == ReproductionStatus::Blocked && stage.search.is_none())
+    );
+    assert!(matches!(
+        ValidationReceipt::verify_pinned(
+            &fixture.store,
+            &result,
+            &mut PinnedFixtureExecutor {
+                manifest: pinned_test_runtime_manifest(),
+                script: fixture.root.join("walk-divergence-verify.drift"),
+                calls: Vec::new(),
+                rotate_after_first: false,
+                diverge_first_trial: true,
+                diverged: false,
+                refuse_all: false,
+            }
+        ),
+        Err(ResearchError::ReplayMismatch)
+    ));
+    assert_eq!(artifact_names(&fixture), before_replay);
+}
+
+#[test]
+fn pinned_walk_forward_retains_runtime_and_skipped_periods_when_no_training_candidate_is_feasible()
+{
+    use apexes_optimize::walk_forward::ReproductionStatus;
+
+    let source = Fixture::new();
+    let destination = Fixture::new();
+    let (mut validation, manifest) = pinned_validation_plan(&source);
+    validation.acceptance.min_net_pnl = dec!(1_000_000);
+    let runtime_id = validation
+        .template
+        .base
+        .runtime_artifact_id()
+        .unwrap()
+        .to_owned();
+    let mut executor = PinnedFixtureExecutor {
+        manifest: manifest.clone(),
+        script: source.root.join("pinned-skipped-walk.drift"),
+        calls: Vec::new(),
+        rotate_after_first: false,
+        diverge_first_trial: false,
+        diverged: false,
+        refuse_all: true,
+    };
+    let result = validation.run_pinned(&source.store, &mut executor).unwrap();
+    assert_eq!(executor.calls.len(), 12);
+    let (receipt, _) = ValidationReceipt::load(&source.store, &result).unwrap();
+    assert_eq!(receipt.verdict, Verdict::Rejected);
+    assert_eq!(receipt.folds.len(), 2);
+    assert!(
+        receipt
+            .folds
+            .iter()
+            .all(|fold| fold.selection.parameters.is_none())
+    );
+    assert!(
+        receipt
+            .folds
+            .iter()
+            .all(|fold| fold.forward.result.is_none())
+    );
+    assert_eq!(receipt.holdout.verdict, Verdict::NotEvaluated);
+    assert!(
+        receipt
+            .stress
+            .iter()
+            .all(|case| case.verdict == Verdict::NotEvaluated)
+    );
+    assert_validation_searches_are_pinned(&source.store, &receipt, &runtime_id);
+
+    ValidationReceipt::copy_to(&source.store, &result, &destination.store).unwrap();
+    assert!(destination.store.get(&runtime_id).is_ok());
+    let before = artifact_names(&destination);
+    let mut replay = PinnedFixtureExecutor {
+        manifest,
+        script: destination.root.join("independent-skipped-walk.drift"),
+        calls: Vec::new(),
+        rotate_after_first: false,
+        diverge_first_trial: false,
+        diverged: false,
+        refuse_all: true,
+    };
+    let check =
+        ValidationReceipt::replay_check_pinned(&destination.store, &result, &mut replay).unwrap();
+    assert!(check.matched());
+    assert_eq!(check.stages.len(), 8);
+    assert_eq!(
+        check
+            .stages
+            .iter()
+            .filter(|stage| stage.status == ReproductionStatus::NotEvaluated)
+            .count(),
+        5
+    );
+    assert_eq!(replay.calls.len(), 12);
+    assert_eq!(artifact_names(&destination), before);
 }
 
 #[test]
@@ -1150,6 +1519,9 @@ fn pinned_search_transfer_refuses_a_missing_runtime_before_destination_writes() 
         script: source.root.join("missing-runtime-source.drift"),
         calls: Vec::new(),
         rotate_after_first: false,
+        diverge_first_trial: false,
+        diverged: false,
+        refuse_all: false,
     };
     let result = plan.run_pinned(&source.store, &mut executor).unwrap();
     assert_eq!(executor.calls.len(), 4);

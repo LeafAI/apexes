@@ -4,11 +4,14 @@ use std::{
 };
 
 use apexes_backtest::{BacktestReport, EventLatencyPolicy, SimulatedFeeReport};
-use apexes_research::{Artifact, ArtifactKind, Experiment, ResearchError, ResearchStore};
+use apexes_research::{
+    Artifact, ArtifactKind, Experiment, ResearchError, ResearchStore, RuntimeManifest,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::constrained::{
-    ParameterGrid, Parameters, SearchPlan, SearchReceipt, SearchReplayCheck, TrialInput,
+    ParameterGrid, Parameters, PinnedTrialExecutor, SearchPlan, SearchReceipt, SearchReplayCheck,
+    TrialInput,
 };
 
 use super::{Period, Scenario, ValidationPlan};
@@ -140,14 +143,25 @@ fn rebind(
     configuration: &str,
 ) -> Result<SearchPlan, ResearchError> {
     let mut plan = template.clone();
-    plan.base = Experiment::new(
-        template.base.strategy().to_owned(),
-        period.dataset.clone(),
-        template.base.hypothesis().to_owned(),
-        configuration.to_owned(),
-        template.base.runtime(),
-        template.base.seed(),
-    )?;
+    plan.base = if let Some(runtime_id) = template.base.runtime_artifact_id() {
+        Experiment::new_with_runtime_artifact(
+            template.base.strategy().to_owned(),
+            period.dataset.clone(),
+            template.base.hypothesis().to_owned(),
+            configuration.to_owned(),
+            runtime_id.to_owned(),
+            template.base.seed(),
+        )?
+    } else {
+        Experiment::new(
+            template.base.strategy().to_owned(),
+            period.dataset.clone(),
+            template.base.hypothesis().to_owned(),
+            configuration.to_owned(),
+            template.base.runtime(),
+            template.base.seed(),
+        )?
+    };
     plan.window = period.window;
     Ok(plan)
 }
@@ -244,6 +258,17 @@ impl ValidationPlan {
         Ok(select(&receipt, result))
     }
 
+    fn run_selection_pinned(
+        &self,
+        store: &ResearchStore,
+        period: &Period,
+        executor: &mut impl PinnedTrialExecutor,
+    ) -> Result<Selection, ResearchError> {
+        let result = self.training_plan(period)?.run_pinned(store, executor)?;
+        let (receipt, _) = SearchReceipt::load(store, &result)?;
+        Ok(select(&receipt, result))
+    }
+
     fn case_verdict(&self, receipt: &SearchReceipt) -> Verdict {
         if receipt.trials.len() == 1
             && receipt.trials[0]
@@ -279,6 +304,31 @@ impl ValidationPlan {
         })
     }
 
+    fn run_case_pinned(
+        &self,
+        store: &ResearchStore,
+        spec: CaseSpec<'_>,
+        selection: &Selection,
+        executor: &mut impl PinnedTrialExecutor,
+    ) -> Result<CaseResult, ResearchError> {
+        let Some(parameters) = &selection.parameters else {
+            return Ok(CaseResult {
+                name: spec.name.into(),
+                result: None,
+                verdict: Verdict::NotEvaluated,
+            });
+        };
+        let result = self
+            .case_plan(&spec, parameters)?
+            .run_pinned(store, executor)?;
+        let (receipt, _) = SearchReceipt::load(store, &result)?;
+        Ok(CaseResult {
+            name: spec.name.into(),
+            result: Some(result),
+            verdict: self.case_verdict(&receipt),
+        })
+    }
+
     /// Freeze the plan before running any executor. The final selection
     /// is retained before holdout or stress runs, and forward/holdout
     /// verdicts never change the precommitted search rule or parameters.
@@ -287,6 +337,9 @@ impl ValidationPlan {
         store: &ResearchStore,
         mut execute: impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
     ) -> Result<String, ResearchError> {
+        if self.template.base.uses_pinned_runtime() {
+            return Err(ResearchError::RuntimeIdentityRequired);
+        }
         self.validate(store)?;
         let plan_id = retain(
             store,
@@ -325,6 +378,87 @@ impl ValidationPlan {
                 self.scenario_case(scenario),
                 &final_selection,
                 &mut execute,
+            )?);
+        }
+        let verdict = aggregate_verdict(&folds, &holdout, &stress);
+        retain(
+            store,
+            ArtifactKind::Result,
+            "walk-forward-result",
+            &ValidationReceipt {
+                plan_id,
+                folds,
+                final_selection,
+                frozen_selection_id,
+                holdout,
+                stress,
+                verdict,
+            },
+        )
+    }
+
+    /// Execute every chronological training/forward/final/holdout/stress stage
+    /// with the same content-addressed runtime identity. The runtime is checked
+    /// before plan publication and by each nested search before every trial.
+    pub fn run_pinned(
+        &self,
+        store: &ResearchStore,
+        executor: &mut impl PinnedTrialExecutor,
+    ) -> Result<String, ResearchError> {
+        if !self.template.base.uses_pinned_runtime() {
+            return Err(ResearchError::RuntimeIdentityRequired);
+        }
+        self.validate(store)?;
+        let runtime_id = self
+            .template
+            .base
+            .runtime_artifact_id()
+            .ok_or(ResearchError::RuntimeIdentityRequired)?;
+        let runtime_artifact = store.get(runtime_id)?;
+        let expected_runtime = RuntimeManifest::from_artifact(&runtime_artifact)?;
+        if executor.runtime_manifest() != &expected_runtime {
+            return Err(ResearchError::RuntimeIdentityMismatch);
+        }
+
+        let plan_id = retain(
+            store,
+            ArtifactKind::Configuration,
+            "walk-forward-plan",
+            self,
+        )?;
+        let mut folds = Vec::with_capacity(self.folds.len());
+        for fold in &self.folds {
+            let selection = self.run_selection_pinned(store, &fold.training, executor)?;
+            let forward = self.run_case_pinned(
+                store,
+                self.baseline_case("forward", &fold.forward),
+                &selection,
+                executor,
+            )?;
+            folds.push(FoldResult { selection, forward });
+        }
+        let final_selection = self.run_selection_pinned(store, &self.final_training, executor)?;
+        let frozen_selection_id = retain(
+            store,
+            ArtifactKind::Result,
+            "walk-forward-frozen-selection",
+            &(&plan_id, &final_selection),
+        )?;
+        // No holdout or stress observation reaches the evaluator before the
+        // final training selection is frozen and retained above.
+        let holdout = self.run_case_pinned(
+            store,
+            self.baseline_case("holdout", &self.holdout),
+            &final_selection,
+            executor,
+        )?;
+        let mut stress = Vec::with_capacity(self.scenarios.len());
+        for scenario in &self.scenarios {
+            stress.push(self.run_case_pinned(
+                store,
+                self.scenario_case(scenario),
+                &final_selection,
+                executor,
             )?);
         }
         let verdict = aggregate_verdict(&folds, &holdout, &stress);
@@ -496,7 +630,10 @@ impl ValidationReceipt {
         result_id: &str,
         mut execute: impl FnMut(&TrialInput<'_>) -> Result<BacktestReport, String>,
     ) -> Result<ValidationReplayCheck, ResearchError> {
-        let (receipt, _) = Self::load(store, result_id)?;
+        let (receipt, plan) = Self::load(store, result_id)?;
+        if plan.template.base.uses_pinned_runtime() {
+            return Err(ResearchError::RuntimeIdentityRequired);
+        }
         let mut blocked = false;
         let mut stages = Vec::new();
         for (stage, id) in receipt.stages() {
@@ -543,6 +680,72 @@ impl ValidationReceipt {
         Ok(())
     }
 
+    /// Replay every nested stage using the same pinned runtime. A divergent
+    /// stage blocks all later stages, preserving the existing holdout firewall.
+    pub fn replay_check_pinned(
+        store: &ResearchStore,
+        result_id: &str,
+        executor: &mut impl PinnedTrialExecutor,
+    ) -> Result<ValidationReplayCheck, ResearchError> {
+        let (receipt, plan) = Self::load(store, result_id)?;
+        if !plan.template.base.uses_pinned_runtime() {
+            return Err(ResearchError::RuntimeIdentityRequired);
+        }
+        let runtime_id = plan
+            .template
+            .base
+            .runtime_artifact_id()
+            .ok_or(ResearchError::RuntimeIdentityRequired)?;
+        let runtime = RuntimeManifest::from_artifact(&store.get(runtime_id)?)?;
+        if executor.runtime_manifest() != &runtime {
+            return Err(ResearchError::RuntimeIdentityMismatch);
+        }
+        let mut blocked = false;
+        let mut stages = Vec::new();
+        for (stage, id) in receipt.stages() {
+            let (status, search) = match (blocked, id) {
+                (_, None) => (ReproductionStatus::NotEvaluated, None),
+                (true, Some(_)) => (ReproductionStatus::Blocked, None),
+                (false, Some(id)) => {
+                    let result = SearchReceipt::replay_check_pinned(store, id, executor)?;
+                    blocked = !result.matched();
+                    (
+                        if blocked {
+                            ReproductionStatus::Diverged
+                        } else {
+                            ReproductionStatus::Matched
+                        },
+                        Some(result),
+                    )
+                }
+            };
+            stages.push(StageReplayCheck {
+                stage,
+                result_id: id.map(str::to_owned),
+                status,
+                search,
+            });
+        }
+        Ok(ValidationReplayCheck {
+            result_id: result_id.to_owned(),
+            plan_id: receipt.plan_id,
+            frozen_selection_id: receipt.frozen_selection_id,
+            retained_verdict: receipt.verdict,
+            stages,
+        })
+    }
+
+    pub fn verify_pinned(
+        store: &ResearchStore,
+        result_id: &str,
+        executor: &mut impl PinnedTrialExecutor,
+    ) -> Result<(), ResearchError> {
+        if !Self::replay_check_pinned(store, result_id, executor)?.matched() {
+            return Err(ResearchError::ReplayMismatch);
+        }
+        Ok(())
+    }
+
     /// Copy all selected validation inputs and nested search closures, including
     /// periods and stress configurations that were not evaluated. Verify all
     /// source evidence before writes and publish the final aggregate last.
@@ -563,6 +766,9 @@ impl ValidationReceipt {
             plan.final_training.dataset.as_str(),
             plan.holdout.dataset.as_str(),
         ]);
+        if let Some(runtime_id) = base.runtime_artifact_id() {
+            inputs.insert(runtime_id);
+        }
         for fold in &plan.folds {
             inputs.insert(&fold.training.dataset);
             inputs.insert(&fold.forward.dataset);
