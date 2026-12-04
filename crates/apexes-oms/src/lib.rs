@@ -36,8 +36,10 @@ pub use mock_gateway::MockExecutionGateway;
 pub use store::{
     BatchCommitState, BatchPublicationError, CheckpointStoreError, CoherentCheckpointReceipt,
     CoherentRecoverySnapshot, ConnectedDatabaseIdentity, EmsCheckpointReceipt,
-    EmsParentCallbackReceipt, OrderStore, RecoveryTurnoverReceipt, RollbackBatchMember,
-    SubmissionState, TerminalEvidence,
+    EmsParentCallbackReceipt, ExecutionJournalException, ExecutionQuantityKey,
+    MAX_EXECUTION_REPORT_FILLS, MAX_EXECUTION_REPORT_ORDERS, MAX_EXECUTION_REPORT_TEXT_BYTES,
+    OrderStore, PostTradeExecutionReport, RecoveryTurnoverReceipt, ReservationBreachEvidence,
+    RollbackBatchMember, SubmissionState, TerminalEvidence,
 };
 
 pub mod identity_evidence;

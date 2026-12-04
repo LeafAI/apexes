@@ -24,8 +24,15 @@ pub use checkpoint_store::{
     RecoveryTurnoverReceipt, RollbackBatchMember,
 };
 
+#[path = "execution_report.rs"]
+mod execution_report;
 #[path = "fill_reconciliation.rs"]
 mod fill_reconciliation;
+pub use execution_report::{
+    ExecutionJournalException, ExecutionQuantityKey, MAX_EXECUTION_REPORT_FILLS,
+    MAX_EXECUTION_REPORT_ORDERS, MAX_EXECUTION_REPORT_TEXT_BYTES, PostTradeExecutionReport,
+    ReservationBreachEvidence,
+};
 #[path = "parent_capital.rs"]
 mod parent_capital;
 use crate::schema::{
