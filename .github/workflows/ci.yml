@@ -43,6 +43,7 @@ jobs:
         run: |
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_acquire_depth_evidence.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_verify_depth_selection.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_queue_calibration.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_paired_depth.py -v
       - name: Test Spot Testnet launcher preflight
         run: |
@@ -283,6 +284,42 @@ jobs:
           cargo test --workspace --locked
           --exclude apexes-chart --exclude apexes-oms --exclude apexes-ems
           --exclude apexes-live-trading
+      - name: Qualify retained synthetic queue calibration
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cargo build --locked -p apexes-backtest --bin queue-calibrate
+          mkdir -p qualification-evidence
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          install -m 0700 target/debug/queue-calibrate "$tmp/queue-calibrate"
+          input=crates/apexes-backtest/tests/fixtures/queue-calibration-synthetic.json
+          binary_sha=$(sha256sum "$tmp/queue-calibrate" | cut -d ' ' -f 1)
+          input_sha=$(sha256sum "$input" | cut -d ' ' -f 1)
+          python3 -B scripts/qualify_queue_calibration.py qualify \
+            --binary "$tmp/queue-calibrate" --binary-sha256 "$binary_sha" \
+            --input "$input" --input-sha256 "$input_sha" \
+            --output qualification-evidence/queue-calibration \
+            > qualification-evidence/queue-calibration-replay.json
+          digest=$(python3 -c 'import json; print(json.load(open("qualification-evidence/queue-calibration-replay.json"))["selection_sha256"])')
+          python3 -B scripts/qualify_queue_calibration.py verify \
+            qualification-evidence/queue-calibration --sha256 "$digest" \
+            > qualification-evidence/queue-calibration-review.json
+          python3 -c 'import json; p=json.load(open("qualification-evidence/queue-calibration-replay.json")); assert p["evidence"]=="synthetic" and p["selected_factor"]=="0.5" and p["calibration_reexecuted"] is True'
+          printf 'Selected queue calibration SHA-256: %s\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain synthetic calibration evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-queue-calibration-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            qualification-evidence/queue-calibration/input.json
+            qualification-evidence/queue-calibration/report.json
+            qualification-evidence/queue-calibration/selection.json
+            qualification-evidence/queue-calibration-replay.json
+            qualification-evidence/queue-calibration-review.json
+          if-no-files-found: error
+          retention-days: 30
 
   docker:
     runs-on: ubuntu-latest
