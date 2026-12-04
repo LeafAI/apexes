@@ -1136,3 +1136,33 @@ fn validation_transfer_includes_skipped_periods_and_refuses_missing_source_befor
     assert!(ValidationReceipt::copy_to(&source.store, &result, &empty.store).is_err());
     assert!(artifact_names(&empty).is_empty());
 }
+
+#[test]
+fn pinned_search_transfer_refuses_a_missing_runtime_before_destination_writes() {
+    let source = Fixture::new();
+    let destination = Fixture::new();
+    let events = training_events();
+    let manifest = pinned_test_runtime_manifest();
+    let plan = pinned_search_plan(&source, &events, &manifest);
+    let runtime_id = plan.base.runtime_artifact_id().unwrap().to_owned();
+    let mut executor = PinnedFixtureExecutor {
+        manifest,
+        script: source.root.join("missing-runtime-source.drift"),
+        calls: Vec::new(),
+        rotate_after_first: false,
+    };
+    let result = plan.run_pinned(&source.store, &mut executor).unwrap();
+    assert_eq!(executor.calls.len(), 4);
+    assert!(source.store.get(&runtime_id).is_ok());
+
+    std::fs::remove_file(
+        source
+            .root
+            .join("artifacts")
+            .join(format!("{runtime_id}.json")),
+    )
+    .unwrap();
+    let before_destination = artifact_names(&destination);
+    assert!(SearchReceipt::copy_to(&source.store, &result, &destination.store).is_err());
+    assert_eq!(artifact_names(&destination), before_destination);
+}
