@@ -132,6 +132,7 @@ impl QuoteRequestError {
 pub struct EastmoneyMarketDataProvider {
     config: EastmoneyConfig,
     http_client: reqwest::Client,
+    observed_client: Result<reqwest::Client, reqwest::Error>,
 }
 
 impl EastmoneyMarketDataProvider {
@@ -139,6 +140,12 @@ impl EastmoneyMarketDataProvider {
         Self {
             config,
             http_client: reqwest::Client::new(),
+            // The observed stream owns its retry budget. Do not follow
+            // redirects or allow the client to retry protocol failures.
+            observed_client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build(),
         }
     }
 
@@ -174,7 +181,11 @@ impl EastmoneyMarketDataProvider {
         let secid = Self::secid_for(code, venue);
         let url = format!("{}/api/qt/stock/get", self.config.base_url);
         let mut response = self
-            .http_client
+            .observed_client
+            .as_ref()
+            .map_err(|_| {
+                QuoteRequestError::Fatal("observed quote client initialization failed".into())
+            })?
             .get(&url)
             .query(&[
                 ("secid", secid.as_str()),
@@ -189,13 +200,16 @@ impl EastmoneyMarketDataProvider {
             .send()
             .await
             .map_err(|error| {
-                if error.is_timeout() || error.is_connect() || error.is_request() {
+                if !error.is_builder()
+                    && !error.is_redirect()
+                    && (error.is_timeout() || error.is_connect() || error.is_request())
+                {
                     QuoteRequestError::Transient("observed quote request failed".into())
                 } else {
                     QuoteRequestError::Fatal("observed quote request failed".into())
                 }
             })?;
-        if !response.status().is_success() {
+        if response.status() != reqwest::StatusCode::OK {
             let status = response.status();
             let message = format!("observed quote HTTP {status}");
             return Err(if matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504) {
@@ -205,6 +219,14 @@ impl EastmoneyMarketDataProvider {
             });
         }
         const MAX_BODY_BYTES: usize = 64 * 1024;
+        if response
+            .content_length()
+            .is_some_and(|size| size > MAX_BODY_BYTES as u64)
+        {
+            return Err(QuoteRequestError::Fatal(
+                "observed quote response exceeds byte limit".into(),
+            ));
+        }
         let mut body = Vec::new();
         while let Some(chunk) = response
             .chunk()
