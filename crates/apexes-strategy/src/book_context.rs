@@ -41,6 +41,34 @@ pub struct BookObservation {
 }
 
 impl BookObservation {
+    /// Fixed bound for the current live Tick source (not a depth cache).
+    pub const LIVE_TICK_MAX_AGE_MS: u32 = 1_000;
+
+    pub fn from_live_tick(event: &MarketEvent, now: DateTime<Utc>) -> Option<Self> {
+        let MarketEvent::Tick(tick) = event else {
+            return None;
+        };
+        let observation = Self {
+            symbol: tick.symbol.clone(),
+            venue: tick.venue,
+            observed_at: tick.timestamp,
+            decision_at: now,
+            max_age_ms: Self::LIVE_TICK_MAX_AGE_MS,
+            integrity: BookIntegrity::TopOfBookQuote,
+            source: BookSource::LiveTopOfBookTicker,
+            sequence: None,
+            best_bid: Some(PriceLevel {
+                price: tick.bid_price,
+                quantity: tick.bid_size,
+            }),
+            best_ask: Some(PriceLevel {
+                price: tick.ask_price,
+                quantity: tick.ask_size,
+            }),
+        };
+        observation.is_fresh_and_valid().then_some(observation)
+    }
+
     /// Check scope, exact callback time and configured freshness. A saved
     /// snapshot cannot be passed off as a fresh observation.
     pub fn matches_at(&self, event: &MarketEvent, now: DateTime<Utc>) -> bool {
@@ -48,16 +76,40 @@ impl BookObservation {
             && self.venue == event.venue()
             && self.decision_at == now
             && self.is_fresh_and_valid()
+            && match self.source {
+                BookSource::LiveTopOfBookTicker => {
+                    Self::from_live_tick(event, now).as_ref() == Some(self)
+                }
+                BookSource::SimulatedRemainingDepth => true,
+            }
     }
 
     pub fn age_ms(&self) -> i64 {
         (self.decision_at - self.observed_at).num_milliseconds()
     }
 
-    /// Empty or one-sided remaining depth is legitimate; malformed levels
-    /// and crossed or locked two-sided snapshots are not.
+    /// Empty or one-sided simulated remaining depth is legitimate. Live
+    /// quotes must have both levels, no sequence and the fixed age budget.
+    /// Sequenced simulated depth requires a sequence; snapshot-only
+    /// simulated depth may carry an optional source sequence.
     pub fn is_fresh_and_valid(&self) -> bool {
-        self.max_age_ms > 0
+        let source_valid = match (self.source, self.integrity) {
+            (BookSource::LiveTopOfBookTicker, BookIntegrity::TopOfBookQuote) => {
+                self.max_age_ms == Self::LIVE_TICK_MAX_AGE_MS
+                    && self.sequence.is_none()
+                    && self.best_bid.is_some()
+                    && self.best_ask.is_some()
+            }
+            (BookSource::SimulatedRemainingDepth, BookIntegrity::SnapshotOnly) => true,
+            (
+                BookSource::SimulatedRemainingDepth,
+                BookIntegrity::Contiguous | BookIntegrity::VerifiedRanges,
+            ) => self.sequence.is_some(),
+            _ => false,
+        };
+        source_valid
+            && !self.symbol.is_empty()
+            && self.max_age_ms > 0
             && self.observed_at <= self.decision_at
             && self.decision_at - self.observed_at
                 <= TimeDelta::milliseconds(i64::from(self.max_age_ms))
@@ -80,7 +132,7 @@ impl BookObservation {
 
     /// Hypothetical spread-crossing cost in basis points relative to the
     /// observed midpoint, at this snapshot's decision time. Only quantities
-    /// fully covered by the selected simulated best level qualify. This is
+    /// fully covered by the selected observed best level qualify. This is
     /// not a multi-level fill, live execution quote, fee or funding estimate.
     pub fn estimate_top_of_book_slippage_bps(
         &self,

@@ -271,7 +271,7 @@ pub struct StrategyContext<'a> {
     pub now: DateTime<Utc>,
     /// Unique event instrument and optional rules used by the session.
     pub market: Option<crate::InstrumentContext<'a>>,
-    /// Validated remaining simulated book at this callback, if available.
+    /// Validated simulated remaining depth or event-bound live top-of-book quote.
     pub book: Option<crate::BookObservation>,
     /// Frozen simulated fee assumptions for the event instrument.
     pub costs: Option<crate::CostObservation>,
