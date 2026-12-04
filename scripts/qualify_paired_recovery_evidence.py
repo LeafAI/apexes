@@ -59,7 +59,7 @@ def validate_postgres(receipt):
                              "rows", "deployment_recovery_qualified"}, PG_FLAGS)
     require(receipt["kind"] == "synthetic_postgres_recovery")
     require(matches(receipt["postgres"], r"postgres \(PostgreSQL\) [0-9][ -~]{0,200}"))
-    schema = pg.extract_schema() + pg.catalog_fixture()[0] + pg.execution.schema()
+    schema = pg.catalog_fixture()[0] + pg.execution.schema()
     require(receipt["ddl_sha256"] == digest(schema.encode()))
     sha(receipt["backup_sha256"])
     require_rows(receipt["rows"], pg.ROW_COUNTS)
