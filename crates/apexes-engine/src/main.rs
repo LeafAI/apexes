@@ -52,9 +52,16 @@ use apexes_live_trading::{
 use apexes_message_bus::MarketEventBus;
 use apexes_oms::{ExecutionGateway, OrderManager, OrderStore};
 use apexes_paper::{LatencyModel, PaperTradingConfig, run_paper_trading};
+use apexes_research::ResearchStore;
 use apexes_storage::StorageReader;
 use apexes_strategy::Strategy;
+use apexes_strategy_registry::{
+    VersionStore,
+    promotion::{PromotionLease, PromotionStore, VerifiedRelease},
+};
 use clap::Parser;
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
 use tokio::net::TcpListener;
 
 mod combined_market_data;
@@ -111,6 +118,8 @@ enum EngineError {
     ParseLaunchConfig(#[from] serde_json::Error),
     #[error("failed to load strategy: {0}")]
     StrategyLoad(#[from] apexes_strategy_loader::StrategyLoadError),
+    #[error("promoted live release preflight refused: {0}")]
+    Promotion(String),
     #[error("strategy recovery requires a qualified live scoped Drift script")]
     UnsupportedStrategyRecovery,
     #[error(
@@ -449,14 +458,22 @@ fn main() {
         apexes_telemetry::trace::Service::Engine,
         runtime.handle(),
     );
-    let strategy =
-        match load_startup_strategy(&launch_config, cli.strategy_recovery_receipt.as_deref()) {
-            Ok(strategy) => strategy,
-            Err(error) => {
-                eprintln!("apexes-engine: failed to load strategy: {error}");
-                std::process::exit(1);
-            }
-        };
+    let startup = if launch_config.promotion.is_some() {
+        futures::executor::block_on(load_promoted_startup_strategy(
+            &launch_config,
+            cli.strategy_recovery_receipt.as_deref(),
+        ))
+    } else {
+        load_startup_strategy(&launch_config, cli.strategy_recovery_receipt.as_deref())
+            .map(|strategy| (strategy, None))
+    };
+    let (strategy, promotion_lease) = match startup {
+        Ok(startup) => startup,
+        Err(error) => {
+            eprintln!("apexes-engine: failed to load strategy: {error}");
+            std::process::exit(1);
+        }
+    };
 
     let exit_code = futures::executor::block_on(run(
         launch_config,
@@ -467,7 +484,170 @@ fn main() {
         cli.inbox_paper_config,
         cli.inbox_paper_tail_config,
     ));
+    // Keep the database advisory lease alive across the entire live session.
+    // Dropping it closes its dedicated connection and permits the next promotion.
+    drop(promotion_lease);
     std::process::exit(exit_code);
+}
+
+async fn load_promoted_startup_strategy(
+    config: &LaunchConfig,
+    receipt_path: Option<&std::path::Path>,
+) -> Result<(StrategyStartup<Box<dyn Strategy>>, Option<PromotionLease>), EngineError> {
+    let promotion = config
+        .promotion
+        .as_ref()
+        .ok_or_else(|| EngineError::Promotion("missing promotion selection".into()))?;
+    let SessionMode::Live {
+        ems_postgres_url, ..
+    } = &config.mode
+    else {
+        return Err(EngineError::Promotion(
+            "promotion selection requires Live mode".into(),
+        ));
+    };
+    let apexes_strategy_loader::StrategyRef::DriftScript { path: script } = &config.strategy_ref
+    else {
+        return Err(EngineError::Promotion(
+            "promoted releases require a Drift Script strategy".into(),
+        ));
+    };
+
+    // Read the script once. The exact bytes checked against the registry
+    // are also the bytes parsed into the executable strategy below.
+    let source = std::fs::read_to_string(script).map_err(|error| {
+        EngineError::Promotion(format!(
+            "cannot read selected strategy source {}: {error}",
+            script.display()
+        ))
+    })?;
+    let research = ResearchStore::open(&promotion.research_store_path)
+        .map_err(|error| EngineError::Promotion(error.to_string()))?;
+    let versions = VersionStore::new(&promotion.clickhouse_url)
+        .await
+        .map_err(|error| EngineError::Promotion(error.to_string()))?;
+    let version = versions
+        .get_version(&promotion.strategy_name, promotion.version)
+        .await
+        .map_err(|error| EngineError::Promotion(error.to_string()))?;
+    if source != version.script_source {
+        return Err(EngineError::Promotion(
+            "on-disk strategy source differs from the selected registry version".into(),
+        ));
+    }
+
+    // The plan's runtime identity is the actual engine executable digest,
+    // not a caller-provided version label. The configuration bytes are
+    // derived from the same validated LaunchConfig that will be executed.
+    let executable = std::env::current_exe()
+        .map_err(|error| EngineError::Promotion(format!("resolve engine executable: {error}")))?;
+    let executable_bytes = std::fs::read(&executable).map_err(|error| {
+        EngineError::Promotion(format!(
+            "read engine executable {}: {error}",
+            executable.display()
+        ))
+    })?;
+    let runtime = format!(
+        "apexes-engine-sha256:{:x}",
+        Sha256::digest(&executable_bytes)
+    );
+    let configuration = config.promotion_configuration_bytes()?;
+    let verified = VerifiedRelease::load(
+        &research,
+        &version,
+        &configuration,
+        &runtime,
+        &promotion.validation_receipt_id,
+    )
+    .map_err(|error| EngineError::Promotion(error.to_string()))?;
+
+    // A dedicated connection owns the session-level advisory lock. Keep
+    // the guard in main until the complete live session has returned.
+    let pool = PgPool::connect(ems_postgres_url)
+        .await
+        .map_err(|error| EngineError::Promotion(format!("connect promotion journal: {error}")))?;
+    let store = PromotionStore::new(pool)
+        .await
+        .map_err(|error| EngineError::Promotion(error.to_string()))?;
+    let lease = store
+        .acquire_runtime_lease(&verified)
+        .await
+        .map_err(|error| EngineError::Promotion(error.to_string()))?;
+
+    let expected_source = verified.binding().source_hash.as_str();
+    let startup = if let Some(path) = receipt_path {
+        let selection = RecoverySelection::read(path)?;
+        selection.verify_launch_policy(&config.live_recovery_policy_sha256()?)?;
+        selection.connected_database_identity()?;
+        if selection.source_sha256() != Some(expected_source) {
+            return Err(EngineError::StrategyRecoveryFingerprint);
+        }
+        let parameters = selection.initial_params().clone();
+        if parameters != version.params.clone().unwrap_or_default() {
+            return Err(EngineError::Promotion(
+                "recovery checkpoint parameters differ from the promoted version".into(),
+            ));
+        }
+        let build = || -> Result<Box<dyn Strategy>, EngineError> {
+            let strategy = build_promoted_strategy(
+                &source,
+                parameters.clone(),
+                Some(&config.instruments),
+                expected_source,
+            )?;
+            if strategy.checkpoint_config_sha256()
+                != Some(selection.receipt().identity.config_sha256.as_str())
+            {
+                return Err(EngineError::StrategyRecoveryFingerprint);
+            }
+            Ok(strategy)
+        };
+        StrategyStartup::Restore {
+            active: build()?,
+            candidate: build()?,
+            selection: Box::new(selection),
+        }
+    } else {
+        let strategy = build_promoted_strategy(
+            &source,
+            version.params.unwrap_or_default(),
+            None,
+            expected_source,
+        )?;
+        StrategyStartup::Legacy(strategy)
+    };
+    Ok((startup, Some(lease)))
+}
+
+/// Construct the executable strategy from the exact source and parameter
+/// bytes selected from the registry. Kept pure so binding is tested without
+/// requiring external ClickHouse or PostgreSQL services.
+fn build_promoted_strategy(
+    source: &str,
+    parameters: HashMap<String, rust_decimal::Decimal>,
+    instruments: Option<&[Instrument]>,
+    expected_source_sha256: &str,
+) -> Result<Box<dyn Strategy>, EngineError> {
+    let expected_parameters = parameters.clone();
+    let strategy = match instruments {
+        Some(instruments) => apexes_strategy::drift_dsl::DriftScriptStrategy::from_verified_source_with_scoped_checkpoints(
+            source,
+            parameters,
+            instruments,
+            expected_source_sha256,
+        )?,
+        None => apexes_strategy::drift_dsl::DriftScriptStrategy::from_verified_source_with_params(
+            source,
+            parameters,
+            expected_source_sha256,
+        )?,
+    };
+    if strategy.current_params() != expected_parameters {
+        return Err(EngineError::Promotion(
+            "constructed strategy parameters differ from the promoted registry version".into(),
+        ));
+    }
+    Ok(Box::new(strategy))
 }
 
 fn load_startup_strategy(
@@ -510,9 +690,6 @@ fn load_startup_strategy(
         }
         Ok(Box::new(strategy))
     };
-    // Construct independent interpreters in the entered runtime, before
-    // any live gateway or server startup. Scoped-only qualification is an
-    // explicit operator prerequisite, not inferred from script contents.
     let active = build()?;
     let candidate = build()?;
     Ok(StrategyStartup::Restore {
@@ -1429,6 +1606,21 @@ mod tests {
     use std::ops::Range;
 
     #[test]
+    fn promoted_strategy_refuses_a_source_digest_that_differs_from_registry_evidence() {
+        let source = include_str!("../../apexes-strategy/tests/fixtures/top_level_param.drift");
+        let source_hash = format!("{:x}", Sha256::digest(source.as_bytes()));
+        let parameters = HashMap::from([("x".to_string(), dec!(42))]);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime_guard = runtime.enter();
+        assert!(build_promoted_strategy(source, parameters.clone(), None, "00").is_err());
+        let changed = source.replace("param(\"x\", 1)", "param(\"x\", 2)");
+        assert!(build_promoted_strategy(&changed, parameters, None, &source_hash).is_err());
+    }
+
+    #[test]
     fn live_sessions_require_a_token_and_a_usable_audit_log() {
         let dir = std::env::temp_dir().join(format!("apexes-engine-policy-{}", std::process::id()));
         let good_path = dir.join("a.jsonl");
@@ -1483,6 +1675,7 @@ mod tests {
             strategy_ref: apexes_engine::StrategyRef::RustNative {
                 name: "does-not-matter-for-this-test".to_string(),
             },
+            promotion: None,
             instruments: vec![
                 sample_instrument("BTCUSDT", Venue::Binance),
                 sample_instrument("ETHUSDT", Venue::Binance),

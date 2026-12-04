@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use apexes_core::binance_network::BinanceNetwork;
 use apexes_engine::LiveRiskLimits;
+use apexes_engine::launch_config::PromotionRuntimeConfig;
 use apexes_strategy_loader::StrategyRef;
 use apexes_supervisor::{LaunchRequest, MAINNET_CONFIRMATION, SessionInfo};
 use rust_decimal::Decimal;
@@ -62,6 +63,11 @@ pub struct LauncherForm {
     pub max_daily_trade_count: String,
     pub stale_data_timeout_secs: String,
     pub postgres_url: String,
+    pub promotion_strategy_name: String,
+    pub promotion_version: String,
+    pub promotion_validation_receipt_id: String,
+    pub promotion_clickhouse_url: String,
+    pub promotion_research_store_path: String,
     /// Blank: generated.
     pub session_id: String,
 }
@@ -86,6 +92,11 @@ impl Default for LauncherForm {
             // mock orders in it, which a live engine would adopt as its own
             // open orders. `scripts/run-testnet.sh` creates this database.
             postgres_url: LIVE_DATABASE_URL.to_string(),
+            promotion_strategy_name: String::new(),
+            promotion_version: "1".to_string(),
+            promotion_validation_receipt_id: String::new(),
+            promotion_clickhouse_url: "http://localhost:8123".to_string(),
+            promotion_research_store_path: "data/research".to_string(),
             session_id: String::new(),
         }
     }
@@ -208,6 +219,46 @@ impl LauncherForm {
             });
         }
 
+        let promotion = if self.network == BinanceNetwork::Mainnet {
+            let version = whole("promotion_version", &self.promotion_version, &mut problems);
+            let strategy_name = if self.promotion_strategy_name.trim().is_empty() {
+                PathBuf::from(self.strategy_path.trim())
+                    .file_stem()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                self.promotion_strategy_name.trim().to_string()
+            };
+            if self.promotion_validation_receipt_id.trim().is_empty() {
+                problems.push(FieldProblem {
+                    field: "promotion_validation_receipt_id",
+                    message: "select an accepted walk-forward validation receipt".into(),
+                });
+            }
+            let selected = PromotionRuntimeConfig {
+                clickhouse_url: self.promotion_clickhouse_url.trim().to_string(),
+                research_store_path: PathBuf::from(self.promotion_research_store_path.trim()),
+                strategy_name,
+                version: u32::try_from(version).unwrap_or_default(),
+                validation_receipt_id: self.promotion_validation_receipt_id.trim().to_string(),
+            };
+            if version == 0 || u32::try_from(version).is_err() {
+                problems.push(FieldProblem {
+                    field: "promotion_version",
+                    message: "must be a positive 32-bit version number".into(),
+                });
+            }
+            if let Err(error) = selected.validate() {
+                problems.push(FieldProblem {
+                    field: "promotion",
+                    message: error.to_string(),
+                });
+            }
+            Some(selected)
+        } else {
+            None
+        };
+
         let risk_limits = LiveRiskLimits {
             max_order_notional,
             max_order_quantity,
@@ -239,6 +290,7 @@ impl LauncherForm {
             symbols: self.symbol_list(),
             risk_limits,
             ems_postgres_url: self.postgres_url.trim().to_string(),
+            promotion,
             stale_data_timeout_secs: Some(stale),
             snapshot_min_interval: Duration::from_millis(500),
             session_id: (!session_id.is_empty()).then(|| session_id.to_string()),
@@ -338,9 +390,23 @@ mod tests {
     }
 
     #[test]
+    fn mainnet_requires_a_valid_promotion_selection_before_confirmation() {
+        let mut form = LauncherForm::default();
+        form.set_network(BinanceNetwork::Mainnet);
+        form.mainnet_confirmation = "MAINNET".into();
+        assert!(problem_fields(&form).contains(&"promotion_validation_receipt_id"));
+        form.promotion_validation_receipt_id = "accepted-receipt".into();
+        form.promotion_clickhouse_url = "file:///tmp/not-clickhouse".into();
+        assert!(problem_fields(&form).contains(&"promotion"));
+        form.promotion_clickhouse_url = "http://localhost:8123".into();
+        assert!(problem_fields(&form).is_empty());
+    }
+
+    #[test]
     fn mainnet_cannot_be_launched_without_the_typed_word() {
         let mut form = LauncherForm::default();
         form.set_network(BinanceNetwork::Mainnet);
+        form.promotion_validation_receipt_id = "accepted-receipt".into();
         assert_eq!(problem_fields(&form), vec!["mainnet_confirmation"]);
         form.mainnet_confirmation = "mainnet".to_string();
         assert!(!problem_fields(&form).is_empty(), "case matters");

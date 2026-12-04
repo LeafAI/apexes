@@ -80,6 +80,7 @@ fn request(id: &str) -> LaunchRequest {
             max_daily_volume: None,
         },
         ems_postgres_url: "postgres://apexes:apexes@localhost:5432/apexes".to_string(),
+        promotion: None,
         stale_data_timeout_secs: Some(30),
         snapshot_min_interval: Duration::from_millis(500),
         session_id: Some(id.to_string()),

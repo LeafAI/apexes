@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use apexes_core::binance_network::BinanceNetwork;
 use apexes_engine::LiveRiskLimits;
+use apexes_engine::launch_config::PromotionRuntimeConfig;
 use apexes_strategy_loader::StrategyRef;
 use apexes_supervisor::{
     LaunchRequest, SessionId, Supervisor, SupervisorError, process::EnvLookup,
@@ -85,6 +86,13 @@ fn request(network: BinanceNetwork, id: &str, symbols: &[&str]) -> LaunchRequest
             max_daily_volume: None,
         },
         ems_postgres_url: "postgres://apexes:apexes@localhost:5432/apexes".to_string(),
+        promotion: (network == BinanceNetwork::Mainnet).then(|| PromotionRuntimeConfig {
+            clickhouse_url: "http://localhost:8123".into(),
+            research_store_path: PathBuf::from("data/research"),
+            strategy_name: "strategy".into(),
+            version: 1,
+            validation_receipt_id: "receipt".into(),
+        }),
         stale_data_timeout_secs: Some(30),
         snapshot_min_interval: Duration::from_millis(500),
         session_id: Some(id.to_string()),
@@ -316,6 +324,20 @@ fn only_the_matching_networks_credentials_count() {
             .unwrap_err(),
         SupervisorError::MissingCredentials { .. }
     ));
+}
+
+#[test]
+fn mainnet_without_a_promotion_selection_is_refused_before_any_process_starts() {
+    let f = fixture(&testnet_vars());
+    let _cleanup = Cleanup(&f);
+    let mut request = request(BinanceNetwork::Mainnet, "m-no-promotion", &["BTCUSDT"]);
+    request.promotion = None;
+    assert!(matches!(
+        f.supervisor.launch(request).unwrap_err(),
+        SupervisorError::InvalidRequest(_)
+    ));
+    assert!(f.supervisor.discover().is_empty());
+    assert!(gateway_files(&f, "pid").is_empty());
 }
 
 #[test]

@@ -7,7 +7,7 @@ use std::time::Duration;
 use apexes_core::binance_network::BinanceNetwork;
 use apexes_core::{AssetClass, Instrument, MarketType, Venue};
 use apexes_engine::LiveRiskLimits;
-use apexes_engine::launch_config::{LaunchConfig, SessionMode};
+use apexes_engine::launch_config::{LaunchConfig, PromotionRuntimeConfig, SessionMode};
 use apexes_strategy_loader::StrategyRef;
 use rust_decimal::Decimal;
 
@@ -33,6 +33,8 @@ pub struct LaunchRequest {
     pub symbols: Vec<String>,
     pub risk_limits: LiveRiskLimits,
     pub ems_postgres_url: String,
+    /// Evidence selectors for mainnet's independently approved release.
+    pub promotion: Option<PromotionRuntimeConfig>,
     pub stale_data_timeout_secs: Option<u64>,
     pub snapshot_min_interval: Duration,
     /// `None`: generate one (`testnet-1a2b3c4d`).
@@ -71,6 +73,14 @@ impl LaunchRequest {
         self.risk_limits
             .validate()
             .map_err(|error| RequestError::Config(error.to_string()))?;
+        if self.network == BinanceNetwork::Mainnet && self.promotion.is_none() {
+            return Err(RequestError::PromotionRequired);
+        }
+        if let Some(promotion) = &self.promotion {
+            promotion
+                .validate()
+                .map_err(|error| RequestError::Config(error.to_string()))?;
+        }
         Ok(ValidRequest {
             request: self,
             session_id,
@@ -163,6 +173,7 @@ impl ValidRequest {
                 stale_data_timeout_secs: request.stale_data_timeout_secs,
             },
             strategy_ref: request.strategy.clone(),
+            promotion: request.promotion.clone(),
             instruments,
             initial_balances: HashMap::new(),
             cpu_cores: None,
@@ -209,6 +220,13 @@ pub(crate) mod tests {
                 max_daily_volume: None,
             },
             ems_postgres_url: "postgres://apexes:apexes@localhost:5432/apexes".to_string(),
+            promotion: Some(PromotionRuntimeConfig {
+                clickhouse_url: "http://localhost:8123".into(),
+                research_store_path: PathBuf::from("data/research"),
+                strategy_name: "strategy".into(),
+                version: 1,
+                validation_receipt_id: "receipt".into(),
+            }),
             stale_data_timeout_secs: Some(30),
             snapshot_min_interval: Duration::from_millis(500),
             session_id: Some("s-1".to_string()),

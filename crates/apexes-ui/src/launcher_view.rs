@@ -121,6 +121,23 @@ fn form_fields(ui: &mut egui::Ui, state: &mut LauncherState) {
             ui.label("Postgres URL");
             ui.text_edit_singleline(&mut form.postgres_url);
             ui.end_row();
+            if form.network == BinanceNetwork::Mainnet {
+                ui.label("Promoted strategy name");
+                ui.text_edit_singleline(&mut form.promotion_strategy_name);
+                ui.end_row();
+                ui.label("Promoted strategy version");
+                ui.text_edit_singleline(&mut form.promotion_version);
+                ui.end_row();
+                ui.label("Accepted validation receipt ID");
+                ui.text_edit_singleline(&mut form.promotion_validation_receipt_id);
+                ui.end_row();
+                ui.label("Research ClickHouse URL");
+                ui.text_edit_singleline(&mut form.promotion_clickhouse_url);
+                ui.end_row();
+                ui.label("Research store directory");
+                ui.text_edit_singleline(&mut form.promotion_research_store_path);
+                ui.end_row();
+            }
             ui.label("Session id (optional)");
             ui.text_edit_singleline(&mut form.session_id);
             ui.end_row();
