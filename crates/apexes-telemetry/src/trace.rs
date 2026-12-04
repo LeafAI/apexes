@@ -448,12 +448,36 @@ pub async fn observe<T>(operation: Operation, future: impl Future<Output = T>) -
     observe_with(sender, operation, future).await
 }
 
+/// Explicitly attach a caller-selected parent across a task or process
+/// boundary. Parsing a traceparent does not authenticate its origin.
+/// Only use contexts admitted by the application's trust policy.
+/// The selected parent overrides the ambient task context for this span.
+/// When export is disabled, the future runs unchanged.
+pub async fn observe_from<T>(
+    parent: Context,
+    operation: Operation,
+    future: impl Future<Output = T>,
+) -> T {
+    let Some(sender) = SENDER.get() else {
+        return future.await;
+    };
+    observe_with_parent(sender, Some(parent), operation, future).await
+}
+
 async fn observe_with<T>(
     sender: &mpsc::Sender<Record>,
     operation: Operation,
     future: impl Future<Output = T>,
 ) -> T {
-    let parent = current();
+    observe_with_parent(sender, current(), operation, future).await
+}
+
+async fn observe_with_parent<T>(
+    sender: &mpsc::Sender<Record>,
+    parent: Option<Context>,
+    operation: Operation,
+    future: impl Future<Output = T>,
+) -> T {
     let context = parent.map_or_else(Context::root, Context::child);
     let mut guard = SpanGuard {
         sender: sender.clone(),
@@ -563,6 +587,63 @@ mod tests {
         assert_eq!(spans[0]["parentSpanId"], spans[1]["spanId"]);
         assert!(spans[2].get("parentSpanId").is_none());
         assert!(!encoded.to_string().contains(secret));
+    }
+
+    #[tokio::test]
+    async fn selected_parent_overrides_ambient_and_restores_it_after_await() {
+        let (sender, mut receiver) = mpsc::channel(8);
+        let remote = Context::root();
+        let ambient = Context::root();
+        CURRENT
+            .scope(ambient, async {
+                let returned =
+                    observe_with_parent(&sender, Some(remote), Operation::GatewayStream, async {
+                        let local = current().unwrap();
+                        assert_eq!(local.trace, remote.trace);
+                        assert_ne!(local.span, remote.span);
+                        observe_with(&sender, Operation::EngineCommand, async {
+                            assert_eq!(current().unwrap().trace, remote.trace);
+                            tokio::task::yield_now().await;
+                            42
+                        })
+                        .await
+                    })
+                    .await;
+                assert_eq!(returned, 42);
+                assert_eq!(current(), Some(ambient));
+            })
+            .await;
+        assert_eq!(current(), None);
+        let nested = receiver.try_recv().unwrap();
+        let local = receiver.try_recv().unwrap();
+        assert_eq!(local.parent, Some(remote));
+        assert_eq!(nested.parent, Some(local.context));
+        assert!(local.completed && nested.completed);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_parent_survives_spawn_and_cancellation_without_context_leak() {
+        let (sender, mut receiver) = mpsc::channel(8);
+        let remote = Context::root();
+        let task = tokio::spawn(async move {
+            assert!(current().is_none());
+            let timeout = tokio::time::timeout(
+                Duration::from_millis(10),
+                observe_with_parent(&sender, Some(remote), Operation::GatewayStream, async {
+                    assert_eq!(current().unwrap().trace, remote.trace);
+                    std::future::pending::<()>().await;
+                }),
+            )
+            .await;
+            assert!(timeout.is_err());
+            assert!(current().is_none());
+        });
+        task.await.unwrap();
+        let record = receiver.try_recv().unwrap();
+        assert_eq!(record.parent, Some(remote));
+        assert_eq!(record.context.trace, remote.trace);
+        assert!(!record.completed);
     }
 
     #[tokio::test]

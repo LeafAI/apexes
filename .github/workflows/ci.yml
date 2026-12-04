@@ -52,7 +52,9 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Test synthetic OTLP fixture contract
-        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_trace_export.py -v
+        run: |
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_trace_export.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_trace_handoff.py -v
       - name: Test public depth acquisition workflow
         run: |
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_acquire_depth_evidence.py -v
@@ -327,6 +329,20 @@ jobs:
           python3 -B scripts/qualify_trace_export.py \
             --binary target/debug/examples/qualify_trace_export \
             > qualification-evidence/synthetic-trace-export.json
+      - name: Qualify explicit cross-process OTLP handoff
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          cargo build --locked -p apexes-telemetry --example qualify_trace_handoff
+          mkdir -p qualification-evidence
+          python3 -B scripts/qualify_trace_handoff.py --binary target/debug/examples/qualify_trace_handoff > qualification-evidence/synthetic-trace-handoff.json
+      - name: Retain synthetic trace handoff receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-trace-handoff-${{ github.run_id }}-${{ github.run_attempt }}
+          path: qualification-evidence/synthetic-trace-handoff.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Retain synthetic OTLP receipt
         uses: actions/upload-artifact@v4
         with:
