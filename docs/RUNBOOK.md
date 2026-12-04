@@ -78,9 +78,12 @@ docker compose up -d                       # postgres, clickhouse, market-data-g
 docker compose --profile live up -d engine # the live engine
 ```
 
-Ports are published on `127.0.0.1` only: engine `9100`, gateway `9001`. Put a
-TLS-terminating proxy or VPN in front before exposing either (TLS/mTLS is not
-built in yet).
+Ports are published on `127.0.0.1` only: engine `9100`, gateway `9001`. The
+default engine listener remains loopback HTTP. Before remote exposure, use
+either the qualified mTLS edge/VPN or enable the engine's native mTLS listener
+with all four `APEXES_ENGINE_TLS_*_FILE` settings (see `docs/network-mtls.md`).
+The market-data gateway still requires its separately qualified network
+boundary; do not expose either upstream directly.
 
 ### Environment
 

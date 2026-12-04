@@ -406,9 +406,13 @@ dependencies = [
  "clap",
  "core_affinity",
  "futures",
+ "hyper",
+ "hyper-util",
+ "libc",
  "rust_decimal",
  "rust_decimal_macros",
  "rustix 1.1.4",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -416,12 +420,14 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.19",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.26.2",
  "tower",
  "tracing",
  "tracing-subscriber",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
