@@ -106,6 +106,20 @@ jobs:
         run: python3 -m unittest discover -s scripts -p test_canary_artifacts.py -v
       - name: Qualify offline shadow cohort routing
         run: python3 -m unittest discover -s scripts -p test_canary_routing.py -v
+      - name: Qualify synthetic shadow canary lifecycle
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_canary_lifecycle.py -v
+          mkdir -p qualification-evidence
+          python3 -B -W error::ResourceWarning scripts/qualify_canary_lifecycle.py > qualification-evidence/synthetic-canary-lifecycle.json
+      - name: Retain synthetic canary lifecycle receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-canary-lifecycle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: qualification-evidence/synthetic-canary-lifecycle.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Qualify isolated synthetic PostgreSQL backup and restore
         timeout-minutes: 5
         shell: bash
