@@ -75,11 +75,13 @@ def alert(name, severity, instance, start, end):
 
 
 class Capture:
-    def __init__(self, instances=("engine-a", "engine-b")):
+    def __init__(self, instances=("engine-a", "engine-b"), *, expected=None):
         self.lock = threading.Lock()
         self.batches = []
         self.error = False
         self.instances = frozenset(instances)
+        self.expected = dict(expected if expected is not None else
+                             {PAGE: "page", STALE: "page", WARN: "warn"})
 
     def observe(self, receiver, payload):
         require(receiver in ("page", "warn", "default"), "unexpected webhook route")
@@ -101,9 +103,8 @@ class Capture:
             require(type(labels) is dict and set(labels) ==
                     {"alertname", "severity", "job", "instance"}, "unexpected labels")
             require(all(labels[k] == group[k] for k in group), "group mismatch")
-            expected = {PAGE: "page", STALE: "page", WARN: "warn"}
-            require(labels["alertname"] in expected and
-                    expected[labels["alertname"]] == labels["severity"] == receiver,
+            require(labels["alertname"] in self.expected and
+                    self.expected[labels["alertname"]] == labels["severity"] == receiver,
                     "incorrect alert route")
             require(item["status"] in ("firing", "resolved"), "invalid alert status")
             start, end = timestamp(item["startsAt"]), timestamp(item["endsAt"])

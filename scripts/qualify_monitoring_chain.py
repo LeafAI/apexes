@@ -206,18 +206,22 @@ def exercise(prometheus, alertmanager, prom_address, manager_address,
 
 
 def qualify(prometheus, alertmanager):
+    return qualify_chain(prometheus, alertmanager, Exporter(), routing.Capture, exercise, evidence)
+
+
+def qualify_chain(prometheus, alertmanager, exporter, capture_factory, drill, receipt):
+    """Run a selected synthetic drill using the same isolated process topology."""
     prometheus = check_version(prometheus, "prometheus", delivery.VERSION)
     alertmanager = check_version(alertmanager, "alertmanager", routing.VERSION)
     rules = delivery.RULES.read_bytes()
     require(0 < len(rules) <= delivery.MAX_BODY, "invalid rule file")
-    exporter = Exporter()
     with tempfile.TemporaryDirectory(prefix="apexes-monitoring-chain-") as temp:
         root = Path(temp)
         prom_root, manager_root = root / "prometheus", root / "alertmanager"
         prom_root.mkdir(mode=0o700)
         manager_root.mkdir(mode=0o700)
         with delivery.serve_fixture(exporter) as instance:
-            capture = routing.Capture(instances=(instance,))
+            capture = capture_factory(instances=(instance,))
             with routing.webhook(capture) as sink:
                 manager_config = json.dumps(routing.configuration(sink), sort_keys=True).encode()
                 manager_path = manager_root / "alertmanager.yml"
@@ -235,10 +239,10 @@ def qualify(prometheus, alertmanager):
                     prom_path = prom_root / "prometheus.yml"
                     prom_path.write_bytes(prom_config)
                     with delivery.prometheus_process(prometheus, prom_root, prom_path) as (prom, prom_address):
-                        transitions = exercise(prom, manager, prom_address, manager_address,
-                                               instance, exporter, capture)
-                        return evidence(rules, prom_config, manager_config, instance,
-                                        transitions, exporter, capture)
+                        transitions = drill(prom, manager, prom_address, manager_address,
+                                            instance, exporter, capture)
+                        return receipt(rules, prom_config, manager_config, instance,
+                                       transitions, exporter, capture)
 
 
 def main():
