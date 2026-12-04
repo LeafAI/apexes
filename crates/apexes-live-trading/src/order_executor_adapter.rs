@@ -14,11 +14,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use apexes_core::{ApexesError, Fill, MarketEvent, Order, OrderId, PriceLevel};
+use apexes_core::{ApexesError, Fill, MarketEvent, Order, OrderId};
 use apexes_oms::{ExchangeUpdate, OrderManager};
 use apexes_strategy::{
-    BookIntegrity, BookObservation, BookSource, LiquidationPolicy, LiquidationReason,
-    OrderExecutor, OrderIntent, Position, SupplementalFillSource,
+    BookObservation, LiquidationPolicy, LiquidationReason, OrderExecutor, OrderIntent, Position,
+    SupplementalFillSource,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -170,31 +170,8 @@ where
 /// Live callbacks expose only the validated quote carried by the current
 /// live market-data Tick event. A ticker is not a synchronized depth book,
 /// so no depth levels or sequence guarantees are inferred from it.
-const LIVE_TICK_MAX_AGE_MS: u32 = 1_000;
-
 fn live_book_observation(event: &MarketEvent, now: DateTime<Utc>) -> Option<BookObservation> {
-    let MarketEvent::Tick(tick) = event else {
-        return None;
-    };
-    let observation = BookObservation {
-        symbol: tick.symbol.clone(),
-        venue: tick.venue,
-        observed_at: tick.timestamp,
-        decision_at: now,
-        max_age_ms: LIVE_TICK_MAX_AGE_MS,
-        integrity: BookIntegrity::TopOfBookQuote,
-        source: BookSource::LiveTopOfBookTicker,
-        sequence: None,
-        best_bid: Some(PriceLevel {
-            price: tick.bid_price,
-            quantity: tick.bid_size,
-        }),
-        best_ask: Some(PriceLevel {
-            price: tick.ask_price,
-            quantity: tick.ask_size,
-        }),
-    };
-    observation.is_fresh_and_valid().then_some(observation)
+    BookObservation::from_live_tick(event, now)
 }
 
 #[async_trait]
@@ -794,9 +771,9 @@ where
 mod tests {
     use super::*;
     use apexes_core::registry::Registry;
-    use apexes_core::{AssetClass, OrderStatus, OrderType, Side, TradeEvent, Venue};
+    use apexes_core::{AssetClass, OrderStatus, OrderType, PriceLevel, Side, TradeEvent, Venue};
     use apexes_oms::{ExchangeFill, ExecutionGateway, MockExecutionGateway, OrderStore};
-    use apexes_strategy::OrderRouting;
+    use apexes_strategy::{BookIntegrity, BookSource, OrderRouting};
     use rust_decimal_macros::dec;
 
     const POSTGRES_URL: &str = "postgres://apexes:apexes@localhost:5432/apexes";
