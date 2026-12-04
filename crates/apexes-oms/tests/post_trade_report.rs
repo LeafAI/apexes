@@ -234,6 +234,8 @@ async fn report_reconciles_native_flows_exposure_refusals_and_freeze() {
             .unwrap(),
         report
     );
+    #[cfg(unix)]
+    qualify_replay_bound_export(&root, &selected, &output.stdout);
     std::fs::write(&selection_file, vec![b' '; 4097]).unwrap();
     let refused = run();
     assert!(!refused.status.success());
@@ -255,6 +257,93 @@ async fn report_reconciles_native_flows_exposure_refusals_and_freeze() {
     assert!(reopened.post_trade_report(&account).await.is_err());
     assert!(reopened.export_post_trade_evidence(&account).await.is_err());
     assert_eq!(decoded.verify(&selected).unwrap(), report);
+}
+
+// Qualify the actual Rust verifier and Python exporter against the same
+// disposable PostgreSQL fixture, not a second handwritten report.
+#[cfg(unix)]
+fn qualify_replay_bound_export(
+    root: &std::path::Path,
+    selected: &apexes_oms::account_capital::JournalSelection,
+    source: &[u8],
+) {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    // Cargo can hard-link its build output; the offline wrapper requires
+    // a singly linked executable selected by its exact digest.
+    let binary = root.join("verifier");
+    std::fs::copy(env!("CARGO_BIN_EXE_verify-post-trade-evidence"), &binary).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let policy = serde_json::json!({
+        "schema_version": 1,
+        "account": selected.account,
+        "sequence": selected.sequence,
+        "journal_sha256": selected.journal_sha256,
+        "source_sha256": sha(source),
+        "policy_id": "synthetic-review",
+        "jurisdiction": "fixture-region",
+        "review_reference": "synthetic-post-trade",
+        "reviewer": "fixture-reviewer",
+        "prepared_by": "fixture-operator",
+        "purpose": "internal_review",
+        "scope": "genesis_to_head",
+    });
+    let policy_file = root.join("policy.json");
+    std::fs::write(&policy_file, serde_json::to_vec(&policy).unwrap()).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/replay_post_trade_export.py");
+    let bundle = root.join("bundle");
+    let inputs = [
+        ("binary", binary),
+        ("selection", root.join("selected.json")),
+        ("evidence", root.join("evidence.json")),
+        ("policy", policy_file),
+    ];
+    let hashes: Vec<_> = inputs
+        .iter()
+        .map(|(_, path)| sha(&std::fs::read(path).unwrap()))
+        .collect();
+    let run = |action: &str| {
+        let mut command = std::process::Command::new("python3");
+        command
+            .arg("-B")
+            .arg(&script)
+            .arg(action)
+            .arg("--destination")
+            .arg(&bundle);
+        for ((name, path), hash) in inputs.iter().zip(&hashes) {
+            command
+                .arg(format!("--{name}"))
+                .arg(path)
+                .arg(format!("--{name}-sha256"))
+                .arg(hash);
+        }
+        command.output().unwrap()
+    };
+    let first = run("export");
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(receipt["offline_journal_reexecuted"], true);
+    assert_eq!(receipt["regulatory_approval"], false);
+    assert_eq!(receipt["journal_sha256"], selected.journal_sha256);
+    assert_eq!(receipt["report_sha256"], sha(source));
+    assert_eq!(std::fs::read(bundle.join("source.json")).unwrap(), source);
+    let verified = run("verify");
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    assert_eq!(verified.stdout, first.stdout);
+    std::fs::write(bundle.join("balances.csv"), b"substituted").unwrap();
+    let refused = run("verify");
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
 }
 
 #[tokio::test]
