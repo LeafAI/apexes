@@ -338,6 +338,82 @@ fn rss_kib() -> Option<u64> {
 }
 
 #[tokio::test]
+async fn shared_snapshot_work_is_reconciled_across_authenticated_subscribers() {
+    let server = Server::start().await;
+    let mut expected = server.seed().await;
+    let mut first = server.connect().await;
+    let mut first_view = BookSet::receive_snapshots(&mut first, BOOKS).await;
+    assert_eq!(first_view, expected);
+    let mut peers = join_all((0..8).map(|_| server.connect())).await;
+    let views = join_all(
+        peers
+            .iter_mut()
+            .map(|socket| BookSet::receive_snapshots(socket, BOOKS)),
+    )
+    .await;
+    assert!(views.iter().all(|view| view == &expected));
+    let metrics = server.wait("cache_snapshot_subscriptions_total", 9).await;
+    selected(
+        &metrics,
+        &[
+            ("cache_snapshot_books_total", 9 * BOOKS as u64),
+            ("cache_snapshot_levels_total", 9 * TOTAL as u64),
+            ("cache_snapshot_built_books_total", BOOKS as u64),
+            ("cache_snapshot_built_levels_total", TOTAL as u64),
+            ("cache_snapshot_reused_books_total", 8 * BOOKS as u64),
+        ],
+    );
+    for socket in peers {
+        server.close(socket).await;
+    }
+    server.wait("clients", 1).await;
+
+    // An accepted update to one book must refresh only that book.
+    let update = delta(0, 2);
+    expected.apply(&update);
+    server.push(update.clone());
+    first_view.receive_updates(&mut first, &[update]).await;
+    assert_eq!(first_view, expected);
+    let mut fresh = server.connect().await;
+    assert_eq!(
+        BookSet::receive_snapshots(&mut fresh, BOOKS).await,
+        expected
+    );
+    let metrics = server.wait("cache_snapshot_subscriptions_total", 10).await;
+    selected(
+        &metrics,
+        &[
+            ("cache_snapshot_built_books_total", BOOKS as u64 + 1),
+            ("cache_snapshot_built_levels_total", (TOTAL + LEVELS) as u64),
+            ("cache_snapshot_reused_books_total", (9 * BOOKS - 1) as u64),
+            ("cache_snapshot_books_total", 10 * BOOKS as u64),
+        ],
+    );
+
+    // Rejected older input must not replace or rebuild the shared book.
+    server.push(delta(0, 1));
+    server.wait("depth_rejected_total", 1).await;
+    let mut after_rejection = server.connect().await;
+    assert_eq!(
+        BookSet::receive_snapshots(&mut after_rejection, BOOKS).await,
+        expected
+    );
+    let metrics = server.wait("cache_snapshot_subscriptions_total", 11).await;
+    selected(
+        &metrics,
+        &[
+            ("cache_snapshot_built_books_total", BOOKS as u64 + 1),
+            ("cache_snapshot_built_levels_total", (TOTAL + LEVELS) as u64),
+            ("cache_snapshot_reused_books_total", (10 * BOOKS - 1) as u64),
+        ],
+    );
+    server.close(first).await;
+    server.close(fresh).await;
+    server.close(after_rejection).await;
+    server.wait("clients", 0).await;
+}
+
+#[tokio::test]
 async fn authenticated_network_churn_reconstructs_exact_books_and_counts_copies() {
     let server = Server::start().await;
     let mut expected = server.seed().await;

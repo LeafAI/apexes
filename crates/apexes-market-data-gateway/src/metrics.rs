@@ -21,6 +21,9 @@ pub(crate) struct GatewayMetrics {
     snapshot_subscriptions: AtomicU64,
     snapshot_books: AtomicU64,
     snapshot_levels: AtomicU64,
+    snapshot_built_books: AtomicU64,
+    snapshot_built_levels: AtomicU64,
+    snapshot_reused_books: AtomicU64,
     cached_levels: AtomicU64,
     cache_invalidations: AtomicU64,
     no_receivers: AtomicU64,
@@ -53,6 +56,9 @@ impl GatewayMetrics {
             snapshot_subscriptions: AtomicU64::new(0),
             snapshot_books: AtomicU64::new(0),
             snapshot_levels: AtomicU64::new(0),
+            snapshot_built_books: AtomicU64::new(0),
+            snapshot_built_levels: AtomicU64::new(0),
+            snapshot_reused_books: AtomicU64::new(0),
             cached_levels: AtomicU64::new(0),
             cache_invalidations: AtomicU64::new(0),
             no_receivers: AtomicU64::new(0),
@@ -102,6 +108,15 @@ impl GatewayMetrics {
         self.snapshot_subscriptions.fetch_add(1, Relaxed);
         self.snapshot_books.fetch_add(books as u64, Relaxed);
         self.snapshot_levels.fetch_add(levels as u64, Relaxed);
+    }
+
+    pub(crate) fn snapshot_work(&self, work: crate::book_cache::SnapshotWork) {
+        self.snapshot_built_books
+            .fetch_add(work.built_books as u64, Relaxed);
+        self.snapshot_built_levels
+            .fetch_add(work.built_levels as u64, Relaxed);
+        self.snapshot_reused_books
+            .fetch_add(work.reused_books as u64, Relaxed);
     }
 
     pub(crate) fn cache_invalidated(&self) {
@@ -235,14 +250,32 @@ impl GatewayMetrics {
         metric!(
             "cache_snapshot_books_total",
             "counter",
-            "Books copied into constructed subscription snapshots.",
+            "Books included in constructed subscription snapshots.",
             self.snapshot_books.load(Relaxed)
         );
         metric!(
             "cache_snapshot_levels_total",
             "counter",
-            "Levels copied into constructed subscription snapshots.",
+            "Levels included in constructed subscription snapshots.",
             self.snapshot_levels.load(Relaxed)
+        );
+        metric!(
+            "cache_snapshot_built_books_total",
+            "counter",
+            "Immutable book snapshots materialized on subscription.",
+            self.snapshot_built_books.load(Relaxed)
+        );
+        metric!(
+            "cache_snapshot_built_levels_total",
+            "counter",
+            "Price levels copied during book snapshot materialization.",
+            self.snapshot_built_levels.load(Relaxed)
+        );
+        metric!(
+            "cache_snapshot_reused_books_total",
+            "counter",
+            "Book snapshot references reused on subscription.",
+            self.snapshot_reused_books.load(Relaxed)
         );
         metric!(
             "cache_invalidations_total",

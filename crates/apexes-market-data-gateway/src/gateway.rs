@@ -230,10 +230,11 @@ impl Gateway {
     /// after the cached book state. Preserve original exchange timestamps.
     pub(crate) async fn subscribe_with_snapshots(
         &self,
-    ) -> (Vec<MarketEvent>, broadcast::Receiver<MarketEvent>) {
-        let books = self.books.lock().await;
-        let snapshots = books.snapshots();
+    ) -> (Vec<Arc<MarketEvent>>, broadcast::Receiver<MarketEvent>) {
+        let mut books = self.books.lock().await;
+        let (snapshots, work) = books.snapshots();
         self.metrics.snapshot_subscription(books.occupancy());
+        self.metrics.snapshot_work(work);
         (snapshots, self.sender.subscribe())
     }
 
@@ -392,7 +393,7 @@ mod tests {
         }
         let (snapshots, mut subscriber) = gateway.subscribe_with_snapshots().await;
         assert_eq!(snapshots.len(), 1);
-        let MarketEvent::Depth(snapshot) = &snapshots[0] else {
+        let MarketEvent::Depth(snapshot) = snapshots[0].as_ref() else {
             panic!("expected snapshot")
         };
         assert!(snapshot.is_snapshot);
@@ -436,7 +437,7 @@ mod tests {
         handle.push_event(snapshot.clone());
         assert_eq!(witness.recv().await.unwrap(), snapshot);
         let (initial, mut subscriber) = gateway.subscribe_with_snapshots().await;
-        assert_eq!(initial, vec![snapshot]);
+        assert_eq!(initial, vec![Arc::new(snapshot)]);
 
         handle.push_event(depth(2, false, dec!(99)));
         let invalid = witness.recv().await.unwrap();
@@ -515,7 +516,7 @@ mod tests {
             assert_eq!(snapshots.len(), 8);
             for event in snapshots {
                 assert!(
-                    matches!(event, MarketEvent::Depth(d) if d.sequence == Some(sequence-1) && d.is_snapshot && d.bids[0].quantity == rust_decimal::Decimal::from(sequence-1))
+                    matches!(event.as_ref(), MarketEvent::Depth(d) if d.sequence == Some(sequence-1) && d.is_snapshot && d.bids[0].quantity == rust_decimal::Decimal::from(sequence-1))
                 );
             }
             for book in 0..8 {
@@ -531,6 +532,77 @@ mod tests {
             "512 updates and 64 subscriber snapshot cycles: {:?}",
             start.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn held_snapshot_generation_and_live_receivers_preserve_each_subscription_boundary() {
+        let mock = MockMarketDataProvider::new();
+        let handle = mock.handle();
+        let gateway =
+            Gateway::with_cache_limits(Box::new(mock), 16, CacheLimits::try_new(2, 2, 4).unwrap());
+        let mut witness = gateway.subscribe();
+        gateway.connect(&[sample_instrument()]).await.unwrap();
+        for book in 0..2 {
+            let initial = fixture_depth(book, 1, true);
+            handle.push_event(initial.clone());
+            assert_eq!(receive_bounded(&mut witness).await, initial);
+        }
+        let (old, mut a) = gateway.subscribe_with_snapshots().await;
+        let (same, mut b) = gateway.subscribe_with_snapshots().await;
+        for item in &old {
+            let peer = same.iter().find(|e| e.symbol() == item.symbol()).unwrap();
+            assert!(Arc::ptr_eq(item, peer));
+        }
+
+        let change = fixture_depth(0, 2, false);
+        handle.push_event(change.clone());
+        assert_eq!(receive_bounded(&mut witness).await, change);
+        let (fresh, mut c) = gateway.subscribe_with_snapshots().await;
+        let changed = fresh
+            .iter()
+            .find(|e| e.symbol() == change.symbol())
+            .unwrap();
+        let previous = old.iter().find(|e| e.symbol() == change.symbol()).unwrap();
+        assert!(!Arc::ptr_eq(changed, previous));
+        assert!(matches!(previous.as_ref(), MarketEvent::Depth(d) if d.sequence == Some(1)));
+        assert!(matches!(changed.as_ref(), MarketEvent::Depth(d) if d.sequence == Some(2)));
+        for item in &old {
+            if item.symbol() != change.symbol() {
+                let peer = fresh.iter().find(|e| e.symbol() == item.symbol()).unwrap();
+                assert!(Arc::ptr_eq(item, peer));
+            }
+        }
+        assert_eq!(receive_bounded(&mut a).await, change);
+        assert_eq!(receive_bounded(&mut b).await, change);
+        assert!(matches!(
+            c.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        let later = fixture_depth(1, 2, false);
+        handle.push_event(later.clone());
+        assert_eq!(receive_bounded(&mut witness).await, later);
+        for receiver in [&mut a, &mut b, &mut c] {
+            assert_eq!(receive_bounded(receiver).await, later);
+        }
+        let metrics = gateway.metrics().render();
+        for line in [
+            "cache_snapshot_subscriptions_total 3",
+            "cache_snapshot_books_total 6",
+            "cache_snapshot_levels_total 12",
+            "cache_snapshot_built_books_total 3",
+            "cache_snapshot_built_levels_total 6",
+            "cache_snapshot_reused_books_total 3",
+        ] {
+            assert!(metrics.contains(&format!("apexes_gateway_{line}\n")));
+        }
+        // Drop subscriber-held copies of the old book after it has
+        // been superseded. The cache never keeps a historical list.
+        let weak = Arc::downgrade(previous);
+        drop(old);
+        assert!(weak.upgrade().is_some());
+        drop(same);
+        assert!(weak.upgrade().is_none());
     }
 
     #[tokio::test]
@@ -563,7 +635,7 @@ mod tests {
         assert_eq!(snapshots.len(), 2);
         for event in snapshots {
             assert!(
-                matches!(event, MarketEvent::Depth(d) if d.sequence == Some(9) && d.is_snapshot && d.bids[0].quantity == dec!(9))
+                matches!(event.as_ref(), MarketEvent::Depth(d) if d.sequence == Some(9) && d.is_snapshot && d.bids[0].quantity == dec!(9))
             );
         }
         let next = fixture_depth(0, 10, false);
