@@ -142,6 +142,50 @@ groups:
         annotations:
           summary: "Apexes gateway closed a lagged market client"
 
+      - alert: ApexesGatewayClientWriteTimeout
+        expr: |
+          (increase(apexes_gateway_client_write_timeouts_total{job="apexes-gateway"}[5m]) > 0)
+          and (time() - timestamp(apexes_gateway_client_write_timeouts_total{job="apexes-gateway"}) <= 45)
+          and on(job,instance) (up{job="apexes-gateway"} == 1)
+          and on(job,instance) (time() - timestamp(up{job="apexes-gateway"}) <= 45)
+        for: 0m
+        labels: { severity: warn }
+        annotations:
+          summary: "Apexes gateway outbound WebSocket write deadline exceeded"
+          description: "Inspect client consumption and network backpressure; this is not a receiver lag count."
+
+      - alert: ApexesGatewayCacheBooksPressure
+        expr: |
+          (100 * apexes_gateway_cached_books{job="apexes-gateway"} / on(job,instance) apexes_gateway_cache_book_limit{job="apexes-gateway"} >= 90)
+          and on(job,instance) (apexes_gateway_cached_books{job="apexes-gateway"} >= 0)
+          and on(job,instance) (apexes_gateway_cache_book_limit{job="apexes-gateway"} > 0)
+          and on(job,instance) (apexes_gateway_cached_books{job="apexes-gateway"} <= on(job,instance) apexes_gateway_cache_book_limit{job="apexes-gateway"})
+          and on(job,instance) (time() - timestamp(apexes_gateway_cached_books{job="apexes-gateway"}) <= 45)
+          and on(job,instance) (time() - timestamp(apexes_gateway_cache_book_limit{job="apexes-gateway"}) <= 45)
+          and on(job,instance) (up{job="apexes-gateway"} == 1)
+          and on(job,instance) (time() - timestamp(up{job="apexes-gateway"}) <= 45)
+        for: 1m
+        labels: { severity: warn }
+        annotations:
+          summary: "Apexes gateway cache books at or above 90% of configured capacity"
+          description: "Review retained cache capacity and invalidations; this is not an exchange outage."
+
+      - alert: ApexesGatewayCacheLevelsPressure
+        expr: |
+          (100 * apexes_gateway_cached_levels{job="apexes-gateway"} / on(job,instance) apexes_gateway_cache_total_levels_limit{job="apexes-gateway"} >= 90)
+          and on(job,instance) (apexes_gateway_cached_levels{job="apexes-gateway"} >= 0)
+          and on(job,instance) (apexes_gateway_cache_total_levels_limit{job="apexes-gateway"} > 0)
+          and on(job,instance) (apexes_gateway_cached_levels{job="apexes-gateway"} <= on(job,instance) apexes_gateway_cache_total_levels_limit{job="apexes-gateway"})
+          and on(job,instance) (time() - timestamp(apexes_gateway_cached_levels{job="apexes-gateway"}) <= 45)
+          and on(job,instance) (time() - timestamp(apexes_gateway_cache_total_levels_limit{job="apexes-gateway"}) <= 45)
+          and on(job,instance) (up{job="apexes-gateway"} == 1)
+          and on(job,instance) (time() - timestamp(up{job="apexes-gateway"}) <= 45)
+        for: 1m
+        labels: { severity: warn }
+        annotations:
+          summary: "Apexes gateway cache levels at or above 90% of configured capacity"
+          description: "Review retained cache capacity and invalidations; this is not an exchange outage."
+
       # Gateway is opt-in: no absent(up) alert for this job.
       - alert: ApexesGatewayHealthTelemetryMissing
         expr: |

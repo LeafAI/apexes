@@ -21,6 +21,11 @@ class MonitoringWallTests(unittest.TestCase):
                 "apexes_wall:gateway_feed_state",
                 "apexes_wall:gateway_received_per_second",
                 "apexes_wall:gateway_depth_rejected_per_second",
+                "apexes_wall:gateway_cache_book_percent",
+                "apexes_wall:gateway_cache_level_percent",
+                "apexes_wall:gateway_cache_invalidations_per_second",
+                "apexes_wall:gateway_lagged_clients_per_second",
+                "apexes_wall:gateway_write_timeouts_per_second",
             },
         }
         for screen, signals in expected.items():
@@ -67,6 +72,28 @@ class MonitoringWallTests(unittest.TestCase):
                         self.assertFalse(defaults["custom"]["spanNulls"])
                 self.assertTrue(signals <= expressions)
                 self.assertLessEqual(max(y for _, y in occupied), 27)
+
+    def test_gateway_pressure_panels_keep_independent_units_and_unknowns(self):
+        model = json.loads((WALL / "gateway.json").read_text())
+        panels = {panel["id"]: panel for panel in model["panels"]}
+        expected = {
+            3: ("ops", ["gateway_depth_rejected_per_second", "gateway_cache_invalidations_per_second"]),
+            6: ("percent", ["gateway_cache_book_percent", "gateway_cache_level_percent"]),
+            7: ("ops", ["gateway_lagged_clients_per_second", "gateway_write_timeouts_per_second"]),
+        }
+        for panel_id, (unit, signals) in expected.items():
+            panel = panels[panel_id]
+            defaults = panel["fieldConfig"]["defaults"]
+            self.assertEqual(defaults["unit"], unit)
+            self.assertEqual(defaults["noValue"], "UNKNOWN")
+            self.assertFalse(defaults["custom"]["spanNulls"])
+            self.assertEqual([target["expr"] for target in panel["targets"]],
+                             ["apexes_wall:" + signal for signal in signals])
+            self.assertEqual([target["refId"] for target in panel["targets"]], ["A", "B"])
+            self.assertEqual(len({target["legendFormat"] for target in panel["targets"]}), 2)
+        self.assertEqual(panels[6]["fieldConfig"]["defaults"]["min"], 0)
+        self.assertEqual(panels[6]["fieldConfig"]["defaults"]["max"], 100)
+        self.assertIn("Not additive", panels[7]["description"])
 
     def test_risk_screen_preserves_unknown_and_native_metric_scope(self):
         model = json.loads((WALL / "risk.json").read_text())

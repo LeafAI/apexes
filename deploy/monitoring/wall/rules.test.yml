@@ -452,3 +452,306 @@ tests:
             value: 1
           - labels: '{job="apexes-engine",instance="b"}'
             value: 0
+
+  # Cache occupancy needs fresh nonnegative usage and positive matching limits.
+  - interval: 15s
+    input_series:
+    - series: up{job="apexes-gateway",instance="a"}
+      values: 1+0x10
+    - series: up{job="apexes-gateway",instance="b"}
+      values: 1+0x10
+    - series: up{job="apexes-gateway",instance="missing-limit"}
+      values: 1+0x10
+    - series: up{job="apexes-gateway",instance="zero-limit"}
+      values: 1+0x10
+    - series: up{job="apexes-gateway",instance="over-limit"}
+      values: 1+0x10
+    - series: up{job="apexes-gateway",instance="negative"}
+      values: 1+0x10
+    - series: up{job="apexes-gateway",instance="stale"}
+      values: 1+0x10
+    - series: up{job="apexes-gateway",instance="down"}
+      values: 1 1 1 1 0+0x6
+    - series: apexes_gateway_cached_books{job="apexes-gateway",instance="a"}
+      values: 0 5 9 10 10 9 8 7 6 5 4
+    - series: apexes_gateway_cache_book_limit{job="apexes-gateway",instance="a"}
+      values: 10+0x10
+    - series: apexes_gateway_cached_books{job="apexes-gateway",instance="b"}
+      values: 3+0x10
+    - series: apexes_gateway_cache_book_limit{job="apexes-gateway",instance="b"}
+      values: 20+0x10
+    - series: apexes_gateway_cached_books{job="apexes-gateway",instance="missing-limit"}
+      values: 1+0x10
+    - series: apexes_gateway_cached_books{job="apexes-gateway",instance="zero-limit"}
+      values: 1+0x10
+    - series: apexes_gateway_cache_book_limit{job="apexes-gateway",instance="zero-limit"}
+      values: 0+0x10
+    - series: apexes_gateway_cached_books{job="apexes-gateway",instance="over-limit"}
+      values: 11+0x10
+    - series: apexes_gateway_cache_book_limit{job="apexes-gateway",instance="over-limit"}
+      values: 10+0x10
+    - series: apexes_gateway_cached_books{job="apexes-gateway",instance="negative"}
+      values: -1+0x10
+    - series: apexes_gateway_cache_book_limit{job="apexes-gateway",instance="negative"}
+      values: 10+0x10
+    - series: apexes_gateway_cached_books{job="apexes-gateway",instance="stale"}
+      values: 8 8 _ _ _ _ _ _ _ _ _
+    - series: apexes_gateway_cache_book_limit{job="apexes-gateway",instance="stale"}
+      values: 10+0x10
+    - series: apexes_gateway_cached_books{job="apexes-gateway",instance="down"}
+      values: 9+0x10
+    - series: apexes_gateway_cache_book_limit{job="apexes-gateway",instance="down"}
+      values: 10+0x10
+    - series: apexes_gateway_cached_books{job="other",instance="wrong-job"}
+      values: 9+0x10
+    - series: apexes_gateway_cache_book_limit{job="other",instance="wrong-job"}
+      values: 10+0x10
+    - series: apexes_gateway_cached_levels{job="apexes-gateway",instance="a"}
+      values: 0 5 9 10 10 9 8 7 6 5 4
+    - series: apexes_gateway_cache_total_levels_limit{job="apexes-gateway",instance="a"}
+      values: 10+0x10
+    - series: apexes_gateway_cached_levels{job="apexes-gateway",instance="b"}
+      values: 3+0x10
+    - series: apexes_gateway_cache_total_levels_limit{job="apexes-gateway",instance="b"}
+      values: 20+0x10
+    - series: apexes_gateway_cached_levels{job="apexes-gateway",instance="missing-limit"}
+      values: 1+0x10
+    - series: apexes_gateway_cached_levels{job="apexes-gateway",instance="zero-limit"}
+      values: 1+0x10
+    - series: apexes_gateway_cache_total_levels_limit{job="apexes-gateway",instance="zero-limit"}
+      values: 0+0x10
+    - series: apexes_gateway_cached_levels{job="apexes-gateway",instance="over-limit"}
+      values: 11+0x10
+    - series: apexes_gateway_cache_total_levels_limit{job="apexes-gateway",instance="over-limit"}
+      values: 10+0x10
+    - series: apexes_gateway_cached_levels{job="apexes-gateway",instance="negative"}
+      values: -1+0x10
+    - series: apexes_gateway_cache_total_levels_limit{job="apexes-gateway",instance="negative"}
+      values: 10+0x10
+    - series: apexes_gateway_cached_levels{job="apexes-gateway",instance="stale"}
+      values: 8 8 _ _ _ _ _ _ _ _ _
+    - series: apexes_gateway_cache_total_levels_limit{job="apexes-gateway",instance="stale"}
+      values: 10+0x10
+    - series: apexes_gateway_cached_levels{job="apexes-gateway",instance="down"}
+      values: 9+0x10
+    - series: apexes_gateway_cache_total_levels_limit{job="apexes-gateway",instance="down"}
+      values: 10+0x10
+    - series: apexes_gateway_cached_levels{job="other",instance="wrong-job"}
+      values: 9+0x10
+    - series: apexes_gateway_cache_total_levels_limit{job="other",instance="wrong-job"}
+      values: 10+0x10
+    - series: up{job="other",instance="wrong-job"}
+      values: 1+0x10
+    promql_expr_test:
+    - expr: apexes_wall:gateway_cache_book_percent
+      eval_time: 0s
+      exp_samples:
+      - labels: apexes_wall:gateway_cache_book_percent{job="apexes-gateway",instance="a"}
+        value: 0
+      - labels: apexes_wall:gateway_cache_book_percent{job="apexes-gateway",instance="b"}
+        value: 15
+      - labels: apexes_wall:gateway_cache_book_percent{job="apexes-gateway",instance="stale"}
+        value: 80
+      - labels: apexes_wall:gateway_cache_book_percent{job="apexes-gateway",instance="down"}
+        value: 90
+    - expr: apexes_wall:gateway_cache_book_percent
+      eval_time: 45s
+      exp_samples:
+      - labels: apexes_wall:gateway_cache_book_percent{job="apexes-gateway",instance="a"}
+        value: 100
+      - labels: apexes_wall:gateway_cache_book_percent{job="apexes-gateway",instance="b"}
+        value: 15
+      - labels: apexes_wall:gateway_cache_book_percent{job="apexes-gateway",instance="stale"}
+        value: 80
+      - labels: apexes_wall:gateway_cache_book_percent{job="apexes-gateway",instance="down"}
+        value: 90
+    - expr: apexes_wall:gateway_cache_book_percent
+      eval_time: 1m
+      exp_samples:
+      - labels: apexes_wall:gateway_cache_book_percent{job="apexes-gateway",instance="a"}
+        value: 100
+      - labels: apexes_wall:gateway_cache_book_percent{job="apexes-gateway",instance="b"}
+        value: 15
+      - labels: apexes_wall:gateway_cache_book_percent{job="apexes-gateway",instance="stale"}
+        value: 80
+    - expr: apexes_wall:gateway_cache_book_percent
+      eval_time: 1m15s
+      exp_samples:
+      - labels: apexes_wall:gateway_cache_book_percent{job="apexes-gateway",instance="a"}
+        value: 90
+      - labels: apexes_wall:gateway_cache_book_percent{job="apexes-gateway",instance="b"}
+        value: 15
+    - expr: apexes_wall:gateway_cache_book_percent
+      eval_time: 2m30s
+      exp_samples:
+      - labels: apexes_wall:gateway_cache_book_percent{job="apexes-gateway",instance="a"}
+        value: 40
+      - labels: apexes_wall:gateway_cache_book_percent{job="apexes-gateway",instance="b"}
+        value: 15
+    - expr: apexes_wall:gateway_cache_level_percent
+      eval_time: 0s
+      exp_samples:
+      - labels: apexes_wall:gateway_cache_level_percent{job="apexes-gateway",instance="a"}
+        value: 0
+      - labels: apexes_wall:gateway_cache_level_percent{job="apexes-gateway",instance="b"}
+        value: 15
+      - labels: apexes_wall:gateway_cache_level_percent{job="apexes-gateway",instance="stale"}
+        value: 80
+      - labels: apexes_wall:gateway_cache_level_percent{job="apexes-gateway",instance="down"}
+        value: 90
+    - expr: apexes_wall:gateway_cache_level_percent
+      eval_time: 45s
+      exp_samples:
+      - labels: apexes_wall:gateway_cache_level_percent{job="apexes-gateway",instance="a"}
+        value: 100
+      - labels: apexes_wall:gateway_cache_level_percent{job="apexes-gateway",instance="b"}
+        value: 15
+      - labels: apexes_wall:gateway_cache_level_percent{job="apexes-gateway",instance="stale"}
+        value: 80
+      - labels: apexes_wall:gateway_cache_level_percent{job="apexes-gateway",instance="down"}
+        value: 90
+    - expr: apexes_wall:gateway_cache_level_percent
+      eval_time: 1m
+      exp_samples:
+      - labels: apexes_wall:gateway_cache_level_percent{job="apexes-gateway",instance="a"}
+        value: 100
+      - labels: apexes_wall:gateway_cache_level_percent{job="apexes-gateway",instance="b"}
+        value: 15
+      - labels: apexes_wall:gateway_cache_level_percent{job="apexes-gateway",instance="stale"}
+        value: 80
+    - expr: apexes_wall:gateway_cache_level_percent
+      eval_time: 1m15s
+      exp_samples:
+      - labels: apexes_wall:gateway_cache_level_percent{job="apexes-gateway",instance="a"}
+        value: 90
+      - labels: apexes_wall:gateway_cache_level_percent{job="apexes-gateway",instance="b"}
+        value: 15
+    - expr: apexes_wall:gateway_cache_level_percent
+      eval_time: 2m30s
+      exp_samples:
+      - labels: apexes_wall:gateway_cache_level_percent{job="apexes-gateway",instance="a"}
+        value: 40
+      - labels: apexes_wall:gateway_cache_level_percent{job="apexes-gateway",instance="b"}
+        value: 15
+
+  # Independent error rates preserve true zeros and refuse unknown, stale or down instances.
+  - interval: 15s
+    input_series:
+    - series: up{job="apexes-gateway",instance="active"}
+      values: 1+0x10
+    - series: up{job="apexes-gateway",instance="idle"}
+      values: 1+0x10
+    - series: up{job="apexes-gateway",instance="reset"}
+      values: 1+0x10
+    - series: up{job="apexes-gateway",instance="stale"}
+      values: 1+0x10
+    - series: up{job="apexes-gateway",instance="down"}
+      values: 1 1 1 1 0+0x6
+    - series: up{job="apexes-gateway",instance="missing"}
+      values: 1+0x10
+    - series: apexes_gateway_client_write_timeouts_total{job="apexes-gateway",instance="active"}
+      values: 0+1x10
+    - series: apexes_gateway_client_write_timeouts_total{job="apexes-gateway",instance="idle"}
+      values: 0+0x10
+    - series: apexes_gateway_client_write_timeouts_total{job="apexes-gateway",instance="reset"}
+      values: 5 6 7 0 1 2 3 4 5 6 7
+    - series: apexes_gateway_client_write_timeouts_total{job="apexes-gateway",instance="stale"}
+      values: 0 1 _ _ _ _ _ _ _ _ _
+    - series: apexes_gateway_client_write_timeouts_total{job="apexes-gateway",instance="down"}
+      values: 0+1x10
+    - series: apexes_gateway_lagged_clients_total{job="apexes-gateway",instance="active"}
+      values: 0+1x10
+    - series: apexes_gateway_lagged_clients_total{job="apexes-gateway",instance="idle"}
+      values: 0+0x10
+    - series: apexes_gateway_lagged_clients_total{job="apexes-gateway",instance="reset"}
+      values: 5 6 7 0 1 2 3 4 5 6 7
+    - series: apexes_gateway_lagged_clients_total{job="apexes-gateway",instance="stale"}
+      values: 0 1 _ _ _ _ _ _ _ _ _
+    - series: apexes_gateway_lagged_clients_total{job="apexes-gateway",instance="down"}
+      values: 0+1x10
+    - series: apexes_gateway_cache_invalidations_total{job="apexes-gateway",instance="active"}
+      values: 0+1x10
+    - series: apexes_gateway_cache_invalidations_total{job="apexes-gateway",instance="idle"}
+      values: 0+0x10
+    - series: apexes_gateway_cache_invalidations_total{job="apexes-gateway",instance="reset"}
+      values: 5 6 7 0 1 2 3 4 5 6 7
+    - series: apexes_gateway_cache_invalidations_total{job="apexes-gateway",instance="stale"}
+      values: 0 1 _ _ _ _ _ _ _ _ _
+    - series: apexes_gateway_cache_invalidations_total{job="apexes-gateway",instance="down"}
+      values: 0+1x10
+    promql_expr_test:
+    - expr: apexes_wall:gateway_write_timeouts_per_second > bool 0
+      eval_time: 0s
+      exp_samples: []
+    - expr: apexes_wall:gateway_write_timeouts_per_second > bool 0
+      eval_time: 45s
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="active"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="idle"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="reset"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="stale"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="down"}'
+        value: 1
+    - expr: apexes_wall:gateway_write_timeouts_per_second > bool 0
+      eval_time: 1m15s
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="active"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="idle"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="reset"}'
+        value: 1
+    - expr: apexes_wall:gateway_lagged_clients_per_second > bool 0
+      eval_time: 0s
+      exp_samples: []
+    - expr: apexes_wall:gateway_lagged_clients_per_second > bool 0
+      eval_time: 45s
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="active"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="idle"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="reset"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="stale"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="down"}'
+        value: 1
+    - expr: apexes_wall:gateway_lagged_clients_per_second > bool 0
+      eval_time: 1m15s
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="active"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="idle"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="reset"}'
+        value: 1
+    - expr: apexes_wall:gateway_cache_invalidations_per_second > bool 0
+      eval_time: 0s
+      exp_samples: []
+    - expr: apexes_wall:gateway_cache_invalidations_per_second > bool 0
+      eval_time: 45s
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="active"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="idle"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="reset"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="stale"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="down"}'
+        value: 1
+    - expr: apexes_wall:gateway_cache_invalidations_per_second > bool 0
+      eval_time: 1m15s
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="active"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="idle"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="reset"}'
+        value: 1

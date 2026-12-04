@@ -233,3 +233,216 @@ tests:
           - exp_labels: {job: apexes-engine, instance: 'engine:9100', severity: page}
             exp_annotations:
               summary: "Apexes engine is not being scraped (down or auth failing)"
+
+  # Sustained valid cache pressure fires and resolves independently of absent or invalid gauges.
+  - interval: 15s
+    input_series:
+    - series: up{job="apexes-gateway",instance="a"}
+      values: 1+0x11
+    - series: up{job="apexes-gateway",instance="b"}
+      values: 1+0x11
+    - series: up{job="apexes-gateway",instance="down"}
+      values: 1 1 1 0+0x8
+    - series: up{job="apexes-gateway",instance="invalid"}
+      values: 1+0x11
+    - series: up{job="apexes-gateway",instance="missing-limit"}
+      values: 1+0x11
+    - series: up{job="apexes-gateway",instance="stale"}
+      values: 1+0x11
+    - series: up{job="apexes-gateway",instance="zero"}
+      values: 1+0x11
+    - series: apexes_gateway_cached_books{job="apexes-gateway",instance="a"}
+      values: 8 9 9 9 10 10 8 8 8 8 8 8
+    - series: apexes_gateway_cache_book_limit{job="apexes-gateway",instance="a"}
+      values: 10+0x11
+    - series: apexes_gateway_cached_books{job="apexes-gateway",instance="b"}
+      values: 1+0x11
+    - series: apexes_gateway_cache_book_limit{job="apexes-gateway",instance="b"}
+      values: 10+0x11
+    - series: apexes_gateway_cached_books{job="apexes-gateway",instance="down"}
+      values: 9+0x11
+    - series: apexes_gateway_cache_book_limit{job="apexes-gateway",instance="down"}
+      values: 10+0x11
+    - series: apexes_gateway_cached_books{job="apexes-gateway",instance="invalid"}
+      values: 11+0x11
+    - series: apexes_gateway_cache_book_limit{job="apexes-gateway",instance="invalid"}
+      values: 10+0x11
+    - series: apexes_gateway_cached_books{job="apexes-gateway",instance="missing-limit"}
+      values: 9+0x11
+    - series: apexes_gateway_cached_books{job="apexes-gateway",instance="stale"}
+      values: 9 9 _ _ _ _ _ _ _ _ _ _
+    - series: apexes_gateway_cache_book_limit{job="apexes-gateway",instance="stale"}
+      values: 10+0x11
+    - series: apexes_gateway_cached_books{job="apexes-gateway",instance="zero"}
+      values: 0+0x11
+    - series: apexes_gateway_cache_book_limit{job="apexes-gateway",instance="zero"}
+      values: 0+0x11
+    - series: apexes_gateway_cached_levels{job="apexes-gateway",instance="a"}
+      values: 8 9 9 9 10 10 8 8 8 8 8 8
+    - series: apexes_gateway_cache_total_levels_limit{job="apexes-gateway",instance="a"}
+      values: 10+0x11
+    - series: apexes_gateway_cached_levels{job="apexes-gateway",instance="b"}
+      values: 1+0x11
+    - series: apexes_gateway_cache_total_levels_limit{job="apexes-gateway",instance="b"}
+      values: 10+0x11
+    - series: apexes_gateway_cached_levels{job="apexes-gateway",instance="down"}
+      values: 9+0x11
+    - series: apexes_gateway_cache_total_levels_limit{job="apexes-gateway",instance="down"}
+      values: 10+0x11
+    - series: apexes_gateway_cached_levels{job="apexes-gateway",instance="invalid"}
+      values: 11+0x11
+    - series: apexes_gateway_cache_total_levels_limit{job="apexes-gateway",instance="invalid"}
+      values: 10+0x11
+    - series: apexes_gateway_cached_levels{job="apexes-gateway",instance="missing-limit"}
+      values: 9+0x11
+    - series: apexes_gateway_cached_levels{job="apexes-gateway",instance="stale"}
+      values: 9 9 _ _ _ _ _ _ _ _ _ _
+    - series: apexes_gateway_cache_total_levels_limit{job="apexes-gateway",instance="stale"}
+      values: 10+0x11
+    - series: apexes_gateway_cached_levels{job="apexes-gateway",instance="zero"}
+      values: 0+0x11
+    - series: apexes_gateway_cache_total_levels_limit{job="apexes-gateway",instance="zero"}
+      values: 0+0x11
+    alert_rule_test:
+    - eval_time: 45s
+      alertname: ApexesGatewayCacheBooksPressure
+      exp_alerts: []
+    - eval_time: 1m
+      alertname: ApexesGatewayCacheBooksPressure
+      exp_alerts:
+      - exp_labels:
+          job: apexes-gateway
+          instance: stale
+          severity: warn
+        exp_annotations:
+          summary: Apexes gateway cache books at or above 90% of configured capacity
+          description: Review retained cache capacity and invalidations; this is not an exchange outage.
+    - eval_time: 1m15s
+      alertname: ApexesGatewayCacheBooksPressure
+      exp_alerts:
+      - exp_labels:
+          job: apexes-gateway
+          instance: a
+          severity: warn
+        exp_annotations:
+          summary: Apexes gateway cache books at or above 90% of configured capacity
+          description: Review retained cache capacity and invalidations; this is not an exchange outage.
+    - eval_time: 1m30s
+      alertname: ApexesGatewayCacheBooksPressure
+      exp_alerts: []
+    - eval_time: 2m45s
+      alertname: ApexesGatewayCacheBooksPressure
+      exp_alerts: []
+    - eval_time: 45s
+      alertname: ApexesGatewayCacheLevelsPressure
+      exp_alerts: []
+    - eval_time: 1m
+      alertname: ApexesGatewayCacheLevelsPressure
+      exp_alerts:
+      - exp_labels:
+          job: apexes-gateway
+          instance: stale
+          severity: warn
+        exp_annotations:
+          summary: Apexes gateway cache levels at or above 90% of configured capacity
+          description: Review retained cache capacity and invalidations; this is not an exchange outage.
+    - eval_time: 1m15s
+      alertname: ApexesGatewayCacheLevelsPressure
+      exp_alerts:
+      - exp_labels:
+          job: apexes-gateway
+          instance: a
+          severity: warn
+        exp_annotations:
+          summary: Apexes gateway cache levels at or above 90% of configured capacity
+          description: Review retained cache capacity and invalidations; this is not an exchange outage.
+    - eval_time: 1m30s
+      alertname: ApexesGatewayCacheLevelsPressure
+      exp_alerts: []
+    - eval_time: 2m45s
+      alertname: ApexesGatewayCacheLevelsPressure
+      exp_alerts: []
+
+  # Write timeouts fire on observed increments, not reset or missing telemetry.
+  - interval: 15s
+    input_series:
+    - series: up{job="apexes-gateway",instance="a"}
+      values: 1+0x24
+    - series: up{job="apexes-gateway",instance="b"}
+      values: 1+0x24
+    - series: up{job="apexes-gateway",instance="down"}
+      values: 1 1 1 0+0x21
+    - series: up{job="apexes-gateway",instance="stale"}
+      values: 1+0x24
+    - series: up{job="apexes-gateway",instance="reset"}
+      values: 1+0x24
+    - series: up{job="apexes-gateway",instance="missing"}
+      values: 1+0x24
+    - series: apexes_gateway_client_write_timeouts_total{job="apexes-gateway",instance="a"}
+      values: 0 1+0x23
+    - series: apexes_gateway_client_write_timeouts_total{job="apexes-gateway",instance="b"}
+      values: 0+0x24
+    - series: apexes_gateway_client_write_timeouts_total{job="apexes-gateway",instance="down"}
+      values: 0 1+0x23
+    - series: apexes_gateway_client_write_timeouts_total{job="apexes-gateway",instance="stale"}
+      values: 0 1 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+    - series: apexes_gateway_client_write_timeouts_total{job="apexes-gateway",instance="reset"}
+      values: 10 0+0x23
+    alert_rule_test:
+    - eval_time: 0s
+      alertname: ApexesGatewayClientWriteTimeout
+      exp_alerts: []
+    - eval_time: 15s
+      alertname: ApexesGatewayClientWriteTimeout
+      exp_alerts:
+      - exp_labels:
+          job: apexes-gateway
+          instance: a
+          severity: warn
+        exp_annotations:
+          summary: Apexes gateway outbound WebSocket write deadline exceeded
+          description: Inspect client consumption and network backpressure; this is not a receiver lag count.
+      - exp_labels:
+          job: apexes-gateway
+          instance: down
+          severity: warn
+        exp_annotations:
+          summary: Apexes gateway outbound WebSocket write deadline exceeded
+          description: Inspect client consumption and network backpressure; this is not a receiver lag count.
+      - exp_labels:
+          job: apexes-gateway
+          instance: stale
+          severity: warn
+        exp_annotations:
+          summary: Apexes gateway outbound WebSocket write deadline exceeded
+          description: Inspect client consumption and network backpressure; this is not a receiver lag count.
+    - eval_time: 1m
+      alertname: ApexesGatewayClientWriteTimeout
+      exp_alerts:
+      - exp_labels:
+          job: apexes-gateway
+          instance: a
+          severity: warn
+        exp_annotations:
+          summary: Apexes gateway outbound WebSocket write deadline exceeded
+          description: Inspect client consumption and network backpressure; this is not a receiver lag count.
+      - exp_labels:
+          job: apexes-gateway
+          instance: stale
+          severity: warn
+        exp_annotations:
+          summary: Apexes gateway outbound WebSocket write deadline exceeded
+          description: Inspect client consumption and network backpressure; this is not a receiver lag count.
+    - eval_time: 1m15s
+      alertname: ApexesGatewayClientWriteTimeout
+      exp_alerts:
+      - exp_labels:
+          job: apexes-gateway
+          instance: a
+          severity: warn
+        exp_annotations:
+          summary: Apexes gateway outbound WebSocket write deadline exceeded
+          description: Inspect client consumption and network backpressure; this is not a receiver lag count.
+    - eval_time: 5m30s
+      alertname: ApexesGatewayClientWriteTimeout
+      exp_alerts: []
