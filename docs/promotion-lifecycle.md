@@ -55,12 +55,33 @@ long-lived database transaction is held. A stale or superseded binding is
 refused. `inspect` is a repeatable-read, read-only snapshot and does not create
 an empty stream for an unknown strategy.
 
-The caller must hold the lease for the complete live-session lifetime and
-must freshly verify the on-disk strategy/configuration and retained validation
-evidence before acquisition. The lease serializes promotion changes; it does
-not authenticate the operator, verify process memory, or itself wire the
-supervisor/engine launch path. Dropping the guard closes its dedicated database
-connection and releases the advisory lock.
+The supervisor now requires an explicit promotion selection for every
+mainnet live launch and carries it through the serialized `LaunchRequest` into
+the engine launch configuration. Testnet, paper and backtest sessions remain
+unpromoted. The operator launcher exposes the selected registry strategy name,
+version, accepted validation receipt, ClickHouse URL and research-store path;
+invalid or incomplete selections are refused before any process or credential
+side effect.
+
+Before entering the live loop, the engine reads the selected strategy source
+once, compares those exact bytes with the registry version, reloads the
+retained research artifacts and accepted walk-forward receipt, and derives the
+runtime identity from the actual engine executable SHA-256. It computes the
+configuration binding from the validated launch configuration while excluding
+only per-process identity, connection endpoints/credential references and the
+strategy file path (the source bytes have their own independent digest). The
+engine then acquires the matching active-release lease and builds the running
+Drift strategy from those same in-memory source bytes and registry parameters.
+It verifies the constructed strategy's parameter snapshot and, when restoring
+a checkpoint, the scoped configuration fingerprint. A missing, stale,
+changed or superseded binding fails startup before the live loop. The lease is
+retained until the complete live session returns, then released by dropping its
+dedicated PostgreSQL connection.
+
+The lease serializes promotion changes; it does not authenticate the operator,
+verify process memory or attest the host. Authenticated approval/activation
+ingress, independent historical-dataset qualification and live
+rollback/position reconciliation remain separate production requirements.
 
 ## Qualification
 
@@ -136,3 +157,15 @@ lease, rejects a superseded binding, and releases the advisory lock both by
 explicit release and guard drop. All three ignored promotion/PostgreSQL tests,
 13 registry unit tests, formatting and strict all-target registry Clippy passed.
 Supervisor/engine launch wiring remains open.
+
+
+2026-12-05: supervisor-to-engine mainnet promotion selection is now mandatory
+and the engine pins the actual executable, validated launch configuration,
+retained accepted walk-forward evidence, registry source/parameters and active
+journal generation before starting the live loop. The selected source bytes are
+read once and reused for Drift strategy construction; the runtime lease remains
+held until session termination. Launch-config tests (20), supervisor launch
+tests (30), UI launcher tests (16), promoted-source digest refusal test,
+formatting and strict workspace checks are tracked with PR CI. This does not
+close F07.01: authenticated approval/activation ingress, independent historical
+dataset qualification and live rollback/position reconciliation remain open.

@@ -76,6 +76,7 @@ async fn apexes_engine_binary_runs_a_backtest_session_to_completion() {
         strategy_ref: StrategyRef::DriftScript {
             path: strategy_path,
         },
+        promotion: None,
         instruments: vec![instrument],
         initial_balances: HashMap::from([("QUOTE".to_string(), dec!(10000))]),
         cpu_cores: None,
@@ -203,6 +204,7 @@ async fn dex_archive_cli_runs_and_refuses_incomplete_prefix() {
         strategy_ref: StrategyRef::DriftScript {
             path: strategy_path,
         },
+        promotion: None,
         instruments: vec![
             Instrument::new(
                 symbol,

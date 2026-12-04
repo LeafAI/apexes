@@ -323,6 +323,7 @@ mod tests {
     fn a_mainnet_launch_without_the_typed_word_never_reaches_the_worker() {
         let mut shell = ShellState::default();
         shell.launcher.form.set_network(BinanceNetwork::Mainnet);
+        shell.launcher.form.promotion_validation_receipt_id = "accepted-receipt".to_string();
         assert_eq!(shell.handle(LauncherAction::Launch).0, Effect::None);
         shell.launcher.form.mainnet_confirmation = "MAINNET".to_string();
         assert!(matches!(

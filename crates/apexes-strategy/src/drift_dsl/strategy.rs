@@ -216,6 +216,32 @@ impl DriftScriptStrategy {
         )
     }
 
+    /// Parse exact promoted source bytes with immutable registry parameters.
+    pub fn from_verified_source_with_params(
+        source: &str,
+        overrides: HashMap<String, Decimal>,
+        expected_source_sha256: &str,
+    ) -> Result<Self, StrategyError> {
+        Self::from_source_inner(source, overrides, None, Some(expected_source_sha256), false)
+    }
+
+    /// Parse exact promoted source bytes with immutable parameters and the
+    /// instrument-scoped checkpoint contract used by live recovery.
+    pub fn from_verified_source_with_scoped_checkpoints(
+        source: &str,
+        overrides: HashMap<String, Decimal>,
+        instruments: &[apexes_core::Instrument],
+        expected_source_sha256: &str,
+    ) -> Result<Self, StrategyError> {
+        Self::from_source_inner(
+            source,
+            overrides,
+            Some(instruments),
+            Some(expected_source_sha256),
+            false,
+        )
+    }
+
     fn from_source_inner(
         source: &str,
         overrides: HashMap<String, Decimal>,

@@ -25,6 +25,8 @@ apexes-risk = { path = "../apexes-risk" }
 apexes-storage = { path = "../apexes-storage" }
 apexes-strategy = { path = "../apexes-strategy" }
 apexes-strategy-loader = { path = "../apexes-strategy-loader" }
+apexes-strategy-registry = { path = "../apexes-strategy-registry" }
+apexes-research = { path = "../apexes-research" }
 async-trait = { workspace = true }
 axum = { workspace = true, features = ["ws"] }
 hyper = { version = "1.8", features = ["server", "http1"] }

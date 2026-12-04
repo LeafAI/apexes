@@ -118,6 +118,42 @@ pub enum SessionMode {
     },
 }
 
+/// Evidence selectors required to pin a real-funds live session to an
+/// independently approved promotion. Database credentials remain in the
+/// live EMS connection configuration and never cross the supervisor wire
+/// separately from its existing launch config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromotionRuntimeConfig {
+    pub clickhouse_url: String,
+    pub research_store_path: std::path::PathBuf,
+    pub strategy_name: String,
+    pub version: u32,
+    pub validation_receipt_id: String,
+}
+
+impl PromotionRuntimeConfig {
+    pub fn validate(&self) -> Result<(), LaunchConfigError> {
+        let valid_url = self.clickhouse_url.starts_with("http://")
+            || self.clickhouse_url.starts_with("https://");
+        let valid_label = |value: &str| {
+            !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+        };
+        if !valid_url
+            || !valid_label(&self.strategy_name)
+            || self.version == 0
+            || !valid_label(&self.validation_receipt_id)
+            || self.research_store_path.as_os_str().is_empty()
+        {
+            return Err(LaunchConfigError::Promotion(
+                "invalid ClickHouse URL, research store, strategy version or validation receipt"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Caller-selected local evidence file and independent domain-separated digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,6 +196,9 @@ pub struct LaunchConfig {
     pub session_id: String,
     pub mode: SessionMode,
     pub strategy_ref: StrategyRef,
+    /// Required for mainnet; optional for testnet qualification sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion: Option<PromotionRuntimeConfig>,
     pub instruments: Vec<Instrument>,
     pub initial_balances: HashMap<String, Decimal>,
     /// CPU cores to pin this process to (design spec §3.3), if any.
@@ -216,6 +255,10 @@ pub enum LaunchConfigError {
     RecoveryEndpoint,
     #[error("live sessions need at least one instrument")]
     NoInstruments,
+    #[error("mainnet live sessions require an evidence-bound promotion selection")]
+    PromotionRequired,
+    #[error("invalid promotion runtime configuration: {0}")]
+    Promotion(String),
     #[error(
         "live sessions are Binance Spot only; instrument {symbol} is {venue:?}/{asset_class:?}"
     )]
@@ -337,6 +380,33 @@ impl LaunchConfig {
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 
+    /// Canonical bytes for the configuration that actually governs a live
+    /// strategy. Connection endpoints, credentials references, process/session
+    /// identity and the strategy's filesystem location are deliberately
+    /// excluded; strategy source bytes and the executable digest are pinned
+    /// independently by the release binding.
+    pub fn promotion_configuration_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let mut selected = self.clone();
+        selected.session_id.clear();
+        selected.gateway_url.clear();
+        selected.promotion = None;
+        if let StrategyRef::DriftScript { path } = &mut selected.strategy_ref {
+            *path = std::path::PathBuf::from("<verified-strategy-source>");
+        }
+        if let SessionMode::Live {
+            credentials_ref,
+            ems_postgres_url,
+            ..
+        } = &mut selected.mode
+        {
+            credentials_ref.clear();
+            ems_postgres_url.clear();
+        }
+        // Round-trip through serde_json::Value first: its object map has a
+        // stable key order, unlike the source HashMaps in LaunchConfig.
+        serde_json::to_vec(&serde_json::to_value(&selected)?)
+    }
+
     /// Checks the parts of a config that serde cannot: live risk limits are
     /// positive, and every live instrument is a Binance Spot instrument.
     /// Backtest and paper configs are not constrained here.
@@ -369,6 +439,29 @@ impl LaunchConfig {
                     "historical rules require an explicit bounded execution policy",
                 ));
             }
+        }
+        if let Some(promotion) = &self.promotion {
+            if !matches!(self.mode, SessionMode::Live { .. }) {
+                return Err(LaunchConfigError::Promotion(
+                    "promotion selection is only supported for live sessions".into(),
+                ));
+            }
+            if !matches!(self.strategy_ref, StrategyRef::DriftScript { .. }) {
+                return Err(LaunchConfigError::Promotion(
+                    "promoted live releases require a Drift Script strategy".into(),
+                ));
+            }
+            promotion.validate()?;
+        }
+        if matches!(
+            self.mode,
+            SessionMode::Live {
+                network: apexes_core::binance_network::BinanceNetwork::Mainnet,
+                ..
+            }
+        ) && self.promotion.is_none()
+        {
+            return Err(LaunchConfigError::PromotionRequired);
         }
         if self.live_observation.is_some() && !matches!(self.mode, SessionMode::Live { .. }) {
             return Err(LaunchConfigError::LiveObservation);
@@ -539,6 +632,7 @@ mod tests {
             strategy_ref: StrategyRef::DriftScript {
                 path: PathBuf::from("strategies/example.drift"),
             },
+            promotion: None,
             instruments: vec![sample_instrument()],
             initial_balances: HashMap::from([("USDT".to_string(), dec!(10000))]),
             cpu_cores: Some(vec![0, 1]),
@@ -578,6 +672,7 @@ mod tests {
             strategy_ref: StrategyRef::RustNative {
                 name: "example".to_string(),
             },
+            promotion: None,
             instruments: vec![sample_instrument()],
             initial_balances: HashMap::from([("USDT".to_string(), dec!(10000))]),
             cpu_cores: None,
@@ -958,6 +1053,65 @@ mod tests {
     #[test]
     fn backtest_configs_are_not_constrained_by_live_validation() {
         assert!(sample_backtest_config().validate().is_ok());
+    }
+
+    #[test]
+    fn mainnet_requires_an_evidence_bound_promotion_and_drift_source() {
+        use apexes_core::binance_network::BinanceNetwork;
+        let mut config = sample_live_config();
+        let SessionMode::Live { network, .. } = &mut config.mode else {
+            unreachable!()
+        };
+        *network = BinanceNetwork::Mainnet;
+        assert_eq!(config.validate(), Err(LaunchConfigError::PromotionRequired));
+        config.strategy_ref = StrategyRef::DriftScript {
+            path: PathBuf::from("/srv/strategies/alpha.drift"),
+        };
+        config.promotion = Some(PromotionRuntimeConfig {
+            clickhouse_url: "http://localhost:8123".into(),
+            research_store_path: PathBuf::from("/srv/apexes/research"),
+            strategy_name: "alpha".into(),
+            version: 7,
+            validation_receipt_id: "accepted-receipt".into(),
+        });
+        assert!(config.validate().is_ok());
+        config.promotion.as_mut().unwrap().version = 0;
+        assert!(matches!(
+            config.validate(),
+            Err(LaunchConfigError::Promotion(_))
+        ));
+    }
+
+    #[test]
+    fn promotion_configuration_bytes_are_stable_and_exclude_connection_identity() {
+        let mut first = sample_live_config();
+        first.strategy_ref = StrategyRef::DriftScript {
+            path: PathBuf::from("/tmp/alpha.drift"),
+        };
+        let mut second = first.clone();
+        second.session_id = "different-session".into();
+        second.gateway_url = "ws://different-host:9000/market".into();
+        second.strategy_ref = StrategyRef::DriftScript {
+            path: PathBuf::from("/other/path/alpha.drift"),
+        };
+        if let SessionMode::Live {
+            credentials_ref,
+            ems_postgres_url,
+            ..
+        } = &mut second.mode
+        {
+            *credentials_ref = "different-credentials-ref".into();
+            *ems_postgres_url = "postgres://different-host/different-db".into();
+        }
+        assert_eq!(
+            first.promotion_configuration_bytes().unwrap(),
+            second.promotion_configuration_bytes().unwrap()
+        );
+        second.initial_balances.insert("BTC".into(), dec!(1));
+        assert_ne!(
+            first.promotion_configuration_bytes().unwrap(),
+            second.promotion_configuration_bytes().unwrap()
+        );
     }
 
     fn config_date_range(config: &LaunchConfig) -> Range<NaiveDate> {

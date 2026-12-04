@@ -76,6 +76,8 @@ pub enum SupervisorError {
 pub enum RequestError {
     #[error("mainnet trades real funds: type MAINNET exactly to confirm")]
     MainnetNotConfirmed,
+    #[error("mainnet requires an evidence-bound promotion selection")]
+    PromotionRequired,
     #[error("at least one instrument is required")]
     NoInstruments,
     #[error(
