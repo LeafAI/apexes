@@ -199,4 +199,101 @@ mod custody_tests {
             "custody signature verification failed"
         );
     }
+    #[test]
+    fn kms_backed_custody_signer_matches_binance_subscription_wire_payload() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let key = Ed25519KeyPair::from_seed_unchecked(&[29; 32]).unwrap();
+        let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/sign", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut headers = String::new();
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+                headers.push_str(&line);
+            }
+            let mut raw = vec![0; length];
+            reader.read_exact(&mut raw).unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(request["algorithm"], "Ed25519");
+            assert_eq!(request["purpose"], "binance_subscription");
+            assert_eq!(request["key_version"], "binance-sub-v1");
+            let message = base64::engine::general_purpose::STANDARD
+                .decode(request["message_base64"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(
+                message,
+                b"apiKey=SyntheticApiKey&recvWindow=5000&timestamp=123"
+            );
+            let signature = key.sign(&message);
+            let body = serde_json::json!({
+                "key_version": "binance-sub-v1",
+                "signature_base64": base64::engine::general_purpose::STANDARD.encode(signature.as_ref()),
+            }).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            headers
+        });
+        let binding = KeyBinding::new(
+            "binance-sub-v1".into(),
+            public,
+            Purpose::BinanceSubscription,
+        )
+        .unwrap();
+        let provider = apexes_security::custody::HttpKmsProvider::new(
+            &endpoint,
+            "binance-sub-v1",
+            "kms-token-not-for-logs-123".into(),
+        )
+        .unwrap();
+        let signer = CustodySubscriptionSigner::new(
+            "SyntheticApiKey".into(),
+            VerifiedSigner::new(binding.clone(), provider),
+        )
+        .unwrap();
+        let request =
+            crate::ws_user_stream::subscribe_request(&signer, 5000, 123, "kms-request").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&request).unwrap();
+        let signature: [u8; 64] = base64::engine::general_purpose::STANDARD
+            .decode(parsed["params"]["signature"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        binding
+            .verify(
+                b"apiKey=SyntheticApiKey&recvWindow=5000&timestamp=123",
+                &signature,
+            )
+            .unwrap();
+        assert!(
+            worker
+                .join()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("authorization: bearer")
+        );
+        assert!(!format!("{signer:?}").contains("kms-token-not-for-logs-123"));
+    }
 }
