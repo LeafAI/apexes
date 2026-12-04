@@ -35,6 +35,7 @@ container=$(docker run --detach --network "$network" --publish 127.0.0.1::3000 \
     --mount "type=bind,src=$root/deploy/monitoring/wall/execution.json,dst=/var/lib/apexes/dashboards/wall-execution.json,readonly" \
     --mount "type=bind,src=$root/deploy/monitoring/wall/gateway.json,dst=/var/lib/apexes/dashboards/wall-gateway.json,readonly" \
     --mount "type=bind,src=$root/deploy/monitoring/wall/risk.json,dst=/var/lib/apexes/dashboards/wall-risk.json,readonly" \
+    --mount "type=bind,src=$root/deploy/monitoring/wall/snapshot-work.json,dst=/var/lib/apexes/dashboards/snapshot-work.json,readonly" \
     "$image")
 endpoint=$(docker port "$container" 3000/tcp)
 python3 -B scripts/qualify_wall_provisioning.py --endpoint "$endpoint" --engine-dashboard "$tmp/apexes-engine.json"

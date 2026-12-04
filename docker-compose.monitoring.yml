@@ -37,6 +37,7 @@ services:
       - ./deploy/monitoring/wall/execution.json:/var/lib/apexes/dashboards/wall-execution.json:ro
       - ./deploy/monitoring/wall/gateway.json:/var/lib/apexes/dashboards/wall-gateway.json:ro
       - ./deploy/monitoring/wall/risk.json:/var/lib/apexes/dashboards/wall-risk.json:ro
+      - ./deploy/monitoring/wall/snapshot-work.json:/var/lib/apexes/dashboards/snapshot-work.json:ro
     secrets:
       - grafana_admin_password
     restart: unless-stopped

@@ -12,7 +12,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 WALL = ROOT / "deploy/monitoring/wall"
-UIDS = ("apexes-engine", "apexes-wall-execution", "apexes-wall-gateway", "apexes-wall-risk")
+UIDS = ("apexes-engine", "apexes-wall-execution", "apexes-wall-gateway", "apexes-wall-risk",
+        "apexes-gateway-snapshot-work")
 DATASOURCE = "apexes-prometheus"
 VERSION = "13.3.2"
 # These values are exclusively for the disposable CI instance.
@@ -89,7 +90,8 @@ def read_model(path):
 
 def sources(engine):
     models = {}
-    for uid, path in zip(UIDS, (engine, WALL / "execution.json", WALL / "gateway.json", WALL / "risk.json")):
+    for uid, path in zip(UIDS, (engine, WALL / "execution.json", WALL / "gateway.json",
+                                WALL / "risk.json", WALL / "snapshot-work.json"), strict=True):
         model, sha = read_model(path)
         require(model.get("uid") == uid and type(model.get("panels")) is list,
                 "invalid selected dashboard identity")

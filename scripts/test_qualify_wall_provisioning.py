@@ -56,11 +56,11 @@ class Contracts(unittest.TestCase):
     def qualify(self):
         return wall.qualify("127.0.0.1:12345", self.engine, get=self.fixture.get)
 
-    def test_four_models_exact_and_six_anonymous_refusals(self):
+    def test_five_models_exact_and_seven_anonymous_refusals(self):
         result = self.qualify()
         self.assertEqual([d["uid"] for d in result["dashboards"]], list(wall.UIDS))
-        self.assertEqual(result["anonymous_protected_routes_refused"], 6)
-        self.assertEqual([d["panels"] for d in result["dashboards"][1:]], [7, 7, 7])
+        self.assertEqual(result["anonymous_protected_routes_refused"], 7)
+        self.assertEqual([d["panels"] for d in result["dashboards"][1:]], [7, 7, 7, 4])
         for key in ("browser_rendering_qualified", "live_datasource_qualified",
                     "production_access_qualified", "deployment_authorized"):
             self.assertIs(result[key], False)
