@@ -166,6 +166,10 @@ pub struct SessionIdentity {
     /// Engine-provided execution fee classification, absent in older engines.
     #[serde(default)]
     pub fee_label: Option<String>,
+    /// Quote currency used to denominate the session's priced equity and P&L.
+    /// Absent for mixed-quote or legacy sessions; never infer it in the UI.
+    #[serde(default)]
+    pub equity_currency: Option<String>,
 }
 
 /// Constructed by the caller (`apexes-engine`, a later task) BEFORE
@@ -386,6 +390,34 @@ mod tests {
                 .push((name.to_string(), value));
             Ok(())
         }
+    }
+
+    #[test]
+    fn legacy_session_identity_without_currency_remains_readable() {
+        let identity: SessionIdentity = serde_json::from_value(serde_json::json!({
+            "session_id": "legacy-session",
+            "network": "testnet",
+            "mode": "live",
+            "strategy": "old.drift",
+            "fee_label": null
+        }))
+        .unwrap();
+        assert_eq!(identity.equity_currency, None);
+    }
+
+    #[test]
+    fn session_identity_round_trips_the_explicit_equity_currency() {
+        let identity = SessionIdentity {
+            session_id: "session-usdt".into(),
+            network: Some("testnet".into()),
+            mode: "live".into(),
+            strategy: "alpha.drift".into(),
+            fee_label: Some("Exchange fees".into()),
+            equity_currency: Some("USDT".into()),
+        };
+        let encoded = serde_json::to_vec(&identity).unwrap();
+        let decoded: SessionIdentity = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, identity);
     }
 
     #[test]

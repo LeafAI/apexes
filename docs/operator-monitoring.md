@@ -37,6 +37,29 @@ valuation, regressing timestamps, session changes and reconnects reset
 the comparison. The interval delta is hidden when heartbeat or snapshot
 is stale. Session P&L is not lifetime strategy attribution.
 
+## Multi-session aggregation
+
+The launcher overview keeps each console row independent and adds a read-only
+health rollup across currently open tabs. It counts fresh, stale, offline and
+waiting heartbeats separately, and reports halted, resume-blocked, unknown
+halt-state and unpriced sessions as overlapping categories rather than
+compressing them into one synthetic health score. It also counts active and
+unacknowledged condition alerts across the open consoles while preserving each
+alert's session-scoped identity; these are local acknowledgements, not shared
+team acknowledgements.
+
+Financial subtotals are grouped by the explicit `equity_currency` in each
+engine's session identity. The engine reports that field only when all session
+instruments share one non-empty quote currency; older or mixed-quote sessions
+leave it absent. No FX conversion is attempted. A row contributes only when
+its heartbeat and snapshot are fresh and the snapshot says equity is priced.
+Stale, offline and unpriced sessions with a known last currency are counted as
+omitted; sessions with unknown currency are counted separately and never
+summed. If an account/strategy P&L component is missing from any included row,
+or checked decimal addition overflows, that component is unavailable rather
+than a partial total. These open-tab subtotals do not represent all supervised
+sessions or a reconciled consolidated account.
+
 ## Operational metrics
 
 The Prometheus endpoint includes the new
@@ -53,6 +76,9 @@ readiness; the engine is alive even when deliberately halted.
 cargo test --locked -p apexes-telemetry
 cargo test --locked -p apexes-engine --test session_ws
 cargo test --locked -p apexes-ui --test operator_console
+cargo test --locked -p apexes-ui session_overview::aggregate_tests
+cargo test --locked -p apexes-engine identity_reports_a_common_equity_currency
+cargo test --locked -p apexes-backtest session_identity_round_trips_the_explicit_equity_currency
 ```
 
 The WebSocket test verifies periodic identical status without a new
@@ -152,3 +178,12 @@ engine risk or admission policy.
 2026-12-03: 176 UI unit tests and 37 operator console tests passed, including
 headless malformed, stale, duplicate, exact-boundary and extreme-ratio risk
 report cases. Strict targeted Clippy and formatting passed.
+
+
+2026-12-05: multi-session overview now exposes fresh-only subtotals partitioned
+by engine-declared quote currency. It never converts currencies, excludes stale,
+offline and unpriced sessions while showing omitted counts, refuses unknown
+currency, and suppresses partial P&L or overflow totals. Backward-compatible
+session identity decoding, common/mixed quote identity, deterministic subtotal
+and rendered operator-console tests passed. External alert delivery, shared
+acknowledgement and live/multi-host incident drills remain outstanding.

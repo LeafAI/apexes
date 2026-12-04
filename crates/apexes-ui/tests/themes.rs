@@ -40,6 +40,7 @@ fn snapshot_spanning(network: &str, span: Duration, points: i64) -> SessionSnaps
             mode: "live".to_string(),
             strategy: "example".to_string(),
             fee_label: None,
+            equity_currency: Some("USDT".to_string()),
         }),
         evaluation: Some(EvaluationSummary {
             start_equity: dec!(10000),

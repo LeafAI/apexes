@@ -542,11 +542,29 @@ impl LaunchConfig {
                 .unwrap_or_else(|| path.display().to_string()),
             StrategyRef::RustNative { name } => name.clone(),
         };
+        let quote_currencies: std::collections::BTreeSet<_> = self
+            .instruments
+            .iter()
+            .filter_map(|instrument| instrument.quote_currency.as_deref())
+            .collect();
+        let equity_currency = (self.instruments.iter().all(|instrument| {
+            instrument
+                .quote_currency
+                .as_deref()
+                .is_some_and(|currency| !currency.is_empty())
+        }) && quote_currencies.len() == 1)
+            .then(|| {
+                quote_currencies
+                    .first()
+                    .expect("one quote currency")
+                    .to_string()
+            });
         apexes_backtest::SessionIdentity {
             session_id: self.session_id.clone(),
             network,
             mode: mode.to_string(),
             strategy,
+            equity_currency,
             fee_label: Some(if mode == "live" {
                 "Exchange fees".to_string()
             } else {
@@ -1034,6 +1052,17 @@ mod tests {
         assert_eq!(identity.mode, "live");
         assert_eq!(identity.strategy, "strategy.drift");
         assert_eq!(identity.session_id, "test-session-live");
+    }
+
+    #[test]
+    fn identity_reports_a_common_equity_currency_only_for_one_quote_currency() {
+        let mut config = sample_live_config();
+        assert_eq!(config.identity().equity_currency.as_deref(), Some("USDT"));
+        config.instruments.push(config.instruments[0].clone());
+        config.instruments[1].quote_currency = Some("USD".into());
+        assert_eq!(config.identity().equity_currency, None);
+        config.instruments[1].quote_currency = None;
+        assert_eq!(config.identity().equity_currency, None);
     }
 
     #[test]

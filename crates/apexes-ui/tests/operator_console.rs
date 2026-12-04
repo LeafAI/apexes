@@ -253,6 +253,7 @@ fn identity(mode: &str, network: Option<&str>) -> apexes_backtest::SessionIdenti
         mode: mode.to_string(),
         strategy: "demo.drift".to_string(),
         fee_label: None,
+        equity_currency: Some("USDT".to_string()),
     }
 }
 
@@ -1024,7 +1025,7 @@ fn conflicting_duplicate_snapshot_invalidates_pnl_interval() {
 #[test]
 fn multi_session_overview_keeps_freshness_identity_and_valuation_separate() {
     use apexes_ui::operator_monitoring::{Heartbeat, SnapshotFreshness};
-    use apexes_ui::session_overview::SessionOverview;
+    use apexes_ui::session_overview::{SessionOverview, aggregate};
     use std::time::{Duration, Instant};
     let wall = Utc::now();
     let mut alpha = screenshot_snapshot();
@@ -1040,6 +1041,7 @@ fn multi_session_overview_keeps_freshness_identity_and_valuation_separate() {
     let mut halted = status("viewer", true);
     halted.resume_blocked = true;
     b.apply(SessionMessage::Status(halted));
+    b.acknowledge_alert("beta:valuation:unavailable".to_string());
     let now = Instant::now();
     let ra = SessionOverview::from_state("alpha", &a, now, wall);
     let rb = SessionOverview::from_state("beta", &b, now, wall);
@@ -1056,8 +1058,26 @@ fn multi_session_overview_keeps_freshness_identity_and_valuation_separate() {
     b.set_connection(ConnectionStatus::Reconnecting);
     let offline = SessionOverview::from_state("beta", &b, now, wall);
     assert_eq!(offline.freshness, SnapshotFreshness::Offline);
+    assert_eq!(offline.equity_currency.as_deref(), Some("USDT"));
+    assert!(
+        offline.equity.is_none(),
+        "stale values never enter a subtotal"
+    );
     assert!(offline.engine_identity.is_none() && offline.recent_rejections.is_none());
     let rows = [ra, rb, offline];
+    let summary = aggregate(&rows);
+    let usdt = summary
+        .currencies
+        .iter()
+        .find(|bucket| bucket.currency == "USDT")
+        .unwrap();
+    assert_eq!(usdt.fresh_sessions, 1);
+    assert_eq!(usdt.omitted_sessions, 2);
+    assert_eq!(usdt.equity, Some(dec!(123)));
+    assert_eq!(summary.unknown_currency_sessions, 0);
+    assert_eq!(summary.health.active_alerts, 3);
+    assert_eq!(summary.health.unacknowledged_alerts, 1);
+    assert_eq!(summary.health.sessions_with_alerts, 2);
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1400.0, 500.0))
         .build_ui(|ui| {
@@ -1079,6 +1099,24 @@ fn multi_session_overview_keeps_freshness_identity_and_valuation_separate() {
     assert!(
         harness
             .query_all_by_label_contains("engine-alpha")
+            .next()
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("USDT subtotal")
+            .next()
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("1 fresh / 2 omitted")
+            .next()
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("3 active alerts (1 unacknowledged across 2 sessions)")
             .next()
             .is_some()
     );

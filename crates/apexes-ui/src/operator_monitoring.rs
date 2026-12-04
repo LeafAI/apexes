@@ -397,6 +397,7 @@ mod alert_tests {
                 mode: "live".into(),
                 strategy: "momentum".into(),
                 fee_label: None,
+                equity_currency: Some("USDT".to_string()),
             }),
             evaluation: None,
             equity_history: Vec::new(),
