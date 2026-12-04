@@ -450,4 +450,165 @@ fn filtered_overflow_keeps_exact_rows_and_no_fabricated_summary() {
     assert_eq!(selection.summary(), &Err(ReportError::InvalidSeries));
     assert_eq!(selection.len(), 2);
     assert_eq!(selection.page(&model, 0).unwrap().count(), 2);
+    assert!(selection.native_fee_page(0).is_none());
+    assert_eq!(selection.breakdown().overflow_groups(), 1);
+    assert_eq!(
+        selection.breakdown().page(0)[0].fee,
+        apexes_ui::backtest_report::GroupFee::Overflow
+    );
+    assert_eq!(selection.breakdown().page(0)[0].fills, 2);
+}
+
+#[test]
+fn retained_breakdown_reconciles_exact_filtered_rows_and_preserves_unknown_fees() {
+    use apexes_core::{Side, Venue};
+    use apexes_ui::backtest_report::{FillFilter, FillSelection, GroupFee};
+    let fixture = Fixture::new();
+    let id = fixture.result(
+        &fixture.experiment("groups", "dataset"),
+        &large_output(10_000),
+    );
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    let filter = FillFilter {
+        symbol: "BTC".into(),
+        side: Some(Side::Buy),
+        window: model.sample_window(101, 3000),
+    };
+    let selected = FillSelection::new(&model, &filter);
+    let groups = selected.breakdown();
+    assert_eq!(groups.fills(), selected.len());
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups.overflow_groups(), 0);
+    let rows: Vec<_> = model
+        .trades()
+        .iter()
+        .filter(|row| {
+            row.symbol.contains("BTC")
+                && row.side == Side::Buy
+                && filter.window.unwrap().contains(row.filled_at)
+        })
+        .collect();
+    for group in groups.page(0) {
+        assert_eq!(group.venue, Venue::Binance);
+        assert_eq!(group.symbol, "BTCUSDT");
+        assert_eq!(group.side, Side::Buy);
+        let matching: Vec<_> = rows
+            .iter()
+            .filter(|row| row.fee_currency == group.fee_currency)
+            .collect();
+        assert_eq!(group.fills, matching.len());
+        assert_eq!(group.first_utc, matching.first().unwrap().filled_at);
+        assert_eq!(group.last_utc, matching.last().unwrap().filled_at);
+        let expected = if group.fee_currency.is_none() {
+            GroupFee::Unrecorded
+        } else {
+            GroupFee::Total(matching.iter().map(|row| row.fee).sum())
+        };
+        assert_eq!(group.fee, expected);
+    }
+    assert_eq!(
+        groups.unknown_fee_currency(),
+        rows.iter().filter(|row| row.fee_currency.is_none()).count()
+    );
+    assert_eq!(
+        groups.unknown_fee_currency(),
+        selected.summary().as_ref().unwrap().unknown_fee_currency
+    );
+    let missing = FillSelection::new(
+        &model,
+        &FillFilter {
+            symbol: "missing".into(),
+            side: None,
+            window: None,
+        },
+    );
+    assert!(missing.breakdown().is_empty());
+    assert!(missing.native_fee_page(usize::MAX).unwrap().is_empty());
+}
+
+#[test]
+fn many_retained_groups_and_currencies_have_bounded_exact_pages() {
+    use apexes_ui::backtest_report::{BREAKDOWN_PAGE_SIZE, FillFilter, FillSelection, GroupFee};
+    let fixture = Fixture::new();
+    let mut data = large_output(2_000);
+    for (index, fill) in data["trades"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        fill["symbol"] = json!(format!("SYM{index:06}"));
+        fill["side"] = json!("Buy");
+        fill["fee"] = json!("-0.25");
+        fill["fee_currency"] = json!(format!("ASSET{index:06}"));
+    }
+    let id = fixture.result(&fixture.experiment("many-groups", "dataset"), &data);
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    let selection = FillSelection::new(
+        &model,
+        &FillFilter {
+            symbol: String::new(),
+            side: None,
+            window: None,
+        },
+    );
+    let groups = selection.breakdown();
+    assert_eq!(groups.len(), 2_000);
+    assert_eq!(groups.last_page(), 79);
+    assert_eq!(selection.native_fee_last_page(), 79);
+    let mut index = 0;
+    for page in 0..=groups.last_page() {
+        let group_page = groups.page(page);
+        let fee_page = selection.native_fee_page(page).unwrap();
+        assert_eq!(group_page.len(), BREAKDOWN_PAGE_SIZE);
+        assert_eq!(fee_page.len(), BREAKDOWN_PAGE_SIZE);
+        for (group, (asset, total)) in group_page.iter().zip(fee_page) {
+            assert_eq!(group.symbol, format!("SYM{index:06}"));
+            assert_eq!(asset, &format!("ASSET{index:06}"));
+            assert_eq!(group.fee_currency.as_ref(), Some(asset));
+            assert_eq!(*total, dec!(-0.25));
+            assert_eq!(group.fee, GroupFee::Total(*total));
+            assert_eq!(group.fills, 1);
+            index += 1;
+        }
+    }
+    assert_eq!(index, 2_000);
+    assert_eq!(groups.page(usize::MAX), groups.page(79));
+    assert_eq!(
+        selection.native_fee_page(usize::MAX),
+        selection.native_fee_page(79)
+    );
+    let mut harness = Harness::builder().build_eframe(|_cc| ReportApp::new(model, None).unwrap());
+    for _ in 0..3 {
+        harness.step();
+    }
+}
+
+#[test]
+fn global_fee_overflow_does_not_erase_individually_valid_groups() {
+    use apexes_ui::backtest_report::{FillFilter, FillSelection, GroupFee};
+    let fixture = Fixture::new();
+    let mut data = output();
+    let fills = data["trades"].as_array_mut().unwrap();
+    fills[0]["fee"] = json!(rust_decimal::Decimal::MAX.to_string());
+    let mut other = fills[0].clone();
+    other["fee"] = json!("1");
+    other["symbol"] = json!("ETHUSDT");
+    fills.push(other);
+    let id = fixture.result(&fixture.experiment("independent-groups", "dataset"), &data);
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    let selected = FillSelection::new(
+        &model,
+        &FillFilter {
+            symbol: String::new(),
+            side: None,
+            window: None,
+        },
+    );
+    assert!(selected.summary().is_err());
+    assert!(selected.native_fee_page(0).is_none());
+    assert_eq!(selected.breakdown().overflow_groups(), 0);
+    let groups = selected.breakdown().page(0);
+    assert_eq!(groups[0].fee, GroupFee::Total(rust_decimal::Decimal::MAX));
+    assert_eq!(groups[1].fee, GroupFee::Total(dec!(1)));
 }

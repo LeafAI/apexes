@@ -1,5 +1,7 @@
 //! Bounded presentation projections, without changing the retained report.
-use super::{FillAttribution, FillWindow, ReportError, ReportModel, TradeRow};
+use super::{
+    FillAttribution, FillBreakdown, FillWindow, ReportError, ReportModel, TradeRow, breakdown,
+};
 use apexes_core::Side;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
@@ -133,6 +135,8 @@ pub struct FillSelection {
     report_id: String,
     indices: Vec<usize>,
     summary: Result<FillAttribution, ReportError>,
+    breakdown: FillBreakdown,
+    native_fees: Vec<(String, Decimal)>,
 }
 
 impl FillSelection {
@@ -155,10 +159,22 @@ impl FillSelection {
             })
             .collect();
         let summary = FillAttribution::summarize(indices.iter().map(|&index| &fills[index]));
+        let native_fees = summary
+            .as_ref()
+            .map(|s| {
+                s.native_fees
+                    .iter()
+                    .map(|(asset, &amount)| (asset.clone(), amount))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let breakdown = FillBreakdown::new(indices.iter().map(|&index| &fills[index]));
         Self {
             report_id: model.id().to_owned(),
             indices,
             summary,
+            breakdown,
+            native_fees,
         }
     }
 
@@ -172,6 +188,20 @@ impl FillSelection {
 
     pub fn summary(&self) -> &Result<FillAttribution, ReportError> {
         &self.summary
+    }
+
+    pub fn breakdown(&self) -> &FillBreakdown {
+        &self.breakdown
+    }
+
+    /// No partial native totals are exposed if the legacy summary overflowed.
+    pub fn native_fee_page(&self, page: usize) -> Option<&[(String, Decimal)]> {
+        self.summary.as_ref().ok()?;
+        Some(breakdown::page_slice(&self.native_fees, page))
+    }
+
+    pub fn native_fee_last_page(&self) -> usize {
+        breakdown::last_page(self.native_fees.len())
     }
 
     pub fn last_page(&self) -> usize {
