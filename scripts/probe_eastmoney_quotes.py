@@ -18,6 +18,7 @@ import urllib.request
 
 ENDPOINT = "https://push2.eastmoney.com/api/qt/stock/get"
 SCOPES = ("1.600000", "0.000001")
+BASE_FIELDS = "f43,f44,f45,f46,f57,f59,f60,f86"
 FIELDS = "f19,f20,f39,f40,f43,f44,f45,f46,f57,f59,f60,f86,f107"
 CANDIDATES = ("f19", "f20", "f39", "f40", "f107")
 MAX_BODY = 64 * 1024
@@ -50,7 +51,7 @@ def integer(data, key):
     return value
 
 
-def parse(body, scope, received):
+def parse(body, scope, received, *, candidate_fields=True):
     if scope not in SCOPES or not 0 < len(body) <= MAX_BODY or not math.isfinite(received):
         raise ValueError("invalid scope or oversized response")
     response = json.loads(body.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=invalid_constant)
@@ -67,15 +68,18 @@ def parse(body, scope, received):
         raise ValueError("invalid OHLC values")
     # Candidate fields must be present and integral to support later research;
     # their exchange semantics, price scales and size units are NOT asserted.
-    for key in CANDIDATES:
-        integer(data, key)
-    return {key: data[key] for key in FIELDS.split(",")}
+    if candidate_fields:
+        for key in CANDIDATES:
+            integer(data, key)
+    fields = FIELDS if candidate_fields else BASE_FIELDS
+    return {key: data[key] for key in fields.split(",")}
 
 
-def fetch(scope):
+def fetch(scope, *, candidate_fields=True):
     if scope not in SCOPES:
         raise ValueError("unsupported scope")
-    url = ENDPOINT + "?" + urllib.parse.urlencode({"secid": scope, "fields": FIELDS})
+    fields = FIELDS if candidate_fields else BASE_FIELDS
+    url = ENDPOINT + "?" + urllib.parse.urlencode({"secid": scope, "fields": fields})
     request = urllib.request.Request(url, headers={"User-Agent": "Apexes/0.1.0", "Referer": "https://quote.eastmoney.com/"})
     with urllib.request.build_opener(NoRedirect()).open(request, timeout=10) as response:
         if response.status != 200:
