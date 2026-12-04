@@ -40,9 +40,11 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use chrono::{DateTime, Utc};
-use futures::{SinkExt, StreamExt};
+use futures::{Sink, Stream, StreamExt};
+mod write_deadline;
 use serde::Deserialize;
 use std::sync::Arc;
+use write_deadline::Writer;
 
 #[derive(Clone)]
 struct AppState {
@@ -291,7 +293,8 @@ async fn forward_socket(
     snapshots: Vec<apexes_core::MarketEvent>,
     receiver: tokio::sync::broadcast::Receiver<apexes_core::MarketEvent>,
 ) -> SessionEnd {
-    let (mut sender, mut incoming) = socket.split();
+    let (sender, incoming) = socket.split();
+    let mut sender = Writer::new(sender, state.gateway.metrics().clone());
     for snapshot in snapshots {
         if let Err(reason) = send_event(&mut sender, &snapshot).await {
             return reason;
@@ -304,7 +307,7 @@ async fn forward_socket(
                 "apexes-market-data-gateway server: client requested ?replay_from= but no \
                  persistence/StorageReader is configured on this gateway, closing socket"
             );
-            close_gracefully(&mut sender).await;
+            sender.close_gracefully().await;
             return SessionEnd::ReplayUnavailable;
         };
 
@@ -315,7 +318,7 @@ async fn forward_socket(
                     ?error,
                     "apexes-market-data-gateway server: replay_since failed, closing socket"
                 );
-                close_gracefully(&mut sender).await;
+                sender.close_gracefully().await;
                 return SessionEnd::ReplayFailed;
             }
         };
@@ -327,9 +330,20 @@ async fn forward_socket(
         }
     }
 
-    // A lagged connection has lost part of its market history. Close
-    // rather than silently forwarding the suffix as a continuous stream.
-    let mut receiver = receiver;
+    forward_live(&mut sender, incoming, receiver, state.gateway.metrics()).await
+}
+
+// A lagged connection must not forward a suffix as a continuous stream.
+async fn forward_live<S, I, E>(
+    sender: &mut Writer<S>,
+    mut incoming: I,
+    mut receiver: tokio::sync::broadcast::Receiver<apexes_core::MarketEvent>,
+    metrics: &crate::metrics::GatewayMetrics,
+) -> SessionEnd
+where
+    S: Sink<Message> + Unpin,
+    I: Stream<Item = Result<Message, E>> + Unpin,
+{
     loop {
         let received = tokio::select! {
             received = receiver.recv() => received,
@@ -349,37 +363,25 @@ async fn forward_socket(
         };
         match received {
             Ok(event) => {
-                if let Err(reason) = send_event(&mut sender, &event).await {
+                if let Err(reason) = send_event(sender, &event).await {
                     return reason;
                 }
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                state.gateway.metrics().lagged(skipped);
+                metrics.lagged(skipped);
                 tracing::warn!(
                     skipped,
                     "market data client lagged; closing to force recovery"
                 );
-                close_gracefully(&mut sender).await;
+                sender.close_gracefully().await;
                 return SessionEnd::Lagged;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                close_gracefully(&mut sender).await;
+                sender.close_gracefully().await;
                 return SessionEnd::SourceClosed;
             }
         }
     }
-}
-
-/// Sends a real WebSocket Close frame before returning, so the client
-/// sees a clean protocol-level close (not a bare TCP reset, which
-/// `tokio-tungstenite` clients on the other end surface as
-/// `Protocol(ResetWithoutClosingHandshake)`) -- used by
-/// `handle_socket`'s "no persistence configured" / "replay query
-/// failed" early-return paths. Ignores a send failure here (the
-/// client may have already disconnected) since there is nothing
-/// further to do either way.
-async fn close_gracefully(sender: &mut futures::stream::SplitSink<WebSocket, Message>) {
-    let _ = sender.send(Message::Close(None)).await;
 }
 
 /// Serializes `event` as a bare JSON text frame and sends it.
@@ -387,8 +389,8 @@ async fn close_gracefully(sender: &mut futures::stream::SplitSink<WebSocket, Mes
 /// serialization failed, in which case the caller should stop
 /// forwarding to this socket -- matching `apexes-ui::server`'s own
 /// "send failure = client disconnected, stop the loop" convention.
-async fn send_event(
-    sender: &mut futures::stream::SplitSink<WebSocket, Message>,
+async fn send_event<S: Sink<Message> + Unpin>(
+    sender: &mut Writer<S>,
     event: &apexes_core::MarketEvent,
 ) -> Result<(), SessionEnd> {
     let json = match serde_json::to_string(event) {
@@ -415,6 +417,7 @@ mod tests {
     use super::*;
     use apexes_core::{AssetClass, MarketType, Venue};
     use apexes_message_bus::test_support::MockMarketDataProvider;
+    use futures::SinkExt;
     use rust_decimal_macros::dec;
 
     fn btc_usdt() -> Instrument {
