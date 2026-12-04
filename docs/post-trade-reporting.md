@@ -38,6 +38,58 @@ state peaks (not attempted breach magnitudes) at fixed policy weights;
 they are not live mark-to-market values. An unbound account has no
 exposure report, rather than an invented zero-risk conclusion.
 
+## Authoritative OMS execution journal
+
+`OrderStore::post_trade_execution_report()` adds a separate read-only view of
+the persisted `orders` and `fills` tables. It reads one PostgreSQL
+`REPEATABLE READ READ ONLY` snapshot and hashes the ordered, serialized order
+and fill rows together with the connected database/schema identity. The report
+is schema-wide because the current OMS order/fill schema has no account key;
+it must not be labelled or treated as an account-specific statement. Use the
+account-capital report above for its explicitly selected account scope.
+
+The execution report includes order/fill counts, status and submission-state
+counts, working orders, persisted reservation-breach orders, unresolved
+submission outcomes, filled quantity by exact symbol and side, fees by native
+fee asset, persisted reservation-breach evidence (native bounds, fee
+reservation metadata, parent allocation and linked fill IDs), deterministic
+exceptions and a journal SHA-256. It checks each order's cumulative filled
+quantity against its authoritative fill rows,
+order/fill symbol/venue/side identity, duplicate exchange trade identity,
+positive price/quantity and nonnegative fee, missing fee asset for a positive
+fee, order/fill chronology, EMS parent/dispatch identity and persisted
+reservation breach flags. Any exception makes `reconciled=false`; no row is
+silently omitted to manufacture a passing total.
+
+No quote currency is inferred from a symbol and no notional, FX conversion,
+account attribution or mark-to-market value is synthesized. Fees remain grouped
+by the exact native fee asset; executed quantities remain grouped by symbol and
+side. The legacy order/fill tables do not persist pre-trade risk rejection
+reasons, so the report does not invent those reasons. It reports the retained
+reservation breach flag together with the exact persisted reservation metadata
+and linked fill identities; it does not invent a breach cause where the
+persisted record does not establish one. Risk-policy refusals in the separate
+capital journal remain distinct from exchange execution evidence.
+
+The complete snapshot is bounded to 10,000 orders, 50,000 fills and 64 MiB of
+variable text. A larger schema refuses rather than returning a partial report.
+The report is deterministic for an unchanged snapshot; its digest is an
+integrity commitment, not a signature or proof of exchange completeness. It
+performs no writes, migrations, exchange requests, account repairs or trading
+commands.
+
+Unit coverage:
+
+```sh
+cargo test --locked -p apexes-oms execution_report --lib
+```
+
+The PostgreSQL-backed integration case is part of
+`tests/post_trade_report.rs` and is run with the existing disposable database
+qualification command. It verifies the schema-wide snapshot, native fee and
+quantity totals, persisted reservation breach, unresolved submission,
+deterministic digest and cleanup of its unique fixture rows.
+
 ## Integrity and operational bounds
 
 SHA-256 covers a domain label, account, exact persisted genesis and each
@@ -103,8 +155,23 @@ certification or authorization to restore or trade. No production account
 admission, dispatch or recovery behavior is enabled by this export.
 
 2026-12-03: 47 OMS unit tests passed (23 service-dependent tests ignored),
-plus both PostgreSQL post-trade report integration tests on a disposable
+plus the PostgreSQL post-trade report integration tests on a disposable
 socket-only qualification cluster. Tests cover replay agreement with the
 stored report, offline CLI verification, exact selection refusal, malformed
 or incomplete evidence and tampering. Strict all-target OMS Clippy passed.
 Independent live exchange reconciliation remains outstanding.
+
+
+2026-12-05: added `OrderStore::post_trade_execution_report()` for a bounded,
+schema-wide, repeatable-read snapshot of the authoritative OMS `orders` and
+`fills` tables. It reconciles per-order filled quantities and persisted
+submission/reservation state, preserves native fee and symbol/side quantity
+totals, returns linked reservation-breach evidence and deterministic
+exceptions, and refuses overflow or oversized snapshots. It deliberately
+does not claim account scope because legacy OMS order/fill rows have no account
+key, nor does it infer quote currency or missing pre-trade rejection reasons.
+Six new pure report tests and the full 64-test OMS unit suite passed locally.
+All three PostgreSQL post-trade integration tests, including the new OMS
+execution-journal report case, also passed against a fresh local PostgreSQL 16
+socket-only qualification cluster using the same serial `--include-ignored`
+command used by CI.

@@ -1,5 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use apexes_core::{
+    AssetClass, Fill, FillId, MarginMode, Order, OrderId, OrderStatus, OrderType, Side, Venue,
+};
+use apexes_oms::OrderStore;
 use apexes_oms::account_capital::{
     AccountCapitalStore, Amounts, CapitalCommand, CapitalOutcome, ExecutionDebit,
     MAX_REPORT_OPERATIONS,
@@ -373,4 +377,134 @@ async fn report_refuses_truncated_or_oversized_head() {
             .unwrap();
         assert!(store.post_trade_report(&account).await.is_err());
     }
+}
+
+fn execution_order(id: Uuid, symbol: &str, status: OrderStatus, filled: Decimal) -> Order {
+    let now = chrono::Utc::now();
+    Order {
+        id: OrderId(id),
+        exchange_order_id: (status != OrderStatus::New).then(|| format!("report-{id}")),
+        symbol: symbol.into(),
+        venue: Venue::Binance,
+        asset_class: AssetClass::Spot,
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        quantity: dec!(2),
+        price: Some(dec!(100)),
+        stop_price: None,
+        leverage: None,
+        margin_mode: None::<MarginMode>,
+        filled_quantity: filled,
+        status,
+        created_at: now - chrono::Duration::seconds(2),
+        updated_at: now,
+    }
+}
+
+fn execution_fill(order: &Order, quantity: Decimal) -> Fill {
+    Fill {
+        id: FillId(Uuid::new_v4()),
+        order_id: order.id,
+        symbol: order.symbol.clone(),
+        venue: order.venue,
+        side: order.side,
+        price: dec!(100),
+        quantity,
+        fee: dec!(0.01),
+        fee_currency: Some("USDT".into()),
+        filled_at: chrono::Utc::now(),
+        leverage: None,
+        margin_mode: None,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn oms_execution_report_reconciles_authoritative_orders_fills_and_breaches() {
+    let url = std::env::var("APEXES_POST_TRADE_TEST_POSTGRES_URL")
+        .unwrap_or_else(|_| POSTGRES_URL.to_string());
+    let pool = fixture_pool().await;
+    let store = OrderStore::new(&url).await.unwrap();
+    let before = store.post_trade_execution_report().await.unwrap();
+    let filled_id = Uuid::new_v4();
+    let pending_id = Uuid::new_v4();
+    let symbol = format!("REPORT{}USDT", &filled_id.simple().to_string()[..8]);
+    let filled = execution_order(filled_id, &symbol, OrderStatus::Filled, dec!(2));
+    let pending = execution_order(pending_id, &symbol, OrderStatus::New, Decimal::ZERO);
+
+    store.upsert_order(&filled).await.unwrap();
+    store
+        .insert_fill(&execution_fill(&filled, dec!(1)), "report-trade-a")
+        .await
+        .unwrap();
+    store
+        .insert_fill(&execution_fill(&filled, dec!(1)), "report-trade-b")
+        .await
+        .unwrap();
+    store.upsert_order(&pending).await.unwrap();
+    sqlx::query("UPDATE orders SET reservation_breached=TRUE, reserved_spend_asset='USDT', reserved_receipt_asset='BTC', reserved_amount=1, reserved_owned_quantity=0, reserved_reference_price=90, reserved_market_buy_cap=90, reserved_discount_asset='BNB', reserved_discount_amount=0.1, reserved_discount_price=300, reserved_discount_at=NOW() WHERE id=$1")
+        .bind(filled_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let report = store.post_trade_execution_report().await.unwrap();
+    assert_eq!(report.order_count, before.order_count + 2);
+    assert_eq!(report.fill_count, before.fill_count + 2);
+    assert_eq!(report.working_orders, before.working_orders + 1);
+    assert_eq!(
+        report.reservation_breach_orders,
+        before.reservation_breach_orders + 1
+    );
+    assert_eq!(
+        report.unresolved_submissions,
+        before.unresolved_submissions + 1
+    );
+    let key = apexes_oms::ExecutionQuantityKey {
+        symbol: symbol.clone(),
+        side: "Buy".into(),
+    };
+    assert_eq!(report.filled_quantity_by_symbol_side[&key], dec!(2));
+    assert_eq!(
+        report.fees_by_asset["USDT"]
+            - before
+                .fees_by_asset
+                .get("USDT")
+                .copied()
+                .unwrap_or_default(),
+        dec!(0.02)
+    );
+    assert!(!report.reconciled);
+    assert!(report.exceptions.iter().any(|exception| {
+        exception.order_id == Some(filled_id) && exception.code == "persisted_reservation_breach"
+    }));
+    assert_eq!(
+        report.reservation_breaches.len(),
+        before.reservation_breaches.len() + 1
+    );
+    assert_eq!(
+        report
+            .reservation_breaches
+            .iter()
+            .find(|item| item.order_id == filled_id)
+            .unwrap()
+            .fill_ids
+            .len(),
+        2
+    );
+    assert!(report.exceptions.iter().any(|exception| {
+        exception.order_id == Some(pending_id) && exception.code == "submission_outcome_unresolved"
+    }));
+    assert_eq!(store.post_trade_execution_report().await.unwrap(), report);
+
+    sqlx::query("DELETE FROM fills WHERE order_id = ANY($1)")
+        .bind(vec![filled_id])
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM orders WHERE id = ANY($1)")
+        .bind(vec![filled_id, pending_id])
+        .execute(&pool)
+        .await
+        .unwrap();
 }
