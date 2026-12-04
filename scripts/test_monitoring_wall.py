@@ -139,10 +139,57 @@ class MonitoringWallTests(unittest.TestCase):
                 self.assertFalse(defaults["custom"]["spanNulls"])
         self.assertLessEqual(max(y for _, y in cells), 27)
 
+    def test_snapshot_work_diagnostics_preserve_units_and_independent_series(self):
+        model = json.loads((WALL / "snapshot-work.json").read_text())
+        self.assertEqual(model["uid"], "apexes-gateway-snapshot-work")
+        self.assertFalse(model["editable"])
+        self.assertEqual(model["refresh"], "15s")
+        self.assertEqual(len(model["panels"]), 4)
+        expected = [
+            ("ops", ["logical_books_per_second", "built_books_per_second", "reused_books_per_second"]),
+            ("ops", ["logical_levels_per_second", "built_levels_per_second"]),
+            ("percent", ["book_reuse_percent", "level_materialization_percent"]),
+            ("ops", ["subscriptions_per_second"]),
+        ]
+        rules = (WALL / "rules.yml").read_text()
+        occupied = set()
+        for index, (panel, (unit, signals)) in enumerate(zip(model["panels"], expected, strict=True), 1):
+            self.assertEqual(panel["id"], index)
+            self.assertEqual(panel["type"], "timeseries")
+            self.assertEqual(panel["datasource"]["uid"], "apexes-prometheus")
+            defaults = panel["fieldConfig"]["defaults"]
+            self.assertEqual(defaults["unit"], unit)
+            self.assertEqual(defaults["noValue"], "UNKNOWN")
+            self.assertFalse(defaults["custom"]["spanNulls"])
+            self.assertEqual(defaults["min"], 0)
+            if unit == "percent":
+                self.assertEqual(defaults["max"], 100)
+            else:
+                self.assertNotIn("max", defaults)
+            self.assertEqual([t["expr"] for t in panel["targets"]],
+                             ["apexes_wall:gateway_snapshot_" + s for s in signals])
+            self.assertEqual(len({t["legendFormat"] for t in panel["targets"]}), len(signals))
+            for target in panel["targets"]:
+                self.assertIn("{{instance}}", target["legendFormat"])
+                self.assertIn("record: " + target["expr"] + "\n", rules)
+                self.assertEqual(target["datasource"]["uid"], "apexes-prometheus")
+            pos = panel["gridPos"]
+            self.assertGreater(pos["w"], 0)
+            self.assertGreater(pos["h"], 0)
+            self.assertGreaterEqual(pos["x"], 0)
+            self.assertGreaterEqual(pos["y"], 0)
+            self.assertLessEqual(pos["x"] + pos["w"], 24)
+            cells = {(x, y) for x in range(pos["x"], pos["x"] + pos["w"])
+                     for y in range(pos["y"], pos["y"] + pos["h"])}
+            self.assertFalse(occupied & cells)
+            occupied |= cells
+        self.assertLessEqual(max(y for _, y in occupied), 27)
+
     def test_provisioning_does_not_change_security_boundary(self):
         compose = (ROOT / "docker-compose.monitoring.yml").read_text()
         for screen in ("execution", "gateway", "risk"):
             self.assertIn(f"./deploy/monitoring/wall/{screen}.json:/var/lib/apexes/dashboards/wall-{screen}.json:ro", compose)
+        self.assertIn("./deploy/monitoring/wall/snapshot-work.json:/var/lib/apexes/dashboards/snapshot-work.json:ro", compose)
         self.assertIn("127.0.0.1:3000:3000", compose)
         self.assertIn("127.0.0.1:9090:9090", compose)
         self.assertIn('GF_AUTH_ANONYMOUS_ENABLED: "false"', compose)

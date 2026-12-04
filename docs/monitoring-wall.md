@@ -1,9 +1,9 @@
 # 9.6 — Multi-screen system monitoring wall
 
-The monitoring-only Compose overlay provisions two additional read-only
-Grafana dashboards. It retains the original engine dashboard, authentication,
+The monitoring-only Compose overlay provisions three read-only wall
+Grafana dashboards and a separate gateway snapshot-work diagnostics dashboard. It retains the original engine dashboard, authentication,
 loopback bindings, pinned images and secrets. No trading process is started
-by the wall. Both screens use the existing Prometheus data source.
+by the wall. All screens and diagnostics use the existing Prometheus data source.
 
 ## Display
 

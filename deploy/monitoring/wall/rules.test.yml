@@ -755,3 +755,465 @@ tests:
         value: 0
       - labels: '{job="apexes-gateway",instance="reset"}'
         value: 1
+
+  # Snapshot work is distinct from logical contents, missing series and invalid ratios.
+  - interval: 15s
+    input_series:
+    - series: up{job="apexes-gateway",instance="reuse"}
+      values: 1+0x8
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="reuse"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_books_total{job="apexes-gateway",instance="reuse"}
+      values: 0+60x8
+    - series: apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway",instance="reuse"}
+      values: 0+120x8
+    - series: apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway",instance="reuse"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway",instance="reuse"}
+      values: 0+30x8
+    - series: apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway",instance="reuse"}
+      values: 0+45x8
+    - series: up{job="apexes-gateway",instance="build"}
+      values: 1+0x8
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="build"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_books_total{job="apexes-gateway",instance="build"}
+      values: 0+60x8
+    - series: apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway",instance="build"}
+      values: 0+120x8
+    - series: apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway",instance="build"}
+      values: 0+60x8
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway",instance="build"}
+      values: 0+120x8
+    - series: apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway",instance="build"}
+      values: 0+0x8
+    - series: up{job="apexes-gateway",instance="all-reuse"}
+      values: 1+0x8
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="all-reuse"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_books_total{job="apexes-gateway",instance="all-reuse"}
+      values: 0+60x8
+    - series: apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway",instance="all-reuse"}
+      values: 0+120x8
+    - series: apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway",instance="all-reuse"}
+      values: 0+0x8
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway",instance="all-reuse"}
+      values: 0+0x8
+    - series: apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway",instance="all-reuse"}
+      values: 0+60x8
+    - series: up{job="apexes-gateway",instance="idle"}
+      values: 1+0x8
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="idle"}
+      values: 0+0x8
+    - series: apexes_gateway_cache_snapshot_books_total{job="apexes-gateway",instance="idle"}
+      values: 0+0x8
+    - series: apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway",instance="idle"}
+      values: 0+0x8
+    - series: apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway",instance="idle"}
+      values: 0+0x8
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway",instance="idle"}
+      values: 0+0x8
+    - series: apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway",instance="idle"}
+      values: 0+0x8
+    - series: up{job="apexes-gateway",instance="empty"}
+      values: 1+0x8
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="empty"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_books_total{job="apexes-gateway",instance="empty"}
+      values: 0+0x8
+    - series: apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway",instance="empty"}
+      values: 0+0x8
+    - series: apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway",instance="empty"}
+      values: 0+0x8
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway",instance="empty"}
+      values: 0+0x8
+    - series: apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway",instance="empty"}
+      values: 0+0x8
+    - series: up{job="apexes-gateway",instance="old-version"}
+      values: 1+0x8
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="old-version"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_books_total{job="apexes-gateway",instance="old-version"}
+      values: 0+60x8
+    - series: apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway",instance="old-version"}
+      values: 0+120x8
+    - series: up{job="apexes-gateway",instance="missing-built"}
+      values: 1+0x8
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="missing-built"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_books_total{job="apexes-gateway",instance="missing-built"}
+      values: 0+60x8
+    - series: apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway",instance="missing-built"}
+      values: 0+120x8
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway",instance="missing-built"}
+      values: 0+30x8
+    - series: apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway",instance="missing-built"}
+      values: 0+45x8
+    - series: up{job="apexes-gateway",instance="missing-reused"}
+      values: 1+0x8
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="missing-reused"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_books_total{job="apexes-gateway",instance="missing-reused"}
+      values: 0+60x8
+    - series: apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway",instance="missing-reused"}
+      values: 0+120x8
+    - series: apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway",instance="missing-reused"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway",instance="missing-reused"}
+      values: 0+30x8
+    - series: up{job="apexes-gateway",instance="missing-logical"}
+      values: 1+0x8
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="missing-logical"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway",instance="missing-logical"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway",instance="missing-logical"}
+      values: 0+30x8
+    - series: apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway",instance="missing-logical"}
+      values: 0+45x8
+    - series: up{job="apexes-gateway",instance="book-mismatch"}
+      values: 1+0x8
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="book-mismatch"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_books_total{job="apexes-gateway",instance="book-mismatch"}
+      values: 0+60x8
+    - series: apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway",instance="book-mismatch"}
+      values: 0+120x8
+    - series: apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway",instance="book-mismatch"}
+      values: 0+30x8
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway",instance="book-mismatch"}
+      values: 0+30x8
+    - series: apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway",instance="book-mismatch"}
+      values: 0+45x8
+    - series: up{job="apexes-gateway",instance="level-mismatch"}
+      values: 1+0x8
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="level-mismatch"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_books_total{job="apexes-gateway",instance="level-mismatch"}
+      values: 0+60x8
+    - series: apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway",instance="level-mismatch"}
+      values: 0+120x8
+    - series: apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway",instance="level-mismatch"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway",instance="level-mismatch"}
+      values: 0+150x8
+    - series: apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway",instance="level-mismatch"}
+      values: 0+45x8
+    - series: up{job="apexes-gateway",instance="stale"}
+      values: 1+0x8
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="stale"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_books_total{job="apexes-gateway",instance="stale"}
+      values: 0+60x8
+    - series: apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway",instance="stale"}
+      values: 0+120x8
+    - series: apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway",instance="stale"}
+      values: 0 15 _ _ _ _ _ _ _
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway",instance="stale"}
+      values: 0 30 _ _ _ _ _ _ _
+    - series: apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway",instance="stale"}
+      values: 0+45x8
+    - series: up{job="apexes-gateway",instance="down"}
+      values: 1 1 1 1 1 0 0 0 0
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="down"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_books_total{job="apexes-gateway",instance="down"}
+      values: 0+60x8
+    - series: apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway",instance="down"}
+      values: 0+120x8
+    - series: apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway",instance="down"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway",instance="down"}
+      values: 0+30x8
+    - series: apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway",instance="down"}
+      values: 0+45x8
+    - series: up{job="apexes-gateway",instance="stale-up"}
+      values: 1 1 _ _ _ _ _ _ _
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="stale-up"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_books_total{job="apexes-gateway",instance="stale-up"}
+      values: 0+60x8
+    - series: apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway",instance="stale-up"}
+      values: 0+120x8
+    - series: apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway",instance="stale-up"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway",instance="stale-up"}
+      values: 0+30x8
+    - series: apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway",instance="stale-up"}
+      values: 0+45x8
+    - series: up{job="other",instance="wrong-job"}
+      values: 1+0x8
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="other",instance="wrong-job"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_books_total{job="other",instance="wrong-job"}
+      values: 0+60x8
+    - series: apexes_gateway_cache_snapshot_levels_total{job="other",instance="wrong-job"}
+      values: 0+120x8
+    - series: apexes_gateway_cache_snapshot_built_books_total{job="other",instance="wrong-job"}
+      values: 0+15x8
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="other",instance="wrong-job"}
+      values: 0+30x8
+    - series: apexes_gateway_cache_snapshot_reused_books_total{job="other",instance="wrong-job"}
+      values: 0+45x8
+    promql_expr_test:
+    - expr: apexes_wall:gateway_snapshot_subscriptions_per_second > bool 0
+      eval_time: 2m
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="reuse"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="build"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="all-reuse"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="idle"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="empty"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="old-version"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="missing-built"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="missing-reused"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="missing-logical"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="book-mismatch"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="level-mismatch"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="stale"}'
+        value: 1
+    - expr: apexes_wall:gateway_snapshot_subscriptions_per_second
+      eval_time: 0s
+      exp_samples: []
+    - expr: apexes_wall:gateway_snapshot_logical_books_per_second > bool 0
+      eval_time: 2m
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="reuse"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="build"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="all-reuse"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="idle"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="empty"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="old-version"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="missing-built"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="missing-reused"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="book-mismatch"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="level-mismatch"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="stale"}'
+        value: 1
+    - expr: apexes_wall:gateway_snapshot_logical_books_per_second
+      eval_time: 0s
+      exp_samples: []
+    - expr: apexes_wall:gateway_snapshot_logical_levels_per_second > bool 0
+      eval_time: 2m
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="reuse"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="build"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="all-reuse"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="idle"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="empty"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="old-version"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="missing-built"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="missing-reused"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="book-mismatch"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="level-mismatch"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="stale"}'
+        value: 1
+    - expr: apexes_wall:gateway_snapshot_logical_levels_per_second
+      eval_time: 0s
+      exp_samples: []
+    - expr: apexes_wall:gateway_snapshot_built_books_per_second > bool 0
+      eval_time: 2m
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="reuse"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="build"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="all-reuse"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="idle"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="empty"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="missing-reused"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="missing-logical"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="book-mismatch"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="level-mismatch"}'
+        value: 1
+    - expr: apexes_wall:gateway_snapshot_built_books_per_second
+      eval_time: 0s
+      exp_samples: []
+    - expr: apexes_wall:gateway_snapshot_built_levels_per_second > bool 0
+      eval_time: 2m
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="reuse"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="build"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="all-reuse"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="idle"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="empty"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="missing-built"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="missing-reused"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="missing-logical"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="book-mismatch"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="level-mismatch"}'
+        value: 1
+    - expr: apexes_wall:gateway_snapshot_built_levels_per_second
+      eval_time: 0s
+      exp_samples: []
+    - expr: apexes_wall:gateway_snapshot_reused_books_per_second > bool 0
+      eval_time: 2m
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="reuse"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="build"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="all-reuse"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="idle"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="empty"}'
+        value: 0
+      - labels: '{job="apexes-gateway",instance="missing-built"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="missing-logical"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="book-mismatch"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="level-mismatch"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="stale"}'
+        value: 1
+    - expr: apexes_wall:gateway_snapshot_reused_books_per_second
+      eval_time: 0s
+      exp_samples: []
+    - expr: apexes_wall:gateway_snapshot_book_reuse_percent
+      eval_time: 2m
+      exp_samples:
+      - labels: apexes_wall:gateway_snapshot_book_reuse_percent{job="apexes-gateway",instance="reuse"}
+        value: 75
+      - labels: apexes_wall:gateway_snapshot_book_reuse_percent{job="apexes-gateway",instance="build"}
+        value: 0
+      - labels: apexes_wall:gateway_snapshot_book_reuse_percent{job="apexes-gateway",instance="all-reuse"}
+        value: 100
+      - labels: apexes_wall:gateway_snapshot_book_reuse_percent{job="apexes-gateway",instance="level-mismatch"}
+        value: 75
+    - expr: apexes_wall:gateway_snapshot_level_materialization_percent
+      eval_time: 2m
+      exp_samples:
+      - labels: apexes_wall:gateway_snapshot_level_materialization_percent{job="apexes-gateway",instance="reuse"}
+        value: 25
+      - labels: apexes_wall:gateway_snapshot_level_materialization_percent{job="apexes-gateway",instance="build"}
+        value: 100
+      - labels: apexes_wall:gateway_snapshot_level_materialization_percent{job="apexes-gateway",instance="all-reuse"}
+        value: 0
+      - labels: apexes_wall:gateway_snapshot_level_materialization_percent{job="apexes-gateway",instance="missing-built"}
+        value: 25
+      - labels: apexes_wall:gateway_snapshot_level_materialization_percent{job="apexes-gateway",instance="missing-reused"}
+        value: 25
+      - labels: apexes_wall:gateway_snapshot_level_materialization_percent{job="apexes-gateway",instance="book-mismatch"}
+        value: 25
+    - expr: apexes_wall:gateway_snapshot_book_reuse_percent
+      eval_time: 0s
+      exp_samples: []
+    - expr: apexes_wall:gateway_snapshot_level_materialization_percent
+      eval_time: 0s
+      exp_samples: []
+
+  # Reset-aware rates and exact 45-second freshness cutoff.
+  - interval: 15s
+    input_series:
+    - series: up{job="apexes-gateway",instance="reset"}
+      values: 1+0x9
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="reset"}
+      values: 0 15 30 45 0 15 30 45 60 75
+    - series: apexes_gateway_cache_snapshot_books_total{job="apexes-gateway",instance="reset"}
+      values: 0 60 120 180 0 60 120 180 240 300
+    - series: apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway",instance="reset"}
+      values: 0 120 240 360 0 120 240 360 480 600
+    - series: apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway",instance="reset"}
+      values: 0 15 30 45 0 15 30 45 60 75
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway",instance="reset"}
+      values: 0 30 60 90 0 30 60 90 120 150
+    - series: apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway",instance="reset"}
+      values: 0 45 90 135 0 45 90 135 180 225
+    - series: up{job="apexes-gateway",instance="boundary"}
+      values: 1+0x9
+    - series: apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway",instance="boundary"}
+      values: 0+15x9
+    - series: apexes_gateway_cache_snapshot_books_total{job="apexes-gateway",instance="boundary"}
+      values: 0+60x9
+    - series: apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway",instance="boundary"}
+      values: 0+120x9
+    - series: apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway",instance="boundary"}
+      values: 0 15 30 45 60 _ _ _ _ _
+    - series: apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway",instance="boundary"}
+      values: 0 30 60 90 120 _ _ _ _ _
+    - series: apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway",instance="boundary"}
+      values: 0+45x9
+    promql_expr_test:
+    - expr: apexes_wall:gateway_snapshot_book_reuse_percent
+      eval_time: 2m15s
+      exp_samples:
+      - labels: apexes_wall:gateway_snapshot_book_reuse_percent{job="apexes-gateway",instance="reset"}
+        value: 75
+    - expr: apexes_wall:gateway_snapshot_level_materialization_percent
+      eval_time: 2m15s
+      exp_samples:
+      - labels: apexes_wall:gateway_snapshot_level_materialization_percent{job="apexes-gateway",instance="reset"}
+        value: 25
+    - expr: apexes_wall:gateway_snapshot_built_books_per_second > bool 0
+      eval_time: 1m45s
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="reset"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="boundary"}'
+        value: 1
+    - expr: apexes_wall:gateway_snapshot_built_books_per_second > bool 0
+      eval_time: 2m
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="reset"}'
+        value: 1
+    - expr: apexes_wall:gateway_snapshot_built_levels_per_second > bool 0
+      eval_time: 1m45s
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="reset"}'
+        value: 1
+      - labels: '{job="apexes-gateway",instance="boundary"}'
+        value: 1
+    - expr: apexes_wall:gateway_snapshot_built_levels_per_second > bool 0
+      eval_time: 2m
+      exp_samples:
+      - labels: '{job="apexes-gateway",instance="reset"}'
+        value: 1

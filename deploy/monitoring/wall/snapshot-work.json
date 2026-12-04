@@ -1,0 +1,257 @@
+{
+  "title": "Apexes diagnostics — Gateway snapshot work",
+  "uid": "apexes-gateway-snapshot-work",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "tags": [
+    "apexes",
+    "gateway-diagnostics"
+  ],
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "refresh": "15s",
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Snapshot book work / second",
+      "description": "Logical book contents versus actual immutable book materializations and reference reuse; not acknowledged deliveries.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "apexes-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "apexes_wall:gateway_snapshot_logical_books_per_second",
+          "legendFormat": "Logical {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "apexes_wall:gateway_snapshot_built_books_per_second",
+          "legendFormat": "Built {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "apexes_wall:gateway_snapshot_reused_books_per_second",
+          "legendFormat": "Reused {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "noValue": "UNKNOWN",
+          "custom": {
+            "spanNulls": false,
+            "lineWidth": 2,
+            "drawStyle": "line"
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Snapshot level work / second",
+      "description": "Logical price levels included in subscriptions versus levels copied during materialization. Neither counts encoded bytes or network throughput.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "apexes-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "apexes_wall:gateway_snapshot_logical_levels_per_second",
+          "legendFormat": "Logical {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "apexes_wall:gateway_snapshot_built_levels_per_second",
+          "legendFormat": "Materialized {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "noValue": "UNKNOWN",
+          "custom": {
+            "spanNulls": false,
+            "lineWidth": 2,
+            "drawStyle": "line"
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Observed snapshot work shares (%)",
+      "description": "Reuse share of logical books requires reconciled work rates. Materialized share of logical levels requires consistent nonzero level rate. Missing, stale or inconsistent samples remain unknown.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "apexes-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 10,
+        "w": 12,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "apexes_wall:gateway_snapshot_book_reuse_percent",
+          "legendFormat": "Books reused {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "apexes_wall:gateway_snapshot_level_materialization_percent",
+          "legendFormat": "Levels materialized {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "noValue": "UNKNOWN",
+          "custom": {
+            "spanNulls": false,
+            "lineWidth": 2,
+            "drawStyle": "line"
+          },
+          "min": 0,
+          "max": 100
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Snapshot subscriptions / second",
+      "description": "Constructed live subscription snapshots, including empty caches. Not connected clients, successful sends or historical replay requests.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "apexes-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 10,
+        "w": 12,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "apexes_wall:gateway_snapshot_subscriptions_per_second",
+          "legendFormat": "Subscriptions {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "noValue": "UNKNOWN",
+          "custom": {
+            "spanNulls": false,
+            "lineWidth": 2,
+            "drawStyle": "line"
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    }
+  ]
+}

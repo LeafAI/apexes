@@ -89,3 +89,46 @@ groups:
       - record: apexes_wall:gateway_cache_invalidations_per_second
         expr: |
           rate(apexes_gateway_cache_invalidations_total{job="apexes-gateway"}[5m]) and (apexes_gateway_cache_invalidations_total{job="apexes-gateway"} and (time() - timestamp(apexes_gateway_cache_invalidations_total{job="apexes-gateway"}) <= 45)) and on(job,instance) apexes_wall:scrape_fresh
+
+      # Distinguish logical subscription contents from actual materialization work.
+      - record: apexes_wall:gateway_snapshot_subscriptions_per_second
+        expr: |
+          (rate(apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway"}[5m]) >= 0) and (rate(apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway"}[5m]) < +Inf)
+          and (time() - timestamp(apexes_gateway_cache_snapshot_subscriptions_total{job="apexes-gateway"}) <= 45)
+          and on(job,instance) apexes_wall:scrape_fresh
+      - record: apexes_wall:gateway_snapshot_logical_books_per_second
+        expr: |
+          (rate(apexes_gateway_cache_snapshot_books_total{job="apexes-gateway"}[5m]) >= 0) and (rate(apexes_gateway_cache_snapshot_books_total{job="apexes-gateway"}[5m]) < +Inf)
+          and (time() - timestamp(apexes_gateway_cache_snapshot_books_total{job="apexes-gateway"}) <= 45)
+          and on(job,instance) apexes_wall:scrape_fresh
+      - record: apexes_wall:gateway_snapshot_logical_levels_per_second
+        expr: |
+          (rate(apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway"}[5m]) >= 0) and (rate(apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway"}[5m]) < +Inf)
+          and (time() - timestamp(apexes_gateway_cache_snapshot_levels_total{job="apexes-gateway"}) <= 45)
+          and on(job,instance) apexes_wall:scrape_fresh
+      - record: apexes_wall:gateway_snapshot_built_books_per_second
+        expr: |
+          (rate(apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway"}[5m]) >= 0) and (rate(apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway"}[5m]) < +Inf)
+          and (time() - timestamp(apexes_gateway_cache_snapshot_built_books_total{job="apexes-gateway"}) <= 45)
+          and on(job,instance) apexes_wall:scrape_fresh
+      - record: apexes_wall:gateway_snapshot_built_levels_per_second
+        expr: |
+          (rate(apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway"}[5m]) >= 0) and (rate(apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway"}[5m]) < +Inf)
+          and (time() - timestamp(apexes_gateway_cache_snapshot_built_levels_total{job="apexes-gateway"}) <= 45)
+          and on(job,instance) apexes_wall:scrape_fresh
+      - record: apexes_wall:gateway_snapshot_reused_books_per_second
+        expr: |
+          (rate(apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway"}[5m]) >= 0) and (rate(apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway"}[5m]) < +Inf)
+          and (time() - timestamp(apexes_gateway_cache_snapshot_reused_books_total{job="apexes-gateway"}) <= 45)
+          and on(job,instance) apexes_wall:scrape_fresh
+      # Scrapes of independent atomics are not a transaction. Suppress
+      # inconsistent ratios instead of clipping or imputing missing rates.
+      - record: apexes_wall:gateway_snapshot_book_reuse_percent
+        expr: |
+          (100 * apexes_wall:gateway_snapshot_reused_books_per_second / (apexes_wall:gateway_snapshot_logical_books_per_second > 0))
+          and (apexes_wall:gateway_snapshot_reused_books_per_second <= apexes_wall:gateway_snapshot_logical_books_per_second)
+          and (abs(apexes_wall:gateway_snapshot_built_books_per_second + apexes_wall:gateway_snapshot_reused_books_per_second - apexes_wall:gateway_snapshot_logical_books_per_second) <= (1e-9 * apexes_wall:gateway_snapshot_logical_books_per_second))
+      - record: apexes_wall:gateway_snapshot_level_materialization_percent
+        expr: |
+          (100 * apexes_wall:gateway_snapshot_built_levels_per_second / (apexes_wall:gateway_snapshot_logical_levels_per_second > 0))
+          and (apexes_wall:gateway_snapshot_built_levels_per_second <= apexes_wall:gateway_snapshot_logical_levels_per_second)
