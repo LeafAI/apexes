@@ -86,10 +86,12 @@ impl PlotProjection {
             return None;
         }
         let selected_samples = range.len()?;
-        let value = |index| match series {
-            PlotSeries::Equity => model.equity()[index].1,
-            PlotSeries::Return => model.returns()[index],
-            PlotSeries::Drawdown => model.drawdown()[index],
+        let value = |index: usize| -> Decimal {
+            match series {
+                PlotSeries::Equity => model.equity()[index].1,
+                PlotSeries::Return => model.returns()[index],
+                PlotSeries::Drawdown => model.drawdown()[index],
+            }
         };
         let indices = extrema_indices(range, value);
         let origin = model.equity()[0].0;
