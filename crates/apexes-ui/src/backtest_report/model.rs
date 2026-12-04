@@ -2,7 +2,6 @@ use apexes_core::{Side, Venue};
 use apexes_research::{Experiment, ResearchStore};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -245,24 +244,5 @@ impl ReportModel {
             return Err(ReportError::IncompatibleComparison);
         }
         Ok(())
-    }
-
-    /// Relative seconds avoid large epoch coordinates. Only the plot
-    /// converts to f64; exact decimal values remain available in the table.
-    pub(super) fn points(&self, values: impl Iterator<Item = Decimal>) -> Vec<[f64; 2]> {
-        let start = self.equity[0].0;
-        self.equity
-            .iter()
-            .zip(values)
-            .map(|((at, _), value)| {
-                [
-                    ((at.timestamp() - start.timestamp()) as f64)
-                        + (f64::from(at.timestamp_subsec_nanos())
-                            - f64::from(start.timestamp_subsec_nanos()))
-                            / 1e9,
-                    value.to_f64().expect("decimal fits in finite f64"),
-                ]
-            })
-            .collect()
     }
 }

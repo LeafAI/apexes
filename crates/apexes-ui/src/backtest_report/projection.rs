@@ -1,0 +1,337 @@
+//! Bounded presentation projections, without changing the retained report.
+use super::{FillAttribution, FillWindow, ReportError, ReportModel, TradeRow};
+use apexes_core::Side;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
+
+pub const PLOT_POINT_LIMIT: usize = 2048;
+pub const FILL_PAGE_SIZE: usize = 25;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlotSeries {
+    Equity,
+    Return,
+    Drawdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampleRange {
+    pub first: usize,
+    pub last: usize,
+}
+
+impl SampleRange {
+    pub fn all(model: &ReportModel) -> Self {
+        Self {
+            first: 0,
+            last: model.equity().len() - 1,
+        }
+    }
+
+    pub fn len(self) -> Option<usize> {
+        self.last.checked_sub(self.first)?.checked_add(1)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len().is_none()
+    }
+}
+
+/// Select the earliest minimum and maximum in each contiguous index
+/// bucket, with both endpoints retained. Compare exact decimals, not
+/// rounded plot coordinates, and emit indices in original order.
+fn extrema_indices(range: SampleRange, value: impl Fn(usize) -> Decimal) -> Vec<usize> {
+    let count = range.len().expect("validated sample range");
+    if count <= PLOT_POINT_LIMIT {
+        return (range.first..=range.last).collect();
+    }
+    let interior = count - 2;
+    let buckets = (PLOT_POINT_LIMIT - 2) / 2;
+    let mut result = Vec::with_capacity(PLOT_POINT_LIMIT);
+    result.push(range.first);
+    for bucket in 0..buckets {
+        let start = range.first + 1 + interior * bucket / buckets;
+        let end = range.first + 1 + interior * (bucket + 1) / buckets;
+        let (mut low, mut high) = (start, start);
+        let (mut low_value, mut high_value) = (value(start), value(start));
+        for index in start + 1..end {
+            let candidate = value(index);
+            if candidate < low_value {
+                low = index;
+                low_value = candidate;
+            }
+            if candidate > high_value {
+                high = index;
+                high_value = candidate;
+            }
+        }
+        result.push(low.min(high));
+        if low != high {
+            result.push(low.max(high));
+        }
+    }
+    result.push(range.last);
+    result
+}
+
+#[derive(Debug, Clone)]
+pub struct PlotProjection {
+    pub indices: Vec<usize>,
+    pub points: Vec<[f64; 2]>,
+    pub selected_samples: usize,
+}
+
+impl PlotProjection {
+    pub fn new(model: &ReportModel, series: PlotSeries, range: SampleRange) -> Option<Self> {
+        if range.last >= model.equity().len() {
+            return None;
+        }
+        let selected_samples = range.len()?;
+        let value = |index| match series {
+            PlotSeries::Equity => model.equity()[index].1,
+            PlotSeries::Return => model.returns()[index],
+            PlotSeries::Drawdown => model.drawdown()[index],
+        };
+        let indices = extrema_indices(range, value);
+        let origin = model.equity()[0].0;
+        let points = indices
+            .iter()
+            .map(|&index| {
+                let at = model.equity()[index].0;
+                [
+                    (at.timestamp() - origin.timestamp()) as f64
+                        + (f64::from(at.timestamp_subsec_nanos())
+                            - f64::from(origin.timestamp_subsec_nanos()))
+                            / 1e9,
+                    value(index).to_f64().expect("decimal fits finite f64"),
+                ]
+            })
+            .collect();
+        Some(Self {
+            indices,
+            points,
+            selected_samples,
+        })
+    }
+
+    pub fn reduced(&self) -> bool {
+        self.indices.len() < self.selected_samples
+    }
+}
+
+/// Cache key includes every control that affects the fill selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FillFilter {
+    pub symbol: String,
+    pub side: Option<Side>,
+    pub window: Option<FillWindow>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FillSelection {
+    report_id: String,
+    indices: Vec<usize>,
+    summary: Result<FillAttribution, ReportError>,
+}
+
+impl FillSelection {
+    pub fn new(model: &ReportModel, filter: &FillFilter) -> Self {
+        let fills = model.trades();
+        let range = match filter.window {
+            Some(window) if window.start > window.end => 0..0,
+            Some(window) => {
+                let first = fills.partition_point(|trade| trade.filled_at < window.start);
+                let last = fills.partition_point(|trade| trade.filled_at <= window.end);
+                first..last
+            }
+            None => 0..fills.len(),
+        };
+        let indices: Vec<_> = range
+            .filter(|&index| {
+                let trade = &fills[index];
+                trade.symbol.contains(&filter.symbol)
+                    && filter.side.is_none_or(|side| side == trade.side)
+            })
+            .collect();
+        let summary = FillAttribution::summarize(indices.iter().map(|&index| &fills[index]));
+        Self {
+            report_id: model.id().to_owned(),
+            indices,
+            summary,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.indices.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    pub fn summary(&self) -> &Result<FillAttribution, ReportError> {
+        &self.summary
+    }
+
+    pub fn last_page(&self) -> usize {
+        self.len().saturating_sub(1) / FILL_PAGE_SIZE
+    }
+
+    /// Clamp an out-of-range page, including usize::MAX, before multiplying.
+    pub fn page<'a>(
+        &'a self,
+        model: &'a ReportModel,
+        page: usize,
+    ) -> Option<impl Iterator<Item = &'a TradeRow>> {
+        if self.report_id != model.id() {
+            return None;
+        }
+        let offset = page.min(self.last_page()) * FILL_PAGE_SIZE;
+        let end = (offset + FILL_PAGE_SIZE).min(self.indices.len());
+        Some(
+            self.indices[offset..end]
+                .iter()
+                .map(|&index| &model.trades()[index]),
+        )
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FillCache {
+    entry: Option<(String, FillFilter, FillSelection)>,
+}
+
+impl FillCache {
+    pub fn get(&mut self, model: &ReportModel, filter: FillFilter) -> &FillSelection {
+        let matches = self
+            .entry
+            .as_ref()
+            .is_some_and(|(id, previous, _)| id == model.id() && previous == &filter);
+        if !matches {
+            let selection = FillSelection::new(model, &filter);
+            self.entry = Some((model.id().to_owned(), filter, selection));
+        }
+        &self.entry.as_ref().expect("selection initialized").2
+    }
+}
+
+/// A single selected window, shared across both comparison curves.
+/// Cached projections are regenerated only when range or normalization
+/// changes, and cloned into the plotting library at bounded cardinality.
+pub(super) struct PlotCache {
+    range: SampleRange,
+    relative: bool,
+    pub equity: Vec<PlotProjection>,
+    pub drawdown: Vec<PlotProjection>,
+}
+
+impl PlotCache {
+    pub fn new(
+        primary: &ReportModel,
+        comparison: Option<&ReportModel>,
+        range: SampleRange,
+        relative: bool,
+    ) -> Self {
+        let models = std::iter::once(primary).chain(comparison);
+        let series = if relative {
+            PlotSeries::Return
+        } else {
+            PlotSeries::Equity
+        };
+        let equity = models
+            .clone()
+            .map(|model| PlotProjection::new(model, series, range).expect("bounded range"))
+            .collect();
+        let drawdown = models
+            .map(|model| {
+                PlotProjection::new(model, PlotSeries::Drawdown, range).expect("bounded range")
+            })
+            .collect();
+        Self {
+            range,
+            relative,
+            equity,
+            drawdown,
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        primary: &ReportModel,
+        comparison: Option<&ReportModel>,
+        range: SampleRange,
+        relative: bool,
+    ) {
+        if self.range != range || self.relative != relative {
+            *self = Self::new(primary, comparison, range, relative);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_small_ranges_and_single_point() {
+        for length in [1, 2, 3, PLOT_POINT_LIMIT] {
+            let range = SampleRange {
+                first: 10,
+                last: 10 + length - 1,
+            };
+            assert_eq!(
+                extrema_indices(range, |_| Decimal::ZERO),
+                (10..10 + length).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_extrema_preserve_order_endpoints_and_narrow_spikes() {
+        let range = SampleRange {
+            first: 3,
+            last: 99_999,
+        };
+        let values = |index| match index {
+            47_123 => Decimal::MAX,
+            49_321 => Decimal::MIN,
+            _ => Decimal::ZERO,
+        };
+        let indices = extrema_indices(range, values);
+        assert_eq!(indices.first(), Some(&range.first));
+        assert_eq!(indices.last(), Some(&range.last));
+        assert!(indices.len() <= PLOT_POINT_LIMIT);
+        assert!(indices.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(indices.contains(&47_123) && indices.contains(&49_321));
+        assert_eq!(indices, extrema_indices(range, values));
+    }
+
+    #[test]
+    fn ties_choose_earliest_and_extrema_emit_chronological_not_value_order() {
+        let range = SampleRange {
+            first: 0,
+            last: 5000,
+        };
+        let values = |index| match index {
+            1 | 2 => Decimal::ONE,
+            3 | 4 => Decimal::NEGATIVE_ONE,
+            _ => Decimal::ZERO,
+        };
+        let indices = extrema_indices(range, values);
+        assert_eq!(&indices[..3], &[0, 1, 3]);
+        assert!(!indices.contains(&2));
+        assert!(!indices.contains(&4));
+    }
+
+    #[test]
+    fn range_arithmetic_refuses_underflow_and_overflow() {
+        assert!(SampleRange { first: 2, last: 1 }.is_empty());
+        assert_eq!(
+            SampleRange {
+                first: 0,
+                last: usize::MAX
+            }
+            .len(),
+            None
+        );
+    }
+}
