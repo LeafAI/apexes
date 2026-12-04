@@ -2,11 +2,13 @@
 //! Receipt inspection is not execution verification or deployment approval.
 
 mod breakdown;
+mod episodes;
 mod model;
 mod projection;
 mod view;
 
 pub use breakdown::{BREAKDOWN_PAGE_SIZE, FillBreakdown, FillGroup, GroupFee};
+pub use episodes::{DrawdownEpisode, DrawdownEpisodes, EPISODE_PAGE_SIZE, EpisodeFilter};
 pub use model::{FillAttribution, FillWindow, ReportError, ReportModel, TradeRow};
 pub use projection::{
     FILL_PAGE_SIZE, FillFilter, FillSelection, PLOT_POINT_LIMIT, PlotProjection, PlotSeries,
