@@ -691,7 +691,6 @@ mod tests {
         assert_eq!(sender.counts().dropped(), 1);
         let consumed = receiver.try_recv().unwrap().into_record();
         assert!(consumed.completed);
-        drop(consumed);
         assert_eq!(sender.counts().abandoned, 0);
         observe_with(&sender, Operation::OmsSubmit, async {}).await;
         assert_eq!(sender.counts().admitted, 3);
