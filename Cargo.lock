@@ -614,6 +614,7 @@ dependencies = [
  "clap",
  "core_affinity",
  "futures",
+ "libc",
  "reqwest",
  "rust_decimal",
  "rust_decimal_macros",

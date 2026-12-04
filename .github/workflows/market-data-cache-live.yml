@@ -1,0 +1,29 @@
+name: Market Data Cache Live Qualification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live-cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Measure public Binance Spot cache fan-out
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p qualification-evidence
+          cargo test --locked -p apexes-market-data-gateway --test cache_live_feed -- --ignored --nocapture --test-threads=1 | tee qualification-evidence/live-binance-cache.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: live-binance-cache-qualification
+          path: qualification-evidence/live-binance-cache.txt
+          if-no-files-found: warn
+          retention-days: 30

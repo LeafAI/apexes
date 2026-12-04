@@ -94,10 +94,11 @@ snapshot-only recovery, existing versus newly subscribed clients and
 and final-state assertions. The churn test prints wall-clock elapsed
 time without claiming a portable latency SLA.
 
-Remaining: measured RSS/latency under actual feed and subscriber load, distributed cache
-coherence/HA if a deployment needs multiple relays, and durable
-source recovery qualification. The authoritative feature status remains
-unchanged until full scope is qualified.
+The single-relay bounded cache, snapshot consistency/invalidation, process
+restart recovery, failure tests, deterministic load qualification and live-feed
+smoke measurement are covered. Distributed cache coherence/HA for a multi-relay
+deployment and durable source recovery remain open; the authoritative feature
+status remains unchanged until full scope is qualified.
 
 ## Synthetic multi-book load qualification (#490)
 
@@ -117,6 +118,59 @@ cargo test --locked -p apexes-market-data-gateway --lib gateway::tests
 These in-process fixtures do not measure physical network throughput,
 WebSocket client backpressure, allocator RSS or live exchange performance.
 Production cache sizing and multi-relay coherence remain open.
+
+## Consistency, recovery and live-load measurements
+
+One gateway process owns the cache; all authenticated WebSocket subscribers
+share immutable per-book snapshots. Cache identity includes network and symbol,
+so testnet/mainnet books cannot collide. Snapshot construction and receiver
+registration share one cache-lock boundary: a subscriber sees one complete
+snapshot followed by every later delta, with no replay gap or duplicate at the
+subscription boundary. Sequence gaps, invalid/orphan updates, upstream stream
+termination and capacity pressure invalidate the affected book; the gateway
+never treats a stale partial book as current. A fresh upstream snapshot is the
+only path back to a valid book. Per-book and aggregate ceilings bound retained
+levels; invalidation reclaims only the affected book's current references and
+preserves unrelated books.
+
+A replacement process intentionally starts cold. It does not load stale books
+from a local file or another relay; it waits for fresh upstream snapshots. The
+restart regression seeds a prior gateway, drops it, verifies zero cached books
+in the replacement, and then reconstructs the exact books from fresh snapshots.
+The existing stream-end and capacity-pressure tests separately verify that
+connected clients receive invalidation before recovery and that healthy books
+remain available.
+
+The deterministic loopback test records per-round fan-out latency percentiles
+and normalized process peak RSS in addition to hard cache bounds. CI runs the
+256-update / 1,024-peer-delivery scenario with `--nocapture` and uploads the
+measurement log as `bounded-market-data-cache-performance`. Reproduce it with:
+
+```sh
+cargo test --locked -p apexes-market-data-gateway --test cache_network_load \
+  authenticated_network_churn_reconstructs_exact_books_and_counts_copies -- \
+  --exact --nocapture --test-threads=1
+```
+
+An opt-in live Binance Spot test exercises the real public depth feed with four
+WebSocket subscribers and records exchange-source timestamp age percentiles,
+cache occupancy and process peak RSS. It selects the provider's public capture
+transport on TLS port 443 and needs no credentials. Run it with:
+
+```sh
+cargo test --locked -p apexes-market-data-gateway --test cache_live_feed -- \
+  --ignored --nocapture --test-threads=1
+```
+
+A local qualification on 2026-12-05 collected 400 depth samples across four
+subscribers in 9.988 s: source-age p50 1 ms, p95 7 ms, p99 15 ms; cached depth
+levels grew from 1,998 to 2,124, and process peak RSS grew from 24,150,016 to
+26,820,608 bytes. The deterministic loopback run processed 256 updates and
+1,024 peer deliveries in 43 ms, with per-round fan-out p50/p95/p99 of
+1,694/2,269/2,390 μs and peak RSS of 17,645,568 to 18,071,552 bytes. These are
+reproducible observations, not cross-machine performance guarantees or trading
+latency SLAs. The manual `Market Data Cache Live Qualification` workflow repeats
+the public-feed run and retains its log artifact.
 
 ## Capacity and snapshot workload diagnostics
 
