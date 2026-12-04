@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub mod series_review;
+
 pub const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 pub const MAX_ENVELOPE_BYTES: usize = 7 * MAX_PAYLOAD_BYTES;
 const VERSION: u32 = 1;
