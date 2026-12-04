@@ -76,6 +76,7 @@ fn command_name(command: &CapitalCommand) -> &'static str {
         CapitalCommand::ReserveExposed { .. } => "reserve_exposed",
         CapitalCommand::Reconcile { .. } => "reconcile",
         CapitalCommand::Fill { .. } => "fill",
+        CapitalCommand::FillBatch { .. } => "fill_batch",
         CapitalCommand::RequestCancel { .. } => "request_cancel",
         CapitalCommand::Terminal { .. } => "terminal",
     }
@@ -134,6 +135,37 @@ impl ReportBuilder {
         self.digest.update(bytes);
     }
 
+    fn record_execution(
+        &mut self,
+        order: Uuid,
+        execution: &super::ExecutionDebit,
+        state: &AccountCapitalState,
+    ) -> Result<(), String> {
+        if self.fills.insert(execution.fill_id.clone()) {
+            let reservation = state
+                .reservations()
+                .get(&order)
+                .ok_or("applied fill lacks reservation")?;
+            accumulate(
+                &mut self.report.gross_spent,
+                &reservation.spend_asset,
+                execution.spent,
+            )?;
+            accumulate(
+                &mut self.report.gross_received,
+                &reservation.receive_asset,
+                execution.received,
+            )?;
+            for (asset, fee) in &execution.fees {
+                accumulate(&mut self.report.fees, asset, *fee)?;
+            }
+            self.report.unique_fills += 1;
+        } else {
+            self.report.repeated_fills += 1;
+        }
+        Ok(())
+    }
+
     pub(super) fn record(
         &mut self,
         row: &(i64, Uuid, String, String),
@@ -153,28 +185,12 @@ impl ReportBuilder {
                 match command {
                     CapitalCommand::Fill {
                         order, execution, ..
+                    } => self.record_execution(*order, execution, state)?,
+                    CapitalCommand::FillBatch {
+                        order, executions, ..
                     } => {
-                        if self.fills.insert(execution.fill_id.clone()) {
-                            let reservation = state
-                                .reservations()
-                                .get(order)
-                                .ok_or("applied fill lacks reservation")?;
-                            accumulate(
-                                &mut self.report.gross_spent,
-                                &reservation.spend_asset,
-                                execution.spent,
-                            )?;
-                            accumulate(
-                                &mut self.report.gross_received,
-                                &reservation.receive_asset,
-                                execution.received,
-                            )?;
-                            for (asset, fee) in &execution.fees {
-                                accumulate(&mut self.report.fees, asset, *fee)?;
-                            }
-                            self.report.unique_fills += 1;
-                        } else {
-                            self.report.repeated_fills += 1;
+                        for execution in executions {
+                            self.record_execution(*order, execution, state)?;
                         }
                     }
                     CapitalCommand::Reconcile { .. } => {
@@ -246,5 +262,81 @@ impl ReportBuilder {
         report.frozen = state.frozen();
         report.journal_sha256 = format!("{:x}", self.digest.finalize());
         Ok(self.report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account_capital::ExecutionDebit;
+    use rust_decimal_macros::dec;
+
+    fn apply_and_record(
+        builder: &mut ReportBuilder,
+        state: &mut AccountCapitalState,
+        sequence: i64,
+        command: &CapitalCommand,
+    ) {
+        let outcome = state.apply(command);
+        let row = (
+            sequence,
+            Uuid::from_u128(sequence as u128),
+            serde_json::to_string(command).unwrap(),
+            serde_json::to_string(&outcome).unwrap(),
+        );
+        builder.record(&row, command, outcome, state).unwrap();
+    }
+
+    #[test]
+    fn report_reconciles_atomic_fill_batches_and_exact_retries() {
+        let initial = AccountCapitalState::new(Amounts::from([
+            ("USDT".into(), dec!(100)),
+            ("BNB".into(), dec!(2)),
+        ]))
+        .unwrap();
+        let genesis = serde_json::to_string(&initial).unwrap();
+        let mut state = initial.clone();
+        let mut builder = ReportBuilder::new("report-account", &genesis, &initial).unwrap();
+        let order = Uuid::from_u128(90);
+        let reserve = CapitalCommand::Reserve {
+            order,
+            strategy: "alpha".into(),
+            spend_asset: "USDT".into(),
+            receive_asset: "BTC".into(),
+            budget: Amounts::from([("USDT".into(), dec!(80)), ("BNB".into(), dec!(1))]),
+        };
+        apply_and_record(&mut builder, &mut state, 1, &reserve);
+        let batch = CapitalCommand::FillBatch {
+            order,
+            strategy: "alpha".into(),
+            executions: vec![
+                ExecutionDebit {
+                    fill_id: "venue/BTCUSDT/90".into(),
+                    spent: dec!(20),
+                    received: dec!(1),
+                    fees: Amounts::from([("USDT".into(), dec!(1)), ("BNB".into(), dec!(0.1))]),
+                },
+                ExecutionDebit {
+                    fill_id: "venue/BTCUSDT/91".into(),
+                    spent: dec!(20),
+                    received: dec!(1),
+                    fees: Amounts::from([("USDT".into(), dec!(1)), ("BNB".into(), dec!(0.1))]),
+                },
+            ],
+        };
+        apply_and_record(&mut builder, &mut state, 2, &batch);
+        apply_and_record(&mut builder, &mut state, 3, &batch);
+
+        let report = builder.finish(&state).unwrap();
+        assert_eq!(report.unique_fills, 2);
+        assert_eq!(report.repeated_fills, 2);
+        assert_eq!(report.gross_spent["USDT"], dec!(40));
+        assert_eq!(report.gross_received["BTC"], dec!(2));
+        assert_eq!(report.fees["USDT"], dec!(2));
+        assert_eq!(report.fees["BNB"], dec!(0.2));
+        assert_eq!(report.closing["USDT"], dec!(58));
+        assert_eq!(report.closing["BTC"], dec!(2));
+        assert_eq!(report.closing["BNB"], dec!(1.8));
+        assert_eq!(report.working_orders, 1);
     }
 }

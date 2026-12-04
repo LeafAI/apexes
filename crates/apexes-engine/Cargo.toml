@@ -27,12 +27,19 @@ apexes-strategy = { path = "../apexes-strategy" }
 apexes-strategy-loader = { path = "../apexes-strategy-loader" }
 async-trait = { workspace = true }
 axum = { workspace = true, features = ["ws"] }
+hyper = { version = "1.8", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tower = { version = "0.5", features = ["util"] }
+zeroize = "1"
 chrono = { workspace = true }
 clap = { workspace = true }
 core_affinity = { workspace = true }
 futures = { workspace = true }
 rust_decimal = { workspace = true }
-rustix = { version = "1.1", features = ["fs"] }
+rustix = { version = "1.1", features = ["fs", "process"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -47,6 +54,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+zeroize = "1"
 tempfile = "3"
 apexes-market-data = { path = "../apexes-market-data" }
 apexes-market-data-gateway = { path = "../apexes-market-data-gateway" }

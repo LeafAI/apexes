@@ -44,6 +44,7 @@ use apexes_core::registry::Registry;
 use apexes_core::{ApexesError, Instrument, Venue};
 use apexes_engine::gateway_client::GatewayMarketDataProvider;
 use apexes_engine::launch_config::{LaunchConfig, SessionMode};
+use apexes_engine::mtls::{EngineTlsConfig, serve_mtls};
 use apexes_engine::{ServerSecurity, build_app_secured, credentials, resolve_binance_credentials};
 use apexes_live_trading::{
     LiveTradingConfig, RecoverySelection, StrategyStartup, run_live_trading_with_startup,
@@ -132,6 +133,8 @@ enum EngineError {
     UserDataStream { reason: String },
     #[error("failed to bind /session/ws listener (APEXES_ENGINE_BIND or 127.0.0.1:0): {0}")]
     BindSessionWs(std::io::Error),
+    #[error("engine mutual-TLS configuration refused: {0}")]
+    TlsConfig(#[from] apexes_engine::mtls::TlsConfigError),
     #[error("live startup recovery failed: {0}")]
     Recovery(#[from] apexes_live_trading::RecoveryError),
     #[error("spot inventory recovery failed: {0}")]
@@ -652,6 +655,12 @@ async fn run_inner(
     // authentication and an audit trail on its control endpoint.
     let security = build_server_security(&launch_config)?;
 
+    // Direct mTLS is opt-in and all-or-nothing. The default remains
+    // loopback HTTP; remote deployments should enable this listener or use
+    // the separately qualified TLS edge while retaining bearer auth.
+    let tls_config = EngineTlsConfig::from_env()?;
+    let tls_enabled = tls_config.is_some();
+
     // Loopback + ephemeral port by default (UI-spawned sessions find the
     // port via the PID file). Containers/supervised deployments set
     // `APEXES_ENGINE_BIND` (e.g. `0.0.0.0:9100`) for a fixed, reachable
@@ -660,6 +669,18 @@ async fn run_inner(
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "127.0.0.1:0".to_string());
+    // Non-loopback plaintext is still supported for isolated container
+    // upstreams, but must remain behind the separately authenticated edge.
+    if !tls_enabled
+        && bind_addr
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|address| !address.ip().is_loopback())
+    {
+        tracing::warn!(
+            bind = %bind_addr,
+            "non-loopback engine listener has no native mTLS; keep it behind a qualified TLS edge/private network"
+        );
+    }
     let listener = TcpListener::bind(&bind_addr)
         .await
         .map_err(EngineError::BindSessionWs)?;
@@ -705,16 +726,28 @@ async fn run_inner(
         Some(Arc::clone(&kill_switch)),
         security,
     );
-    tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, app).await {
-            tracing::error!(
-                ?error,
-                "apexes-engine: /session/ws axum::serve exited with an error"
-            );
-        }
-    });
+    if let Some(tls_config) = tls_config {
+        tokio::spawn(async move {
+            if let Err(error) = serve_mtls(listener, app, tls_config).await {
+                tracing::error!(
+                    ?error,
+                    "apexes-engine: mTLS HTTP server exited with an error"
+                );
+            }
+        });
+    } else {
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                tracing::error!(
+                    ?error,
+                    "apexes-engine: /session/ws axum::serve exited with an error"
+                );
+            }
+        });
+    }
     tracing::info!(
         port = bound_port,
+        tls_mtls = tls_enabled,
         session_id = %launch_config.session_id,
         "apexes-engine: listening on /session/ws"
     );

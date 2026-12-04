@@ -12,7 +12,8 @@ mod report;
 pub use attribution::{AccountAttributionReview, StrategyAllocations, StrategyAttribution};
 pub use capital_review::{AccountCapitalReview, AssetCapitalReview};
 pub use ledger::{
-    AccountCapitalState, Amounts, CapitalCommand, CapitalOutcome, ExecutionDebit, Reservation,
+    AccountCapitalState, Amounts, CapitalCommand, CapitalOutcome, ExecutionDebit,
+    MAX_FILL_BATCH_SIZE, Reservation,
 };
 pub use orchestration::{StrategyCapitalClient, StrategyReservation};
 pub use persistence::AccountCapitalStore;

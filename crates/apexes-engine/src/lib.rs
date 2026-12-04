@@ -13,6 +13,7 @@ pub mod credentials;
 pub mod evidence_input;
 pub mod gateway_client;
 pub mod launch_config;
+pub mod mtls;
 pub mod protocol;
 pub mod server;
 
