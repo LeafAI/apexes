@@ -565,3 +565,6 @@ fn fresh_session_has_no_warmup_or_entry_history() {
         );
     }
 }
+
+#[path = "scoped_reference/relative_strength.rs"]
+mod relative_strength;
