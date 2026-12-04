@@ -2156,6 +2156,43 @@ async fn deterministic_ems_repeats_parent_ids_child_arrivals_and_report() {
                 let recovered_report =
                     serde_json::from_slice(&serde_json::to_vec(&report).unwrap()).unwrap();
                 assert!(LifecycleArchive::load_verified(&path, &recovered_report).is_ok());
+                // Exercise the actual offline CLI on the sealed completed
+                // replay, including exact selection and output refusal.
+                {
+                    use sha2::{Digest, Sha256};
+                    let report_path = directory.0.join("selected-report.json");
+                    let report_bytes = serde_json::to_vec_pretty(&report).unwrap();
+                    std::fs::write(&report_path, &report_bytes).unwrap();
+                    let report_sha = format!("{:x}", Sha256::digest(&report_bytes));
+                    let archive_sha = format!("{:x}", Sha256::digest(&bytes));
+                    let review = |selected: &str| {
+                        std::process::Command::new(env!("CARGO_BIN_EXE_review-lifecycle-archive"))
+                            .arg(&report_path)
+                            .arg(&report_sha)
+                            .arg(&path)
+                            .arg(selected)
+                            .output()
+                            .unwrap()
+                    };
+                    let result = review(&archive_sha);
+                    assert!(
+                        result.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&result.stderr)
+                    );
+                    let receipt: serde_json::Value =
+                        serde_json::from_slice(&result.stdout).unwrap();
+                    assert_eq!(receipt["report_fills"], 4);
+                    assert_eq!(receipt["locally_notified_fill_ids"], 4);
+                    assert_eq!(receipt["fill_associations"]["child_known_intent"], 4);
+                    assert_eq!(receipt["parent_progress"]["available"], 2);
+                    assert_eq!(receipt["callback_history_verified"], false);
+                    assert_eq!(receipt["recovery_authorized"], false);
+                    assert_eq!(result.stdout, review(&archive_sha).stdout);
+                    let refused = review(&"0".repeat(64));
+                    assert!(!refused.status.success());
+                    assert!(refused.stdout.is_empty());
+                }
                 let tampered = directory.0.join("tampered.json");
                 let mut altered: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 altered["payload"]["evidence"]["last_intent"] = serde_json::json!(99);

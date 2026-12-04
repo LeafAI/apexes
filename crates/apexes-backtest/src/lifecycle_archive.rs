@@ -14,6 +14,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod review;
+pub use review::{FillCounts, IdentityCounts, LifecycleReview, ProgressCounts, review_selected};
+
 const SCHEMA: u32 = 1;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -228,8 +231,16 @@ impl LifecycleArchive {
         if bytes.len() as u64 > MAX_BYTES {
             return Err(invalid("archive exceeds size limit"));
         }
+        Self::from_verified_bytes(&bytes, report)
+    }
+
+    /// Validate the exact bytes already selected by an offline reviewer.
+    pub fn from_verified_bytes(bytes: &[u8], report: &BacktestReport) -> Result<Self, ApexesError> {
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(invalid("archive exceeds size limit"));
+        }
         let archive: Envelope =
-            serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
+            serde_json::from_slice(bytes).map_err(|e| invalid(e.to_string()))?;
         let p = &archive.payload;
         if p.schema_version != SCHEMA
             || digest(p)? != archive.sha256
@@ -336,7 +347,7 @@ mod tests {
         fs::create_dir(&path).unwrap();
         Temp(path)
     }
-    fn fixture() -> (BacktestReport, Evidence) {
+    pub(super) fn fixture() -> (BacktestReport, Evidence) {
         let id = Uuid::from_u128;
         let fill = Fill {
             id: FillId(id(4)),
