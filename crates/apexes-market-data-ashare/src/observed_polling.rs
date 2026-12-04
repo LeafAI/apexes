@@ -29,6 +29,19 @@ pub struct EastmoneyQuotePoller {
     last: Option<EastmoneyObservedQuote>,
 }
 
+/// Record the end of an attempt on normal completion or cancellation.
+/// Dropping an in-flight caller-owned poll must not permit a burst.
+struct AttemptDeadline<'a> {
+    next: &'a mut Instant,
+    interval: Duration,
+}
+
+impl Drop for AttemptDeadline<'_> {
+    fn drop(&mut self) {
+        *self.next = Instant::now() + self.interval;
+    }
+}
+
 impl EastmoneyQuotePoller {
     /// Minimum 1 second between requests, maximum configured interval 5
     /// minutes. Source age must be explicitly bounded to 1..=86400 seconds.
@@ -70,12 +83,15 @@ impl EastmoneyQuotePoller {
         if now < self.next_attempt {
             return Ok(QuotePollOutcome::NotDue(self.next_attempt - now));
         }
-        self.next_attempt = now + self.interval;
-        let result = self
-            .provider
-            .fetch_observed_quote_typed(&self.code, self.venue)
-            .await;
-        self.next_attempt = Instant::now() + self.interval;
+        let result = {
+            let _deadline = AttemptDeadline {
+                next: &mut self.next_attempt,
+                interval: self.interval,
+            };
+            self.provider
+                .fetch_observed_quote_typed(&self.code, self.venue)
+                .await
+        };
         self.accept_at(result?, Utc::now())
             .map_err(QuoteRequestError::Fatal)
     }
