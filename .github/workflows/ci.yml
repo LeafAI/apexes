@@ -51,6 +51,8 @@ jobs:
           path: qualification-evidence/grafana-wall-provisioning.json
           if-no-files-found: error
           retention-days: 30
+      - name: Test synthetic OTLP fixture contract
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_trace_export.py -v
       - name: Test public depth acquisition workflow
         run: |
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_acquire_depth_evidence.py -v
@@ -296,6 +298,22 @@ jobs:
           cargo test --workspace --locked
           --exclude apexes-chart --exclude apexes-oms --exclude apexes-ems
           --exclude apexes-live-trading
+      - name: Qualify actual synthetic OTLP HTTP exporter
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p apexes-telemetry --example qualify_trace_export
+          mkdir -p qualification-evidence
+          python3 -B scripts/qualify_trace_export.py \
+            --binary target/debug/examples/qualify_trace_export \
+            > qualification-evidence/synthetic-trace-export.json
+      - name: Retain synthetic OTLP receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-trace-export-${{ github.run_id }}-${{ github.run_attempt }}
+          path: qualification-evidence/synthetic-trace-export.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Qualify retained synthetic queue calibration
         shell: bash
         run: |
