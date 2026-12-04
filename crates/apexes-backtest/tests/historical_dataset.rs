@@ -298,6 +298,122 @@ async fn mismatched_manifest_or_scope_refuses_replay_before_strategy_runs() {
 }
 
 #[test]
+fn selected_manifest_comparison_detects_real_tie_order_and_metadata_changes() {
+    use apexes_backtest::historical_dataset::compare_selected_manifests;
+    let baseline = seal_dataset(definition(), &events()).unwrap();
+    let mut reordered = events();
+    reordered.swap(0, 1);
+    let mut candidate = seal_dataset(definition(), &reordered).unwrap();
+    assert_eq!(candidate.partitions, baseline.partitions);
+    candidate.verify(&reordered).unwrap();
+    let compare = |a: &DatasetManifest, b: &DatasetManifest| {
+        compare_selected_manifests(
+            &a.encode_selected_manifest().unwrap(),
+            &a.selected_manifest_sha256().unwrap(),
+            &b.encode_selected_manifest().unwrap(),
+            &b.selected_manifest_sha256().unwrap(),
+        )
+        .unwrap()
+    };
+    let result = compare(&baseline, &candidate);
+    assert_eq!(result.partitions.unchanged_empty, 3);
+    assert_eq!(result.partitions.unchanged_nonempty, 3);
+    assert_eq!(result.partitions.changed(), 0);
+    assert!(result.equal_partition_commitments_different_replay);
+    assert!(!result.replay_equivalence_verified);
+    candidate.definition.streams.reverse();
+    candidate.partitions.reverse();
+    let result = compare(&baseline, &candidate);
+    assert!(result.stream_set_equal);
+    assert!(!result.stream_order_equal);
+    assert_eq!(result.partitions.changed(), 0);
+    use apexes_backtest::source_identity::{IdentityContract, IdentityPolicy, StreamIdentity};
+    candidate.identity_policy = Some(IdentityPolicy {
+        schema_version: 1,
+        source_id: candidate.definition.source_id.clone(),
+        streams: candidate
+            .definition
+            .streams
+            .iter()
+            .cloned()
+            .map(|stream| StreamIdentity {
+                stream,
+                contract: IdentityContract::Unavailable,
+            })
+            .collect(),
+    });
+    let result = compare(&baseline, &candidate);
+    assert!(!result.identity_policy_equal);
+    assert!(result.source_identity_equal);
+    assert!(!result.event_bytes_verified);
+    let observation =
+        apexes_backtest::historical_dataset::seal_observation_dataset(definition(), &events())
+            .unwrap();
+    let result = compare(&baseline, &observation);
+    assert!(!result.schema_equal);
+    assert!(!result.replay_equivalence_verified);
+}
+
+#[test]
+fn selected_manifest_comparison_cli_binds_both_inputs_and_refuses_substitution() {
+    let dir = std::env::temp_dir().join(format!(
+        "apexes-manifest-comparison-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let baseline = seal_dataset(definition(), &events()).unwrap();
+    let candidate = seal_dataset(definition(), &events()[..2]).unwrap();
+    let before_path = dir.join("before.json");
+    let after_path = dir.join("after.json");
+    let before = baseline.encode_selected_manifest().unwrap();
+    let after = candidate.encode_selected_manifest().unwrap();
+    std::fs::write(&before_path, &before).unwrap();
+    std::fs::write(&after_path, &after).unwrap();
+    let before_sha = baseline.selected_manifest_sha256().unwrap();
+    let after_sha = candidate.selected_manifest_sha256().unwrap();
+    let run = |a: &str, b: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_historical-manifest"))
+            .arg("compare-selected")
+            .arg(&before_path)
+            .arg(a)
+            .arg(&after_path)
+            .arg(b)
+            .output()
+            .unwrap()
+    };
+    let result = run(&before_sha, &after_sha);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(receipt["baseline_selected_sha256"], before_sha);
+    assert_eq!(receipt["candidate_selected_sha256"], after_sha);
+    assert_eq!(receipt["partitions"]["nonempty_to_empty"], 1);
+    assert_eq!(receipt["baseline_declared_events"], 3);
+    assert_eq!(receipt["candidate_declared_events"], 2);
+    assert_eq!(receipt["event_bytes_verified"], false);
+    assert_eq!(run(&before_sha, &after_sha).stdout, result.stdout);
+    for (a, b) in [(&before_sha, &before_sha), (&after_sha, &after_sha)] {
+        let refused = run(a, b);
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+    }
+    assert_eq!(std::fs::read(&before_path).unwrap(), before);
+    assert_eq!(std::fs::read(&after_path).unwrap(), after);
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&after_path).unwrap();
+        std::os::unix::fs::symlink(&before_path, &after_path).unwrap();
+        let refused = run(&before_sha, &before_sha);
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cli_seals_and_verifies_local_export_without_modifying_it() {
     let dir = std::env::temp_dir().join(format!("apexes-historical-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
