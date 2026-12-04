@@ -1519,6 +1519,9 @@ fn pinned_search_transfer_refuses_a_missing_runtime_before_destination_writes() 
         script: source.root.join("missing-runtime-source.drift"),
         calls: Vec::new(),
         rotate_after_first: false,
+        diverge_first_trial: false,
+        diverged: false,
+        refuse_all: false,
     };
     let result = plan.run_pinned(&source.store, &mut executor).unwrap();
     assert_eq!(executor.calls.len(), 4);
