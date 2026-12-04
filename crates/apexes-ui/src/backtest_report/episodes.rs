@@ -469,7 +469,7 @@ mod tests {
 
     #[test]
     fn exact_equity_selects_trough_when_displayed_percentages_tie() {
-        let values = [dec!(100), dec!(90), dec!(89.999999999999999999999999999)];
+        let values = [dec!(100), dec!(90), dec!(89.99999999999999999999999999)];
         let result = DrawdownEpisodes::from_samples(
             "fixture",
             values.into_iter(),
