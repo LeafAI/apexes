@@ -164,6 +164,9 @@ async fn strategy_isolation_fee_attribution_and_restart() {
     );
     let order = Uuid::new_v4();
     let other = Uuid::new_v4();
+    let wrong_fee_order = Uuid::new_v4();
+    let exposure_order = Uuid::new_v4();
+    let final_order = Uuid::new_v4();
     let mut buy = request(order, dec!(30), dec!(1));
     buy.budget.insert("BNB".into(), dec!(0.5));
     let reservation_operation = alpha.reservation_operation_id(order);
@@ -205,7 +208,7 @@ async fn strategy_isolation_fee_attribution_and_restart() {
         CapitalOutcome::Refused
     );
     // The account has BNB, but beta does not own it.
-    let mut wrong_fee_asset = request(other, dec!(20), dec!(0.1));
+    let mut wrong_fee_asset = request(wrong_fee_order, dec!(20), dec!(0.1));
     wrong_fee_asset.budget.insert("BNB".into(), dec!(0.1));
     assert_eq!(
         beta.reserve(wrong_fee_asset).await.unwrap(),
@@ -213,7 +216,7 @@ async fn strategy_isolation_fee_attribution_and_restart() {
     );
     // Sufficient strategy cash, but combined pending exposure is excessive.
     assert_eq!(
-        beta.reserve(request(other, dec!(20), dec!(0.6)))
+        beta.reserve(request(exposure_order, dec!(20), dec!(0.6)))
             .await
             .unwrap(),
         CapitalOutcome::Refused
@@ -274,7 +277,7 @@ async fn strategy_isolation_fee_attribution_and_restart() {
         CapitalOutcome::Applied
     );
     assert_eq!(
-        beta.reserve(request(other, dec!(20), dec!(0.6)))
+        beta.reserve(request(final_order, dec!(20), dec!(0.6)))
             .await
             .unwrap(),
         CapitalOutcome::Refused
