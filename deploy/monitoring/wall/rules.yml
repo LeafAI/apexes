@@ -64,3 +64,28 @@ groups:
         expr: rate(apexes_gateway_events_received_total{job="apexes-gateway"}[5m]) and (time() - timestamp(apexes_gateway_events_received_total{job="apexes-gateway"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh
       - record: apexes_wall:gateway_depth_rejected_per_second
         expr: rate(apexes_gateway_depth_rejected_total{job="apexes-gateway"}[5m]) and (time() - timestamp(apexes_gateway_depth_rejected_total{job="apexes-gateway"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh
+
+      # Cache ratios require both fresh, internally consistent gauges.
+      - record: apexes_wall:gateway_cache_book_percent
+        expr: |
+          (100 * (apexes_gateway_cached_books{job="apexes-gateway"} and (time() - timestamp(apexes_gateway_cached_books{job="apexes-gateway"}) <= 45)) / on(job,instance) (apexes_gateway_cache_book_limit{job="apexes-gateway"} and (time() - timestamp(apexes_gateway_cache_book_limit{job="apexes-gateway"}) <= 45)))
+          and on(job,instance) (apexes_gateway_cached_books{job="apexes-gateway"} >= 0)
+          and on(job,instance) (apexes_gateway_cache_book_limit{job="apexes-gateway"} > 0)
+          and on(job,instance) (apexes_gateway_cached_books{job="apexes-gateway"} <= on(job,instance) apexes_gateway_cache_book_limit{job="apexes-gateway"})
+          and on(job,instance) apexes_wall:scrape_fresh
+      - record: apexes_wall:gateway_cache_level_percent
+        expr: |
+          (100 * (apexes_gateway_cached_levels{job="apexes-gateway"} and (time() - timestamp(apexes_gateway_cached_levels{job="apexes-gateway"}) <= 45)) / on(job,instance) (apexes_gateway_cache_total_levels_limit{job="apexes-gateway"} and (time() - timestamp(apexes_gateway_cache_total_levels_limit{job="apexes-gateway"}) <= 45)))
+          and on(job,instance) (apexes_gateway_cached_levels{job="apexes-gateway"} >= 0)
+          and on(job,instance) (apexes_gateway_cache_total_levels_limit{job="apexes-gateway"} > 0)
+          and on(job,instance) (apexes_gateway_cached_levels{job="apexes-gateway"} <= on(job,instance) apexes_gateway_cache_total_levels_limit{job="apexes-gateway"})
+          and on(job,instance) apexes_wall:scrape_fresh
+      - record: apexes_wall:gateway_write_timeouts_per_second
+        expr: |
+          rate(apexes_gateway_client_write_timeouts_total{job="apexes-gateway"}[5m]) and (apexes_gateway_client_write_timeouts_total{job="apexes-gateway"} and (time() - timestamp(apexes_gateway_client_write_timeouts_total{job="apexes-gateway"}) <= 45)) and on(job,instance) apexes_wall:scrape_fresh
+      - record: apexes_wall:gateway_lagged_clients_per_second
+        expr: |
+          rate(apexes_gateway_lagged_clients_total{job="apexes-gateway"}[5m]) and (apexes_gateway_lagged_clients_total{job="apexes-gateway"} and (time() - timestamp(apexes_gateway_lagged_clients_total{job="apexes-gateway"}) <= 45)) and on(job,instance) apexes_wall:scrape_fresh
+      - record: apexes_wall:gateway_cache_invalidations_per_second
+        expr: |
+          rate(apexes_gateway_cache_invalidations_total{job="apexes-gateway"}[5m]) and (apexes_gateway_cache_invalidations_total{job="apexes-gateway"} and (time() - timestamp(apexes_gateway_cache_invalidations_total{job="apexes-gateway"}) <= 45)) and on(job,instance) apexes_wall:scrape_fresh

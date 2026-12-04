@@ -2,7 +2,7 @@
   "title": "Apexes wall 2 — Market data",
   "uid": "apexes-wall-gateway",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "editable": false,
   "tags": [
     "apexes",
@@ -153,8 +153,8 @@
     {
       "id": 3,
       "type": "timeseries",
-      "title": "Refused depth inputs / second",
-      "description": "Refused depth inputs over 5 minutes; not exchange error percentage.",
+      "title": "Depth refusals and cache invalidations / second",
+      "description": "Distinct 5-minute rates; invalidations can be generated locally, not an exchange error percentage.",
       "datasource": {
         "type": "prometheus",
         "uid": "apexes-prometheus"
@@ -169,7 +169,16 @@
         {
           "refId": "A",
           "expr": "apexes_wall:gateway_depth_rejected_per_second",
-          "legendFormat": "{{instance}}",
+          "legendFormat": "Refused {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "apexes_wall:gateway_cache_invalidations_per_second",
+          "legendFormat": "Invalidated {{instance}}",
           "datasource": {
             "type": "prometheus",
             "uid": "apexes-prometheus"
@@ -297,8 +306,8 @@
     {
       "id": 6,
       "type": "timeseries",
-      "title": "Retained price levels",
-      "description": "Per gateway cache occupancy.",
+      "title": "Cache capacity used (%)",
+      "description": "Separate per-instance book and total-level occupancy relative to configured limits. Missing, stale or inconsistent inputs remain unknown; not a per-book level limit.",
       "datasource": {
         "type": "prometheus",
         "uid": "apexes-prometheus"
@@ -312,8 +321,17 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(apexes_gateway_cached_levels{job=\"apexes-gateway\"}) and (time() - timestamp(apexes_gateway_cached_levels{job=\"apexes-gateway\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh",
-          "legendFormat": "{{instance}}",
+          "expr": "apexes_wall:gateway_cache_book_percent",
+          "legendFormat": "Books {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "apexes_wall:gateway_cache_level_percent",
+          "legendFormat": "Levels {{instance}}",
           "datasource": {
             "type": "prometheus",
             "uid": "apexes-prometheus"
@@ -322,13 +340,15 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "percent",
           "noValue": "UNKNOWN",
           "custom": {
             "spanNulls": false,
             "lineWidth": 2,
             "drawStyle": "line"
-          }
+          },
+          "min": 0,
+          "max": 100
         },
         "overrides": []
       },
@@ -345,8 +365,8 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Lagged clients / second",
-      "description": "Client closures due to lag over 5 minutes.",
+      "title": "Client lag and write timeouts / second",
+      "description": "Separate 5-minute rates of receiver-lag closures and outbound operations exceeding their deadline. Not additive distinct client counts.",
       "datasource": {
         "type": "prometheus",
         "uid": "apexes-prometheus"
@@ -360,8 +380,17 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(rate(apexes_gateway_lagged_clients_total{job=\"apexes-gateway\"}[5m])) and (time() - timestamp(apexes_gateway_lagged_clients_total{job=\"apexes-gateway\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh",
-          "legendFormat": "{{instance}}",
+          "expr": "apexes_wall:gateway_lagged_clients_per_second",
+          "legendFormat": "Lagged {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "apexes-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "apexes_wall:gateway_write_timeouts_per_second",
+          "legendFormat": "Write timeout {{instance}}",
           "datasource": {
             "type": "prometheus",
             "uid": "apexes-prometheus"
