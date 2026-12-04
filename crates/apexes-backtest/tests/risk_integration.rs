@@ -2189,6 +2189,52 @@ async fn deterministic_ems_repeats_parent_ids_child_arrivals_and_report() {
                     assert_eq!(receipt["callback_history_verified"], false);
                     assert_eq!(receipt["recovery_authorized"], false);
                     assert_eq!(result.stdout, review(&archive_sha).stdout);
+                    let window = |first: &str, last: &str, selected: &str| {
+                        std::process::Command::new(env!("CARGO_BIN_EXE_review-lifecycle-archive"))
+                            .arg(&report_path)
+                            .arg(&report_sha)
+                            .arg(&path)
+                            .arg(selected)
+                            .args(["--intent-window", first, last])
+                            .output()
+                            .unwrap()
+                    };
+                    let first = window("1", "1", &archive_sha);
+                    assert!(
+                        first.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&first.stderr)
+                    );
+                    let row: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+                    assert_eq!(row["first_ordinal"], 1);
+                    assert_eq!(row["last_ordinal"], 1);
+                    assert_eq!(row["rows"][0]["parent_records"], 1);
+                    assert_eq!(row["rows"][0]["child_fills"], 2);
+                    assert_eq!(row["rows"][0]["parent_progress"]["available"], 1);
+                    assert_eq!(row["fill_coverage"]["selected_child"], 2);
+                    assert_eq!(row["fill_coverage"]["outside_window_known_intent"], 2);
+                    assert_eq!(row["submission_history_verified"], false);
+                    let all = window("1", "2", &archive_sha);
+                    assert!(
+                        all.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&all.stderr)
+                    );
+                    let rows: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
+                    assert_eq!(rows["rows"][1]["child_fills"], 2);
+                    assert_eq!(rows["fill_coverage"]["selected_child"], 4);
+                    assert_eq!(rows["fill_coverage"]["outside_window_known_intent"], 0);
+                    assert_eq!(all.stdout, window("1", "2", &archive_sha).stdout);
+                    for refused in [
+                        window("0", "1", &archive_sha),
+                        window("1", "3", &archive_sha),
+                        window("1", "2", &"0".repeat(64)),
+                    ] {
+                        assert!(!refused.status.success());
+                        assert!(refused.stdout.is_empty());
+                    }
+                    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                    assert_eq!(std::fs::read(&report_path).unwrap(), report_bytes);
                     let refused = review(&"0".repeat(64));
                     assert!(!refused.status.success());
                     assert!(refused.stdout.is_empty());

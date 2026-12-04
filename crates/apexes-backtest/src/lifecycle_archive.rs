@@ -15,7 +15,10 @@ use std::{
 use uuid::Uuid;
 
 mod review;
-pub use review::{FillCounts, IdentityCounts, LifecycleReview, ProgressCounts, review_selected};
+pub use review::{
+    FillCounts, IdentityCounts, IntentRow, IntentWindowReview, LifecycleReview, MAX_INTENT_WINDOW,
+    ProgressCounts, WindowFillCounts, review_intent_window, review_selected,
+};
 
 const SCHEMA: u32 = 1;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;

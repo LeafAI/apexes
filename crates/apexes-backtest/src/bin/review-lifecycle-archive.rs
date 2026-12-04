@@ -1,5 +1,5 @@
 //! Offline review of exact selected completed-replay evidence.
-use apexes_backtest::lifecycle_archive::review_selected;
+use apexes_backtest::lifecycle_archive::{review_intent_window, review_selected};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -31,15 +31,47 @@ fn read_selected(path: &Path) -> io::Result<Vec<u8>> {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() != 4 {
-        return Err("expected report path, report SHA-256, archive path, archive SHA-256".into());
+    if args.len() != 4 && args.len() != 7 {
+        return Err("expected report path, report SHA-256, archive path, archive SHA-256 [--intent-window FIRST LAST]".into());
     }
+    let window = if args.len() == 7 {
+        if args[4] != "--intent-window" {
+            return Err("invalid review option".into());
+        }
+        Some((
+            args[5]
+                .to_str()
+                .ok_or("invalid first ordinal")?
+                .parse::<u64>()?,
+            args[6]
+                .to_str()
+                .ok_or("invalid last ordinal")?
+                .parse::<u64>()?,
+        ))
+    } else {
+        None
+    };
     let report = read_selected(Path::new(&args[0]))?;
     let archive = read_selected(Path::new(&args[2]))?;
     let report_sha = args[1].to_str().ok_or("invalid report digest")?;
     let archive_sha = args[3].to_str().ok_or("invalid archive digest")?;
-    let review = review_selected(&report, report_sha, &archive, archive_sha)?;
-    let mut output = serde_json::to_vec_pretty(&review)?;
+    let mut output = if let Some((first, last)) = window {
+        serde_json::to_vec_pretty(&review_intent_window(
+            &report,
+            report_sha,
+            &archive,
+            archive_sha,
+            first,
+            last,
+        )?)?
+    } else {
+        serde_json::to_vec_pretty(&review_selected(
+            &report,
+            report_sha,
+            &archive,
+            archive_sha,
+        )?)?
+    };
     output.push(b'\n');
     io::stdout().lock().write_all(&output)?;
     Ok(())
