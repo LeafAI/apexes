@@ -60,7 +60,7 @@ def invalid_number(_):
     raise ReviewError("unexpected JSON number")
 
 
-def parse_record(raw):
+def parse_record(raw, *, allow_string_detail=False):
     require(0 < len(raw) <= MAX_LINE_BYTES, "audit record size outside bounds")
     require(b"\r" not in raw, "unexpected carriage return")
     value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
@@ -77,7 +77,8 @@ def parse_record(raw):
     except ValueError:
         raise ReviewError("invalid audit timestamp") from None
     require(type(value["actor"]) is str and type(value["action"]) is str
-            and type(value["detail"]) is dict, "invalid record types")
+            and (type(value["detail"]) is dict or (allow_string_detail and type(value["detail"]) is str)),
+            "invalid record types")
     return value
 
 
@@ -208,10 +209,11 @@ class Accumulator:
 class Stream:
     """Incremental bounded parsing; hash exact bytes including line endings."""
 
-    def __init__(self):
+    def __init__(self, accumulator=None, record_parser=parse_record):
         self.digest = hashlib.sha256()
         self.pending = bytearray()
-        self.accumulator = Accumulator()
+        self.accumulator = Accumulator() if accumulator is None else accumulator
+        self.record_parser = record_parser
 
     def consume(self, block):
         self.digest.update(block)
@@ -222,7 +224,7 @@ class Stream:
                 self.extend(block[start:])
                 return
             self.extend(block[start:end])
-            self.accumulator.add(parse_record(bytes(self.pending)))
+            self.accumulator.add(self.record_parser(bytes(self.pending)))
             self.pending.clear()
             start = end + 1
 
@@ -237,7 +239,7 @@ class Stream:
         return self.accumulator.report(expected)
 
 
-def review(path, expected):
+def review(path, expected, *, accumulator=None, record_parser=parse_record):
     """Read selected bytes without following symlinks; never modify the file."""
     require(type(expected) is str and HEX.fullmatch(expected), "invalid audit digest")
     path = Path(path).absolute()
@@ -248,7 +250,7 @@ def review(path, expected):
                      dir_fd=parent)
         try:
             before = identity(os.fstat(fd))
-            stream = Stream()
+            stream = Stream(accumulator, record_parser)
             read_regular(fd, MAX_BYTES, stream.consume)
             result = stream.finish(expected)
             require(before == identity(os.fstat(fd))
