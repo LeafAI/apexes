@@ -75,10 +75,11 @@ def alert(name, severity, instance, start, end):
 
 
 class Capture:
-    def __init__(self):
+    def __init__(self, instances=("engine-a", "engine-b")):
         self.lock = threading.Lock()
         self.batches = []
         self.error = False
+        self.instances = frozenset(instances)
 
     def observe(self, receiver, payload):
         require(receiver in ("page", "warn", "default"), "unexpected webhook route")
@@ -91,7 +92,7 @@ class Capture:
         require(type(group) is dict and set(group) == {"job", "instance"},
                 "unexpected grouping")
         require(group["job"] == "apexes-engine", "incorrect group job")
-        require(group["instance"] in ("engine-a", "engine-b"), "unexpected instance")
+        require(group["instance"] in self.instances, "unexpected instance")
         alerts = payload.get("alerts")
         require(type(alerts) is list and 0 < len(alerts) <= 16, "invalid webhook batch")
         observed = []

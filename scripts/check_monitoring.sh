@@ -90,3 +90,5 @@ tar -xzf "$alertmanager_archive" -C "$tmp" --strip-components=1 \
     "alertmanager-${alertmanager_version}.linux-amd64/alertmanager"
 chmod 0700 "$tmp/alertmanager"
 python3 -B scripts/qualify_alertmanager_routing.py --alertmanager "$tmp/alertmanager"
+python3 -B -m unittest discover -s scripts -p test_qualify_monitoring_chain.py -v
+python3 -B scripts/qualify_monitoring_chain.py --prometheus "$tmp/prometheus" --alertmanager "$tmp/alertmanager"
