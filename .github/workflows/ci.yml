@@ -74,6 +74,7 @@ jobs:
         run: |
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_probe_eastmoney_quotes.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_eastmoney_observation_receipt.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_eastmoney_sustained.py -v
       - name: Test backup inventory and retention review
         run: python3 -m unittest discover -s scripts -p test_backup_inventory.py -v
       - name: Test production release evidence gate

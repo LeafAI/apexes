@@ -1,0 +1,49 @@
+name: Eastmoney sustained baseline observations
+
+# External market availability is not a normal merge gate.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  baseline-observations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test deterministic observation contract
+        run: |
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_probe_eastmoney_quotes.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_eastmoney_observation_receipt.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_eastmoney_sustained.py -v
+      - name: Capture sustained observations from both scopes
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir qualification-evidence
+          timeout 240s python3 -B scripts/qualify_eastmoney_sustained.py qualify \
+            qualification-evidence/baseline.json > qualification-evidence/qualification.json
+      - name: Review exact retained bytes offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest=$(python3 -c 'import json; print(json.load(open("qualification-evidence/qualification.json"))["receipt_sha256"])')
+          python3 -B scripts/qualify_eastmoney_sustained.py verify \
+            qualification-evidence/baseline.json --sha256 "$digest" > qualification-evidence/review.json
+          cmp qualification-evidence/qualification.json qualification-evidence/review.json
+          printf 'Selected receipt SHA-256: %s\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain successful baseline evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: eastmoney-sustained-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            qualification-evidence/baseline.json
+            qualification-evidence/qualification.json
+            qualification-evidence/review.json
+          if-no-files-found: error
+          retention-days: 30
