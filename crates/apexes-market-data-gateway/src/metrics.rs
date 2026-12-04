@@ -28,6 +28,7 @@ pub(crate) struct GatewayMetrics {
     connections: AtomicU64,
     lagged_clients: AtomicU64,
     skipped: AtomicU64,
+    write_timeouts: AtomicU64,
 }
 
 impl Default for GatewayMetrics {
@@ -59,6 +60,7 @@ impl GatewayMetrics {
             connections: AtomicU64::new(0),
             lagged_clients: AtomicU64::new(0),
             skipped: AtomicU64::new(0),
+            write_timeouts: AtomicU64::new(0),
         }
     }
 }
@@ -117,6 +119,10 @@ impl GatewayMetrics {
     pub(crate) fn lagged(&self, skipped: u64) {
         self.lagged_clients.fetch_add(1, Relaxed);
         self.skipped.fetch_add(skipped, Relaxed);
+    }
+
+    pub(crate) fn write_timed_out(&self) {
+        self.write_timeouts.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn render(&self) -> String {
@@ -273,6 +279,12 @@ impl GatewayMetrics {
             "counter",
             "Events skipped as reported by lagged receivers.",
             self.skipped.load(Relaxed)
+        );
+        metric!(
+            "client_write_timeouts_total",
+            "counter",
+            "Outbound market WebSocket operations exceeding their write deadline.",
+            self.write_timeouts.load(Relaxed)
         );
         result
     }
