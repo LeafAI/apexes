@@ -1,0 +1,77 @@
+// F04.01 opt-in offline migration of the F05.03 reference.
+// Distinct Binance USDT Spot symbols only; shared account/risk limits still apply.
+// Entry cap and time gates are per instrument; no default or live selection.
+// One-minute closed bars; no profitability or production claim.
+
+function on_market_event(event, ctx) {
+  if (event.type != "bar" || event.interval != "1m" || event.venue != "binance" ||
+      ctx.market == null || ctx.market.asset_class != "spot" ||
+      ctx.market.quote_currency != "USDT" || ctx.market.multiplier != 1) {
+    return [];
+  }
+  if (!ctx.time.accept_closed_bar()) {
+    return [];
+  }
+  let price = event.close;
+  if (price <= 0 || price > 1000000000000) {
+    return [];
+  }
+  // Break the previous three closes, excluding the decision bar.
+  let prior1 = ctx.state_get("prior1", null);
+  let prior2 = ctx.state_get("prior2", null);
+  let prior3 = ctx.state_get("prior3", null);
+  let ready = prior3 != null;
+  let upper = prior1;
+  if (ready && prior2 > upper) {
+    upper = prior2;
+  }
+  if (ready && prior3 > upper) {
+    upper = prior3;
+  }
+  let edge_pct = ready && upper > 0 ? (price / upper - 1) * 100 : 0;
+  let exit_signal = prior1 != null && price < prior1 * 0.997;
+  ctx.state_set("prior3", prior2);
+  ctx.state_set("prior2", prior1);
+  ctx.state_set("prior1", price);
+
+  let entries_sent = ctx.state_get("entries_sent", 0);
+  let step = ctx.market.lot_size;
+  if (step <= 0 || ctx.has_open_order(event.symbol)) {
+    return [];
+  }
+  let position = ctx.get_position(event.symbol);
+  let held = position.quantity;
+  if (held < 0) {
+    return [];
+  }
+  // Exits do not need fee data or a warmed signal.
+  if (held > 0) {
+    let entry = position.average_entry_price;
+    let stop = entry > 0 && price <= entry * 0.994;
+    let target = entry > 0 && price >= entry * 1.015;
+    if (!stop && !target && !exit_signal && param("enabled", 1) > 0) {
+      return [];
+    }
+    let qty = math.floor(held / step + 0.000001) * step;
+    if (qty <= 0 || !ctx.time.try_cooldown("exit", 60000)) {
+      return [];
+    }
+    return [{symbol: event.symbol, venue: event.venue, asset_class: "spot",
+      side: "sell", order_type: "market", quantity: qty}];
+  }
+  if (param("enabled", 1) <= 0 || entries_sent >= 15 || ctx.costs == null ||
+      !ready) {
+    return [];
+  }
+  let hurdle = (2 * ctx.costs.taker_fee_bps + 10) / 100;
+  if (hurdle >= 1.5 || edge_pct <= hurdle) {
+    return [];
+  }
+  let qty = math.floor(50 / price / step + 0.000001) * step;
+  if (qty <= 0 || !ctx.time.try_cooldown("entry", 180000)) {
+    return [];
+  }
+  ctx.state_set("entries_sent", entries_sent + 1);
+  return [{symbol: event.symbol, venue: event.venue, asset_class: "spot",
+    side: "buy", order_type: "market", quantity: qty}];
+}
