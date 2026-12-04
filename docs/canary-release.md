@@ -215,3 +215,54 @@ mutation invalidates verification. The checks are sequential: callers
 must keep the release store, its ancestors and inputs trusted and
 immutable. This is not an atomic snapshot, a policy lock or deployment
 authorization.
+
+## Authenticated runtime health collection (#274)
+
+The engine exposes `GET /canary/healthz` behind the same named bearer-token
+middleware as `/session/ws` and `/metrics`. It records the authenticated
+reader in the audit log and returns a small machine-readable readiness
+observation. The endpoint is deliberately fail-closed: a session without a
+managed health gate is not ready; readiness requires the managed phase to be
+`Running` and the kill switch to be disengaged. The engine enters `Running`
+only after startup recovery/reconciliation and its market-data freshness
+watchdog remains part of that gate. The older public `/healthz` and `/readyz`
+endpoints are unchanged.
+
+Collect a complete observation window with:
+
+```sh
+python3 scripts/canary_health.py \
+  --database /private/canary.db \
+  --genesis-release /private/genesis.json \
+  --candidate-release /private/candidate.json \
+  --generation 1 \
+  --url http://127.0.0.1:9101/canary/healthz \
+  --token-file /private/canary-viewer.token \
+  --duration 30 --interval 0.25 \
+  --confirm-shadow-only > /private/health-receipt.json
+```
+
+The token file must be a singly linked regular file with mode `0600` or
+stricter; the collector never prints the token. It samples at least 100 times
+for a 30–600 second window, computes nearest-rank p99 request latency, counts
+failed or non-ready observations as errors, and re-reads the policy journal
+after sampling to reject a changed generation or candidate. Authentication
+failures abort collection. The candidate and generation must match the
+currently staged policy. The resulting JSON has the exact `health` receipt
+shape accepted by `canary_release.py` and can be independently reviewed
+before promotion.
+
+`--confirm-shadow-only` is an explicit operator assertion, not a technical
+proof that a workload is isolated. Run the collector only against an
+isolated shadow deployment; never treat this receipt as evidence that live
+orders are safe. The endpoint reports the engine's managed readiness and
+freshness gate, not external exchange truth, workload routing, artifact
+provenance or an independent reviewer identity. Preserve the original
+receipt and separately authenticate the reviewer before promotion. This
+collector does not start, stop, switch or restart a process, and does not
+make deployment or execution authorization true.
+
+```sh
+python3 -m unittest discover -s scripts -p test_canary_health.py -v
+cargo test --locked -p apexes-engine canary_health_endpoint -- --test-threads=1
+```

@@ -74,7 +74,7 @@ struct AppState {
 /// `Default` is open and unaudited (tests, backtest/paper on loopback).
 #[derive(Clone, Default)]
 pub struct ServerSecurity {
-    /// When set, `/session/ws` and `/metrics` require
+    /// When set, `/session/ws`, `/metrics` and `/canary/healthz` require
     /// `Authorization: Bearer <token>` matching one of the named tokens;
     /// the caller's name and role come from the matching entry.
     /// `/healthz` and `/readyz` stay open for supervisors and carry no
@@ -166,6 +166,7 @@ pub fn build_app_secured(
     let protected = Router::new()
         .route("/session/ws", get(session_ws_handler))
         .route("/metrics", get(metrics_handler))
+        .route("/canary/healthz", get(canary_healthz_handler))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -225,6 +226,50 @@ async fn readyz_handler(State(state): State<AppState>) -> impl IntoResponse {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::OK
+    };
+    (code, axum::Json(body))
+}
+
+/// Authenticated, machine-readable health evidence for the shadow canary
+/// collector. Unlike `/healthz`, this endpoint is behind the normal named
+/// bearer-token middleware and records the authenticated reader. A missing
+/// managed health state is deliberately not reported as ready: readiness
+/// must prove that startup reconciliation and the live freshness watchdog
+/// are active, not merely that an HTTP process is serving.
+async fn canary_healthz_handler(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+) -> impl IntoResponse {
+    let managed = state
+        .kill_switch
+        .as_ref()
+        .is_some_and(|switch| switch.phase().is_some());
+    let phase = state.kill_switch.as_ref().and_then(|switch| switch.phase());
+    let halted = state
+        .kill_switch
+        .as_ref()
+        .is_some_and(|switch| switch.is_engaged());
+    let ready = managed && !halted && phase == Some(apexes_oms::SessionPhase::Running);
+    state.security.audit(
+        &identity.name,
+        "canary_health_read",
+        serde_json::json!({ "ready": ready, "managed": managed }),
+    );
+    let body = serde_json::json!({
+        "status": if ready { "ok" } else { "not_ready" },
+        "managed": managed,
+        "ready": ready,
+        "halted": halted,
+        "health_state": phase.map(|value| value.as_str()),
+        // Running is entered only after startup reconciliation and remains
+        // gated by the stale-market-data watchdog.
+        "reconciled": ready,
+        "feed_fresh": ready,
+    });
+    let code = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
     };
     (code, axum::Json(body))
 }
@@ -556,6 +601,69 @@ mod tests {
             ControlHandle::new(Duration::from_millis(500), empty_snapshot());
         let (stop_tx, _stop_rx) = oneshot::channel();
         let _router = build_app(command_tx, snapshot_rx, stop_tx);
+    }
+
+    #[tokio::test]
+    async fn canary_health_endpoint_requires_auth_and_managed_running_state() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let (_handle, command_tx, snapshot_rx) =
+            ControlHandle::new(Duration::from_millis(500), empty_snapshot());
+        let (stop_tx, _stop_rx) = oneshot::channel();
+        let switch = Arc::new(KillSwitch::managed());
+        let app = build_app_secured(
+            command_tx,
+            snapshot_rx,
+            stop_tx,
+            Some(switch.clone()),
+            ServerSecurity {
+                tokens: Some(Arc::new(TokenSet::single("test-token-0123456789"))),
+                audit: None,
+            },
+        );
+
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/canary/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let request = || {
+            Request::builder()
+                .uri("/canary/healthz")
+                .header(header::AUTHORIZATION, "Bearer test-token-0123456789")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let initializing = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(initializing.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(initializing.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["managed"], true);
+        assert_eq!(value["health_state"], "Initializing");
+        assert_eq!(value["ready"], false);
+
+        switch.begin_reconciliation();
+        switch.startup_ready();
+        let ready = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+        let body = to_bytes(ready.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["status"], "ok");
+        assert_eq!(value["feed_fresh"], true);
+        assert_eq!(value["reconciled"], true);
+
+        switch.engage("test fault");
+        let halted = app.oneshot(request()).await.unwrap();
+        assert_eq!(halted.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
