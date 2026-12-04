@@ -235,6 +235,55 @@ fn book_value(book: &BookObservation) -> DriftValue {
     ])
 }
 
+fn crossing_value(crossing: crate::ModeledCrossingContext) -> DriftValue {
+    let snapshot = crossing.clone();
+    let estimate: drift_script::NativeFn = Arc::new(move |args| {
+        let snapshot = snapshot.clone();
+        Box::pin(async move {
+            let [DriftValue::String(side), DriftValue::Number(quantity)] = args.as_slice() else {
+                return DriftValue::Undefined;
+            };
+            let side = match side.as_str() {
+                "buy" => apexes_core::Side::Buy,
+                "sell" => apexes_core::Side::Sell,
+                _ => return DriftValue::Undefined,
+            };
+            Decimal::try_from(*quantity)
+                .ok()
+                .and_then(|q| snapshot.estimate(side, q))
+                .map_or(DriftValue::Null, |result| {
+                    object([
+                        ("quantity", number(result.quantity)),
+                        ("fill_price", number(result.fill_price)),
+                        ("quote_notional", number(result.quote_notional)),
+                        (
+                            "midpoint_crossing_cost",
+                            number(result.midpoint_crossing_cost),
+                        ),
+                        ("taker_fee", number(result.taker_fee)),
+                        ("combined_cost", number(result.combined_cost)),
+                    ])
+                })
+        })
+    });
+    object([
+        (
+            "source",
+            string("simulated_top_of_book_and_frozen_taker_fee"),
+        ),
+        ("symbol", string(crossing.symbol())),
+        (
+            "venue",
+            string(super::convert::venue_to_str(crossing.venue())),
+        ),
+        ("quote_currency", string(crossing.quote_currency())),
+        ("observed_at", string(&crossing.observed_at().to_rfc3339())),
+        ("decision_at", string(&crossing.decision_at().to_rfc3339())),
+        ("taker_fee_bps", number(crossing.taker_fee_bps())),
+        ("estimate", DriftValue::NativeFunction(estimate)),
+    ])
+}
+
 fn cost_value(costs: &crate::CostObservation) -> DriftValue {
     let snapshot = costs.clone();
     let estimate: drift_script::NativeFn = Arc::new(move |args| {
@@ -438,6 +487,11 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
             .as_ref()
             .filter(|c| market.is_some_and(|m| c.matches(event, m.instrument())));
         fields.insert("costs".into(), costs.map_or(DriftValue::Null, cost_value));
+        fields.insert(
+            "modeled_crossing".into(),
+            crate::ModeledCrossingContext::for_event(event, context)
+                .map_or(DriftValue::Null, crossing_value),
+        );
         fields.insert(
             "capital".into(),
             context
