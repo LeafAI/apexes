@@ -1,0 +1,96 @@
+# F03.03 — Paired public depth acquisition qualification
+
+Refs #248. This slice composes the existing single-market capture and offline
+selection review. It does not change exchange transport, storage schemas,
+replay semantics, or trading behavior.
+
+## Hosted qualification
+
+After review and merge, manually dispatch **Paired public depth qualification**
+from GitHub Actions on the reviewed revision. It creates an ephemeral
+ClickHouse 25.12 service in a hosted job, builds both Rust executables with the
+pinned toolchain and runs separate 30-second BTCUSDT Spot and USD-M perpetual
+captures. Each capture must complete, reconcile its receipts by directly
+reading the isolated store and pass the actual offline no-order replay.
+The workflow reviews the retained selections once more without the store URL.
+External connectivity is not a mandatory PR gate. Any network or store
+failure fails the manual workflow rather than synthesizing successful evidence.
+
+The instrument files are explicit positive-valued fixtures for **no-order**
+replay; they are not current exchange instrument metadata or evidence of
+execution quality. No account credentials or orders are needed. The workflow
+does not upload stderr, incomplete captures, or arbitrary input files. Its
+successful artifact includes the five selected files per market, both selection
+markers, the pair marker and two identical offline review reports. The
+workflow run and step summary record the selected pair digest. Retain that
+digest separately before using the artifact.
+
+## Local operation
+
+Build the collector and manifest CLI from the same reviewed revision:
+
+```sh
+cargo build --locked -p apexes-market-data --bin raw-depth-collect
+cargo build --locked -p apexes-backtest --bin historical-manifest
+umask 077
+mkdir evidence
+python3 scripts/prepare_paired_depth_instruments.py evidence
+```
+
+Set APEXES_CAPTURE_CLICKHOUSE_URL to an explicitly authorized, dedicated
+capture store; never point this workflow at a production trading database.
+Use trusted binaries and a private, quiescent output parent. Then execute:
+
+```sh
+python3 scripts/qualify_paired_depth.py qualify \
+  --collector target/debug/raw-depth-collect \
+  --manifest target/debug/historical-manifest \
+  --spot-instrument evidence/spot.json \
+  --perpetual-instrument evidence/usd_m_perpetual.json \
+  --symbol BTCUSDT --duration-seconds 30 --output evidence/capture
+```
+
+Use the reported pair_sha256 from a trusted copy, not a digest freshly
+calculated from an untrusted download:
+
+```sh
+python3 scripts/qualify_paired_depth.py verify evidence/capture \
+  --sha256 <trusted-pair-sha256>
+```
+
+Both instruments are validated before output creation. Each market receives
+its own immutable input copy, capture directory and run ID. A failure in
+either market refuses to publish a successful pair. Retain incomplete
+directories for private diagnosis; never resume or overwrite them. A failed
+publication can leave a partial or complete pair marker; a marker from a
+failed invocation is not success evidence. Only use successful invocations
+and separately trusted digests.
+
+## Review contract
+
+The pair marker has a versioned, closed schema, fixed market ordering,
+distinct run IDs, distinct child selection digests, a shared symbol and
+positive per-market event counts. Review independently checks the exact
+selected bytes of each child through the existing pinned per-market verifier,
+matches the retained instrument's symbol, venue, market class and positive
+decimal fields, and checks both child results against their pair entries.
+The original receipt paths are labels, not locators; a copied tree is
+reviewable without contacting the capture store.
+
+The requested duration is recorded but not independently measured. The
+captures are sequential, not synchronized; this is not a cross-market clock
+or price comparison. The pair is not a signature, independent attestation,
+proof of exchange completeness, production coverage, permission to deploy,
+or evidence of fill realism. It does not execute replay during offline
+review. Review assumes trusted, quiescent directories, not an adversary
+actively replacing a previously reviewed child after that child's review.
+
+## Validation
+
+The deterministic tests exercise distinct synthetic run IDs, refusal of a
+second-market failure and repeated run IDs, exact selected digests, relocation,
+schema and instrument mismatch, changed artifacts, missing and symlinked
+child directories, pair mutation and CLI error behavior. These fixtures
+establish orchestration and review behavior only. A real hosted run must
+succeed before claiming durable public-market qualification. F03.03 remains
+in progress.
