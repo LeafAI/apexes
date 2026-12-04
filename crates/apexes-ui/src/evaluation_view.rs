@@ -560,6 +560,7 @@ mod tests {
             mode: mode.to_string(),
             strategy: "demo.drift".to_string(),
             fee_label: None,
+            equity_currency: Some("USDT".to_string()),
         }
     }
 

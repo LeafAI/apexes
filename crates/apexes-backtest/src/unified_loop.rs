@@ -5121,6 +5121,7 @@ mod tests {
                 mode: "live".to_string(),
                 strategy: "demo.drift".to_string(),
                 fee_label: None,
+                equity_currency: Some("USDT".to_string()),
             })
             .with_limits(crate::evaluation::LimitSpec {
                 max_position_per_symbol: Some(dec!(1)),
