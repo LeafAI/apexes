@@ -4,6 +4,7 @@
 use apexes_core::{DepthUpdate, MarketEvent, PriceLevel, Venue};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 // Counts bound retained allocation, not exact allocator bytes. Never silently
 // truncate depth or evict an unrelated valid book to admit another.
@@ -71,6 +72,13 @@ pub(crate) enum CacheOutcome {
     Invalidate,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SnapshotWork {
+    pub(crate) built_books: usize,
+    pub(crate) built_levels: usize,
+    pub(crate) reused_books: usize,
+}
+
 pub(crate) struct BookCache {
     books: HashMap<(Venue, String), Book>,
     limits: CacheLimits,
@@ -85,6 +93,7 @@ impl Default for BookCache {
 
 struct Book {
     latest: DepthUpdate,
+    snapshot: Option<Arc<MarketEvent>>,
     bids: BTreeMap<Decimal, Decimal>,
     asks: BTreeMap<Decimal, Decimal>,
 }
@@ -189,6 +198,7 @@ impl BookCache {
         // overflow drop the entire candidate and emit an invalidation.
         let mut book = self.books.remove(&key).unwrap_or_else(|| Book {
             latest: metadata(update),
+            snapshot: None,
             bids: BTreeMap::new(),
             asks: BTreeMap::new(),
         });
@@ -210,15 +220,25 @@ impl BookCache {
             };
         }
         book.latest = metadata(update);
+        // Even a quantity-neutral update can change the sequence or timestamp.
+        book.snapshot = None;
         self.levels += count;
         self.books.insert(key, book);
         CacheOutcome::Forward
     }
 
-    pub(crate) fn snapshots(&self) -> Vec<MarketEvent> {
-        self.books
-            .values()
+    /// Construct at most one immutable snapshot per retained book revision.
+    /// Callers must hold the same lock as the live publication boundary.
+    pub(crate) fn snapshots(&mut self) -> (Vec<Arc<MarketEvent>>, SnapshotWork) {
+        let mut work = SnapshotWork::default();
+        let snapshots = self
+            .books
+            .values_mut()
             .map(|book| {
+                if let Some(snapshot) = &book.snapshot {
+                    work.reused_books += 1;
+                    return Arc::clone(snapshot);
+                }
                 let mut snapshot = book.latest.clone();
                 snapshot.is_snapshot = true;
                 // A synthesized snapshot is not the original delta.
@@ -234,9 +254,14 @@ impl BookCache {
                     .iter()
                     .map(|(&price, &quantity)| PriceLevel { price, quantity })
                     .collect();
-                MarketEvent::Depth(snapshot)
+                work.built_books += 1;
+                work.built_levels += snapshot.bids.len() + snapshot.asks.len();
+                let snapshot = Arc::new(MarketEvent::Depth(snapshot));
+                book.snapshot = Some(Arc::clone(&snapshot));
+                snapshot
             })
-            .collect()
+            .collect();
+        (snapshots, work)
     }
 
     pub(crate) fn invalidate_all(&mut self) -> Vec<MarketEvent> {
@@ -305,8 +330,8 @@ mod tests {
             &mut cache,
             &depth(12, false, vec![level(dec!(100), dec!(9))])
         ));
-        let snapshots = cache.snapshots();
-        let MarketEvent::Depth(snapshot) = &snapshots[0] else {
+        let snapshots = cache.snapshots().0;
+        let MarketEvent::Depth(snapshot) = snapshots[0].as_ref() else {
             panic!("depth expected")
         };
         assert!(snapshot.is_snapshot);
@@ -321,13 +346,196 @@ mod tests {
         invalidation.asks.clear();
         invalidation.sequence = None;
         assert!(accepted(&mut cache, &invalidation));
-        assert!(cache.snapshots().is_empty());
+        assert!(cache.snapshots().0.is_empty());
         assert!(!accepted(&mut cache, &update));
         assert!(accepted(
             &mut cache,
             &depth(20, true, vec![level(dec!(98), dec!(4))])
         ));
-        assert_eq!(cache.snapshots().len(), 1);
+        assert_eq!(cache.snapshots().0.len(), 1);
+    }
+
+    #[test]
+    fn unchanged_books_share_exact_immutable_snapshot_allocations() {
+        let mut cache = BookCache::new(CacheLimits::try_new(2, 8, 16).unwrap());
+        for symbol in ["A", "B"] {
+            let mut update = depth(1, true, vec![level(dec!(100), dec!(1))]);
+            update.symbol = symbol.into();
+            assert_eq!(cache.apply(&update), CacheOutcome::Forward);
+        }
+        let (first, work) = cache.snapshots();
+        assert_eq!(
+            work,
+            SnapshotWork {
+                built_books: 2,
+                built_levels: 4,
+                reused_books: 0
+            }
+        );
+        for _ in 0..256 {
+            let (next, work) = cache.snapshots();
+            assert_eq!(
+                work,
+                SnapshotWork {
+                    built_books: 0,
+                    built_levels: 0,
+                    reused_books: 2
+                }
+            );
+            for old in &first {
+                let new = next
+                    .iter()
+                    .find(|item| item.symbol() == old.symbol())
+                    .unwrap();
+                assert!(Arc::ptr_eq(old, new));
+            }
+        }
+        assert_eq!(cache.occupancy(), (2, 4));
+    }
+
+    #[test]
+    fn only_the_changed_book_materializes_again_and_old_views_remain_immutable() {
+        let mut cache = BookCache::default();
+        for symbol in ["A", "B"] {
+            let mut update = depth(1, true, vec![level(dec!(100), dec!(1))]);
+            update.symbol = symbol.into();
+            assert_eq!(cache.apply(&update), CacheOutcome::Forward);
+        }
+        let (first, _) = cache.snapshots();
+        let a = first.iter().find(|e| e.symbol() == "A").unwrap();
+        let b = first.iter().find(|e| e.symbol() == "B").unwrap();
+        let mut update = depth(2, false, vec![level(dec!(100), dec!(7))]);
+        update.symbol = "A".into();
+        assert_eq!(cache.apply(&update), CacheOutcome::Forward);
+        let (next, work) = cache.snapshots();
+        assert_eq!(
+            work,
+            SnapshotWork {
+                built_books: 1,
+                built_levels: 2,
+                reused_books: 1
+            }
+        );
+        let next_a = next.iter().find(|e| e.symbol() == "A").unwrap();
+        let next_b = next.iter().find(|e| e.symbol() == "B").unwrap();
+        assert!(!Arc::ptr_eq(a, next_a));
+        assert!(Arc::ptr_eq(b, next_b));
+        let MarketEvent::Depth(old) = a.as_ref() else {
+            panic!("depth")
+        };
+        let MarketEvent::Depth(new) = next_a.as_ref() else {
+            panic!("depth")
+        };
+        assert_eq!(old.sequence, Some(1));
+        assert_eq!(old.bids[0].quantity, dec!(1));
+        assert_eq!(new.sequence, Some(2));
+        assert_eq!(new.bids[0].quantity, dec!(7));
+        assert_eq!(new.timestamp, update.timestamp);
+        assert!(new.is_snapshot);
+        assert!(new.source_range.is_none());
+        let weak = Arc::downgrade(a);
+        drop(first);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn quantity_neutral_update_and_replacement_refresh_metadata() {
+        let mut cache = BookCache::default();
+        let first = depth(1, true, vec![level(dec!(100), dec!(1))]);
+        assert_eq!(cache.apply(&first), CacheOutcome::Forward);
+        let old = cache.snapshots().0;
+        let mut update = depth(2, false, vec![level(dec!(100), dec!(1))]);
+        update.timestamp = first.timestamp + chrono::TimeDelta::seconds(1);
+        assert_eq!(cache.apply(&update), CacheOutcome::Forward);
+        let (next, work) = cache.snapshots();
+        assert_eq!(work.built_books, 1);
+        assert!(!Arc::ptr_eq(&old[0], &next[0]));
+        let MarketEvent::Depth(next_depth) = next[0].as_ref() else {
+            panic!("depth")
+        };
+        assert_eq!(next_depth.sequence, Some(2));
+        assert_eq!(next_depth.timestamp, update.timestamp);
+        assert_eq!(next_depth.bids, first.bids);
+        let replacement = depth(3, true, vec![level(dec!(90), dec!(2))]);
+        assert_eq!(cache.apply(&replacement), CacheOutcome::Forward);
+        let (last, work) = cache.snapshots();
+        assert_eq!(work.built_books, 1);
+        let MarketEvent::Depth(last_depth) = last[0].as_ref() else {
+            panic!("depth")
+        };
+        assert_eq!(last_depth.bids, replacement.bids);
+    }
+
+    #[test]
+    fn rejected_orphan_and_old_delta_do_not_discard_current_snapshot() {
+        let mut cache = BookCache::default();
+        let first = depth(10, true, vec![level(dec!(100), dec!(1))]);
+        assert_eq!(cache.apply(&first), CacheOutcome::Forward);
+        let old = cache.snapshots().0;
+        let stale = depth(9, false, vec![level(dec!(100), dec!(99))]);
+        assert_eq!(cache.apply(&stale), CacheOutcome::Reject);
+        let mut orphan = depth(11, false, vec![level(dec!(100), dec!(99))]);
+        orphan.symbol = "ORPHAN".into();
+        assert_eq!(cache.apply(&orphan), CacheOutcome::Reject);
+        let (current, work) = cache.snapshots();
+        assert_eq!(work.reused_books, 1);
+        assert_eq!(work.built_books, 0);
+        assert!(Arc::ptr_eq(&old[0], &current[0]));
+    }
+
+    #[test]
+    fn pressure_invalidation_drops_only_current_affected_snapshot_reference() {
+        let mut cache = BookCache::new(CacheLimits::try_new(2, 2, 4).unwrap());
+        let mut update = depth(1, true, vec![level(dec!(100), dec!(1))]);
+        for symbol in ["A", "B"] {
+            update.symbol = symbol.into();
+            assert_eq!(cache.apply(&update), CacheOutcome::Forward);
+        }
+        let old = cache.snapshots().0;
+        let a = old.iter().find(|e| e.symbol() == "A").unwrap();
+        let b = old.iter().find(|e| e.symbol() == "B").unwrap();
+        let weak = Arc::downgrade(a);
+        let mut overflow = depth(2, false, vec![level(dec!(99), dec!(1))]);
+        overflow.symbol = "A".into();
+        assert_eq!(cache.apply(&overflow), CacheOutcome::Invalidate);
+        let (remaining, work) = cache.snapshots();
+        assert_eq!(work.reused_books, 1);
+        assert_eq!(remaining.len(), 1);
+        assert!(Arc::ptr_eq(b, &remaining[0]));
+        assert!(weak.upgrade().is_some());
+        drop(old);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(cache.apply(&overflow), CacheOutcome::Reject);
+        overflow.is_snapshot = true;
+        assert_eq!(cache.apply(&overflow), CacheOutcome::Forward);
+        let (recovered, work) = cache.snapshots();
+        assert_eq!(work.built_books, 1);
+        assert_eq!(work.reused_books, 1);
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(cache.occupancy(), (2, 4));
+    }
+
+    #[test]
+    fn clearing_cache_releases_its_references_without_mutating_old_snapshots() {
+        let mut cache = BookCache::default();
+        assert_eq!(
+            cache.apply(&depth(1, true, vec![level(dec!(100), dec!(1))])),
+            CacheOutcome::Forward
+        );
+        let old = cache.snapshots().0;
+        let weak = Arc::downgrade(&old[0]);
+        let invalidations = cache.invalidate_all();
+        assert_eq!(invalidations.len(), 1);
+        assert!(matches!(&invalidations[0],MarketEvent::Depth(d) if d.is_invalidation()));
+        assert_eq!(cache.occupancy(), (0, 0));
+        let (empty, work) = cache.snapshots();
+        assert!(empty.is_empty());
+        assert_eq!(work, SnapshotWork::default());
+        assert!(
+            matches!(old[0].as_ref(),MarketEvent::Depth(d) if d.sequence==Some(1) && !d.is_invalidation())
+        );
+        drop(old);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
@@ -401,7 +609,7 @@ mod tests {
             matches!(&remaining[0], MarketEvent::Depth(d) if d.symbol == "ETHUSDT" && d.is_invalidation())
         );
         assert_eq!(cache.occupancy(), (0, 0));
-        assert!(cache.snapshots().is_empty());
+        assert!(cache.snapshots().0.is_empty());
         assert_eq!(cache.apply(&delta), CacheOutcome::Reject);
         assert_eq!(cache.apply(&btc), CacheOutcome::Forward);
     }
@@ -413,7 +621,7 @@ mod tests {
         assert_eq!(cache.apply(&base), CacheOutcome::Forward);
         let mut bad = depth(2, false, vec![level(dec!(99), dec!(-1))]);
         assert_eq!(cache.apply(&bad), CacheOutcome::Invalidate);
-        assert!(cache.snapshots().is_empty());
+        assert!(cache.snapshots().0.is_empty());
         assert_eq!(cache.apply(&base), CacheOutcome::Forward);
         bad.symbol = "X".repeat(129);
         assert_eq!(cache.apply(&bad), CacheOutcome::Reject);
@@ -453,7 +661,8 @@ mod tests {
             assert_eq!(cache.apply(&delta), CacheOutcome::Forward);
             assert_eq!(cache.occupancy(), (1, 4001));
         }
-        let MarketEvent::Depth(snapshot) = &cache.snapshots()[0] else {
+        let snapshots = cache.snapshots().0;
+        let MarketEvent::Depth(snapshot) = snapshots[0].as_ref() else {
             panic!("expected depth");
         };
         assert_eq!(snapshot.sequence, Some(20_001));
@@ -496,16 +705,16 @@ mod tests {
                 assert_eq!(cache.occupancy(), (8, 1024));
             }
         }
-        let snapshots = cache.snapshots();
+        let snapshots = cache.snapshots().0;
         assert_eq!(snapshots.len(), 8);
         for event in snapshots {
-            let MarketEvent::Depth(snapshot) = event else {
+            let MarketEvent::Depth(snapshot) = event.as_ref() else {
                 panic!("expected depth")
             };
             assert_eq!(snapshot.sequence, Some(257));
             assert_eq!(snapshot.bids.len(), 127);
             assert_eq!(snapshot.asks.len(), 1);
-            for entry in snapshot.bids {
+            for entry in &snapshot.bids {
                 let expected = (2..=257u64)
                     .rev()
                     .find(|seq| Decimal::from((seq - 2) % 127 + 1) == entry.price)
@@ -532,9 +741,9 @@ mod tests {
         assert_eq!(cache.apply(&overflow), CacheOutcome::Invalidate);
         assert_eq!(cache.occupancy(), (2, 4));
         assert_eq!(cache.apply(&overflow), CacheOutcome::Reject);
-        for event in cache.snapshots() {
+        for event in cache.snapshots().0 {
             assert!(
-                matches!(event, MarketEvent::Depth(d) if d.symbol != "FIXTURE0" && d.sequence == Some(1))
+                matches!(event.as_ref(), MarketEvent::Depth(d) if d.symbol != "FIXTURE0" && d.sequence == Some(1))
             );
         }
         overflow.is_snapshot = true;

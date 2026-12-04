@@ -290,13 +290,13 @@ async fn forward_socket(
     socket: WebSocket,
     query: MarketQuery,
     state: AppState,
-    snapshots: Vec<apexes_core::MarketEvent>,
+    snapshots: Vec<Arc<apexes_core::MarketEvent>>,
     receiver: tokio::sync::broadcast::Receiver<apexes_core::MarketEvent>,
 ) -> SessionEnd {
     let (sender, incoming) = socket.split();
     let mut sender = Writer::new(sender, state.gateway.metrics().clone());
     for snapshot in snapshots {
-        if let Err(reason) = send_event(&mut sender, &snapshot).await {
+        if let Err(reason) = send_event(&mut sender, snapshot.as_ref()).await {
             return reason;
         }
     }
