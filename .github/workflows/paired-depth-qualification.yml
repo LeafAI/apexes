@@ -1,0 +1,94 @@
+name: Paired public depth qualification
+
+# Real public market availability is not an ordinary PR merge gate.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  paired-capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.12
+        env:
+          CLICKHOUSE_USER: default
+          CLICKHOUSE_PASSWORD: ""
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd "wget -q --spider http://localhost:8123/ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Test acquisition and offline review
+        run: |
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_acquire_depth_evidence.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_verify_depth_selection.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_paired_depth.py -v
+      - name: Build capture and replay from the selected revision
+        run: |
+          cargo build --locked -p apexes-market-data --bin raw-depth-collect
+          cargo build --locked -p apexes-backtest --bin historical-manifest
+      - name: Prepare no-order fixture instruments
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir qualification-evidence
+          python3 scripts/prepare_paired_depth_instruments.py qualification-evidence
+      - name: Acquire both markets against the isolated service
+        timeout-minutes: 16
+        shell: bash
+        env:
+          APEXES_CAPTURE_CLICKHOUSE_URL: http://127.0.0.1:8123
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 scripts/qualify_paired_depth.py qualify \
+            --collector target/debug/raw-depth-collect \
+            --manifest target/debug/historical-manifest \
+            --spot-instrument qualification-evidence/spot.json \
+            --perpetual-instrument qualification-evidence/usd_m_perpetual.json \
+            --output qualification-evidence/capture --symbol BTCUSDT \
+            --duration-seconds 30 > qualification-evidence/paired-review.json
+      - name: Verify retained selections offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest=$(python3 -c 'import json; print(json.load(open("qualification-evidence/paired-review.json"))["pair_sha256"])')
+          python3 scripts/qualify_paired_depth.py verify qualification-evidence/capture \
+            --sha256 "$digest" > qualification-evidence/offline-review.json
+          cmp qualification-evidence/paired-review.json qualification-evidence/offline-review.json
+          printf 'Selected pair SHA-256: %s\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain successful public evidence only
+        uses: actions/upload-artifact@v4
+        with:
+          name: paired-public-depth-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            qualification-evidence/capture/pair.json
+            qualification-evidence/capture/*/selection.json
+            qualification-evidence/capture/*/completion.json
+            qualification-evidence/capture/*/receipts/*.jsonl
+            qualification-evidence/capture/*/qualified.json
+            qualification-evidence/capture/*/instrument.json
+            qualification-evidence/capture/*/replay.json
+            qualification-evidence/paired-review.json
+            qualification-evidence/offline-review.json
+          if-no-files-found: error
+          retention-days: 30

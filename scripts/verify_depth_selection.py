@@ -114,7 +114,7 @@ def pinned_review(root):
         os.close(fd)
 
 
-def verify(root, selected_digest):
+def verify(root, selected_digest, *, instrument_validator=None):
     require(valid_digest(selected_digest), "invalid selected digest")
     with pinned_review(root) as review:
         selection = validate_selection(parse_json(review.read("selection.json", MAX_SELECTION, selected_digest)))
@@ -134,6 +134,8 @@ def verify(root, selected_digest):
         require(observed_id == run_id, "completion identity mismatch")
         instrument = parse_json(read("instrument.json"))
         require(type(instrument) is dict, "invalid instrument envelope")
+        if instrument_validator is not None:
+            instrument_validator(instrument, market, symbol)
         bundle = parse_json(read("qualified.json"))
         dataset = validate_bundle(bundle, journal, run_id, symbol, market)
         del bundle, journal
