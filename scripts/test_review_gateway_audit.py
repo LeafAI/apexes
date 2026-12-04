@@ -193,7 +193,9 @@ class AuditTests(unittest.TestCase):
         second["ts"] = "2026-12-04T01:00:00+00:00"
         self.assertEqual(self.check([first, second])["sessions"]["closed"], 1)
         for value in ("2026-02-30T01:00:00Z", "2026-12-04", "2026-12-04T01:00:00",
-                      "2026-12-04T24:00:00Z", "2026-12-04T01:00:00+25:00", 1):
+                      "2026-12-04T24:00:00Z", "2026-12-04T24:00:00.0Z",
+                      "2026-12-04T01:60:00Z", "2026-12-04T01:00:60Z",
+                      "2026-12-04T01:00:00+25:00", "2026-12-04T01:00:00+00:60", 1):
             row = access()
             row["ts"] = value
             with self.subTest(value=value):
