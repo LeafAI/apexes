@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use apexes_backtest::{EventLatencyPolicy, SimulatedFeeReport};
-use apexes_research::{ArtifactKind, ResearchError, ResearchStore};
+use apexes_research::{ArtifactKind, ResearchError, ResearchStore, RuntimeManifest};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -94,11 +94,9 @@ fn invalid(reason: &str) -> ResearchError {
 
 impl ValidationPlan {
     pub(super) fn validate(&self, store: &ResearchStore) -> Result<(), ResearchError> {
-        // Walk-forward's version-1 stage executor has not yet gained a
-        // runtime-attesting API. Do not downgrade a version-2 template while
-        // rebinding per-period experiments; keep this boundary fail-closed.
-        if self.template.base.uses_pinned_runtime() {
-            return Err(ResearchError::RuntimeIdentityRequired);
+        if let Some(runtime_id) = self.template.base.runtime_artifact_id() {
+            let runtime = store.get(runtime_id)?;
+            RuntimeManifest::from_artifact(&runtime)?;
         }
         let grid = self
             .template

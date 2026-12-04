@@ -150,18 +150,33 @@ reproduction. Search closure transfer also retains the Runtime artifact, so the
 full trial set can be replayed in an independently opened store after the
 source store is removed.
 
-`ValidationPlan` currently rejects version-2 pinned-runtime templates with
-`RuntimeIdentityRequired` before invoking any evaluator. Its stage-rebinding
-and holdout/stress execution path has not yet gained a
-`PinnedTrialExecutor`-attested API, so it deliberately refuses instead of
-reconstructing a version-1 experiment and silently losing runtime identity.
-Version-1 walk-forward behaviour is unchanged. F05.05 must add pinned runtime
-attestation at every training, forward, holdout and stress stage before
-version-2 walk-forward plans can be enabled.
+Version-2 templates are executed with `ValidationPlan::run_pinned(store,
+executor)`. The same `PinnedTrialExecutor` and exact Runtime artifact are
+required before the plan is retained, before every nested training/forward/
+final-training/holdout/stress search, and again before each trial callback.
+Period rebinding preserves the base version-2 schema and Runtime artifact ID;
+no stage is downgraded to a free-form runtime label. Final selection is frozen
+and retained before any holdout/stress observations reach the executor.
+
+Use `ValidationReceipt::replay_check_pinned` for ordered stage-by-stage
+reproduction or `verify_pinned` when all stages must match. A changed runtime
+identity is refused before execution. A divergent search marks its stage
+Diverged and blocks all later evaluated stages; originally skipped forward,
+holdout or stress cases remain NotEvaluated. `ValidationReceipt::copy_to`
+transfers the Runtime artifact with all period inputs and nested search
+closures, including periods whose evaluations were skipped, so independent
+stores can perform the same pinned replay after the source store is removed.
+
+The version-1 `run`, `replay_check`, and `verify` paths remain unchanged and
+refuse version-2 templates/receipts instead of bypassing runtime attestation.
+Conversely, `run_pinned`, `replay_check_pinned`, and `verify_pinned` require a
+version-2 base and reject a version-1 template. F05.05 supports version-2
+pinned execution across every chronological stage while preserving the
+existing version-1 API.
 
 The executor trait remains a trust boundary: its manifest is a caller
 assertion, not hardware attestation or a cryptographic signature over the
 callback. The offline adapter must truthfully identify the executable it runs,
-use fresh strategy/engine/risk state per trial, and use no holdout data during
-training. Synthetic integration tests prove the identity and retention
+use fresh strategy/engine/risk state per trial, and use no forward/holdout data
+during training. Synthetic integration tests prove the identity and retention
 contract, not historical market authenticity or production suitability.
