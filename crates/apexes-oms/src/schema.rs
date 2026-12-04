@@ -37,11 +37,10 @@ CREATE TABLE IF NOT EXISTS orders
 // `CREATE TABLE IF NOT EXISTS` is a no-op when the table already exists,
 // so a database created by an older binary (before `leverage`/
 // `margin_mode` existed) will NOT gain these columns from
-// `ORDERS_TABLE_DDL` alone. `OrderStore::new` runs this `ALTER TABLE`
-// unconditionally right after `ORDERS_TABLE_DDL` so the migration is
-// idempotent for both fresh databases (where the columns already exist
-// and this is a harmless no-op) and pre-existing databases from before
-// this task (where it actually adds the columns).
+// `ORDERS_TABLE_DDL` alone. Immutable OMS baseline migration 1 runs this
+// `ALTER TABLE` after the base table so it is idempotent for both fresh
+// databases (where the columns already exist) and pre-ledger databases
+// that predate these columns.
 pub const ORDERS_ADD_LEVERAGE_COLUMNS_DDL: &str = "
 ALTER TABLE orders
     ADD COLUMN IF NOT EXISTS leverage NUMERIC(38, 10),

@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -14,7 +13,6 @@ from pathlib import Path
 import postgres_execution_fixture as execution
 
 ROOT = Path(__file__).resolve().parents[1]
-DDL_SOURCE = ROOT / "crates/apexes-oms/src/schema.rs"
 CATALOG_MIGRATIONS = ROOT / "crates/apexes-engine/migrations"
 TABLES = {
     "orders": "id",
@@ -78,22 +76,6 @@ def catalog_fixture():
     return bootstrap + migration, seed
 
 
-def extract_schema():
-    source = DDL_SOURCE.read_text()
-    names = (
-        "ORDERS_TABLE_DDL", "ORDERS_ADD_LEVERAGE_COLUMNS_DDL",
-        "ORDERS_EXCHANGE_ID_INDEX_DDL", "FILLS_TABLE_DDL",
-        "FILLS_ORDER_ID_INDEX_DDL",
-    )
-    statements = []
-    for name in names:
-        matches = re.findall(r'pub const ' + name + r': &str = "([^"]+)";', source)
-        if len(matches) != 1:
-            raise RuntimeError("OMS DDL extraction failed")
-        statements.append(matches[0])
-    return ";\n".join(statements) + ";\n"
-
-
 class Cluster:
     def __init__(self, root, binaries, name):
         self.root = root
@@ -149,16 +131,18 @@ def qualify(binaries):
     if os.geteuid() == 0:
         raise RuntimeError("run as an unprivileged user, never root")
     catalog_schema, catalog_seed = catalog_fixture()
-    schema = extract_schema() + catalog_schema + execution.schema()
+    schema = catalog_schema + execution.schema()
     with tempfile.TemporaryDirectory(prefix="apexes-pg-") as directory:
         root = Path(directory)
         archive = root / "synthetic.dump"
         with Cluster(root, binaries, "source") as source:
             source.sql(schema + SEED + catalog_seed + execution.SEED)
+            ledger_checks = execution.qualify_migration_ledgers(source)
             execution.qualify_relationships(source)
             before = source.snapshot()
-            if {t: len(before[t]) for t in TABLES} != ROW_COUNTS:
-                raise RuntimeError("unexpected source fixture")
+            actual_counts = {t: len(before[t]) for t in TABLES}
+            if actual_counts != ROW_COUNTS:
+                raise RuntimeError(f"unexpected source fixture counts: {actual_counts}")
             run(source.tool("pg_dump"), *source.connection(), "-Fc", "-f", str(archive))
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         with Cluster(root, binaries, "restore") as restored:
@@ -166,6 +150,9 @@ def qualify(binaries):
                 "--exit-on-error", "--single-transaction", "--no-owner",
                 "--no-privileges", str(archive))
             after = restored.snapshot()
+            restored_ledger_checks = execution.qualify_migration_ledgers(restored)
+            if restored_ledger_checks != ledger_checks:
+                raise RuntimeError("restored migration ledger verification differs")
             if before != after:
                 raise RuntimeError("restored execution or catalog rows differ from source")
             # Existing trade identity must not be inserted twice under a new fill ID.
@@ -215,6 +202,7 @@ def qualify(binaries):
             "duplicate_catalog_identity_refused": True,
             "orphan_config_refused": True,
             **execution_checks,
+            **ledger_checks,
             "deployment_recovery_qualified": False,
         }
 

@@ -31,19 +31,6 @@ struct PricedRow {
 }
 
 impl FeeJournal {
-    pub(crate) async fn migrate(pool: &PgPool) -> Result<(), OmsError> {
-        sqlx::query(
-            "ALTER TABLE fills
-            ADD COLUMN IF NOT EXISTS fee_conversion_asset TEXT,
-            ADD COLUMN IF NOT EXISTS fee_conversion_quote TEXT,
-            ADD COLUMN IF NOT EXISTS fee_conversion_at TIMESTAMPTZ,
-            ADD COLUMN IF NOT EXISTS fee_conversion_rate NUMERIC",
-        )
-        .execute(pool)
-        .await?;
-        Ok(())
-    }
-
     /// Consistent, chronological snapshot of the dedicated journal.
     pub async fn history(&self) -> Result<Vec<(Fill, Option<FeeConversion>)>, OmsError> {
         let rows: Vec<PricedRow> = sqlx::query_as(

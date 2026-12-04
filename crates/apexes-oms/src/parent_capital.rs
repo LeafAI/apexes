@@ -84,65 +84,7 @@ impl Allocation {
 }
 
 impl OrderStore {
-    pub(super) async fn migrate_parent_capital(pool: &sqlx::PgPool) -> Result<(), OmsError> {
-        sqlx::query("CREATE TABLE IF NOT EXISTS spot_parent_allocations (
-            id UUID PRIMARY KEY, symbol TEXT NOT NULL, side TEXT NOT NULL,
-            total_quantity NUMERIC NOT NULL CHECK(total_quantity>0),
-            allocated_quantity NUMERIC NOT NULL DEFAULT 0 CHECK(allocated_quantity>=0 AND allocated_quantity<=total_quantity),
-            budget NUMERIC NOT NULL CHECK(budget>0),
-            allocated_amount NUMERIC NOT NULL DEFAULT 0 CHECK(allocated_amount>=0 AND allocated_amount<=budget),
-            spend_asset TEXT NOT NULL, receipt_asset TEXT NOT NULL, discount_asset TEXT,
-            commission_rate NUMERIC NOT NULL, commission_at TIMESTAMPTZ NOT NULL,
-            reference_price NUMERIC NOT NULL,
-            discount_budget NUMERIC NOT NULL DEFAULT 0 CHECK(discount_budget>=0),
-            allocated_discount_amount NUMERIC NOT NULL DEFAULT 0 CHECK(allocated_discount_amount>=0 AND allocated_discount_amount<=discount_budget),
-            discount_price NUMERIC, discount_at TIMESTAMPTZ,
-            release_requested BOOLEAN NOT NULL DEFAULT FALSE,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())").execute(pool).await?;
-        sqlx::query(
-            "ALTER TABLE spot_parent_allocations
-            ADD COLUMN IF NOT EXISTS discount_budget NUMERIC NOT NULL DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS allocated_discount_amount NUMERIC NOT NULL DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS discount_price NUMERIC,
-            ADD COLUMN IF NOT EXISTS discount_at TIMESTAMPTZ",
-        )
-        .execute(pool)
-        .await?;
-        sqlx::query("DO $$ BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='spot_parent_allocations_discount_budget_check') THEN
-                ALTER TABLE spot_parent_allocations ADD CONSTRAINT spot_parent_allocations_discount_budget_check
-                CHECK (discount_budget >= 0 AND allocated_discount_amount >= 0 AND allocated_discount_amount <= discount_budget);
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='spot_parent_allocations_discount_evidence_check') THEN
-                ALTER TABLE spot_parent_allocations ADD CONSTRAINT spot_parent_allocations_discount_evidence_check
-                CHECK ((discount_price IS NULL AND discount_at IS NULL) OR (discount_price > 0 AND discount_at IS NOT NULL));
-            END IF;
-        END $$")
-            .execute(pool).await?;
-        sqlx::query(
-            "ALTER TABLE orders
-             ADD COLUMN IF NOT EXISTS parent_allocation_id UUID REFERENCES spot_parent_allocations(id),
-             ADD COLUMN IF NOT EXISTS parent_budget_settled BOOLEAN NOT NULL DEFAULT FALSE,
-             ADD COLUMN IF NOT EXISTS parent_consumed_quantity NUMERIC,
-             ADD COLUMN IF NOT EXISTS parent_consumed_amount NUMERIC,
-             ADD COLUMN IF NOT EXISTS parent_consumed_discount_amount NUMERIC",
-        )
-        .execute(pool)
-        .await?;
-        sqlx::query("DO $$ BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='orders_parent_budget_settlement_check') THEN
-                ALTER TABLE orders ADD CONSTRAINT orders_parent_budget_settlement_check CHECK (
-                    (NOT parent_budget_settled AND parent_consumed_quantity IS NULL
-                        AND parent_consumed_amount IS NULL AND parent_consumed_discount_amount IS NULL)
-                    OR (parent_budget_settled AND parent_consumed_quantity IS NOT NULL
-                        AND parent_consumed_amount IS NOT NULL AND parent_consumed_discount_amount IS NOT NULL
-                        AND parent_consumed_quantity >= 0 AND parent_consumed_amount >= 0
-                        AND parent_consumed_discount_amount >= 0));
-            END IF;
-        END $$")
-            .execute(pool).await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_orders_parent_allocation ON orders(parent_allocation_id)").execute(pool).await?;
-
+    pub(super) async fn recover_parent_capital(pool: &sqlx::PgPool) -> Result<(), OmsError> {
         // Recover a crash between terminal order persistence and parent-budget
         // settlement. The per-order marker makes this idempotent.
         let terminal: Vec<Uuid> = sqlx::query_scalar(
