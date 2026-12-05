@@ -39,7 +39,13 @@ VALUES ('00000000-0000-0000-0000-000000000002',
 def run(*args, input_text=None, expected=0, timeout=60):
     result = subprocess.run(
         args, input=input_text, text=True, capture_output=True,
-        timeout=timeout, env={"PATH": os.defpath, "LC_ALL": "C", "TZ": "UTC"},
+        timeout=timeout, env={
+            "PATH": os.defpath,
+            # macOS Homebrew PostgreSQL refuses startup under the synthetic
+            # `C` locale; retain deterministic locale behavior on Linux.
+            "LC_ALL": "en_US.UTF-8" if sys.platform == "darwin" else "C",
+            "TZ": "UTC",
+        },
         check=False,
     )
     if result.returncode != expected:

@@ -40,13 +40,30 @@ impl DispatchFixture {
 
     async fn cleanup(self) {
         self.pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.admin)
-        .await
-        .unwrap();
+        let drop_schema = format!("DROP SCHEMA {} CASCADE", self.schema);
+        for attempt in 0..5 {
+            match sqlx::query(sqlx::AssertSqlSafe(drop_schema.clone()))
+                .execute(&self.admin)
+                .await
+            {
+                Ok(_) => return,
+                Err(error)
+                    if error
+                        .as_database_error()
+                        .and_then(|database| database.code())
+                        .as_deref()
+                        == Some("40P01")
+                        && attempt < 4 =>
+                {
+                    // Other async test-owned pools may still be releasing
+                    // catalog/table locks after the live runner has stopped.
+                    // A deadlock aborts this DROP statement atomically; retry
+                    // the cleanup after PostgreSQL has released its locks.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => panic!("drop isolated EMS recovery schema: {error}"),
+            }
+        }
     }
 }
 
