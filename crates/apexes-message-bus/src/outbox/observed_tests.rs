@@ -494,3 +494,49 @@ fn external_high_water_change_never_overwritten_by_stage() {
     assert!(outbox.poisoned);
     assert_eq!(fs::read(&state).unwrap(), raw);
 }
+
+#[tokio::test]
+async fn retained_bytes_refresh_at_each_successful_outbox_boundary() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+    assert_eq!(outbox.committed_bytes, fs::read(path.join(STATE)).unwrap());
+    let initial = outbox.committed_bytes.clone();
+    outbox.stage(event()).unwrap();
+    assert_eq!(outbox.committed_bytes, fs::read(path.join(STATE)).unwrap());
+    assert_ne!(outbox.committed_bytes, initial);
+    let staged = outbox.committed_bytes.clone();
+    let lost = Publisher::new(path, Err("lost".into()));
+    outbox.publish_pending_observed(&lost).await.unwrap_err();
+    let attempted = outbox.committed_bytes.clone();
+    assert_ne!(staged, attempted);
+    assert_eq!(attempted, fs::read(path.join(STATE)).unwrap());
+    drop(outbox);
+    let mut outbox = ProducerOutbox::open(path, scope()).unwrap();
+    assert_eq!(outbox.committed_bytes, attempted);
+    let accepted = Publisher::new(path, Ok(receipt(true)));
+    outbox.retry_pending_observed(&accepted).await.unwrap();
+    assert_ne!(outbox.committed_bytes, attempted);
+    assert_eq!(outbox.committed_bytes, fs::read(path.join(STATE)).unwrap());
+    assert!(outbox.pending().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn failed_cleanup_keeps_last_committed_byte_image_without_reserializing() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+    outbox.stage(event()).unwrap();
+    let lost = Publisher::new(path, Err("lost".into()));
+    outbox.publish_pending_observed(&lost).await.unwrap_err();
+    let attempted = outbox.committed_bytes.clone();
+    let mut accepted = Publisher::new(path, Ok(receipt(true)));
+    accepted.block_cleanup = true;
+    assert!(matches!(
+        outbox.retry_pending_observed(&accepted).await,
+        Err(PublishFailure::ConfirmationPersistenceUncertain { .. }),
+    ));
+    assert_eq!(outbox.committed_bytes, attempted);
+    assert!(outbox.high_water().is_err());
+    assert!(outbox.poisoned);
+}

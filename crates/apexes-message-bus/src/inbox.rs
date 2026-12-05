@@ -77,7 +77,7 @@ fn lock(path: &Path, durable: &str, create: bool) -> Result<JournalLock, String>
 }
 
 #[cfg(test)]
-fn persist(path: &Path, state: &Snapshot) -> Result<SnapshotStamp, String> {
+fn persist(path: &Path, state: &Snapshot) -> Result<(SnapshotStamp, Vec<u8>), String> {
     persist_checked(path, state, || Ok(()))
 }
 
@@ -85,7 +85,7 @@ fn persist_checked(
     path: &Path,
     state: &Snapshot,
     before_rename: impl FnOnce() -> Result<(), String>,
-) -> Result<SnapshotStamp, String> {
+) -> Result<(SnapshotStamp, Vec<u8>), String> {
     let bytes = serde_json::to_vec(state).map_err(|_| "encode inbox state")?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err("inbox byte capacity exceeded".into());
@@ -108,7 +108,7 @@ fn persist_checked(
     if committed != bytes {
         return Err("journal committed snapshot differs from expected bytes".into());
     }
-    Ok(stamp)
+    Ok((stamp, bytes))
 }
 
 /// Only the first durable append is new; exact replays are safe to acknowledge.
@@ -179,6 +179,7 @@ pub struct ConsumerInbox {
     directory: PathBuf,
     lock: JournalLock,
     stamp: SnapshotStamp,
+    committed_bytes: Vec<u8>,
     scope: DurableScope,
     state: Snapshot,
     poisoned: bool,
@@ -204,7 +205,7 @@ impl ConsumerInbox {
             durable,
             payloads: Vec::new(),
         };
-        let stamp = persist_checked(directory, &state, || {
+        let (stamp, bytes) = persist_checked(directory, &state, || {
             file.verify(&directory.join(LOCK))?;
             match fs::symlink_metadata(directory.join(STATE)) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -212,11 +213,12 @@ impl ConsumerInbox {
             }
         })?;
         file.verify(&directory.join(LOCK))?;
-        stamp.verify_name(&directory.join(STATE))?;
+        stamp.verify_bytes(&directory.join(STATE), MAX_BYTES, &bytes)?;
         Ok(Self {
             directory: directory.into(),
             lock: file,
             stamp,
+            committed_bytes: bytes,
             scope,
             state,
             poisoned: false,
@@ -240,11 +242,12 @@ impl ConsumerInbox {
             Err(e) => return Err(format!("remove uncommitted inbox staging: {e}")),
         }
         file.verify(&directory.join(LOCK))?;
-        stamp.verify_name(&directory.join(STATE))?;
+        stamp.verify_bytes(&directory.join(STATE), MAX_BYTES, &bytes)?;
         Ok(Self {
             directory: directory.into(),
             lock: file,
             stamp,
+            committed_bytes: bytes,
             scope,
             state,
             poisoned: false,
@@ -269,10 +272,11 @@ impl ConsumerInbox {
     fn check_read(&self) -> Result<(), String> {
         self.check()?;
         self.lock.verify(&self.directory.join(LOCK))?;
-        let expected =
-            serde_json::to_vec(&self.state).map_err(|_| "encode current journal snapshot")?;
-        self.stamp
-            .verify_bytes(&self.directory.join(STATE), MAX_BYTES, &expected)?;
+        self.stamp.verify_bytes(
+            &self.directory.join(STATE),
+            MAX_BYTES,
+            &self.committed_bytes,
+        )?;
         self.lock.verify(&self.directory.join(LOCK))
     }
 
@@ -294,6 +298,42 @@ impl ConsumerInbox {
             self.state.payloads[index as usize].as_bytes(),
         )
         .map(Some)
+    }
+
+    /// Read exactly the selected contiguous prefix, or refuse an incomplete
+    /// journal. The two full continuity checks are independent of row count.
+    /// No cursor is advanced and no broker operation is performed.
+    pub fn read_prefix(&self, count: u16) -> Result<Vec<MarketEvent>, String> {
+        self.read_prefix_inner(count, true)
+    }
+
+    /// Read at most the selected number of already retained events. An empty
+    /// journal returns an empty vector; this does not prove stream completeness.
+    pub fn read_prefix_up_to(&self, limit: u16) -> Result<Vec<MarketEvent>, String> {
+        self.read_prefix_inner(limit, false)
+    }
+
+    fn read_prefix_inner(&self, limit: u16, exact: bool) -> Result<Vec<MarketEvent>, String> {
+        if !(1..=MAX_EVENTS as u16).contains(&limit) {
+            return Err("invalid inbox prefix bound".into());
+        }
+        self.check_read()?;
+        let limit = usize::from(limit);
+        if exact && self.state.payloads.len() < limit {
+            return Err("selected inbox prefix is incomplete".into());
+        }
+        let events = self
+            .state
+            .payloads
+            .iter()
+            .take(limit)
+            .enumerate()
+            .map(|(index, payload)| decode(&self.scope, index as u64 + 1, payload.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()?;
+        // The result is one local snapshot observation, not a lease that
+        // authorizes later effects. Recheck before returning any events.
+        self.check_read()?;
+        Ok(events)
     }
 
     /// Commit a validated delivery without ack. Exact replays do not append.
@@ -383,14 +423,18 @@ impl ConsumerInbox {
                 .map_err(|_| "invalid inbox payload encoding")?
                 .into(),
         );
-        let stamp =
-            persist_checked(&self.directory, &next, || self.check_read()).and_then(|stamp| {
+        let stamp = persist_checked(&self.directory, &next, || self.check_read()).and_then(
+            |(stamp, bytes)| {
                 self.lock.verify(&self.directory.join(LOCK))?;
-                stamp.verify_name(&self.directory.join(STATE))?;
-                Ok(stamp)
-            });
+                stamp.verify_bytes(&self.directory.join(STATE), MAX_BYTES, &bytes)?;
+                Ok((stamp, bytes))
+            },
+        );
         match stamp {
-            Ok(stamp) => self.stamp = stamp,
+            Ok((stamp, bytes)) => {
+                self.stamp = stamp;
+                self.committed_bytes = bytes;
+            }
             Err(error) => {
                 self.poisoned = true;
                 return Err(error);
@@ -452,6 +496,12 @@ impl InboxTail {
             return Ok(None);
         }
         self.inbox.event(sequence)
+    }
+
+    /// Preflight the available retained prefix in one bounded batch, without
+    /// advancing the tail cursor or making a broker request.
+    pub fn retained_prefix(&self) -> Result<Vec<MarketEvent>, String> {
+        self.inbox.read_prefix_up_to(self.target as u16)
     }
 
     /// A clean end means the explicitly selected target has been reached,
