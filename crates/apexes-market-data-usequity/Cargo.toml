@@ -8,8 +8,14 @@ license.workspace = true
 apexes-core = { path = "../apexes-core" }
 async-trait = { workspace = true }
 futures = { workspace = true }
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio = { workspace = true, features = ["net", "time", "sync"] }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
-rust_decimal = { workspace = true }
 rust_decimal_macros = "1.40"
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }

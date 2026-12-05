@@ -647,10 +647,15 @@ version = "0.1.0"
 dependencies = [
  "apexes-core",
  "async-trait",
+ "chrono",
  "futures",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
+ "serde_json",
  "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
 ]
 
 [[package]]
