@@ -83,6 +83,14 @@ def qualify_default_privileges(cluster, owner_url, runtime_url):
             "runtime_truncate_refused", "runtime_sequence_setval_refused"]
 
 
+def has_testnet_credentials(environment):
+    """Return true only when both disposable testnet credentials are present."""
+    return bool(
+        environment.get("APEXES_TESTNET_API_KEY")
+        and environment.get("APEXES_TESTNET_API_SECRET")
+    )
+
+
 def qualify_positive_runtime_role(cluster, environment):
     cluster.sql("""
         CREATE ROLE apexes_owner LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
@@ -142,17 +150,45 @@ def qualify_positive_runtime_role(cluster, environment):
     run_runtime_test("promotion_restricted_runtime_positive", "apexes-strategy-registry", ["--test", "runtime_role"],
                      "restricted_runtime_role_accepts_promotion_store_without_ddl", runtime_environment)
 
+    # Optional real process-chain qualification. The CI-safe synthetic suite
+    # does not require exchange credentials; operators can opt into the actual
+    # supervisor -> gateway -> engine path with disposable Binance testnet keys.
+    lifecycle_qualified = False
+    if has_testnet_credentials(runtime_environment):
+        build = subprocess.run(
+            ["cargo", "build", "--locked", "-p", "apexes-engine",
+             "-p", "apexes-market-data-gateway"],
+            cwd=ROOT, env=runtime_environment, capture_output=True, text=True,
+            timeout=600, check=False,
+        )
+        if build.returncode != 0:
+            detail = (build.stdout + "\n" + build.stderr).strip().splitlines()[-30:]
+            raise RuntimeError(f"real lifecycle binary build failed: {' | '.join(detail)[:2048]}")
+        lifecycle_environment = runtime_environment.copy()
+        lifecycle_environment["APEXES_RUNTIME_TEST_POSTGRES_URL"] = runtime_url
+        run_runtime_test(
+            "restricted_runtime_supervisor_engine_lifecycle", "apexes-supervisor",
+            ["--test", "real_binaries"],
+            "restricted_runtime_role_survives_real_supervisor_engine_lifecycle",
+            lifecycle_environment,
+        )
+        lifecycle_qualified = True
+
+
     # A live privilege revocation must be detected by a fresh runtime preflight.
     cluster.sql("REVOKE SELECT ON TABLE apexes.orders FROM apexes_runtime;")
     run_runtime_test("oms_runtime_privilege_revocation", "apexes-oms", ["--test", "runtime_role"],
                      "restricted_runtime_role_refuses_missing_object_privilege", runtime_environment)
-    return default_privilege_checks + [
+
+
+    passed = default_privilege_checks + [
         "oms_restricted_runtime_positive",
         "catalog_restricted_runtime_positive",
         "ems_restricted_runtime_positive",
         "promotion_restricted_runtime_positive",
         "oms_runtime_privilege_revocation",
-    ]
+    ] + (["restricted_runtime_supervisor_engine_lifecycle"] if lifecycle_qualified else [])
+    return passed, lifecycle_qualified
 
 
 def qualify(bindir):
@@ -167,6 +203,7 @@ def qualify(bindir):
             raise RuntimeError("PostgreSQL server binaries are incomplete")
 
     passed = []
+    lifecycle_qualified = False
     with tempfile.TemporaryDirectory(prefix="apx-rt-", dir="/tmp") as directory:
         root = Path(directory)
         with Cluster(root, binaries, "runtime-role") as cluster:
@@ -203,7 +240,8 @@ def qualify(bindir):
                 if result.returncode != 0:
                     raise RuntimeError(f"{name} failed")
                 passed.append(name)
-            passed.extend(qualify_positive_runtime_role(cluster, environment))
+            positive_passed, lifecycle_qualified = qualify_positive_runtime_role(cluster, environment)
+            passed.extend(positive_passed)
             version = run(str(binaries / "postgres"), "--version").strip()
     return {
         "kind": "postgres_runtime_role_qualification",
@@ -213,6 +251,7 @@ def qualify(bindir):
         "migration_tool_refused_superuser_before_ddl": True,
         "positive_restricted_login_qualified": True,
         "runtime_privilege_revocation_detected": True,
+        "real_supervisor_engine_lifecycle_qualified": lifecycle_qualified,
         "production_qualified": False,
     }
 

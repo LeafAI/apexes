@@ -367,3 +367,19 @@ lifecycle, including live privilege-change revocation across all pools,
 remains required before claiming production qualification. Existing
 owner/superuser deployments continue to work through legacy constructors and
 are not thereby least-privilege qualified.
+
+### Optional real supervisor/engine runtime-role qualification
+
+The isolated role harness also supports an opt-in real process-chain check. Set
+`APEXES_TESTNET_API_KEY` and `APEXES_TESTNET_API_SECRET` to disposable Binance
+Spot testnet credentials before running
+`python3 -B scripts/qualify_postgres_runtime_role.py --pg-bindir "$(pg_config --bindir)"`.
+When both are present, the harness builds the real engine and gateway, then
+runs the ignored `restricted_runtime_role_survives_real_supervisor_engine_lifecycle`
+test through the actual supervisor. The test uses the ephemeral cluster's
+restricted `apexes_runtime` URL, verifies the supervisor passes the explicit
+runtime-role flag, requires a successful engine launch, and stops the session
+through the supervisor. Without testnet credentials, the synthetic role suite
+runs as usual and the report marks the real lifecycle check as not qualified.
+This remains testnet integration evidence, not proof of production account
+credentials, deployment hardening, backup retention or recovery objectives.

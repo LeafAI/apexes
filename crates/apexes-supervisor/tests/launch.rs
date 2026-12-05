@@ -258,6 +258,49 @@ fn a_testnet_launch_starts_a_gateway_and_an_engine_that_outlive_the_caller() {
 }
 
 #[test]
+fn runtime_role_requirement_reaches_engine_child_without_broadening_secret_environment() {
+    let mut vars = testnet_vars();
+    vars.push(("APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED", "1"));
+    let f = fixture(&vars);
+    let _cleanup = Cleanup(&f);
+    f.supervisor
+        .launch(request(
+            BinanceNetwork::Testnet,
+            "t-runtime-role",
+            &["BTCUSDT"],
+        ))
+        .expect("launch with restricted database runtime mode");
+
+    let child = seen(&f.home, "t-runtime-role");
+    assert_eq!(child["postgres_runtime_role_required"], "1");
+    let names: Vec<String> =
+        serde_json::from_value(child["env_names"].clone()).expect("environment names");
+    assert!(names.contains(&"APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED".to_string()));
+    assert!(!names.contains(&"UNRELATED_SECRET".to_string()));
+    assert!(!names.contains(&MAINNET_KEY.to_string()));
+    assert!(!names.contains(&MAINNET_SECRET.to_string()));
+}
+
+#[test]
+fn runtime_role_requirement_is_not_synthesized_when_operator_did_not_enable_it() {
+    let f = fixture(&testnet_vars());
+    let _cleanup = Cleanup(&f);
+    f.supervisor
+        .launch(request(
+            BinanceNetwork::Testnet,
+            "t-runtime-role-default",
+            &["BTCUSDT"],
+        ))
+        .expect("legacy-compatible launch");
+
+    let child = seen(&f.home, "t-runtime-role-default");
+    assert!(child["postgres_runtime_role_required"].is_null());
+    let names: Vec<String> =
+        serde_json::from_value(child["env_names"].clone()).expect("environment names");
+    assert!(!names.contains(&"APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED".to_string()));
+}
+
+#[test]
 fn secrets_travel_by_environment_and_private_files_never_by_command_line_or_launch_config() {
     let f = fixture(&testnet_vars());
     let _cleanup = Cleanup(&f);
