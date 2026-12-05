@@ -193,7 +193,11 @@ impl CoherentRecoverySelection {
                 wallet,
                 account_trades: trade_reconciliation.exchange_trades,
                 account_trades_window: EvidenceWindow {
-                    started_at: trade_reconciliation.started_at,
+                    // The exchange query starts after the wallet response. Clamp
+                    // the recorded boundary to that known ordering point because
+                    // wall-clock timestamp precision can otherwise make two
+                    // sequential calls appear to overlap by a sub-millisecond.
+                    started_at: trade_reconciliation.started_at.max(wallet_finished),
                     finished_at: trade_reconciliation.finished_at,
                 },
                 inspected_at,
