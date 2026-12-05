@@ -50,6 +50,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut OperatorState) -> Vec<SessionCommand>
     );
     ui.add_space(6.0);
     status_bar(ui, state, &mut out);
+    if state
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.identity.as_ref())
+        .is_some_and(|identity| identity.mode == "live")
+    {
+        crate::widgets::card(ui, &palette, |ui| risk_limits_editor(ui, state));
+    }
     confirmation(ui, state, &mut out);
     if let Some(notice) = state.notice.clone() {
         ui.colored_label(palette.warn, notice);
@@ -175,7 +183,7 @@ fn body(
             |ui| {
                 details(ui);
                 ui.add_space(crate::widgets::GAP);
-                positions_card(ui, &palette, &snapshot, state, out);
+                positions_card(ui, &palette, &snapshot);
             },
             |ui| limits_and_balances(ui, &palette, &snapshot, risk_current),
         );
@@ -187,7 +195,7 @@ fn body(
             orders_view::show(ui, &snapshot);
         });
         ui.add_space(crate::widgets::GAP);
-        crate::widgets::card(ui, &palette, |ui| risk_limits_editor(ui, state));
+        open_orders_card(ui, &palette, &snapshot, state, out);
     }
     ui.add_space(crate::widgets::GAP);
     crate::widgets::card(ui, &palette, |ui| {
@@ -400,19 +408,23 @@ fn risk_limits_editor(ui: &mut egui::Ui, state: &mut OperatorState) {
     }
 }
 
-/// What the session holds and has working: its positions, then its open orders.
+/// What the session holds: its current positions.
 fn positions_card(
+    ui: &mut egui::Ui,
+    palette: &crate::theme::Palette,
+    snapshot: &apexes_backtest::SessionSnapshot,
+) {
+    crate::widgets::card(ui, palette, |ui| positions(ui, snapshot));
+}
+
+fn open_orders_card(
     ui: &mut egui::Ui,
     palette: &crate::theme::Palette,
     snapshot: &apexes_backtest::SessionSnapshot,
     state: &mut OperatorState,
     out: &mut Vec<SessionCommand>,
 ) {
-    crate::widgets::card(ui, palette, |ui| {
-        positions(ui, snapshot);
-        ui.add_space(10.0);
-        open_orders(ui, snapshot, state, out);
-    });
+    crate::widgets::card(ui, palette, |ui| open_orders(ui, snapshot, state, out));
 }
 
 fn risk_evidence_current(
@@ -444,8 +456,8 @@ fn limits_and_balances(
     crate::widgets::card(ui, palette, |ui| balances(ui, snapshot));
 }
 
-/// The right-hand column of a wide window, top to bottom: Recent orders,
-/// Positions (with Open orders), Risk limits, Balances.
+/// The right-hand column of a wide window, top to bottom: recent orders,
+/// open orders, editable risk limits, positions, balances.
 fn side_column(
     ui: &mut egui::Ui,
     state: &mut OperatorState,
@@ -465,7 +477,9 @@ fn side_column(
         orders_view::show(ui, &snapshot);
     });
     ui.add_space(crate::widgets::GAP);
-    positions_card(ui, palette, &snapshot, state, out);
+    open_orders_card(ui, palette, &snapshot, state, out);
+    ui.add_space(crate::widgets::GAP);
+    positions_card(ui, palette, &snapshot);
     ui.add_space(crate::widgets::GAP);
     limits_and_balances(
         ui,
@@ -474,7 +488,6 @@ fn side_column(
         risk_evidence_current(state, &snapshot),
     );
     ui.add_space(crate::widgets::GAP);
-    crate::widgets::card(ui, palette, |ui| risk_limits_editor(ui, state));
 }
 
 /// Why the details card is empty: a session still waiting for a price of an
@@ -1019,13 +1032,29 @@ fn open_orders(
                 .spacing([18.0, 5.0])
                 .show(ui, |ui| {
                     for h in [
-                        "Symbol", "Side", "Type", "Qty", "Filled", "Price", "Status", "Age", "",
+                        "", "Symbol", "Side", "Type", "Qty", "Filled", "Price", "Status", "Age",
                     ] {
                         ui.label(crate::widgets::caption(&palette, h));
                     }
                     ui.end_row();
                     for o in &s.open_orders {
                         let age = (Utc::now() - o.created_at).num_seconds().max(0);
+                        let live_session = s
+                            .identity
+                            .as_ref()
+                            .is_some_and(|identity| identity.mode == "live");
+                        if state.can_command()
+                            && live_session
+                            && ui.small_button("Cancel").clicked()
+                        {
+                            match state.request_cancel_order(&o.id) {
+                                crate::operator::Requested::Send(command) => out.push(command),
+                                crate::operator::Requested::NeedsConfirmation
+                                | crate::operator::Requested::Refused(_) => {}
+                            }
+                        } else {
+                            ui.label("");
+                        }
                         ui.label(&o.symbol);
                         ui.label(&o.side);
                         ui.label(&o.order_type);
@@ -1042,21 +1071,6 @@ fn open_orders(
                         );
                         ui.label(&o.status);
                         ui.label(format!("{age}s"));
-                        let live_session = s
-                            .identity
-                            .as_ref()
-                            .is_some_and(|identity| identity.mode == "live");
-                        if state.can_command() && live_session {
-                            if ui.small_button("Cancel").clicked() {
-                                match state.request_cancel_order(&o.id) {
-                                    crate::operator::Requested::Send(command) => out.push(command),
-                                    crate::operator::Requested::NeedsConfirmation
-                                    | crate::operator::Requested::Refused(_) => {}
-                                }
-                            }
-                        } else {
-                            ui.label("");
-                        }
                         ui.end_row();
                     }
                 });
