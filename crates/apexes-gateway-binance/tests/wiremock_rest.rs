@@ -859,6 +859,36 @@ async fn account_wide_open_order_evidence_preserves_foreign_orders_and_full_iden
 }
 
 #[tokio::test]
+async fn account_wide_open_order_identity_is_scoped_by_symbol() {
+    use apexes_oms::SpotEvidenceSource;
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    let row = |symbol: &str| {
+        serde_json::json!({
+            "orderId": 123, "clientOrderId": "reused-manual-id", "symbol": symbol,
+            "side": "BUY", "type": "LIMIT", "origQty": "1",
+            "executedQty": "0", "price": "100", "stopPrice": "0", "status": "NEW"
+        })
+    };
+    Mock::given(method("GET"))
+        .and(path("/api/v3/openOrders"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([row("BTCUSDT"), row("ETHUSDT")])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let evidence = gateway_against(&server)
+        .await
+        .account_open_orders()
+        .await
+        .unwrap();
+    assert_eq!(evidence.len(), 2);
+    assert_ne!(evidence[0].symbol, evidence[1].symbol);
+}
+
+#[tokio::test]
 async fn account_wide_open_order_evidence_fails_closed_on_missing_fields() {
     use apexes_oms::SpotEvidenceSource;
     let server = MockServer::start().await;

@@ -302,8 +302,9 @@ impl SpotEvidenceSource for BinanceExecutionGateway {
         let mut orders = Vec::with_capacity(entries.len());
         for entry in entries {
             let evidence = parse_account_open_order(entry)?;
-            if !client_ids.insert(evidence.client_order_id.clone())
-                || !exchange_ids.insert(evidence.exchange_order_id.clone())
+            if !client_ids.insert((evidence.symbol.clone(), evidence.client_order_id.clone()))
+                || !exchange_ids
+                    .insert((evidence.symbol.clone(), evidence.exchange_order_id.clone()))
             {
                 return Err("duplicate account open-order identity".into());
             }

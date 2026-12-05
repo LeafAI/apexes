@@ -262,8 +262,8 @@ pub async fn inspect_account_open_orders(
     let mut exchange_ids = HashSet::new();
     for order in &exchange_open {
         if !valid_exchange_order(order)
-            || !client_ids.insert(order.client_order_id.clone())
-            || !exchange_ids.insert(order.exchange_order_id.clone())
+            || !client_ids.insert((order.symbol.clone(), order.client_order_id.clone()))
+            || !exchange_ids.insert((order.symbol.clone(), order.exchange_order_id.clone()))
         {
             return Err(AccountReconciliationError::InvalidEvidence);
         }
