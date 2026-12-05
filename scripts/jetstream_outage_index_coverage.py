@@ -5,6 +5,8 @@ failure probability or operational approval from selected synthetic receipts.
 """
 from depth_evidence_pinning import require
 import review_jetstream_outage_campaign as campaign
+import jetstream_outage_paths as paths
+import jetstream_outage_observations as observations
 
 NODES = campaign.drill.NODES
 CLAIMS = (
@@ -101,7 +103,13 @@ def summarize(review):
     maximum = bounded_int(review["maximum_signal_dispatch_ns"], 0, campaign.outage.MAX_NS)
     stream = leadership(review, "stream", count)
     consumer = leadership(review, "consumer", count)
+    trajectories = paths.validate(review["leadership_paths"], NODES, count, stream, consumer)
+    joint = observations.summarize(
+        review["receipt_local_observations"], NODES, count, trajectories, redelivery,
+        minimum, maximum, campaign.drill.QUIESCENCE_MS * 1_000_000, campaign.outage.MAX_NS)
     return {
+        "leadership_paths": trajectories,
+        "receipt_local_coverage": joint,
         "selected_run_count": count,
         "stream": stream,
         "consumer": consumer,
@@ -118,6 +126,12 @@ def summarize(review):
                 (role + "_recovered_named_labels_missing", value["recovered_named_labels_not_observed"]),
                 (role + "_distinct_named_leader_pairs_missing",
                  value["unobserved_distinct_named_leader_pairs"]),
+                (role + "_final_named_labels_missing",
+                 trajectories[role]["final_named_labels_not_observed"]),
             ) if missing
+        ] + [
+            stage + "_stream_consumer_named_pairs_missing"
+            for stage, missing in joint["unobserved_named_leader_pairs_by_boundary"].items()
+            if missing
         ],
     }

@@ -6,6 +6,8 @@ executions or production readiness. All input bytes are digest-pinned.
 """
 import argparse
 import json
+import jetstream_outage_observations as observations
+import jetstream_outage_paths as paths
 from pathlib import Path
 import sys
 
@@ -94,6 +96,8 @@ def summarize(rows):
             r["after"]["recovered"]["consumer"]["leader"] for r in rows),
         "stream_leader_transitions": transitions(rows, "stream"),
         "consumer_leader_transitions": transitions(rows, "consumer"),
+        "leadership_paths": paths.collect(rows, drill.NODES),
+        "receipt_local_observations": observations.collect(rows),
         "redelivery_attempts": [r["after"]["redelivered"]["deliveries"] for r in rows],
         "minimum_quiescent_ns": min(r["quiescent_ns"] for r in rows),
         "maximum_signal_dispatch_ns": max(r["outage"]["signal_dispatch_ns"] for r in rows),
