@@ -19,6 +19,7 @@ printf '%s  %s\n' fc7d01f68957462220d6bdce310cad1707eeb5fbd369903d84217b18ea341c
 python3 -m zipfile -e "$tmp/client.whl" "$tmp/site"
 PYTHONPATH="$tmp/site" python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_jetstream_example_contract.py
 PYTHONPATH="$tmp/site" python3 -B -m unittest discover -s scripts -p test_jetstream_replay_readiness.py
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_jetstream_drills.py
 PYTHONPATH="$tmp/site" python3 -B -m unittest discover -s scripts -p test_qualify_jetstream_remote.py
 PYTHONPATH="$tmp/site" python3 -B -m unittest discover -s scripts -p test_jetstream_external_bundle.py
 PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream.py --nats-server "$tmp/nats-server"
@@ -64,11 +65,20 @@ if [[ "${2:-}" == --partition || "${1:-}" == --partition ]]; then
             sudo -n env PYTHONPATH="$tmp/site" python3 -B "$@"
         fi
     }
-    run_partition scripts/qualify_jetstream_partition.py --nats-server "$tmp/nats-server"
+    # Keep exact successful stdout receipts in the private temporary directory.
+    # pipefail prevents a failed drill from being treated as a successful tee.
+    run_partition scripts/qualify_jetstream_partition.py --nats-server "$tmp/nats-server" | tee "$tmp/partition.json"
     command -v openssl >/dev/null
-    run_partition scripts/qualify_jetstream_remote.py --nats-server "$tmp/nats-server"
+    run_partition scripts/qualify_jetstream_remote.py --nats-server "$tmp/nats-server" | tee "$tmp/python-tls.json"
     run_partition scripts/test_jetstream_external_preflight.py --nats-server "$tmp/nats-server"
+    selected_digest() {
+        sha256sum "$1" | cut -d ' ' -f 1
+    }
+    review_args=(--partition "$tmp/partition.json" "$(selected_digest "$tmp/partition.json")"
+                 --python-tls "$tmp/python-tls.json" "$(selected_digest "$tmp/python-tls.json")")
     if [[ -n "${remote_worker:-}" ]]; then
-        run_partition scripts/qualify_jetstream_remote.py --nats-server "$tmp/nats-server" --rust-test "$remote_worker"
+        run_partition scripts/qualify_jetstream_remote.py --nats-server "$tmp/nats-server" --rust-test "$remote_worker" | tee "$tmp/rust-tls.json"
+        review_args+=(--rust-tls "$tmp/rust-tls.json" "$(selected_digest "$tmp/rust-tls.json")")
     fi
+    python3 -B scripts/review_jetstream_drills.py "${review_args[@]}"
 fi
