@@ -89,7 +89,7 @@ PY
 tar -xzf "$alertmanager_archive" -C "$tmp" --strip-components=1 \
     "alertmanager-${alertmanager_version}.linux-amd64/alertmanager"
 chmod 0700 "$tmp/alertmanager"
-python3 -B scripts/qualify_alertmanager_routing.py --alertmanager "$tmp/alertmanager"
+python3 -B scripts/qualify_alertmanager_routing.py --alertmanager "$tmp/alertmanager" | tee "$tmp/routing.json"
 python3 -B -m unittest discover -s scripts -p test_qualify_monitoring_chain.py -v
 python3 -B scripts/qualify_monitoring_chain.py --prometheus "$tmp/prometheus" --alertmanager "$tmp/alertmanager"
 
@@ -99,8 +99,16 @@ python3 -B scripts/qualify_monitoring_outages.py --prometheus "$tmp/prometheus" 
 
 # Deliberate synthetic webhook 503 responses must not count as delivery.
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_alertmanager_retry.py -v
-python3 -B scripts/qualify_alertmanager_retry.py --alertmanager "$tmp/alertmanager"
+python3 -B scripts/qualify_alertmanager_retry.py --alertmanager "$tmp/alertmanager" | tee "$tmp/retry.json"
 
 # An exact synthetic operator silence must not suppress unrelated alerts.
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_alertmanager_silence.py -v
-python3 -B scripts/qualify_alertmanager_silence.py --alertmanager "$tmp/alertmanager"
+python3 -B scripts/qualify_alertmanager_silence.py --alertmanager "$tmp/alertmanager" | tee "$tmp/silence.json"
+
+# Review the three exact outputs together. The CI-generated selections test
+# producer/reviewer compatibility; operators select trusted digests separately.
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_alertmanager_receipts.py -v
+python3 -B scripts/review_alertmanager_receipts.py --root "$tmp" \
+    --routing-sha256 "$(sha256sum "$tmp/routing.json" | cut -d ' ' -f 1)" \
+    --retry-sha256 "$(sha256sum "$tmp/retry.json" | cut -d ' ' -f 1)" \
+    --silence-sha256 "$(sha256sum "$tmp/silence.json" | cut -d ' ' -f 1)"
