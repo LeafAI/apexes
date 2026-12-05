@@ -119,6 +119,8 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_engine_audit.py -v
       - name: Test selected multi-service audit evidence review
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_audit_evidence_set.py -v
+      - name: Test selected audit chronology review
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_audit_chronology.py -v
       - name: Test internal post-trade export integrity
         run: python3 -m unittest discover -s scripts -p test_report_export.py -v
       - name: Test replay-bound internal post-trade exports
