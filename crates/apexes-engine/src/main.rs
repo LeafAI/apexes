@@ -566,9 +566,14 @@ async fn load_promoted_startup_strategy(
     let pool = PgPool::connect(ems_postgres_url)
         .await
         .map_err(|error| EngineError::Promotion(format!("connect promotion journal: {error}")))?;
-    let store = PromotionStore::new(pool)
-        .await
-        .map_err(|error| EngineError::Promotion(error.to_string()))?;
+    let runtime_role_required = apexes_oms::postgres_runtime_role_required()
+        .map_err(|reason| EngineError::Promotion(reason.into()))?;
+    let store = if runtime_role_required {
+        PromotionStore::new_runtime(pool).await
+    } else {
+        PromotionStore::new(pool).await
+    }
+    .map_err(|error| EngineError::Promotion(error.to_string()))?;
     let lease = store
         .acquire_runtime_lease(&verified)
         .await
@@ -1301,15 +1306,26 @@ async fn run_live_mode(
 
     // For explicit recovery, refuse the connected database mismatch before
     // initialization DDL, user-stream opening or execution registration.
+    let runtime_role_required = apexes_oms::postgres_runtime_role_required()
+        .map_err(|reason| EngineError::Promotion(reason.into()))?;
     let qualified_store = if let StrategyStartup::Restore { selection, .. } = &strategy {
         let result = async {
             let expected = selection.connected_database_identity()?;
-            let mut store = OrderStore::new_qualified_with_health(
-                &ems_postgres_url,
-                &expected,
-                Some(kill_switch.clone()),
-            )
-            .await?;
+            let mut store = if runtime_role_required {
+                OrderStore::new_runtime_with_health(
+                    &ems_postgres_url,
+                    &expected,
+                    Some(kill_switch.clone()),
+                )
+                .await?
+            } else {
+                OrderStore::new_qualified_with_health(
+                    &ems_postgres_url,
+                    &expected,
+                    Some(kill_switch.clone()),
+                )
+                .await?
+            };
             store.bind_spot_inventory(&owner).await?;
             Ok::<_, EngineError>(store)
         }
@@ -1378,7 +1394,17 @@ async fn run_live_mode(
     let order_store = match qualified_store {
         Some(store) => store,
         None => {
-            let mut store = OrderStore::new(&ems_postgres_url).await?;
+            let mut store = if runtime_role_required {
+                let expected = OrderStore::inspect_connected_database(&ems_postgres_url).await?;
+                OrderStore::new_runtime_with_health(
+                    &ems_postgres_url,
+                    &expected,
+                    Some(kill_switch.clone()),
+                )
+                .await?
+            } else {
+                OrderStore::new(&ems_postgres_url).await?
+            };
             store.bind_spot_inventory(&owner).await?;
             store
         }

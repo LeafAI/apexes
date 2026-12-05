@@ -156,6 +156,13 @@ jobs:
           mkdir -p qualification-evidence
           python3 -m unittest discover -s scripts -p test_postgres_execution_fixture.py -v
           python3 scripts/qualify_postgres_backup.py --pg-bindir "$(pg_config --bindir)" | tee qualification-evidence/synthetic-postgres-recovery.json
+      - name: Qualify restricted PostgreSQL runtime-role refusal boundaries
+        timeout-minutes: 12
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_postgres_runtime_role.py -v
+          python3 -B scripts/qualify_postgres_runtime_role.py --pg-bindir "$(pg_config --bindir)" | tee qualification-evidence/postgres-runtime-role.json
       - name: Qualify isolated PostgreSQL named point-in-time recovery
         timeout-minutes: 5
         shell: bash
@@ -204,6 +211,7 @@ jobs:
           name: synthetic-postgres-recovery-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             qualification-evidence/synthetic-postgres-recovery.json
+            qualification-evidence/postgres-runtime-role.json
             qualification-evidence/synthetic-postgres-pitr.json
             qualification-evidence/synthetic-postgres-pitr-review.json
             qualification-evidence/synthetic-ha-fencing.json

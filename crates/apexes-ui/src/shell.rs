@@ -466,9 +466,14 @@ fn verify_catalog_selection(
                 .map_err(|error| {
                     format!("cannot connect to the configured Postgres database: {error}")
                 })?;
-            let catalog = AccountCatalog::new(pool.clone()).await.map_err(|error| {
-                format!("cannot initialize or verify the account catalog: {error}")
-            })?;
+            let runtime_role_required =
+                apexes_engine::postgres_runtime_role_required().map_err(str::to_string)?;
+            let catalog = if runtime_role_required {
+                AccountCatalog::new_runtime(pool.clone()).await
+            } else {
+                AccountCatalog::new(pool.clone()).await
+            }
+            .map_err(|error| format!("cannot initialize or verify the account catalog: {error}"))?;
             let selection = catalog
                 .export_runtime_selection(&selection_for_db, &receipt)
                 .await

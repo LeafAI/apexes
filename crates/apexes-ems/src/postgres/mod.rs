@@ -123,6 +123,42 @@ const MAX_POV_AGE: Duration = Duration::from_secs(2);
 const MAX_PENDING_DISPATCH_REPAIRS: i64 = 128;
 
 impl PostgresEms {
+    /// Apply EMS schema migrations without constructing schedulers, recovery
+    /// workers or a child-order sink. This is deployment-only functionality.
+    pub async fn migrate_schema(url: &str) -> Result<(), EmsError> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(DB_TIMEOUT)
+            .after_connect(|connection, _| {
+                Box::pin(async move {
+                    sqlx::query("SET statement_timeout = '2000ms'")
+                        .execute(&mut *connection)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(url)
+            .await
+            .map_err(|error| EmsError::ConnectionFailed {
+                reason: error.to_string(),
+            })?;
+        let mut migration = pool.begin().await?;
+        let schema_guard: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext(current_schema()), $1)")
+                .bind(apexes_oms::store::EMS_SCHEMA_LOCK_KEY)
+                .fetch_one(&mut *migration)
+                .await?;
+        if !schema_guard {
+            migration.rollback().await?;
+            return Err(EmsError::QueryFailed {
+                reason: "EMS schema migration is busy".into(),
+            });
+        }
+        migrations::apply(&mut migration).await?;
+        migration.commit().await?;
+        pool.close().await;
+        Ok(())
+    }
+
     /// Connects to PostgreSQL at `url`, ensures both tables exist, then
     /// recovers every `Scheduling`-status parent order left over from a
     /// previous process (crash recovery) by re-spawning its background
@@ -176,6 +212,54 @@ impl PostgresEms {
         volume_curve_provider: Option<Arc<dyn VolumeCurveProvider>>,
         kill_switch: Option<Arc<apexes_oms::KillSwitch>>,
         expected_database: Option<apexes_oms::ConnectedDatabaseIdentity>,
+    ) -> Result<Arc<Self>, EmsError> {
+        Self::new_with_database_identity_mode(
+            url,
+            sink,
+            scorer,
+            estimated_fee_bps,
+            volume_curve_provider,
+            kill_switch,
+            expected_database,
+            false,
+        )
+        .await
+    }
+
+    /// Open an already-migrated EMS schema through a DML-only OMS runtime
+    /// principal. No migration DDL is executed on this path.
+    pub async fn new_runtime_with_database_identity(
+        url: &str,
+        sink: Arc<dyn ChildOrderSink>,
+        scorer: Arc<dyn VenueScorer>,
+        estimated_fee_bps: HashMap<AssetClass, Decimal>,
+        volume_curve_provider: Option<Arc<dyn VolumeCurveProvider>>,
+        kill_switch: Option<Arc<apexes_oms::KillSwitch>>,
+        expected_database: apexes_oms::ConnectedDatabaseIdentity,
+    ) -> Result<Arc<Self>, EmsError> {
+        Self::new_with_database_identity_mode(
+            url,
+            sink,
+            scorer,
+            estimated_fee_bps,
+            volume_curve_provider,
+            kill_switch,
+            Some(expected_database),
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)] // Preserve the public constructor's established dependency list.
+    async fn new_with_database_identity_mode(
+        url: &str,
+        sink: Arc<dyn ChildOrderSink>,
+        scorer: Arc<dyn VenueScorer>,
+        estimated_fee_bps: HashMap<AssetClass, Decimal>,
+        volume_curve_provider: Option<Arc<dyn VolumeCurveProvider>>,
+        kill_switch: Option<Arc<apexes_oms::KillSwitch>>,
+        expected_database: Option<apexes_oms::ConnectedDatabaseIdentity>,
+        runtime_role_required: bool,
     ) -> Result<Arc<Self>, EmsError> {
         if let Some(expected) = &expected_database {
             let actual = apexes_oms::OrderStore::inspect_connected_database(url).await;
@@ -247,7 +331,21 @@ impl PostgresEms {
                 reason: "EMS schema initialization is busy".into(),
             });
         }
-        migrations::apply(&mut migration).await?;
+        if runtime_role_required {
+            migrations::verify_runtime(&mut migration).await?;
+            apexes_oms::verify_postgres_runtime_role(
+                &pool,
+                &["parent_orders", "parent_order_children"],
+                &[],
+                &["ems_schema_migrations"],
+            )
+            .await
+            .map_err(|_| EmsError::QueryFailed {
+                reason: "PostgreSQL runtime role refused EMS privileges".into(),
+            })?;
+        } else {
+            migrations::apply(&mut migration).await?;
+        }
         migration.commit().await?;
 
         let state = Arc::new(SchedulingState::new(kill_switch));

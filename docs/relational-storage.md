@@ -269,3 +269,84 @@ Receipts must cover the complete ordered revision sequence beginning at one.
 The selected revision field chooses one of those exact receipts; it does not
 implicitly choose the current database head. The output path must not already
 exist, so an earlier retained evidence file cannot be overwritten by mistake.
+
+## Restricted PostgreSQL runtime principal
+
+The OMS, account catalog, EMS and promotion journal now have explicit
+no-DDL runtime paths. Keep schema migration and application execution on
+separate PostgreSQL logins. Use a dedicated `apexes` schema and include it in
+the database URL's trusted `search_path`; do not apply this schema-local grant
+policy to a shared `public` schema.
+
+Provision two direct-login principals under a database administrator:
+
+- `apexes_owner`: owns the `apexes` schema and is used only by the migration
+  command. It must not be a superuser or have `CREATEDB`, `CREATEROLE`,
+  `REPLICATION`, or `BYPASSRLS`.
+- `apexes_runtime`: used by the UI and engine. It must not own the database,
+  schema, tables, sequences, functions or types; it must not be a member of
+  any other role; and it must not have elevated role attributes, database or
+  schema `CREATE`, table `TRUNCATE`/`REFERENCES`/`TRIGGER`/`MAINTAIN`, or
+  sequence `UPDATE` (`setval`). It needs database `CONNECT` and schema `USAGE`.
+
+Set the two role passwords interactively with `psql`'s `\password` command;
+never put passwords in the repository, shell history, command line or logs.
+Create the schema with `apexes_owner` as its owner, then run the deployment
+migration binary as that owner:
+
+```sh
+APEXES_POSTGRES_MIGRATION_URL='postgres://apexes_owner@db.example/apexes?options=-csearch_path%3Dapexes' \
+  cargo run --locked -p apexes-engine --bin apexes-postgres-migrate
+```
+
+The binary refuses the `public` schema, superusers, database owners, roles
+with elevated attributes or memberships, and principals that do not own the
+selected schema. It applies the immutable OMS, account-catalog, EMS and
+promotion migrations without starting a trading engine, order manager,
+scheduler or exchange connection. It checks the connected database identity
+between migration stages and never prints the DSN.
+
+After migrations, apply `scripts/grant_postgres_runtime.sql` as a database
+administrator using `APEXES_POSTGRES_ADMIN_URL`, setting `schema_name=apexes`,
+`runtime_role=apexes_runtime` and `owner_role=apexes_owner`. The script grants
+database `CONNECT`, revokes database/schema `CREATE`, grants runtime schema
+`USAGE`, DML on operational tables, `SELECT` only on
+migration ledgers, and sequence `USAGE`/`SELECT` (not `UPDATE`/`setval`). It also removes direct
+excessive grants from the runtime role and `PUBLIC`, and
+sets matching default privileges for future objects created by the owner
+role. It does not create roles, transfer ownership or grant role membership.
+Privileges inherited from another role are not silently repaired: runtime
+preflight rejects any role membership or excessive effective privilege.
+
+`OrderStore::new_runtime(url, expected_identity)` opens a pre-migrated schema,
+checks the independently selected connected database identity on pool
+connections, verifies the exact OMS migration ledger and schema, rejects
+owner/elevated roles and excessive/missing grants, and performs no migration
+or DDL. `new_runtime_with_health` also latches the supplied health gate on an
+identity or privilege refusal. `AccountCapitalStore::new_runtime(pool)`
+provides the same no-migration OMS schema/role checks. The catalog, EMS and
+promotion stores expose corresponding no-migration constructors; catalog and
+EMS verify their immutable ledgers, while promotion verifies its expected
+columns/constraints and object grants.
+
+Set `APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED=1` in the operator application's
+environment and configure `ems_postgres_url` with the restricted runtime
+login plus the dedicated schema in `search_path`; the flag does not replace
+credential/DSN configuration. This selects the restricted path for catalog
+inspection/export, engine OMS startup, EMS recovery and the promotion journal.
+The supervisor explicitly allow-lists this one setting to the engine. When
+set, these paths verify the corresponding immutable migration ledger and
+object grants without running migration DDL; when absent/`0`, the existing
+migration-capable behavior is preserved for development. Any other value
+fails closed. The verifier does not replace OS-level secret isolation, TLS
+policy, backup storage, or privileges in unrelated schemas.
+
+The runtime flag is opt-in. The ignored PostgreSQL regressions verify that
+migration/superuser principals are refused by OMS, catalog and EMS runtime
+constructors. The CI qualification harness runs those refusal tests in an
+isolated local PostgreSQL cluster. A positive end-to-end test using a
+separately authenticated non-owner runtime login, including the full
+launcher/engine lifecycle and privilege-change revocation, remains required
+before claiming production qualification. Existing owner/superuser
+deployments continue to work through legacy constructors and are not thereby
+least-privilege qualified.

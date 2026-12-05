@@ -75,7 +75,6 @@ const MIGRATIONS: &[Migration] = &[Migration {
 const REQUIRED_TABLES: &[&str] = &[
     "orders",
     "fills",
-    "oms_schema_migrations",
     "spot_inventory_owner",
     "spot_parent_allocations",
     "strategy_checkpoint_head",
@@ -86,6 +85,8 @@ const REQUIRED_TABLES: &[&str] = &[
     "account_capital_state",
     "account_capital_journal",
 ];
+
+const REQUIRED_READ_ONLY_TABLES: &[&str] = &["oms_schema_migrations"];
 
 const REQUIRED_INDEXES: &[&str] = &[
     "idx_orders_exchange_order_id",
@@ -262,6 +263,28 @@ fn migration_checksum(migration: &Migration) -> [u8; 32] {
     digest.finalize().into()
 }
 
+/// Parse the opt-in runtime-role setting without treating malformed values
+/// as permission to fall back to a migration-capable connection.
+pub fn parse_runtime_role_setting(value: Option<&str>) -> Result<bool, &'static str> {
+    match value {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(_) => Err("APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED must be exactly 0 or 1"),
+    }
+}
+
+/// Read the runtime-role setting for the current process. Non-Unicode values
+/// are refused rather than silently selecting the migration-capable path.
+pub fn postgres_runtime_role_required() -> Result<bool, &'static str> {
+    match std::env::var("APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED") {
+        Ok(value) => parse_runtime_role_setting(Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_runtime_role_setting(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED must be valid UTF-8")
+        }
+    }
+}
+
 fn invalid(reason: &'static str) -> OmsError {
     OmsError::InvalidRow {
         reason: reason.into(),
@@ -383,6 +406,170 @@ async fn verify_schema(transaction: &mut Transaction<'_, Postgres>) -> Result<()
     Ok(())
 }
 
+/// Verify the immutable OMS schema without attempting DDL or migration.
+pub(crate) async fn verify_existing_schema(pool: &PgPool) -> Result<(), OmsError> {
+    let mut transaction = pool.begin().await?;
+    let rows: Vec<(i32, String, Vec<u8>)> =
+        sqlx::query_as("SELECT version,name,checksum FROM oms_schema_migrations ORDER BY version")
+            .fetch_all(&mut *transaction)
+            .await?;
+    if rows.len() != MIGRATIONS.len()
+        || rows.iter().zip(MIGRATIONS).any(|(row, migration)| {
+            row.0 != migration.version
+                || row.1 != migration.name
+                || row.2.as_slice() != migration_checksum(migration)
+        })
+    {
+        return Err(invalid("OMS runtime schema migration ledger refused"));
+    }
+    verify_schema(&mut transaction).await?;
+    transaction.rollback().await?;
+    Ok(())
+}
+
+/// Verify that the connected role is a DML-only OMS runtime principal.
+/// Schema ownership, elevated role attributes, owner-role membership,
+/// database/schema creation, and table DDL privileges are all refused.
+pub(crate) async fn verify_runtime_role(pool: &PgPool) -> Result<(), OmsError> {
+    verify_runtime_role_for_objects(pool, &[], &[], &[]).await
+}
+
+/// Apply the same role policy to additional tables/sequences owned by a
+/// sibling storage crate in the same PostgreSQL schema.
+pub async fn verify_runtime_role_for_objects(
+    pool: &PgPool,
+    additional_tables: &[&str],
+    additional_sequences: &[&str],
+    additional_read_only_tables: &[&str],
+) -> Result<(), OmsError> {
+    let tables: Vec<&str> = REQUIRED_TABLES
+        .iter()
+        .copied()
+        .chain(additional_tables.iter().copied())
+        .collect();
+    let read_only_tables: Vec<&str> = REQUIRED_READ_ONLY_TABLES
+        .iter()
+        .copied()
+        .chain(additional_read_only_tables.iter().copied())
+        .collect();
+    let sequences: Vec<&str> = REQUIRED_SEQUENCES
+        .iter()
+        .copied()
+        .chain(additional_sequences.iter().copied())
+        .collect();
+    let role_ok: bool = sqlx::query_scalar(
+        "SELECT r.rolcanlogin AND session_user=current_user
+            AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member=r.oid)
+            AND NOT r.rolsuper AND NOT r.rolcreatedb AND NOT r.rolcreaterole
+            AND NOT r.rolreplication AND NOT r.rolbypassrls
+            AND NOT pg_catalog.has_database_privilege(current_user, current_database(), 'CREATE')
+            AND pg_catalog.has_schema_privilege(current_user, current_schema(), 'USAGE')
+            AND NOT pg_catalog.has_schema_privilege(current_user, current_schema(), 'CREATE')
+            AND d.datdba <> r.oid
+            AND NOT pg_catalog.pg_has_role(current_user, d.datdba, 'MEMBER')
+            AND n.nspowner <> r.oid
+            AND NOT pg_catalog.pg_has_role(current_user, n.nspowner, 'MEMBER')
+            AND NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_roles elevated
+                WHERE (elevated.rolname IN (
+                    'pg_read_all_data','pg_write_all_data','pg_monitor',
+                    'pg_signal_backend','pg_execute_server_program',
+                    'pg_read_server_files','pg_write_server_files'
+                ) OR elevated.rolsuper OR elevated.rolcreatedb OR elevated.rolcreaterole
+                    OR elevated.rolreplication OR elevated.rolbypassrls)
+                  AND pg_catalog.pg_has_role(current_user, elevated.oid, 'MEMBER')
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM (
+                    SELECT c.relowner AS owner_oid
+                    FROM pg_catalog.pg_class c
+                    JOIN pg_catalog.pg_namespace ns ON ns.oid=c.relnamespace
+                    WHERE ns.nspname=current_schema()
+                    UNION
+                    SELECT p.proowner
+                    FROM pg_catalog.pg_proc p
+                    JOIN pg_catalog.pg_namespace ns ON ns.oid=p.pronamespace
+                    WHERE ns.nspname=current_schema()
+                    UNION
+                    SELECT t.typowner
+                    FROM pg_catalog.pg_type t
+                    JOIN pg_catalog.pg_namespace ns ON ns.oid=t.typnamespace
+                    WHERE ns.nspname=current_schema()
+                ) owners
+                WHERE owners.owner_oid = r.oid
+                   OR pg_catalog.pg_has_role(current_user, owners.owner_oid, 'MEMBER')
+            )
+        FROM pg_catalog.pg_roles r
+        JOIN pg_catalog.pg_database d ON d.datname=current_database()
+        JOIN pg_catalog.pg_namespace n ON n.nspname=current_schema()
+        WHERE r.rolname=current_user",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !role_ok {
+        return Err(invalid(
+            "PostgreSQL role is not a least-privilege runtime principal",
+        ));
+    }
+
+    let privileges_ok: bool = sqlx::query_scalar(
+        "SELECT COALESCE(bool_and(
+            pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'SELECT')
+            AND pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'INSERT')
+            AND pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'UPDATE')
+            AND pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'DELETE')
+            AND NOT pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'TRUNCATE')
+            AND NOT pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'REFERENCES')
+            AND NOT pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'TRIGGER')
+            AND CASE WHEN current_setting('server_version_num')::integer >= 170000
+                THEN NOT pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'MAINTAIN')
+                ELSE TRUE END
+        ), FALSE)
+        FROM unnest($1::text[]) AS required(table_name)
+        WHERE pg_catalog.to_regclass(format('%I.%I', current_schema(), table_name)) IS NOT NULL",
+    )
+    .bind(&tables)
+    .fetch_one(pool)
+    .await?;
+    let read_only_privileges_ok: bool = sqlx::query_scalar(
+        "SELECT COALESCE(bool_and(
+            pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'SELECT')
+            AND NOT pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'INSERT')
+            AND NOT pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'UPDATE')
+            AND NOT pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'DELETE')
+            AND NOT pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'TRUNCATE')
+            AND NOT pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'REFERENCES')
+            AND NOT pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'TRIGGER')
+            AND CASE WHEN current_setting('server_version_num')::integer >= 170000
+                THEN NOT pg_catalog.has_table_privilege(current_user, format('%I.%I', current_schema(), table_name), 'MAINTAIN')
+                ELSE TRUE END
+        ), FALSE)
+        FROM unnest($1::text[]) AS required(table_name)
+        WHERE pg_catalog.to_regclass(format('%I.%I', current_schema(), table_name)) IS NOT NULL",
+    )
+    .bind(&read_only_tables)
+    .fetch_one(pool)
+    .await?;
+    let sequence_privileges_ok: bool = sqlx::query_scalar(
+        "SELECT COALESCE(bool_and(
+            pg_catalog.has_sequence_privilege(current_user, format('%I.%I', current_schema(), sequence_name), 'USAGE')
+            AND pg_catalog.has_sequence_privilege(current_user, format('%I.%I', current_schema(), sequence_name), 'SELECT')
+            AND NOT pg_catalog.has_sequence_privilege(current_user, format('%I.%I', current_schema(), sequence_name), 'UPDATE')
+        ), FALSE)
+        FROM unnest($1::text[]) AS required(sequence_name)
+        WHERE pg_catalog.to_regclass(format('%I.%I', current_schema(), sequence_name)) IS NOT NULL",
+    )
+    .bind(&sequences)
+    .fetch_one(pool)
+    .await?;
+    if !privileges_ok || !read_only_privileges_ok || !sequence_privileges_ok {
+        return Err(invalid(
+            "PostgreSQL runtime grants are incomplete or excessive",
+        ));
+    }
+    Ok(())
+}
+
 /// Apply every missing immutable migration under one schema-scoped advisory
 /// transaction lock. Existing unversioned databases receive the additive,
 /// idempotent baseline; versioned databases must match the pinned checksums.
@@ -471,6 +658,16 @@ mod tests {
     }
 
     #[test]
+    fn runtime_role_setting_is_strict_and_fails_closed() {
+        assert!(!parse_runtime_role_setting(None).unwrap());
+        assert!(!parse_runtime_role_setting(Some("0")).unwrap());
+        assert!(parse_runtime_role_setting(Some("1")).unwrap());
+        for invalid in ["true", "yes", "", " 1", "2"] {
+            assert!(parse_runtime_role_setting(Some(invalid)).is_err());
+        }
+    }
+
+    #[test]
     fn baseline_migration_checksum_is_a_pinned_contract() {
         let checksum = migration_checksum(&MIGRATIONS[0]);
         let hex: String = checksum.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -539,6 +736,25 @@ mod tests {
         verify_schema(&mut transaction).await?;
         transaction.rollback().await?;
         Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn runtime_role_refuses_migration_owner_and_superuser_connections() {
+        let (admin, pool, schema) = isolated_pools().await;
+        apply_schema_migrations(&pool).await.unwrap();
+        verify_existing_schema(&pool).await.unwrap();
+        sqlx::query("UPDATE oms_schema_migrations SET checksum=decode(repeat('00',32),'hex') WHERE version=1")
+            .execute(&pool).await.unwrap();
+        assert!(verify_existing_schema(&pool).await.is_err());
+        sqlx::query("UPDATE oms_schema_migrations SET checksum=$1 WHERE version=1")
+            .bind(migration_checksum(&MIGRATIONS[0]).as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        verify_existing_schema(&pool).await.unwrap();
+        assert!(verify_runtime_role(&pool).await.is_err());
+        drop_schema(&admin, pool, &schema).await;
     }
 
     #[tokio::test]

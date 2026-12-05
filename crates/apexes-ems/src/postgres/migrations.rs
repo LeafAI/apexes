@@ -64,6 +64,29 @@ async fn verify_schema(transaction: &mut Transaction<'_, Postgres>) -> Result<()
     Ok(())
 }
 
+/// Verify the exact existing migration ledger and schema without DDL.
+pub(super) async fn verify_runtime(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<(), EmsError> {
+    let rows: Vec<(i32, String, Vec<u8>)> =
+        sqlx::query_as("SELECT version,name,checksum FROM ems_schema_migrations ORDER BY version")
+            .fetch_all(&mut **transaction)
+            .await?;
+    if rows.len() != 2
+        || rows[0].0 != 1
+        || rows[0].1 != EMS_SCHEMA_MIGRATION_1_NAME
+        || rows[0].2.as_slice() != migration_1_checksum()
+        || rows[1].0 != 2
+        || rows[1].1 != EMS_SCHEMA_MIGRATION_2_NAME
+        || rows[1].2.as_slice() != migration_2_checksum()
+    {
+        return Err(EmsError::QueryFailed {
+            reason: "EMS runtime schema migration ledger refused".into(),
+        });
+    }
+    verify_schema(transaction).await
+}
+
 /// Apply the baseline migration or verify its immutable checksum. The caller
 /// owns the schema-scoped advisory transaction lock and commits this
 /// transaction only after the ledger entry and all DDL succeed.

@@ -46,6 +46,14 @@ impl AccountCapitalStore {
         Ok(Self { pool })
     }
 
+    /// Open an already-migrated account-capital schema with the same
+    /// restricted runtime principal used by OMS. No migration or DDL occurs.
+    pub async fn new_runtime(pool: PgPool) -> Result<Self, OmsError> {
+        crate::store::verify_existing_schema(&pool).await?;
+        crate::store::verify_runtime_role(&pool).await?;
+        Ok(Self { pool })
+    }
+
     /// Bootstrap once from independently reconciled account-wide balances.
     /// Reopening with different initial funding is refused, never reset.
     pub async fn initialize(&self, account: &str, balances: Amounts) -> Result<(), OmsError> {

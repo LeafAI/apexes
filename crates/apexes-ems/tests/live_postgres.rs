@@ -96,6 +96,39 @@ impl ChildOrderSink for RecordingSink {
 }
 
 #[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn restricted_runtime_constructor_refuses_migration_superuser() {
+    let fixture = TestSchema::new().await;
+    let _oms = apexes_oms::OrderStore::new(&fixture.url).await.unwrap();
+    let expected = apexes_oms::OrderStore::inspect_connected_database(&fixture.url)
+        .await
+        .unwrap();
+    let sink = Arc::new(RecordingSink::new());
+    let ems = PostgresEms::new(
+        &fixture.url,
+        sink.clone(),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    drop(ems);
+    let result = PostgresEms::new_runtime_with_database_identity(
+        &fixture.url,
+        sink,
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+        None,
+        expected,
+    )
+    .await;
+    assert!(result.is_err());
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
 #[ignore]
 async fn qualified_ems_refuses_other_connected_schema_before_migration() {
     let original = TestSchema::new().await;
