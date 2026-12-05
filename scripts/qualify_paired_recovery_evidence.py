@@ -22,6 +22,9 @@ PG_FLAGS = {
     "duplicate_capital_sequence_refused", "invalid_capital_sequence_refused",
     "negative_capital_head_refused", "orphan_capital_journal_refused",
     "synthetic_ems_oms_relationship_verified", "synthetic_capital_journal_head_verified",
+    "oms_migration_ledger_verified", "ems_migration_ledger_verified",
+    "duplicate_oms_migration_version_refused",
+    "invalid_oms_migration_checksum_refused", "invalid_oms_migration_version_refused",
 }
 
 

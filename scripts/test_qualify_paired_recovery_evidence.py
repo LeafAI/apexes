@@ -47,7 +47,12 @@ class EvidenceTest(unittest.TestCase):
     def test_postgres_refusals(self):
         for key, value in [('exact_rows_restored', 1), ('orphan_config_refused', False),
                            ('ddl_sha256', 'f'*64), ('backup_sha256', 'bad'),
-                           ('rows', {}), ('deployment_recovery_qualified', True), ('extra', True)]:
+                           ('rows', {}), ('deployment_recovery_qualified', True),
+                           ('oms_migration_ledger_verified', False),
+                           ('ems_migration_ledger_verified', False),
+                           ('duplicate_oms_migration_version_refused', False),
+                           ('invalid_oms_migration_checksum_refused', False),
+                           ('invalid_oms_migration_version_refused', False), ('extra', True)]:
             with self.subTest(key=key):
                 bad = dict(self.pg, **{key: value})
                 with self.assertRaises(ValueError):
