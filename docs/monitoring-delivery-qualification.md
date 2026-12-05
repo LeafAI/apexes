@@ -217,3 +217,48 @@ CI selects the fresh synthetic outputs by digest to exercise the complete
 producer-to-reviewer interface, not to establish independently trusted
 operational evidence. No real service or external destination is contacted
 by the reviewer.
+
+## Offline selected Prometheus delivery and outage review (#244)
+
+Retain the three successful synthetic drill outputs as `delivery.json`,
+`chain.json`, and `outages.json`, together with the exact original
+`alerts.yml` used during acquisition, in one private evidence directory.
+Retain the expected four digests in a separately trusted selection. CI
+selects the newly produced synthetic outputs for producer compatibility;
+self-hashing an untrusted replacement is not independent selection.
+
+```sh
+python3 -B scripts/review_monitoring_chain_receipts.py --root /path/to/evidence \
+    --rules-sha256 "$RULES_SHA256" \
+    --delivery-sha256 "$DELIVERY_SHA256" \
+    --chain-sha256 "$CHAIN_SHA256" \
+    --outages-sha256 "$OUTAGES_SHA256"
+```
+
+This complementary offline reviewer requires three exact receipt roles,
+pinned Prometheus and Alertmanager versions, closed schemas, bounded
+typed counts, explicit UTC lifecycle times, and the same selected
+rule-file digest in every receipt. All four descriptors are held across
+semantic checks and final rehash. Configuration digests remain labels:
+the underlying generated configurations are not retained by these drills.
+The rule file is checked for selected bytes, size, UTF-8 and absence of
+NUL, not independently executed or interpreted. Existing promtool and
+real synthetic drills still qualify rule behavior separately.
+
+The direct Prometheus delivery receipt retains only summary flags.
+The two-process chain retains ordered, non-overlapping kill-switch
+and stale-data incident boundaries. The sustained outage receipt retains
+the ordered EngineDown and EngineHealthTelemetryMissing incidents,
+including each pending and firing observation (a bounded monotonic
+elapsed value) and explicit degradation, alert-start, recovery and
+resolution times. The reviewer requires the original 60-second hold
+and rejects premature firing. It reports exact decimal-string elapsed
+differences, including the recorded recovery-to-resolution interval.
+Monotonic elapsed values and wall-clock intervals remain separate:
+no clock synchronization, precise rule evaluation timestamp, or
+continuous degraded-state sample stream is inferred.
+
+The reports do not prove producer authenticity, independent execution,
+raw scrape or notification contents, a live stack, external paging,
+human acknowledgement or deployment readiness. The two receipt reviewers
+cover different synthetic evidence sets. Issue #244 remains in progress.
