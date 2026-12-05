@@ -128,13 +128,60 @@ pub(crate) fn require_length(file: &File, expected: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Verify an exact bounded byte region without loading historical records.
+pub(crate) fn require_region(
+    mut file: &File,
+    expected_len: u64,
+    offset: u64,
+    expected: &[u8],
+) -> io::Result<()> {
+    require_length(file, expected_len)?;
+    if expected.len() > MAX_AUDIT_RECORD_BYTES
+        || offset
+            .checked_add(expected.len() as u64)
+            .is_none_or(|end| end > expected_len)
+    {
+        return Err(io::Error::other("invalid audit region"));
+    }
+    if !expected.is_empty() {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut actual = vec![0; expected.len()];
+        file.read_exact(&mut actual)?;
+        if actual != expected {
+            return Err(io::Error::other("audit record changed outside writer"));
+        }
+    }
+    require_length(file, expected_len)
+}
+
+/// Check both the retained final record and its preceding LF (if any).
+/// The earlier prefix is intentionally not read.
+pub(crate) fn require_tail_at(
+    file: &File,
+    expected_len: u64,
+    end: u64,
+    tail: &[u8],
+) -> io::Result<()> {
+    if tail.is_empty() && end != 0 {
+        return Err(io::Error::other("invalid empty audit tail"));
+    }
+    let start = end
+        .checked_sub(tail.len() as u64)
+        .ok_or_else(|| io::Error::other("invalid audit tail offset"))?;
+    require_region(file, expected_len, start, tail)?;
+    if start != 0 {
+        require_region(file, expected_len, start - 1, b"\n")?;
+    }
+    Ok(())
+}
+
 /// Read at most one bounded final line plus the preceding LF. Earlier
 /// records must be independently reviewed; this is deliberately O(1) in
 /// log length. Require a final newline, rather than truncating torn bytes.
-pub(crate) fn validate_tail(mut file: &File) -> io::Result<u64> {
+pub(crate) fn validate_tail(mut file: &File) -> io::Result<(u64, Vec<u8>)> {
     let len = file.metadata()?.len();
     if len == 0 {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let size = len.min(MAX_AUDIT_RECORD_BYTES as u64 + 1) as usize;
     let mut tail = vec![0; size];
@@ -151,6 +198,55 @@ pub(crate) fn validate_tail(mut file: &File) -> io::Result<u64> {
         None => return Err(io::Error::other("audit tail exceeds byte budget")),
     };
     check_record(last)?;
-    require_length(file, len)?;
-    Ok(len)
+    let mut record = last.to_vec();
+    record.push(b'\n');
+    require_tail_at(file, len, len, &record)?;
+    Ok((len, record))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_region_checks_length_range_and_exact_bytes() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"old\nnew\n").unwrap();
+        assert!(require_region(&file, 8, 4, b"new\n").is_ok());
+        for (length, offset, expected) in [
+            (7, 4, b"new\n".as_slice()),
+            (8, 4, b"old\n"),
+            (8, 5, b"new\n"),
+            (8, u64::MAX, b"new\n"),
+            (8, 9, b""),
+        ] {
+            assert!(require_region(&file, length, offset, expected).is_err());
+        }
+        assert!(require_region(&file, 8, 0, &[0; MAX_AUDIT_RECORD_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn old_and_new_tail_are_independently_verified_after_append() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"prefix\nold\nnew\n").unwrap();
+        assert!(require_tail_at(&file, 15, 11, b"old\n").is_ok());
+        assert!(require_tail_at(&file, 15, 15, b"new\n").is_ok());
+        file.seek(SeekFrom::Start(7)).unwrap();
+        file.write_all(b"bad").unwrap();
+        assert!(require_tail_at(&file, 15, 11, b"old\n").is_err());
+        assert!(require_tail_at(&file, 15, 15, b"new\n").is_ok());
+        file.seek(SeekFrom::Start(10)).unwrap();
+        file.write_all(b" ").unwrap();
+        assert!(require_tail_at(&file, 15, 15, b"new\n").is_err());
+    }
+
+    #[test]
+    fn empty_initial_tail_is_only_valid_at_offset_zero() {
+        let mut file = tempfile::tempfile().unwrap();
+        assert!(require_tail_at(&file, 0, 0, b"").is_ok());
+        file.write_all(b"new\n").unwrap();
+        assert!(require_tail_at(&file, 4, 0, b"").is_ok());
+        assert!(require_tail_at(&file, 4, 4, b"").is_err());
+        assert!(require_tail_at(&file, 4, 1, b"new\n").is_err());
+    }
 }
