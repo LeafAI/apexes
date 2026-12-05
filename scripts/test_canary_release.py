@@ -271,6 +271,53 @@ class CanaryTests(unittest.TestCase):
         self.assertEqual(self.j.read()["generation"], 3)
         self.assertEqual(self.j.read()["stable"], A)
 
+    def test_cli_promotion_reverifies_candidate_configuration_before_journal_commit(self):
+        root, _stable, bundle, candidate, candidate_path, health, base = self.prepare_cli_flow("promote-config-check")
+        code, _ = self.invoke_cli(base, ["stage", "--operation", "stage-config-check",
+            "--actor", "operator", "--release", str(candidate_path),
+            "--artifact-root", str(root), "--basis-points", "250"], 100)
+        self.assertEqual(code, 0)
+        config = bundle / "config"
+        original = config.read_bytes()
+        config.write_bytes(b"tampered candidate configuration")
+        code, output = self.invoke_cli(base, ["promote", "--operation", "bad-config-promote",
+            "--actor", "operator", "--reviewer", "reviewer", "--health", str(health),
+            "--artifact-root", str(root)], 141)
+        self.assertEqual((code, output), (1, ""))
+        self.assertEqual(self.j.read()["generation"], 1)
+        config.write_bytes(original)
+        code, _ = self.invoke_cli(base, ["promote", "--operation", "good-config-promote",
+            "--actor", "operator", "--reviewer", "reviewer", "--health", str(health),
+            "--artifact-root", str(root)], 142)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.j.read()["generation"], 2)
+        self.assertEqual(self.j.read()["stable"], candidate)
+
+    def test_cli_rollback_reverifies_previous_configuration_before_journal_commit(self):
+        root, stable, _bundle, candidate, candidate_path, health, base = self.prepare_cli_flow("rollback-config-check")
+        code, _ = self.invoke_cli(base, ["stage", "--operation", "stage-config-rollback",
+            "--actor", "operator", "--release", str(candidate_path),
+            "--artifact-root", str(root), "--basis-points", "250"], 100)
+        self.assertEqual(code, 0)
+        code, _ = self.invoke_cli(base, ["promote", "--operation", "promote-config-rollback",
+            "--actor", "operator", "--reviewer", "reviewer", "--health", str(health),
+            "--artifact-root", str(root)], 141)
+        self.assertEqual(code, 0)
+        config = stable / "config"
+        original = config.read_bytes()
+        config.write_bytes(b"tampered rollback configuration")
+        code, output = self.invoke_cli(base, ["rollback", "--operation", "bad-config-rollback",
+            "--actor", "operator", "--reviewer", "reviewer", "--artifact-root", str(root)], 142)
+        self.assertEqual((code, output), (1, ""))
+        self.assertEqual(self.j.read()["generation"], 2)
+        self.assertEqual(self.j.read()["stable"], candidate)
+        config.write_bytes(original)
+        code, _ = self.invoke_cli(base, ["rollback", "--operation", "good-config-rollback",
+            "--actor", "operator", "--reviewer", "reviewer", "--artifact-root", str(root)], 143)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.j.read()["generation"], 3)
+        self.assertEqual(self.j.read()["stable"], A)
+
     def test_typed_cli_promotion_refuses_unhealthy_receipt_without_advancing(self):
         staged = self.j.apply_intent("stage-for-cli-gate", {
             "kind": "stage", "actor": "operator", "release": B, "basis_points": 100,
