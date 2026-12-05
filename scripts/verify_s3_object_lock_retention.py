@@ -144,7 +144,7 @@ def validate_receipt(receipt, policy, as_of):
     require(receipt["source_account_id"] == policy["source_account_id"]
             and receipt["source_region"] == policy["source_region"]
             and receipt["source_bucket_arn"] == policy["source_bucket_arn"]
-            and receipt["source_bucket_arn"].endswith(source),
+            and receipt["source_bucket_arn"].split(":::", 1)[-1] == source,
             "source AWS account, region or bucket identity mismatch")
     require(receipt["versioning_status"] == "Enabled", "source bucket versioning is not enabled")
     require(receipt["object_lock_enabled"] is True, "source bucket Object Lock is not enabled")
@@ -158,7 +158,7 @@ def validate_receipt(receipt, policy, as_of):
         require(receipt["destination_account_id"] == policy["replication_account_id"]
                 and receipt["destination_region"] == policy["replication_region"]
                 and receipt["destination_bucket_arn"] == policy["replication_bucket_arn"]
-                and receipt["destination_bucket_arn"].endswith(destination),
+                and receipt["destination_bucket_arn"].split(":::", 1)[-1] == destination,
                 "replica AWS account, region or bucket identity mismatch")
         require(receipt["destination_versioning_status"] == "Enabled",
                 "replication destination versioning is not enabled")
