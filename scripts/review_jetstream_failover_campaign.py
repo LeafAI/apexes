@@ -220,21 +220,35 @@ def review_runs(runs):
     }
 
 
-def selected(root, expected):
+def pin_selection(directory, expected):
+    """Pin all campaign leaves before any record is parsed."""
     digest(expected)
+    entries = parse_manifest(directory.read(MANIFEST, MAX_MANIFEST, expected))
+    require(all(expected not in entry["sha256"].values() for entry in entries),
+            "campaign digest reused as receipt")
+    children = [directory.child(f"batch-{(entry['ordinal']-1)//3+1:02d}")
+                .child(f"run-{entry['ordinal']:02d}") for entry in entries]
+    leaves = [[child.pin(name) for name in external.RECORDS] for child in children]
+    identities = [leaf.before[:2] for group in leaves for leaf in group]
+    require(len(set(identities)) == len(identities), "duplicate selected file identity")
+    return entries, leaves
+
+
+def review_selection(expected, entries, leaves):
+    runs = []
+    for entry, group in zip(entries, leaves):
+        records = [external.decode(leaf.read(external.MAX_BYTES, entry["sha256"][name]))
+                   for name, leaf in zip(external.RECORDS, group)]
+        runs.append((entry, records))
+    result = review_runs(runs)
+    return {**result, "campaign_sha256": expected, "selected_record_bytes_verified": True}
+
+
+def selected(root, expected):
     with pinned_directory(root) as directory:
-        entries = parse_manifest(directory.read(MANIFEST,MAX_MANIFEST,expected))
-        # Open every named directory and leaf before the first record is parsed.
-        children = [directory.child(f"batch-{(entry['ordinal']-1)//3+1:02d}")
-                    .child(f"run-{entry['ordinal']:02d}") for entry in entries]
-        leaves = [[child.pin(name) for name in external.RECORDS] for child in children]
-        runs = []
-        for entry,group in zip(entries,leaves):
-            records = [external.decode(leaf.read(external.MAX_BYTES,entry["sha256"][name]))
-                       for name,leaf in zip(external.RECORDS,group)]
-            runs.append((entry,records))
-        result = review_runs(runs)
-    return {**result,"campaign_sha256":expected,"selected_record_bytes_verified":True}
+        entries, leaves = pin_selection(directory, expected)
+        result = review_selection(expected, entries, leaves)
+    return result
 
 
 def main(argv=None):
