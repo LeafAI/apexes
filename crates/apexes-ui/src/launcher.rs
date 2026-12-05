@@ -241,6 +241,7 @@ impl LauncherForm {
                 strategy_name,
                 version: u32::try_from(version).unwrap_or_default(),
                 validation_receipt_id: self.promotion_validation_receipt_id.trim().to_string(),
+                catalog_selection: None,
             };
             if version == 0 || u32::try_from(version).is_err() {
                 problems.push(FieldProblem {

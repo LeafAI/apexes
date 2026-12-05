@@ -59,6 +59,7 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use crate::account_catalog::CatalogRuntimeSelection;
 use crate::risk_limits::{LiveRiskLimits, RiskLimitsError};
 
 /// Which of the three trading modes this session runs, plus the
@@ -130,6 +131,10 @@ pub struct PromotionRuntimeConfig {
     pub strategy_name: String,
     pub version: u32,
     pub validation_receipt_id: String,
+    /// Independently selected account/configuration history for real-funds
+    /// sessions. The mutable catalog head is never consulted at launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_selection: Option<CatalogRuntimeSelection>,
 }
 
 impl PromotionRuntimeConfig {
@@ -259,6 +264,8 @@ pub enum LaunchConfigError {
     PromotionRequired,
     #[error("invalid promotion runtime configuration: {0}")]
     Promotion(String),
+    #[error("independent account catalog selection refused: {0}")]
+    CatalogSelection(String),
     #[error(
         "live sessions are Binance Spot only; instrument {symbol} is {venue:?}/{asset_class:?}"
     )]
@@ -453,15 +460,60 @@ impl LaunchConfig {
             }
             promotion.validate()?;
         }
-        if matches!(
+        let mainnet = matches!(
             self.mode,
             SessionMode::Live {
                 network: apexes_core::binance_network::BinanceNetwork::Mainnet,
                 ..
             }
-        ) && self.promotion.is_none()
-        {
+        );
+        if mainnet && self.promotion.is_none() {
             return Err(LaunchConfigError::PromotionRequired);
+        }
+        let catalog_selection = self
+            .promotion
+            .as_ref()
+            .and_then(|promotion| promotion.catalog_selection.as_ref());
+        if mainnet && catalog_selection.is_none() {
+            return Err(LaunchConfigError::CatalogSelection(
+                "mainnet requires independently retained account and configuration receipts".into(),
+            ));
+        }
+        if let Some(selection) = catalog_selection {
+            selection
+                .validate_size()
+                .map_err(|error| LaunchConfigError::CatalogSelection(error.to_string()))?;
+            let stored = selection
+                .resolve()
+                .map_err(|error| LaunchConfigError::CatalogSelection(error.to_string()))?;
+            let SessionMode::Live {
+                network,
+                credentials_ref,
+                risk_limits,
+                stale_data_timeout_secs,
+                ..
+            } = &self.mode
+            else {
+                return Err(LaunchConfigError::CatalogSelection(
+                    "selection requires live mode".into(),
+                ));
+            };
+            let mut symbols: Vec<_> = self
+                .instruments
+                .iter()
+                .map(|instrument| instrument.symbol.clone())
+                .collect();
+            symbols.sort();
+            if stored.identity.network != *network
+                || stored.identity.credentials_ref != *credentials_ref
+                || stored.config.symbols != symbols
+                || stored.config.risk_limits != *risk_limits
+                || stored.config.stale_data_timeout_secs != *stale_data_timeout_secs
+            {
+                return Err(LaunchConfigError::CatalogSelection(
+                    "selected account/configuration receipt does not match live launch identity, symbols, risk limits or stale-data policy".into(),
+                ));
+            }
         }
         if self.live_observation.is_some() && !matches!(self.mode, SessionMode::Live { .. }) {
             return Err(LaunchConfigError::LiveObservation);
@@ -1102,12 +1154,62 @@ mod tests {
             strategy_name: "alpha".into(),
             version: 7,
             validation_receipt_id: "accepted-receipt".into(),
+            catalog_selection: Some(
+                crate::account_catalog::runtime_selection_tests::test_runtime_selection(),
+            ),
         });
         assert!(config.validate().is_ok());
+        if let Some(promotion) = &mut config.promotion {
+            promotion
+                .catalog_selection
+                .as_mut()
+                .unwrap()
+                .selected_receipt
+                .revision = 2;
+        }
+        assert!(matches!(
+            config.validate(),
+            Err(LaunchConfigError::CatalogSelection(_))
+        ));
+        if let Some(promotion) = &mut config.promotion {
+            promotion.catalog_selection =
+                Some(crate::account_catalog::runtime_selection_tests::test_runtime_selection());
+        }
         config.promotion.as_mut().unwrap().version = 0;
         assert!(matches!(
             config.validate(),
             Err(LaunchConfigError::Promotion(_))
+        ));
+    }
+
+    #[test]
+    fn mainnet_catalog_receipt_must_match_the_actual_launch_configuration() {
+        let mut config = sample_live_config();
+        config.strategy_ref = StrategyRef::DriftScript {
+            path: PathBuf::from("/srv/strategies/alpha.drift"),
+        };
+        let SessionMode::Live { network, .. } = &mut config.mode else {
+            unreachable!()
+        };
+        *network = BinanceNetwork::Mainnet;
+        config.promotion = Some(PromotionRuntimeConfig {
+            clickhouse_url: "http://localhost:8123".into(),
+            research_store_path: PathBuf::from("/srv/apexes/research"),
+            strategy_name: "alpha".into(),
+            version: 1,
+            validation_receipt_id: "accepted-receipt".into(),
+            catalog_selection: Some(
+                crate::account_catalog::runtime_selection_tests::test_runtime_selection(),
+            ),
+        });
+        assert!(config.validate().is_ok());
+        let SessionMode::Live { risk_limits, .. } = &mut config.mode else {
+            unreachable!()
+        };
+        risk_limits.max_order_notional = dec!(101);
+        assert!(matches!(
+            config.validate(),
+            Err(LaunchConfigError::CatalogSelection(_))
         ));
     }
 

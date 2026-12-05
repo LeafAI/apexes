@@ -189,3 +189,39 @@ both OMS and EMS migration ledgers; PostgreSQL 16.15 restored all 18 table
 snapshots and passed the migration/relationship/constraint checks. This still
 does not qualify production retention, least-privilege roles, actual account
 reconciliation or application-level recovery.
+
+## Independently selected live account configuration
+
+Mainnet launch requests now carry a `CatalogRuntimeSelection` inside the
+promotion selection. It contains the independently retained account identity,
+the complete ordered receipt chain, an exact catalog history evidence export,
+and one explicitly selected configuration receipt. The supervisor validates
+this evidence before starting or reusing a gateway, then checks that its network,
+credential alias, symbols, risk limits and stale-data timeout exactly match the
+requested live runtime. The engine repeats the same verification when it loads
+the launch configuration, before strategy startup or live recovery. A mutable
+catalog head is never consulted to choose a runtime configuration.
+
+The selected receipt may identify a historical revision; it is not silently
+replaced by the latest head. Missing, reordered, incomplete, altered or
+identity-mismatched history and a selected receipt outside that history are
+refused. Evidence is bounded by the catalog's history limits and a 128 MiB wire
+limit. Testnet qualification remains compatible with direct launch settings;
+when testnet includes a catalog selection, it is checked against the same
+runtime fields.
+
+This is integrity and selection evidence, not a digital signature or a
+complete operator-authorization system. The catalog digest is not protected
+against an actor who can rewrite both the database and independently retained
+receipts, and the launch-config file remains part of the trusted supervisor to
+engine boundary. Retain the selected receipt independently of the catalog and
+protect launch-config files and supervisor access accordingly.
+
+The supervisor API accepts the evidence through `PromotionRuntimeConfig` and
+rejects a missing or mismatched mainnet selection during request validation,
+before credential resolution, gateway startup, or session-file creation. The
+engine independently revalidates the serialized selection on config load. The
+current graphical launcher does not yet collect/export this selection, so its
+mainnet path fails closed until that UI workflow is added; testnet launch is
+unaffected. This intentionally avoids silently falling back to mutable or
+operator-typed mainnet account settings.
