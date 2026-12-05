@@ -8,21 +8,21 @@ export let benchmark_end = null;
 export let benchmark_start = null;
 export let benchmark_return = null;
 
-function on_market_event(event, ctx) {
+function observe_bar(event, ctx, market) {
   if (event.type != "bar" || event.interval != "1m" || event.venue != "binance" ||
-      ctx.market == null || ctx.market.asset_class != "spot" ||
-      ctx.market.quote_currency != "USDT" || ctx.market.multiplier != 1) {
-    return [];
+      market == null || market.asset_class != "spot" ||
+      market.quote_currency != "USDT" || market.multiplier != 1) {
+    return null;
   }
   if (event.symbol != "BTCUSDT" && event.symbol != "ETHUSDT" && event.symbol != "SOLUSDT") {
-    return [];
+    return null;
   }
   if (!ctx.time.accept_closed_bar()) {
-    return [];
+    return null;
   }
   let price = event.close;
   if (price <= 0 || price > 1000000000000) {
-    return [];
+    return null;
   }
   if (event.symbol == "BTCUSDT") {
     benchmark_return = null;
@@ -32,14 +32,13 @@ function on_market_event(event, ctx) {
     benchmark_price = price;
     benchmark_start = event.open_time;
     benchmark_end = event.close_time;
-    return [];
+    return null;
   }
 
   // Both returns must span the identical interval and have an adjacent
   // previous close. A late or missing benchmark cannot authorize an entry.
   let target_price = ctx.state_get("target_price", null);
   let target_end = ctx.state_get("target_end", null);
-  let entries_sent = ctx.state_get("entries_sent", 0);
   let ready = target_price != null && target_end == event.open_time &&
     benchmark_return != null && benchmark_start == event.open_time &&
     benchmark_end == event.close_time;
@@ -48,6 +47,28 @@ function on_market_event(event, ctx) {
   ctx.state_set("target_price", price);
   ctx.state_set("target_end", event.close_time);
 
+  return {price: price, ready: ready, edge_pct: edge_pct, exit_signal: exit_signal};
+}
+
+// Benchmark-only observations update the exported globals but do not
+// declare target parameters. This requires scoped-global payload v2.
+function on_warmup_event(event, ctx) {
+  if (observe_bar(event, ctx, ctx.configured_market) != null) {
+    param("enabled", 1);
+  }
+  return [];
+}
+
+function on_market_event(event, ctx) {
+  let observation = observe_bar(event, ctx, ctx.market);
+  if (observation == null) {
+    return [];
+  }
+  let price = observation.price;
+  let ready = observation.ready;
+  let edge_pct = observation.edge_pct;
+  let exit_signal = observation.exit_signal;
+  let entries_sent = ctx.state_get("entries_sent", 0);
   let step = ctx.market.lot_size;
   if (step <= 0 || ctx.has_open_order(event.symbol)) {
     return [];

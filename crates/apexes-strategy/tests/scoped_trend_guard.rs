@@ -496,3 +496,6 @@ fn cold_risk_exit_and_non_bar_observations_match_legacy() {
     assert_eq!(exit[0].quantity, dec!(0.1));
     assert!(h.tick(ETH, 1, dec!(100), FEE).is_empty());
 }
+
+#[path = "scoped_trend/recovery.rs"]
+mod recovery;
