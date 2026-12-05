@@ -338,9 +338,10 @@ def qualify_degraded_states(base, engine_a, engine_b, engine_stale, gateway, pro
                  and values.get(engine_stale.address) == 0 else None)(
                      by_instance(query(base, engine_state_expr))),
         process, log, message="unauthorized engine scrape was not marked unknown")
-    remaining_attempts = by_instance(query(base, attempts_expr))
-    require(set(remaining_attempts) == {engine_a.address},
-            "failed engine scrape leaked stale throughput into the wall")
+    remaining_attempts = wait_for(
+        lambda: (lambda values: values if set(values) == {engine_a.address} else None)(
+            by_instance(query(base, attempts_expr))),
+        process, log, message="failed engine scrape leaked stale throughput into the wall")
 
     engine_a.set_state(idle=5)
     engine_b.set_state(denied=False, idle=5, missing_market_idle=True)
@@ -371,8 +372,8 @@ def qualify_degraded_states(base, engine_a, engine_b, engine_stale, gateway, pro
         lambda: (lambda values: values if values.get(gateway.address) == 0 else None)(
             by_instance(query(base, gateway_state_expr))),
         process, log, message="unauthorized gateway scrape was not marked unknown")
-    require(not query(base, "apexes_wall:gateway_received_per_second"),
-            "failed gateway scrape leaked stale throughput into the wall")
+    wait_for(lambda: [] if not query(base, "apexes_wall:gateway_received_per_second") else None,
+             process, log, message="failed gateway scrape leaked stale throughput into the wall")
     return {
         "degraded_engine": degraded_engine,
         "degraded_gateway": degraded_gateway,

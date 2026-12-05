@@ -98,6 +98,7 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as denied:
             urlopen(f"http://{self.engine.address}/metrics", timeout=2)
         self.assertEqual(denied.exception.code, 401)
+        denied.exception.close()
         request = Request(f"http://{self.engine.address}/metrics",
                           headers={"Authorization": "Bearer " + qualification.TOKEN})
         with urlopen(request, timeout=2) as response:
@@ -108,6 +109,7 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as missing:
             urlopen(wrong_path, timeout=2)
         self.assertEqual(missing.exception.code, 404)
+        missing.exception.close()
 
     def test_version_check_requires_the_pinned_prometheus_release(self):
         with tempfile.TemporaryDirectory() as temporary:
