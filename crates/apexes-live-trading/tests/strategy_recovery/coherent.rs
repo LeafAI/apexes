@@ -19283,7 +19283,7 @@ fn dual_handoff_qualifies_nonzero_registered_risk_and_rejects_reset() {
     // than overflowing libtest's default test-thread stack on Linux CI.
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
-        .thread_stack_size(8 * 1024 * 1024)
+        .thread_stack_size(32 * 1024 * 1024)
         .enable_all()
         .build()
         .expect("build recovery test runtime")
