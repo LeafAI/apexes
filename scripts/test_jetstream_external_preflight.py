@@ -19,7 +19,8 @@ from qualify_jetstream_external import Observer
 async def check(root):
     observer = Observer(root / "verifier")
     try:
-        ids = await observer.preflight()
+        preflight = await observer.preflight()
+        ids = preflight["broker_ids"]
         assert len(set(ids.values())) == 3
         # A run mismatch must be rejected before any administrative writes.
         cluster = observer.cluster

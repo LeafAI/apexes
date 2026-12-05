@@ -44,6 +44,12 @@ jobs:
         run: |
           mkdir -p qualification-evidence
           bash scripts/check_wall_provisioning.sh --datasource-receipt qualification-evidence/grafana-wall-datasource.json > qualification-evidence/grafana-wall-provisioning.json
+      - name: Review retained synthetic Grafana wall receipts
+        run: |
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_wall_receipts.py -v
+          provisioning_sha=$(sha256sum qualification-evidence/grafana-wall-provisioning.json | cut -d ' ' -f1)
+          datasource_sha=$(sha256sum qualification-evidence/grafana-wall-datasource.json | cut -d ' ' -f1)
+          python3 -B scripts/review_wall_receipts.py --root qualification-evidence --provisioning-sha256 "$provisioning_sha" --datasource-sha256 "$datasource_sha" > qualification-evidence/grafana-wall-review.json
       - name: Retain synthetic Grafana provisioning receipt
         uses: actions/upload-artifact@v4
         with:
@@ -51,6 +57,7 @@ jobs:
           path: |
             qualification-evidence/grafana-wall-provisioning.json
             qualification-evidence/grafana-wall-datasource.json
+            qualification-evidence/grafana-wall-review.json
           if-no-files-found: error
           retention-days: 30
       - name: Test synthetic OTLP fixture contract
@@ -67,9 +74,11 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_calibration_numeric.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_fit_diagnostics.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_cohorts.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_temporal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_paired_depth.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_journal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_book.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_grid.py -v
       - name: Test Spot Testnet launcher preflight
         run: |
           if ! python3 -c 'import yaml'; then
@@ -105,7 +114,9 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_eastmoney_timing.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_eastmoney_prices.py -v
       - name: Review deterministic Alpaca normalized observation evidence
-        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_alpaca_observation.py -v
+        run: |
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_alpaca_observation.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_alpaca_epochs.py -v
       - name: Test backup inventory and retention review
         run: python3 -m unittest discover -s scripts -p test_backup_inventory.py -v
       - name: Test paired recovery capture coverage
@@ -352,11 +363,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p qualification-evidence
-          cargo test -p apexes-market-data-gateway --locked --test cache_network_load authenticated_network_churn_reconstructs_exact_books_and_counts_copies -- --exact --nocapture --test-threads=1 | tee qualification-evidence/bounded-cache-load.txt
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_cache_performance.py -v
+          cargo test --color never -p apexes-market-data-gateway --locked --test cache_network_load authenticated_network_churn_reconstructs_exact_books_and_counts_copies -- --exact --nocapture --test-threads=1 --color never 2>&1 | tee qualification-evidence/bounded-cache-load.txt
+          digest="$(sha256sum qualification-evidence/bounded-cache-load.txt | cut -d ' ' -f 1)"
+          python3 -B scripts/review_cache_performance.py --kind synthetic --log qualification-evidence/bounded-cache-load.txt --sha256 "$digest" > qualification-evidence/bounded-cache-review.json.tmp
+          mv qualification-evidence/bounded-cache-review.json.tmp qualification-evidence/bounded-cache-review.json
       - uses: actions/upload-artifact@v4
         with:
           name: bounded-market-data-cache-performance
-          path: qualification-evidence/bounded-cache-load.txt
+          path: |
+            qualification-evidence/bounded-cache-load.txt
+            qualification-evidence/bounded-cache-review.json
           if-no-files-found: error
           retention-days: 30
       - name: Remaining workspace tests
@@ -442,6 +459,10 @@ jobs:
             qualification-evidence/queue-calibration --sha256 "$digest" \
             > qualification-evidence/queue-cohort-diagnostics.json
           python3 -c 'import json; p=json.load(open("qualification-evidence/queue-cohort-diagnostics.json")); assert p["selected_factor"]=={"numerator":"1","denominator":"2"} and p["holdout"]["overall"]["samples"]==2 and p["holdout"]["overall"]["error_directions"]["exact"]==2 and p["holdout_used_for_factor_selection"] is False'
+          python3 -B scripts/review_queue_temporal.py \
+            qualification-evidence/queue-calibration --sha256 "$digest" \
+            > qualification-evidence/queue-temporal-diagnostics.json
+          python3 -c 'import json; p=json.load(open("qualification-evidence/queue-temporal-diagnostics.json")); assert p["selected_factor"]=={"numerator":"1","denominator":"2"} and p["holdout"]["temporal_support"]["orders"]==2 and p["split"]["training_end_to_holdout_snapshot_ns"]==6950000000 and p["holdout"]["fixed_factor_errors"]["residual_sign_runs"]["counts"]["exact"]==2 and p["native_trade_coverage_verified"] is False'
           printf 'Selected queue calibration SHA-256: %s\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
       - name: Retain synthetic calibration evidence
         uses: actions/upload-artifact@v4
@@ -456,6 +477,7 @@ jobs:
             qualification-evidence/queue-calibration-numeric-review.json
             qualification-evidence/queue-fit-diagnostics.json
             qualification-evidence/queue-cohort-diagnostics.json
+            qualification-evidence/queue-temporal-diagnostics.json
           if-no-files-found: error
           retention-days: 30
 

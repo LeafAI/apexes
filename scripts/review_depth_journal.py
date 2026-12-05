@@ -210,7 +210,9 @@ def inspect(bundle, raw, selection):
             "last_observed_at": events[-1]["Depth"]["timestamp"]}
 
 
-def verify(root, selected, *, bundle_inspector=None):
+def verify(root, selected, *, bundle_inspector=None, instrument_bundle_inspector=None):
+    require(bundle_inspector is None or instrument_bundle_inspector is None,
+            "ambiguous selected bundle inspector")
     require(review.valid_digest(selected), "invalid pair digest")
     with pinned_directory(root) as directory:
         pair = paired.validate_pair(acquisition.parse_json(directory.read(paired.PAIR_NAME, paired.MAX_PAIR_BYTES, selected)))
@@ -218,10 +220,21 @@ def verify(root, selected, *, bundle_inspector=None):
                     for entry in pair["markets"]]
         results = []
         for entry, leaf in zip(pair["markets"], prepared):
+            instrument = None
+
+            def validate_instrument(value, market, symbol):
+                nonlocal instrument
+                instrument = paired.validate_instrument_value(value, market, symbol)
+
             def inspect_selected(bundle, raw, selection):
+                require(instrument is not None, "selected instrument not validated")
+                if instrument_bundle_inspector is not None:
+                    result = instrument_bundle_inspector(bundle, raw, selection, instrument)
+                else:
+                    result = (bundle_inspector or inspect)(bundle, raw, selection)
                 results.append({"market": entry["market"], "selection_sha256": entry["selection_sha256"],
-                                **(bundle_inspector or inspect)(bundle, raw, selection)})
-            actual = review.verify_prepared(leaf, instrument_validator=paired.validate_instrument_value,
+                                **result})
+            actual = review.verify_prepared(leaf, instrument_validator=validate_instrument,
                                             bundle_validator=inspect_selected)
             require(all(actual[key] == entry[key] for key in paired.ENTRY_FIELDS)
                     and actual["symbol"] == pair["symbol"], "pair entry mismatch")

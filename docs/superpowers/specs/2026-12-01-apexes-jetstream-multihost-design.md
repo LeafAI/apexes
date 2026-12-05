@@ -175,3 +175,60 @@ healing convergence duration and budget in milliseconds, before independent
 replay and final checks. The physical multi-host observer is unchanged.
 These are synthetic test deadlines, not production recovery targets or a
 claim that failover is faster. The namespace holders still expire at 240s.
+
+## Version 2 selected external failover evidence
+
+The operator-driven observer now retains a separate
+`qualification-preflight.json` on admitted failover runs, after the
+single-use `qualification-started` marker and before provisioning. It records
+six authenticated account observations (both accounts on each of the three
+named brokers), including exact zero stream, consumer, storage and memory
+counters. `--preflight` remains read-only and prints the versioned preflight
+record without writing a qualification file or consuming the run.
+
+The success-only `qualification-evidence.json` is now schema version 2.
+The observer checks the identity of administrative connections against the
+preflight and rejects a restarted server ID matching **any** original ID.
+After healing it reconnects independently to all three addresses under both
+accounts and requires the expected IDs: exactly the selected broker changes.
+It records the observed stream and consumer leaders, first/last sequence,
+message count, ACK floor and pending/unconsumed counts before interruption,
+under the surviving majority and after restart. Before and after the outage,
+all three stream and runtime-consumer replicas must be current. The initial
+leader must still be the selected stop target when the pre-outage cursors are
+observed. The observer refuses to write success unless the complete receipt
+passes the same structural checks as the offline verifier.
+
+For an offline review, copy **only** these three internal records to a private
+review directory; do not export bundle credentials, certificates, keys, raw
+worker logs or configuration files. Choose the SHA-256 digests from a trusted
+operator inventory retained at acquisition time, not from an untrusted
+receipt's self-reported values:
+
+```sh
+python3 -B scripts/review_jetstream_external.py \
+  --root /absolute/private/review \
+  --manifest-sha256 "$SELECTED_MANIFEST_SHA256" \
+  --preflight-sha256 "$SELECTED_PREFLIGHT_SHA256" \
+  --evidence-sha256 "$SELECTED_EVIDENCE_SHA256"
+```
+
+The reviewer is stdlib-only and performs no connections, subprocess launches,
+remote actions or directory enumeration. All three fixed files are bounded to
+16 KiB, pinned by descriptors and rehashed before successful return; duplicate
+fields, noninteger numbers, unexpected fields, symlinks, hardlinks and special
+files are refused. It checks exact manifest/run binding, six empty account
+observations, server identity continuity, elected leader and cursor boundaries,
+ordered replay 1–3, and recorded foreign-scope assertions. Its summary omits
+private addresses and server IDs. Historical unversioned receipts are not
+silently upgraded; a new separately authorized run is needed for v2 review.
+
+These are sequential observations, not an atomic distributed snapshot; the
+reviewer checks recorded contracts, not authenticity or independent execution.
+The receipt does not prove that two failed socket observations cover every
+instant of the outage or that three private addresses correspond to distinct
+physical hosts. Physical-host inventory, operator stop/restart records and
+independent execution attestation remain necessary. No production, power-loss,
+throughput or durability SLA qualification is inferred. The existing routed
+namespace preflight and new deterministic observer/reviewer tests do not
+substitute for a physical multi-host failover run.
