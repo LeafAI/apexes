@@ -351,7 +351,7 @@ pub(super) mod tests {
         let slow_metrics = metrics.clone();
         let fast_metrics = metrics.clone();
         let slow_task = tokio::spawn(async move {
-            let _guard = slow_metrics.client_guard();
+            let _guard = slow_metrics.client_guard(false);
             let mut writer = Writer::new(slow, slow_metrics.clone());
             forward_live(
                 &mut writer,
@@ -362,7 +362,7 @@ pub(super) mod tests {
             .await
         });
         let fast_task = tokio::spawn(async move {
-            let _guard = fast_metrics.client_guard();
+            let _guard = fast_metrics.client_guard(false);
             let mut writer = Writer::new(fast, fast_metrics.clone());
             forward_live(
                 &mut writer,

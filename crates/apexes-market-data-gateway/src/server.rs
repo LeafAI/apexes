@@ -262,7 +262,10 @@ async fn market_handler(
 }
 
 async fn handle_socket(socket: WebSocket, query: MarketQuery, state: AppState) {
-    let _client_guard = state.gateway.metrics().client_guard();
+    let mut client_guard = state
+        .gateway
+        .metrics()
+        .client_guard(query.replay_from.is_some());
     let session = state.session_audit.as_ref().map(|audit| {
         SessionAudit::new(
             audit.clone(),
@@ -281,6 +284,7 @@ async fn handle_socket(socket: WebSocket, query: MarketQuery, state: AppState) {
         session.record("gateway_session_open", None).await;
     }
     let reason = forward_socket(socket, query, state, snapshots, receiver).await;
+    client_guard.set_end(reason);
     if let Some(session) = session {
         session.record("gateway_session_close", Some(reason)).await;
     }

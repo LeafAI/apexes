@@ -4,7 +4,7 @@
 use apexes_security::AuditLog;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionEnd {
     PeerClose,
     PeerEof,
@@ -18,7 +18,19 @@ pub(crate) enum SessionEnd {
 }
 
 impl SessionEnd {
-    fn label(self) -> &'static str {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::PeerClose,
+        Self::PeerEof,
+        Self::ReceiveFailed,
+        Self::SendFailed,
+        Self::SerializationFailed,
+        Self::ReplayUnavailable,
+        Self::ReplayFailed,
+        Self::Lagged,
+        Self::SourceClosed,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::PeerClose => "peer_close",
             Self::PeerEof => "peer_eof",
