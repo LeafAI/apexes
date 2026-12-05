@@ -504,3 +504,160 @@ fn drift_accepts_simulated_remaining_depth_without_confusing_it_with_a_live_quot
         );
     }
 }
+
+const CROSSING_PROBE: &str = r#"
+function on_market_event(event, ctx) {
+  let observed = 1;
+  if (ctx.modeled_crossing != null) {
+    observed = 2;
+    let c = ctx.modeled_crossing;
+    let buy = c.estimate("buy", 3);
+    let sell = c.estimate("sell", 2);
+    if (c.source == "simulated_top_of_book_and_frozen_taker_fee" &&
+        c.symbol == "BTCUSDT" && c.quote_currency == "USDT" &&
+        c.taker_fee_bps == 10 &&
+        buy.quantity == 3 && buy.fill_price == 101 && buy.quote_notional == 303 &&
+        buy.midpoint_crossing_cost == 3 && buy.taker_fee == 0.303 &&
+        buy.combined_cost == 3.303 &&
+        sell.quantity == 2 && sell.fill_price == 99 && sell.quote_notional == 198 &&
+        sell.midpoint_crossing_cost == 2 && sell.taker_fee == 0.198 &&
+        sell.combined_cost == 2.198 &&
+        c.estimate("buy", 3.01) == null &&
+        c.estimate("sell", 2.01) == null &&
+        c.estimate("buy", 0) == null && c.estimate("sell", -1) == null) {
+      observed = 3;
+    }
+    if (c.taker_fee_bps == 0 && buy.taker_fee == 0 && buy.combined_cost == 3) {
+      observed = 4;
+    }
+  }
+  return [{
+    symbol: event.symbol, venue: event.venue, asset_class: "spot",
+    side: "buy", order_type: "market", quantity: observed,
+  }];
+}
+"#;
+
+fn crossing_callback(
+    strategy: &mut DriftScriptStrategy,
+    event: &MarketEvent,
+    now: DateTime<Utc>,
+    book: Option<BookObservation>,
+    costs: Option<apexes_strategy::CostObservation>,
+    instruments: &[Instrument],
+) -> Decimal {
+    let rules = HashMap::new();
+    let ctx = StrategyContext {
+        positions: &HashMap::new(),
+        balances: &HashMap::new(),
+        open_orders: &HashMap::new(),
+        open_parent_orders: &HashMap::new(),
+        margin_status: &HashMap::new(),
+        now,
+        market: InstrumentContext::for_event(event, instruments, &rules),
+        book,
+        costs,
+        capital: None,
+        health: None,
+    };
+    let result = strategy.on_market_event(event, &ctx);
+    assert_eq!(result.len(), 1, "synthetic probe: {result:?}");
+    result[0].quantity
+}
+
+#[test]
+fn drift_modeled_crossing_uses_fill_side_and_frozen_taker_rate() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let mut strategy = load(CROSSING_PROBE);
+    let instruments = [instrument("BTCUSDT", Venue::Binance)];
+    let (_, book) = quote();
+    let book = simulated(&book, BookIntegrity::VerifiedRanges, Some(42));
+    let event = trade();
+    for (fee, expected) in [(dec!(10), dec!(3)), (Decimal::ZERO, dec!(4))] {
+        let costs =
+            apexes_strategy::CostObservation::from_frozen_rates(&instruments[0], dec!(1), fee)
+                .unwrap();
+        assert_eq!(
+            crossing_callback(
+                &mut strategy,
+                &event,
+                at(),
+                Some(book.clone()),
+                Some(costs),
+                &instruments
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+fn drift_modeled_crossing_never_combines_live_missing_or_mismatched_inputs() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let mut strategy = load(CROSSING_PROBE);
+    let instruments = [instrument("BTCUSDT", Venue::Binance)];
+    let costs =
+        apexes_strategy::CostObservation::from_frozen_rates(&instruments[0], dec!(1), dec!(10))
+            .unwrap();
+    let (tick, live) = quote();
+    let book = simulated(&live, BookIntegrity::VerifiedRanges, Some(42));
+    let event = trade();
+    let other = instrument("ETHUSDT", Venue::Binance);
+    let wrong_costs =
+        apexes_strategy::CostObservation::from_frozen_rates(&other, dec!(1), dec!(10)).unwrap();
+    let cases = [
+        (&tick, at(), Some(live), Some(costs.clone())),
+        (&event, at(), None, Some(costs.clone())),
+        (&event, at(), Some(book.clone()), None),
+        (&event, at(), Some(book.clone()), Some(wrong_costs)),
+        (
+            &event,
+            at() + TimeDelta::nanoseconds(1),
+            Some(book.clone()),
+            Some(costs.clone()),
+        ),
+        (
+            &event,
+            at(),
+            Some(BookObservation {
+                best_ask: None,
+                ..book.clone()
+            }),
+            Some(costs.clone()),
+        ),
+    ];
+    for (e, now, b, c) in cases {
+        assert_eq!(
+            crossing_callback(&mut strategy, e, now, b, c, &instruments),
+            dec!(1)
+        );
+    }
+    assert_eq!(
+        crossing_callback(
+            &mut strategy,
+            &event,
+            at(),
+            Some(book.clone()),
+            Some(costs.clone()),
+            &instruments
+        ),
+        dec!(3)
+    );
+    assert_eq!(
+        crossing_callback(
+            &mut strategy,
+            &event,
+            at(),
+            Some(book.clone()),
+            Some(costs.clone()),
+            &[]
+        ),
+        dec!(1)
+    );
+    assert_eq!(
+        crossing_callback(&mut strategy, &event, at(), Some(book), None, &instruments),
+        dec!(1)
+    );
+}
