@@ -12,6 +12,14 @@ viewer does not run a strategy, connect to an exchange, change registry
 pointers, or authorize promotion. The operator supplies the exact immutable
 experiment result ID rather than a mutable current-version pointer.
 
+The operator desktop shell also exposes a **Backtest reports** tab beside the
+launcher and open session consoles. It accepts an existing research-store
+directory, an exact primary result ID and an optional comparison result ID.
+Receipt verification and report decoding run on a dedicated background worker,
+separate from supervisor launch/stop work; switching between reports and
+session consoles does not close or reset a running session. The shell opens the
+store read-only and refuses to create a missing store directory.
+
 ## Evidence and semantics
 
 The loader calls `ResearchStore::inspect_result` to validate the result
@@ -61,11 +69,9 @@ The test suite builds actual immutable research receipts with synthetic
 economic outputs, verifies exact drawdown and return values, checks
 comparison and invalid input refusal, and drives a headless egui render
 of the comparison. Required workspace CI provisions the headless renderer.
-This is not a real-data or manual visual qualification. Integration
-with the operator launcher, full performance attribution/benchmark and
-walk-forward views, producer-specific schema versioning, large-report
-render latency and real-run visual review remain open. Feature 9.5
-is not marked done.
+This is not a real-data or manual visual qualification. Full performance attribution/benchmark and walk-forward views,
+producer-specific schema versioning, large-report render latency and real-run
+visual review remain open. Feature 9.5 is not marked done.
 
 ## Comparative performance and fill attribution
 
@@ -88,3 +94,10 @@ comparison rendering, exact time boundaries, multiple native fee currencies,
 rebates, unknown currency and overflow refusal. Strict Clippy for the report
 binary and integration target passed. Manual visual review and large-report
 render performance remain outstanding.
+
+2026-12-05: the operator shell gained a dedicated Backtest reports tab. It
+loads exact immutable result IDs on a worker separate from supervisor actions,
+refuses missing stores and incompatible comparisons, and embeds the same
+headless-tested report view without affecting open session consoles. The
+operator workspace, worker refusal paths and embedded headless render are
+covered by shell and report-workspace tests.

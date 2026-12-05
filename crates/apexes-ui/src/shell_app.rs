@@ -19,6 +19,7 @@ use crate::chrome::{self, Chrome};
 use crate::client::ConnectionStatus;
 use crate::operator_client::{OperatorClientConfig, run};
 use crate::operator_view::OperatorApp;
+use crate::report_workspace::ReportWorkspace;
 use crate::shell::{
     Effect, JobKind, ShellState, Worker, WorkerJob, WorkerResult, read_sessions, refresh_due,
 };
@@ -45,8 +46,10 @@ impl Drop for Console {
 pub struct ShellApp {
     supervisor: Supervisor,
     worker: Worker,
+    report_worker: Worker,
     runtime: tokio::runtime::Handle,
     shell: ShellState,
+    reports: ReportWorkspace,
     consoles: Vec<Console>,
     tabs: Tabs,
     chrome: Chrome,
@@ -64,13 +67,18 @@ impl ShellApp {
         chrome: Chrome,
     ) -> Self {
         let worker = Worker::spawn(supervisor.clone());
+        // Report loading can inspect up to 16 MiB of retained output. Keep it
+        // on a separate worker so it cannot delay launch/stop operations.
+        let report_worker = Worker::spawn(supervisor.clone());
         let mut shell = ShellState::default();
         shell.launcher.refresh_strategies();
         Self {
             supervisor,
             worker,
+            report_worker,
             runtime,
             shell,
+            reports: ReportWorkspace::default(),
             consoles: Vec::new(),
             tabs: Tabs::default(),
             chrome,
@@ -95,6 +103,14 @@ impl ShellApp {
 
     pub fn tabs(&self) -> &Tabs {
         &self.tabs
+    }
+
+    pub fn reports_mut(&mut self) -> &mut ReportWorkspace {
+        &mut self.reports
+    }
+
+    pub fn open_reports(&mut self) {
+        self.tabs.focus(View::Reports);
     }
 
     /// Opens a console for `info` and brings it forward. A session that is
@@ -158,6 +174,15 @@ impl ShellApp {
         for result in results {
             if let Some(launched) = self.shell.apply_result(result) {
                 self.open_console(&launched);
+            }
+        }
+        for result in self.report_worker.try_results() {
+            match result {
+                WorkerResult::BacktestReportLoaded { report } => self.reports.loaded(*report),
+                WorkerResult::BacktestReportFailed(message) => self.reports.failed(message),
+                _ => self
+                    .reports
+                    .failed("Unexpected report-worker result".into()),
             }
         }
         if changed {
@@ -226,6 +251,10 @@ impl ShellApp {
             let on_launcher = self.tabs.active() == &View::Launcher;
             if tab(ui, &palette, on_launcher, None, "Launcher").clicked() {
                 focus = Some(View::Launcher);
+            }
+            let on_reports = self.tabs.active() == &View::Reports;
+            if tab(ui, &palette, on_reports, None, "Backtest reports").clicked() {
+                focus = Some(View::Reports);
             }
             for console in &self.consoles {
                 let health = TabHealth::of(console.app.state());
@@ -300,6 +329,7 @@ impl ShellApp {
                     self.perform(effect, request);
                 }
             }
+            View::Reports => self.reports.show(ui, &self.report_worker),
             View::Console(id) => match self.consoles.iter_mut().find(|c| c.id == id) {
                 Some(console) => console.app.render(ui),
                 None => {
