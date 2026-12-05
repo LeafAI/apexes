@@ -71,3 +71,62 @@ campaign; the combined index requires distinct selected digests and
 file identities. The combined reviewer does not consume standalone
 summary JSON; it reopens and validates the selected source receipts
 and holds their descriptors through final cross-component rechecks.
+
+## Three-boundary leadership observations
+
+The campaign reviewer additionally preserves stream and consumer named
+leaders at the three already-validated receipt boundaries: before the
+outage, after recovery, and after final replay/acknowledgment checks.
+No collector, receipt schema, or selection manifest change is needed.
+The qualification index's v2 result includes the additive diagnostics;
+its v1 selection and output remain unchanged.
+
+For each role the observed path inventory coalesces identical triples in
+canonical node-label order. Its before-to-recovered projection must match
+the existing dense transition matrix exactly. The reviewer reports the
+recovered-to-final and before-to-final projections, final label counts,
+and a partition of paths into five mutually exclusive classes:
+
+- unchanged at all three boundaries;
+- changed at recovery only;
+- changed at the final boundary only;
+- recovered to a different label, then observed the initial label again;
+- three distinct observed labels.
+
+An unchanged label does not prove an election did not occur. A changed
+label does not count intervening elections or prove that a named server
+retained its identity. These observations never measure continuous
+leadership, failover duration, or production availability.
+
+### Receipt-local pairing
+
+Independent stream and consumer path histograms lose their association
+with each other. The campaign therefore retains one bounded observation
+per manifest selection, including both paths, the pending message's
+recorded delivery count, quiescence and signal-dispatch measurements.
+The index validates exact ordinal coverage, both role histograms, delivery
+ordering and timing extrema before producing joint matrices. It reports
+named stream/consumer leader pairs at each boundary, the joint path-class
+matrix and observed three-boundary same-label patterns. Selection
+ordinals refer to `selected_outage_receipts`, not execution chronology.
+
+The gap inventory lists final labels and joint pairs not present in the
+selection. Missing pairs are diagnostic gaps, not failed contracts or a
+requirement to manufacture every possible combination. No causal link
+between leadership and delivery attempts is established. The index does
+not merge these observations with external runs or the synthetic suite,
+and the baseline closure preserves the same nested evidence without
+adding stronger claims.
+
+The inputs remain the original pinned receipt bytes. Aggregates and
+receipt-local observations are generated within the reviewer, not
+accepted as externally supplied evidence. Regression tests exercise
+projection consistency, malformed/duplicate paths, receipt-local
+inventory and measurement mismatches, pairings with identical marginal
+histograms, manifest binding and propagation into the baseline closure.
+
+    python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p 'test*jetstream*outage*.py'
+
+This extends the offline evidence review only. Issue #240 remains open;
+independently witnessed physical multi-host recovery and operational
+qualification are outside this change.
