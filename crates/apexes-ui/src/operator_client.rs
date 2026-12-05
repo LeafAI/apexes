@@ -122,6 +122,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn request_carries_the_bearer_token() {
@@ -158,6 +159,75 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn commands_queued_during_reconnect_are_discarded_not_replayed() {
+        use futures::StreamExt;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (first_stream, _) = listener.accept().await.unwrap();
+            let mut first = accept_async(first_stream).await.unwrap();
+            first.close(None).await.unwrap();
+            drop(first);
+
+            let (second_stream, _) =
+                tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                    .await
+                    .expect("client should retry the engine connection")
+                    .unwrap();
+            let mut second = accept_async(second_stream).await.unwrap();
+            // A command queued while disconnected must not appear on this
+            // new connection. Ignore protocol pings; only command text is
+            // actionable at the engine boundary.
+            tokio::time::timeout(Duration::from_millis(250), async {
+                while let Some(frame) = second.next().await {
+                    match frame.unwrap() {
+                        Message::Text(text) => return Some(text.to_string()),
+                        Message::Close(_) => return None,
+                        _ => {}
+                    }
+                }
+                None
+            })
+            .await
+            .is_err()
+        });
+
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (status_tx, mut status_rx) = watch::channel(ConnectionStatus::default());
+        let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        let client = tokio::spawn(run(
+            OperatorClientConfig {
+                url: format!("ws://{address}/session/ws"),
+                token: None,
+            },
+            events_tx,
+            status_tx,
+            commands_rx,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if *status_rx.borrow() == ConnectionStatus::Reconnecting {
+                    break;
+                }
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the first closed socket should enter reconnect backoff");
+        commands_tx
+            .send(SessionCommand::ResumeTrading)
+            .expect("client command channel is open");
+
+        assert!(server.await.unwrap(), "stale ResumeTrading must not replay");
+        client.abort();
+        drop(events_rx);
     }
 
     #[test]

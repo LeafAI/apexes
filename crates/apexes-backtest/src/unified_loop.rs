@@ -5766,6 +5766,104 @@ mod tests {
         assert_eq!(report.trades[0].side, Side::Buy);
     }
 
+    /// Exercises the production Drift Script parameter store through the
+    /// unified loop's control channel. The first callback queues a SetParam
+    /// command, which the loop drains after dispatch; subsequent callbacks
+    /// must therefore submit the updated quantity, not the initial default.
+    #[test]
+    fn set_param_updates_drift_script_order_quantity_on_the_next_tick() {
+        use apexes_strategy::drift_dsl::DriftScriptStrategy;
+        use std::path::PathBuf;
+
+        struct SetParamDuringFirstTrade {
+            inner: DriftScriptStrategy,
+            command_tx: mpsc::UnboundedSender<SessionCommand>,
+            sent: bool,
+        }
+
+        impl Strategy for SetParamDuringFirstTrade {
+            fn on_market_event(
+                &mut self,
+                event: &MarketEvent,
+                ctx: &StrategyContext,
+            ) -> Vec<OrderIntent> {
+                if !self.sent && matches!(event, MarketEvent::Trade(_)) {
+                    self.sent = true;
+                    self.command_tx
+                        .send(SessionCommand::SetParam {
+                            name: "quantity".to_string(),
+                            value: dec!(0.02),
+                        })
+                        .expect("the unified loop still owns the control receiver");
+                }
+                self.inner.on_market_event(event, ctx)
+            }
+
+            fn current_params(&self) -> HashMap<String, Decimal> {
+                self.inner.current_params()
+            }
+
+            fn set_param(
+                &mut self,
+                name: &str,
+                value: Decimal,
+            ) -> Result<(), apexes_strategy::StrategyError> {
+                self.inner.set_param(name, value)
+            }
+        }
+
+        // DriftScriptStrategy construction uses a synchronous interpreter
+        // bootstrap, so load it before entering the Tokio runtime that drives
+        // the actual unified event loop below.
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/live_tuned_order.drift");
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+        // Mirror apexes-engine's production bootstrap: enter the runtime so
+        // Handle::current and spawned services work, but drive the outer loop
+        // with futures::executor to avoid nested Tokio block_on panics inside
+        // DriftScriptStrategy's synchronous callbacks.
+        let _runtime_guard = runtime.enter();
+        let inner = DriftScriptStrategy::from_file(&fixture)
+            .expect("the live-tuned order fixture must parse and initialize");
+        futures::executor::block_on(async {
+            let (control_handle, command_tx, snapshot_rx) =
+                ControlHandle::new(std::time::Duration::ZERO, empty_session_snapshot());
+            let config = UnifiedLoopConfig {
+                control: Some(control_handle),
+                ..unified_loop_config(dec!(10000), None, HashMap::new())
+            };
+            let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+            let report = run(
+                config,
+                zero_cost_model(None),
+                vec![
+                    depth_snapshot(t0),
+                    trade_event(dec!(100), t0 + Duration::seconds(1)),
+                    trade_event(dec!(100), t0 + Duration::seconds(2)),
+                    trade_event(dec!(100), t0 + Duration::seconds(3)),
+                ],
+                SetParamDuringFirstTrade {
+                    inner,
+                    command_tx,
+                    sent: false,
+                },
+            )
+            .await;
+
+            assert!(
+                report.trades.len() == 3,
+                "expected the initial order and both live-tuned orders to fill: {:?}",
+                report.trades
+            );
+            assert_eq!(report.trades[0].quantity, dec!(0.01));
+            assert_eq!(report.trades[1].quantity, dec!(0.02));
+            assert_eq!(
+                snapshot_rx.borrow().params.get("quantity"),
+                Some(&dec!(0.02))
+            );
+        });
+    }
+
     /// Regression guard for this task itself: `control: None` (the
     /// default at every pre-existing call site) must behave exactly
     /// like the pre-this-task code -- a fixed, known-good numeric

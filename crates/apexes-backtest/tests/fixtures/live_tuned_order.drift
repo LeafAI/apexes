@@ -1,0 +1,14 @@
+function on_market_event(event, ctx) {
+  let quantity = param("quantity", 0.01);
+  if (event.price > 0) {
+    return [{
+      symbol: event.symbol,
+      venue: event.venue,
+      asset_class: "perpetual",
+      side: "buy",
+      order_type: "market",
+      quantity: quantity,
+    }];
+  }
+  return [];
+}

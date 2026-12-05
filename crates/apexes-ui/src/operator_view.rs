@@ -850,6 +850,14 @@ fn params(
         &palette,
         "Type a new value and press Set: it applies from the next market event, without a restart.",
     ));
+    for (name, requested) in &state.pending_params {
+        ui.colored_label(
+            palette.warn,
+            format!(
+                "{name}: waiting for engine confirmation of {requested}; sending a command is not proof it was applied"
+            ),
+        );
+    }
     ui.add_space(6.0);
     let can = state.can_command();
     let mut to_set: Option<String> = None;

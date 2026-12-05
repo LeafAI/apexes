@@ -108,6 +108,9 @@ pub struct OperatorState {
     pub pending: Option<OperatorAction>,
     /// Text being typed into each parameter's edit box.
     pub param_edits: BTreeMap<String, String>,
+    /// Values sent to the engine but not yet confirmed by a later snapshot.
+    /// Enqueueing a command is not proof that the strategy accepted it.
+    pub pending_params: BTreeMap<String, Decimal>,
     /// Which chart the card shows. Kept here so it survives tab switches.
     pub chart: crate::chart_view::ChartView,
     /// The engine this console talks to, for the connection's hover text.
@@ -124,6 +127,7 @@ impl OperatorState {
             // Whatever was awaiting confirmation belongs to a session we
             // can no longer vouch for; a stale status must not linger.
             self.pending = None;
+            self.pending_params.clear();
             self.status = None;
         }
     }
@@ -137,6 +141,16 @@ impl OperatorState {
                 // Keep half-typed edits for params that still exist.
                 self.param_edits
                     .retain(|name, _| snapshot.params.contains_key(name));
+                // A SetParam is confirmed only when a subsequent engine
+                // snapshot publishes the exact requested value. A stale
+                // value remains visibly pending; a removed parameter is no
+                // longer a valid confirmation target.
+                self.pending_params.retain(|name, expected| {
+                    snapshot
+                        .params
+                        .get(name)
+                        .is_some_and(|observed| observed != expected)
+                });
                 if self.connected() {
                     self.monitoring.observe_snapshot(&snapshot);
                 }
@@ -226,6 +240,13 @@ impl OperatorState {
         let Some(text) = self.param_edits.get(name) else {
             return self.refuse("nothing typed for that parameter");
         };
+        if !self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.params.contains_key(name))
+        {
+            return self.refuse("parameter is no longer present in the engine snapshot");
+        }
         match text.trim().parse::<Decimal>() {
             Ok(value) => {
                 let result = self.request(OperatorAction::SetParam {
@@ -234,6 +255,7 @@ impl OperatorState {
                 });
                 if matches!(result, Requested::Send(_)) {
                     self.param_edits.remove(name);
+                    self.pending_params.insert(name.to_string(), value);
                 }
                 result
             }
@@ -439,6 +461,17 @@ mod tests {
             })
         );
         assert!(s.param_edits.is_empty(), "sent edit is cleared");
+        assert_eq!(s.pending_params.get("threshold"), Some(&dec!(7.5)));
+        s.apply(SessionMessage::Snapshot(snapshot(
+            &[("threshold", dec!(5))],
+            false,
+        )));
+        assert_eq!(s.pending_params.get("threshold"), Some(&dec!(7.5)));
+        s.apply(SessionMessage::Snapshot(snapshot(
+            &[("threshold", dec!(7.5))],
+            false,
+        )));
+        assert!(!s.pending_params.contains_key("threshold"));
 
         s.param_edits.insert("threshold".into(), "abc".into());
         assert!(matches!(
@@ -483,6 +516,39 @@ mod tests {
         assert!(!s.paused());
         s.apply(SessionMessage::Snapshot(snapshot(&[], true)));
         assert!(s.paused());
+    }
+    #[test]
+    fn pending_parameter_confirmation_never_crosses_a_disconnect() {
+        let mut s = operator();
+        s.apply(SessionMessage::Snapshot(snapshot(
+            &[("threshold", dec!(5))],
+            false,
+        )));
+        s.param_edits.insert("threshold".into(), "7".into());
+        assert!(matches!(
+            s.request_set_param("threshold"),
+            Requested::Send(SessionCommand::SetParam { .. })
+        ));
+        assert!(s.pending_params.contains_key("threshold"));
+
+        s.set_connection(ConnectionStatus::Disconnected);
+        assert!(s.pending_params.is_empty());
+    }
+
+    #[test]
+    fn removed_parameter_is_not_sent_from_a_stale_edit_box() {
+        let mut s = operator();
+        s.apply(SessionMessage::Snapshot(snapshot(
+            &[("threshold", dec!(5))],
+            false,
+        )));
+        s.param_edits.insert("threshold".into(), "7".into());
+        s.apply(SessionMessage::Snapshot(snapshot(&[], false)));
+        assert!(matches!(
+            s.request_set_param("threshold"),
+            Requested::Refused(_)
+        ));
+        assert!(s.pending_params.is_empty());
     }
 }
 
