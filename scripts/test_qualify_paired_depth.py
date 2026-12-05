@@ -156,6 +156,38 @@ class QualificationTests(unittest.TestCase):
             paired.qualify(args)
         self.assertFalse(args.output.exists())
 
+    def test_shared_prepublication_recheck_blocks_pair_on_late_mutation(self):
+        args = arguments(self.root)
+        original = paired.review_market
+        def mutate(prepared, market, symbol, selected_digest):
+            result = original(prepared, market, symbol, selected_digest)
+            # The shared review has a parent directory; the individual
+            # acquisition review opens each market as its own root.
+            if prepared.directory.parent is not None and market == "usd_m_perpetual":
+                path = args.output / "spot" / "replay.json"
+                replacement = self.root / "same-replay"
+                replacement.write_bytes(path.read_bytes())
+                os.replace(replacement, path)
+            return result
+        with patch.object(paired, "review_market", side_effect=mutate):
+            with self.assertRaises(ValueError):
+                paired.qualify(args)
+        self.assertFalse((args.output / paired.PAIR_NAME).exists())
+
+    def test_final_review_refuses_tampering_after_publication(self):
+        args = arguments(self.root)
+        original = paired.verify_pair
+        def mutate(root, selected_digest):
+            self.assertTrue((root / paired.PAIR_NAME).exists())
+            path = root / "spot" / "replay.json"
+            path.write_bytes(path.read_bytes() + b" ")
+            return original(root, selected_digest)
+        with patch.object(paired, "verify_pair", side_effect=mutate):
+            with self.assertRaises(ValueError):
+                paired.qualify(args)
+        # An ambiguous published marker is not a successful report.
+        self.assertTrue((args.output / paired.PAIR_NAME).exists())
+
     def test_missing_store_refused_before_output(self):
         args = arguments(self.root)
         with patch.dict(os.environ, clear=True), self.assertRaises(acquisition.AcquisitionError):
@@ -267,8 +299,126 @@ class ReviewTests(unittest.TestCase):
             self.marker.write_bytes(self.marker.read_bytes() + b" ")
             return result
         with patch.object(paired, "review_market", side_effect=mutate):
-            with self.assertRaises(acquisition.AcquisitionError):
+            with self.assertRaises(ValueError):
                 paired.verify_pair(self.root, self.expected)
+
+    def mutate_during_market(self, selected_market, mutate):
+        original = paired.review_market
+        calls = []
+        def wrapped(prepared, market, symbol, selected_digest):
+            result = original(prepared, market, symbol, selected_digest)
+            calls.append(market)
+            if market == selected_market:
+                mutate()
+            return result
+        with patch.object(paired, "review_market", side_effect=wrapped):
+            with self.assertRaises((ValueError, OSError)):
+                paired.verify_pair(self.root, self.expected)
+        self.assertIn(selected_market, calls)
+
+    def test_late_same_bytes_spot_leaf_replacement_during_perpetual_review(self):
+        path = self.root / "spot" / "replay.json"
+        def replace():
+            replacement = self.root.parent / "same-bytes"
+            replacement.write_bytes(path.read_bytes())
+            os.replace(replacement, path)
+        self.mutate_during_market("usd_m_perpetual", replace)
+
+    def test_future_market_leaf_already_pinned_before_spot_validation(self):
+        path = self.root / "usd_m_perpetual" / "qualified.json"
+        def replace():
+            replacement = self.root.parent / "same-bytes"
+            replacement.write_bytes(path.read_bytes())
+            os.replace(replacement, path)
+        self.mutate_during_market("spot", replace)
+
+    def test_future_market_selection_already_pinned(self):
+        path = self.root / "usd_m_perpetual" / "selection.json"
+        def replace():
+            replacement = self.root.parent / "same-selection"
+            replacement.write_bytes(path.read_bytes())
+            os.replace(replacement, path)
+        self.mutate_during_market("spot", replace)
+
+    def test_previously_reviewed_receipt_replaced_during_second_market(self):
+        receipt = self.root / "spot" / "receipts" / (RUN_ID + ".jsonl")
+        def replace():
+            replacement = self.root.parent / "same-receipt"
+            replacement.write_bytes(receipt.read_bytes())
+            os.replace(replacement, receipt)
+        self.mutate_during_market("usd_m_perpetual", replace)
+
+    def test_previously_reviewed_receipt_directory_replaced(self):
+        directory = self.root / "spot" / "receipts"
+        def replace():
+            saved = self.root.parent / "old-receipts"
+            directory.rename(saved)
+            shutil.copytree(saved, directory)
+        self.mutate_during_market("usd_m_perpetual", replace)
+
+    def test_previously_reviewed_market_directory_replaced(self):
+        directory = self.root / "spot"
+        def replace():
+            saved = self.root.parent / "old-market"
+            directory.rename(saved)
+            shutil.copytree(saved, directory)
+        self.mutate_during_market("usd_m_perpetual", replace)
+
+    def test_same_bytes_pair_marker_replaced_during_review(self):
+        def replace():
+            replacement = self.root.parent / "same-marker"
+            replacement.write_bytes(self.marker.read_bytes())
+            os.replace(replacement, self.marker)
+        self.mutate_during_market("usd_m_perpetual", replace)
+
+    def test_late_in_place_spot_bytes_changed_even_if_metadata_coalesces(self):
+        from depth_evidence_pinning import identity
+        import depth_evidence_pinning as pinning
+        path = self.root / "spot" / "replay.json"
+        def mutate():
+            raw = path.read_bytes()
+            path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+        # The final content check must not depend on timestamp precision.
+        with patch.object(pinning, "identity", side_effect=lambda info: identity(info)[:5]):
+            self.mutate_during_market("usd_m_perpetual", mutate)
+
+    def test_missing_future_leaf_refused_before_any_market_validation(self):
+        (self.root / "usd_m_perpetual" / "instrument.json").unlink()
+        with patch.object(paired, "review_market") as semantic:
+            with self.assertRaises(OSError):
+                paired.verify_pair(self.root, self.expected)
+            semantic.assert_not_called()
+
+    def test_both_closures_pinned_before_first_semantic_validation(self):
+        from depth_evidence_pinning import Directory
+        original = paired.review_market
+        snapshots = []
+        def inspect(prepared, market, symbol, selected_digest):
+            parent = prepared.directory.parent
+            self.assertIsInstance(parent, Directory)
+            self.assertEqual(set(parent.children), set(paired.MARKETS))
+            self.assertEqual(set(parent.leaves), {paired.PAIR_NAME})
+            descriptors = [parent.fd, parent.leaves[paired.PAIR_NAME].fd]
+            for directory in parent.children.values():
+                self.assertEqual(len(directory.leaves), 5)
+                self.assertEqual(set(directory.children), {"receipts"})
+                receipts = directory.children["receipts"]
+                self.assertEqual(len(receipts.leaves), 1)
+                descriptors.extend([directory.fd, receipts.fd])
+                descriptors.extend(leaf.fd for leaf in directory.leaves.values())
+                descriptors.extend(leaf.fd for leaf in receipts.leaves.values())
+            self.assertEqual(len(set(descriptors)), 18)
+            for fd in descriptors:
+                os.fstat(fd)
+            snapshots.append(descriptors)
+            return original(prepared, market, symbol, selected_digest)
+        with patch.object(paired, "review_market", side_effect=inspect):
+            result = paired.verify_pair(self.root, self.expected)
+        self.assertEqual(result, self.report)
+        self.assertEqual(snapshots[0], snapshots[1])
+        for fd in snapshots[0]:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
 
     def test_cli_success_and_failure(self):
         for expected, status in ((self.expected, 0), ("0"*64, 1)):

@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
 """Offline review of a selected public-depth acquisition; no store or subprocess."""
 import argparse
-from contextlib import contextmanager
-import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import sys
@@ -14,7 +11,7 @@ from acquire_depth_evidence import (AcquisitionError, MAX_ARTIFACT_BYTES,
                                     MAX_INSTRUMENT_BYTES, MAX_JOURNAL_BYTES,
                                     parse_json, validate_bundle, validate_completion,
                                     validate_replay)
-from production_release_gate import identity, open_directory, read_regular
+from depth_evidence_pinning import pinned_directory
 
 MAX_SELECTION = 16 * 1024
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -60,94 +57,68 @@ def validate_selection(selection):
 
 
 class Review:
-    def __init__(self, root, root_fd, receipts_fd):
-        self.root = root
-        self.root_fd = root_fd
-        self.receipts_fd = receipts_fd
-        self.root_before = identity(os.fstat(root_fd))
-        self.receipts_before = identity(os.fstat(receipts_fd))
-        self.observed = {}
+    """Prepare a selected closure before any large artifact is read."""
+
+    def __init__(self, directory, selected_digest):
+        require(valid_digest(selected_digest), "invalid selected digest")
+        self.directory = directory
+        self.selected_digest = selected_digest
+        self.selection = validate_selection(parse_json(directory.read(
+            "selection.json", MAX_SELECTION, selected_digest)))
+        self.receipts = directory.child("receipts")
+        self.limits = paths(self.selection["run_id"])
+        # Pin every selected leaf now, not at first semantic use. A paired
+        # review can prepare both closures before reading either large bundle.
+        for relative in self.limits:
+            parent, name = self.location(relative)
+            parent.pin(name)
 
     def location(self, relative):
         if relative.startswith("receipts/"):
-            return self.receipts_fd, relative.split("/", 1)[1]
-        return self.root_fd, relative
+            return self.receipts, relative.split("/", 1)[1]
+        return self.directory, relative
 
-    def read(self, relative, limit, expected):
+    def read(self, relative):
         parent, name = self.location(relative)
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        try:
-            before = identity(os.fstat(fd))
-            raw = bytearray()
-            read_regular(fd, limit, raw.extend)
-            require(hashlib.sha256(raw).hexdigest() == expected, "selected digest mismatch")
-            require(before == identity(os.fstat(fd)) == identity(os.stat(name, dir_fd=parent, follow_symlinks=False)),
-                    "selected artifact changed")
-            self.observed[relative] = before
-            return bytes(raw)
-        finally:
-            os.close(fd)
-
-    def recheck(self):
-        for relative, before in self.observed.items():
-            parent, name = self.location(relative)
-            require(identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) == before,
-                    "previously reviewed artifact changed")
-        require(self.receipts_before == identity(os.fstat(self.receipts_fd)) ==
-                identity(os.stat("receipts", dir_fd=self.root_fd, follow_symlinks=False)), "receipt directory changed")
-        require(self.root_before == identity(os.fstat(self.root_fd)) == identity(self.root.lstat()), "capture root changed")
+        return parent.read(name, self.limits[relative], self.selection["sha256"][relative])
 
 
-@contextmanager
-def pinned_review(root):
-    root = Path(root).absolute()
-    fd = open_directory(root)
-    try:
-        receipts = open_directory("receipts", dir_fd=fd)
-        try:
-            review = Review(root, fd, receipts)
-            yield review
-            review.recheck()
-        finally:
-            os.close(receipts)
-    finally:
-        os.close(fd)
+def verify_prepared(prepared, *, instrument_validator=None):
+    selection = prepared.selection
+    run_id, symbol, market = (selection[key] for key in ("run_id", "symbol", "market"))
+    completion = parse_json(prepared.read("completion.json"))
+    journal = prepared.read(f"receipts/{run_id}.jsonl")
+    # A copied capture can be reviewed in a new directory. The original
+    # recorded path is a label only, never an input locator.
+    recorded = Path(completion["receipt_path"])
+    require(recorded.is_absolute() and recorded.parent.name == "receipts"
+            and recorded.name == f"{run_id}.jsonl" and ".." not in recorded.parts,
+            "invalid original receipt path")
+    observed_id, _, _ = validate_completion(completion, recorded.parent, symbol, market, raw=journal)
+    require(observed_id == run_id, "completion identity mismatch")
+    instrument = parse_json(prepared.read("instrument.json"))
+    require(type(instrument) is dict, "invalid instrument envelope")
+    if instrument_validator is not None:
+        instrument_validator(instrument, market, symbol)
+    bundle = parse_json(prepared.read("qualified.json"))
+    dataset = validate_bundle(bundle, journal, run_id, symbol, market)
+    del bundle, journal
+    require(dataset["event_count"] == selection["event_count"], "selected event count mismatch")
+    replay = parse_json(prepared.read("replay.json"))
+    validate_replay(replay, dataset)
+    return {"schema_version": 1, "kind": "offline_depth_selection_review",
+            "selection_sha256": prepared.selected_digest, "run_id": run_id, "symbol": symbol, "market": market,
+            "event_count": selection["event_count"], "artifact_bytes_verified": True,
+            "retained_contract_verified": True, "replay_executed": False,
+            "upstream_completeness_verified": False, "independently_attested": False,
+            "deployment_authorized": False}
 
 
 def verify(root, selected_digest, *, instrument_validator=None):
     require(valid_digest(selected_digest), "invalid selected digest")
-    with pinned_review(root) as review:
-        selection = validate_selection(parse_json(review.read("selection.json", MAX_SELECTION, selected_digest)))
-        run_id, symbol, market = (selection[key] for key in ("run_id", "symbol", "market"))
-        limits = paths(run_id)
-        def read(relative):
-            return review.read(relative, limits[relative], selection["sha256"][relative])
-        completion = parse_json(read("completion.json"))
-        journal = read(f"receipts/{run_id}.jsonl")
-        # A copied capture can be reviewed in a new directory. The original
-        # recorded path is a label only, never an input locator.
-        recorded = Path(completion["receipt_path"])
-        require(recorded.is_absolute() and recorded.parent.name == "receipts"
-                and recorded.name == f"{run_id}.jsonl" and ".." not in recorded.parts,
-                "invalid original receipt path")
-        observed_id, _, _ = validate_completion(completion, recorded.parent, symbol, market, raw=journal)
-        require(observed_id == run_id, "completion identity mismatch")
-        instrument = parse_json(read("instrument.json"))
-        require(type(instrument) is dict, "invalid instrument envelope")
-        if instrument_validator is not None:
-            instrument_validator(instrument, market, symbol)
-        bundle = parse_json(read("qualified.json"))
-        dataset = validate_bundle(bundle, journal, run_id, symbol, market)
-        del bundle, journal
-        require(dataset["event_count"] == selection["event_count"], "selected event count mismatch")
-        replay = parse_json(read("replay.json"))
-        validate_replay(replay, dataset)
-        return {"schema_version": 1, "kind": "offline_depth_selection_review",
-                "selection_sha256": selected_digest, "run_id": run_id, "symbol": symbol, "market": market,
-                "event_count": selection["event_count"], "artifact_bytes_verified": True,
-                "retained_contract_verified": True, "replay_executed": False,
-                "upstream_completeness_verified": False, "independently_attested": False,
-                "deployment_authorized": False}
+    with pinned_directory(root) as directory:
+        return verify_prepared(Review(directory, selected_digest),
+                               instrument_validator=instrument_validator)
 
 
 def main():
