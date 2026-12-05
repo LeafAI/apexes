@@ -287,6 +287,26 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     assert_eq!(ems_receipt.parent_callbacks.len(), 1);
     assert_eq!(ems_receipt.parent_callbacks[0].intent_ordinal, 1);
     assert_eq!(ems_receipt.parent_callbacks[0].phase, "completed");
+    let predecessor =
+        RecoverySelection::new(OWNER_SHA256.into(), previous.clone(), HashMap::new()).unwrap();
+    let coherent_selection =
+        apexes_live_trading::CoherentRecoverySelection::new(predecessor, receipt.clone())
+            .expect("v2 EMS boundary must be independently selectable");
+    assert_eq!(coherent_selection.receipt(), &receipt);
+    let directory =
+        std::env::temp_dir().join(format!("apexes-ems-v2-selection-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let selected_path = directory.join("selected.json");
+    coherent_selection.write_new(&selected_path).unwrap();
+    let reopened = apexes_live_trading::CoherentRecoverySelection::read(&selected_path).unwrap();
+    assert_eq!(reopened.receipt(), &receipt);
+    let mut malformed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&selected_path).unwrap()).unwrap();
+    malformed["boundary"]["ems"]["parent_callbacks"][0]["phase"] = serde_json::json!("scheduling");
+    let malformed_path = directory.join("malformed.json");
+    std::fs::write(&malformed_path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+    assert!(apexes_live_trading::CoherentRecoverySelection::read(&malformed_path).is_err());
+    std::fs::remove_dir_all(directory).unwrap();
     let parent =
         uuid::Uuid::parse_str(&ems_receipt.parent_callbacks[0].parent_id.to_string()).unwrap();
     let parent_row: (String, rust_decimal::Decimal, bool, Option<uuid::Uuid>, Option<rust_decimal::Decimal>) = sqlx::query_as(
@@ -313,12 +333,29 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     assert_eq!(links, 1);
 
     let mut verifier = fixture.store().await;
-    assert!(matches!(
-        verifier
-            .inspect_coherent_recovery(&previous, &receipt, OWNER_SHA256, &fixture.url)
-            .await,
-        Err(apexes_oms::CheckpointStoreError::Boundary)
-    ));
+    let snapshot = verifier
+        .inspect_coherent_recovery(&previous, &receipt, OWNER_SHA256, &fixture.url)
+        .await
+        .expect("v2 inspection must include the verified EMS journal boundary");
+    assert_eq!(snapshot.orders.len(), 1);
+    assert_eq!(snapshot.orders[0].id, child);
+    assert_eq!(snapshot.fills.len(), 1);
+    assert!(snapshot.accepted_intents.is_empty());
+    assert_eq!(snapshot.fill_delivery_order.len(), 1);
+    assert_eq!(snapshot.terminal_delivery_order, vec![child.0]);
+    let ems_snapshot = snapshot.ems.as_ref().expect("v2 EMS rows must be returned");
+    assert_eq!(ems_snapshot.receipt, *ems_receipt);
+    assert_eq!(ems_snapshot.parents.len(), 1);
+    assert_eq!(ems_snapshot.child_links.len(), 1);
+    assert_eq!(ems_snapshot.allocations.len(), 1);
+    ems_snapshot.verify().unwrap();
+    let mut tampered_snapshot = ems_snapshot.clone();
+    tampered_snapshot.parents[0] = tampered_snapshot.parents[0].replace("Completed", "Cancelled");
+    assert!(tampered_snapshot.verify().is_err());
+    let parent_json: serde_json::Value = serde_json::from_str(&ems_snapshot.parents[0]).unwrap();
+    let child_link: serde_json::Value = serde_json::from_str(&ems_snapshot.child_links[0]).unwrap();
+    assert_eq!(parent_json["id"], parent.to_string());
+    assert_eq!(child_link["child_order_id"], child.0.to_string());
     verifier.verify_coherent_boundary(&receipt).await.unwrap();
     sqlx::query("UPDATE parent_orders SET failure_reason='post-publication mutation' WHERE id=$1")
         .bind(parent)
@@ -327,6 +364,12 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         .unwrap();
     assert!(matches!(
         verifier.verify_coherent_boundary(&receipt).await,
+        Err(apexes_oms::CheckpointStoreError::JournalChanged)
+    ));
+    assert!(matches!(
+        verifier
+            .inspect_coherent_recovery(&previous, &receipt, OWNER_SHA256, &fixture.url)
+            .await,
         Err(apexes_oms::CheckpointStoreError::JournalChanged)
     ));
     drop(verifier);

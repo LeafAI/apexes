@@ -14,7 +14,8 @@ mod coherent_checkpoint;
 mod recovery_turnover;
 pub(crate) use coherent_checkpoint::CompletedPrefix;
 pub use coherent_checkpoint::{
-    BatchCommitState, BatchPublicationError, CoherentRecoverySnapshot, RollbackBatchMember,
+    BatchCommitState, BatchPublicationError, CoherentRecoverySnapshot, EmsRecoverySnapshot,
+    RollbackBatchMember,
 };
 pub use coherent_checkpoint::{
     CoherentCheckpointReceipt, EmsCheckpointReceipt, EmsParentCallbackReceipt,

@@ -395,7 +395,7 @@ async fn ems_checkpoint_witness(
                 o.ems_parent_id,o.ems_dispatch_id,o.symbol,o.venue,o.side,o.asset_class,o.quantity,
                 o.status,o.submission_state,o.exchange_order_id,o.terminal_delivery_seq
          FROM parent_order_children c JOIN orders o ON o.id=c.child_order_id
-         ORDER BY c.parent_order_id,c.sequence_number,c.child_order_id",
+         ORDER BY c.parent_order_id,c.child_order_id",
     )
     .fetch_all(&mut **tx)
     .await?;
@@ -1446,10 +1446,14 @@ impl OrderStore {
         owner_sha256: &str,
         ems_postgres_url: &str,
     ) -> Result<CoherentRecoverySnapshot> {
-        // Version 2 proves an atomic EMS callback boundary, but its state
-        // application/replay protocol is intentionally not part of this
-        // read-only direct-order snapshot API.
-        if expected.version != 1 || expected.ems.is_some() {
+        // The boundary witness validates direct OMS rows and, for v2,
+        // the complete EMS parent/child/allocation journal plus the exact
+        // callback prefix. Snapshot all OMS orders/fills only after that
+        // combined witness has been re-derived under the same journal lock.
+        if !matches!(expected.version, 1 | 2)
+            || (expected.version == 1 && expected.ems.is_some())
+            || (expected.version == 2 && expected.ems.is_none())
+        {
             return Err(CheckpointStoreError::Boundary);
         }
         let url_hash: [u8; 32] = Sha256::digest(ems_postgres_url.as_bytes()).into();
@@ -1487,6 +1491,187 @@ impl OrderStore {
 
 /// Exact journal and envelope selected by a read-only inspection.
 /// Not an exchange reconciliation result or permission to trade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmsRecoverySnapshot {
+    /// Exact v2 witness independently selected by the caller.
+    pub receipt: EmsCheckpointReceipt,
+    /// Canonical JSONB text for parent rows in UUID order. Keep text so
+    /// PostgreSQL NUMERIC values are never rounded through JSON f64.
+    pub parents: Vec<String>,
+    /// Canonical JSONB text for parent-child link rows in parent/child UUID order.
+    pub child_links: Vec<String>,
+    /// Canonical JSONB text for capital-allocation rows in UUID order.
+    pub allocations: Vec<String>,
+}
+
+impl EmsRecoverySnapshot {
+    /// Recompute the v2 EMS journal digest without a database. Canonical
+    /// JSONB text preserves NUMERIC precision and is hashed byte-for-byte.
+    pub fn verify(&self) -> Result<()> {
+        fn row_uuid(row: &serde_json::Value, field: &str) -> Result<Uuid> {
+            row.get(field)
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .ok_or(CheckpointStoreError::Corrupt)
+        }
+
+        fn row_text<'a>(row: &'a serde_json::Value, field: &str) -> Result<&'a str> {
+            row.get(field)
+                .and_then(serde_json::Value::as_str)
+                .ok_or(CheckpointStoreError::Corrupt)
+        }
+        fn hash_row(digest: &mut Sha256, id: Uuid, bytes: &[u8]) {
+            digest.update(id.as_bytes());
+            digest.update(Sha256::digest(bytes));
+        }
+
+        let receipt = &self.receipt;
+        if receipt.parent_count <= 0
+            || receipt.parent_count > 2048
+            || receipt.child_count < 0
+            || receipt.child_count > MAX_JOURNAL_ROWS
+            || receipt.allocation_count != receipt.parent_count
+            || self.parents.len() as i64 != receipt.parent_count
+            || self.child_links.len() as i64 != receipt.child_count
+            || self.allocations.len() as i64 != receipt.allocation_count
+            || receipt.journal_sha256.len() != 64
+            || !receipt
+                .journal_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(CheckpointStoreError::Corrupt);
+        }
+
+        let mut digest = Sha256::new();
+        digest.update(b"apexes-coherent-ems-journal-v1\0parents\0");
+        digest.update(receipt.parent_count.to_be_bytes());
+        let mut parent_ids = Vec::with_capacity(self.parents.len());
+        let mut callback_intents = HashSet::with_capacity(receipt.parent_callbacks.len());
+        if receipt.parent_callbacks.len() != self.parents.len()
+            || receipt.parent_callbacks.iter().any(|callback| {
+                callback.parent_id.is_nil()
+                    || callback.intent_ordinal == 0
+                    || !matches!(
+                        callback.phase.as_str(),
+                        "completed" | "cancelled" | "failed"
+                    )
+                    || !callback_intents.insert(callback.intent_ordinal)
+            })
+        {
+            return Err(CheckpointStoreError::Corrupt);
+        }
+        for (text, callback) in self.parents.iter().zip(&receipt.parent_callbacks) {
+            let row: serde_json::Value =
+                serde_json::from_str(text).map_err(|_| CheckpointStoreError::Corrupt)?;
+            let id = row_uuid(&row, "id")?;
+            let status_phase = match row_text(&row, "status")? {
+                "Completed" => "completed",
+                "Cancelled" => "cancelled",
+                "Failed" => "failed",
+                _ => return Err(CheckpointStoreError::Corrupt),
+            };
+            let intent_ordinal = row
+                .get("intent_ordinal")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or(CheckpointStoreError::Corrupt)?;
+            let dispatch_pending = row
+                .get("dispatch_pending")
+                .and_then(serde_json::Value::as_bool)
+                .ok_or(CheckpointStoreError::Corrupt)?;
+            if parent_ids.last().is_some_and(|previous| *previous >= id)
+                || callback.parent_id != id
+                || callback.phase != status_phase
+                || callback.intent_ordinal != intent_ordinal
+                || row
+                    .get("intent_scope")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none()
+                || dispatch_pending
+                || !row
+                    .get("pending_dispatch_id")
+                    .is_some_and(serde_json::Value::is_null)
+                || !row
+                    .get("pending_dispatch_quantity")
+                    .is_some_and(serde_json::Value::is_null)
+            {
+                return Err(CheckpointStoreError::Corrupt);
+            }
+            parent_ids.push(id);
+            hash_row(&mut digest, id, text.as_bytes());
+        }
+
+        let parent_set: HashSet<Uuid> = parent_ids.iter().copied().collect();
+        digest.update(b"\0children\0");
+        digest.update(receipt.child_count.to_be_bytes());
+        let mut previous_link: Option<(Uuid, Uuid)> = None;
+        let mut sequences = HashMap::<Uuid, HashSet<i64>>::new();
+        let mut dispatch_ids = HashSet::with_capacity(self.child_links.len());
+        for link_text in &self.child_links {
+            let link: serde_json::Value =
+                serde_json::from_str(link_text).map_err(|_| CheckpointStoreError::Corrupt)?;
+            let parent = row_uuid(&link, "parent_order_id")?;
+            let child = row_uuid(&link, "child_order_id")?;
+            let dispatch = row_uuid(&link, "dispatch_id")?;
+            let sequence = link
+                .get("sequence_number")
+                .and_then(serde_json::Value::as_i64)
+                .filter(|value| *value >= 0)
+                .ok_or(CheckpointStoreError::Corrupt)?;
+            let key = (parent, child);
+            let parent_sequences = sequences.entry(parent).or_default();
+            if !parent_sequences.insert(sequence)
+                || !dispatch_ids.insert(dispatch)
+                || previous_link.is_some_and(|previous| previous >= key)
+                || !parent_set.contains(&parent)
+            {
+                return Err(CheckpointStoreError::Corrupt);
+            }
+            previous_link = Some(key);
+            digest.update(parent.as_bytes());
+            digest.update(child.as_bytes());
+            digest.update(Sha256::digest(link_text.as_bytes()));
+        }
+
+        if sequences
+            .values()
+            .any(|set| (0..set.len() as i64).any(|sequence| !set.contains(&sequence)))
+        {
+            return Err(CheckpointStoreError::Corrupt);
+        }
+
+        digest.update(b"\0allocations\0");
+        digest.update(receipt.allocation_count.to_be_bytes());
+        let mut allocation_ids = Vec::with_capacity(self.allocations.len());
+        for text in &self.allocations {
+            let row: serde_json::Value =
+                serde_json::from_str(text).map_err(|_| CheckpointStoreError::Corrupt)?;
+            let id = row_uuid(&row, "id")?;
+            if allocation_ids
+                .last()
+                .is_some_and(|previous| *previous >= id)
+                || !parent_ids.contains(&id)
+            {
+                return Err(CheckpointStoreError::Corrupt);
+            }
+            allocation_ids.push(id);
+            hash_row(&mut digest, id, text.as_bytes());
+        }
+        if allocation_ids != parent_ids
+            || receipt.parent_callbacks.len() != parent_ids.len()
+            || receipt
+                .parent_callbacks
+                .iter()
+                .zip(&parent_ids)
+                .any(|(callback, parent)| callback.parent_id != *parent)
+            || format!("{:x}", digest.finalize()) != receipt.journal_sha256
+        {
+            return Err(CheckpointStoreError::Corrupt);
+        }
+        Ok(())
+    }
+}
+
 pub struct CoherentRecoverySnapshot {
     pub envelope: Vec<u8>,
     pub orders: Vec<apexes_core::Order>,
@@ -1499,6 +1684,64 @@ pub struct CoherentRecoverySnapshot {
     /// This is not a cross-stream callback ordering or timing receipt.
     pub fill_delivery_order: Vec<Uuid>,
     pub terminal_delivery_order: Vec<Uuid>,
+    /// Complete, bounded EMS state covered by the v2 witness. None for v1.
+    pub ems: Option<EmsRecoverySnapshot>,
+}
+
+const MAX_EMS_RECOVERY_SNAPSHOT_BYTES: i64 = 64 * 1024 * 1024;
+
+async fn read_ems_recovery_snapshot(
+    tx: &mut Transaction<'_, Postgres>,
+    receipt: Option<&EmsCheckpointReceipt>,
+) -> Result<Option<EmsRecoverySnapshot>> {
+    let Some(receipt) = receipt else {
+        return Ok(None);
+    };
+    if receipt.parent_count <= 0
+        || receipt.parent_count > 2048
+        || receipt.child_count < 0
+        || receipt.child_count > MAX_JOURNAL_ROWS
+        || receipt.allocation_count != receipt.parent_count
+    {
+        return Err(CheckpointStoreError::Boundary);
+    }
+    let bytes: i64 = sqlx::query_scalar(
+        "SELECT
+           (SELECT COALESCE(SUM(octet_length(to_jsonb(t)::text)),0) FROM parent_orders t)
+         + (SELECT COALESCE(SUM(octet_length(to_jsonb(t)::text)),0) FROM parent_order_children t)
+         + (SELECT COALESCE(SUM(octet_length(to_jsonb(t)::text)),0) FROM spot_parent_allocations t)",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if !(0..=MAX_EMS_RECOVERY_SNAPSHOT_BYTES).contains(&bytes) {
+        return Err(CheckpointStoreError::Boundary);
+    }
+    let parents: Vec<String> =
+        sqlx::query_scalar("SELECT to_jsonb(t)::text FROM parent_orders t ORDER BY id")
+            .fetch_all(&mut **tx)
+            .await?;
+    let child_links: Vec<String> = sqlx::query_scalar(
+        "SELECT to_jsonb(t)::text FROM parent_order_children t
+         ORDER BY parent_order_id,child_order_id",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    let allocations: Vec<String> =
+        sqlx::query_scalar("SELECT to_jsonb(t)::text FROM spot_parent_allocations t ORDER BY id")
+            .fetch_all(&mut **tx)
+            .await?;
+    if parents.len() as i64 != receipt.parent_count
+        || child_links.len() as i64 != receipt.child_count
+        || allocations.len() as i64 != receipt.allocation_count
+    {
+        return Err(CheckpointStoreError::Corrupt);
+    }
+    Ok(Some(EmsRecoverySnapshot {
+        receipt: receipt.clone(),
+        parents,
+        child_links,
+        allocations,
+    }))
 }
 
 // Only called while the selected journal and owner-bound head are locked.
@@ -1538,7 +1781,8 @@ async fn read_recovery_snapshot(
     // Read the original accepted-submission identities under the
     // same verified journal lock, not inferred from final status.
     let accepted_intents: Vec<(Uuid, Decimal)> = sqlx::query_as(
-        "SELECT id, intent_ordinal FROM orders WHERE submission_state='Accepted' ORDER BY id",
+        "SELECT id, intent_ordinal FROM orders
+         WHERE submission_state='Accepted' AND ems_parent_id IS NULL ORDER BY id",
     )
     .fetch_all(&mut **tx)
     .await?;
@@ -1554,10 +1798,18 @@ async fn read_recovery_snapshot(
     let terminal_delivery_order: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM orders WHERE terminal_delivery_seq IS NOT NULL ORDER BY terminal_delivery_seq",
     ).fetch_all(&mut **tx).await?;
+    let terminal_order_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE terminal_delivery_seq IS NOT NULL")
+            .fetch_one(&mut **tx)
+            .await?;
     if fill_delivery_order.len() != fills.len()
-        || terminal_delivery_order.len() != accepted_intents.len()
+        || terminal_delivery_order.len() as i64 != terminal_order_count
     {
         return Err(CheckpointStoreError::Corrupt);
+    }
+    let ems = read_ems_recovery_snapshot(tx, expected.ems.as_ref()).await?;
+    if let Some(ems) = &ems {
+        ems.verify()?;
     }
     Ok(CoherentRecoverySnapshot {
         envelope,
@@ -1567,6 +1819,7 @@ async fn read_recovery_snapshot(
         accepted_intents,
         fill_delivery_order,
         terminal_delivery_order,
+        ems,
     })
 }
 
@@ -1630,4 +1883,109 @@ async fn verify_boundary(
         return Err(CheckpointStoreError::JournalChanged);
     }
     Ok((envelope, capture))
+}
+
+#[cfg(test)]
+mod ems_snapshot_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fixture() -> EmsRecoverySnapshot {
+        let parent = Uuid::from_u128(1);
+        let child_a = Uuid::from_u128(2);
+        let child_b = Uuid::from_u128(4);
+        let dispatch_a = Uuid::from_u128(3);
+        let dispatch_b = Uuid::from_u128(5);
+        let parents = vec![
+            json!({
+                "id": parent,
+                "status": "Completed",
+                "intent_scope": Uuid::from_u128(9),
+                "intent_ordinal": 1,
+                "dispatch_pending": false,
+                "pending_dispatch_id": null,
+                "pending_dispatch_quantity": null
+            })
+            .to_string(),
+        ];
+        let child_links = vec![
+            json!({"parent_order_id":parent,"child_order_id":child_a,"sequence_number":0,"dispatch_id":dispatch_a}).to_string(),
+            json!({"parent_order_id":parent,"child_order_id":child_b,"sequence_number":1,"dispatch_id":dispatch_b}).to_string(),
+        ];
+        let allocations = vec![json!({"id": parent}).to_string()];
+        let mut digest = Sha256::new();
+        digest.update(b"apexes-coherent-ems-journal-v1\0parents\0");
+        digest.update(1_i64.to_be_bytes());
+        digest.update(parent.as_bytes());
+        digest.update(Sha256::digest(parents[0].as_bytes()));
+        digest.update(b"\0children\0");
+        digest.update(2_i64.to_be_bytes());
+        for (child, link) in [(child_a, &child_links[0]), (child_b, &child_links[1])] {
+            digest.update(parent.as_bytes());
+            digest.update(child.as_bytes());
+            digest.update(Sha256::digest(link.as_bytes()));
+        }
+        digest.update(b"\0allocations\0");
+        digest.update(1_i64.to_be_bytes());
+        digest.update(parent.as_bytes());
+        digest.update(Sha256::digest(allocations[0].as_bytes()));
+        EmsRecoverySnapshot {
+            receipt: EmsCheckpointReceipt {
+                parent_count: 1,
+                child_count: 2,
+                allocation_count: 1,
+                journal_sha256: format!("{:x}", digest.finalize()),
+                parent_callbacks: vec![EmsParentCallbackReceipt {
+                    parent_id: parent,
+                    intent_ordinal: 1,
+                    phase: "completed".into(),
+                }],
+            },
+            parents,
+            child_links,
+            allocations,
+        }
+    }
+
+    #[test]
+    fn offline_ems_snapshot_recomputes_the_exact_journal_digest() {
+        let snapshot = fixture();
+        snapshot.verify().unwrap();
+
+        let mut changed_parent = snapshot.clone();
+        changed_parent.parents[0] = json!({"id": Uuid::from_u128(6)}).to_string();
+        assert!(changed_parent.verify().is_err());
+
+        let mut changed_child = snapshot.clone();
+        let mut link: serde_json::Value =
+            serde_json::from_str(&changed_child.child_links[1]).unwrap();
+        link["sequence_number"] = json!(2);
+        changed_child.child_links[1] = link.to_string();
+        assert!(changed_child.verify().is_err());
+
+        let mut duplicate_dispatch = snapshot;
+        let first: serde_json::Value =
+            serde_json::from_str(&duplicate_dispatch.child_links[0]).unwrap();
+        let mut second: serde_json::Value =
+            serde_json::from_str(&duplicate_dispatch.child_links[1]).unwrap();
+        second["dispatch_id"] = first["dispatch_id"].clone();
+        duplicate_dispatch.child_links[1] = second.to_string();
+        assert!(duplicate_dispatch.verify().is_err());
+    }
+
+    #[test]
+    fn offline_ems_snapshot_refuses_callback_and_allocation_drift() {
+        let snapshot = fixture();
+        let mut changed_phase = snapshot.clone();
+        changed_phase.receipt.parent_callbacks[0].phase = "scheduling".into();
+        assert!(changed_phase.verify().is_err());
+
+        let mut changed_intent = snapshot.clone();
+        changed_intent.receipt.parent_callbacks[0].intent_ordinal = 0;
+        assert!(changed_intent.verify().is_err());
+
+        let mut changed_allocation = snapshot;
+        changed_allocation.allocations[0] = json!({"id": Uuid::from_u128(8)}).to_string();
+        assert!(changed_allocation.verify().is_err());
+    }
 }

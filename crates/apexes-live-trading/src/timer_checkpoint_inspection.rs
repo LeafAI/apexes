@@ -639,6 +639,7 @@ mod tests {
             accepted_intents: vec![(order.id.0, Decimal::ONE)],
             fill_delivery_order: vec![fill.id.0, second.id.0],
             terminal_delivery_order: vec![order.id.0],
+            ems: None,
         };
         Fixture {
             previous,
