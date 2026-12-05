@@ -190,6 +190,8 @@ command used by CI.
 refusal reason codes for refused journal operations. Codes are produced by the
 same pure state transition used for journal replay, so offline evidence
 verification and database-backed reporting agree without changing the stored
-command/outcome journal format. The report explicitly distinguishes these
+command/outcome journal format. The replay-bound internal export verifier
+validates the codes and adds them to the v2 `exceptions.csv` output while
+preserving the v1 export format. The report explicitly distinguishes these
 local replay classifications from exchange rejection reasons and unrecorded
 operator explanations.

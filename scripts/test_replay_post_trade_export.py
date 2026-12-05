@@ -57,7 +57,7 @@ class Fixture(unittest.TestCase):
                                + repr(self.selection_path.read_bytes()) + "\n"
                                "assert pathlib.Path(sys.argv[2]).read_bytes() == "
                                + repr(self.evidence_path.read_bytes()) + "\n"
-                               "assert set(os.environ) <= {'PATH', 'HOME', 'LC_ALL'}\n"
+                               "assert set(os.environ) <= {'PATH', 'HOME', 'LC_ALL', '__CF_USER_TEXT_ENCODING'}\n"
                                + prefix + "\nsys.stdout.buffer.write(" + repr(output) + ")\n"
                                + suffix + "\n")
         self.binary.chmod(0o700)
@@ -91,6 +91,19 @@ class Fixture(unittest.TestCase):
                      "regulatory_approval", "submission_authorized", "deployment_authorized"):
             self.assertIs(result[name], False)
         self.assertNotIn("synthetic stand-in bytes", json.dumps(result))
+
+    def test_replay_bound_export_preserves_schema_v2_refusal_reason_codes(self):
+        self.report["schema_version"] = 2
+        self.report["exceptions"][0]["refusal_reason"] = "insufficient_available_balance"
+        self.source = export.canonical(self.report)
+        self.policy["source_sha256"] = export.digest(self.source)
+        self.policy_path.write_bytes(export.canonical(self.policy))
+        self.make_binary(self.source)
+        result = self.run_action()
+        self.assertTrue(result["offline_journal_reexecuted"])
+        exceptions = (self.destination / "exceptions.csv").read_bytes()
+        self.assertIn(b"newly_frozen,refusal_reason\n", exceptions)
+        self.assertIn(b"insufficient_available_balance\n", exceptions)
 
     def test_wrong_selected_digests_prevent_export(self):
         for key in ("binary_sha", "selection_sha", "evidence_sha", "policy_sha"):

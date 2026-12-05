@@ -69,7 +69,7 @@ class ReportExportTests(unittest.TestCase):
             ("closing", {"USD": "89.96", "BTC": "0.00000001"}),
             ("fees", {"USD": "1e-2"}), ("fees", {"USD": 0.05}),
             ("opening", {"=HYPERLINK": "1"}), ("last_applied_reconciliation", 0),
-            ("schema_version", 2),
+            ("schema_version", 3),
         ):
             with self.subTest(field=field, value=value):
                 self.report = copy.deepcopy(original)
@@ -89,6 +89,32 @@ class ReportExportTests(unittest.TestCase):
                 self.report["exceptions"][1][field] = value
                 with self.assertRaises(ValueError):
                     self.build()
+
+    def test_schema_v2_exports_and_validates_deterministic_refusal_reasons(self):
+        self.report = copy.deepcopy(self.report)
+        self.report["schema_version"] = 2
+        self.report["exceptions"][0]["refusal_reason"] = "insufficient_available_balance"
+        self.report["exceptions"][1]["refusal_reason"] = None
+        payloads = self.build()
+        self.assertIn(
+            b"sequence,operation,command,outcome,newly_frozen,refusal_reason\n",
+            payloads["exceptions.csv"],
+        )
+        self.assertIn(b"insufficient_available_balance\n", payloads["exceptions.csv"])
+        self.assertIn(b"frozen,true,\n", payloads["exceptions.csv"])
+
+        for index, reason in ((0, None), (0, "unknown_reason"), (1, "invalid_reservation")):
+            self.report["exceptions"][index]["refusal_reason"] = reason
+            with self.subTest(index=index, reason=reason), self.assertRaises(ValueError):
+                self.build()
+
+    def test_schema_v1_keeps_legacy_exception_csv_columns(self):
+        payloads = self.build()
+        self.assertIn(
+            b"sequence,operation,command,outcome,newly_frozen\n",
+            payloads["exceptions.csv"],
+        )
+        self.assertNotIn(b"refusal_reason", payloads["exceptions.csv"])
 
     def test_policy_independence_and_exact_source(self):
         original = copy.deepcopy(self.policy)
