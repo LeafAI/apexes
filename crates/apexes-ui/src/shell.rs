@@ -662,6 +662,34 @@ mod tests {
     }
 
     #[test]
+    fn dead_or_tokenless_discovered_sessions_cannot_be_connected_automatically() {
+        let mut shell = ShellState::default();
+        shell.apply_sessions(
+            vec![
+                info("dead-session", false, true),
+                info("unknown-token", true, false),
+            ],
+            None,
+        );
+
+        for session_id in ["dead-session", "unknown-token"] {
+            let (effect, request) = shell.handle(LauncherAction::Connect {
+                session_id: session_id.to_string(),
+            });
+            assert_eq!(effect, Effect::None);
+            assert!(request.is_none());
+            assert!(
+                shell
+                    .launcher
+                    .notice
+                    .as_deref()
+                    .unwrap()
+                    .contains(session_id)
+            );
+        }
+    }
+
+    #[test]
     fn stop_needs_a_confirmation_for_exactly_that_session() {
         let mut shell = ShellState::default();
         shell.apply_sessions(vec![info("a", true, true), info("b", true, true)], None);

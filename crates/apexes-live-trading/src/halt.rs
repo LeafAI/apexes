@@ -303,6 +303,86 @@ mod tests {
         assert!(ks.is_engaged());
         assert!(ks.reason().unwrap().contains("ETHUSDT"));
     }
+    #[tokio::test(start_paused = true)]
+    async fn mark_prices_and_depth_invalidations_do_not_refresh_executable_feed_age() {
+        use apexes_core::{AssetClass, DepthUpdate, MarkPriceUpdate, MarketType};
+        use rust_decimal_macros::dec;
+
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.0001),
+            dec!(1),
+        )
+        .unwrap();
+        let clock = ActivityClock::for_instruments(&[instrument]);
+        let before = clock.stalest().1;
+        tokio::time::advance(Duration::from_secs(7)).await;
+
+        clock.observe(&MarketEvent::MarkPrice(MarkPriceUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            mark_price: dec!(100),
+            timestamp: chrono::Utc::now(),
+        }));
+        clock.observe(&MarketEvent::Depth(DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids: Vec::new(),
+            asks: Vec::new(),
+            sequence: None,
+            source_range: None,
+            is_snapshot: true,
+            timestamp: chrono::Utc::now(),
+        }));
+
+        let after = clock.stalest().1;
+        assert!(after >= before + Duration::from_secs(7));
+        assert!(!clock.all_observed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn usable_trade_refreshes_only_its_own_instrument_clock() {
+        use apexes_core::{AssetClass, MarketType, TradeEvent};
+        use rust_decimal_macros::dec;
+
+        let instrument = |symbol: &str| {
+            Instrument::new(
+                symbol,
+                MarketType::Crypto,
+                Venue::Binance,
+                AssetClass::Spot,
+                None,
+                Some("USDT".into()),
+                dec!(0.01),
+                dec!(0.001),
+                dec!(1),
+            )
+            .unwrap()
+        };
+        let clock = ActivityClock::for_instruments(&[instrument("BTCUSDT"), instrument("ETHUSDT")]);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        clock.observe(&MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            price: dec!(100),
+            quantity: dec!(1),
+            side: None,
+            trade_id: Some("fresh-btc".into()),
+            timestamp: chrono::Utc::now(),
+        }));
+
+        let (stale, idle) = clock.stalest();
+        assert_eq!(stale, Some((Venue::Binance, "ETHUSDT".into())));
+        assert!(idle >= Duration::from_secs(4));
+        assert!(!clock.all_observed());
+    }
+
     #[test]
     fn startup_requires_a_usable_event_for_every_configured_symbol() {
         use apexes_core::{AssetClass, MarketType, TradeEvent};
