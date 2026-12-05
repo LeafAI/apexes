@@ -19310,11 +19310,28 @@ enum RiskPairMode {
     Reset,
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn dual_handoff_qualifies_nonzero_registered_risk_and_rejects_reset() {
-    exercise_receipt_bound_successor(RiskPairMode::Retained).await;
-    exercise_receipt_bound_successor(RiskPairMode::Reset).await;
+fn dual_handoff_qualifies_nonzero_registered_risk_and_rejects_reset() {
+    // This fixture intentionally traverses two complete recovery graphs.
+    // Give libtest's synchronous test thread enough stack for the nested
+    // state machines; the future is not Send because strategies are local.
+    std::thread::Builder::new()
+        .name("dual-handoff-recovery".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build recovery test runtime")
+                .block_on(async {
+                    exercise_receipt_bound_successor(RiskPairMode::Retained).await;
+                    exercise_receipt_bound_successor(RiskPairMode::Reset).await;
+                });
+        })
+        .expect("spawn large-stack recovery test thread")
+        .join()
+        .expect("dual recovery fixture thread");
 }
 
 // Test-only initial historical risk state, constructed through built-in

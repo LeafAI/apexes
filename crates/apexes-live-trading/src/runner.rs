@@ -735,17 +735,43 @@ async fn run_live_trading_inner<S: Strategy>(
         gate: config.kill_switch.as_deref(),
         acknowledged: false,
     };
-    let ems: Arc<dyn Ems> = PostgresEms::new_with_database_identity(
-        &config.ems_postgres_url,
-        child_order_sink,
-        venue_scorer,
-        HashMap::new(),
-        volume_curve_provider,
-        config.kill_switch.clone(),
-        expected_database,
-    )
-    .await
-    .map_err(|error| ApexesError::InvalidBacktestConfig {
+    let runtime_role_required = apexes_oms::postgres_runtime_role_required().map_err(|reason| {
+        ApexesError::InvalidBacktestConfig {
+            reason: reason.into(),
+        }
+    })?;
+    let ems_result = if runtime_role_required {
+        let expected_database = match expected_database {
+            Some(identity) => identity,
+            None => apexes_oms::OrderStore::inspect_connected_database(&config.ems_postgres_url)
+                .await
+                .map_err(|error| ApexesError::InvalidBacktestConfig {
+                    reason: format!("restricted PostgreSQL identity preflight: {error}"),
+                })?,
+        };
+        PostgresEms::new_runtime_with_database_identity(
+            &config.ems_postgres_url,
+            child_order_sink,
+            venue_scorer,
+            HashMap::new(),
+            volume_curve_provider,
+            config.kill_switch.clone(),
+            expected_database,
+        )
+        .await
+    } else {
+        PostgresEms::new_with_database_identity(
+            &config.ems_postgres_url,
+            child_order_sink,
+            venue_scorer,
+            HashMap::new(),
+            volume_curve_provider,
+            config.kill_switch.clone(),
+            expected_database,
+        )
+        .await
+    };
+    let ems: Arc<dyn Ems> = ems_result.map_err(|error| ApexesError::InvalidBacktestConfig {
         reason: format!("failed to construct PostgresEms: {error}"),
     })?;
     ems_startup.acknowledged = true;
