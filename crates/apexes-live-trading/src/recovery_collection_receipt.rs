@@ -117,22 +117,18 @@ impl RetainedAccountTrades {
                         && pair[0].exchange_trade_id < pair[1].exchange_trade_id)
             })
             && self.trades.iter().all(|trade| {
-                trade
-                    .exchange_trade_id
-                    .parse::<i64>()
-                    .is_ok_and(|id| id >= 0)
+                !trade.exchange_trade_id.is_empty()
+                    && trade.exchange_trade_id.len() <= 64
                     && trade
                         .exchange_trade_id
-                        .parse::<i64>()
-                        .is_ok_and(|id| id.to_string() == trade.exchange_trade_id)
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    && !trade.exchange_order_id.is_empty()
+                    && trade.exchange_order_id.len() <= 64
                     && trade
                         .exchange_order_id
-                        .parse::<i64>()
-                        .is_ok_and(|id| id > 0)
-                    && trade
-                        .exchange_order_id
-                        .parse::<i64>()
-                        .is_ok_and(|id| id.to_string() == trade.exchange_order_id)
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
                     && !trade.symbol.is_empty()
                     && trade.symbol.len() <= 24
                     && trade
@@ -509,7 +505,7 @@ mod account_trade_coverage_tests {
         negative_fee.trades[0].fee = -rust_decimal::Decimal::ONE;
         assert!(!negative_fee.valid(&owner, wallet_finished, inspected));
         let mut bad_order_id = coverage(vec![trade("1")]);
-        bad_order_id.trades[0].exchange_order_id = "0".into();
+        bad_order_id.trades[0].exchange_order_id = "bad/id".into();
         assert!(!bad_order_id.valid(&owner, wallet_finished, inspected));
         let mut empty_fee_asset = coverage(vec![trade("1")]);
         empty_fee_asset.trades[0].fee_currency.clear();
