@@ -468,3 +468,79 @@ starts the exact stable release selected by the journal. This is a single-host
 shadow-process lifecycle drill, not a live binary/config switch, production
 service integration, authenticated reviewer identity, exchange/account
 reconciliation or production rollback drill.
+
+## Independent signed shadow approval evidence
+
+`scripts/canary_approval.py` prepares and verifies a detached two-signature
+statement for a proposed promotion or rollback. This is an **opt-in read-only
+evidence verifier**, not a new mandatory policy gate. Existing policy commands
+still accept actor/reviewer labels. Do not represent them as authenticated
+merely because this tool exists.
+
+An independently managed trust registry contains exactly version (integer 1),
+namespace (a deployment-specific identifier), and identities (2–64 entries).
+Each identity has exactly identity, role (`actor` or `reviewer`), and
+key_sha256 (SHA-256 of the DER SubjectPublicKeyInfo of an Ed25519 public key).
+Names and fingerprints must be unique, including across roles. Pin the SHA-256
+of the canonical registry JSON (sorted keys, compact ASCII, trailing newline)
+from a trusted source outside the verifier. Never derive the trusted pin from
+unreviewed input during approval. Protect the namespace and trust pin against
+substitution and rotate the registry when a key is revoked.
+
+Prepare an exact policy command, including the current generation, actor,
+reviewer and either the complete health evidence for promotion or the exact
+rollback target. A coordinator-generated artifact verification field is not
+permitted in the proposed command. The resulting statement binds the registry,
+namespace, operation ID, complete current policy digest, complete proposed
+command, predicted decision digest at issuance, and issuance/expiry seconds.
+Validity is half-open and limited to five minutes. A candidate's health must
+also satisfy the ordinary policy conditions again at verification time.
+
+Example (private inputs and independently pinned registry digest required):
+
+```sh
+python3 scripts/canary_approval.py --registry registry.json \
+  --registry-sha256 "$REGISTRY_PIN" prepare --database canary.db \
+  --genesis-release genesis.json --operation promote-42 \
+  --command promote.json --lifetime 60 > statement.json
+```
+
+Each participant independently reviews the entire statement and signs a
+role-separated canonical message. The message command deliberately does not
+require access to the coordinator database; signers must independently
+review the current policy and operation, not blindly sign supplied bytes.
+
+```sh
+python3 scripts/canary_approval.py --registry registry.json \
+  --registry-sha256 "$REGISTRY_PIN" message --statement statement.json \
+  --role actor > actor.msg
+openssl pkeyutl -sign -rawin -inkey actor.private.pem \
+  -in actor.msg -out actor.sig
+```
+
+Repeat with the independently controlled reviewer key and reviewer role.
+The coordinator verifies with the two public keys and raw detached signatures:
+
+```sh
+python3 scripts/canary_approval.py --registry registry.json \
+  --registry-sha256 "$REGISTRY_PIN" verify --database canary.db \
+  --genesis-release genesis.json --operation promote-42 \
+  --statement statement.json --actor-key actor.public.pem \
+  --actor-signature actor.sig --reviewer-key reviewer.public.pem \
+  --reviewer-signature reviewer.sig
+```
+
+A successful receipt binds both identities, public-key fingerprints and
+signature digests to the statement and policy snapshot. The verifier reads
+the policy twice and refuses an observed change, but this is not an atomic
+transaction or a durable one-time authorization; repeated verification may
+succeed within the validity window. It never consumes an operation ID,
+writes the journal, switches a process, grants trading permission or proves
+that the two keys are controlled by independent humans. The reported
+`deployment_authorized` and `journal_mutated` remain false.
+
+Keep private keys separate and retain the original signed statement, registry,
+trusted pin, keys and signatures alongside the receipt. Host clock, key
+custody, trusted ancestors and trusted coordinator remain prerequisites.
+Mandatory transaction-bound approval consumption, revocation enforcement
+at the deployment boundary and live qualification are future work.
