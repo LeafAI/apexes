@@ -103,6 +103,18 @@ def qualify_positive_runtime_role(cluster, environment):
     )
     if migration.returncode != 0:
         raise RuntimeError("dedicated migration owner failed to apply production migrations")
+    # Provision the strategy-registry-owned journal with the migration owner
+    # before calculating grants for the restricted runtime principal.
+    run(cluster.tool("psql"), owner_url, "-X", "-q", "-v", "ON_ERROR_STOP=1",
+        input_text="""
+        CREATE TABLE IF NOT EXISTS apexes.release_promotion_stream (strategy TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS apexes.release_promotion_journal (
+            strategy TEXT NOT NULL REFERENCES apexes.release_promotion_stream(strategy),
+            sequence BIGINT NOT NULL CHECK(sequence > 0),
+            operation TEXT NOT NULL, entry TEXT NOT NULL,
+            PRIMARY KEY(strategy,sequence), UNIQUE(strategy,operation)
+        );
+        """)
     grants = subprocess.run(
         [cluster.tool("psql"), "-X", "-q", "-v", "ON_ERROR_STOP=1",
          *cluster.connection(), "-v", "schema_name=apexes",
