@@ -403,10 +403,7 @@ fn load_metrics_token(
     let bytes = std::fs::read(path).map_err(|_| "cannot read gateway metrics token file")?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "invalid gateway metrics token encoding")?;
     let token = text.trim_end_matches(['\r', '\n']);
-    if token.len() < apexes_security::MIN_TOKEN_LEN || !token.bytes().all(|b| b.is_ascii_graphic())
-    {
-        return Err("gateway metrics token must be at least 16 visible ASCII characters".into());
-    }
+    apexes_security::validate_config_token(token).map_err(|_| "invalid gateway metrics token")?;
     Ok(Some(Arc::new(apexes_security::BearerToken::new(token))))
 }
 
@@ -441,20 +438,19 @@ async fn run(cli: Cli, port: u16, cache_limits: CacheLimits) {
             std::process::exit(1);
         }
     };
-    let token = apexes_security::BearerToken::from_env("APEXES_GATEWAY_TOKEN").map(Arc::new);
+    let token = match apexes_security::BearerToken::from_env("APEXES_GATEWAY_TOKEN") {
+        Ok(token) => token.map(Arc::new),
+        Err(reason) => {
+            tracing::error!(reason, "gateway bearer configuration refused");
+            std::process::exit(1);
+        }
+    };
     let dex_router = if let Some(path) = &cli.dex_history_config {
         use apexes_market_data_gateway::dex_history::DexHistory;
         let result = async {
             let audit = audit
                 .clone()
                 .ok_or("DEX history requires an access audit log")?;
-            let raw = std::env::var("APEXES_GATEWAY_TOKEN")
-                .map_err(|_| "DEX history requires a bearer token")?;
-            if raw.len() < apexes_security::MIN_TOKEN_LEN
-                || !raw.bytes().all(|b| b.is_ascii_graphic())
-            {
-                return Err("invalid DEX history bearer token".into());
-            }
             let token = token.clone().ok_or("DEX history requires a bearer token")?;
             let url = std::env::var("APEXES_DEX_CLICKHOUSE_URL")
                 .map_err(|_| "DEX history requires a ClickHouse endpoint")?;

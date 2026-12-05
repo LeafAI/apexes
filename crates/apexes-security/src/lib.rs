@@ -22,6 +22,12 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
 
+mod bearer_admission;
+use bearer_admission::presented_token;
+pub use bearer_admission::{
+    MAX_ACTOR_NAME_LEN, MAX_TOKEN_ENTRIES, MAX_TOKEN_LEN, validate_config_token,
+};
+
 /// A shared-secret bearer token. Only its SHA-256 digest is retained.
 #[derive(Clone)]
 pub struct BearerToken {
@@ -41,13 +47,27 @@ impl BearerToken {
         }
     }
 
-    /// Reads a token from environment variable `var`; unset or empty
-    /// yields `None`.
-    pub fn from_env(var: &str) -> Option<Self> {
-        std::env::var(var)
-            .ok()
-            .filter(|t| !t.trim().is_empty())
-            .map(|t| Self::new(t.trim()))
+    /// Reads a configured token. Only an absent variable disables auth;
+    /// a present invalid value must be handled as a configuration error.
+    pub fn from_env(var: &str) -> Result<Option<Self>, String> {
+        Self::from_env_value(std::env::var(var))
+    }
+
+    /// Pure configuration admission for callers/tests with an explicit lookup.
+    pub fn from_env_value(
+        value: Result<String, std::env::VarError>,
+    ) -> Result<Option<Self>, String> {
+        match value {
+            Ok(value) => {
+                let token = value.trim();
+                validate_config_token(token)?;
+                Ok(Some(Self::new(token)))
+            }
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err("bearer token configuration is not valid Unicode".into())
+            }
+        }
     }
 
     /// Short non-reversible id for logs/audit ("who", without the secret).
@@ -67,11 +87,7 @@ impl BearerToken {
 
     /// Checks an `Authorization: Bearer <token>` header.
     pub fn check_headers(&self, headers: &HeaderMap) -> bool {
-        headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .is_some_and(|presented| self.verify(presented.trim()))
+        presented_token(headers).is_some_and(|presented| self.verify(presented))
     }
 }
 
@@ -110,17 +126,6 @@ pub const SHARED_IDENTITY: &str = "shared";
 
 /// Shortest token accepted from configuration.
 pub const MIN_TOKEN_LEN: usize = 16;
-
-// Only visible ASCII can be represented unambiguously by the bearer header.
-// Error messages must not echo any supplied field, including malformed names.
-fn validate_config_token(token: &str) -> Result<(), String> {
-    if token.len() < MIN_TOKEN_LEN || !token.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(format!(
-            "control token must contain at least {MIN_TOKEN_LEN} visible ASCII characters"
-        ));
-    }
-    Ok(())
-}
 
 fn configured_env_value(
     value: Result<String, std::env::VarError>,
@@ -168,8 +173,14 @@ impl TokenSet {
     /// Parses `name:role:token[,name:role:token...]`, role being `operator`
     /// or `viewer`. Rejects empty/duplicate/oddly-named entries, unknown
     /// roles, duplicate credentials and tokens shorter than [`MIN_TOKEN_LEN`]
-    /// or not composed of visible ASCII (a token may itself contain `:`).
+    /// or not composed of visible ASCII excluding commas (a token may itself contain `:`).
+    /// Named identities and total entries are bounded to fit audit review.
     pub fn from_spec(spec: &str) -> Result<Self, String> {
+        // Bound the whole input, including ignored whitespace and empty entries.
+        const MAX_SPEC_LEN: usize = MAX_TOKEN_ENTRIES * (MAX_ACTOR_NAME_LEN + MAX_TOKEN_LEN + 16);
+        if spec.len() > MAX_SPEC_LEN {
+            return Err("control token specification exceeds size limit".into());
+        }
         let mut entries: Vec<(Identity, [u8; 32])> = Vec::new();
         for (index, item) in spec
             .split(',')
@@ -178,6 +189,9 @@ impl TokenSet {
             .enumerate()
         {
             let entry = index + 1;
+            if entry > MAX_TOKEN_ENTRIES {
+                return Err("too many configured control token entries".into());
+            }
             let mut parts = item.splitn(3, ':');
             let (Some(name), Some(role), Some(token)) = (parts.next(), parts.next(), parts.next())
             else {
@@ -186,6 +200,7 @@ impl TokenSet {
                 ));
             };
             if name.is_empty()
+                || name.len() > MAX_ACTOR_NAME_LEN
                 || !name
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
@@ -194,8 +209,8 @@ impl TokenSet {
                     "invalid name in token entry {entry}: use letters, digits, '.', '_' or '-'"
                 ));
             }
-            if name == SHARED_IDENTITY {
-                return Err(format!("the name {SHARED_IDENTITY:?} is reserved"));
+            if matches!(name, SHARED_IDENTITY | "anonymous" | "unauthenticated") {
+                return Err("reserved control token identity".into());
             }
             let role = match role {
                 "operator" => Role::Operator,
@@ -253,6 +268,9 @@ impl TokenSet {
             let single = Self::single(token);
             match &mut set {
                 Some(existing) => {
+                    if existing.entries.len() >= MAX_TOKEN_ENTRIES {
+                        return Err("too many configured control token entries".into());
+                    }
                     if existing
                         .entries
                         .iter()
@@ -291,11 +309,7 @@ impl TokenSet {
 
     /// Identifies the caller from an `Authorization: Bearer <token>` header.
     pub fn identify_headers(&self, headers: &HeaderMap) -> Option<&Identity> {
-        headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .and_then(|presented| self.identify(presented.trim()))
+        presented_token(headers).and_then(|presented| self.identify(presented))
     }
 
     pub fn len(&self) -> usize {

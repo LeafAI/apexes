@@ -819,3 +819,86 @@ async fn unchanged_status_has_heartbeat_without_new_market_snapshots() {
     assert_eq!(initial, heartbeat);
     task.abort();
 }
+
+#[tokio::test]
+async fn ambiguous_authorization_cannot_select_an_engine_role() {
+    use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+
+    const OPERATOR: &str = "engine-operator-fixture-001";
+    const VIEWER: &str = "engine-viewer-fixture-00002";
+    let directory = std::env::temp_dir().join(format!(
+        "apexes-engine-ambiguous-auth-{}",
+        std::process::id()
+    ));
+    let audit_path = directory.join("audit.jsonl");
+    let security = apexes_engine::ServerSecurity {
+        tokens: Some(std::sync::Arc::new(
+            apexes_security::TokenSet::from_spec(&format!(
+                "operator-fixture:operator:{OPERATOR},viewer-fixture:viewer:{VIEWER}"
+            ))
+            .unwrap(),
+        )),
+        audit: Some(std::sync::Arc::new(
+            apexes_security::AuditLog::open(&audit_path).unwrap(),
+        )),
+    };
+    let (port, kill_switch, _keepalive) = spawn_secured_app(security).await;
+    let url = format!("ws://127.0.0.1:{port}/session/ws");
+    for (first, second) in [(OPERATOR, VIEWER), (VIEWER, OPERATOR), (OPERATOR, OPERATOR)] {
+        let mut request = url.as_str().into_client_request().unwrap();
+        request
+            .headers_mut()
+            .append("Authorization", format!("Bearer {first}").parse().unwrap());
+        request
+            .headers_mut()
+            .append("Authorization", format!("Bearer {second}").parse().unwrap());
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio_tungstenite::connect_async(request),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(matches!(error, Error::Http(response) if response.status() == 401));
+    }
+    let mut joined = url.as_str().into_client_request().unwrap();
+    joined.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {OPERATOR},Bearer {VIEWER}")
+            .parse()
+            .unwrap(),
+    );
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::connect_async(joined))
+            .await.unwrap().unwrap_err(),
+        Error::Http(response) if response.status() == 401
+    ));
+    let raw = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(!raw.contains(OPERATOR) && !raw.contains(VIEWER));
+    let records: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 4);
+    for record in records {
+        assert_eq!(record["actor"], "anonymous");
+        assert_eq!(record["action"], "unauthorized_request");
+        assert_eq!(record["detail"], serde_json::json!({"path":"/session/ws"}));
+    }
+    assert!(!kill_switch.is_engaged());
+    let mut viewer = connect_as(port, VIEWER).await;
+    let status = next_status(&mut viewer).await;
+    assert_eq!(
+        (status.actor.as_str(), status.role.as_str()),
+        ("viewer-fixture", "viewer")
+    );
+    viewer.close(None).await.unwrap();
+    let mut operator = connect_as(port, OPERATOR).await;
+    let status = next_status(&mut operator).await;
+    assert_eq!(
+        (status.actor.as_str(), status.role.as_str()),
+        ("operator-fixture", "operator")
+    );
+    operator.close(None).await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
