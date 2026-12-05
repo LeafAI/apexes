@@ -191,7 +191,7 @@ fn changed_metadata_never_enters_callback_or_populates_checkpoint() {
     let btc = &instruments[0];
     for mode in MODES {
         let mut s = strategy(mode, &instruments);
-        let before = snapshot(&s, 0);
+        let before = snapshot(&s, 1);
         for variant in metadata_variants(btc) {
             assert!(
                 step(&mut s, &trade(btc, 1, dec!(999)), Some(&variant), 1).is_empty(),
@@ -199,7 +199,7 @@ fn changed_metadata_never_enters_callback_or_populates_checkpoint() {
             );
             // Use the same observation cursor: the rejected callback must
             // neither alter the checkpoint bytes nor lazily register params.
-            assert_eq!(snapshot(&s, 0), before, "{mode:?}: {variant:?}");
+            assert_eq!(snapshot(&s, 1), before, "{mode:?}: {variant:?}");
         }
         assert!(step(&mut s, &trade(btc, 2, dec!(100)), Some(btc), 2).is_empty());
         assert_intent(
@@ -221,7 +221,7 @@ fn mismatched_context_identity_and_foreign_event_are_refused() {
     let rules = HashMap::new();
     for mode in MODES {
         let mut s = strategy(mode, &instruments);
-        let before = snapshot(&s, 0);
+        let before = snapshot(&s, 1);
         for wrong in [eth, &foreign] {
             // Construct a legitimate context for another event and supply
             // it to the BTC callback. It must not be treated as missing.
@@ -230,10 +230,10 @@ fn mismatched_context_identity_and_foreign_event_are_refused() {
                 InstrumentContext::for_event(&wrong_event, std::slice::from_ref(wrong), &rules)
                     .unwrap();
             assert!(invoke(&mut s, &trade(btc, 1, dec!(100)), Some(context), at(1)).is_empty());
-            assert_eq!(snapshot(&s, 0), before);
+            assert_eq!(snapshot(&s, 1), before);
         }
         assert!(step(&mut s, &trade(&foreign, 1, dec!(100)), Some(&foreign), 1).is_empty());
-        assert_eq!(snapshot(&s, 0), before);
+        assert_eq!(snapshot(&s, 1), before);
     }
 }
 
@@ -379,12 +379,12 @@ fn changed_scope_metadata_cannot_restore_original_identity() {
     let instruments = universe();
     for mode in MODES {
         let original = strategy(mode, &instruments);
-        let selected = snapshot(&original, 0);
+        let selected = snapshot(&original, 1);
         let id = identity(&original);
         for variant in metadata_variants(&instruments[0]) {
             let changed = [variant, instruments[1].clone()];
             let mut target = strategy(mode, &changed);
-            let before = snapshot(&target, 0);
+            let before = snapshot(&target, 1);
             assert_ne!(identity(&target).config_sha256, id.config_sha256);
             assert!(
                 checkpoint::restore(
@@ -392,11 +392,11 @@ fn changed_scope_metadata_cannot_restore_original_identity() {
                     strategy(mode, &changed),
                     &selected,
                     &id,
-                    cursor(0)
+                    cursor(1)
                 )
                 .is_err()
             );
-            assert_eq!(snapshot(&target, 0), before);
+            assert_eq!(snapshot(&target, 1), before);
         }
     }
 }
