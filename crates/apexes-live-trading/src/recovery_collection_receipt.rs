@@ -371,6 +371,13 @@ impl CoherentRecoverySelection {
             b.inspected_at,
         )?;
         apexes_oms::compare_terminal_evidence(&snapshot, &b.window.terminal_orders)?;
+        if !crate::account_reconciliation::account_trade_evidence_matches(
+            &snapshot.orders,
+            &snapshot.fills,
+            &b.account_trades.trades,
+        ) {
+            return Err(StrategyRecoveryError::InvalidReceipt.into());
+        }
         let fills = snapshot
             .fills
             .into_iter()

@@ -269,6 +269,37 @@ struct AccountTradeComparison {
     foreign: Vec<SpotAccountTradeEvidence>,
 }
 
+pub(crate) fn account_trade_evidence_matches(
+    orders: &[Order],
+    fills: &[apexes_oms::schema::FillRow],
+    exchange: &[SpotAccountTradeEvidence],
+) -> bool {
+    if exchange.len() > MAX_ACCOUNT_TRADES {
+        return false;
+    }
+    let symbols: HashSet<&str> = orders.iter().map(|order| order.symbol.as_str()).collect();
+    let mut local_ids = HashSet::new();
+    if fills
+        .iter()
+        .any(|fill| !local_ids.insert((fill.symbol.clone(), fill.exchange_trade_id.clone())))
+    {
+        return false;
+    }
+    let mut exchange_ids = HashSet::new();
+    if exchange.iter().any(|trade| {
+        !valid_account_trade(trade, &symbols)
+            || !exchange_ids.insert((trade.symbol.clone(), trade.exchange_trade_id.clone()))
+    }) {
+        return false;
+    }
+    let comparison = compare_account_trades(orders, fills, exchange);
+    comparison.missing.is_empty()
+        && comparison.mismatched.is_empty()
+        && comparison.untracked.is_empty()
+        && comparison.foreign.is_empty()
+        && comparison.matched.len() == exchange.len()
+}
+
 fn compare_account_trades(
     orders: &[Order],
     fills: &[apexes_oms::schema::FillRow],
@@ -698,6 +729,11 @@ mod tests {
         );
         assert_eq!(matched.matched.len(), 1);
         assert!(matched.missing.is_empty() && matched.mismatched.is_empty());
+        assert!(account_trade_evidence_matches(
+            std::slice::from_ref(&order),
+            std::slice::from_ref(&fill),
+            std::slice::from_ref(&exact),
+        ));
 
         let missing = compare_account_trades(
             std::slice::from_ref(&order),
@@ -705,6 +741,11 @@ mod tests {
             &[],
         );
         assert_eq!(missing.missing.len(), 1);
+        assert!(!account_trade_evidence_matches(
+            std::slice::from_ref(&order),
+            std::slice::from_ref(&fill),
+            &[],
+        ));
 
         let mut changed = exact.clone();
         changed.fee = dec!(0.02);
