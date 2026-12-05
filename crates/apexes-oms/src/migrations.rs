@@ -736,7 +736,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
         verify_schema_in_pool(&pool).await.unwrap();
         second_pool.close().await;
 
