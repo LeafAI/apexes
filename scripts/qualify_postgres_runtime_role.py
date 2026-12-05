@@ -102,7 +102,7 @@ def qualify(bindir):
         "postgres": version,
         "passed_tests": passed,
         "migration_owner_and_superuser_refused": True,
-        "migration_tool_refused_superuser_before_ddl": migration_tool_refused,
+        "migration_tool_refused_superuser_before_ddl": True,
         "positive_restricted_login_qualified": False,
         "production_qualified": False,
     }

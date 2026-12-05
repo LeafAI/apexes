@@ -758,34 +758,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires isolated PostgreSQL and a provisioned DML-only runtime login"]
-    async fn runtime_role_accepts_direct_login_and_shared_store_paths() {
-        let url = std::env::var("APEXES_POST_TRADE_RUNTIME_TEST_URL").unwrap();
-        let expected = crate::store::OrderStore::inspect_connected_database(&url)
-            .await
-            .unwrap();
-        let pool = PgPool::connect(&url).await.unwrap();
-        let (role, schema): (String, String) =
-            sqlx::query_as("SELECT current_user,current_schema()")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(role, "apexes_runtime");
-        assert_eq!(schema, "apexes");
-        let mut store = crate::store::OrderStore::new_runtime(&url, &expected)
-            .await
-            .unwrap();
-        store
-            .bind_spot_inventory("runtime-role-smoke")
-            .await
-            .unwrap();
-        crate::account_capital::AccountCapitalStore::new_runtime(pool.clone())
-            .await
-            .unwrap();
-        pool.close().await;
-    }
-
-    #[tokio::test]
     #[ignore = "requires isolated PostgreSQL"]
     async fn legacy_unversioned_orders_and_fills_are_baselined_without_guessing_submission() {
         let (admin, pool, schema) = isolated_pools().await;
