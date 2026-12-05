@@ -5923,11 +5923,20 @@ impl apexes_oms::SpotEvidenceSource for LineageAccountSource {
     }
     async fn account_open_orders(&self) -> Result<Vec<apexes_oms::SpotOpenOrderEvidence>, String> {
         self.calls.lock().unwrap().push("open_inventory");
-        if self.after == 0 {
-            Ok(Vec::new())
-        } else {
-            Err("fixture does not model nonempty account orders".into())
-        }
+        Ok((0..self.after)
+            .map(|index| apexes_oms::SpotOpenOrderEvidence {
+                client_order_id: format!("manual-{index}"),
+                exchange_order_id: (index + 1).to_string(),
+                symbol: "BTCUSDT".into(),
+                side: apexes_core::Side::Buy,
+                order_type: apexes_core::OrderType::Limit,
+                original_quantity: rust_decimal_macros::dec!(1),
+                executed_quantity: rust_decimal_macros::dec!(0),
+                price: Some(rust_decimal_macros::dec!(100)),
+                stop_price: None,
+                status: apexes_core::OrderStatus::New,
+            })
+            .collect())
     }
     async fn account_wallet(
         &self,
