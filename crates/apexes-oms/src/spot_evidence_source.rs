@@ -27,6 +27,21 @@ pub struct SpotOpenOrderEvidence {
     pub status: OrderStatus,
 }
 
+/// One authenticated account trade from the selected Spot instrument scope.
+/// The exchange trade ID is symbol-local and is never treated as a global ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotAccountTradeEvidence {
+    pub exchange_trade_id: String,
+    pub exchange_order_id: String,
+    pub symbol: String,
+    pub side: apexes_core::Side,
+    pub price: Decimal,
+    pub quantity: Decimal,
+    pub fee: Decimal,
+    pub fee_currency: String,
+    pub filled_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// Trusted implementation must bind the actual authenticated REST
 /// credential and network to the same owner encoding as persistence.
 /// A successful result must be complete, not a filtered or truncated page.
@@ -54,6 +69,15 @@ pub trait SpotEvidenceSource: Send + Sync {
         } else {
             Err("account-wide open-order details are unavailable".into())
         }
+    }
+    /// Complete trade history for every selected symbol, oldest first. A source
+    /// must fail closed on pagination limits, truncation, duplicates or invalid
+    /// rows; returning a recent-only page is not valid evidence.
+    async fn account_trades(
+        &self,
+        _instruments: &[Instrument],
+    ) -> Result<Vec<SpotAccountTradeEvidence>, String> {
+        Err("account-wide trade history is unavailable".into())
     }
     /// Complete account-wide free and locked amounts, including zeros.
     async fn account_wallet(&self) -> Result<HashMap<String, SpotEvidenceBalance>, String>;

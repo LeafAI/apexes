@@ -3,7 +3,7 @@
 //! repairs, acknowledges or authorizes a live session.
 use crate::{CoherentInspectionError, CoherentRecoverySelection};
 use apexes_core::{AssetClass, Instrument, Order, OrderId, OrderStatus, OrderType, Venue};
-use apexes_oms::{OrderStore, SpotEvidenceSource, SpotOpenOrderEvidence};
+use apexes_oms::{OrderStore, SpotAccountTradeEvidence, SpotEvidenceSource, SpotOpenOrderEvidence};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_ACCOUNT_OPEN_ORDERS: usize = 1024;
+const MAX_ACCOUNT_TRADES: usize = 8192;
 const COLLECTION_DEADLINE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
@@ -31,6 +32,47 @@ pub enum AccountReconciliationError {
 pub struct MismatchedOpenOrder {
     pub local_order_id: OrderId,
     pub exchange: SpotOpenOrderEvidence,
+}
+
+#[derive(Debug, Clone)]
+pub struct MismatchedAccountTrade {
+    pub local_order_id: OrderId,
+    pub exchange: SpotAccountTradeEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTradeIdentity {
+    pub symbol: String,
+    pub exchange_trade_id: String,
+}
+
+/// Account-wide trade history compared with the exact fills in the selected
+/// coherent OMS journal. `is_exact` describes the captured response set only:
+/// the exchange pages are collected sequentially, not under an exchange-side
+/// snapshot fence. It is read-only and bounded; it does not repair rows.
+#[derive(Debug, Clone)]
+pub struct AccountTradeReconciliation {
+    pub owner_fingerprint: String,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    pub matched_local_trades: Vec<LocalTradeIdentity>,
+    pub missing_local_trades: Vec<LocalTradeIdentity>,
+    pub mismatched_local_trades: Vec<MismatchedAccountTrade>,
+    pub untracked_exchange_trades: Vec<SpotAccountTradeEvidence>,
+    pub foreign_exchange_trades: Vec<SpotAccountTradeEvidence>,
+    pub exchange_trades: Vec<SpotAccountTradeEvidence>,
+}
+
+impl AccountTradeReconciliation {
+    /// True only when every captured exchange row and selected journal fill
+    /// agrees. This is not an atomic exchange snapshot or permission to trade.
+    pub fn is_exact(&self) -> bool {
+        self.missing_local_trades.is_empty()
+            && self.mismatched_local_trades.is_empty()
+            && self.untracked_exchange_trades.is_empty()
+            && self.foreign_exchange_trades.is_empty()
+            && self.matched_local_trades.len() == self.exchange_trades.len()
+    }
 }
 
 /// Full account-wide comparison at one historical observation time. Foreign
@@ -197,6 +239,274 @@ fn compare_open_orders(
 /// the independently selected coherent journal. The adapter must return every
 /// account row, including manual and foreign client IDs; missing detail fails
 /// closed. The journal is re-inspected after the network call to detect drift.
+fn valid_account_trade(trade: &SpotAccountTradeEvidence, symbols: &HashSet<&str>) -> bool {
+    trade
+        .exchange_trade_id
+        .parse::<i64>()
+        .is_ok_and(|id| id >= 0)
+        && trade
+            .exchange_order_id
+            .parse::<i64>()
+            .is_ok_and(|id| id > 0)
+        && symbols.contains(trade.symbol.as_str())
+        && trade.price > Decimal::ZERO
+        && trade.quantity > Decimal::ZERO
+        && trade.fee >= Decimal::ZERO
+        && !trade.fee_currency.is_empty()
+        && trade.fee_currency.len() <= 24
+        && trade
+            .fee_currency
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+#[derive(Default)]
+struct AccountTradeComparison {
+    matched: Vec<LocalTradeIdentity>,
+    missing: Vec<LocalTradeIdentity>,
+    mismatched: Vec<MismatchedAccountTrade>,
+    untracked: Vec<SpotAccountTradeEvidence>,
+    foreign: Vec<SpotAccountTradeEvidence>,
+}
+
+fn compare_account_trades(
+    orders: &[Order],
+    fills: &[apexes_oms::schema::FillRow],
+    exchange: &[SpotAccountTradeEvidence],
+) -> AccountTradeComparison {
+    let orders_by_exchange: HashMap<(String, String), &Order> = orders
+        .iter()
+        .filter_map(|order| {
+            order
+                .exchange_order_id
+                .as_ref()
+                .map(|id| ((order.symbol.clone(), id.clone()), order))
+        })
+        .collect();
+    let local: HashMap<(String, String), &apexes_oms::schema::FillRow> = fills
+        .iter()
+        .map(|fill| ((fill.symbol.clone(), fill.exchange_trade_id.clone()), fill))
+        .collect();
+    let orders_by_id: HashMap<Uuid, &Order> =
+        orders.iter().map(|order| (order.id.0, order)).collect();
+    let mut seen = HashSet::new();
+    let mut result = AccountTradeComparison::default();
+    for remote in exchange {
+        let key = (remote.symbol.clone(), remote.exchange_trade_id.clone());
+        let Some(fill) = local.get(&key) else {
+            if orders_by_exchange
+                .contains_key(&(remote.symbol.clone(), remote.exchange_order_id.clone()))
+            {
+                result.untracked.push(remote.clone());
+            } else {
+                result.foreign.push(remote.clone());
+            }
+            continue;
+        };
+        let Some(order) = orders_by_id.get(&fill.order_id).copied() else {
+            result.foreign.push(remote.clone());
+            continue;
+        };
+        seen.insert(key.clone());
+        let exact = order.exchange_order_id.as_deref() == Some(remote.exchange_order_id.as_str())
+            && fill.side == format!("{:?}", remote.side)
+            && fill.price == remote.price
+            && fill.quantity == remote.quantity
+            && fill.fee == remote.fee
+            && fill.fee_currency.as_deref() == Some(remote.fee_currency.as_str())
+            && fill.filled_at == remote.filled_at
+            && fill.symbol == remote.symbol;
+        if exact {
+            result.matched.push(LocalTradeIdentity {
+                symbol: key.0,
+                exchange_trade_id: key.1,
+            });
+        } else {
+            result.mismatched.push(MismatchedAccountTrade {
+                local_order_id: OrderId(fill.order_id),
+                exchange: remote.clone(),
+            });
+        }
+    }
+    for (key, fill) in local {
+        if !seen.contains(&key) {
+            result.missing.push(LocalTradeIdentity {
+                symbol: fill.symbol.clone(),
+                exchange_trade_id: fill.exchange_trade_id.clone(),
+            });
+        }
+    }
+    let by_trade_id = |a: &LocalTradeIdentity, b: &LocalTradeIdentity| {
+        a.symbol.cmp(&b.symbol).then_with(|| {
+            a.exchange_trade_id
+                .parse::<i64>()
+                .unwrap_or_default()
+                .cmp(&b.exchange_trade_id.parse::<i64>().unwrap_or_default())
+        })
+    };
+    result.matched.sort_by(by_trade_id);
+    result.missing.sort_by(by_trade_id);
+    result
+}
+
+/// Compare every trade returned for each selected Binance Spot symbol with
+/// the selected OMS journal. The source must provide a complete oldest-first
+/// history from trade ID zero; capacity/deadline failures are refusals. Since
+/// symbol histories are fetched sequentially, this is not an atomic exchange
+/// snapshot and `is_exact` is only an observation-window comparison.
+pub async fn inspect_account_trades(
+    store: &mut OrderStore,
+    ems_postgres_url: &str,
+    selection: &CoherentRecoverySelection,
+    source: &dyn SpotEvidenceSource,
+    strategy_ref: &serde_json::Value,
+    instruments: &[Instrument],
+) -> Result<AccountTradeReconciliation, AccountReconciliationError> {
+    if !valid_instrument_scope(instruments) {
+        return Err(AccountReconciliationError::Owner);
+    }
+    let owner = source
+        .owner_fingerprint(strategy_ref, instruments)
+        .map_err(|_| AccountReconciliationError::Owner)?;
+    if owner != selection.predecessor.owner_fingerprint() {
+        return Err(AccountReconciliationError::Owner);
+    }
+    let snapshot = store
+        .inspect_coherent_recovery(
+            selection.predecessor.receipt(),
+            selection.receipt(),
+            &owner,
+            ems_postgres_url,
+        )
+        .await
+        .map_err(CoherentInspectionError::from)?;
+    let mut local_exchange_orders = HashSet::new();
+    let duplicate_local_exchange_order = snapshot.orders.iter().any(|order| {
+        order
+            .exchange_order_id
+            .as_ref()
+            .is_some_and(|id| !local_exchange_orders.insert((order.symbol.clone(), id.clone())))
+    });
+    if duplicate_local_exchange_order
+        || snapshot.orders.len() > 2048
+        || snapshot.fills.len() > MAX_ACCOUNT_TRADES
+        || snapshot.orders.iter().any(|order| {
+            order.venue != Venue::Binance
+                || order.asset_class != AssetClass::Spot
+                || !instruments.iter().any(|i| i.symbol == order.symbol)
+        })
+        || snapshot.fills.iter().any(|fill| {
+            fill.venue != "Binance"
+                || !instruments.iter().any(|i| i.symbol == fill.symbol)
+                || !fill
+                    .exchange_trade_id
+                    .parse::<i64>()
+                    .is_ok_and(|id| id >= 0)
+                || fill.price <= Decimal::ZERO
+                || fill.quantity <= Decimal::ZERO
+                || fill.fee < Decimal::ZERO
+                || !matches!(fill.side.as_str(), "Buy" | "Sell")
+                || fill.fee_currency.as_ref().is_some_and(|asset| {
+                    asset.is_empty()
+                        || asset.len() > 24
+                        || !asset
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                })
+                || !snapshot.orders.iter().any(|order| {
+                    order.id.0 == fill.order_id
+                        && order.symbol == fill.symbol
+                        && order
+                            .exchange_order_id
+                            .as_ref()
+                            .is_some_and(|id| id.parse::<i64>().is_ok_and(|value| value > 0))
+                })
+        })
+    {
+        return Err(AccountReconciliationError::InvalidEvidence);
+    }
+    let started_at = Utc::now();
+    let monotonic = Instant::now();
+    let mut exchange =
+        tokio::time::timeout(COLLECTION_DEADLINE, source.account_trades(instruments))
+            .await
+            .map_err(|_| AccountReconciliationError::ChangedOrExpired)?
+            .map_err(|_| AccountReconciliationError::Source)?;
+    if exchange.len() > MAX_ACCOUNT_TRADES {
+        return Err(AccountReconciliationError::InvalidEvidence);
+    }
+    let symbols: HashSet<&str> = instruments.iter().map(|i| i.symbol.as_str()).collect();
+    let mut identities = HashSet::new();
+    let mut local_identities = HashSet::new();
+    for fill in &snapshot.fills {
+        if !local_identities.insert((fill.symbol.clone(), fill.exchange_trade_id.clone())) {
+            return Err(AccountReconciliationError::InvalidEvidence);
+        }
+    }
+    for trade in &exchange {
+        if !valid_account_trade(trade, &symbols)
+            || !identities.insert((trade.symbol.clone(), trade.exchange_trade_id.clone()))
+        {
+            return Err(AccountReconciliationError::InvalidEvidence);
+        }
+    }
+    exchange.sort_by(|a, b| {
+        a.symbol.cmp(&b.symbol).then_with(|| {
+            a.exchange_trade_id
+                .parse::<i64>()
+                .unwrap_or_default()
+                .cmp(&b.exchange_trade_id.parse::<i64>().unwrap_or_default())
+        })
+    });
+    let comparison = compare_account_trades(&snapshot.orders, &snapshot.fills, &exchange);
+    let after = store
+        .inspect_coherent_recovery(
+            selection.predecessor.receipt(),
+            selection.receipt(),
+            &owner,
+            ems_postgres_url,
+        )
+        .await
+        .map_err(CoherentInspectionError::from)?;
+    let finished_at = Utc::now();
+    if after.envelope != snapshot.envelope
+        || after.capture != snapshot.capture
+        || after.orders != snapshot.orders
+        || after.accepted_intents != snapshot.accepted_intents
+        || after.fill_delivery_order != snapshot.fill_delivery_order
+        || after.terminal_delivery_order != snapshot.terminal_delivery_order
+        || after.fills.len() != snapshot.fills.len()
+        || after.fills.iter().zip(&snapshot.fills).any(|(a, b)| {
+            a.id != b.id
+                || a.order_id != b.order_id
+                || a.exchange_trade_id != b.exchange_trade_id
+                || a.symbol != b.symbol
+                || a.venue != b.venue
+                || a.side != b.side
+                || a.price != b.price
+                || a.quantity != b.quantity
+                || a.fee != b.fee
+                || a.fee_currency != b.fee_currency
+                || a.filled_at != b.filled_at
+        })
+        || finished_at < started_at
+        || monotonic.elapsed() > COLLECTION_DEADLINE
+    {
+        return Err(AccountReconciliationError::ChangedOrExpired);
+    }
+    Ok(AccountTradeReconciliation {
+        owner_fingerprint: owner,
+        started_at,
+        finished_at,
+        matched_local_trades: comparison.matched,
+        missing_local_trades: comparison.missing,
+        mismatched_local_trades: comparison.mismatched,
+        untracked_exchange_trades: comparison.untracked,
+        foreign_exchange_trades: comparison.foreign,
+        exchange_trades: exchange,
+    })
+}
+
 pub async fn inspect_account_open_orders(
     store: &mut OrderStore,
     ems_postgres_url: &str,
@@ -343,6 +653,81 @@ mod tests {
             stop_price: None,
             status: OrderStatus::PartiallyFilled,
         }
+    }
+
+    fn local_fill_row(filled_at: DateTime<Utc>) -> apexes_oms::schema::FillRow {
+        apexes_oms::schema::FillRow {
+            id: Uuid::from_u128(700),
+            order_id: Uuid::from_u128(7),
+            exchange_trade_id: "100".into(),
+            symbol: "BTCUSDT".into(),
+            venue: "Binance".into(),
+            side: "Buy".into(),
+            price: dec!(100),
+            quantity: dec!(0.5),
+            fee: dec!(0.01),
+            fee_currency: Some("USDT".into()),
+            filled_at,
+        }
+    }
+
+    fn remote_trade(filled_at: DateTime<Utc>) -> SpotAccountTradeEvidence {
+        SpotAccountTradeEvidence {
+            exchange_trade_id: "100".into(),
+            exchange_order_id: "91".into(),
+            symbol: "BTCUSDT".into(),
+            side: Side::Buy,
+            price: dec!(100),
+            quantity: dec!(0.5),
+            fee: dec!(0.01),
+            fee_currency: "USDT".into(),
+            filled_at,
+        }
+    }
+
+    #[test]
+    fn account_trade_comparison_classifies_exact_missing_mismatched_untracked_and_foreign() {
+        let order = local_order();
+        let at = Utc::now();
+        let fill = local_fill_row(at);
+        let exact = remote_trade(at);
+        let matched = compare_account_trades(
+            std::slice::from_ref(&order),
+            std::slice::from_ref(&fill),
+            std::slice::from_ref(&exact),
+        );
+        assert_eq!(matched.matched.len(), 1);
+        assert!(matched.missing.is_empty() && matched.mismatched.is_empty());
+
+        let missing = compare_account_trades(
+            std::slice::from_ref(&order),
+            std::slice::from_ref(&fill),
+            &[],
+        );
+        assert_eq!(missing.missing.len(), 1);
+
+        let mut changed = exact.clone();
+        changed.fee = dec!(0.02);
+        let mismatch = compare_account_trades(
+            std::slice::from_ref(&order),
+            std::slice::from_ref(&fill),
+            &[changed],
+        );
+        assert_eq!(mismatch.mismatched.len(), 1);
+
+        let mut untracked = exact.clone();
+        untracked.exchange_trade_id = "101".into();
+        let mut foreign = exact;
+        foreign.exchange_trade_id = "102".into();
+        foreign.exchange_order_id = "999".into();
+        let extras = compare_account_trades(
+            std::slice::from_ref(&order),
+            std::slice::from_ref(&fill),
+            &[untracked, foreign],
+        );
+        assert_eq!(extras.untracked.len(), 1);
+        assert_eq!(extras.foreign.len(), 1);
+        assert_eq!(extras.missing.len(), 1);
     }
 
     #[test]

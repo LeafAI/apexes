@@ -2,8 +2,8 @@
 use super::*;
 use apexes_core::{Instrument, Side, Venue};
 use apexes_oms::{
-    RemoteTerminalEvidence, SpotEvidenceBalance, SpotEvidenceSource, SpotOpenOrderEvidence,
-    TerminalOrderEvidence,
+    RemoteTerminalEvidence, SpotAccountTradeEvidence, SpotEvidenceBalance, SpotEvidenceSource,
+    SpotOpenOrderEvidence, TerminalOrderEvidence,
 };
 use sha2::{Digest, Sha256};
 
@@ -311,6 +311,105 @@ impl SpotEvidenceSource for BinanceExecutionGateway {
             orders.push(evidence);
         }
         Ok(orders)
+    }
+
+    async fn account_trades(
+        &self,
+        instruments: &[Instrument],
+    ) -> Result<Vec<SpotAccountTradeEvidence>, String> {
+        const PAGE_SIZE: usize = 1000;
+        const MAX_TRADES: usize = 8192;
+        if instruments.is_empty() || instruments.len() > 128 {
+            return Err("invalid account trade instrument scope".into());
+        }
+        let mut symbols = std::collections::HashSet::new();
+        let mut trades = Vec::new();
+        let mut identities = std::collections::HashSet::new();
+        for instrument in instruments {
+            if instrument.venue != Venue::Binance
+                || instrument.asset_class != AssetClass::Spot
+                || instrument.symbol.is_empty()
+                || instrument.symbol.len() > 24
+                || !instrument
+                    .symbol
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                || !symbols.insert(instrument.symbol.as_str())
+            {
+                return Err("invalid or duplicate account trade symbol".into());
+            }
+            let mut from_id = 0_i64;
+            loop {
+                let params = format!(
+                    "symbol={}&fromId={from_id}&limit={PAGE_SIZE}",
+                    instrument.symbol
+                );
+                let (status, body) = self
+                    .rest
+                    .signed_request("GET", ApiFamily::Spot, "/api/v3/myTrades", &params)
+                    .await?;
+                if !status.is_success() {
+                    return Err("account trade history lookup failed".into());
+                }
+                let page: Vec<StrictTrade> =
+                    serde_json::from_str(&body).map_err(|_| "invalid account trade response")?;
+                if page.len() > PAGE_SIZE || trades.len().saturating_add(page.len()) > MAX_TRADES {
+                    return Err("account trade history exceeds evidence capacity".into());
+                }
+                let page_len = page.len();
+                let mut previous_id = None;
+                for trade in page {
+                    if trade.id < from_id
+                        || trade.id < 0
+                        || trade.order_id <= 0
+                        || trade.symbol != instrument.symbol
+                        || previous_id.is_some_and(|previous| trade.id <= previous)
+                        || !identities.insert((instrument.symbol.clone(), trade.id))
+                        || trade.price <= Decimal::ZERO
+                        || trade.qty <= Decimal::ZERO
+                        || trade.commission < Decimal::ZERO
+                        || trade.commission_asset.is_empty()
+                        || trade.commission_asset.len() > 24
+                        || !trade
+                            .commission_asset
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    {
+                        return Err("account trade identity or amount invalid".into());
+                    }
+                    previous_id = Some(trade.id);
+                    trades.push(SpotAccountTradeEvidence {
+                        exchange_trade_id: trade.id.to_string(),
+                        exchange_order_id: trade.order_id.to_string(),
+                        symbol: trade.symbol,
+                        side: if trade.is_buyer {
+                            Side::Buy
+                        } else {
+                            Side::Sell
+                        },
+                        price: trade.price,
+                        quantity: trade.qty,
+                        fee: trade.commission,
+                        fee_currency: trade.commission_asset,
+                        filled_at: millis_to_datetime(trade.time)?,
+                    });
+                }
+                if page_len < PAGE_SIZE {
+                    break;
+                }
+                let last_id = previous_id.ok_or("saturated empty account trade page")?;
+                from_id = last_id.checked_add(1).ok_or("account trade ID overflow")?;
+            }
+        }
+        trades.sort_by(|a, b| {
+            a.symbol.cmp(&b.symbol).then_with(|| {
+                a.exchange_trade_id
+                    .parse::<i64>()
+                    .unwrap_or_default()
+                    .cmp(&b.exchange_trade_id.parse::<i64>().unwrap_or_default())
+            })
+        });
+        Ok(trades)
     }
 
     async fn account_wallet(&self) -> Result<HashMap<String, SpotEvidenceBalance>, String> {
