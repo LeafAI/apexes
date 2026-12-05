@@ -153,7 +153,8 @@ impl GlobalCheckpoint {
     }
 
     /// Validate the complete payload and each target binding before applying
-    /// any value. The caller restores only into a fresh isolated interpreter.
+    /// any value. Used for an isolated checkpoint candidate or for restoring
+    /// an already admitted image after an unsuccessful callback.
     pub(super) fn restore(self, interpreter: &Interpreter, names: &[String]) -> Result<()> {
         Self::validate_names(names)?;
         if self.entries.len() != names.len()
