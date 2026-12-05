@@ -6,6 +6,11 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+mod intent;
+pub use intent::{
+    IntentRow, IntentWindowReview, MAX_INTENT_WINDOW, WindowFillCounts, review_intent_window,
+};
+
 /// Counts of final identity records, not submitted or completed orders.
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct IdentityCounts {
