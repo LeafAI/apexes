@@ -81,6 +81,32 @@ impl LaunchRequest {
                 .validate()
                 .map_err(|error| RequestError::Config(error.to_string()))?;
         }
+        let catalog_selection = self
+            .promotion
+            .as_ref()
+            .and_then(|promotion| promotion.catalog_selection.as_ref());
+        if self.network == BinanceNetwork::Mainnet && catalog_selection.is_none() {
+            return Err(RequestError::CatalogSelection(
+                "mainnet requires independently retained account and configuration receipts".into(),
+            ));
+        }
+        if let Some(selection) = catalog_selection {
+            let stored = selection
+                .resolve()
+                .map_err(|error| RequestError::CatalogSelection(error.to_string()))?;
+            let mut symbols = self.symbols.clone();
+            symbols.sort();
+            if stored.identity.network != self.network
+                || stored.identity.credentials_ref != self.credentials_ref
+                || stored.config.symbols != symbols
+                || stored.config.risk_limits != self.risk_limits
+                || stored.config.stale_data_timeout_secs != self.stale_data_timeout_secs
+            {
+                return Err(RequestError::CatalogSelection(
+                    "selected account/configuration receipt does not match requested network, credentials alias, symbols, risk limits or stale-data policy".into(),
+                ));
+            }
+        }
         Ok(ValidRequest {
             request: self,
             session_id,
@@ -226,6 +252,7 @@ pub(crate) mod tests {
                 strategy_name: "strategy".into(),
                 version: 1,
                 validation_receipt_id: "receipt".into(),
+                catalog_selection: None,
             }),
             stale_data_timeout_secs: Some(30),
             snapshot_min_interval: Duration::from_millis(500),
@@ -251,12 +278,15 @@ pub(crate) mod tests {
         }
         let mut r = request(BinanceNetwork::Mainnet);
         r.mainnet_confirmation = "MAINNET".to_string();
-        assert!(r.validate().is_ok());
+        assert!(matches!(
+            r.validate(),
+            Err(RequestError::CatalogSelection(_))
+        ));
         let mut r = request(BinanceNetwork::Mainnet);
         r.mainnet_confirmation = "  MAINNET  ".to_string();
         assert!(
-            r.validate().is_ok(),
-            "surrounding spaces from a text box are tolerated"
+            matches!(r.validate(), Err(RequestError::CatalogSelection(_))),
+            "surrounding spaces are tolerated, but an independent account receipt is still required"
         );
     }
 

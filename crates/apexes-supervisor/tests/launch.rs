@@ -12,12 +12,17 @@ use std::time::Duration;
 
 use apexes_core::binance_network::BinanceNetwork;
 use apexes_engine::LiveRiskLimits;
+use apexes_engine::account_catalog::{
+    AccountConfig, AccountIdentity, CatalogHistoryEvidence, CatalogRuntimeSelection,
+    CatalogSelection, ConfigReceipt,
+};
 use apexes_engine::launch_config::PromotionRuntimeConfig;
 use apexes_strategy_loader::StrategyRef;
 use apexes_supervisor::{
     LaunchRequest, SessionId, Supervisor, SupervisorError, process::EnvLookup,
 };
 use rust_decimal_macros::dec;
+use sha2::{Digest, Sha256};
 
 const TESTNET_KEY: &str = "APEXES_CRED_BINANCE_MAIN_TESTNET_API_KEY";
 const TESTNET_SECRET: &str = "APEXES_CRED_BINANCE_MAIN_TESTNET_API_SECRET";
@@ -69,7 +74,7 @@ fn testnet_vars() -> Vec<(&'static str, &'static str)> {
 }
 
 fn request(network: BinanceNetwork, id: &str, symbols: &[&str]) -> LaunchRequest {
-    LaunchRequest {
+    let mut request = LaunchRequest {
         network,
         mainnet_confirmation: "MAINNET".to_string(),
         credentials_ref: "binance-main".to_string(),
@@ -92,11 +97,60 @@ fn request(network: BinanceNetwork, id: &str, symbols: &[&str]) -> LaunchRequest
             strategy_name: "strategy".into(),
             version: 1,
             validation_receipt_id: "receipt".into(),
+            catalog_selection: None,
         }),
         stale_data_timeout_secs: Some(30),
         snapshot_min_interval: Duration::from_millis(500),
         session_id: Some(id.to_string()),
+    };
+    if network == BinanceNetwork::Mainnet {
+        let identity = AccountIdentity {
+            account_id: uuid::Uuid::new_v4(),
+            network,
+            credentials_ref: request.credentials_ref.clone(),
+        };
+        let mut selected_symbols: Vec<_> =
+            symbols.iter().map(|symbol| (*symbol).to_string()).collect();
+        selected_symbols.sort();
+        selected_symbols.dedup();
+        let account_config = AccountConfig {
+            symbols: selected_symbols,
+            risk_limits: request.risk_limits.clone(),
+            stale_data_timeout_secs: request.stale_data_timeout_secs,
+        };
+        let payload = serde_json::to_string(&account_config).unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(b"apexes-account-config-v1");
+        hasher.update(identity.account_id.as_bytes());
+        hasher.update(1_i64.to_be_bytes());
+        for field in [
+            "mainnet",
+            identity.credentials_ref.as_str(),
+            payload.as_str(),
+        ] {
+            hasher.update((field.len() as u64).to_be_bytes());
+            hasher.update(field.as_bytes());
+        }
+        let digest = format!("{:x}", hasher.finalize());
+        let receipt = ConfigReceipt {
+            account_id: identity.account_id,
+            revision: 1,
+            sha256: digest.clone(),
+        };
+        let selection = CatalogSelection {
+            identity: identity.clone(),
+            receipts: vec![receipt.clone()],
+        };
+        let evidence: CatalogHistoryEvidence = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "identity": identity,
+            "rows": [[1, payload, digest]],
+        }))
+        .unwrap();
+        request.promotion.as_mut().unwrap().catalog_selection =
+            Some(CatalogRuntimeSelection::new(selection, receipt, evidence).unwrap());
     }
+    request
 }
 
 fn seen(home: &std::path::Path, id: &str) -> serde_json::Value {
@@ -474,6 +528,29 @@ fn a_request_no_single_gateway_covers_starts_one_that_does() {
     assert!(![btc.gateway.port, eth.gateway.port].contains(&both.gateway.port));
     assert_eq!(gateway_files(&f, "pid").len(), 3);
     assert_eq!(alive_sessions(&f), 3);
+}
+
+#[test]
+fn mismatched_mainnet_catalog_receipt_is_refused_before_gateway_or_session_side_effects() {
+    let mut vars = testnet_vars();
+    vars.push((MAINNET_KEY, "k"));
+    vars.push((MAINNET_SECRET, "s"));
+    let f = fixture(&vars);
+    let _cleanup = Cleanup(&f);
+    let mut request = request(BinanceNetwork::Mainnet, "m-catalog-mismatch", &["BTCUSDT"]);
+    request.risk_limits.max_order_notional = dec!(201);
+    assert!(matches!(
+        f.supervisor.launch(request),
+        Err(SupervisorError::InvalidRequest(
+            apexes_supervisor::RequestError::CatalogSelection(_)
+        ))
+    ));
+    assert!(gateway_files(&f, "pid").is_empty());
+    assert!(
+        !f.home
+            .join(".apexes/sessions/m-catalog-mismatch.json")
+            .exists()
+    );
 }
 
 #[test]

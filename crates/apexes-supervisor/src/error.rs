@@ -96,6 +96,8 @@ pub enum RequestError {
     BadSessionId { value: String },
     #[error("the Postgres URL must start with postgres:// or postgresql://")]
     BadPostgresUrl,
+    #[error("independent account catalog selection refused: {0}")]
+    CatalogSelection(String),
     #[error("{0}")]
     Config(String),
 }

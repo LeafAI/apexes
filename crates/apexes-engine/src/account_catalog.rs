@@ -81,12 +81,79 @@ pub struct CatalogSelection {
 }
 
 /// Exact retained database payloads, not reserialized typed configurations.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogHistoryEvidence {
     schema_version: u32,
     identity: AccountIdentity,
     rows: Vec<(i64, String, String)>,
+}
+
+/// Offline, independently selected account/configuration evidence carried
+/// with a live promotion. The complete ordered receipt chain is retained so
+/// the engine can verify both account identity and the selected revision
+/// without consulting the mutable catalog head during startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogRuntimeSelection {
+    pub selection: CatalogSelection,
+    pub selected_receipt: ConfigReceipt,
+    pub evidence: CatalogHistoryEvidence,
+}
+
+impl CatalogRuntimeSelection {
+    /// Build a portable runtime selection from one verified catalog snapshot.
+    /// `selected_receipt` must be present in the complete ordered receipt chain.
+    pub fn new(
+        selection: CatalogSelection,
+        selected_receipt: ConfigReceipt,
+        evidence: CatalogHistoryEvidence,
+    ) -> Result<Self, CatalogError> {
+        let runtime = Self {
+            selection,
+            selected_receipt,
+            evidence,
+        };
+        runtime.validate_size()?;
+        Ok(runtime)
+    }
+
+    /// Resolve only the explicitly selected revision after verifying the
+    /// complete history against independently retained identity and receipts.
+    pub fn resolve(&self) -> Result<StoredConfig, CatalogError> {
+        let history = self.evidence.verify(&self.selection)?;
+        if self.selected_receipt.account_id != self.selection.identity.account_id {
+            return Err(CatalogError::Conflict);
+        }
+        history
+            .revisions
+            .into_iter()
+            .find(|revision| revision.receipt == self.selected_receipt)
+            .ok_or(CatalogError::Conflict)
+    }
+
+    /// Bound serialized evidence before it is embedded in a launch request.
+    pub fn validate_size(&self) -> Result<(), CatalogError> {
+        self.resolve()?;
+        struct Bounded(Vec<u8>);
+        impl Write for Bounded {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if bytes.len() > MAX_CATALOG_WIRE_BYTES.saturating_sub(self.0.len()) {
+                    return Err(std::io::Error::other(
+                        "catalog selection exceeds wire limit",
+                    ));
+                }
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut bounded = Bounded(Vec::new());
+        serde_json::to_writer(&mut bounded, self).map_err(|_| CatalogError::Invalid)?;
+        Ok(())
+    }
 }
 
 impl CatalogSelection {
@@ -446,6 +513,22 @@ impl AccountCatalog {
         Ok(evidence)
     }
 
+    /// Export one self-contained runtime selection from a consistent snapshot.
+    /// The selected revision is explicit and is never replaced by the catalog head.
+    pub async fn export_runtime_selection(
+        &self,
+        selection: &CatalogSelection,
+        selected_receipt: &ConfigReceipt,
+    ) -> Result<CatalogRuntimeSelection, CatalogError> {
+        if selected_receipt.account_id != selection.identity.account_id
+            || !selection.receipts.contains(selected_receipt)
+        {
+            return Err(CatalogError::Conflict);
+        }
+        let evidence = self.export_history(selection).await?;
+        CatalogRuntimeSelection::new(selection.clone(), selected_receipt.clone(), evidence)
+    }
+
     /// Load an explicitly selected immutable historical revision, refusing
     /// changed data, missing rows or an independently mismatched receipt.
     pub async fn load(&self, expected: &ConfigReceipt) -> Result<StoredConfig, CatalogError> {
@@ -507,4 +590,163 @@ async fn read_head(
     .fetch_optional(&mut **tx)
     .await?;
     row.map(|row| decode(identity.clone(), row)).transpose()
+}
+
+#[cfg(test)]
+pub(crate) mod runtime_selection_tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    pub(crate) fn test_runtime_selection() -> CatalogRuntimeSelection {
+        let identity = AccountIdentity {
+            account_id: Uuid::from_u128(42),
+            network: BinanceNetwork::Mainnet,
+            credentials_ref: "binance-main".into(),
+        };
+        let config = AccountConfig {
+            symbols: vec!["BTCUSDT".into()],
+            risk_limits: LiveRiskLimits {
+                max_order_notional: dec!(100),
+                max_order_quantity: dec!(0.01),
+                max_position_per_symbol: dec!(0.05),
+                max_daily_trade_count: 50,
+                min_account_equity: None,
+                max_daily_volume: None,
+            },
+            stale_data_timeout_secs: Some(20),
+        };
+        let payload = serde_json::to_string(&config).unwrap();
+        let digest = revision_hash(&identity, 1, &payload);
+        let receipt = ConfigReceipt {
+            account_id: identity.account_id,
+            revision: 1,
+            sha256: digest.clone(),
+        };
+        CatalogRuntimeSelection {
+            selection: CatalogSelection {
+                identity: identity.clone(),
+                receipts: vec![receipt.clone()],
+            },
+            selected_receipt: receipt,
+            evidence: CatalogHistoryEvidence {
+                schema_version: 1,
+                identity,
+                rows: vec![(1, payload, digest)],
+            },
+        }
+    }
+
+    #[test]
+    fn runtime_selection_constructor_validates_before_returning_a_launchable_value() {
+        let selected = test_runtime_selection();
+        let accepted = CatalogRuntimeSelection::new(
+            selected.selection.clone(),
+            selected.selected_receipt.clone(),
+            selected.evidence.clone(),
+        );
+        assert!(accepted.is_ok());
+        let mut invalid = selected;
+        invalid.selected_receipt.revision = 9;
+        assert!(
+            CatalogRuntimeSelection::new(
+                invalid.selection,
+                invalid.selected_receipt,
+                invalid.evidence,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn runtime_selection_resolves_the_exact_independently_selected_revision() {
+        let selected = test_runtime_selection();
+        let stored = selected.resolve().unwrap();
+        assert_eq!(stored.identity.network, BinanceNetwork::Mainnet);
+        assert_eq!(stored.identity.credentials_ref, "binance-main");
+        assert_eq!(stored.config.symbols, ["BTCUSDT"]);
+        assert_eq!(stored.receipt, selected.selected_receipt);
+        assert!(selected.validate_size().is_ok());
+    }
+
+    #[test]
+    fn runtime_selection_refuses_an_unselected_or_different_receipt() {
+        let mut selected = test_runtime_selection();
+        selected.selected_receipt.revision = 2;
+        assert!(matches!(selected.resolve(), Err(CatalogError::Conflict)));
+    }
+
+    #[test]
+    fn runtime_selection_can_pin_a_historical_revision_without_following_the_head() {
+        let mut selected = test_runtime_selection();
+        let identity = selected.selection.identity.clone();
+        let next_config = AccountConfig {
+            symbols: vec!["BTCUSDT".into()],
+            risk_limits: LiveRiskLimits {
+                max_order_notional: dec!(200),
+                max_order_quantity: dec!(0.02),
+                max_position_per_symbol: dec!(0.05),
+                max_daily_trade_count: 50,
+                min_account_equity: None,
+                max_daily_volume: None,
+            },
+            stale_data_timeout_secs: Some(20),
+        };
+        let payload = serde_json::to_string(&next_config).unwrap();
+        let digest = revision_hash(&identity, 2, &payload);
+        let second = ConfigReceipt {
+            account_id: identity.account_id,
+            revision: 2,
+            sha256: digest.clone(),
+        };
+        selected.selection.receipts.push(second.clone());
+        selected.evidence.rows.push((2, payload, digest));
+        // Explicitly retain revision one even though revision two is the head.
+        let first = selected.resolve().unwrap();
+        assert_eq!(first.receipt.revision, 1);
+        assert_eq!(first.config.risk_limits.max_order_notional, dec!(100));
+        selected.selected_receipt = second;
+        let head = selected.resolve().unwrap();
+        assert_eq!(head.receipt.revision, 2);
+        assert_eq!(head.config.risk_limits.max_order_notional, dec!(200));
+    }
+
+    #[test]
+    fn runtime_selection_refuses_an_identity_changed_outside_the_receipt_chain() {
+        let mut selected = test_runtime_selection();
+        selected.selection.identity.credentials_ref = "attacker-alias".into();
+        assert!(selected.resolve().is_err());
+    }
+
+    #[test]
+    fn runtime_selection_refuses_a_receipt_from_another_account() {
+        let mut selected = test_runtime_selection();
+        selected.selected_receipt.account_id = Uuid::from_u128(99);
+        assert!(matches!(selected.resolve(), Err(CatalogError::Conflict)));
+    }
+
+    #[test]
+    fn runtime_selection_refuses_reordered_duplicate_and_missing_history_rows() {
+        let mut selected = test_runtime_selection();
+        selected
+            .selection
+            .receipts
+            .push(selected.selection.receipts[0].clone());
+        assert!(selected.resolve().is_err());
+        let mut selected = test_runtime_selection();
+        selected.evidence.rows.clear();
+        assert!(selected.resolve().is_err());
+        let mut selected = test_runtime_selection();
+        selected.evidence.rows[0].0 = 2;
+        assert!(selected.resolve().is_err());
+    }
+
+    #[test]
+    fn runtime_selection_refuses_tampered_payload_and_incomplete_history() {
+        let mut selected = test_runtime_selection();
+        selected.evidence.rows[0].1.push(' ');
+        assert!(selected.resolve().is_err());
+        let mut selected = test_runtime_selection();
+        selected.selection.receipts.clear();
+        assert!(selected.resolve().is_err());
+    }
 }
