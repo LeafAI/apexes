@@ -19203,7 +19203,7 @@ async fn opening_collection_requires_unclaimed_checkpoint_and_independent_alloca
         .unwrap();
     assert_eq!(
         *source.calls.lock().unwrap(),
-        vec!["open", "wallet", "open"]
+        vec!["open", "wallet", "trades", "open"]
     );
     assert_eq!(result.opening.predecessor, *selection.receipt());
     assert_eq!(result.allocation.balances, tracked);
