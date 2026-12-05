@@ -38,7 +38,51 @@ pub struct ParamStore {
     /// clean slate. Exists so `snapshot` can list parameters the operator
     /// has not touched yet -- without it a live-tuning console would show
     /// an empty table until something had already been changed.
-    declared: Mutex<HashMap<String, Decimal>>,
+    declared: Mutex<Declarations>,
+}
+
+#[derive(Default)]
+struct Declarations {
+    committed: HashMap<String, Decimal>,
+    // Only the explicit synchronous schema-v2 callback boundary uses staging.
+    pending: Option<HashMap<String, Decimal>>,
+}
+
+/// A single admission scope. Dropping without commit discards declarations.
+/// Explicit operator overrides are not part of this transaction.
+pub(super) struct ParamAdmission {
+    store: Arc<ParamStore>,
+    committed: bool,
+}
+
+impl ParamAdmission {
+    pub(super) fn commit(mut self) {
+        let mut declarations = self
+            .store
+            .declared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pending = declarations
+            .pending
+            .take()
+            .expect("active parameter admission");
+        for (name, default) in pending {
+            declarations.committed.entry(name).or_insert(default);
+        }
+        self.committed = true;
+    }
+}
+
+impl Drop for ParamAdmission {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.store
+                .declared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending = None;
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -61,9 +105,27 @@ impl ParamCheckpoint {
 }
 
 impl ParamStore {
+    pub(super) fn begin_admission(
+        self: &Arc<Self>,
+    ) -> Result<ParamAdmission, crate::checkpoint::CheckpointError> {
+        use crate::checkpoint::CheckpointError::Payload;
+        let mut declarations = self.declared.lock().map_err(|_| Payload)?;
+        if declarations.pending.is_some() {
+            return Err(Payload);
+        }
+        declarations.pending = Some(HashMap::new());
+        Ok(ParamAdmission {
+            store: Arc::clone(self),
+            committed: false,
+        })
+    }
+
     pub(super) fn checkpoint(&self) -> Result<ParamCheckpoint, crate::checkpoint::CheckpointError> {
         use crate::checkpoint::CheckpointError::Payload;
         let declared = self.declared.lock().map_err(|_| Payload)?;
+        if declared.pending.is_some() {
+            return Err(Payload);
+        }
         let values = self.values.lock().map_err(|_| Payload)?;
         let sorted = |map: &HashMap<String, Decimal>| {
             let mut entries: Vec<_> = map.iter().map(|(k, v)| (k.clone(), *v)).collect();
@@ -72,7 +134,7 @@ impl ParamStore {
         };
         Ok(ParamCheckpoint {
             values: sorted(&values),
-            declared: sorted(&declared),
+            declared: sorted(&declared.committed),
         })
     }
 
@@ -93,8 +155,11 @@ impl ParamStore {
             return Err(Payload);
         }
         let mut current_declared = self.declared.lock().map_err(|_| Payload)?;
+        if current_declared.pending.is_some() {
+            return Err(Payload);
+        }
         let mut current_values = self.values.lock().map_err(|_| Payload)?;
-        *current_declared = declared;
+        current_declared.committed = declared;
         *current_values = values;
         Ok(())
     }
@@ -102,7 +167,7 @@ impl ParamStore {
     pub fn new(initial_overrides: HashMap<String, Decimal>) -> Self {
         Self {
             values: Mutex::new(initial_overrides),
-            declared: Mutex::new(HashMap::new()),
+            declared: Mutex::new(Declarations::default()),
         }
     }
 
@@ -116,7 +181,13 @@ impl ParamStore {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            declared.entry(name.to_string()).or_insert(default);
+            if !declared.committed.contains_key(name) {
+                if let Some(pending) = &mut declared.pending {
+                    pending.entry(name.to_string()).or_insert(default);
+                } else {
+                    declared.committed.insert(name.to_string(), default);
+                }
+            }
         }
         let values = match self.values.lock() {
             Ok(guard) => guard,
@@ -139,8 +210,8 @@ impl ParamStore {
     /// Parameters set without ever being declared are included too.
     pub fn snapshot(&self) -> HashMap<String, Decimal> {
         let mut effective = match self.declared.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
+            Ok(guard) => guard.committed.clone(),
+            Err(poisoned) => poisoned.into_inner().committed.clone(),
         };
         let values = match self.values.lock() {
             Ok(guard) => guard,
@@ -367,5 +438,81 @@ mod tests {
             store.snapshot().get("late"),
             Some(&rust_decimal_macros::dec!(7))
         );
+    }
+
+    #[test]
+    fn admission_is_invisible_until_commit_and_retains_first_declared_default() {
+        let store = Arc::new(ParamStore::new(HashMap::new()));
+        let guard = store.begin_admission().unwrap();
+        assert_eq!(store.get_or_default("x", Decimal::ONE), Decimal::ONE);
+        assert_eq!(store.get_or_default("x", Decimal::TWO), Decimal::TWO);
+        assert!(store.snapshot().is_empty());
+        assert!(store.checkpoint().is_err());
+        assert!(store.begin_admission().is_err());
+        guard.commit();
+        assert_eq!(store.snapshot()["x"], Decimal::ONE);
+        assert!(store.checkpoint().is_ok());
+    }
+
+    #[test]
+    fn dropping_admission_removes_only_staged_declarations() {
+        let store = Arc::new(ParamStore::new(HashMap::from([(
+            "override".into(),
+            Decimal::TEN,
+        )])));
+        store.get_or_default("initial", Decimal::ONE);
+        let before = store.checkpoint().unwrap();
+        {
+            let _guard = store.begin_admission().unwrap();
+            assert_eq!(store.get_or_default("override", Decimal::ONE), Decimal::TEN);
+            store.get_or_default("initial", Decimal::TWO);
+            store.get_or_default("new", Decimal::TWO);
+        }
+        assert!(store.checkpoint().unwrap() == before);
+        let guard = store.begin_admission().unwrap();
+        store.get_or_default("new", Decimal::ONE);
+        guard.commit();
+        assert_eq!(store.snapshot()["new"], Decimal::ONE);
+    }
+
+    #[test]
+    fn operator_override_writes_are_not_staged_or_rolled_back() {
+        let store = Arc::new(ParamStore::new(HashMap::new()));
+        let guard = store.begin_admission().unwrap();
+        store.get_or_default("x", Decimal::ONE);
+        store.set("x".into(), Decimal::TEN);
+        assert_eq!(store.get_or_default("x", Decimal::TWO), Decimal::TEN);
+        drop(guard);
+        let checkpoint = store.checkpoint().unwrap();
+        assert!(checkpoint.declared.is_empty());
+        assert_eq!(checkpoint.values, vec![("x".into(), Decimal::TEN)]);
+    }
+
+    #[test]
+    fn restore_refuses_active_admission_without_modifying_either_map() {
+        let store = Arc::new(ParamStore::new(HashMap::new()));
+        store.get_or_default("old", Decimal::ONE);
+        let initial = store.checkpoint().unwrap();
+        let guard = store.begin_admission().unwrap();
+        store.get_or_default("new", Decimal::TWO);
+        assert!(store.restore_checkpoint(initial.clone(), &initial).is_err());
+        guard.commit();
+        assert_eq!(store.snapshot()["new"], Decimal::TWO);
+        store.restore_checkpoint(initial.clone(), &initial).unwrap();
+        assert!(store.checkpoint().unwrap() == initial);
+    }
+
+    #[test]
+    fn independent_stores_never_share_pending_declarations() {
+        let a = Arc::new(ParamStore::new(HashMap::new()));
+        let b = Arc::new(ParamStore::new(HashMap::new()));
+        let a_guard = a.begin_admission().unwrap();
+        let b_guard = b.begin_admission().unwrap();
+        a.get_or_default("x", Decimal::ONE);
+        b.get_or_default("x", Decimal::TWO);
+        a_guard.commit();
+        drop(b_guard);
+        assert_eq!(a.snapshot()["x"], Decimal::ONE);
+        assert!(b.snapshot().is_empty());
     }
 }

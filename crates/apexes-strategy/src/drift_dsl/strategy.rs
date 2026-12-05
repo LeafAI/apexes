@@ -447,6 +447,16 @@ impl DriftScriptStrategy {
             .transpose()
     }
 
+    fn begin_param_admission(
+        &self,
+    ) -> Result<Option<super::params::ParamAdmission>, CheckpointError> {
+        if self.checkpoint_global_config.is_some() {
+            self.params.begin_admission().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     fn callback_is_admissible(&self, callback: &DriftValue) -> bool {
         self.checkpoint_global_config.is_none()
             || matches!(callback, DriftValue::Function(function) if !function.async_)
@@ -481,6 +491,10 @@ impl DriftScriptStrategy {
             tracing::error!(callback = name, "exported global admission refused");
             return;
         };
+        let Ok(params) = self.begin_param_admission() else {
+            tracing::error!(callback = name, "parameter declaration admission refused");
+            return;
+        };
         let handle = tokio::runtime::Handle::current();
         let success = handle
             .block_on(self.interpreter.call(callback, vec![value]))
@@ -491,6 +505,8 @@ impl DriftScriptStrategy {
                 callback = name,
                 "outcome callback or exported global admission failed"
             );
+        } else if let Some(params) = params {
+            params.commit();
         }
     }
 
@@ -525,6 +541,9 @@ impl DriftScriptStrategy {
         }
         let before = self
             .begin_global_callback()
+            .map_err(|_| WarmupError::State)?;
+        let params = self
+            .begin_param_admission()
             .map_err(|_| WarmupError::State)?;
         let configured_market = self
             .checkpoint_instruments
@@ -566,6 +585,9 @@ impl DriftScriptStrategy {
         valid?;
         if !committed {
             return Err(WarmupError::State);
+        }
+        if let Some(params) = params {
+            params.commit();
         }
         Ok(())
     }
@@ -614,6 +636,10 @@ impl Strategy for DriftScriptStrategy {
             tracing::error!("exported global admission refused; skipping market callback");
             return Vec::new();
         };
+        let Ok(params) = self.begin_param_admission() else {
+            tracing::error!("parameter declaration admission refused; skipping market callback");
+            return Vec::new();
+        };
         let mut ctx_value = build_ctx_drift_value(
             ctx.positions.clone(),
             ctx.balances.clone(),
@@ -647,6 +673,9 @@ impl Strategy for DriftScriptStrategy {
         };
         let admissible = result.is_some() && self.globals_checkpointable();
         if self.symbol_state.finish(event, state, admissible) {
+            if let Some(params) = params {
+                params.commit();
+            }
             result.unwrap_or_default()
         } else {
             self.rollback_global_callback(before);
