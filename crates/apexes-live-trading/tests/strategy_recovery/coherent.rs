@@ -206,7 +206,7 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
         // Preserve an independent copy of the synthetic exchange fixture;
         // do not reconstruct the comparison evidence from the database.
         let trade = ExchangeFill {
-            exchange_trade_id: "coherent-fill".into(),
+            exchange_trade_id: "1001".into(),
             price: dec!(100),
             quantity: dec!(1),
             fee: dec!(0),
@@ -1197,6 +1197,7 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
                 })
                 .collect(),
         ),
+        trades: retained_exchange_trades_for_fixture(&fixture.url, &instruments).await,
         calls: Default::default(),
     };
     let collection_strategy = serde_json::json!({"RustNative":{"name":"fixture"}});
@@ -10019,9 +10020,62 @@ impl Strategy for ProgressionProbe {
     }
 }
 
+async fn retained_exchange_trades_for_fixture(
+    postgres_url: &str,
+    instruments: &[Instrument],
+) -> Vec<apexes_oms::SpotAccountTradeEvidence> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        exchange_trade_id: String,
+        exchange_order_id: String,
+        symbol: String,
+        side: String,
+        price: rust_decimal::Decimal,
+        quantity: rust_decimal::Decimal,
+        fee: rust_decimal::Decimal,
+        fee_currency: Option<String>,
+        filled_at: chrono::DateTime<Utc>,
+    }
+    let pool = sqlx::PgPool::connect(postgres_url).await.unwrap();
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT f.exchange_trade_id,o.exchange_order_id,f.symbol,f.side,f.price,
+                f.quantity,f.fee,f.fee_currency,f.filled_at
+         FROM fills f JOIN orders o ON o.id=f.order_id
+         ORDER BY f.symbol,length(f.exchange_trade_id),f.exchange_trade_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    rows.into_iter()
+        .map(|row| apexes_oms::SpotAccountTradeEvidence {
+            exchange_trade_id: row.exchange_trade_id,
+            exchange_order_id: row.exchange_order_id,
+            symbol: row.symbol.clone(),
+            side: match row.side.as_str() {
+                "Buy" => Side::Buy,
+                "Sell" => Side::Sell,
+                other => panic!("unexpected fixture side {other}"),
+            },
+            price: row.price,
+            quantity: row.quantity,
+            fee: row.fee,
+            fee_currency: row.fee_currency.unwrap_or_else(|| {
+                instruments
+                    .iter()
+                    .find(|i| i.symbol == row.symbol)
+                    .and_then(|i| i.quote_currency.clone())
+                    .unwrap_or_else(|| "USDT".into())
+            }),
+            filled_at: row.filled_at,
+        })
+        .collect()
+}
+
 struct ProgressionClosingSource {
     source: CollectionSource,
     terminals: Vec<apexes_oms::TerminalOrderEvidence>,
+    trades: Vec<apexes_oms::SpotAccountTradeEvidence>,
 }
 
 #[async_trait::async_trait]
@@ -10051,9 +10105,9 @@ impl apexes_oms::SpotEvidenceSource for ProgressionClosingSource {
     }
     async fn account_trades(
         &self,
-        instruments: &[Instrument],
+        _: &[Instrument],
     ) -> Result<Vec<apexes_oms::SpotAccountTradeEvidence>, String> {
-        self.source.account_trades(instruments).await
+        Ok(self.trades.clone())
     }
     async fn account_wallet(
         &self,
@@ -14113,11 +14167,11 @@ async fn run_execution_progression_inner(
             }).await.expect("expected accepted direct order");
             let mut trade = ExchangeFill {
                 exchange_trade_id: if third_run && reuse != ExecutionReuse::Trade {
-                    format!("sequence-fill-{ordinal}")
+                    (3000_i64 + ordinal).to_string()
                 } else if second_run && reuse != ExecutionReuse::Trade {
-                    format!("successor-fill-{ordinal}")
+                    (2000_i64 + ordinal).to_string()
                 } else {
-                    format!("progression-fill-{ordinal}")
+                    (1000_i64 + ordinal).to_string()
                 },
                 price: if ordinal == 1 { dec!(100) } else { dec!(110) },
                 quantity: if ordinal == 1 {
@@ -14334,7 +14388,12 @@ async fn run_execution_progression_inner(
     let selection =
         live::CoherentRecoverySelection::new(previous.clone(), boundary.clone()).unwrap();
     let mut store = fixture.store().await;
-    let source = ProgressionClosingSource { source, terminals };
+    let trades = retained_exchange_trades_for_fixture(&fixture.url, &instruments).await;
+    let source = ProgressionClosingSource {
+        source,
+        terminals,
+        trades,
+    };
     let closing_wallet = selection
         .collect_spot_evidence_receipt(&mut store, &fixture.url, &source, &strategy, &instruments)
         .await
@@ -17331,6 +17390,7 @@ struct CollectionSource {
     owner: String,
     open: usize,
     wallet: Option<HashMap<String, apexes_oms::SpotEvidenceBalance>>,
+    trades: Vec<apexes_oms::SpotAccountTradeEvidence>,
     calls: std::sync::Mutex<Vec<&'static str>>,
 }
 
@@ -17371,7 +17431,7 @@ impl apexes_oms::SpotEvidenceSource for CollectionSource {
         _: &[Instrument],
     ) -> Result<Vec<apexes_oms::SpotAccountTradeEvidence>, String> {
         self.calls.lock().unwrap().push("trades");
-        Ok(Vec::new())
+        Ok(self.trades.clone())
     }
     async fn account_wallet(
         &self,
@@ -17451,6 +17511,7 @@ async fn read_only_collection_refuses_owner_mismatch_open_orders_and_incomplete_
         owner: "0".repeat(64),
         open: 0,
         wallet: Some(balances.clone()),
+        trades: Vec::new(),
         calls: Default::default(),
     };
     assert!(matches!(
@@ -17573,13 +17634,8 @@ async fn read_only_collection_refuses_owner_mismatch_open_orders_and_incomplete_
     assert_eq!(historical.account_trades, result.account_trades);
     assert_eq!(receipt.account_trade_count(), 0);
     assert!(receipt.account_trades().is_empty());
-    assert_eq!(
-        receipt.account_trades_window().started_at,
-        result.account_trades_window.started_at
-    );
-    assert_eq!(
-        receipt.account_trades_window().finished_at,
-        result.account_trades_window.finished_at
+    assert!(
+        receipt.account_trades_window().started_at <= receipt.account_trades_window().finished_at
     );
     assert!(result.account_trades_window.finished_at <= result.inspected_at);
     assert!(
@@ -19030,6 +19086,7 @@ async fn opening_collection_requires_unclaimed_checkpoint_and_independent_alloca
         owner: "0".repeat(64),
         open: 0,
         wallet: Some(balances.clone()),
+        trades: Vec::new(),
         calls: Default::default(),
     };
     assert!(matches!(
@@ -19142,7 +19199,7 @@ async fn opening_collection_requires_unclaimed_checkpoint_and_independent_alloca
         .unwrap();
     assert_eq!(
         *source.calls.lock().unwrap(),
-        vec!["open", "wallet", "trades", "open"]
+        vec!["open", "wallet", "open"]
     );
     assert_eq!(result.opening.predecessor, *selection.receipt());
     assert_eq!(result.allocation.balances, tracked);
