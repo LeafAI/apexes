@@ -1,0 +1,58 @@
+name: Eastmoney candidate attempt receipts
+
+# Deliberately manual: live availability is not a PR gate.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  selected-attempts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test deterministic attempt review
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_eastmoney_attempts.py -v
+      - name: Collect selected candidate attempts without retry
+        id: collect
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir qualification-evidence
+          set +e
+          timeout 180s python3 -B scripts/review_eastmoney_attempts.py --samples 3 \
+            --receipt qualification-evidence/attempts.json > qualification-evidence/collection-review.json
+          status=$?
+          set -e
+          printf '%s\n' "$status" > qualification-evidence/exit-status.txt
+          test "$status" = 0 || test "$status" = 1
+          test -s qualification-evidence/attempts.json
+          digest=$(python3 -c 'import json; print(json.load(open("qualification-evidence/collection-review.json"))["receipt_sha256"])')
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      - name: Review complete positive or negative evidence
+        shell: bash
+        env:
+          SELECTED_DIGEST: ${{ steps.collect.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/review_eastmoney_attempts.py \
+            --read-receipt qualification-evidence/attempts.json --sha256 "$SELECTED_DIGEST" \
+            > qualification-evidence/offline-review.json
+          cmp qualification-evidence/collection-review.json qualification-evidence/offline-review.json
+          python3 -c 'import json; p=json.load(open("qualification-evidence/offline-review.json")); s=open("qualification-evidence/exit-status.txt").read().strip(); assert s==("0" if p["both_scopes_observed"] else "1")'
+          printf 'Selected candidate attempt receipt SHA-256: %s\n' "$SELECTED_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain selected evidence and original exit status
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eastmoney-candidate-attempts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: qualification-evidence/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Require positive candidate observations for qualification
+        run: test "$(cat qualification-evidence/exit-status.txt)" = 0

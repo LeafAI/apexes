@@ -113,6 +113,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_eastmoney_campaign.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_eastmoney_timing.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_eastmoney_prices.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_eastmoney_attempts.py -v
       - name: Review deterministic Alpaca normalized observation evidence
         run: |
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_alpaca_observation.py -v

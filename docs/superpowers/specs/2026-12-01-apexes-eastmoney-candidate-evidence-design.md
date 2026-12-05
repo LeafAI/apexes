@@ -60,3 +60,68 @@ manual workflow keeps the raw receipt and same-run review when successful,
 and retains the original probe log even on failure. Same-run hashing is
 not independent producer authentication. Ordinary PR CI tests synthetic
 fixtures only and never depends on external Eastmoney availability.
+
+## Complete bounded candidate attempt receipts
+
+The original successful-only receipt contract remains unchanged. The new
+opt-in attempt collector retains complete negative observations as well,
+including a refused scope, invalid response body, duplicate-only source
+sequence, or an access refusal before either scope succeeds.
+
+```sh
+umask 077
+timeout 180s python3 -B scripts/review_eastmoney_attempts.py --samples 3 \
+    --receipt /private/new-attempts.json
+```
+
+The two existing fixed scopes and candidate fields are used. Each scope
+has two to six attempts, at least five seconds after the preceding request
+finishes. There are no retries. A bounded retained body is parsed using
+the existing exact candidate parser; invalid bodies, regressing timestamps
+and conflicting same-timestamp data stop the current scope. Identical
+observations are counted but cannot qualify as advancement.
+
+An HTTP 408/500/502/503/504 stops the current scope; the second scope may
+still be attempted once according to its own selected budget. All other
+HTTP status failures, including 401, 403 and 429, stop the entire
+collection. An unclassified request failure or an unretained response
+also stops the entire collection. Error messages and HTTP error bodies
+are not retained. Bounded original response bodies, including malformed
+responses, are retained verbatim in base64 and may contain arbitrary
+untrusted public response content; handle them in private evidence
+storage and do not execute or render them as active content. The raw
+bytes of an unavailable or oversized response are not asserted to exist
+in the receipt.
+
+The collector emits its digest-bound review and exits zero only if both
+scopes complete with an advancing source timestamp. Exit one may mean a
+complete negative receipt or a refused/incomplete invocation; inspect the
+report and independently retain the emitted digest. A process timeout
+or a failed write may leave no complete receipt. Do not accept partial
+or ambiguous bytes. Use a new private path for every explicit collection.
+The command does not automatically retry or reopen a refused scope.
+
+```sh
+python3 -B scripts/review_eastmoney_attempts.py \
+    --read-receipt /private/new-attempts.json --sha256 "$EXPECTED_SHA256"
+```
+
+Offline review checks the selected regular file and its directory with
+pinned descriptors, final content rechecks, canonical JSON/base64, the
+fixed envelope, bounded samples, source and wall-clock ordering, recorded
+monotonic cadence, exact body hashes and the stop policy. The complete
+recorded attempt sequence is reconstructed: omitted required attempts,
+additional attempts after terminal failures, fabricated body digests
+and inconsistent scope order are refused. A valid negative receipt
+returns zero in review mode, meaning the recorded contract was checked,
+not that collection succeeded. Per-scope summaries classify only
+recorded observations; candidate integers remain semantically unqualified.
+
+The separate manual Actions workflow retains positive or negative
+receipts, same-run offline review and original collector exit status.
+It still fails qualification for negative collection results. Ordinary
+PR CI runs only synthetic tests. Neither same-run digest selection nor
+these observations establish actual request execution, exchange identity,
+book-field semantics, executable quotes, continuous coverage, reconnect
+qualification or deployment authorization. Feature 1.2.1 and #231 remain
+in progress.
