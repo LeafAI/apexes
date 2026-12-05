@@ -408,3 +408,6 @@ fn fresh_session_cannot_use_retained_benchmark_or_target_history() {
     fresh.buy(ETH, 3, dec!(104));
     fresh.buy(SOL, 3, dec!(208));
 }
+
+#[path = "relative_strength/recovery.rs"]
+mod recovery;
