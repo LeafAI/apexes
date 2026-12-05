@@ -89,3 +89,62 @@ binding, not independent provenance, empirical maker-fill calibration,
 statistical identification, production readiness or permission to trade.
 A recorded label alone is not evidence of a real maker execution.
 F03.02 remains in progress pending recorded data and qualification.
+
+## Independent bounded numerical review
+
+A separate standard-library reviewer compares the selected report to
+exact rational arithmetic over the input's market observations. Unlike
+the structural review, it recomputes every candidate's training score,
+the selected factor's holdout score, and all holdout visible queue,
+eligible volume and predicted quantity values. It does not execute the
+selected binary or access market/order services.
+
+```sh
+python3 -B scripts/review_queue_calibration_numeric.py evidence/selection \
+  --sha256 <trusted-selection-sha256>
+```
+
+The three selected file descriptors remain pinned from before parsing
+through the final sequential streaming digest checks (also used by the
+existing structural/reproduction reviewer). This detects observable
+identity or byte changes, not an atomic or adversarial filesystem
+snapshot. Use private quiescent evidence directories.
+
+The numerical review validates full causal snapshots with sorted positive
+depth, a passive limit within retained depth, consistent venue/symbol,
+snapshot age at nanosecond precision, strictly post-acceptance and
+nondecreasing trade times, unique trade identifiers across partitions,
+known aggressors and observed fills bounded by quantity and eligible
+trade volume. It rejects unknown nested fields and incremental source
+ranges on full snapshots. Both sides use at-or-better visible liquidity
+and opposite-side, price-eligible prints; other prints are validated
+but excluded. It computes the isolated model's predicted quantity as
+the eligible volume left after the scaled visible queue, capped at the
+order quantity. All quantity intermediates must be exactly representable
+by a 96-bit coefficient with scale at most 28. Values requiring rounding
+in a quantity operation are outside this reviewer's deliberately
+restricted domain; their refusal does not imply the Rust CLI is wrong.
+
+The three fractional score means are compared with fixed absolute
+tolerance 1e-20, since the CLI uses finite precision Decimal division
+and accumulation rather than rational arithmetic. Counts and holdout
+quantities must agree exactly. The structural reviewer still enforces
+the CLI's reported training tie rule. The numerical receipt separately
+reports the exact rational minima count, candidates within twice the
+score tolerance of the exact minimum, and whether the selected factor
+is an exact minimum. A reported minimum within that band may differ
+from the exact rational minimum; this is not bit-for-bit Rust rounding
+verification. The band is not a statistical confidence interval.
+
+This optional review limits factor/sample work to 250,000 combinations,
+market rows to 250,000, and rational numerators/denominators to 4096
+bits. It also inherits the existing input, report, factor and sample
+limits. Unsupported evidence is refused without emitting row data or a
+positive receipt; do not weaken bounds to force qualification.
+
+Ordinary CI runs deterministic mutation and exact-domain tests, then
+uses the actual Rust CLI's retained synthetic selection to produce an
+additional numeric review artifact. A successful comparison does not
+attest the selected executable, validate labels against a venue,
+prove an empirical queue model, qualify a live setting or authorize
+trading. The existing exact-binary replay remains a separate check.

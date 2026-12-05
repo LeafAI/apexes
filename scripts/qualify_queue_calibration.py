@@ -273,32 +273,72 @@ def selection_for(raw, report, selected_binary):
 
 @contextmanager
 def selected_directory(root):
+    """Pin the entire fixed selection before parsing any selected bytes."""
     root = Path(root).absolute()
     parent = open_directory(root)
     before = identity(os.fstat(parent))
+    limits = {"selection.json": MAX_SELECTION, "input.json": MAX_INPUT,
+              "report.json": MAX_REPORT}
+    files = {}
     observed = {}
 
-    def read(name, limit):
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        try:
-            info = identity(os.fstat(fd))
-            raw = bytearray()
-            read_regular(fd, limit, raw.extend)
-            require(info == identity(os.stat(name, dir_fd=parent, follow_symlinks=False)),
-                    "selected file changed")
-            observed[name] = info
-            return bytes(raw)
-        finally:
-            os.close(fd)
+    def recheck(name):
+        fd, info = files[name]
+        require(info == identity(os.fstat(fd)) ==
+                identity(os.stat(name, dir_fd=parent, follow_symlinks=False)),
+                "selected file changed")
 
-    try:
-        yield read
-        for name, info in observed.items():
-            require(info == identity(os.stat(name, dir_fd=parent, follow_symlinks=False)),
-                    "previously selected file changed")
+    def recheck_root():
         require(before == identity(os.fstat(parent)) == identity(root.lstat()),
                 "selection directory changed")
+
+    def read(name, limit):
+        require(name in files and name not in observed and limit == limits[name],
+                "unexpected selection read")
+        recheck_root()
+        recheck(name)
+        fd, _ = files[name]
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = bytearray()
+        read_regular(fd, limit, raw.extend)
+        recheck(name)
+        observed[name] = digest(raw)
+        return bytes(raw)
+
+    try:
+        for name, limit in limits.items():
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            try:
+                meta = os.fstat(fd)
+                require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+                        and 0 < meta.st_size <= limit, "invalid selected file")
+                files[name] = (fd, identity(meta))
+            except BaseException:
+                os.close(fd)
+                raise
+        require(len({info[:2] for _, info in files.values()}) == len(files),
+                "duplicate selected input")
+        recheck_root()
+        for name in files:
+            recheck(name)
+        yield read
+        require(set(observed) == set(files), "incomplete selection read")
+        # Sequential final hashes detect late byte changes, including
+        # changes during optional executable replay. Not an atomic snapshot.
+        for name, limit in limits.items():
+            recheck(name)
+            fd, _ = files[name]
+            os.lseek(fd, 0, os.SEEK_SET)
+            h = hashlib.sha256()
+            read_regular(fd, limit, h.update)
+            require(h.hexdigest() == observed[name], "selected bytes changed")
+            recheck(name)
+        for name in files:
+            recheck(name)
+        recheck_root()
     finally:
+        for fd, _ in reversed(list(files.values())):
+            os.close(fd)
         os.close(parent)
 
 
