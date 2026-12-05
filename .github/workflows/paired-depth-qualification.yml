@@ -49,6 +49,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_payload.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_inventory.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_daily.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_paired_daily.py -v
       - name: Build capture and replay from the selected revision
         run: |
           cargo build --locked -p apexes-market-data --bin raw-depth-collect
@@ -90,6 +91,7 @@ jobs:
           python3 -B scripts/review_depth_payload.py qualification-evidence/capture --sha256 "$digest" > qualification-evidence/payload-review.json
           python3 -B scripts/review_depth_inventory.py qualification-evidence/capture --sha256 "$digest" > qualification-evidence/inventory-review.json
           python3 -B scripts/review_depth_daily.py qualification-evidence/capture --sha256 "$digest" > qualification-evidence/daily-review.json
+          python3 -B scripts/review_depth_paired_daily.py qualification-evidence/capture --sha256 "$digest" > qualification-evidence/paired-daily-support-review.json
           printf 'Selected pair SHA-256: %s\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
       - name: Retain successful public evidence only
         uses: actions/upload-artifact@v4
@@ -112,5 +114,6 @@ jobs:
             qualification-evidence/payload-review.json
             qualification-evidence/inventory-review.json
             qualification-evidence/daily-review.json
+            qualification-evidence/paired-daily-support-review.json
           if-no-files-found: error
           retention-days: 30
