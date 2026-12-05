@@ -59,6 +59,12 @@ impl PromotionLease {
 
 impl PromotionStore {
     pub async fn new(pool: PgPool) -> Result<Self, PromotionError> {
+        Self::migrate_schema(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    /// Apply the promotion journal DDL without creating a runtime store.
+    pub async fn migrate_schema(pool: &PgPool) -> Result<(), PromotionError> {
         let mut tx = pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()), 2026120202)")
             .execute(&mut *tx)
@@ -83,6 +89,63 @@ impl PromotionStore {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Open an existing promotion journal through a restricted DML-only
+    /// runtime principal. Initialization is read-only and performs no DDL.
+    pub async fn new_runtime(pool: PgPool) -> Result<Self, PromotionError> {
+        apexes_oms::verify_postgres_runtime_role(
+            &pool,
+            &["release_promotion_stream", "release_promotion_journal"],
+            &[],
+            &[],
+        )
+        .await
+        .map_err(|_| invalid("PostgreSQL runtime role refused promotion privileges"))?;
+        let valid: bool = sqlx::query_scalar(
+            "SELECT to_regclass(format('%I.%I',current_schema(),'release_promotion_stream')) IS NOT NULL
+                AND to_regclass(format('%I.%I',current_schema(),'release_promotion_journal')) IS NOT NULL
+                AND (SELECT count(*) FROM information_schema.columns
+                    WHERE table_schema=current_schema() AND
+                      ((table_name='release_promotion_stream' AND column_name='strategy') OR
+                       (table_name='release_promotion_journal' AND column_name IN
+                         ('strategy','sequence','operation','entry')))) = 5
+                AND (SELECT count(*) FROM pg_constraint c
+                    JOIN pg_class t ON t.oid=c.conrelid
+                    JOIN pg_namespace n ON n.oid=t.relnamespace
+                    WHERE n.nspname=current_schema()
+                      AND t.relname IN ('release_promotion_stream','release_promotion_journal')) = 5
+                AND (SELECT count(*) FROM pg_constraint c
+                    JOIN pg_class t ON t.oid=c.conrelid
+                    JOIN pg_namespace n ON n.oid=t.relnamespace
+                    WHERE n.nspname=current_schema()
+                      AND t.relname IN ('release_promotion_stream','release_promotion_journal')
+                      AND c.contype='p') = 2
+                AND (SELECT count(*) FROM pg_constraint c
+                    JOIN pg_class t ON t.oid=c.conrelid
+                    JOIN pg_namespace n ON n.oid=t.relnamespace
+                    WHERE n.nspname=current_schema()
+                      AND t.relname IN ('release_promotion_stream','release_promotion_journal')
+                      AND c.contype='u') = 1
+                AND (SELECT count(*) FROM pg_constraint c
+                    JOIN pg_class t ON t.oid=c.conrelid
+                    JOIN pg_namespace n ON n.oid=t.relnamespace
+                    WHERE n.nspname=current_schema()
+                      AND t.relname IN ('release_promotion_stream','release_promotion_journal')
+                      AND c.contype='f') = 1
+                AND (SELECT count(*) FROM pg_constraint c
+                    JOIN pg_class t ON t.oid=c.conrelid
+                    JOIN pg_namespace n ON n.oid=t.relnamespace
+                    WHERE n.nspname=current_schema()
+                      AND t.relname IN ('release_promotion_stream','release_promotion_journal')
+                      AND c.contype='c') = 1",
+        )
+        .fetch_one(&pool)
+        .await?;
+        if !valid {
+            return Err(invalid("promotion journal schema is not initialized"));
+        }
         Ok(Self { pool })
     }
 

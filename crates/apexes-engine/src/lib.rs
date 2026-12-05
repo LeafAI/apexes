@@ -28,3 +28,8 @@ pub use server::{ServerSecurity, build_app, build_app_secured, build_app_with_ki
 
 #[cfg(unix)]
 pub mod jetstream_inbox;
+
+/// Strict process-level switch for the no-DDL PostgreSQL runtime path.
+pub fn postgres_runtime_role_required() -> Result<bool, &'static str> {
+    apexes_oms::postgres_runtime_role_required()
+}

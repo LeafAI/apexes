@@ -5921,6 +5921,26 @@ impl apexes_oms::SpotEvidenceSource for LineageAccountSource {
         calls.push("open");
         Ok(if after { self.after } else { 0 })
     }
+    async fn account_open_orders(&self) -> Result<Vec<apexes_oms::SpotOpenOrderEvidence>, String> {
+        let mut calls = self.calls.lock().unwrap();
+        let after = calls.contains(&"wallet");
+        calls.push("open");
+        drop(calls);
+        Ok((0..if after { self.after } else { 0 })
+            .map(|index| apexes_oms::SpotOpenOrderEvidence {
+                client_order_id: format!("manual-{index}"),
+                exchange_order_id: (index + 1).to_string(),
+                symbol: "BTCUSDT".into(),
+                side: apexes_core::Side::Buy,
+                order_type: apexes_core::OrderType::Limit,
+                original_quantity: rust_decimal_macros::dec!(1),
+                executed_quantity: rust_decimal_macros::dec!(0),
+                price: Some(rust_decimal_macros::dec!(100)),
+                stop_price: None,
+                status: apexes_core::OrderStatus::New,
+            })
+            .collect())
+    }
     async fn account_wallet(
         &self,
     ) -> Result<HashMap<String, apexes_oms::SpotEvidenceBalance>, String> {
@@ -10009,6 +10029,9 @@ impl apexes_oms::SpotEvidenceSource for ProgressionClosingSource {
     }
     async fn account_open_order_count(&self) -> Result<usize, String> {
         self.source.account_open_order_count().await
+    }
+    async fn account_open_orders(&self) -> Result<Vec<apexes_oms::SpotOpenOrderEvidence>, String> {
+        self.source.account_open_orders().await
     }
     async fn account_wallet(
         &self,
@@ -17304,6 +17327,23 @@ impl apexes_oms::SpotEvidenceSource for CollectionSource {
         self.calls.lock().unwrap().push("open");
         Ok(self.open)
     }
+    async fn account_open_orders(&self) -> Result<Vec<apexes_oms::SpotOpenOrderEvidence>, String> {
+        self.calls.lock().unwrap().push("open");
+        Ok((0..self.open)
+            .map(|index| apexes_oms::SpotOpenOrderEvidence {
+                client_order_id: format!("manual-{index}"),
+                exchange_order_id: (index + 1).to_string(),
+                symbol: "BTCUSDT".into(),
+                side: apexes_core::Side::Buy,
+                order_type: apexes_core::OrderType::Limit,
+                original_quantity: rust_decimal_macros::dec!(1),
+                executed_quantity: rust_decimal_macros::dec!(0),
+                price: Some(rust_decimal_macros::dec!(100)),
+                stop_price: None,
+                status: apexes_core::OrderStatus::New,
+            })
+            .collect())
+    }
     async fn account_wallet(
         &self,
     ) -> Result<HashMap<String, apexes_oms::SpotEvidenceBalance>, String> {
@@ -17357,9 +17397,7 @@ async fn read_only_collection_refuses_owner_mismatch_open_orders_and_incomplete_
         a.selection
             .collect_spot_evidence(&mut store, &fixture.url, &source, &strategy, &a.instruments)
             .await,
-        Err(live::SpotCollectionError::Inspection(
-            live::CoherentInspectionError::EvidenceWindow(live::EvidenceWindowError::OpenOrders)
-        ))
+        Err(live::SpotCollectionError::OpenOrders(_))
     ));
     assert_eq!(*source.calls.lock().unwrap(), vec!["open"]);
     source.calls.lock().unwrap().clear();
@@ -19275,11 +19313,28 @@ enum RiskPairMode {
     Reset,
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn dual_handoff_qualifies_nonzero_registered_risk_and_rejects_reset() {
-    exercise_receipt_bound_successor(RiskPairMode::Retained).await;
-    exercise_receipt_bound_successor(RiskPairMode::Reset).await;
+fn dual_handoff_qualifies_nonzero_registered_risk_and_rejects_reset() {
+    // This fixture intentionally traverses two complete recovery graphs.
+    // Give libtest's synchronous test thread enough stack for the nested
+    // state machines; the future is not Send because strategies are local.
+    std::thread::Builder::new()
+        .name("dual-handoff-recovery".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build recovery test runtime")
+                .block_on(async {
+                    exercise_receipt_bound_successor(RiskPairMode::Retained).await;
+                    exercise_receipt_bound_successor(RiskPairMode::Reset).await;
+                });
+        })
+        .expect("spawn large-stack recovery test thread")
+        .join()
+        .expect("dual recovery fixture thread");
 }
 
 // Test-only initial historical risk state, constructed through built-in

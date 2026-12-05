@@ -279,3 +279,26 @@ async fn catalog_refuses_unknown_migration_and_changed_checksum() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn catalog_runtime_constructor_refuses_migration_superuser() {
+    let url = std::env::var("APEXES_CATALOG_HISTORY_TEST_POSTGRES_URL")
+        .unwrap_or_else(|_| POSTGRES_URL.into());
+    let _oms = apexes_oms::OrderStore::new(&url).await.unwrap();
+    let pool = PgPool::connect(&url).await.unwrap();
+    AccountCatalog::new(pool.clone()).await.unwrap();
+    let before: (i64, String) =
+        sqlx::query_as("SELECT version,sha256 FROM apexes_catalog_migration WHERE singleton")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(AccountCatalog::new_runtime(pool.clone()).await.is_err());
+    let after: (i64, String) =
+        sqlx::query_as("SELECT version,sha256 FROM apexes_catalog_migration WHERE singleton")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(before, after);
+    pool.close().await;
+}

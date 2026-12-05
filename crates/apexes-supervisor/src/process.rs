@@ -21,6 +21,7 @@ const PASSTHROUGH: &[&str] = &[
     "RUST_LOG",
     "APEXES_LOG_FORMAT",
     "APEXES_BINANCE_RECV_WINDOW_MS",
+    "APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "HTTPS_PROXY",
@@ -204,6 +205,7 @@ mod tests {
         let env = child_env(
             &lookup(&[
                 ("PATH", "/usr/bin"),
+                ("APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED", "1"),
                 ("APEXES_CRED_BINANCE_MAIN_MAINNET_API_KEY", "REAL-KEY"),
                 ("APEXES_CONTROL_TOKENS", "x:operator:y"),
                 ("AWS_SECRET_ACCESS_KEY", "nope"),
@@ -215,6 +217,14 @@ mod tests {
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert!(names.contains(&"PATH"));
         assert!(names.contains(&"APEXES_GATEWAY_TOKEN"));
+        assert!(names.contains(&"APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED"));
+        assert_eq!(
+            env.iter()
+                .find(|(k, _)| k == "APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED")
+                .unwrap()
+                .1,
+            "1"
+        );
         assert!(
             !names.contains(&"APEXES_CRED_BINANCE_MAIN_MAINNET_API_KEY"),
             "{names:?}"

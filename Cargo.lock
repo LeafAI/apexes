@@ -385,6 +385,7 @@ version = "0.1.0"
 dependencies = [
  "apexes-backtest",
  "apexes-core",
+ "apexes-ems",
  "apexes-gateway-binance",
  "apexes-live-trading",
  "apexes-market-data",
@@ -848,6 +849,7 @@ version = "0.1.0"
 dependencies = [
  "apexes-backtest",
  "apexes-core",
+ "apexes-oms",
  "apexes-optimize",
  "apexes-research",
  "apexes-storage",

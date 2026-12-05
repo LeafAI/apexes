@@ -14,7 +14,7 @@ use futures::{
     stream::{self, BoxStream},
 };
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -31,6 +31,8 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
+pub mod observation;
+
 const ENDPOINT: &str = "wss://stream.data.alpaca.markets/v2/iex";
 const MAX_SYMBOLS: usize = 30;
 const MAX_MESSAGE: usize = 256 * 1024;
@@ -45,7 +47,8 @@ pub type TradeStream = BoxStream<'static, Result<TradeEvent, FeedFailure>>;
 
 /// Fixed nonsecret failure classes. Neither remote error text nor
 /// credential-bearing messages are included in the error or logs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FeedFailure {
     Scope,
     Credential,

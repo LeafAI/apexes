@@ -33,6 +33,7 @@ pub use gateway::{
 pub use kill_switch::{KillSwitch, SessionPhase};
 pub use manager::{CancelAllReport, FillDeliveryProgress, OrderManager, TerminalDeliveryProgress};
 pub use mock_gateway::MockExecutionGateway;
+pub use store::verify_runtime_role_for_objects as verify_postgres_runtime_role;
 pub use store::{
     BatchCommitState, BatchPublicationError, CheckpointStoreError, CoherentCheckpointReceipt,
     CoherentRecoverySnapshot, ConnectedDatabaseIdentity, EmsCheckpointReceipt,
@@ -41,6 +42,7 @@ pub use store::{
     OrderStore, PostTradeExecutionReport, RecoveryTurnoverReceipt, ReservationBreachEvidence,
     RollbackBatchMember, SubmissionState, TerminalEvidence,
 };
+pub use store::{parse_runtime_role_setting, postgres_runtime_role_required};
 
 pub mod identity_evidence;
 pub use identity_evidence::{
@@ -53,4 +55,4 @@ pub use terminal_recovery_audit::{
 };
 
 pub mod spot_evidence_source;
-pub use spot_evidence_source::{SpotEvidenceBalance, SpotEvidenceSource};
+pub use spot_evidence_source::{SpotEvidenceBalance, SpotEvidenceSource, SpotOpenOrderEvidence};
