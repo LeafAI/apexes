@@ -117,3 +117,51 @@ publication. These fixtures
 establish orchestration and review behavior only. A real hosted run must
 succeed before claiming durable public-market qualification. F03.03 remains
 in progress.
+
+## Independent retained journal accounting
+
+For a successful selected pair, optionally run the stricter offline
+accounting review against the same separately retained pair digest:
+
+```sh
+python3 -B scripts/review_depth_journal.py evidence/capture \
+  --sha256 <selected-pair-sha256>
+```
+
+The reviewer retains the existing paired verification contract and
+pins both market closures before either semantic review. During each
+qualified bundle read it checks the original schema-v1 JSONL journal
+independently: one selected header, contiguous intent/commit pairs,
+bounded batch sizes, valid declared payload digest syntax, successful
+terminal and no trailing records. Each batch's selected event count
+and invalidation count must reconcile with the corresponding slice
+of the original qualified event array.
+
+It then derives the observed segment and gap boundaries from the
+ordered retained depth events. It preserves nanosecond timestamp
+ordering, checks the selected symbol and venue, and applies the
+distinct Spot and USD-M perpetual advancing native-range link rules.
+A synchronized snapshot must have at least one advancing increment.
+Explicit invalidations close segments and retain leading, intermediate
+and trailing gaps. The derived segment and gap lists (including event
+indices, observed timestamps and sequence endpoints) must match the
+recorded report with strict field types. The header start, committed
+batch count and total invalidations must also match.
+
+All checks share the existing pinned descriptor closure and final
+streaming digest checks; the additional scanner does not run another
+large bundle parse or access a broker or database. Its report
+identifies the pair and each selected market digest, observed endpoints
+and accounting totals. The scanner verifies the structure of the
+declared batch digest fields but **does not recompute canonical Rust
+batch payload hashes**, validate price-level contents independently,
+reexecute replay, authenticate upstream data, prove complete exchange
+coverage, or establish the requested acquisition duration. Native
+Rust reconciliation and replay remain required. Sequential descriptor
+checks are not an atomic filesystem snapshot.
+
+Ordinary CI exercises synthetic accounting fixtures, including
+reselected contradictory segment reports. The opt-in paired capture
+workflow runs this reviewer on actual retained evidence before upload
+and retains its separate report. A failed accounting review prevents
+successful artifact publication.
