@@ -23,7 +23,9 @@ class RuntimeRoleHarnessTests(unittest.TestCase):
         self.assertIn("REVOKE ALL ON SCHEMA", script)
         self.assertIn("GRANT USAGE ON SCHEMA", script)
         self.assertIn("REVOKE INSERT, UPDATE, DELETE ON TABLE", script)
-        self.assertIn("oms_schema_migrations, ems_schema_migrations, apexes_catalog_migration", script)
+        self.assertIn(':"schema_name".oms_schema_migrations', script)
+        self.assertIn(':"schema_name".ems_schema_migrations', script)
+        self.assertIn(':"schema_name".apexes_catalog_migration', script)
         self.assertIn("REVOKE UPDATE ON ALL SEQUENCES", script)
         self.assertIn("ALTER DEFAULT PRIVILEGES", script)
         for forbidden in ("CREATE ROLE", "ALTER TABLE", "DROP ROLE", "PASSWORD", "GRANT ALL"):

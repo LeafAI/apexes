@@ -26,7 +26,9 @@ REVOKE CREATE ON SCHEMA :"schema_name" FROM :"runtime_role";
 GRANT USAGE ON SCHEMA :"schema_name" TO :"runtime_role";
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA :"schema_name" TO :"runtime_role";
 REVOKE INSERT, UPDATE, DELETE ON TABLE
-  oms_schema_migrations, ems_schema_migrations, apexes_catalog_migration
+  :"schema_name".oms_schema_migrations,
+  :"schema_name".ems_schema_migrations,
+  :"schema_name".apexes_catalog_migration
   FROM :"runtime_role", PUBLIC;
 REVOKE TRUNCATE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA :"schema_name"
   FROM :"runtime_role", PUBLIC;

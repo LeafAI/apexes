@@ -129,6 +129,35 @@ async fn restricted_runtime_constructor_refuses_migration_superuser() {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL and a provisioned DML-only runtime login"]
+async fn restricted_runtime_constructor_accepts_non_owner_login() {
+    let url = std::env::var("APEXES_EMS_RUNTIME_TEST_URL").unwrap();
+    let expected = apexes_oms::OrderStore::inspect_connected_database(&url)
+        .await
+        .unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let (role, schema): (String, String) = sqlx::query_as("SELECT current_user,current_schema()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(role, "apexes_runtime");
+    assert_eq!(schema, "apexes");
+    let ems = PostgresEms::new_runtime_with_database_identity(
+        &url,
+        Arc::new(RecordingSink::new()),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+        None,
+        expected,
+    )
+    .await
+    .unwrap();
+    drop(ems);
+    pool.close().await;
+}
+
+#[tokio::test]
 #[ignore]
 async fn qualified_ems_refuses_other_connected_schema_before_migration() {
     let original = TestSchema::new().await;

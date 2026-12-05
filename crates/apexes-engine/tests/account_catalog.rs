@@ -302,3 +302,26 @@ async fn catalog_runtime_constructor_refuses_migration_superuser() {
     assert_eq!(before, after);
     pool.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and a provisioned DML-only runtime login"]
+async fn catalog_runtime_constructor_accepts_non_owner_login_and_writes_catalog_rows() {
+    let url = std::env::var("APEXES_CATALOG_RUNTIME_TEST_URL").unwrap();
+    let pool = PgPool::connect(&url).await.unwrap();
+    let (role, schema): (String, String) = sqlx::query_as("SELECT current_user,current_schema()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(role, "apexes_runtime");
+    assert_eq!(schema, "apexes");
+    let catalog = AccountCatalog::new_runtime(pool.clone()).await.unwrap();
+    let account = identity(BinanceNetwork::Testnet);
+    catalog.register(&account).await.unwrap();
+    let expected = config(dec!(100));
+    let receipt = catalog
+        .publish(account.account_id, None, &expected)
+        .await
+        .unwrap();
+    assert_eq!(catalog.load(&receipt).await.unwrap().config, expected);
+    pool.close().await;
+}
