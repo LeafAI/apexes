@@ -23,12 +23,15 @@ function observe_bar(event, ctx, market) {
   let bars_after_exit = ctx.state_get("bars_after_exit", 3) + 1;
   ctx.state_set("bars_after_exit", bars_after_exit);
 
-  return {price: price, fast: fast, slow: slow, dev: dev, bars_after_exit: bars_after_exit};
+  return { price: price, fast: fast, slow: slow, dev: dev, bars_after_exit: bars_after_exit };
 }
 
-// Isolated observation reconstruction, never an entry or exit decision.
+// Reconstruct accepted observations and bar pacing, never trading decisions.
 function on_warmup_event(event, ctx) {
-  if (observe_bar(event, ctx, ctx.configured_market) != null) {
+  let market = ctx.configured_market;
+  let observation = observe_bar(event, ctx, market);
+  if (observation != null && market.lot_size > 0) {
+    // Match a flat, unblocked ordinary observation's parameter declaration.
     param("enabled", 1);
   }
   return [];
@@ -45,6 +48,7 @@ function on_market_event(event, ctx) {
   let dev = observation.dev;
   let bars_after_exit = observation.bars_after_exit;
   let entries_sent = ctx.state_get("entries_sent", 0);
+
   let notional = 50;
   let step = ctx.market.lot_size;
   if (step <= 0 || ctx.has_open_order(event.symbol)) {

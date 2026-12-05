@@ -97,13 +97,7 @@ pub async fn prepare_input(
             5,
         )
         .await?;
-        for sequence in 1..=tail
-            .committed_prefix()?
-            .min(u64::from(selection.prefix_count))
-        {
-            let event = tail
-                .retained_event(sequence)?
-                .ok_or("missing committed paper event")?;
+        for event in tail.retained_prefix()? {
             validate_event(&event)?;
         }
         Ok(PaperInput::Tail(Box::new(tail)))

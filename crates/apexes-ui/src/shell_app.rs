@@ -1,5 +1,5 @@
-//! The operator application: the launcher and one console tab per open
-//! session, in one window.
+//! The operator application: launcher, monitoring wall and one console tab
+//! per open session, in one window.
 //!
 //! Window management rules:
 //! - Opening a session never replaces another: each console keeps its own
@@ -17,8 +17,10 @@ use tokio::sync::{mpsc, watch};
 
 use crate::chrome::{self, Chrome};
 use crate::client::ConnectionStatus;
+use crate::metrics_monitor::{MetricsState, run_metrics_poller};
 use crate::operator_client::{OperatorClientConfig, run};
 use crate::operator_view::OperatorApp;
+use crate::report_workspace::ReportWorkspace;
 use crate::shell::{
     Effect, JobKind, ShellState, Worker, WorkerJob, WorkerResult, read_sessions, refresh_due,
 };
@@ -32,6 +34,8 @@ struct Console {
     id: String,
     app: OperatorApp,
     task: tokio::task::JoinHandle<()>,
+    metrics: watch::Receiver<MetricsState>,
+    metrics_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for Console {
@@ -39,14 +43,19 @@ impl Drop for Console {
     /// it is a separate process that outlives the window.
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(task) = &self.metrics_task {
+            task.abort();
+        }
     }
 }
 
 pub struct ShellApp {
     supervisor: Supervisor,
     worker: Worker,
+    report_worker: Worker,
     runtime: tokio::runtime::Handle,
     shell: ShellState,
+    reports: ReportWorkspace,
     consoles: Vec<Console>,
     tabs: Tabs,
     chrome: Chrome,
@@ -64,13 +73,18 @@ impl ShellApp {
         chrome: Chrome,
     ) -> Self {
         let worker = Worker::spawn(supervisor.clone());
+        // Report loading can inspect up to 16 MiB of retained output. Keep it
+        // on a separate worker so it cannot delay launch/stop operations.
+        let report_worker = Worker::spawn(supervisor.clone());
         let mut shell = ShellState::default();
         shell.launcher.refresh_strategies();
         Self {
             supervisor,
             worker,
+            report_worker,
             runtime,
             shell,
+            reports: ReportWorkspace::default(),
             consoles: Vec::new(),
             tabs: Tabs::default(),
             chrome,
@@ -97,6 +111,18 @@ impl ShellApp {
         &self.tabs
     }
 
+    pub fn reports_mut(&mut self) -> &mut ReportWorkspace {
+        &mut self.reports
+    }
+
+    pub fn open_reports(&mut self) {
+        self.tabs.focus(View::Reports);
+    }
+
+    pub fn open_monitoring(&mut self) {
+        self.tabs.focus(View::Monitoring);
+    }
+
     /// Opens a console for `info` and brings it forward. A session that is
     /// already open is only brought forward: its connection is kept.
     pub fn open_console(&mut self, info: &SessionInfo) {
@@ -112,10 +138,14 @@ impl ShellApp {
     /// exactly as an operator sees it.
     pub fn open_console_with_state(&mut self, id: &str, app: OperatorApp) {
         if !self.tabs.is_open(id) {
+            let (metrics_tx, metrics) = watch::channel(MetricsState::default());
+            drop(metrics_tx);
             self.consoles.push(Console {
                 id: id.to_string(),
                 app,
                 task: self.runtime.spawn(async {}),
+                metrics,
+                metrics_task: None,
             });
         }
         self.tabs.open(id);
@@ -125,6 +155,12 @@ impl ShellApp {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (status_tx, status_rx) = watch::channel(ConnectionStatus::default());
         let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (metrics_tx, metrics) = watch::channel(MetricsState::default());
+        let metrics_task = self.runtime.spawn(run_metrics_poller(
+            info.control_url.clone(),
+            info.token.clone(),
+            metrics_tx,
+        ));
         let task = self.runtime.spawn(run(
             OperatorClientConfig {
                 url: info.control_url.clone(),
@@ -138,6 +174,8 @@ impl ShellApp {
             id: id.to_string(),
             app: OperatorApp::new(info.control_url.clone(), event_rx, status_rx, command_tx),
             task,
+            metrics,
+            metrics_task: Some(metrics_task),
         }
     }
 
@@ -158,6 +196,15 @@ impl ShellApp {
         for result in results {
             if let Some(launched) = self.shell.apply_result(result) {
                 self.open_console(&launched);
+            }
+        }
+        for result in self.report_worker.try_results() {
+            match result {
+                WorkerResult::BacktestReportLoaded { report } => self.reports.loaded(*report),
+                WorkerResult::BacktestReportFailed(message) => self.reports.failed(message),
+                _ => self
+                    .reports
+                    .failed("Unexpected report-worker result".into()),
             }
         }
         if changed {
@@ -226,6 +273,14 @@ impl ShellApp {
             let on_launcher = self.tabs.active() == &View::Launcher;
             if tab(ui, &palette, on_launcher, None, "Launcher").clicked() {
                 focus = Some(View::Launcher);
+            }
+            let on_reports = self.tabs.active() == &View::Reports;
+            if tab(ui, &palette, on_reports, None, "Backtest reports").clicked() {
+                focus = Some(View::Reports);
+            }
+            let on_monitoring = self.tabs.active() == &View::Monitoring;
+            if tab(ui, &palette, on_monitoring, None, "Monitoring wall").clicked() {
+                focus = Some(View::Monitoring);
             }
             for console in &self.consoles {
                 let health = TabHealth::of(console.app.state());
@@ -299,6 +354,26 @@ impl ShellApp {
                     let (effect, request) = self.shell.handle(action);
                     self.perform(effect, request);
                 }
+            }
+            View::Reports => self.reports.show(ui, &self.report_worker),
+            View::Monitoring => {
+                let now = Instant::now();
+                let wall = chrono::Utc::now();
+                let sessions: Vec<_> = self
+                    .consoles
+                    .iter()
+                    .map(|console| crate::monitoring_wall::WallSession {
+                        id: console.id.clone(),
+                        overview: crate::session_overview::SessionOverview::from_state(
+                            &console.id,
+                            console.app.state(),
+                            now,
+                            wall,
+                        ),
+                        metrics: console.metrics.borrow().clone(),
+                    })
+                    .collect();
+                crate::monitoring_wall::show(ui, &sessions);
             }
             View::Console(id) => match self.consoles.iter_mut().find(|c| c.id == id) {
                 Some(console) => console.app.render(ui),

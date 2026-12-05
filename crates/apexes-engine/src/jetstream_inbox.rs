@@ -75,13 +75,7 @@ impl InboxSelection {
 
     /// Read the explicitly selected contiguous prefix, not a broker tail.
     pub fn read_prefix(&self) -> Result<Vec<apexes_core::MarketEvent>, String> {
-        let inbox = self.open()?;
-        if inbox.high_water()? < u64::from(self.prefix_count) {
-            return Err("selected inbox prefix is incomplete".into());
-        }
-        (1..=u64::from(self.prefix_count))
-            .map(|seq| inbox.event(seq)?.ok_or("missing inbox event".into()))
-            .collect()
+        self.open()?.read_prefix(self.prefix_count)
     }
 }
 
@@ -145,6 +139,10 @@ impl InboxTail {
         self.0.retained_event(sequence)
     }
 
+    pub fn retained_prefix(&self) -> Result<Vec<MarketEvent>, String> {
+        self.0.retained_prefix()
+    }
+
     pub async fn next_event(&mut self) -> Result<Option<MarketEvent>, String> {
         self.0.next_event().await
     }
@@ -182,5 +180,84 @@ mod tests {
         selection.prefix_count = 1;
         selection.durable = "bad.durable".into();
         assert!(selection.scope().is_err());
+    }
+    #[test]
+    fn selected_batch_prefix_returns_exact_count_and_refuses_incomplete_selection() {
+        use apexes_core::TradeEvent;
+        use rust_decimal_macros::dec;
+        use serde::Serialize;
+        use std::os::unix::fs::PermissionsExt;
+
+        // A canonical committed local fixture, not an actual broker receipt.
+        #[derive(Serialize)]
+        struct Fixture {
+            version: u8,
+            scope: String,
+            durable: String,
+            payloads: Vec<String>,
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut selection = InboxSelection {
+            network: BinanceNetwork::Mainnet,
+            symbol: "BTCUSDT".into(),
+            stream: "binance-mainnet-market".into(),
+            producer: "binance-mainnet-feed".into(),
+            durable: "engine-1".into(),
+            inbox_dir: root.path().into(),
+            prefix_count: 2,
+        };
+        let scope = selection.scope().unwrap();
+        drop(ConsumerInbox::create(root.path(), scope.clone(), selection.durable.clone()).unwrap());
+        let events: Vec<_> = (1..=3)
+            .map(|n| {
+                MarketEvent::Trade(TradeEvent {
+                    symbol: "BTCUSDT".into(),
+                    venue: Venue::Binance,
+                    price: dec!(123.45),
+                    quantity: dec!(0.001),
+                    side: None,
+                    trade_id: Some(format!("trade-{n}")),
+                    timestamp: chrono::DateTime::from_timestamp(1700000000 + n, 0).unwrap(),
+                })
+            })
+            .collect();
+        let snapshot = Fixture {
+            version: 1,
+            scope: serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(root.path().join("consumer.json")).unwrap(),
+            )
+            .unwrap()["scope"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            durable: selection.durable.clone(),
+            payloads: events
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    String::from_utf8(
+                        scope
+                            .prepare(i as u64 + 1, e.clone())
+                            .unwrap()
+                            .payload()
+                            .to_vec(),
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        };
+        let path = root.path().join("consumer.json");
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(selection.read_prefix().unwrap(), events[..2]);
+        selection.prefix_count = 3;
+        assert_eq!(selection.read_prefix().unwrap(), events);
+        selection.prefix_count = 4;
+        assert!(selection.read_prefix().unwrap_err().contains("incomplete"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        selection.prefix_count = 0;
+        assert!(selection.read_prefix().is_err());
     }
 }

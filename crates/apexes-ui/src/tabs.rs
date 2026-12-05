@@ -11,6 +11,8 @@ use crate::operator::OperatorState;
 pub enum View {
     #[default]
     Launcher,
+    Reports,
+    Monitoring,
     Console(String),
 }
 
@@ -88,7 +90,7 @@ impl Tabs {
 
     fn position(&self) -> usize {
         match &self.active {
-            View::Launcher => 0,
+            View::Launcher | View::Reports | View::Monitoring => 0,
             View::Console(id) => self.open.iter().position(|o| o == id).map_or(0, |i| i + 1),
         }
     }
@@ -147,6 +149,26 @@ mod tests {
 
     fn console(id: &str) -> View {
         View::Console(id.to_string())
+    }
+
+    #[test]
+    fn reports_view_is_focusable_without_becoming_a_session_tab() {
+        let mut t = tabs(&["a", "b"]);
+        t.focus(View::Reports);
+        assert_eq!(t.active(), &View::Reports);
+        assert_eq!(t.ids(), ["a", "b"]);
+        t.apply(TabCommand::Step(1));
+        assert_eq!(t.active(), &console("a"));
+    }
+
+    #[test]
+    fn monitoring_wall_is_a_fixed_view_and_preserves_console_tabs() {
+        let mut t = tabs(&["a", "b"]);
+        t.focus(View::Monitoring);
+        assert_eq!(t.active(), &View::Monitoring);
+        assert_eq!(t.ids(), ["a", "b"]);
+        t.apply(TabCommand::Step(1));
+        assert_eq!(t.active(), &console("a"));
     }
 
     #[test]

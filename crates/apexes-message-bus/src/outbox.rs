@@ -1,6 +1,6 @@
 //! Single-slot Unix-local durable producer outbox. No automatic retry.
 use crate::durable::{DurablePublisher, DurableScope, PreparedEvent, PublishReceipt};
-use crate::journal_files::{self, JournalLock};
+use crate::journal_files::{self, JournalLock, SnapshotStamp};
 use apexes_core::MarketEvent;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -63,7 +63,11 @@ fn sync_directory(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("sync outbox directory: {e}"))
 }
 
-fn persist(path: &Path, snapshot: &Snapshot) -> Result<(), String> {
+fn persist_checked(
+    path: &Path,
+    snapshot: &Snapshot,
+    before_rename: impl FnOnce() -> Result<(), String>,
+) -> Result<(SnapshotStamp, Vec<u8>), String> {
     let bytes = serde_json::to_vec(snapshot).map_err(|_| "encode outbox state")?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err("outbox state exceeds byte limit".into());
@@ -79,8 +83,14 @@ fn persist(path: &Path, snapshot: &Snapshot) -> Result<(), String> {
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("write outbox staging: {e}"))?;
     drop(file);
+    before_rename()?;
     fs::rename(staging, path.join(STATE)).map_err(|e| format!("commit outbox state: {e}"))?;
-    sync_directory(path)
+    sync_directory(path)?;
+    let (committed, stamp) = journal_files::read_stamped_snapshot(&path.join(STATE), MAX_BYTES)?;
+    if committed != bytes {
+        return Err("journal committed snapshot differs from expected bytes".into());
+    }
+    Ok((stamp, bytes))
 }
 
 fn lock(path: &Path, create: bool) -> Result<JournalLock, String> {
@@ -107,6 +117,8 @@ pub enum BeforePublishPhase {
     PreviouslyPoisoned,
     /// Durably marking the first attempt failed before transport submission.
     MarkAttempt,
+    /// The retained snapshot or lock no longer matches the opened journal.
+    ContinuityCheck,
 }
 
 /// Distinguish the local journal boundary from transport confirmation.
@@ -157,7 +169,9 @@ impl std::error::Error for PublishFailure {}
 /// File operations are synchronous; no network retry or background task.
 pub struct ProducerOutbox {
     directory: PathBuf,
-    _lock: JournalLock,
+    lock: JournalLock,
+    stamp: SnapshotStamp,
+    committed_bytes: Vec<u8>,
     scope: DurableScope,
     state: Snapshot,
     poisoned: bool,
@@ -183,10 +197,20 @@ impl ProducerOutbox {
             high_water: 0,
             pending: None,
         };
-        persist(directory, &state)?;
+        let (stamp, bytes) = persist_checked(directory, &state, || {
+            file.verify(&directory.join(LOCK))?;
+            match fs::symlink_metadata(directory.join(STATE)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err("new journal state appeared before commit".into()),
+            }
+        })?;
+        file.verify(&directory.join(LOCK))?;
+        stamp.verify_bytes(&directory.join(STATE), MAX_BYTES, &bytes)?;
         Ok(Self {
             directory: directory.into(),
-            _lock: file,
+            lock: file,
+            stamp,
+            committed_bytes: bytes,
             scope,
             state,
             poisoned: false,
@@ -198,7 +222,8 @@ impl ProducerOutbox {
     /// committed snapshot is validated and the directory synced.
     pub fn open(directory: &Path, scope: DurableScope) -> Result<Self, String> {
         let file = lock(directory, false)?;
-        let bytes = journal_files::read_snapshot(&directory.join(STATE), MAX_BYTES)?;
+        let (bytes, stamp) =
+            journal_files::read_stamped_snapshot(&directory.join(STATE), MAX_BYTES)?;
         let state: Snapshot = serde_json::from_slice(&bytes).map_err(|_| "invalid outbox state")?;
         if serde_json::to_vec(&state).map_err(|_| "encode outbox state")? != bytes {
             return Err("noncanonical outbox state".into());
@@ -210,9 +235,13 @@ impl ProducerOutbox {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(format!("remove uncommitted outbox staging: {e}")),
         }
+        file.verify(&directory.join(LOCK))?;
+        stamp.verify_bytes(&directory.join(STATE), MAX_BYTES, &bytes)?;
         Ok(Self {
             directory: directory.into(),
-            _lock: file,
+            lock: file,
+            stamp,
+            committed_bytes: bytes,
             scope,
             state,
             poisoned: false,
@@ -226,12 +255,44 @@ impl ProducerOutbox {
         Ok(())
     }
 
-    fn commit(&mut self, state: Snapshot) -> Result<(), String> {
-        self.check()?;
-        let _ = state.prepared(&self.scope)?;
-        if let Err(error) = persist(&self.directory, &state) {
+    fn verify_continuity(&mut self) -> Result<(), String> {
+        let result = self.check_read();
+        if result.is_err() {
             self.poisoned = true;
-            return Err(error);
+        }
+        result
+    }
+
+    fn check_read(&self) -> Result<(), String> {
+        self.check()?;
+        self.lock.verify(&self.directory.join(LOCK))?;
+        self.stamp.verify_bytes(
+            &self.directory.join(STATE),
+            MAX_BYTES,
+            &self.committed_bytes,
+        )?;
+        self.lock.verify(&self.directory.join(LOCK))
+    }
+
+    fn commit(&mut self, state: Snapshot) -> Result<(), String> {
+        self.verify_continuity()?;
+        let _ = state.prepared(&self.scope)?;
+        let stamp = persist_checked(&self.directory, &state, || self.check_read()).and_then(
+            |(stamp, bytes)| {
+                self.lock.verify(&self.directory.join(LOCK))?;
+                stamp.verify_bytes(&self.directory.join(STATE), MAX_BYTES, &bytes)?;
+                Ok((stamp, bytes))
+            },
+        );
+        match stamp {
+            Ok((stamp, bytes)) => {
+                self.stamp = stamp;
+                self.committed_bytes = bytes;
+            }
+            Err(error) => {
+                self.poisoned = true;
+                return Err(error);
+            }
         }
         self.state = state;
         Ok(())
@@ -265,19 +326,19 @@ impl ProducerOutbox {
     }
 
     pub fn high_water(&self) -> Result<u64, String> {
-        self.check()?;
+        self.check_read()?;
         Ok(self.state.high_water)
     }
 
     /// Inspect the exact pending payload; submit only through the outbox.
     pub fn pending(&self) -> Result<Option<PreparedEvent>, String> {
-        self.check()?;
+        self.check_read()?;
         self.state.prepared(&self.scope)
     }
 
     /// True means submission may have occurred, even if no receipt returned.
     pub fn pending_attempted(&self) -> Result<bool, String> {
-        self.check()?;
+        self.check_read()?;
         Ok(self.state.pending.as_ref().is_some_and(|p| p.attempted))
     }
 
@@ -336,11 +397,17 @@ impl ProducerOutbox {
                 phase: BeforePublishPhase::PreviouslyPoisoned,
                 reason,
             })?;
+        self.verify_continuity()
+            .map_err(|reason| PublishFailure::BeforePublishUncertain {
+                phase: BeforePublishPhase::ContinuityCheck,
+                reason,
+            })?;
         let prepared = self
-            .pending()
+            .state
+            .prepared(&self.scope)
             .map_err(PublishFailure::Refused)?
             .ok_or_else(|| PublishFailure::Refused("outbox has no pending event".into()))?;
-        if self.pending_attempted().map_err(PublishFailure::Refused)? != retry {
+        if self.state.pending.as_ref().is_some_and(|p| p.attempted) != retry {
             return Err(PublishFailure::Refused(
                 "outbox attempt state mismatch; explicit retry required after ambiguous attempt"
                     .into(),
@@ -363,13 +430,19 @@ impl ProducerOutbox {
                 }
             })?;
         }
-        let receipt = prepared.publish(transport).await.map_err(|reason| {
-            PublishFailure::PublishUnconfirmed {
-                producer_sequence,
-                explicit_retry: retry,
-                reason,
+        let receipt = match prepared.publish(transport).await {
+            Ok(receipt) => receipt,
+            Err(reason) => {
+                // No valid receipt: preserve the original transport outcome,
+                // but latch observed local changes before any future retry.
+                let _ = self.verify_continuity();
+                return Err(PublishFailure::PublishUnconfirmed {
+                    producer_sequence,
+                    explicit_retry: retry,
+                    reason,
+                });
             }
-        })?;
+        };
         let confirmed = ConfirmedPublish {
             producer_sequence,
             explicit_retry: retry,

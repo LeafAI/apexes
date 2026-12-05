@@ -76,12 +76,16 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_cohorts.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_temporal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_benchmarks.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_training_stability.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_continuous_training.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_source_closure.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_paired_depth.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_journal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_book.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_grid.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_availability.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_payload.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_inventory.py -v
       - name: Test Spot Testnet launcher preflight
         run: |
           if ! python3 -c 'import yaml'; then
@@ -122,6 +126,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_alpaca_observation.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_alpaca_epochs.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_alpaca_reconnect.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_alpaca_collection.py -v
       - name: Test backup inventory and retention review
         run: python3 -m unittest discover -s scripts -p test_backup_inventory.py -v
       - name: Test paired recovery capture coverage

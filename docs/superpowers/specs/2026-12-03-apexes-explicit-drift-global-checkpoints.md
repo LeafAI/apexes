@@ -49,11 +49,19 @@ instance. Existing schema-v1 and unscoped scripts retain their previous
 nontransactional interpreter-global behavior. The wire schema and existing
 source/config identity remain unchanged.
 
+New parameter declarations are staged during these same synchronous
+schema-v2 callbacks and become visible only on successful admission.
+Rejected callbacks discard the new declarations; existing declarations and
+explicit operator overrides are unchanged. The first admitted declaration
+retains its default for the console and checkpoint, while an individual
+param call without an override still returns its own supplied default.
+Checkpoint capture and restoration refuse an active declaration admission.
+
 This is an in-memory admission boundary for the explicitly exported values,
-not an interpreter-wide transaction. Unexported variables, closures, native
-side effects and parameter declarations are not rolled back; independent
-notifications are not replayed automatically, and a failed warm-up candidate
-must still be discarded. The whole-payload checkpoint envelope byte ceiling
+scoped state and parameter declarations, not an interpreter-wide transaction.
+Unexported variables, closures and other native side effects are not rolled
+back; independent notifications are not replayed automatically, and a failed
+warm-up candidate must still be discarded. The whole-payload checkpoint envelope byte ceiling
 and independent live recovery evidence remain separate requirements.
 
 Schema v2 refuses directly asynchronous market, warm-up and lifecycle entry

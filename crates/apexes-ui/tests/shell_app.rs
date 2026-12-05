@@ -259,3 +259,40 @@ fn renders_the_window_in_both_themes() {
             .unwrap();
     }
 }
+
+#[test]
+fn retained_backtest_reports_open_in_the_operator_shell_without_disturbing_sessions() {
+    let mut f = Fixture::new("reports", ThemeChoice::Dark);
+    f.open("alpha");
+    f.app().open_reports();
+    f.harness.step();
+    assert_eq!(f.active(), View::Reports);
+    assert_eq!(f.ids(), ["alpha"]);
+    assert!(f.shows("Backtest reports"));
+    assert!(f.shows("Existing research store directory"));
+    assert!(f.shows("Primary result ID"));
+    f.press(Modifiers::COMMAND, Key::Num1);
+    assert_eq!(f.active(), View::Launcher);
+    assert_eq!(f.ids(), ["alpha"]);
+    f.app().open_reports();
+    f.harness.step();
+    assert_eq!(f.active(), View::Reports);
+}
+
+#[test]
+fn monitoring_wall_opens_as_a_fixed_view_and_preserves_session_consoles() {
+    let mut f = Fixture::new("monitoring", ThemeChoice::Dark);
+    f.open("alpha");
+    f.app().open_monitoring();
+    f.harness.step();
+    assert_eq!(f.active(), View::Monitoring);
+    assert_eq!(f.ids(), ["alpha"]);
+    assert!(f.shows("Monitoring wall"));
+    assert!(f.shows("System monitoring wall"));
+    f.press(Modifiers::COMMAND, Key::Num1);
+    assert_eq!(f.active(), View::Launcher);
+    assert_eq!(f.ids(), ["alpha"]);
+    f.app().open_monitoring();
+    f.harness.step();
+    assert_eq!(f.active(), View::Monitoring);
+}

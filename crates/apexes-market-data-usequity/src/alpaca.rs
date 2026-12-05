@@ -17,7 +17,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::Duration,
 };
@@ -46,6 +46,44 @@ const RETRY_DELAYS: [u64; 2] = [2, 4];
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Scope = BTreeMap<String, Venue>;
 pub type TradeStream = BoxStream<'static, Result<TradeEvent, FeedFailure>>;
+pub type TradeBatchStream = BoxStream<'static, Result<TradeBatch, FeedFailure>>;
+
+/// One completely validated nonempty WebSocket text-message batch.
+/// Its ordinal is local to this subscription, not an exchange sequence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TradeBatch {
+    ordinal: u64,
+    trades: Vec<TradeEvent>,
+}
+
+impl TradeBatch {
+    pub fn ordinal(&self) -> u64 {
+        self.ordinal
+    }
+
+    pub fn trades(&self) -> &[TradeEvent] {
+        &self.trades
+    }
+
+    pub fn into_trades(self) -> Vec<TradeEvent> {
+        self.trades
+    }
+}
+
+fn flatten_batches(batches: TradeBatchStream) -> TradeStream {
+    batches
+        .flat_map(|batch| {
+            // Preserve the admitted batch's order and every duplicate ID.
+            // No subsequent message is polled while these rows are pending.
+            let (trades, error) = match batch {
+                Ok(batch) => (batch.into_trades(), None),
+                Err(error) => (Vec::new(), Some(error)),
+            };
+            stream::iter(trades.into_iter().map(Ok).chain(error.into_iter().map(Err)))
+        })
+        .fuse()
+        .boxed()
+}
 
 /// Fixed nonsecret failure classes. Neither remote error text nor
 /// credential-bearing messages are included in the error or logs.
@@ -127,7 +165,32 @@ impl AlpacaIexProvider {
         &self,
         instruments: &[Instrument],
     ) -> (Result<TradeStream, FeedFailure>, StartupTrace) {
-        self.subscribe_at_with_trace(instruments, ENDPOINT).await
+        let (result, trace) = self
+            .subscribe_trade_batches_with_startup_trace(instruments)
+            .await;
+        (result.map(flatten_batches), trace)
+    }
+
+    /// Subscribe to intact validated message batches. Pull-driven, no
+    /// background read task, implicit reconnect or source deduplication.
+    /// A terminal error is emitted once; the socket and permit are
+    /// released before that error is returned.
+    pub async fn subscribe_trade_batches(
+        &self,
+        instruments: &[Instrument],
+    ) -> Result<TradeBatchStream, FeedFailure> {
+        self.subscribe_trade_batches_with_startup_trace(instruments)
+            .await
+            .0
+    }
+
+    /// Same bounded admission as the individual-trade interface.
+    pub async fn subscribe_trade_batches_with_startup_trace(
+        &self,
+        instruments: &[Instrument],
+    ) -> (Result<TradeBatchStream, FeedFailure>, StartupTrace) {
+        self.subscribe_batches_at_with_trace(instruments, ENDPOINT)
+            .await
     }
 
     #[cfg(test)]
@@ -139,11 +202,23 @@ impl AlpacaIexProvider {
         self.subscribe_at_with_trace(instruments, endpoint).await.0
     }
 
+    #[cfg(test)]
     async fn subscribe_at_with_trace(
         &self,
         instruments: &[Instrument],
         endpoint: &str,
     ) -> (Result<TradeStream, FeedFailure>, StartupTrace) {
+        let (result, trace) = self
+            .subscribe_batches_at_with_trace(instruments, endpoint)
+            .await;
+        (result.map(flatten_batches), trace)
+    }
+
+    async fn subscribe_batches_at_with_trace(
+        &self,
+        instruments: &[Instrument],
+        endpoint: &str,
+    ) -> (Result<TradeBatchStream, FeedFailure>, StartupTrace) {
         let started = Instant::now();
         let mut trace = StartupTrace::new();
         let result = self
@@ -159,7 +234,7 @@ impl AlpacaIexProvider {
         endpoint: &str,
         started: Instant,
         trace: &mut StartupTrace,
-    ) -> Result<TradeStream, FeedFailure> {
+    ) -> Result<TradeBatchStream, FeedFailure> {
         let scope = scope(instruments)?;
         let permit = self
             .gate
@@ -198,22 +273,21 @@ impl AlpacaIexProvider {
         let state = Session {
             socket,
             scope,
-            pending: VecDeque::new(),
             _permit: permit,
-            failed: false,
+            ordinal: 0,
         };
-        Ok(stream::unfold(state, |mut state| async move {
-            if state.failed {
-                return None;
-            }
-            match state.next_trade().await {
-                Ok(trade) => Some((Ok(trade), state)),
+        Ok(stream::unfold(Some(state), |state| async move {
+            let mut state = state?;
+            match state.next_batch().await {
+                Ok(batch) => Some((Ok(batch), Some(state))),
                 Err(error) => {
-                    state.failed = true;
-                    Some((Err(error), state))
+                    // No need to poll EOF to release the sole connection.
+                    drop(state);
+                    Some((Err(error), None))
                 }
             }
         })
+        .fuse()
         .boxed())
     }
 
@@ -552,26 +626,28 @@ fn normalize(item: Wire, scope: &Scope) -> Result<TradeEvent, FeedFailure> {
 struct Session {
     socket: Socket,
     scope: Scope,
-    pending: VecDeque<TradeEvent>,
     _permit: OwnedSemaphorePermit,
-    failed: bool,
+    ordinal: u64,
 }
 
 impl Session {
-    async fn next_trade(&mut self) -> Result<TradeEvent, FeedFailure> {
-        if let Some(trade) = self.pending.pop_front() {
-            return Ok(trade);
-        }
+    async fn next_batch(&mut self) -> Result<TradeBatch, FeedFailure> {
         let raw = timeout(IDLE, read_frame(&mut self.socket))
             .await
             .map_err(|_| FeedFailure::Timeout)??;
-        // Validate the whole batch before emitting any part. No unbounded
-        // background queue and no reordering or guessed trade deduplication.
-        self.pending = decode(&raw)?
+        self.admit_batch(&raw)
+    }
+
+    fn admit_batch(&mut self, raw: &str) -> Result<TradeBatch, FeedFailure> {
+        // Validate the entire message before advancing the local ordinal or
+        // exposing any row. No sorting, deduplication or background queue.
+        let trades = decode(raw)?
             .into_iter()
             .map(|item| normalize(item, &self.scope))
-            .collect::<Result<VecDeque<_>, _>>()?;
-        self.pending.pop_front().ok_or(FeedFailure::Protocol)
+            .collect::<Result<Vec<_>, _>>()?;
+        let ordinal = self.ordinal.checked_add(1).ok_or(FeedFailure::Protocol)?;
+        self.ordinal = ordinal;
+        Ok(TradeBatch { ordinal, trades })
     }
 }
 

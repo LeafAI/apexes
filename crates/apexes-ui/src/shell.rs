@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use apexes_engine::account_catalog::{
     AccountCatalog, CatalogRuntimeSelection, CatalogSelection, MAX_CATALOG_WIRE_BYTES,
 };
+use apexes_research::ResearchStore;
 use apexes_supervisor::{LaunchRequest, LaunchedSession, SessionId, SessionInfo, Supervisor};
 use sqlx::postgres::PgPoolOptions;
 use std::fs::{self, OpenOptions};
@@ -19,6 +20,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use uuid::Uuid;
 
+use crate::backtest_report::ReportApp;
 use crate::launcher::{LaunchStatus, LauncherState};
 use crate::launcher_view::LauncherAction;
 
@@ -45,9 +47,13 @@ pub enum WorkerJob {
     LoadCatalogSelection {
         evidence_file: String,
     },
+    LoadBacktestReport {
+        store_path: String,
+        result_id: String,
+        comparison_id: Option<String>,
+    },
 }
 
-#[derive(Debug)]
 pub enum WorkerResult {
     Launched(Box<LaunchedSession>),
     LaunchFailed(String),
@@ -70,6 +76,10 @@ pub enum WorkerResult {
         message: String,
     },
     CatalogSelectionFailed(String),
+    BacktestReportLoaded {
+        report: Box<ReportApp>,
+    },
+    BacktestReportFailed(String),
 }
 
 /// What the shell asks the outside world to do after a click.
@@ -273,6 +283,7 @@ impl ShellState {
                 self.launcher.form.catalog_runtime_selection = None;
                 self.launcher.catalog_selection_status = Some(message);
             }
+            WorkerResult::BacktestReportLoaded { .. } | WorkerResult::BacktestReportFailed(_) => {}
         }
         None
     }
@@ -305,7 +316,7 @@ impl Worker {
         let (job_tx, job_rx) = std_mpsc::channel::<WorkerJob>();
         let (result_tx, result_rx) = std_mpsc::channel::<WorkerResult>();
         std::thread::Builder::new()
-            .name("apexes-supervisor-worker".to_string())
+            .name("apexes-ui-worker".to_string())
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
                     let result = run_job(&supervisor, job);
@@ -376,6 +387,38 @@ pub fn run_job(supervisor: &Supervisor, job: WorkerJob) -> WorkerResult {
             &output_file,
         ),
         WorkerJob::LoadCatalogSelection { evidence_file } => load_catalog_selection(&evidence_file),
+        WorkerJob::LoadBacktestReport {
+            store_path,
+            result_id,
+            comparison_id,
+        } => load_backtest_report(&store_path, &result_id, comparison_id.as_deref()),
+    }
+}
+
+fn load_backtest_report(
+    store_path: &str,
+    result_id: &str,
+    comparison_id: Option<&str>,
+) -> WorkerResult {
+    let result = (|| -> Result<ReportApp, String> {
+        let store = ResearchStore::open(store_path)
+            .map_err(|error| format!("cannot open existing research store: {error}"))?;
+        let primary = crate::backtest_report::ReportModel::load(&store, result_id)
+            .map_err(|error| format!("cannot load selected result {result_id}: {error}"))?;
+        let comparison = comparison_id
+            .map(|id| {
+                crate::backtest_report::ReportModel::load(&store, id)
+                    .map_err(|error| format!("cannot load comparison result {id}: {error}"))
+            })
+            .transpose()?;
+        ReportApp::new(primary, comparison)
+            .map_err(|error| format!("selected results cannot be displayed together: {error}"))
+    })();
+    match result {
+        Ok(report) => WorkerResult::BacktestReportLoaded {
+            report: Box::new(report),
+        },
+        Err(message) => WorkerResult::BacktestReportFailed(message),
     }
 }
 
