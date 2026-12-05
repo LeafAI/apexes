@@ -9,7 +9,15 @@
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
+use apexes_engine::account_catalog::{
+    AccountCatalog, CatalogRuntimeSelection, CatalogSelection, MAX_CATALOG_WIRE_BYTES,
+};
 use apexes_supervisor::{LaunchRequest, LaunchedSession, SessionId, SessionInfo, Supervisor};
+use sqlx::postgres::PgPoolOptions;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::Path;
+use uuid::Uuid;
 
 use crate::launcher::{LaunchStatus, LauncherState};
 use crate::launcher_view::LauncherAction;
@@ -22,18 +30,46 @@ pub const STOP_WAIT: Duration = Duration::from_secs(20);
 #[derive(Debug)]
 pub enum WorkerJob {
     Launch(Box<LaunchRequest>),
-    Stop { session_id: String },
-    Forget { session_id: String },
+    Stop {
+        session_id: String,
+    },
+    Forget {
+        session_id: String,
+    },
+    VerifyCatalogSelection {
+        postgres_url: String,
+        selection_file: String,
+        selected_revision: i64,
+        output_file: String,
+    },
+    LoadCatalogSelection {
+        evidence_file: String,
+    },
 }
 
 #[derive(Debug)]
 pub enum WorkerResult {
     Launched(Box<LaunchedSession>),
     LaunchFailed(String),
-    Stopped { session_id: String },
-    StopFailed { session_id: String, message: String },
-    Forgotten { session_id: String },
-    ForgetFailed { session_id: String, message: String },
+    Stopped {
+        session_id: String,
+    },
+    StopFailed {
+        session_id: String,
+        message: String,
+    },
+    Forgotten {
+        session_id: String,
+    },
+    ForgetFailed {
+        session_id: String,
+        message: String,
+    },
+    CatalogSelectionReady {
+        selection: Box<CatalogRuntimeSelection>,
+        message: String,
+    },
+    CatalogSelectionFailed(String),
 }
 
 /// What the shell asks the outside world to do after a click.
@@ -50,6 +86,15 @@ pub enum JobKind {
     Launch(Box<LaunchRequestSummary>),
     Stop(String),
     Forget(String),
+    VerifyCatalogSelection {
+        postgres_url: String,
+        selection_file: String,
+        selected_revision: i64,
+        output_file: String,
+    },
+    LoadCatalogSelection {
+        evidence_file: String,
+    },
 }
 
 /// A comparable stand-in for a `LaunchRequest` in tests (the request itself
@@ -91,6 +136,60 @@ impl ShellState {
                     }
                     Err(_) => (Effect::None, None),
                 }
+            }
+            LauncherAction::VerifyCatalogSelection => {
+                if self.launcher.catalog_selection_busy {
+                    return (Effect::None, None);
+                }
+                let form = &self.launcher.form;
+                let selected_revision = match form.catalog_selected_revision.trim().parse::<i64>() {
+                    Ok(value) if value > 0 => value,
+                    _ => {
+                        self.launcher.catalog_selection_status =
+                            Some("Selected revision must be a positive integer".into());
+                        return (Effect::None, None);
+                    }
+                };
+                if form.postgres_url.trim().is_empty()
+                    || form.catalog_selection_file.trim().is_empty()
+                    || form.catalog_runtime_evidence_file.trim().is_empty()
+                {
+                    self.launcher.catalog_selection_status =
+                        Some("Postgres URL and both evidence file paths are required".into());
+                    return (Effect::None, None);
+                }
+                self.launcher.catalog_selection_busy = true;
+                self.launcher.catalog_selection_status =
+                    Some("Verifying receipt chain against a consistent Postgres snapshot…".into());
+                (
+                    Effect::Job(JobKind::VerifyCatalogSelection {
+                        postgres_url: form.postgres_url.trim().to_string(),
+                        selection_file: form.catalog_selection_file.trim().to_string(),
+                        selected_revision,
+                        output_file: form.catalog_runtime_evidence_file.trim().to_string(),
+                    }),
+                    None,
+                )
+            }
+            LauncherAction::LoadCatalogSelection => {
+                if self.launcher.catalog_selection_busy {
+                    return (Effect::None, None);
+                }
+                let evidence_file = self.launcher.form.catalog_runtime_evidence_file.trim();
+                if evidence_file.is_empty() {
+                    self.launcher.catalog_selection_status =
+                        Some("Choose a saved launch-evidence file".into());
+                    return (Effect::None, None);
+                }
+                self.launcher.catalog_selection_busy = true;
+                self.launcher.catalog_selection_status =
+                    Some("Loading and verifying saved launch evidence…".into());
+                (
+                    Effect::Job(JobKind::LoadCatalogSelection {
+                        evidence_file: evidence_file.to_string(),
+                    }),
+                    None,
+                )
             }
             LauncherAction::Refresh => (Effect::RefreshSessions, None),
             LauncherAction::Connect { session_id } => {
@@ -163,6 +262,16 @@ impl ShellState {
                 message,
             } => {
                 self.launcher.notice = Some(format!("Could not remove {session_id}: {message}"));
+            }
+            WorkerResult::CatalogSelectionReady { selection, message } => {
+                self.launcher.form.catalog_runtime_selection = Some(*selection);
+                self.launcher.catalog_selection_busy = false;
+                self.launcher.catalog_selection_status = Some(message);
+            }
+            WorkerResult::CatalogSelectionFailed(message) => {
+                self.launcher.catalog_selection_busy = false;
+                self.launcher.form.catalog_runtime_selection = None;
+                self.launcher.catalog_selection_status = Some(message);
             }
         }
         None
@@ -255,6 +364,162 @@ pub fn run_job(supervisor: &Supervisor, job: WorkerJob) -> WorkerResult {
                 },
             }
         }
+        WorkerJob::VerifyCatalogSelection {
+            postgres_url,
+            selection_file,
+            selected_revision,
+            output_file,
+        } => verify_catalog_selection(
+            &postgres_url,
+            &selection_file,
+            selected_revision,
+            &output_file,
+        ),
+        WorkerJob::LoadCatalogSelection { evidence_file } => load_catalog_selection(&evidence_file),
+    }
+}
+
+fn read_bounded_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("cannot open evidence file: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CATALOG_WIRE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read evidence file: {error}"))?;
+    if bytes.len() > MAX_CATALOG_WIRE_BYTES {
+        return Err("evidence file exceeds the 128 MiB safety limit".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|error| format!("invalid evidence JSON: {error}"))
+}
+
+fn write_private_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("cannot create evidence directory: {error}"))?;
+    let temporary = parent.join(format!(".apexes-evidence-{}.tmp", Uuid::new_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| {
+        let mut file = options
+            .open(&temporary)
+            .map_err(|error| format!("cannot create temporary evidence file: {error}"))?;
+        file.write_all(bytes)
+            .map_err(|error| format!("cannot write evidence file: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("cannot sync evidence file: {error}"))?;
+        fs::hard_link(&temporary, path).map_err(|error| {
+            format!("cannot publish evidence file without overwriting an existing file: {error}")
+        })?;
+        fs::remove_file(&temporary)
+            .map_err(|error| format!("cannot clean temporary evidence file: {error}"))?;
+        Ok(())
+    })();
+    if temporary.exists() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn verify_catalog_selection(
+    postgres_url: &str,
+    selection_file: &str,
+    selected_revision: i64,
+    output_file: &str,
+) -> WorkerResult {
+    let result = (|| -> Result<(CatalogRuntimeSelection, String), String> {
+        let selection: CatalogSelection = read_bounded_json(Path::new(selection_file))?;
+        selection
+            .validate()
+            .map_err(|error| format!("invalid independent receipt chain: {error}"))?;
+        if selection.identity.network != apexes_core::binance_network::BinanceNetwork::Mainnet {
+            return Err("mainnet launcher requires a mainnet account receipt chain".into());
+        }
+        let receipt = selection
+            .receipts
+            .iter()
+            .find(|receipt| receipt.revision == selected_revision)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "revision {selected_revision} is not present in the independent receipt chain"
+                )
+            })?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("cannot start catalog verification runtime: {error}"))?;
+        let selection_for_db = selection.clone();
+        let runtime_selection = runtime.block_on(async move {
+            let pool = PgPoolOptions::new()
+                .max_connections(2)
+                .acquire_timeout(std::time::Duration::from_secs(10))
+                .connect(postgres_url)
+                .await
+                .map_err(|error| {
+                    format!("cannot connect to the configured Postgres database: {error}")
+                })?;
+            let catalog = AccountCatalog::new(pool.clone()).await.map_err(|error| {
+                format!("cannot initialize or verify the account catalog: {error}")
+            })?;
+            let selection = catalog
+                .export_runtime_selection(&selection_for_db, &receipt)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "Postgres catalog does not match the independent receipt chain: {error}"
+                    )
+                })?;
+            pool.close().await;
+            Ok::<_, String>(selection)
+        })?;
+        let bytes = serde_json::to_vec_pretty(&runtime_selection)
+            .map_err(|error| format!("cannot encode verified launch evidence: {error}"))?;
+        write_private_new_file(Path::new(output_file), &bytes)?;
+        Ok((
+            runtime_selection,
+            format!(
+                "Verified account {} at revision {}; wrote private evidence to {}",
+                selection.identity.account_id, selected_revision, output_file
+            ),
+        ))
+    })();
+    match result {
+        Ok((selection, message)) => WorkerResult::CatalogSelectionReady {
+            selection: Box::new(selection),
+            message,
+        },
+        Err(message) => WorkerResult::CatalogSelectionFailed(message),
+    }
+}
+
+fn load_catalog_selection(evidence_file: &str) -> WorkerResult {
+    match read_bounded_json::<CatalogRuntimeSelection>(Path::new(evidence_file)).and_then(
+        |selection| {
+            selection
+                .validate_size()
+                .map_err(|error| format!("invalid saved launch evidence: {error}"))?;
+            let stored = selection.resolve().map_err(|error| {
+                format!("saved launch evidence failed receipt verification: {error}")
+            })?;
+            Ok((selection, stored))
+        },
+    ) {
+        Ok((selection, stored)) => WorkerResult::CatalogSelectionReady {
+            selection: Box::new(selection.clone()),
+            message: format!(
+                "Loaded verified account {} at revision {} from saved evidence",
+                stored.identity.account_id, selection.selected_receipt.revision
+            ),
+        },
+        Err(message) => WorkerResult::CatalogSelectionFailed(message),
     }
 }
 
@@ -326,10 +591,11 @@ mod tests {
         shell.launcher.form.promotion_validation_receipt_id = "accepted-receipt".to_string();
         assert_eq!(shell.handle(LauncherAction::Launch).0, Effect::None);
         shell.launcher.form.mainnet_confirmation = "MAINNET".to_string();
-        assert!(matches!(
+        assert_eq!(
             shell.handle(LauncherAction::Launch).0,
-            Effect::Job(_)
-        ));
+            Effect::None,
+            "typing MAINNET alone cannot bypass independently retained account receipts"
+        );
     }
 
     #[test]
@@ -442,6 +708,113 @@ mod tests {
             );
             assert!(shell2.launcher.notice.is_some());
         }
+    }
+
+    #[test]
+    fn mainnet_catalog_verification_is_offloaded_and_blocks_launch_until_loaded() {
+        let mut shell = ShellState::default();
+        shell
+            .launcher
+            .form
+            .set_network(apexes_core::binance_network::BinanceNetwork::Mainnet);
+        shell.launcher.form.mainnet_confirmation = "MAINNET".into();
+        shell.launcher.form.promotion_validation_receipt_id = "accepted".into();
+        let (effect, request) = shell.handle(LauncherAction::VerifyCatalogSelection);
+        assert!(request.is_none());
+        assert!(matches!(
+            effect,
+            Effect::Job(JobKind::VerifyCatalogSelection {
+                selected_revision: 1,
+                ..
+            })
+        ));
+        assert!(shell.launcher.catalog_selection_busy);
+        assert!(!shell.launcher.can_launch());
+
+        shell.apply_result(WorkerResult::CatalogSelectionFailed(
+            "independent receipt chain mismatch".into(),
+        ));
+        assert!(!shell.launcher.catalog_selection_busy);
+        assert!(
+            shell
+                .launcher
+                .catalog_selection_status
+                .as_deref()
+                .unwrap()
+                .contains("mismatch")
+        );
+        assert!(shell.launcher.form.catalog_runtime_selection.is_none());
+    }
+
+    #[test]
+    fn loading_saved_launch_evidence_uses_the_configured_file_path() {
+        let mut shell = ShellState::default();
+        shell.launcher.form.catalog_runtime_evidence_file = "evidence.json".into();
+        let (effect, request) = shell.handle(LauncherAction::LoadCatalogSelection);
+        assert!(request.is_none());
+        assert_eq!(
+            effect,
+            Effect::Job(JobKind::LoadCatalogSelection {
+                evidence_file: "evidence.json".into(),
+            })
+        );
+        assert!(shell.launcher.catalog_selection_busy);
+    }
+
+    #[test]
+    fn evidence_writer_is_private_atomic_and_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("apexes-ui-evidence-{}", Uuid::new_v4()));
+        let path = dir.join("evidence.json");
+        write_private_new_file(&path, br#"{"version":1}"#).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), br#"{"version":1}"#);
+        assert!(write_private_new_file(&path, b"replacement").is_err());
+        assert_eq!(fs::read(&path).unwrap(), br#"{"version":1}"#);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn catalog_export_refuses_an_empty_receipt_chain_before_connecting_to_postgres() {
+        let dir = std::env::temp_dir().join(format!("apexes-ui-empty-chain-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("selection.json");
+        let output = dir.join("runtime.json");
+        fs::write(
+            &input,
+            br#"{"identity":{"account_id":"00000000-0000-0000-0000-000000000042","network":"mainnet","credentials_ref":"binance-main"},"receipts":[]}"#,
+        ).unwrap();
+        assert!(matches!(
+            verify_catalog_selection(
+                "postgres://invalid:invalid@127.0.0.1:1/apexes",
+                input.to_str().unwrap(),
+                1,
+                output.to_str().unwrap(),
+            ),
+            WorkerResult::CatalogSelectionFailed(message)
+                if message.contains("revision 1 is not present")
+        ));
+        assert!(!output.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saved_evidence_loader_refuses_malformed_files_without_database_access() {
+        let dir = std::env::temp_dir().join(format!("apexes-ui-bad-evidence-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.json");
+        fs::write(&path, b"not json").unwrap();
+        assert!(matches!(
+            load_catalog_selection(path.to_str().unwrap()),
+            WorkerResult::CatalogSelectionFailed(message) if message.contains("invalid evidence JSON")
+        ));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
