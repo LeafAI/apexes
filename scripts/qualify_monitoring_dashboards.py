@@ -377,8 +377,9 @@ def qualify_degraded_states(base, engine_a, engine_b, engine_stale, gateway, pro
         lambda: (lambda values: values if values.get(gateway.address) == 0 else None)(
             by_instance(query(base, gateway_state_expr))),
         process, log, message="unauthorized gateway scrape was not marked unknown")
-    wait_for(
-        lambda: [] if not query(base, "apexes_wall:gateway_received_per_second") else None,
+    failed_gateway_throughput = wait_for(
+        lambda: (lambda values: values if values.get(gateway.address) == 0 else None)(
+            by_instance(query(base, "apexes_wall:gateway_received_per_second"))),
         process, log, message="failed gateway scrape leaked stale throughput into the wall")
     return {
         "degraded_engine": degraded_engine,
@@ -387,6 +388,7 @@ def qualify_degraded_states(base, engine_a, engine_b, engine_stale, gateway, pro
         "missing_engine": missing_engine,
         "stale_engine": stale_engine,
         "unauthorized_gateway": unavailable_gateway,
+        "failed_gateway_throughput": failed_gateway_throughput,
     }
 
 

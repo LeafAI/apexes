@@ -27,6 +27,7 @@ class DashboardQueryTests(unittest.TestCase):
         start = rules.index(record)
         expression = rules[start:rules.index("\n      - record:", start + len(record))]
         self.assertIn('up{job="apexes-gateway"} == 1', expression)
+        self.assertIn('0 * (up{job="apexes-gateway"} == 0)', expression)
         self.assertIn("apexes_wall:scrape_fresh", expression)
 
     def test_refuses_empty_panel_expressions_and_unresolved_variables(self):
