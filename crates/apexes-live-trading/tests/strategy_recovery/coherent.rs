@@ -19275,11 +19275,22 @@ enum RiskPairMode {
     Reset,
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn dual_handoff_qualifies_nonzero_registered_risk_and_rejects_reset() {
-    exercise_receipt_bound_successor(RiskPairMode::Retained).await;
-    exercise_receipt_bound_successor(RiskPairMode::Reset).await;
+fn dual_handoff_qualifies_nonzero_registered_risk_and_rejects_reset() {
+    // This fixture intentionally traverses two complete recovery graphs.
+    // Keep its async state machine on a worker with a larger stack rather
+    // than overflowing libtest's default test-thread stack on Linux CI.
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_stack_size(8 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("build recovery test runtime")
+        .block_on(async {
+            exercise_receipt_bound_successor(RiskPairMode::Retained).await;
+            exercise_receipt_bound_successor(RiskPairMode::Reset).await;
+        });
 }
 
 // Test-only initial historical risk state, constructed through built-in
