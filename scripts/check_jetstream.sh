@@ -50,6 +50,7 @@ PYTHONPATH="$tmp/site" python3 -B scripts/review_jetstream_crash.py --root "$tmp
 PYTHONPATH="$tmp/site" python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_jetstream_cluster_outage.py
 PYTHONPATH="$tmp/site" python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_jetstream_recovery_suite.py
 PYTHONPATH="$tmp/site" python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_jetstream_qualification_index.py
+PYTHONPATH="$tmp/site" python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_jetstream_baseline_closure.py
 mkdir "$tmp/cluster-outage-evidence"
 PYTHONPATH="$tmp/site" python3 -B scripts/qualify_jetstream_cluster_outage.py --nats-server "$tmp/nats-server" | tee "$tmp/cluster-outage-evidence/outage.json"
 PYTHONPATH="$tmp/site" python3 -B scripts/review_jetstream_cluster_outage.py --root "$tmp/cluster-outage-evidence" --sha256 "$(selected_digest "$tmp/cluster-outage-evidence/outage.json")"
