@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -52,6 +53,73 @@ class ArtifactTests(unittest.TestCase):
             reviewer='reviewer', health=dict(release_id=identity(self.b), generation=1,
             start=100, end=140, samples=100, errors=0, p99_ms=100,
             feed_fresh=True, reconciled=True, shadow_only=True)), 141)
+
+    def test_single_release_root_verification_pins_root_parent_and_leaves(self):
+        result = gate.verify_release_root(self.store, self.a)
+        self.assertEqual(result["release_id"], identity(self.a))
+        self.assertEqual(result["artifact"]["sha256"], self.a["artifact_sha256"])
+        self.assertEqual(result["config"]["sha256"], self.a["config_sha256"])
+
+        alias = self.root / "release-root-alias"
+        alias.symlink_to(self.store, target_is_directory=True)
+        with self.assertRaises(OSError):
+            gate.verify_release_root(alias, self.a)
+        parent_alias = self.root / "release-parent-alias"
+        parent_alias.symlink_to(self.store.parent, target_is_directory=True)
+        with self.assertRaises(OSError):
+            gate.verify_release_root(parent_alias / self.store.name, self.a)
+
+    def test_single_release_root_verification_refuses_root_replacement(self):
+        original = gate.verify_release
+
+        def replace_root(fd, value, observed=None):
+            result = original(fd, value, observed)
+            self.store.rename(self.root / "moved-store")
+            self.store.mkdir()
+            return result
+
+        with patch.object(gate, "verify_release", side_effect=replace_root), \
+                self.assertRaises(ValueError):
+            gate.verify_release_root(self.store, self.a)
+
+    def test_single_release_root_verification_refuses_parent_replacement(self):
+        original = gate.verify_release
+        moved = self.root.parent / (self.root.name + "-moved")
+        self.addCleanup(shutil.rmtree, moved, ignore_errors=True)
+
+        def replace_parent(fd, value, observed=None):
+            result = original(fd, value, observed)
+            self.root.rename(moved)
+            self.root.mkdir()
+            (self.root / self.store.name).mkdir()
+            return result
+
+        with patch.object(gate, "verify_release", side_effect=replace_parent), \
+                self.assertRaises(ValueError):
+            gate.verify_release_root(self.store, self.a)
+
+    def test_single_release_root_verification_rejects_changed_artifact_and_config_bytes(self):
+        artifact = self.store / identity(self.a) / "artifact"
+        original_artifact = artifact.read_bytes()
+        artifact.write_bytes(original_artifact + b"tamper")
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            gate.verify_release_root(self.store, self.a)
+        artifact.write_bytes(original_artifact)
+        config = self.store / identity(self.a) / "config"
+        original_config = config.read_bytes()
+        config.write_bytes(original_config + b"tamper")
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            gate.verify_release_root(self.store, self.a)
+        config.write_bytes(original_config)
+        self.assertEqual(gate.verify_release_root(self.store, self.a)["release_id"],
+                         identity(self.a))
+
+    def test_single_release_root_verification_refuses_hardlinked_leaves(self):
+        artifact = self.store / identity(self.a) / "artifact"
+        alias = self.root / "artifact-alias"
+        os.link(artifact, alias)
+        with self.assertRaises(ValueError):
+            gate.verify_release_root(self.store, self.a)
 
     def test_all_roles_across_promotion_and_rollback(self):
         self.assertEqual(self.verify()['selections']['stable']['release_id'], identity(self.a))
