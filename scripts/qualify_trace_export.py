@@ -30,6 +30,8 @@ METRICS = {
     "dropped_spans_total", "failed_export_spans_total", "export_worker_active",
     "export_queued_spans", "export_inflight_spans", "export_confirmed_spans_total",
     "export_rejected_spans_total", "export_unconfirmed_spans_total", "export_batches_total",
+    "queue_admitted_spans_total", "queue_full_spans_total",
+    "queue_closed_spans_total", "queue_abandoned_spans_total",
 }
 
 
@@ -260,6 +262,8 @@ def reconcile(capture, raw_metrics):
     observed = metrics(raw_metrics)
     expected = {
         "dropped_spans_total": 0, "failed_export_spans_total": rejected+unconfirmed,
+        "queue_admitted_spans_total": confirmed+rejected+unconfirmed,
+        "queue_full_spans_total": 0, "queue_closed_spans_total": 0, "queue_abandoned_spans_total": 0,
         "export_worker_active": 1, "export_queued_spans": 0, "export_inflight_spans": 0,
         "export_confirmed_spans_total": confirmed, "export_rejected_spans_total": rejected,
         "export_unconfirmed_spans_total": unconfirmed, "export_batches_total": len(batches),

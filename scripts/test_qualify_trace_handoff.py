@@ -52,6 +52,8 @@ def output(capture, role):
     confirmed, rejected, uncertain = (sum(item["counts"][i] for item in batches) for i in range(3))
     values = {
         "dropped_spans_total": 0, "failed_export_spans_total": rejected+uncertain,
+        "queue_admitted_spans_total": confirmed+rejected+uncertain,
+        "queue_full_spans_total": 0, "queue_closed_spans_total": 0, "queue_abandoned_spans_total": 0,
         "export_worker_active": 1, "export_queued_spans": 0, "export_inflight_spans": 0,
         "export_confirmed_spans_total": confirmed, "export_rejected_spans_total": rejected,
         "export_unconfirmed_spans_total": uncertain, "export_batches_total": len(batches),

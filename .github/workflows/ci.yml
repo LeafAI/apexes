@@ -55,6 +55,7 @@ jobs:
         run: |
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_trace_export.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_trace_handoff.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_trace_queue.py -v
       - name: Test public depth acquisition workflow
         run: |
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_acquire_depth_evidence.py -v
@@ -340,6 +341,19 @@ jobs:
           cargo build --locked -p apexes-telemetry --example qualify_trace_handoff
           mkdir -p qualification-evidence
           python3 -B scripts/qualify_trace_handoff.py --binary target/debug/examples/qualify_trace_handoff > qualification-evidence/synthetic-trace-handoff.json
+      - name: Qualify actual synthetic trace queue shutdown
+        run: |
+          set -euo pipefail
+          cargo build --locked -p apexes-telemetry --example qualify_trace_queue
+          mkdir -p qualification-evidence
+          python3 -B scripts/qualify_trace_queue.py --binary target/debug/examples/qualify_trace_queue > qualification-evidence/synthetic-trace-queue.json
+      - name: Retain synthetic trace queue receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-trace-queue-${{ github.run_id }}-${{ github.run_attempt }}
+          path: qualification-evidence/synthetic-trace-queue.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Retain synthetic trace handoff receipt
         uses: actions/upload-artifact@v4
         with:
