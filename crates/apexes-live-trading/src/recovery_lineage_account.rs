@@ -229,12 +229,21 @@ pub async fn collect_lineage_account<S: Strategy>(
     let remaining = Duration::from_secs(60)
         .checked_sub(started.elapsed())
         .ok_or_else(|| refused("deadline"))?;
-    if tokio::time::timeout(remaining, source.account_open_order_count())
-        .await
-        .map_err(refused)?
-        .map_err(|_| refused("open-order query failed"))?
-        != 0
-    {
+    let after_open_orders = tokio::time::timeout(
+        remaining,
+        crate::inspect_account_open_orders(
+            store,
+            ems_postgres_url,
+            selected.boundary,
+            source,
+            strategy_ref,
+            selected.instruments,
+        ),
+    )
+    .await
+    .map_err(refused)?
+    .map_err(refused)?;
+    if !after_open_orders.is_exact() || !after_open_orders.exchange_open_orders.is_empty() {
         return Err(refused("account not quiescent after wallet"));
     }
     let after_finished = Utc::now();

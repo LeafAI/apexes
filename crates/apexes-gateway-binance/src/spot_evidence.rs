@@ -2,7 +2,8 @@
 use super::*;
 use apexes_core::{Instrument, Side, Venue};
 use apexes_oms::{
-    RemoteTerminalEvidence, SpotEvidenceBalance, SpotEvidenceSource, TerminalOrderEvidence,
+    RemoteTerminalEvidence, SpotEvidenceBalance, SpotEvidenceSource, SpotOpenOrderEvidence,
+    TerminalOrderEvidence,
 };
 use sha2::{Digest, Sha256};
 
@@ -145,6 +146,72 @@ pub(super) fn parse_selected_trades(
     Ok((trades, total))
 }
 
+fn parse_account_open_order(entry: super::OpenOrderEntry) -> Result<SpotOpenOrderEvidence, String> {
+    let symbol = entry.symbol.ok_or("open-order symbol missing")?;
+    let side = match entry.side.as_deref() {
+        Some("BUY") => Side::Buy,
+        Some("SELL") => Side::Sell,
+        _ => return Err("open-order side invalid".into()),
+    };
+    let order_type = match entry.order_type.as_deref() {
+        Some("MARKET") => apexes_core::OrderType::Market,
+        Some("LIMIT" | "LIMIT_MAKER") => apexes_core::OrderType::Limit,
+        Some("STOP_LOSS" | "TAKE_PROFIT") => apexes_core::OrderType::Stop,
+        Some("STOP_LOSS_LIMIT" | "TAKE_PROFIT_LIMIT") => apexes_core::OrderType::StopLimit,
+        _ => return Err("open-order type unsupported".into()),
+    };
+    let original_quantity = entry
+        .original_quantity
+        .ok_or("open-order quantity missing")?;
+    let executed_quantity = entry
+        .executed_quantity
+        .ok_or("open-order executed quantity missing")?;
+    let price = entry.price.filter(|value| !value.is_zero());
+    let stop_price = entry.stop_price.filter(|value| !value.is_zero());
+    let status = parse_binance_status(&entry.status)?;
+    if entry.order_id <= 0
+        || entry.client_order_id.is_empty()
+        || entry.client_order_id.len() > 36
+        || symbol.is_empty()
+        || symbol.len() > 24
+        || !symbol
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        || original_quantity <= Decimal::ZERO
+        || executed_quantity < Decimal::ZERO
+        || executed_quantity >= original_quantity
+        || !matches!(
+            status,
+            apexes_core::OrderStatus::New | apexes_core::OrderStatus::PartiallyFilled
+        )
+        || price.is_some_and(|value| value <= Decimal::ZERO)
+        || stop_price.is_some_and(|value| value <= Decimal::ZERO)
+    {
+        return Err("open-order identity, quantity or state invalid".into());
+    }
+    let price_shape_valid = match order_type {
+        apexes_core::OrderType::Market => price.is_none() && stop_price.is_none(),
+        apexes_core::OrderType::Limit => price.is_some() && stop_price.is_none(),
+        apexes_core::OrderType::Stop => price.is_none() && stop_price.is_some(),
+        apexes_core::OrderType::StopLimit => price.is_some() && stop_price.is_some(),
+    };
+    if !price_shape_valid {
+        return Err("open-order price fields do not match order type".into());
+    }
+    Ok(SpotOpenOrderEvidence {
+        client_order_id: entry.client_order_id,
+        exchange_order_id: entry.order_id.to_string(),
+        symbol,
+        side,
+        order_type,
+        original_quantity,
+        executed_quantity,
+        price,
+        stop_price,
+        status,
+    })
+}
+
 #[async_trait]
 impl SpotEvidenceSource for BinanceExecutionGateway {
     fn owner_fingerprint(
@@ -223,6 +290,27 @@ impl SpotEvidenceSource for BinanceExecutionGateway {
 
     async fn account_open_order_count(&self) -> Result<usize, String> {
         Ok(self.fetch_open_order_entries(AssetClass::Spot).await?.len())
+    }
+
+    async fn account_open_orders(&self) -> Result<Vec<SpotOpenOrderEvidence>, String> {
+        let entries = self.fetch_open_order_entries(AssetClass::Spot).await?;
+        if entries.len() > 1024 {
+            return Err("account open-order inventory exceeds evidence capacity".into());
+        }
+        let mut client_ids = std::collections::HashSet::new();
+        let mut exchange_ids = std::collections::HashSet::new();
+        let mut orders = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let evidence = parse_account_open_order(entry)?;
+            if !client_ids.insert((evidence.symbol.clone(), evidence.client_order_id.clone()))
+                || !exchange_ids
+                    .insert((evidence.symbol.clone(), evidence.exchange_order_id.clone()))
+            {
+                return Err("duplicate account open-order identity".into());
+            }
+            orders.push(evidence);
+        }
+        Ok(orders)
     }
 
     async fn account_wallet(&self) -> Result<HashMap<String, SpotEvidenceBalance>, String> {

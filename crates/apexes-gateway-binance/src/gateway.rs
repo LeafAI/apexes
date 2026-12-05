@@ -765,6 +765,20 @@ struct OpenOrderEntry {
     #[serde(rename = "clientOrderId")]
     client_order_id: String,
     status: String,
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(default)]
+    side: Option<String>,
+    #[serde(rename = "type", default)]
+    order_type: Option<String>,
+    #[serde(rename = "origQty", default)]
+    original_quantity: Option<Decimal>,
+    #[serde(rename = "executedQty", default)]
+    executed_quantity: Option<Decimal>,
+    #[serde(default)]
+    price: Option<Decimal>,
+    #[serde(rename = "stopPrice", default)]
+    stop_price: Option<Decimal>,
 }
 
 /// Binance's trade-list entry shape (`GET /api/v3/myTrades` /
