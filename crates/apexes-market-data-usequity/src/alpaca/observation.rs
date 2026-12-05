@@ -2,6 +2,9 @@
 //! This is normalized trade evidence, not raw wire capture or an attestation
 //! of source completeness. No implicit reconnect or trading operations.
 
+mod reconnect;
+pub use reconnect::{MAX_EPOCHS, ReconnectConfig, ReconnectReport, observe_reconnect};
+
 use super::{AlpacaIexProvider, FeedFailure, Scope, StartupTrace, TradeStream, scope};
 use apexes_core::{AssetClass, Instrument, MarketType, TradeEvent, Venue};
 use chrono::{DateTime, Utc};
