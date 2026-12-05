@@ -189,3 +189,13 @@ These cardinality diagnostics do not measure heap/RSS or live network latency.
 2026-12-03: 32 gateway library tests passed, including capacity/peak/copy
 counter regression; strict library Clippy and formatting passed. Distributed
 coherence, live-load memory and latency qualification remain open.
+
+## Retained performance receipts
+
+The synthetic and manual live qualification workflows retain combined stdout
+and stderr, including the actual measurement, and a digest-bound JSON
+review of the exact successful test. The reviewer rejects missing, ambiguous,
+or malformed measurements, incorrect workload counts and inconsistent
+percentile/RSS observations. See the
+[receipt contract](superpowers/specs/2026-12-05-apexes-cache-performance-receipts.md)
+for offline reproduction and the limits of the evidence.

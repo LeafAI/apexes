@@ -19,11 +19,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p qualification-evidence
-          cargo test --locked -p apexes-market-data-gateway --test cache_live_feed -- --ignored --nocapture --test-threads=1 | tee qualification-evidence/live-binance-cache.txt
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_cache_performance.py -v
+          cargo test --color never --locked -p apexes-market-data-gateway --test cache_live_feed live_binance_depth_cache_reports_source_age_and_process_memory_under_subscriber_load -- --ignored --exact --nocapture --test-threads=1 --color never 2>&1 | tee qualification-evidence/live-binance-cache.txt
+          digest="$(sha256sum qualification-evidence/live-binance-cache.txt | cut -d ' ' -f 1)"
+          python3 -B scripts/review_cache_performance.py --kind live --log qualification-evidence/live-binance-cache.txt --sha256 "$digest" > qualification-evidence/live-binance-cache-review.json.tmp
+          mv qualification-evidence/live-binance-cache-review.json.tmp qualification-evidence/live-binance-cache-review.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: live-binance-cache-qualification
-          path: qualification-evidence/live-binance-cache.txt
+          path: |
+            qualification-evidence/live-binance-cache.txt
+            qualification-evidence/live-binance-cache-review.json
           if-no-files-found: warn
           retention-days: 30
