@@ -62,6 +62,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_verify_depth_selection.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_depth_evidence_pinning.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_queue_calibration.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_calibration_numeric.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_paired_depth.py -v
       - name: Test Spot Testnet launcher preflight
         run: |
@@ -403,6 +404,10 @@ jobs:
           python3 -B scripts/qualify_queue_calibration.py verify \
             qualification-evidence/queue-calibration --sha256 "$digest" \
             > qualification-evidence/queue-calibration-review.json
+          python3 -B scripts/review_queue_calibration_numeric.py \
+            qualification-evidence/queue-calibration --sha256 "$digest" \
+            > qualification-evidence/queue-calibration-numeric-review.json
+          python3 -c 'import json; p=json.load(open("qualification-evidence/queue-calibration-numeric-review.json")); assert p["training_factors_checked"]==5 and p["exact_training_minima"]==1 and p["selected_factor_is_exact_minimum"] is True and p["calibration_reexecuted"] is False'
           python3 -c 'import json; p=json.load(open("qualification-evidence/queue-calibration-replay.json")); assert p["evidence"]=="synthetic" and p["selected_factor"]=="0.5" and p["calibration_reexecuted"] is True'
           printf 'Selected queue calibration SHA-256: %s\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
       - name: Retain synthetic calibration evidence
@@ -415,6 +420,7 @@ jobs:
             qualification-evidence/queue-calibration/selection.json
             qualification-evidence/queue-calibration-replay.json
             qualification-evidence/queue-calibration-review.json
+            qualification-evidence/queue-calibration-numeric-review.json
           if-no-files-found: error
           retention-days: 30
 
