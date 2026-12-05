@@ -54,3 +54,20 @@ local evidence, invoke the campaign collector directly as shown above.
 
 A passing campaign does not complete issue #240 or qualify real multi-host
 transport recovery.
+
+## Repeated outage selection in the qualification index
+
+The standalone reviewer also emits exact stream and consumer
+before-to-recovered named leader transition matrices. The diagonal
+counts observations with an unchanged label, not absent recovery. The
+off-diagonal counts agree with the reported number of changed leaders.
+These are bounded counts of selected receipts, never estimates of
+failure frequency.
+
+A version 2 [qualification index](2026-12-05-apexes-jetstream-qualification-index.md)
+can select this campaign alongside the synthetic suite and external
+failover campaign. Do not reuse the suite's outage receipt in the
+campaign; the combined index requires distinct selected digests and
+file identities. The combined reviewer does not consume standalone
+summary JSON; it reopens and validates the selected source receipts
+and holds their descriptors through final cross-component rechecks.
