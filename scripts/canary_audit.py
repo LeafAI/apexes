@@ -190,6 +190,9 @@ def audit_snapshot(database, stable_release, captured_at):
                 command = json.loads(encoded, object_pairs_hook=unique_pairs)
                 require(policy.canonical(command) == encoded, "noncanonical journal command")
                 current = policy.transition(current, command, observed_at)
+                if "approval_verification" in command:
+                    require(command["approval_verification"]["operation"] == operation,
+                            "approval operation does not match journal event")
                 require(policy.canonical(current) == retained, "journal replay mismatch")
                 retained_state = json.loads(retained, object_pairs_hook=unique_pairs)
                 payload = event_payload(sequence, operation, command, observed_at, retained_state)
@@ -273,6 +276,9 @@ def validate_snapshot(snapshot):
         command = event["command"]
         require(type(command) is dict, "invalid audit command")
         state = policy.transition(state, command, event["observed_at"])
+        if "approval_verification" in command:
+            require(command["approval_verification"]["operation"] == event["operation"],
+                    "approval operation does not match audit event")
         require(state == event["state"], "audit replay state mismatch")
         payload = event_payload(index, event["operation"], command,
                                 event["observed_at"], event["state"])
