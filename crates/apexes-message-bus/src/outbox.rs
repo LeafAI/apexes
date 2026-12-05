@@ -90,6 +90,66 @@ fn lock(path: &Path, create: bool) -> Result<JournalLock, String> {
     journal_files::lock(&path.join(LOCK), create)
 }
 
+/// Local producer coordinates and the validated transport receipt.
+/// The sequence is scoped to this outbox's durable producer identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmedPublish {
+    pub producer_sequence: u64,
+    pub explicit_retry: bool,
+    pub receipt: PublishReceipt,
+}
+
+/// No new publication was initiated during this call. Previous attempts
+/// may still have reached the broker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeforePublishPhase {
+    /// An earlier persistence failure already latched the journal.
+    PreviouslyPoisoned,
+    /// Durably marking the first attempt failed before transport submission.
+    MarkAttempt,
+}
+
+/// Distinguish the local journal boundary from transport confirmation.
+/// A validated receipt is not independent evidence of payload equality,
+/// broker retention, or an external strategy effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishFailure {
+    /// The requested submission mode or pending payload was refused.
+    Refused(String),
+    /// No transport call in this invocation; reopen before further use.
+    BeforePublishUncertain {
+        phase: BeforePublishPhase,
+        reason: String,
+    },
+    /// The attempted marker is durable; no valid receipt was returned.
+    /// The broker may have accepted the event.
+    PublishUnconfirmed {
+        producer_sequence: u64,
+        explicit_retry: bool,
+        reason: String,
+    },
+    /// Transport returned a validated receipt, but clearing the pending
+    /// state failed. Preserve the receipt and reconcile before any retry.
+    ConfirmationPersistenceUncertain {
+        confirmed: ConfirmedPublish,
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for PublishFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self {
+            Self::Refused(reason)
+            | Self::BeforePublishUncertain { reason, .. }
+            | Self::PublishUnconfirmed { reason, .. }
+            | Self::ConfirmationPersistenceUncertain { reason, .. } => reason,
+        };
+        f.write_str(reason)
+    }
+}
+
+impl std::error::Error for PublishFailure {}
+
 /// Exclusive local producer state. The directory must be private, on a
 /// filesystem supporting atomic rename, file and directory fsync, and OS locks.
 /// Never copy/roll back state, delete the lock, or reuse the producer namespace
@@ -227,7 +287,10 @@ impl ProducerOutbox {
         &mut self,
         transport: &dyn DurablePublisher,
     ) -> Result<PublishReceipt, String> {
-        self.send(transport, false).await
+        self.publish_pending_observed(transport)
+            .await
+            .map(|confirmed| confirmed.receipt)
+            .map_err(|failure| failure.to_string())
     }
 
     /// Explicit operator/caller decision to retry the same immutable bytes
@@ -238,6 +301,28 @@ impl ProducerOutbox {
         &mut self,
         transport: &dyn DurablePublisher,
     ) -> Result<PublishReceipt, String> {
+        self.retry_pending_observed(transport)
+            .await
+            .map(|confirmed| confirmed.receipt)
+            .map_err(|failure| failure.to_string())
+    }
+
+    /// First submission only, retaining the distinct local and transport
+    /// outcomes. No automatic retry, including after a confirmed receipt
+    /// whose local cleanup could not be acknowledged.
+    pub async fn publish_pending_observed(
+        &mut self,
+        transport: &dyn DurablePublisher,
+    ) -> Result<ConfirmedPublish, PublishFailure> {
+        self.send(transport, false).await
+    }
+
+    /// Explicit retry of the same retained payload. The caller must
+    /// reconcile prior attempts before making this decision.
+    pub async fn retry_pending_observed(
+        &mut self,
+        transport: &dyn DurablePublisher,
+    ) -> Result<ConfirmedPublish, PublishFailure> {
         self.send(transport, true).await
     }
 
@@ -245,26 +330,60 @@ impl ProducerOutbox {
         &mut self,
         transport: &dyn DurablePublisher,
         retry: bool,
-    ) -> Result<PublishReceipt, String> {
-        let prepared = self.pending()?.ok_or("outbox has no pending event")?;
-        if self.pending_attempted()? != retry {
-            return Err(
+    ) -> Result<ConfirmedPublish, PublishFailure> {
+        self.check()
+            .map_err(|reason| PublishFailure::BeforePublishUncertain {
+                phase: BeforePublishPhase::PreviouslyPoisoned,
+                reason,
+            })?;
+        let prepared = self
+            .pending()
+            .map_err(PublishFailure::Refused)?
+            .ok_or_else(|| PublishFailure::Refused("outbox has no pending event".into()))?;
+        if self.pending_attempted().map_err(PublishFailure::Refused)? != retry {
+            return Err(PublishFailure::Refused(
                 "outbox attempt state mismatch; explicit retry required after ambiguous attempt"
                     .into(),
-            );
+            ));
         }
+        let producer_sequence = self.state.high_water;
         if !retry {
             let mut next = self.state.clone();
             if let Some(pending) = &mut next.pending {
                 pending.attempted = true;
             }
-            self.commit(next)?;
+            self.commit(next).map_err(|reason| {
+                if self.poisoned {
+                    PublishFailure::BeforePublishUncertain {
+                        phase: BeforePublishPhase::MarkAttempt,
+                        reason,
+                    }
+                } else {
+                    PublishFailure::Refused(reason)
+                }
+            })?;
         }
-        let receipt = prepared.publish(transport).await?;
+        let receipt = prepared.publish(transport).await.map_err(|reason| {
+            PublishFailure::PublishUnconfirmed {
+                producer_sequence,
+                explicit_retry: retry,
+                reason,
+            }
+        })?;
+        let confirmed = ConfirmedPublish {
+            producer_sequence,
+            explicit_retry: retry,
+            receipt,
+        };
         let mut next = self.state.clone();
         next.pending = None;
-        self.commit(next)?;
-        Ok(receipt)
+        if let Err(reason) = self.commit(next) {
+            // Even a refusal before persistence must stop use of this
+            // handle once a transport receipt exists but cleanup failed.
+            self.poisoned = true;
+            return Err(PublishFailure::ConfirmationPersistenceUncertain { confirmed, reason });
+        }
+        Ok(confirmed)
     }
 }
 
@@ -276,7 +395,7 @@ mod tests {
     use rust_decimal_macros::dec;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn scope() -> DurableScope {
+    pub(super) fn scope() -> DurableScope {
         DurableScope::new(
             "MARKET".into(),
             "feed-1".into(),
@@ -286,7 +405,7 @@ mod tests {
         .unwrap()
     }
 
-    fn event() -> MarketEvent {
+    pub(super) fn event() -> MarketEvent {
         MarketEvent::Trade(TradeEvent {
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
@@ -435,3 +554,7 @@ mod tests {
         assert_eq!(outbox.stage(event()).unwrap(), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "outbox/observed_tests.rs"]
+mod observed_tests;
