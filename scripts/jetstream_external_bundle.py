@@ -1,46 +1,19 @@
 #!/usr/bin/env python3
 """Generate a one-use, synthetic-only three-host JetStream qualification bundle."""
 import argparse
-import ipaddress
 import json
 import os
 import pathlib
-import re
 import secrets
 import tempfile
 
 from jetstream_tls_cluster import ACCOUNTS, openssl
 
-NODES = ("node-0", "node-1", "node-2")
+from jetstream_external_manifest import NODES, validate_manifest
+
 ROLES = tuple(f"APEXES_{network}_{role}_PASSWORD"
               for network in ("TESTNET", "MAINNET")
               for role in ("ADMIN", "CAPTURE", "INBOX"))
-NETWORKS = tuple(ipaddress.ip_network(net) for net in
-                 ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
-
-
-def validate_manifest(value):
-    if not isinstance(value, dict) or set(value) != {"version", "run", "nodes"}:
-        raise ValueError("invalid qualification manifest fields")
-    if type(value["version"]) is not int or value["version"] != 1:
-        raise ValueError("unsupported qualification manifest")
-    if not isinstance(value["run"], str) or not re.fullmatch("[0-9a-f]{32}", value["run"]):
-        raise ValueError("invalid run identifier")
-    nodes = value["nodes"]
-    if not isinstance(nodes, dict) or set(nodes) != set(NODES):
-        raise ValueError("exactly three named brokers required")
-    addresses = []
-    for name in NODES:
-        raw = nodes[name]
-        if not isinstance(raw, str):
-            raise ValueError("broker address must be a private IPv4 literal")
-        address = ipaddress.IPv4Address(raw)
-        if str(address) != raw or not any(address in net for net in NETWORKS):
-            raise ValueError("broker must use an explicit RFC1918 IPv4 address")
-        addresses.append(address)
-    if len(set(addresses)) != 3:
-        raise ValueError("duplicate broker address")
-    return value
 
 
 def private_write(path, data):
