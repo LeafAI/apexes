@@ -37,7 +37,7 @@ pub use store::verify_runtime_role_for_objects as verify_postgres_runtime_role;
 pub use store::{
     BatchCommitState, BatchPublicationError, CheckpointStoreError, CoherentCheckpointReceipt,
     CoherentRecoverySnapshot, ConnectedDatabaseIdentity, EmsCheckpointReceipt,
-    EmsParentCallbackReceipt, ExecutionJournalException, ExecutionQuantityKey,
+    EmsParentCallbackReceipt, EmsRecoverySnapshot, ExecutionJournalException, ExecutionQuantityKey,
     MAX_EXECUTION_REPORT_FILLS, MAX_EXECUTION_REPORT_ORDERS, MAX_EXECUTION_REPORT_TEXT_BYTES,
     OrderStore, PostTradeExecutionReport, RecoveryTurnoverReceipt, ReservationBreachEvidence,
     RollbackBatchMember, SubmissionState, TerminalEvidence,

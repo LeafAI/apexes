@@ -49,8 +49,37 @@ impl CoherentRecoverySelection {
         self.predecessor.validate()?;
         let previous = self.predecessor.receipt();
         let b = &self.boundary;
+        let ems_valid = match (b.version, b.ems.as_ref()) {
+            (1, None) => true,
+            (2, Some(ems)) => {
+                let mut intents = HashSet::with_capacity(ems.parent_callbacks.len());
+                ems.parent_count > 0
+                    && ems.parent_count <= 2048
+                    && ems.child_count >= 0
+                    && ems.child_count <= 100_000
+                    && ems.child_count <= b.order_count
+                    && ems.allocation_count == ems.parent_count
+                    && ems.parent_callbacks.len() as i64 == ems.parent_count
+                    && digest_valid(&ems.journal_sha256)
+                    && ems.parent_callbacks.iter().all(|callback| {
+                        !callback.parent_id.is_nil()
+                            && callback.intent_ordinal > 0
+                            && callback.intent_ordinal <= b.last_intent
+                            && matches!(
+                                callback.phase.as_str(),
+                                "completed" | "cancelled" | "failed"
+                            )
+                            && intents.insert(callback.intent_ordinal)
+                    })
+                    && ems
+                        .parent_callbacks
+                        .windows(2)
+                        .all(|pair| pair[0].parent_id < pair[1].parent_id)
+            }
+            _ => false,
+        };
         if self.version != 1
-            || b.version != 1
+            || !ems_valid
             || b.run_scope.is_nil()
             || b.checkpoint.identity != previous.identity
             || b.checkpoint.cursor.ordinal <= previous.cursor.ordinal

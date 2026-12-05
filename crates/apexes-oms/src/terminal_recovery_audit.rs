@@ -285,6 +285,7 @@ mod tests {
             .collect();
         (
             CoherentRecoverySnapshot {
+                ems: None,
                 fill_delivery_order: vec![],
                 terminal_delivery_order: vec![],
                 accepted_intents: vec![],
