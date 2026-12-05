@@ -162,7 +162,7 @@ def reconcile(inputs, report, market, orders):
             "maker_fill_rows":fill_count}
 
 
-def review(root, expected):
+def review(root, expected, *, diagnostics=None):
     require(base.valid_digest(expected), "invalid selected source digest")
     # All six leaves remain pinned until all arithmetic and source
     # reconciliation succeeds, including final exact-byte rechecks.
@@ -187,6 +187,10 @@ def review(root, expected):
         orders = directory.read("orders.json",MAX_ORDER_BYTES,marker["orders_sha256"])
         result = reconcile(evidence.parse_json(raw),evidence.parse_json(report),
                            evidence.parse_json(market),evidence.parse_json(orders))
+        if diagnostics is not None:
+            result["coverage_diagnostics"] = diagnostics(
+                evidence.parse_json(raw), evidence.parse_json(report),
+                evidence.parse_json(market), evidence.parse_json(orders))
     return {"schema_version":1,"kind":"queue_calibration_source_closure_review",
             "source_selection_sha256":expected,"calibration_selection_sha256":marker["calibration_sha256"],
             "market_sha256":marker["market_sha256"],"orders_sha256":marker["orders_sha256"],
