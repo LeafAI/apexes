@@ -66,18 +66,29 @@ fn maker_side(orders: &[RestingOrder], trade: &TradeEvent) -> Option<Side> {
 #[derive(Default)]
 struct TradeBudget {
     remaining: Decimal,
-    external_spent: Decimal,
+    external_spent: HashMap<u64, Decimal>,
 }
 
 impl TradeBudget {
     fn allocate(&mut self, order: &mut RestingOrder) -> Decimal {
-        // Earlier external consumption is part of the same side's
-        // cumulative at-or-better queue estimate. Own fills are not.
-        order.external_ahead_remaining -= order.external_ahead_remaining.min(self.external_spent);
-        let external = order.external_ahead_remaining.min(self.remaining);
-        order.external_ahead_remaining -= external;
-        self.remaining -= external;
-        self.external_spent += external;
+        // Cumulative at-or-better estimates from the same book revision
+        // share external credit. Across revisions the retained observations
+        // do not establish overlap. Conservatively charge distinct cohorts
+        // from the one remaining print budget; never reuse an own fill.
+        if !order.external_ahead_remaining.is_zero() {
+            let prior = self
+                .external_spent
+                .get(&order.queue_revision)
+                .copied()
+                .unwrap_or_default();
+            order.external_ahead_remaining -= order.external_ahead_remaining.min(prior);
+            let external = order.external_ahead_remaining.min(self.remaining);
+            order.external_ahead_remaining -= external;
+            self.remaining -= external;
+            if !external.is_zero() {
+                *self.external_spent.entry(order.queue_revision).or_default() += external;
+            }
+        }
         let quantity = order.remaining_quantity.min(self.remaining);
         self.remaining -= quantity;
         quantity
@@ -414,5 +425,323 @@ mod tests {
         let fills = e.on_trade_event(&trade(t, dec!(100), dec!(1), Some(Side::Sell)), t);
         assert_eq!(fills[0].0, buy.id);
         assert!(e.is_working(sell.id));
+    }
+
+    fn revision_snapshot(
+        engine: &mut MatchingEngine,
+        at: DateTime<Utc>,
+        sequence: u64,
+        side: Side,
+        quantity: Decimal,
+        worse_quantity: Decimal,
+    ) {
+        let (best, worse, opposite) = match side {
+            Side::Buy => (dec!(100), dec!(99), dec!(110)),
+            Side::Sell => (dec!(110), dec!(111), dec!(100)),
+        };
+        let levels = vec![
+            PriceLevel {
+                price: best,
+                quantity,
+            },
+            PriceLevel {
+                price: worse,
+                quantity: worse_quantity,
+            },
+        ];
+        let opposite = vec![PriceLevel {
+            price: opposite,
+            quantity: dec!(20),
+        }];
+        let (bids, asks) = if side == Side::Buy {
+            (levels, opposite)
+        } else {
+            (opposite, levels)
+        };
+        engine.on_depth_update(&DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids,
+            asks,
+            sequence: Some(sequence),
+            source_range: None,
+            is_snapshot: true,
+            timestamp: at,
+        });
+    }
+
+    fn prices(side: Side) -> (Decimal, Decimal, Side) {
+        match side {
+            Side::Buy => (dec!(100), dec!(99), Side::Sell),
+            Side::Sell => (dec!(110), dec!(111), Side::Buy),
+        }
+    }
+
+    fn remaining(engine: &MatchingEngine, id: OrderId) -> (Decimal, Decimal, u64) {
+        let order = engine
+            .resting_orders
+            .values()
+            .flatten()
+            .find(|order| order.order_id == id)
+            .unwrap();
+        (
+            order.remaining_quantity,
+            order.external_ahead_remaining,
+            order.queue_revision,
+        )
+    }
+
+    #[test]
+    fn changed_snapshot_does_not_assume_cross_cohort_overlap() {
+        for side in [Side::Buy, Side::Sell] {
+            let (price, _, aggressor) = prices(side);
+            let at = Utc::now();
+            let mut e = engine(dec!(1));
+            revision_snapshot(&mut e, at, 1, side, dec!(5), dec!(1));
+            let a = e
+                .submit_limit_order(&intent(side, price, dec!(1)), at)
+                .unwrap();
+            let t = at + TimeDelta::seconds(1);
+            revision_snapshot(&mut e, t, 2, side, dec!(4), dec!(1));
+            let b = e
+                .submit_limit_order(&intent(side, price, dec!(2)), t)
+                .unwrap();
+            assert_ne!(remaining(&e, a.id).2, remaining(&e, b.id).2);
+            let t = t + TimeDelta::seconds(1);
+            // 5 external, 1 own, 2 external in the new cohort.
+            let fills = e.on_trade_event(&trade(t, price, dec!(8), Some(aggressor)), t);
+            assert_eq!(fills.len(), 1);
+            assert_eq!(fills[0].0, a.id);
+            assert_eq!(fills[0].1[0].quantity, dec!(1));
+            assert_eq!(remaining(&e, b.id).0, dec!(2));
+            assert_eq!(remaining(&e, b.id).1, dec!(2));
+            let t = t + TimeDelta::seconds(1);
+            assert!(
+                e.on_trade_event(&trade(t, price, dec!(2), Some(aggressor)), t)
+                    .is_empty()
+            );
+            let t = t + TimeDelta::seconds(1);
+            let fills = e.on_trade_event(&trade(t, price, dec!(2), Some(aggressor)), t);
+            assert_eq!(fills[0].0, b.id);
+            assert_eq!(fills[0].1[0].quantity, dec!(2));
+            assert!(!e.is_working(b.id));
+        }
+    }
+
+    #[test]
+    fn unchanged_snapshot_cohort_shares_at_or_better_queue_credit() {
+        for side in [Side::Buy, Side::Sell] {
+            let (better, worse, aggressor) = prices(side);
+            let at = Utc::now();
+            let mut e = engine(dec!(1));
+            revision_snapshot(&mut e, at, 1, side, dec!(3), dec!(2));
+            let a = e
+                .submit_limit_order(&intent(side, worse, dec!(2)), at)
+                .unwrap();
+            let b = e
+                .submit_limit_order(&intent(side, better, dec!(1)), at)
+                .unwrap();
+            assert_eq!(remaining(&e, a.id).2, remaining(&e, b.id).2);
+            let t = at + TimeDelta::seconds(1);
+            // 3 external at better, 1 own, 2 more external at worse, 1 own.
+            let fills = e.on_trade_event(&trade(t, worse, dec!(7), Some(aggressor)), t);
+            assert_eq!(fills.len(), 2);
+            assert_eq!(fills[0].0, b.id);
+            assert_eq!(fills[1].0, a.id);
+            assert_eq!(fills[0].1[0].quantity, dec!(1));
+            assert_eq!(fills[1].1[0].quantity, dec!(1));
+            assert_eq!(remaining(&e, a.id).0, dec!(1));
+            assert_eq!(remaining(&e, a.id).1, dec!(0));
+        }
+    }
+
+    #[test]
+    fn credit_survives_interleaved_cohorts_in_price_time_order() {
+        for side in [Side::Buy, Side::Sell] {
+            let (better, worse, aggressor) = prices(side);
+            let at = Utc::now();
+            let mut e = engine(dec!(1));
+            revision_snapshot(&mut e, at, 1, side, dec!(3), dec!(2));
+            let a = e
+                .submit_limit_order(&intent(side, better, dec!(1)), at)
+                .unwrap();
+            let c = e
+                .submit_limit_order(&intent(side, worse, dec!(1)), at)
+                .unwrap();
+            let t = at + TimeDelta::seconds(1);
+            revision_snapshot(&mut e, t, 2, side, dec!(2), dec!(2));
+            let b = e
+                .submit_limit_order(&intent(side, better, dec!(1)), t)
+                .unwrap();
+            let t = t + TimeDelta::seconds(1);
+            // Price-time A,B,C. Old cohort spends 3+2, new cohort 2.
+            let fills = e.on_trade_event(&trade(t, worse, dec!(10), Some(aggressor)), t);
+            assert_eq!(
+                fills.iter().map(|f| f.0).collect::<Vec<_>>(),
+                vec![a.id, b.id, c.id]
+            );
+            assert!(fills.iter().all(|f| f.1[0].quantity == dec!(1)));
+            assert!(e.resting_orders.values().all(Vec::is_empty));
+        }
+    }
+
+    #[test]
+    fn rejected_own_fill_does_not_create_extra_external_credit() {
+        let side = Side::Buy;
+        let at = Utc::now();
+        let mut e = engine(dec!(1));
+        revision_snapshot(&mut e, at, 1, side, dec!(3), dec!(2));
+        let a = e
+            .submit_limit_order(&intent(side, dec!(100), dec!(1)), at)
+            .unwrap();
+        let c = e
+            .submit_limit_order(&intent(side, dec!(99), dec!(1)), at)
+            .unwrap();
+        let t = at + TimeDelta::seconds(1);
+        revision_snapshot(&mut e, t, 2, side, dec!(2), dec!(2));
+        let b = e
+            .submit_limit_order(&intent(side, dec!(100), dec!(1)), t)
+            .unwrap();
+        let t = t + TimeDelta::seconds(1);
+        let mut guard = |id: OrderId, _: &[Fill], _: bool| {
+            if id == a.id {
+                Err("unfundable".into())
+            } else {
+                Ok(())
+            }
+        };
+        let fills = e.on_trade_event_checked(
+            &trade(t, dec!(99), dec!(8), Some(Side::Sell)),
+            t,
+            Some(&mut guard),
+        );
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].0, b.id);
+        assert_eq!(remaining(&e, c.id).1, dec!(0));
+        assert_eq!(remaining(&e, c.id).0, dec!(1));
+        assert!(!e.is_working(a.id));
+        let t = t + TimeDelta::seconds(1);
+        assert_eq!(
+            e.on_trade_event(&trade(t, dec!(99), dec!(1), Some(Side::Sell)), t)[0].0,
+            c.id
+        );
+    }
+
+    #[test]
+    fn opposite_side_delta_preserves_credit_and_same_side_delta_separates_it() {
+        for side in [Side::Buy, Side::Sell] {
+            let (price, _, aggressor) = prices(side);
+            let at = Utc::now();
+            let mut e = engine(dec!(1));
+            revision_snapshot(&mut e, at, 1, side, dec!(3), dec!(1));
+            let a = e
+                .submit_limit_order(&intent(side, price, dec!(1)), at)
+                .unwrap();
+            let t = at + TimeDelta::seconds(1);
+            let mut delta = DepthUpdate {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                bids: vec![],
+                asks: vec![],
+                sequence: Some(2),
+                source_range: None,
+                is_snapshot: false,
+                timestamp: t,
+            };
+            let opposite = PriceLevel {
+                price: if side == Side::Buy {
+                    dec!(110)
+                } else {
+                    dec!(100)
+                },
+                quantity: dec!(19),
+            };
+            if side == Side::Buy {
+                delta.asks.push(opposite);
+            } else {
+                delta.bids.push(opposite);
+            }
+            e.on_depth_update(&delta);
+            let b = e
+                .submit_limit_order(&intent(side, price, dec!(1)), t)
+                .unwrap();
+            assert_eq!(remaining(&e, a.id).2, remaining(&e, b.id).2);
+            let t = t + TimeDelta::seconds(1);
+            delta.sequence = Some(3);
+            delta.timestamp = t;
+            delta.bids.clear();
+            delta.asks.clear();
+            let updated = PriceLevel {
+                price,
+                quantity: dec!(2),
+            };
+            if side == Side::Buy {
+                delta.bids.push(updated);
+            } else {
+                delta.asks.push(updated);
+            }
+            e.on_depth_update(&delta);
+            let c = e
+                .submit_limit_order(&intent(side, price, dec!(1)), t)
+                .unwrap();
+            assert_ne!(remaining(&e, b.id).2, remaining(&e, c.id).2);
+            let t = t + TimeDelta::seconds(1);
+            let fills = e.on_trade_event(&trade(t, price, dec!(5), Some(aggressor)), t);
+            assert_eq!(
+                fills.iter().map(|f| f.0).collect::<Vec<_>>(),
+                vec![a.id, b.id]
+            );
+            assert_eq!(remaining(&e, c.id).1, dec!(2));
+        }
+    }
+
+    #[test]
+    fn same_side_taker_overlay_creates_new_cohort() {
+        for side in [Side::Buy, Side::Sell] {
+            let (price, _, aggressor) = prices(side);
+            let at = Utc::now();
+            let mut e = engine(dec!(1));
+            revision_snapshot(&mut e, at, 1, side, dec!(5), dec!(1));
+            let a = e
+                .submit_limit_order(&intent(side, price, dec!(1)), at)
+                .unwrap();
+            let mut taker = intent(aggressor, price, dec!(2));
+            taker.order_type = OrderType::Market;
+            taker.price = None;
+            let t = at + TimeDelta::seconds(1);
+            e.submit_market_order(&taker, t).unwrap();
+            let b = e
+                .submit_limit_order(&intent(side, price, dec!(1)), t)
+                .unwrap();
+            assert_eq!(remaining(&e, a.id).1, dec!(5));
+            assert_eq!(remaining(&e, b.id).1, dec!(3));
+            assert_ne!(remaining(&e, a.id).2, remaining(&e, b.id).2);
+            let t = t + TimeDelta::seconds(1);
+            let fills = e.on_trade_event(&trade(t, price, dec!(7), Some(aggressor)), t);
+            assert_eq!(fills.len(), 1);
+            assert_eq!(fills[0].0, a.id);
+            assert_eq!(remaining(&e, b.id).1, dec!(2));
+        }
+    }
+
+    #[test]
+    fn zero_queue_factor_preserves_fifo_across_revisions() {
+        let at = Utc::now();
+        let mut e = engine(dec!(0));
+        revision_snapshot(&mut e, at, 1, Side::Buy, dec!(10), dec!(5));
+        let a = e
+            .submit_limit_order(&intent(Side::Buy, dec!(100), dec!(1)), at)
+            .unwrap();
+        let t = at + TimeDelta::seconds(1);
+        revision_snapshot(&mut e, t, 2, Side::Buy, dec!(20), dec!(5));
+        let b = e
+            .submit_limit_order(&intent(Side::Buy, dec!(100), dec!(1)), t)
+            .unwrap();
+        let t = t + TimeDelta::seconds(1);
+        let fills = e.on_trade_event(&trade(t, dec!(100), dec!(2), Some(Side::Sell)), t);
+        assert_eq!(
+            fills.iter().map(|f| f.0).collect::<Vec<_>>(),
+            vec![a.id, b.id]
+        );
     }
 }
