@@ -205,11 +205,13 @@ def exercise(prometheus, alertmanager, prom_address, manager_address,
     return transitions
 
 
-def qualify(prometheus, alertmanager):
-    return qualify_chain(prometheus, alertmanager, Exporter(), routing.Capture, exercise, evidence)
+def qualify(prometheus, alertmanager, *, evidence_dir=None):
+    return qualify_chain(prometheus, alertmanager, Exporter(), routing.Capture, exercise, evidence,
+                         evidence_dir=evidence_dir, role="chain")
 
 
-def qualify_chain(prometheus, alertmanager, exporter, capture_factory, drill, receipt):
+def qualify_chain(prometheus, alertmanager, exporter, capture_factory, drill, receipt,
+                  *, evidence_dir=None, role="chain"):
     """Run a selected synthetic drill using the same isolated process topology."""
     prometheus = check_version(prometheus, "prometheus", delivery.VERSION)
     alertmanager = check_version(alertmanager, "alertmanager", routing.VERSION)
@@ -241,17 +243,22 @@ def qualify_chain(prometheus, alertmanager, exporter, capture_factory, drill, re
                     with delivery.prometheus_process(prometheus, prom_root, prom_path) as (prom, prom_address):
                         transitions = drill(prom, manager, prom_address, manager_address,
                                             instance, exporter, capture)
-                        return receipt(rules, prom_config, manager_config, instance,
-                                       transitions, exporter, capture)
+                        result = receipt(rules, prom_config, manager_config, instance,
+                                         transitions, exporter, capture)
+                        if evidence_dir is not None:
+                            from review_monitoring_config_closure import retain
+                            retain(evidence_dir, role, result, rules, prom_config, manager_config)
+                        return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prometheus", required=True, type=Path)
     parser.add_argument("--alertmanager", required=True, type=Path)
+    parser.add_argument("--evidence-dir", type=Path, help="new private synthetic configuration closure")
     args = parser.parse_args()
     try:
-        result = qualify(args.prometheus, args.alertmanager)
+        result = qualify(args.prometheus, args.alertmanager, evidence_dir=args.evidence_dir)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError,
             KeyError, TypeError, RecursionError, OverflowError):
         print("Synthetic monitoring chain refused", file=sys.stderr)
