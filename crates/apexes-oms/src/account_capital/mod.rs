@@ -7,6 +7,7 @@ mod evidence;
 mod ledger;
 mod orchestration;
 mod persistence;
+mod refusal;
 mod report;
 
 pub use attribution::{AccountAttributionReview, StrategyAllocations, StrategyAttribution};
@@ -17,6 +18,7 @@ pub use ledger::{
 };
 pub use orchestration::{StrategyCapitalClient, StrategyReservation};
 pub use persistence::AccountCapitalStore;
+pub use refusal::CapitalRefusalReason;
 
 pub use report::{ExposureReport, MAX_REPORT_OPERATIONS, PostTradeReport, ReportException};
 

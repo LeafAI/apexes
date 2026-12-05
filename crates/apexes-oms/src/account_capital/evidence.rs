@@ -225,6 +225,88 @@ mod tests {
     }
 
     #[test]
+    fn offline_report_recomputes_refusal_codes_and_never_guesses_frozen_causes() {
+        let mut state =
+            AccountCapitalState::new(Amounts::from([("USDT".into(), Decimal::from(100))])).unwrap();
+        let genesis = serde_json::to_string(&state).unwrap();
+        let commands = [
+            CapitalCommand::Reserve {
+                order: Uuid::from_u128(71),
+                strategy: "alpha".into(),
+                spend_asset: "USDT".into(),
+                receive_asset: "BTC".into(),
+                budget: Amounts::from([("USDT".into(), Decimal::from(80))]),
+            },
+            CapitalCommand::Reserve {
+                order: Uuid::from_u128(72),
+                strategy: "beta".into(),
+                spend_asset: "USDT".into(),
+                receive_asset: "ETH".into(),
+                budget: Amounts::from([("USDT".into(), Decimal::from(30))]),
+            },
+            CapitalCommand::Fill {
+                order: Uuid::from_u128(999),
+                strategy: "unknown".into(),
+                execution: ExecutionDebit {
+                    fill_id: "venue/BTCUSDT/orphan".into(),
+                    spent: Decimal::ONE,
+                    received: Decimal::ONE,
+                    fees: Amounts::new(),
+                },
+            },
+        ];
+        let journal: Vec<_> = commands
+            .iter()
+            .enumerate()
+            .map(|(index, command)| {
+                (
+                    (index + 1) as i64,
+                    Uuid::from_u128((index + 1) as u128),
+                    serde_json::to_string(command).unwrap(),
+                    serde_json::to_string(&state.apply(command)).unwrap(),
+                )
+            })
+            .collect();
+        let evidence = CapitalJournalEvidence {
+            schema_version: 1,
+            account: "refusal-fixture".into(),
+            sequence: 3,
+            genesis,
+            stored: serde_json::to_string(&state).unwrap(),
+            journal,
+        };
+        let (_, report) = replay_snapshot(
+            &evidence.account,
+            &evidence.genesis,
+            &evidence.stored,
+            evidence.sequence,
+            &evidence.journal,
+            true,
+        )
+        .unwrap();
+        let report = report.unwrap();
+        assert_eq!(report.schema_version, 2);
+        assert_eq!(report.exceptions.len(), 2);
+        assert_eq!(
+            report.exceptions[0].refusal_reason,
+            Some(crate::account_capital::CapitalRefusalReason::InsufficientAvailableBalance)
+        );
+        assert_eq!(
+            report.exceptions[1].outcome,
+            crate::account_capital::CapitalOutcome::Frozen
+        );
+        assert_eq!(report.exceptions[1].refusal_reason, None);
+        let selected = JournalSelection {
+            account: evidence.account.clone(),
+            sequence: evidence.sequence,
+            journal_sha256: report.journal_sha256.clone(),
+        };
+        let raw = evidence.encode(&selected).unwrap();
+        let decoded = CapitalJournalEvidence::decode(raw.as_slice(), &selected).unwrap();
+        assert_eq!(decoded.verify(&selected).unwrap(), report);
+    }
+
+    #[test]
     fn offline_verifier_refuses_mutated_and_incomplete_journal() {
         let (evidence, selected) = fixture();
         let original = serde_json::to_value(evidence).unwrap();

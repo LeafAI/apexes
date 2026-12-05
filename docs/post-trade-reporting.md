@@ -28,8 +28,15 @@ refused and frozen operation counts, and exceptions identified by ordinal,
 operation UUID, command kind and whether the operation first froze the
 account. It retains the actual journal outcomes, not guessed explanations.
 A refusal is not necessarily a risk-limit breach; a frozen fill is
-unresolved evidence, not a booked execution. A frozen report is not
-permission to resume, nor evidence of complete exchange activity.
+unresolved evidence, not a booked execution. Schema version 2 adds a
+stable `refusal_reason` code to refused-operation exceptions when the pure
+replay can classify the command and pre-transition state (for example,
+insufficient available balance, strategy allocation unavailable, an invalid
+terminal fill set or an exposure limit refusal). These codes are deterministically
+recomputed from the retained journal; they are not separately persisted raw
+operator messages, exchange rejection reasons or legal conclusions. Frozen
+outcomes remain distinct and do not receive a guessed refusal code. A frozen
+report is not permission to resume, nor evidence of complete exchange activity.
 
 For risk-bound accounts, the pinned portfolio policy, closing worst-case
 exposure, independent per-asset peaks and peak weighted exposure include
@@ -121,10 +128,12 @@ reconciliation, conflicting execution freeze, subsequent frozen
 operation, deterministic reopen, report serialization and rejection of
 tampered outcomes, missing rows and oversized heads.
 
-Remaining scope: integration with authoritative live execution journals,
-external venue reconciliation, time-window reporting, historical market
-marks, explicit recorded risk refusal reasons, independent signing and
-regulatory policy/report delivery. No regulatory conclusion is asserted.
+Remaining scope: independent external venue reconciliation, time-window
+reporting, historical market marks, raw operator/exchange rejection text and
+legacy OMS pre-trade refusal persistence, independent report signing, and
+regulatory policy/report delivery. The capital-ledger refusal codes in report
+schema v2 are deterministic local replay classifications, not substitutes for
+those raw external reasons. No regulatory conclusion is asserted.
 The authoritative feature row remains unchanged until full qualification.
 
 ## Portable offline audit evidence
@@ -175,3 +184,12 @@ All three PostgreSQL post-trade integration tests, including the new OMS
 execution-journal report case, also passed against a fresh local PostgreSQL 16
 socket-only qualification cluster using the same serial `--include-ignored`
 command used by CI.
+
+
+2026-12-05: capital-ledger report schema version 2 now includes deterministic
+refusal reason codes for refused journal operations. Codes are produced by the
+same pure state transition used for journal replay, so offline evidence
+verification and database-backed reporting agree without changing the stored
+command/outcome journal format. The report explicitly distinguishes these
+local replay classifications from exchange rejection reasons and unrecorded
+operator explanations.
