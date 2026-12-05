@@ -4,7 +4,7 @@ use apexes_strategy::checkpoint::{
     CheckpointError, CheckpointReceipt, StateCursor, StateIdentity, verify_checkpoint,
 };
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{Connection, PgConnection, Postgres, Transaction};
 
 use super::OrderStore;
 
@@ -12,7 +12,6 @@ use super::OrderStore;
 mod coherent_checkpoint;
 #[path = "recovery_turnover.rs"]
 mod recovery_turnover;
-use crate::OmsError;
 pub(crate) use coherent_checkpoint::CompletedPrefix;
 pub use coherent_checkpoint::{
     BatchCommitState, BatchPublicationError, CoherentRecoverySnapshot, RollbackBatchMember,
@@ -421,37 +420,6 @@ async fn claim_head(
 }
 
 impl OrderStore {
-    pub(crate) async fn migrate_strategy_checkpoints(
-        pool: &PgPool,
-    ) -> std::result::Result<(), OmsError> {
-        // One head per exclusively bound schema. No historical fallback.
-        // Bound the stored bytes before any application-level decoding.
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS strategy_checkpoint_head (
-                singleton BOOLEAN PRIMARY KEY CHECK (singleton),
-                owner TEXT NOT NULL,
-                receipt TEXT NOT NULL CHECK (octet_length(receipt) BETWEEN 1 AND 8192),
-                envelope BYTEA NOT NULL CHECK (octet_length(envelope) BETWEEN 1 AND 7340032)
-            )",
-        )
-        .execute(pool)
-        .await?;
-        // A one-time startup claim is deliberately separate from the head.
-        // Even a later head replacement cannot authorize a second launch
-        // before atomic execution/callback recovery is available.
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS strategy_checkpoint_startup_claim (
-                singleton BOOLEAN PRIMARY KEY CHECK (singleton),
-                owner TEXT NOT NULL,
-                receipt TEXT NOT NULL CHECK (octet_length(receipt) BETWEEN 1 AND 8192)
-            )",
-        )
-        .execute(pool)
-        .await?;
-        coherent_checkpoint::migrate(pool).await?;
-        Ok(())
-    }
-
     fn checkpoint_connection(&mut self) -> Result<CheckpointLease<'_>> {
         let owner = self
             .inventory_owner
@@ -609,6 +577,7 @@ impl OrderStore {
 #[cfg(test)]
 mod identity_exit_tests {
     use super::*;
+    use sqlx::PgPool;
     use std::sync::Arc;
 
     #[tokio::test]

@@ -70,6 +70,38 @@ statement list, seeds the matching migration checksum, and verifies the
 `ems_schema_migrations` row alongside parent/child and OMS records. The
 cross-language fixture checksum is pinned by both Rust and Python tests.
 
+## OMS schema migration
+
+`OrderStore::new` and `AccountCapitalStore::new` now share one immutable OMS
+schema ledger, `oms_schema_migrations`. Baseline migration 1 is the exact
+ordered DDL/data-migration statement list in
+`crates/apexes-oms/src/migrations.rs`; its SHA-256 commits the version, name,
+and every statement byte sequence. It covers orders/fills, submission and EMS
+identity, fill delivery sequencing, fee-conversion evidence, inventory owner,
+parent-capital reservations/settlement, strategy checkpoint/boundary/batch
+journals, and account-capital state/journal tables. All OMS constructors use
+the same schema-scoped transaction advisory lock and ledger, so account
+capital cannot independently create an unversioned subset of the OMS schema.
+
+An existing unversioned database receives the additive, idempotent baseline
+and only the explicit legacy submission-state backfill: rows with an exchange
+order ID become `Accepted`, explicit `Rejected` rows remain `Rejected`, and
+all other legacy submissions stay `Uncertain`. No age-based non-execution is
+inferred. The migration and ledger insert commit atomically. Later startup
+checks the contiguous migration sequence, exact name/checksum, required
+tables/columns/types/indexes/sequences/constraints and foreign keys. Unknown
+future versions, changed checksums and external schema drift refuse startup.
+Future schema changes must append a new migration; migration 1 must never be
+edited in place.
+
+The PostgreSQL backup/restore fixture extracts the same OMS and EMS runtime
+migration statement lists, seeds both exact ledger checksums, restores both
+ledger rows alongside OMS/EMS/catalog/capital data, and independently verifies
+the restored names and digests. It also exercises duplicate/invalid OMS
+migration version and checksum-length constraints. This remains a synthetic
+SQL restore test, not full application-level OMS/EMS recovery or exchange
+reconciliation.
+
 ## Verification and remaining scope
 
 ```sh
@@ -106,8 +138,8 @@ database or exchange is accessed by the drill.
 
 Remaining: supervisor/engine integration with independently approved
 configuration receipt, actual account reconciliation, full application-level
-OMS/EMS and journal recovery, an immutable OMS migration ledger, backup
-retention and role enforcement. Feature row 8.2 is not marked done.
+OMS/EMS and journal recovery, backup retention and least-privilege role
+enforcement. Feature row 8.2 is not marked done.
 
 ## Coherent catalog history verification
 
@@ -145,3 +177,15 @@ passed, including exact wire round-trip and refusal of deleted/reordered rows,
 payload byte changes, substituted identity, unsupported schema and mismatched
 selection. Targeted strict Clippy passed. The other two existing catalog
 integration scenarios remain to be executed locally.
+
+
+2026-12-05: OMS baseline migration 1 is checksum-pinned and applied through a
+single schema-scoped ledger shared by order and account-capital stores. Five
+PostgreSQL migration tests passed on an isolated socket-only cluster, covering
+concurrent/idempotent startup, legacy baseline adoption, conservative
+submission-state backfill, checksum tampering, index/type drift and unknown
+future versions. The synthetic backup/restore drill now carries and verifies
+both OMS and EMS migration ledgers; PostgreSQL 16.15 restored all 18 table
+snapshots and passed the migration/relationship/constraint checks. This still
+does not qualify production retention, least-privilege roles, actual account
+reconciliation or application-level recovery.

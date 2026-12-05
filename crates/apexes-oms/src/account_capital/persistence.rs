@@ -42,35 +42,7 @@ pub(super) fn account_id(account: &str) -> Result<(), OmsError> {
 
 impl AccountCapitalStore {
     pub async fn new(pool: PgPool) -> Result<Self, OmsError> {
-        let mut tx = pool.begin().await?;
-        // Serialize schema initialization across cooperating processes.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()), 2026120201)")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS account_capital_state (
-                account_id TEXT PRIMARY KEY,
-                genesis TEXT NOT NULL,
-                state TEXT NOT NULL,
-                sequence BIGINT NOT NULL DEFAULT 0 CHECK(sequence >= 0)
-            )",
-        )
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS account_capital_journal (
-                account_id TEXT NOT NULL REFERENCES account_capital_state(account_id),
-                sequence BIGINT NOT NULL CHECK(sequence > 0),
-                operation UUID NOT NULL,
-                command TEXT NOT NULL,
-                outcome TEXT NOT NULL,
-                PRIMARY KEY(account_id, sequence),
-                UNIQUE(account_id, operation)
-            )",
-        )
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
+        crate::store::apply_schema_migrations(&pool).await?;
         Ok(Self { pool })
     }
 

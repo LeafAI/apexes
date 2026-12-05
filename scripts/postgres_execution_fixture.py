@@ -10,14 +10,23 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EMS_SCHEMA = ROOT / "crates/apexes-ems/src/postgres/schema.rs"
-CAPITAL_SCHEMA = ROOT / "crates/apexes-oms/src/account_capital/persistence.rs"
+OMS_MIGRATIONS = ROOT / "crates/apexes-oms/src/migrations.rs"
+OMS_SCHEMA = ROOT / "crates/apexes-oms/src/schema.rs"
 
 TABLES = {
+    "oms_schema_migrations": "version",
+    "spot_inventory_owner": "singleton",
+    "spot_parent_allocations": "id",
+    "strategy_checkpoint_head": "singleton",
+    "strategy_checkpoint_startup_claim": "singleton",
+    "strategy_checkpoint_boundary": "singleton",
+    "strategy_checkpoint_batch": "singleton",
+    "strategy_checkpoint_batch_members": "ordinal",
+    "account_capital_state": "account_id",
+    "account_capital_journal": "account_id, sequence",
     "ems_schema_migrations": "version",
     "parent_orders": "id",
     "parent_order_children": "parent_order_id, child_order_id",
-    "account_capital_state": "account_id",
-    "account_capital_journal": "account_id, sequence",
 }
 
 
@@ -63,14 +72,40 @@ def migration_checksum(statements):
     return digest.hexdigest()
 
 
+def oms_migration_statements(source, schema_source):
+    match = re.search(
+        r'const BASELINE_STATEMENTS: &\[&str\] = &\[(.*?)\];', source, re.S
+    )
+    if match is None:
+        raise RuntimeError("OMS migration statement extraction failed")
+    tokens = re.findall(r'^\s*("(?:[^"\\]|\\.)*"|[A-Z][A-Z0-9_]*)\s*,?\s*$',
+                        match.group(1), re.M)
+    if not tokens:
+        raise RuntimeError("OMS migration statement list is empty")
+    return [ast.literal_eval(token) if token.startswith('"') else constant(schema_source, token)
+            for token in tokens]
+
+
+def oms_migration_checksum(statements, name):
+    digest = hashlib.sha256()
+    digest.update((1).to_bytes(4, "big", signed=True))
+    digest.update(name.encode())
+    for statement in statements:
+        encoded = statement.encode()
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
 def schema():
     ems = EMS_SCHEMA.read_text()
-    capital = CAPITAL_SCHEMA.read_text()
+    oms_migrations = OMS_MIGRATIONS.read_text()
+    oms_schema = OMS_SCHEMA.read_text()
     statements = [
+        constant(oms_migrations, "OMS_SCHEMA_MIGRATIONS_TABLE_DDL"),
+        *oms_migration_statements(oms_migrations, oms_schema),
         constant(ems, "EMS_SCHEMA_MIGRATIONS_TABLE_DDL"),
         *migration_statements(ems),
-        query(capital, "CREATE TABLE IF NOT EXISTS account_capital_state ("),
-        query(capital, "CREATE TABLE IF NOT EXISTS account_capital_journal ("),
     ]
     return ";\n".join(statements) + ";\n"
 
@@ -78,7 +113,13 @@ def schema():
 # compatibility or replay validation. Distinct pending and completed
 # dispatch identities model a partially filled parent at backup time.
 EMS_MIGRATION_CHECKSUM = migration_checksum(migration_statements(EMS_SCHEMA.read_text()))
+_oms_source = OMS_MIGRATIONS.read_text()
+_oms_statements = oms_migration_statements(_oms_source, OMS_SCHEMA.read_text())
+OMS_MIGRATION_NAME = exact_match(_oms_source, r'name: "([^"]+)"')
+OMS_MIGRATION_CHECKSUM = oms_migration_checksum(_oms_statements, OMS_MIGRATION_NAME)
 SEED = """
+INSERT INTO oms_schema_migrations(version,name,checksum,applied_at)
+VALUES (1,'""" + OMS_MIGRATION_NAME + """',decode('""" + OMS_MIGRATION_CHECKSUM + """','hex'),'2026-01-01Z');
 INSERT INTO ems_schema_migrations(version,name,checksum,applied_at)
 VALUES (1,'parent-orders-and-children',decode('""" + EMS_MIGRATION_CHECKSUM + """','hex'),'2026-01-01Z');
 INSERT INTO parent_orders(id,symbol,venue,side,total_quantity,filled_quantity,
@@ -104,7 +145,15 @@ VALUES ('synthetic-capital',1,'00000000-0000-0000-0000-000000000025',
     '{"fixture":"fill","fee":"0.01"}','{"fixture":"applied"}');
 """
 
-ROW_COUNTS = {**dict.fromkeys(TABLES, 1), "account_capital_journal": 2}
+ROW_COUNTS = dict.fromkeys(TABLES, 0)
+ROW_COUNTS.update({
+    "oms_schema_migrations": 1,
+    "account_capital_state": 1,
+    "account_capital_journal": 2,
+    "ems_schema_migrations": 1,
+    "parent_orders": 1,
+    "parent_order_children": 1,
+})
 
 
 def refusal(statement, condition):
@@ -118,6 +167,18 @@ def refusal(statement, condition):
 def qualify_constraints(cluster):
     """Each attempted invalid write must fail at the expected SQL constraint."""
     cases = {
+        "duplicate_oms_migration_version_refused": (
+            "INSERT INTO oms_schema_migrations(version,name,checksum) SELECT version,name,checksum FROM oms_schema_migrations WHERE version=1",
+            "unique_violation",
+        ),
+        "invalid_oms_migration_version_refused": (
+            "INSERT INTO oms_schema_migrations(version,name,checksum) VALUES(0,'invalid',decode(repeat('00',32),'hex'))",
+            "check_violation",
+        ),
+        "invalid_oms_migration_checksum_refused": (
+            "INSERT INTO oms_schema_migrations(version,name,checksum) VALUES(2,'invalid',decode('00','hex'))",
+            "check_violation",
+        ),
         "duplicate_scoped_intent_refused": (
             """INSERT INTO parent_orders(id,symbol,venue,side,total_quantity,
                 filled_quantity,algo_spec,routing,status,created_at,updated_at,
@@ -173,6 +234,24 @@ def qualify_constraints(cluster):
     for statement, condition in cases.values():
         cluster.sql(refusal(statement, condition))
     return dict.fromkeys(cases, True)
+
+
+def qualify_migration_ledgers(cluster):
+    oms = cluster.sql(
+        "SELECT version || ':' || name || ':' || encode(checksum,'hex') "
+        "FROM oms_schema_migrations ORDER BY version"
+    ).strip()
+    expected_oms = f"1:{OMS_MIGRATION_NAME}:{OMS_MIGRATION_CHECKSUM}"
+    if oms != expected_oms:
+        raise RuntimeError("restored OMS migration ledger differs from the pinned runtime checksum")
+    ems = cluster.sql(
+        "SELECT version || ':' || name || ':' || encode(checksum,'hex') "
+        "FROM ems_schema_migrations ORDER BY version"
+    ).strip()
+    expected_ems = f"1:parent-orders-and-children:{EMS_MIGRATION_CHECKSUM}"
+    if ems != expected_ems:
+        raise RuntimeError("restored EMS migration ledger differs from the pinned runtime checksum")
+    return {"oms_migration_ledger_verified": True, "ems_migration_ledger_verified": True}
 
 
 def qualify_relationships(cluster):

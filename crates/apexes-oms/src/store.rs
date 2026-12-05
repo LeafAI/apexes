@@ -26,19 +26,19 @@ pub use checkpoint_store::{
 
 #[path = "execution_report.rs"]
 mod execution_report;
-#[path = "fill_reconciliation.rs"]
-mod fill_reconciliation;
 pub use execution_report::{
     ExecutionJournalException, ExecutionQuantityKey, MAX_EXECUTION_REPORT_FILLS,
     MAX_EXECUTION_REPORT_ORDERS, MAX_EXECUTION_REPORT_TEXT_BYTES, PostTradeExecutionReport,
     ReservationBreachEvidence,
 };
+#[path = "fill_reconciliation.rs"]
+mod fill_reconciliation;
+#[path = "migrations.rs"]
+mod migrations;
 #[path = "parent_capital.rs"]
 mod parent_capital;
-use crate::schema::{
-    FILLS_ORDER_ID_INDEX_DDL, FILLS_TABLE_DDL, FillRow, ORDERS_ADD_LEVERAGE_COLUMNS_DDL,
-    ORDERS_EXCHANGE_ID_INDEX_DDL, ORDERS_TABLE_DDL, OrderRow,
-};
+use crate::schema::{FillRow, OrderRow};
+pub(crate) use migrations::apply_schema_migrations;
 
 /// Durable submission state, separate from the exchange order lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,8 +162,9 @@ pub struct OrderStore {
 }
 
 impl OrderStore {
-    /// Connects to PostgreSQL at `url` and ensures both tables (plus
-    /// their indexes) exist.
+    /// Connects to PostgreSQL at `url`, applies any missing immutable OMS
+    /// schema migrations, verifies the applied ledger/schema and recovers
+    /// terminal parent-capital settlements.
     pub async fn new(url: &str) -> Result<Self, OmsError> {
         let pool = PgPool::connect(url)
             .await
@@ -264,82 +265,8 @@ impl OrderStore {
     }
 
     async fn initialize(url: &str, pool: PgPool) -> Result<Self, OmsError> {
-        sqlx::query(ORDERS_TABLE_DDL).execute(&pool).await?;
-        sqlx::query(ORDERS_ADD_LEVERAGE_COLUMNS_DDL)
-            .execute(&pool)
-            .await?;
-        // Existing rows without an exchange ID are conservatively uncertain.
-        // No migration infers non-execution from an order's age.
-        sqlx::query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS submission_state TEXT NOT NULL DEFAULT 'Uncertain'")
-            .execute(&pool).await?;
-        sqlx::query("UPDATE orders SET submission_state = CASE WHEN exchange_order_id IS NOT NULL THEN 'Accepted' ELSE 'Rejected' END WHERE submission_state = 'Uncertain' AND (exchange_order_id IS NOT NULL OR status = 'Rejected')")
-            .execute(&pool).await?;
-        // Existing rows intentionally remain unlinked; no inferred identity.
-        sqlx::query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS intent_scope UUID, ADD COLUMN IF NOT EXISTS intent_ordinal NUMERIC(20,0)")
-            .execute(&pool).await?;
-        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_scoped_intent ON orders(intent_scope, intent_ordinal) WHERE intent_scope IS NOT NULL AND intent_ordinal IS NOT NULL")
-            .execute(&pool).await?;
-        sqlx::query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS ems_parent_id UUID, ADD COLUMN IF NOT EXISTS ems_dispatch_id UUID")
-            .execute(&pool).await?;
-        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_ems_dispatch ON orders(ems_dispatch_id) WHERE ems_dispatch_id IS NOT NULL")
-            .execute(&pool).await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_orders_ems_parent ON orders(ems_parent_id) WHERE ems_parent_id IS NOT NULL")
-            .execute(&pool).await?;
-        // Null for legacy rows: migration cannot establish authoritative
-        // terminal evidence from a previously stored status alone.
-        sqlx::query("CREATE SEQUENCE IF NOT EXISTS oms_terminal_delivery_seq")
-            .execute(&pool)
-            .await?;
-        sqlx::query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS terminal_delivery_seq BIGINT")
-            .execute(&pool)
-            .await?;
-        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_terminal_delivery_seq ON orders(terminal_delivery_seq) WHERE terminal_delivery_seq IS NOT NULL")
-            .execute(&pool).await?;
-        sqlx::query(ORDERS_EXCHANGE_ID_INDEX_DDL)
-            .execute(&pool)
-            .await?;
-        sqlx::query(FILLS_TABLE_DDL).execute(&pool).await?;
-        sqlx::query(FILLS_ORDER_ID_INDEX_DDL).execute(&pool).await?;
-        sqlx::query("ALTER TABLE fills ADD COLUMN IF NOT EXISTS delivery_seq BIGSERIAL")
-            .execute(&pool)
-            .await?;
-        sqlx::query(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_fills_delivery_seq ON fills(delivery_seq)",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_fills_exchange_identity ON fills(venue, symbol, exchange_trade_id)")
-            .execute(&pool).await?;
-
-        crate::FeeJournal::migrate(&pool).await?;
-        Self::migrate_strategy_checkpoints(&pool).await?;
-        sqlx::query(
-            "ALTER TABLE orders
-            ADD COLUMN IF NOT EXISTS reserved_spend_asset TEXT,
-            ADD COLUMN IF NOT EXISTS reserved_receipt_asset TEXT,
-            ADD COLUMN IF NOT EXISTS reserved_amount NUMERIC,
-            ADD COLUMN IF NOT EXISTS reserved_owned_quantity NUMERIC,
-            ADD COLUMN IF NOT EXISTS reserved_reference_price NUMERIC,
-            ADD COLUMN IF NOT EXISTS reserved_market_buy_cap NUMERIC,
-            ADD COLUMN IF NOT EXISTS reserved_commission_rate NUMERIC,
-            ADD COLUMN IF NOT EXISTS reserved_commission_at TIMESTAMPTZ,
-            ADD COLUMN IF NOT EXISTS reserved_discount_asset TEXT,
-            ADD COLUMN IF NOT EXISTS reserved_discount_amount NUMERIC,
-            ADD COLUMN IF NOT EXISTS reserved_discount_price NUMERIC,
-            ADD COLUMN IF NOT EXISTS reserved_discount_at TIMESTAMPTZ,
-            ADD COLUMN IF NOT EXISTS reservation_breached BOOLEAN NOT NULL DEFAULT FALSE",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query("DO $$ BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='orders_reserved_discount_fields_check') THEN
-                ALTER TABLE orders ADD CONSTRAINT orders_reserved_discount_fields_check CHECK (
-                    (reserved_discount_amount IS NULL AND reserved_discount_price IS NULL AND reserved_discount_at IS NULL)
-                    OR (reserved_discount_amount >= 0 AND reserved_discount_price > 0 AND reserved_discount_at IS NOT NULL));
-            END IF;
-        END $$")
-            .execute(&pool).await?;
-        Self::migrate_parent_capital(&pool).await?;
+        apply_schema_migrations(&pool).await?;
+        Self::recover_parent_capital(&pool).await?;
         Ok(Self {
             pool,
             inventory_lease: None,
@@ -377,8 +304,6 @@ impl OrderStore {
                 reason: "another live engine owns this inventory schema".into(),
             });
         }
-        sqlx::query("CREATE TABLE IF NOT EXISTS spot_inventory_owner (singleton BOOLEAN PRIMARY KEY CHECK (singleton), owner TEXT NOT NULL)")
-            .execute(&mut connection).await?;
         let existing: Option<String> =
             sqlx::query_scalar("SELECT owner FROM spot_inventory_owner WHERE singleton")
                 .fetch_optional(&mut connection)

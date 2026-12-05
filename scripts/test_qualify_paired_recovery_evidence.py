@@ -16,8 +16,7 @@ class EvidenceTest(unittest.TestCase):
         root = Path(self.temp.name)
         self.p, self.c = root / 'pg.json', root / 'ch.json'
         self.pg = dict(kind='synthetic_postgres_recovery', postgres='postgres (PostgreSQL) 17.5',
-                       ddl_sha256=gate.digest((gate.pg.extract_schema() + gate.pg.catalog_fixture()[0] +
-                                              gate.pg.execution.schema()).encode()),
+                       ddl_sha256=gate.digest((gate.pg.catalog_fixture()[0] + gate.pg.execution.schema()).encode()),
                        backup_sha256='a'*64, rows=gate.pg.ROW_COUNTS.copy(),
                        deployment_recovery_qualified=False, **dict.fromkeys(gate.PG_FLAGS, True))
         self.ch = dict(kind='synthetic_clickhouse_native_recovery', clickhouse='25.12.1.1',
@@ -48,7 +47,12 @@ class EvidenceTest(unittest.TestCase):
     def test_postgres_refusals(self):
         for key, value in [('exact_rows_restored', 1), ('orphan_config_refused', False),
                            ('ddl_sha256', 'f'*64), ('backup_sha256', 'bad'),
-                           ('rows', {}), ('deployment_recovery_qualified', True), ('extra', True)]:
+                           ('rows', {}), ('deployment_recovery_qualified', True),
+                           ('oms_migration_ledger_verified', False),
+                           ('ems_migration_ledger_verified', False),
+                           ('duplicate_oms_migration_version_refused', False),
+                           ('invalid_oms_migration_checksum_refused', False),
+                           ('invalid_oms_migration_version_refused', False), ('extra', True)]:
             with self.subTest(key=key):
                 bad = dict(self.pg, **{key: value})
                 with self.assertRaises(ValueError):

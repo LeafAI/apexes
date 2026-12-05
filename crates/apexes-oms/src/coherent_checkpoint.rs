@@ -60,45 +60,6 @@ pub(crate) struct CompletedPrefix {
     pub parent_callbacks: Vec<EmsParentCallbackReceipt>,
 }
 
-pub(super) async fn migrate(pool: &PgPool) -> std::result::Result<(), OmsError> {
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS strategy_checkpoint_boundary (
-        singleton BOOLEAN PRIMARY KEY CHECK (singleton),
-        owner TEXT NOT NULL,
-        receipt TEXT NOT NULL CHECK (octet_length(receipt) BETWEEN 1 AND 16384)
-    )",
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query("ALTER TABLE strategy_checkpoint_boundary ADD COLUMN IF NOT EXISTS capture BYTEA CHECK (octet_length(capture) BETWEEN 1 AND 71303168)")
-        .execute(pool).await?;
-    // Reserved for a single acknowledged batch in the bound schema.
-    // No production writer commits either table in this slice.
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS strategy_checkpoint_batch (
-        singleton BOOLEAN PRIMARY KEY CHECK(singleton),
-        owner TEXT NOT NULL,
-        predecessor TEXT NOT NULL CHECK(octet_length(predecessor) BETWEEN 1 AND 8192),
-        batch_sha256 TEXT NOT NULL UNIQUE CHECK(batch_sha256 ~ '^[0-9a-f]{64}$'),
-        member_count INTEGER NOT NULL CHECK(member_count BETWEEN 2 AND 17),
-        attachment_bytes BIGINT NOT NULL CHECK(attachment_bytes BETWEEN 1 AND 33554432)
-    )",
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS strategy_checkpoint_batch_members (
-        ordinal INTEGER PRIMARY KEY CHECK(ordinal BETWEEN 0 AND 16),
-        batch_sha256 TEXT NOT NULL REFERENCES strategy_checkpoint_batch(batch_sha256),
-        member TEXT NOT NULL CHECK(octet_length(member) BETWEEN 1 AND 16384),
-        attachment BYTEA NOT NULL CHECK(octet_length(attachment) BETWEEN 1 AND 33554432)
-    )",
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 pub(super) async fn require_absent(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     let exists: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM strategy_checkpoint_boundary) OR EXISTS(SELECT 1 FROM strategy_checkpoint_batch) OR EXISTS(SELECT 1 FROM strategy_checkpoint_batch_members)")
