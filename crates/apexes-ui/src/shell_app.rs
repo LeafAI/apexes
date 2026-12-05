@@ -185,6 +185,35 @@ impl ShellApp {
             Effect::Job(JobKind::Forget(session_id)) => {
                 self.worker.submit(WorkerJob::Forget { session_id });
             }
+            Effect::Job(JobKind::VerifyCatalogSelection {
+                postgres_url,
+                selection_file,
+                selected_revision,
+                output_file,
+            }) => {
+                if !self.worker.submit(WorkerJob::VerifyCatalogSelection {
+                    postgres_url,
+                    selection_file,
+                    selected_revision,
+                    output_file,
+                }) {
+                    self.shell
+                        .apply_result(WorkerResult::CatalogSelectionFailed(
+                            "the supervisor worker has stopped; restart the app".into(),
+                        ));
+                }
+            }
+            Effect::Job(JobKind::LoadCatalogSelection { evidence_file }) => {
+                if !self
+                    .worker
+                    .submit(WorkerJob::LoadCatalogSelection { evidence_file })
+                {
+                    self.shell
+                        .apply_result(WorkerResult::CatalogSelectionFailed(
+                            "the supervisor worker has stopped; restart the app".into(),
+                        ));
+                }
+            }
         }
     }
 

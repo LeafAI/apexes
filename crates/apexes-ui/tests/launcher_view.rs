@@ -188,3 +188,18 @@ fn an_empty_session_list_says_so() {
     h.run();
     assert!(has(&h, "No sessions found"));
 }
+
+#[test]
+fn mainnet_exposes_receipt_verification_and_saved_evidence_import_actions() {
+    let mut state = LauncherState::default();
+    state.form.set_network(BinanceNetwork::Mainnet);
+    let mut h = harness(state, None);
+    h.run();
+    assert!(has(&h, "Independent receipt-chain JSON"));
+    assert!(has(&h, "Selected catalog revision"));
+    assert!(has(&h, "Portable launch-evidence JSON"));
+    h.get_by_label("Verify receipts against Postgres and export")
+        .click();
+    h.run();
+    assert_eq!(h.state().2, vec![LauncherAction::VerifyCatalogSelection]);
+}

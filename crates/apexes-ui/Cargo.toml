@@ -35,6 +35,7 @@ eframe = { workspace = true, features = ["persistence"] }
 egui = { workspace = true }
 egui_plot = { workspace = true }
 rust_decimal = { workspace = true }
+sqlx = { workspace = true }
 
 [dev-dependencies]
 apexes-strategy = { path = "../apexes-strategy" }
@@ -42,3 +43,4 @@ apexes-oms = { path = "../apexes-oms" }
 egui_kittest = { workspace = true, features = ["wgpu"] }
 rust_decimal_macros = "1.40"
 chrono = { workspace = true }
+sha2 = { workspace = true }
