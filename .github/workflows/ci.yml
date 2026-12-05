@@ -167,6 +167,8 @@ jobs:
         run: python3 -m unittest discover -s scripts -p test_canary_release.py -v
       - name: Test shadow release artifact verification
         run: python3 -m unittest discover -s scripts -p test_canary_artifacts.py -v
+      - name: Test signed canary journal audit snapshots
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_canary_audit.py -v
       - name: Qualify offline shadow cohort routing
         run: python3 -m unittest discover -s scripts -p test_canary_routing.py -v
       - name: Qualify synthetic shadow canary lifecycle
