@@ -494,7 +494,8 @@ impl DriftScriptStrategy {
         }
     }
 
-    /// Offline only, on an isolated candidate. No order, position, wallet,
+    /// Offline only, on an isolated candidate. Configured instrument metadata
+    /// is detached and does not include session rules. No order, position, wallet,
     /// risk, or execution context is supplied, and the ordinary strategy
     /// callback is never invoked. The caller must verify the complete
     /// ordered history before calling this hook and discard on any failure.
@@ -525,10 +526,19 @@ impl DriftScriptStrategy {
         let before = self
             .begin_global_callback()
             .map_err(|_| WarmupError::State)?;
-        let mut ctx = DriftValue::Object(HashMap::from([(
-            "now".into(),
-            DriftValue::String(Arc::new(observed_at.to_rfc3339())),
-        )]));
+        let configured_market = self
+            .checkpoint_instruments
+            .as_deref()
+            .map_or(DriftValue::Null, |instruments| {
+                super::context_market::configured_market_value(event, instruments)
+            });
+        let mut ctx = DriftValue::Object(HashMap::from([
+            (
+                "now".into(),
+                DriftValue::String(Arc::new(observed_at.to_rfc3339())),
+            ),
+            ("configured_market".into(), configured_market),
+        ]));
         let state = self.symbol_state.begin(event);
         state.attach(&mut ctx);
         state.attach_time(&mut ctx, event, observed_at);

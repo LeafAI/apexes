@@ -3,18 +3,18 @@
 // Entry cap and time gates are per instrument; no default or live selection.
 // One-minute closed bars; no profitability or production claim.
 
-function on_market_event(event, ctx) {
+function observe_bar(event, ctx, market) {
   if (event.type != "bar" || event.interval != "1m" || event.venue != "binance" ||
-      ctx.market == null || ctx.market.asset_class != "spot" ||
-      ctx.market.quote_currency != "USDT" || ctx.market.multiplier != 1) {
-    return [];
+      market == null || market.asset_class != "spot" ||
+      market.quote_currency != "USDT" || market.multiplier != 1) {
+    return null;
   }
   if (!ctx.time.accept_closed_bar()) {
-    return [];
+    return null;
   }
   let price = event.close;
   if (price <= 0 || price > 1000000000000) {
-    return [];
+    return null;
   }
   // Break the previous three closes, excluding the decision bar.
   let prior1 = ctx.state_get("prior1", null);
@@ -34,6 +34,28 @@ function on_market_event(event, ctx) {
   ctx.state_set("prior2", prior1);
   ctx.state_set("prior1", price);
 
+  return { price: price, ready: ready, edge_pct: edge_pct, exit_signal: exit_signal };
+}
+
+// Recovery only: use checkpoint-bound metadata, never an account or cost snapshot.
+// Rebuild data and closed-bar state without evaluating trading decisions.
+function on_warmup_event(event, ctx) {
+  if (observe_bar(event, ctx, ctx.configured_market) != null) {
+    // Match declaration during a flat, unblocked, no-order observation.
+    param("enabled", 1);
+  }
+  return [];
+}
+
+function on_market_event(event, ctx) {
+  let observation = observe_bar(event, ctx, ctx.market);
+  if (observation == null) {
+    return [];
+  }
+  let price = observation.price;
+  let ready = observation.ready;
+  let edge_pct = observation.edge_pct;
+  let exit_signal = observation.exit_signal;
   let entries_sent = ctx.state_get("entries_sent", 0);
   let step = ctx.market.lot_size;
   if (step <= 0 || ctx.has_open_order(event.symbol)) {
