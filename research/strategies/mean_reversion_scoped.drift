@@ -3,16 +3,16 @@
 // Preserve the original 600 accepted-trade window, glitch guard and pacing.
 // Per-symbol caps are not aggregate account risk limits; shared parameters
 // (including step) must fit all selected instruments. No deployment default.
-function on_market_event(event, ctx) {
+function observe_trade(event, ctx, market) {
   if (event.type != "trade" || event.venue != "binance" ||
-      ctx.market == null || ctx.market.asset_class != "spot" ||
-      ctx.market.quote_currency != "USDT" || ctx.market.multiplier != 1) {
-    return [];
+      market == null || market.asset_class != "spot" ||
+      market.quote_currency != "USDT" || market.multiplier != 1) {
+    return null;
   }
 
   let price = event.price;
   if (price <= 0 || price > 1000000000000) {
-    return [];
+    return null;
   }
 
   let notional = param("notional", 50);
@@ -32,10 +32,6 @@ function on_market_event(event, ctx) {
   let guard_px = ctx.state_get("guard_px", null);
   let guard_rejects = ctx.state_get("guard_rejects", 0);
   let seen = ctx.state_get("seen", 0);
-  let last_order_at = ctx.state_get("last_order_at", -1000000);
-  let cooldown_until = ctx.state_get("cooldown_until", 0);
-  let entry_at = ctx.state_get("entry_at", 0);
-  let entries_sent = ctx.state_get("entries_sent", 0);
 
   // ---- Glitch guard: runs first, and a rejected print feeds nothing ----
   if (guard_px == null) {
@@ -46,7 +42,7 @@ function on_market_event(event, ctx) {
       guard_rejects = guard_rejects + 1;
       if (guard_rejects < guard_resync) {
         ctx.state_set("guard_rejects", guard_rejects);
-        return [];
+        return null;
       }
       // The market really moved: re-anchor on it and accept this print.
       guard_px = price;
@@ -63,6 +59,56 @@ function on_market_event(event, ctx) {
   ctx.state_set("seen", seen);
   let mean = ctx.indicators.sma("mean", 600, price);
   let dev = ctx.indicators.stddev("dispersion", 600, price);
+  return {
+    price: price,
+    seen: seen,
+    mean: mean,
+    dev: dev,
+    notional: notional,
+    step: step,
+    enabled: enabled,
+    entry_z: entry_z,
+    min_edge: min_edge,
+    stop_pct: stop_pct,
+    max_hold: max_hold,
+    cooldown: cooldown,
+    order_gap: order_gap,
+    max_entries: max_entries,
+    min_notional: min_notional
+  };
+}
+
+// Recovery observes the same scoped history, without simulating orders.
+function on_warmup_event(event, ctx) {
+  observe_trade(event, ctx, ctx.configured_market);
+  return [];
+}
+
+function on_market_event(event, ctx) {
+  let observation = observe_trade(event, ctx, ctx.market);
+  if (observation == null) {
+    return [];
+  }
+  let price = observation.price;
+  let seen = observation.seen;
+  let mean = observation.mean;
+  let dev = observation.dev;
+  let notional = observation.notional;
+  let step = observation.step;
+  let enabled = observation.enabled;
+  let entry_z = observation.entry_z;
+  let min_edge = observation.min_edge;
+  let stop_pct = observation.stop_pct;
+  let max_hold = observation.max_hold;
+  let cooldown = observation.cooldown;
+  let order_gap = observation.order_gap;
+  let max_entries = observation.max_entries;
+  let min_notional = observation.min_notional;
+  let last_order_at = ctx.state_get("last_order_at", -1000000);
+  let cooldown_until = ctx.state_get("cooldown_until", 0);
+  let entry_at = ctx.state_get("entry_at", 0);
+  let entries_sent = ctx.state_get("entries_sent", 0);
+
   if (mean == null) {
     return [];
   }
