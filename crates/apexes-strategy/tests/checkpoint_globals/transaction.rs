@@ -380,3 +380,28 @@ fn invalid_initial_export_cannot_be_repaired_by_executing_a_decision() {
         assert_eq!(strategy.checkpoint_payload(), Err(CheckpointError::Payload));
     });
 }
+
+#[test]
+fn direct_async_callbacks_are_refused_only_for_exported_global_checkpointing() {
+    with_runtime(|| {
+        let path = fixture_path("checkpoint_globals_async.drift");
+        let scope = instruments();
+        assert!(matches!(
+            DriftScriptStrategy::from_file_with_scoped_global_checkpoints(
+                &path,
+                HashMap::new(),
+                &scope,
+            ),
+            Err(apexes_strategy::error::StrategyError::Checkpoint(
+                CheckpointError::Unsupported
+            ))
+        ));
+        // Compatibility: construction for strategies without the v2 contract
+        // is unchanged. Do not launch asynchronous callbacks here.
+        assert!(DriftScriptStrategy::from_file(&path).is_ok());
+        assert!(
+            DriftScriptStrategy::from_file_with_scoped_checkpoints(&path, HashMap::new(), &scope,)
+                .is_ok()
+        );
+    });
+}

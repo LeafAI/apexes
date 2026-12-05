@@ -320,6 +320,25 @@ impl DriftScriptStrategy {
             return Err(StrategyError::ParentCallbackNotCallable);
         }
 
+        if checkpoint_globals
+            && [
+                "on_market_event",
+                "on_warmup_event",
+                "on_order_outcome",
+                "on_fill",
+                "on_order_terminal",
+                "on_parent_outcome",
+            ]
+            .iter()
+            .any(|name| {
+                matches!(interpreter.env().get(name), Some(DriftValue::Function(function)) if function.async_)
+            })
+        {
+            // Drift async functions spawn a task immediately. Such work
+            // cannot be contained by the synchronous rollback boundary.
+            return Err(CheckpointError::Unsupported.into());
+        }
+
         let checkpoint_config = match checkpoint_scope {
             Some(instruments) => Some(ScopedConfig {
                 source_sha256,
@@ -426,6 +445,11 @@ impl DriftScriptStrategy {
             .transpose()
     }
 
+    fn callback_is_admissible(&self, callback: &DriftValue) -> bool {
+        self.checkpoint_global_config.is_none()
+            || matches!(callback, DriftValue::Function(function) if !function.async_)
+    }
+
     fn globals_checkpointable(&self) -> bool {
         self.begin_global_callback().is_ok()
     }
@@ -444,6 +468,13 @@ impl DriftScriptStrategy {
     }
 
     fn call_outcome(&mut self, callback: DriftValue, value: DriftValue, name: &str) {
+        if !self.callback_is_admissible(&callback) {
+            tracing::error!(
+                callback = name,
+                "asynchronous scoped-global callback refused"
+            );
+            return;
+        }
         let Ok(before) = self.begin_global_callback() else {
             tracing::error!(callback = name, "exported global admission refused");
             return;
@@ -486,6 +517,9 @@ impl DriftScriptStrategy {
             .get("on_warmup_event")
             .filter(|f| matches!(f, DriftValue::Function(_)))
             .ok_or(WarmupError::Unsupported)?;
+        if !self.callback_is_admissible(&callback) {
+            return Err(WarmupError::Unsupported);
+        }
         let before = self
             .begin_global_callback()
             .map_err(|_| WarmupError::State)?;
@@ -540,6 +574,10 @@ impl Strategy for DriftScriptStrategy {
                 symbol = event.symbol(),
                 "event outside scoped checkpoint universe"
             );
+            return Vec::new();
+        }
+        if !self.callback_is_admissible(&self.on_market_event_fn) {
+            tracing::error!("asynchronous scoped-global market callback refused");
             return Vec::new();
         }
         let Ok(before) = self.begin_global_callback() else {

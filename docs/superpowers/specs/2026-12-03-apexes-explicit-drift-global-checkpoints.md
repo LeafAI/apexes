@@ -55,3 +55,11 @@ side effects and parameter declarations are not rolled back; independent
 notifications are not replayed automatically, and a failed warm-up candidate
 must still be discarded. The whole-payload checkpoint envelope byte ceiling
 and independent live recovery evidence remain separate requirements.
+
+Schema v2 refuses directly asynchronous market, warm-up and lifecycle entry
+points at construction (and rechecks admission before invoking a callback).
+Drift async functions can spawn detached work; such work is not contained by
+this synchronous admission boundary. Scripts opting into v2 must also avoid
+launching detached tasks indirectly through helpers or native functions.
+This is a trusted-script restriction, not a static proof of all interpreter
+side effects. The v1 and unscoped constructors are unaffected.
