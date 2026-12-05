@@ -29,7 +29,8 @@ pub struct SpotOpenOrderEvidence {
 
 /// One authenticated account trade from the selected Spot instrument scope.
 /// The exchange trade ID is symbol-local and is never treated as a global ID.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpotAccountTradeEvidence {
     pub exchange_trade_id: String,
     pub exchange_order_id: String,
