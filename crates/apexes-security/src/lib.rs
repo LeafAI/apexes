@@ -524,6 +524,10 @@ impl AuditLog {
             validate_audit_identity(&state.file, &self.path)?;
             audit_admission::require_tail_at(&state.file, next_len, start, &state.expected_tail)?;
             audit_admission::require_tail_at(&state.file, next_len, next_len, &bytes)?;
+            // The path must still identify the checked descriptor after read-back.
+            #[cfg(unix)]
+            validate_audit_identity(&state.file, &self.path)?;
+            audit_admission::require_length(&state.file, next_len)?;
             let receipt = AuditAppendReceipt {
                 start_offset: start,
                 end_offset_exclusive: next_len,

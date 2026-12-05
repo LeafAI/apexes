@@ -299,3 +299,50 @@ fn external_extension_and_truncation_still_refuse_receipts() {
         assert_eq!(fs::read(&path).unwrap(), raw);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn replaced_path_with_identical_bytes_cannot_receive_an_acknowledgment() {
+    let (dir, path) = fixture();
+    let log = AuditLog::open(&path).unwrap();
+    log.try_record_with_receipt("alice", "first", &json!({}))
+        .unwrap();
+    let raw = fs::read(&path).unwrap();
+    let old = dir.path().join("original.jsonl");
+    fs::rename(&path, &old).unwrap();
+    private_file(&path, &raw);
+    assert!(
+        log.try_record_with_receipt("alice", "refused", &json!({}))
+            .is_err()
+    );
+    assert_eq!(fs::read(&old).unwrap(), raw);
+    assert_eq!(fs::read(&path).unwrap(), raw);
+    fs::remove_file(&path).unwrap();
+    fs::rename(&old, &path).unwrap();
+    assert!(
+        log.try_record_with_receipt("alice", "still-refused", &json!({}))
+            .is_err()
+    );
+    assert_eq!(fs::read(&path).unwrap(), raw);
+}
+
+#[test]
+fn maximum_prior_record_can_be_followed_by_a_verified_append() {
+    let (_dir, path) = fixture();
+    let template = row("alice", "test", json!(""));
+    let raw = row(
+        "alice",
+        "test",
+        json!("x".repeat(MAX_AUDIT_RECORD_BYTES - template.len())),
+    );
+    assert_eq!(raw.len(), MAX_AUDIT_RECORD_BYTES);
+    private_file(&path, &raw);
+    let log = AuditLog::open(&path).unwrap();
+    let receipt = log
+        .try_record_with_receipt("alice", "next", &json!({}))
+        .unwrap();
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(receipt.start_offset, MAX_AUDIT_RECORD_BYTES as u64);
+    assert!(bytes.starts_with(&raw));
+    assert_eq!(check(&receipt, &bytes)["action"], "next");
+}
