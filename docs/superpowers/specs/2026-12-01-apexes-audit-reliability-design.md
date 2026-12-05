@@ -41,3 +41,59 @@ best-effort control-action audit wrapper or make partial writes reversible.
 Trusted parent directories, a single cooperating writer sink, secure group
 membership and external retention remain required. No tamper-proof history,
 atomic hostile-writer protection or hardware attestation is claimed.
+
+## Bounded tail continuity and append acknowledgments (#245)
+
+The cooperative writer now retains the exact bytes of the final validated
+JSONL record (including its LF) at open, or an empty tail for an empty file.
+Each append verifies the retained tail at its expected offset before
+writing. The previous separator, when present, must still be LF. After
+append and data sync, both the previous tail and the newly written
+record are checked against the exact expected bytes, file length and
+record boundaries. These checks catch persistent same-length edits to
+the most recent record which length checks alone cannot detect.
+
+All reads are bounded by the existing 4096-byte record limit, with
+additional single-byte separator checks. No historical scan or
+unbounded state is introduced. The mutex serializes checks, writes,
+syncs, and acknowledgments for a shared writer. Existing cooperative
+exclusive locking and Unix identity/permission checks remain in force.
+
+For a caller that needs to retain the precise acknowledgment of a
+successful append, the optional fallible API is:
+
+```rust
+let receipt = audit.try_record_with_receipt(
+    "operator",
+    "example",
+    &serde_json::json!({"status": "observed"}),
+)?;
+```
+
+The receipt contains the inclusive start offset, exclusive end offset
+and lowercase SHA-256 digest of the exact JSON line including its LF.
+Offsets are relative to this file, not global record identifiers;
+a caller must separately identify the file and its retention context.
+The receipt has no raw actor, action or detail fields. It does not
+prove that an audited operation succeeded or that a principal was
+authenticated. The existing fallible and best-effort wrappers use
+the same append path without returning a receipt. File format and
+authorization behavior remain unchanged.
+
+Invalid caller record admission is still nonpoisoning. A detected
+external modification, I/O failure or unsuccessful read-back latches
+the writer; restoring bytes does not clear that latch. No receipt is
+returned on failure, even if bytes were already written and synced.
+There is no automatic retry, truncation or rollback. Reopening after
+operator reconciliation establishes a new local tail baseline, not a
+verification of historical receipts.
+
+The bounded check is not tamper evidence for the whole file: same-length
+edits to earlier records outside the last record and separator may go
+undetected. A hostile writer racing or reverting changes between checks
+can defeat observations, and the successful receipt is not a permanent
+guarantee of future bytes. Trusted directories, cooperative writers,
+secure storage and independent historical verification remain required.
+Regression tests exercise exact receipts, Unicode/escaped content,
+concurrent offsets, reopen, prior separators, maximum-size records,
+refused and restored edits, and independent pre/post-append region checks.
