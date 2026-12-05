@@ -76,18 +76,51 @@ def pinned_json(path, expected_sha256):
 
 def validate_policy(policy, as_of):
     fields(policy, ("schema_version", "policy_id", "deployment", "reviewer",
+                   "source_account_id", "source_region", "source_bucket_arn",
                    "min_remaining_retention_seconds", "require_compliance_mode",
-                   "require_replication", "replication_destinations"))
+                   "require_replication", "require_cross_account_replication",
+                   "require_cross_region_replication", "replication_account_id",
+                   "replication_region", "replication_bucket_arn",
+                   "replication_destinations"))
     integer(policy["schema_version"], 1, 1)
     for key in ("policy_id", "deployment", "reviewer"):
         ident(policy[key])
     integer(as_of, 1, MAX_EPOCH)
+    require(type(policy["source_account_id"]) is str
+            and re.fullmatch(r"[0-9]{12}", policy["source_account_id"]),
+            "invalid source AWS account")
+    require(type(policy["source_region"]) is str
+            and re.fullmatch(r"[a-z]{2}(?:-gov)?-[a-z]+-\d", policy["source_region"]),
+            "invalid source AWS region")
+    source_arn = policy["source_bucket_arn"]
+    require(type(source_arn) is str and re.fullmatch(
+                r"arn:(?:aws|aws-us-gov|aws-cn):s3:::[a-z0-9.-]{3,63}", source_arn),
+            "invalid source S3 bucket ARN")
     integer(policy["min_remaining_retention_seconds"], 1, 10 * 365 * 86400)
     require(type(policy["require_compliance_mode"]) is bool
             and policy["require_compliance_mode"],
             "COMPLIANCE mode must be required")
     require(type(policy["require_replication"]) is bool,
             "invalid replication requirement")
+    for name in ("require_cross_account_replication", "require_cross_region_replication"):
+        require(type(policy[name]) is bool, "invalid off-site replication requirement")
+    if policy["require_replication"]:
+        require(type(policy["replication_account_id"]) is str
+                and re.fullmatch(r"[0-9]{12}", policy["replication_account_id"]),
+                "invalid replica AWS account")
+        require(type(policy["replication_region"]) is str
+                and re.fullmatch(r"[a-z]{2}(?:-gov)?-[a-z]+-\d", policy["replication_region"]),
+                "invalid replica AWS region")
+        replica_arn = policy["replication_bucket_arn"]
+        require(type(replica_arn) is str and re.fullmatch(
+            r"arn:(?:aws|aws-us-gov|aws-cn):s3:::[a-z0-9.-]{3,63}", replica_arn),
+            "invalid replica S3 bucket ARN")
+        if policy["require_cross_account_replication"]:
+            require(policy["replication_account_id"] != policy["source_account_id"],
+                    "replication is not cross-account")
+        if policy["require_cross_region_replication"]:
+            require(policy["replication_region"] != policy["source_region"],
+                    "replication is not cross-region")
     destinations = policy["replication_destinations"]
     require(type(destinations) is list and 0 < len(destinations) <= 32,
             "invalid replication destination allowlist")
@@ -98,15 +131,21 @@ def validate_policy(policy, as_of):
 
 def validate_receipt(receipt, policy, as_of):
     fields(receipt, ("schema_version", "deployment", "inventory_sha256", "captured_at",
-                     "source_bucket", "versioning_status", "object_lock_enabled",
-                     "replication_status", "destination_bucket",
-                     "destination_versioning_status", "destination_object_lock_enabled",
-                     "objects"))
+                     "source_account_id", "source_region", "source_bucket", "source_bucket_arn",
+                     "versioning_status", "object_lock_enabled", "replication_status",
+                     "destination_account_id", "destination_region", "destination_bucket",
+                     "destination_bucket_arn", "destination_versioning_status",
+                     "destination_object_lock_enabled", "objects"))
     integer(receipt["schema_version"], 1, 1)
     require(receipt["deployment"] == policy["deployment"], "deployment mismatch")
     sha(receipt["inventory_sha256"])
     integer(receipt["captured_at"], 1, as_of)
     source = ident(receipt["source_bucket"])
+    require(receipt["source_account_id"] == policy["source_account_id"]
+            and receipt["source_region"] == policy["source_region"]
+            and receipt["source_bucket_arn"] == policy["source_bucket_arn"]
+            and receipt["source_bucket_arn"].endswith(source),
+            "source AWS account, region or bucket identity mismatch")
     require(receipt["versioning_status"] == "Enabled", "source bucket versioning is not enabled")
     require(receipt["object_lock_enabled"] is True, "source bucket Object Lock is not enabled")
 
@@ -116,6 +155,11 @@ def validate_receipt(receipt, policy, as_of):
         destination = ident(receipt["destination_bucket"])
         require(destination in policy["replication_destinations"],
                 "replication destination is not allowlisted")
+        require(receipt["destination_account_id"] == policy["replication_account_id"]
+                and receipt["destination_region"] == policy["replication_region"]
+                and receipt["destination_bucket_arn"] == policy["replication_bucket_arn"]
+                and receipt["destination_bucket_arn"].endswith(destination),
+                "replica AWS account, region or bucket identity mismatch")
         require(receipt["destination_versioning_status"] == "Enabled",
                 "replication destination versioning is not enabled")
         require(receipt["destination_object_lock_enabled"] is True,

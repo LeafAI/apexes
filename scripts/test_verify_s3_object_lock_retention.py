@@ -23,9 +23,17 @@ class ObjectLockReviewTests(unittest.TestCase):
             "policy_id": "prod-retention-v1",
             "deployment": "production-a",
             "reviewer": "ops-reviewer",
+            "source_account_id": "111122223333",
+            "source_region": "ap-northeast-1",
+            "source_bucket_arn": "arn:aws:s3:::apexes-backup-primary",
+            "replication_account_id": "444455556666",
+            "replication_region": "us-west-2",
+            "replication_bucket_arn": "arn:aws:s3:::apexes-backup-dr",
             "min_remaining_retention_seconds": 90 * 86400,
             "require_compliance_mode": True,
             "require_replication": True,
+            "require_cross_account_replication": True,
+            "require_cross_region_replication": True,
             "replication_destinations": ["apexes-backup-dr"],
         }
         self.inventory = {"schema_version": 1, "deployment": "production-a", "pairs": []}
@@ -34,11 +42,17 @@ class ObjectLockReviewTests(unittest.TestCase):
             "deployment": "production-a",
             "inventory_sha256": "0" * 64,
             "captured_at": NOW - 100,
+            "source_account_id": "111122223333",
+            "source_region": "ap-northeast-1",
             "source_bucket": "apexes-backup-primary",
+            "source_bucket_arn": "arn:aws:s3:::apexes-backup-primary",
             "versioning_status": "Enabled",
             "object_lock_enabled": True,
             "replication_status": "Enabled",
+            "destination_account_id": "444455556666",
+            "destination_region": "us-west-2",
             "destination_bucket": "apexes-backup-dr",
+            "destination_bucket_arn": "arn:aws:s3:::apexes-backup-dr",
             "destination_versioning_status": "Enabled",
             "destination_object_lock_enabled": True,
             "objects": [],
@@ -147,6 +161,31 @@ class ObjectLockReviewTests(unittest.TestCase):
         self.mutate_receipt(lambda value: (value.update(replication_status="Enabled"),
                                            value["objects"][0].update(replication_status="PENDING")))
         with self.assertRaisesRegex(ValueError, "replication is not complete"):
+            self.run_review()
+
+    def test_offsite_replication_must_match_account_region_and_bucket_identity(self):
+        changes = (
+            lambda value: value.update(destination_account_id="111122223333"),
+            lambda value: value.update(destination_region="ap-northeast-1"),
+            lambda value: value.update(destination_bucket_arn="arn:aws:s3:::other-bucket"),
+            lambda value: value.update(source_account_id="999988887777"),
+        )
+        for change in changes:
+            with self.subTest(change=change):
+                self.mutate_receipt(change)
+                with self.assertRaisesRegex(ValueError, "identity mismatch"):
+                    self.run_review()
+                self.write_inputs()
+
+    def test_policy_requires_cross_account_and_cross_region_offsite_targets(self):
+        self.policy["replication_account_id"] = self.policy["source_account_id"]
+        self.write_inputs()
+        with self.assertRaisesRegex(ValueError, "not cross-account"):
+            self.run_review()
+        self.policy["replication_account_id"] = "444455556666"
+        self.policy["replication_region"] = self.policy["source_region"]
+        self.write_inputs()
+        with self.assertRaisesRegex(ValueError, "not cross-region"):
             self.run_review()
 
     def test_replication_destination_must_be_allowlisted(self):
