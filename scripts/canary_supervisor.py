@@ -326,6 +326,22 @@ def select_release(state, role):
     return release(selected)
 
 
+def await_child_identity(pid, timeout=STOP_TIMEOUT):
+    """Wait for the forked child to establish its session before opening the gate."""
+    deadline = time.monotonic() + timeout
+    while True:
+        token = process_start_identity(pid)
+        try:
+            if token is not None and os.getpgid(pid) == pid and not process_is_zombie(pid):
+                return token
+        except ProcessLookupError:
+            break
+        if time.monotonic() >= deadline or process_is_zombie(pid):
+            break
+        time.sleep(0.01)
+    raise ValueError("cannot establish child process identity")
+
+
 def launch_shadow(artifact, config, workdir, fence, release_id):
     """Fork a gated child so its durable PID/fence record precedes exec."""
     workdir = Path(workdir).absolute()
@@ -364,9 +380,7 @@ def launch_shadow(artifact, config, workdir, fence, release_id):
             os._exit(126)
     os.close(read_fd)
     try:
-        token = process_start_identity(pid)
-        require(token is not None and os.getpgid(pid) == pid,
-                "cannot establish child process identity")
+        token = await_child_identity(pid)
         return pid, token, write_fd
     except BaseException:
         os.close(write_fd)
