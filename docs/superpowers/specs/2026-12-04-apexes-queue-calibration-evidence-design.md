@@ -195,3 +195,41 @@ CI retains the diagnostic report from the actual synthetic CLI output.
 Neither a zero error nor a unique algebraic fit is statistical
 identification, independent source coverage, empirical validation or
 authorization to trade. F03.02 remains in progress.
+
+## Strict CLI evidence admission and resource budgets (#247)
+
+The standalone `queue-calibrate` binary now reads a single regular-file
+JSON document through a 32 MiB byte budget (one extra byte detects
+overflow). Its dedicated decoder rejects unknown and repeated fields
+at every object level, requires the known aggressor side and trade ID,
+and validates fixed-decimal strings and original JSON number tokens
+without converting through binary floating point. Scientific notation,
+out-of-range coefficients, excessive scale, and unsupported decimal
+syntax are refused instead of rounded. Timestamps require an explicit
+RFC3339 offset, at most nine fractional digits, and no leap second.
+Full snapshots must not contain a non-null incremental source range;
+omitted or null ranges and optional sequence values remain supported.
+The ordinary core market-event serialization contract is unchanged.
+
+Both direct typed calibration callers and the CLI check at most 10,000
+observations, 1,001 factors, 250,000 factor/sample combinations and
+250,000 total depth/trade rows before fitting. Metadata, order IDs and
+trade IDs are limited to 1,024 characters and must be nonblank and
+NUL-free. The CLI alone imposes the raw byte and 8 MiB encoded report
+budgets, and refuses an invalid input without emitting positive output
+or printing user-provided paths or malformed field contents. A failed
+output write can still interrupt emission; check the process status.
+The regular-file check is not an adversarial filesystem pin; use the
+existing selected-evidence reviewer for descriptor-pinned verification.
+
+The original fixture report, model, factor tie rule and holdout split
+remain unchanged. The CLI input domain is intentionally narrower than
+generic serde input; the offline exact numeric reviewer may also refuse
+quantity operations that would require rounding. These limits establish
+bounded input admission, not empirical maker-label integrity or a
+deployment decision.
+
+Run `cargo test --locked -p apexes-backtest --test queue_calibration_admission`
+and the existing `queue_calibration` tests. Regression coverage includes
+nested schema mutations, raw decimal and timestamp precision, source
+range rejection, typed work budgets, bounded I/O and CLI refusal.

@@ -9,6 +9,12 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+mod admission;
+pub use admission::{
+    MAX_GRID_WORK, MAX_INPUT_BYTES, MAX_MARKET_ROWS, MAX_OBSERVATIONS, MAX_REPORT_BYTES,
+    encode_calibration_report, read_calibration_input,
+};
+
 const MODEL: &str = "isolated-visible-queue-v1";
 
 /// Source classification is supplied by the caller, not independently attested.
@@ -139,6 +145,7 @@ fn validate_snapshot(
 ) -> Result<Decimal, String> {
     let s = &o.snapshot;
     if !s.is_snapshot
+        || s.source_range.is_some()
         || s.symbol != input.symbol
         || s.venue != input.venue
         || s.timestamp > o.accepted_at
@@ -200,7 +207,7 @@ fn eligible_volume<'a>(
             || !positive(t.quantity)
             || t.trade_id
                 .as_ref()
-                .is_none_or(|id| id.trim().is_empty() || !seen.insert(id))
+                .is_none_or(|id| !admission::bounded_text(id) || !seen.insert(id))
             || t.side.is_none()
         {
             return Err(invalid("invalid, duplicate, ambiguous or noncausal trade"));
@@ -226,6 +233,7 @@ struct CalibrationSplit<'a> {
 }
 
 fn validate(input: &QueueCalibrationInput) -> Result<CalibrationSplit<'_>, String> {
+    admission::validate_budget(input)?;
     if [
         &input.dataset_id,
         &input.dataset_version,
@@ -234,7 +242,7 @@ fn validate(input: &QueueCalibrationInput) -> Result<CalibrationSplit<'_>, Strin
         &input.symbol,
     ]
     .iter()
-    .any(|s| s.trim().is_empty())
+    .any(|s| !admission::bounded_text(s))
         || input.max_snapshot_age_ms == 0
     {
         return Err(invalid(
@@ -258,7 +266,7 @@ fn validate(input: &QueueCalibrationInput) -> Result<CalibrationSplit<'_>, Strin
     let mut trades_seen = HashSet::new();
     let mut previous_end = None;
     for o in &input.observations {
-        if o.order_id.trim().is_empty()
+        if !admission::bounded_text(&o.order_id)
             || !ids.insert(&o.order_id)
             || !positive(o.quantity)
             || !positive(o.limit_price)
