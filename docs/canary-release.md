@@ -151,11 +151,16 @@ still require a trusted private local directory; this is not an atomic
 filesystem snapshot or protection against journal replacement.
 CI runs them without production credentials.
 
-Remaining scope: actual shadow executor/cohort routing, authenticated
-health acquisition, deployment supervisor, safe live binary/config switching,
-external durable audit, service restart and live rollback/reconciliation
-drills. Feature 10.4 remains In Progress until those live deployment and
-reconciliation gaps are closed.
+Signed, replayable journal snapshots are now available through
+`scripts/canary_audit.py`; see the external audit section below. The snapshot
+and detached Ed25519 signature can be retained in an independently managed
+immutable store, but this CLI does not upload or verify remote retention.
+
+Remaining scope: actual shadow executor/cohort routing, authenticated actor and
+reviewer identity, deployment supervisor, safe live binary/config switching,
+external immutable-store upload/retention, service restart and live
+rollback/reconciliation drills. Feature 10.4 remains In Progress until those
+live deployment and reconciliation gaps are closed.
 
 ## Offline artifact verification (#449)
 
@@ -371,3 +376,48 @@ orders. A production deployment supervisor must separately fence execution,
 reconcile open orders and positions, verify the selected artifact at the point
 of use, and qualify service restart and rollback under failure. Those remain
 explicitly outside this increment.
+
+
+## Signed external audit snapshots (#274)
+
+The local SQLite policy journal is still a single-host coordination mechanism,
+not an external durable audit log. `scripts/canary_audit.py` now exports a
+read-only, replay-verified snapshot with the exact genesis, ordered commands,
+observation timestamps, resulting states, per-event SHA-256 digests and a
+chained head digest. Database and evidence file reads refuse symlinks,
+hard links, replaced paths and observed identity changes. Snapshot writes are
+exclusive and do not overwrite an existing retained artifact.
+
+```sh
+python3 scripts/canary_audit.py export \
+  --database /private/canary.db \
+  --genesis-release /private/genesis.json \
+  --captured-at "$AUDIT_EPOCH" \
+  --output /private/audit-snapshot.json
+
+python3 scripts/canary_audit.py signature-message \
+  --snapshot /private/audit-snapshot.json \
+  --snapshot-sha256 "$SNAPSHOT_SHA256" \
+  --output /private/audit-signature-message.bin
+
+openssl pkeyutl -sign -inkey /private/reviewer-ed25519-private.pem \
+  -rawin -in /private/audit-signature-message.bin \
+  -out /private/audit-snapshot.sig
+
+python3 scripts/canary_audit.py verify \
+  --snapshot /private/audit-snapshot.json \
+  --snapshot-sha256 "$SNAPSHOT_SHA256" \
+  --public-key /private/reviewer-ed25519-public.pem \
+  --reviewer-key-sha256 "$REVIEWER_KEY_SHA256" \
+  --signature /private/audit-snapshot.sig
+```
+
+The detached signature is domain-separated and binds the exact snapshot digest
+and capture time. Preserve the snapshot, signature, public-key fingerprint,
+source database identity receipt and independent capture context in an
+external immutable/WORM store. The verifier checks the snapshot chain and
+signature, not the remote store's object-lock mode, retention deadline, account
+identity or replication status. Its result explicitly leaves
+`external_durability_verified`, `deployment_authorized` and
+`production_qualified` false. This is audit evidence, not a process supervisor,
+reviewer identity provider or live rollback mechanism.
