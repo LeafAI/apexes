@@ -6,7 +6,8 @@
 //! document. Alpaca and Polygon.io (both free-tier and paid-tier)
 //! require account signup/an API key even for their free tiers
 //! (confirmed via a live 401 Unauthorized response during design
-//! research) -- both are placeholder-only here. Every method returns
+//! research). The explicit Alpaca IEX adapter lives in `crate::alpaca`;
+//! this legacy unconfigured provider remains a placeholder. Every method returns
 //! an explicit `Err`, never a panic, never `unimplemented!()`, never a
 //! fabricated success. See the design spec §3/§4.4 for the full
 //! research trail.
