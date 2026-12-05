@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 import verify_postgres_recovery_objectives as review
+import recovery_review_signature as review_signature
 
 NOW = 2_000_000_000
 
@@ -44,6 +45,18 @@ class RecoveryObjectiveTests(unittest.TestCase):
                 "file": name, "bytes": len(content),
                 "sha256": hashlib.sha256(content).hexdigest(),
             }
+        self.private_key = self.root / "reviewer-private.pem"
+        self.public_key = self.root / "reviewer-public.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519",
+                        "-out", str(self.private_key)], check=True,
+                       capture_output=True, timeout=5)
+        subprocess.run(["openssl", "pkey", "-in", str(self.private_key),
+                        "-pubout", "-out", str(self.public_key)], check=True,
+                       capture_output=True, timeout=5)
+        der = subprocess.run(["openssl", "pkey", "-pubin", "-in", str(self.public_key),
+                              "-outform", "DER"], check=True, capture_output=True,
+                             timeout=5).stdout
+        self.public_key_sha256 = hashlib.sha256(der).hexdigest()
 
     def pinned(self, value, name):
         raw = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
@@ -51,10 +64,29 @@ class RecoveryObjectiveTests(unittest.TestCase):
         path.write_bytes(raw)
         return path, hashlib.sha256(raw).hexdigest()
 
-    def run_review(self, *, policy=None, receipt=None, as_of=NOW):
+    def run_review(self, *, policy=None, receipt=None, as_of=NOW,
+                   reviewer_public_key=None, reviewer_key_sha256=None,
+                   reviewer_signature=None):
         policy_path, policy_digest = self.pinned(self.policy if policy is None else policy, "policy.json")
         receipt_path, receipt_digest = self.pinned(self.receipt if receipt is None else receipt, "receipt.json")
-        return review.review(policy_path, policy_digest, receipt_path, receipt_digest, self.root, as_of)
+        return review.review(policy_path, policy_digest, receipt_path, receipt_digest,
+                             self.root, as_of, reviewer_public_key,
+                             reviewer_key_sha256, reviewer_signature)
+
+    def sign_receipt(self, receipt=None, policy=None):
+        receipt_path, receipt_digest = self.pinned(
+            self.receipt if receipt is None else receipt, "receipt.json")
+        signature = self.root / "reviewer-approval.sig"
+        _, policy_digest = self.pinned(self.policy if policy is None else policy,
+                                       "policy.json")
+        message = review_signature.recovery_objective_review_message(
+            policy_digest, receipt_digest, NOW)
+        message_path = self.root / "review-message.bin"
+        message_path.write_bytes(message)
+        subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(self.private_key),
+                        "-rawin", "-in", str(message_path), "-out", str(signature)],
+                       check=True, capture_output=True, timeout=5)
+        return receipt_path, receipt_digest, signature
 
     def test_exact_evidence_meets_explicit_objectives_without_authorizing_production(self):
         result = self.run_review()
@@ -116,6 +148,104 @@ class RecoveryObjectiveTests(unittest.TestCase):
         (self.root / "alias.bin").symlink_to(self.root / "base_backup.bin")
         with self.assertRaises(OSError):
             self.run_review(receipt=receipt)
+
+
+    def test_ed25519_approval_authenticates_the_policy_reviewer_without_authorizing_production(self):
+        _, _, signature = self.sign_receipt()
+        result = self.run_review(reviewer_public_key=self.public_key,
+                                 reviewer_key_sha256=self.public_key_sha256,
+                                 reviewer_signature=signature)
+        self.assertTrue(result["reviewer_authenticated"])
+        self.assertTrue(result["reviewer_approval_valid"])
+        self.assertEqual(result["authenticated_reviewer"], self.policy["reviewer"])
+        self.assertEqual(result["reviewer_key_sha256"], self.public_key_sha256)
+        self.assertEqual(result["reviewer_signature_sha256"],
+                         hashlib.sha256(signature.read_bytes()).hexdigest())
+        self.assertFalse(result["production_qualified"])
+        self.assertFalse(result["retention_authorized"])
+        self.assertFalse(result["deletion_authorized"])
+
+    def test_reviewer_key_pin_and_signature_are_both_required_to_match(self):
+        _, _, signature = self.sign_receipt()
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            self.run_review(reviewer_public_key=self.public_key,
+                            reviewer_key_sha256="0" * 64,
+                            reviewer_signature=signature)
+        signature.write_bytes(b"x" * 64)
+        with self.assertRaisesRegex(ValueError, "signature verification"):
+            self.run_review(reviewer_public_key=self.public_key,
+                            reviewer_key_sha256=self.public_key_sha256,
+                            reviewer_signature=signature)
+
+    def test_authenticated_reviewer_does_not_approve_missed_recovery_objectives(self):
+        policy = dict(self.policy, max_rpo_seconds=60)
+        _, _, signature = self.sign_receipt(policy=policy)
+        result = self.run_review(policy=policy, reviewer_public_key=self.public_key,
+                                 reviewer_key_sha256=self.public_key_sha256,
+                                 reviewer_signature=signature)
+        self.assertTrue(result["reviewer_authenticated"])
+        self.assertFalse(result["reviewer_approval_valid"])
+        self.assertFalse(result["production_qualified"])
+
+    def test_partial_reviewer_approval_arguments_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "supplied together"):
+            self.run_review(reviewer_public_key=self.public_key,
+                            reviewer_key_sha256=self.public_key_sha256)
+
+    def test_signature_must_have_exact_ed25519_length(self):
+        _, _, signature = self.sign_receipt()
+        signature.write_bytes(b"x" * 63)
+        with self.assertRaisesRegex(ValueError, "signature size"):
+            self.run_review(reviewer_public_key=self.public_key,
+                            reviewer_key_sha256=self.public_key_sha256,
+                            reviewer_signature=signature)
+
+    def test_cli_reports_pinned_signed_approval(self):
+        policy_path, policy_digest = self.pinned(self.policy, "policy.json")
+        receipt_path, receipt_digest, signature = self.sign_receipt()
+        command = [sys.executable, str(Path(review.__file__).resolve()),
+                   "--policy", str(policy_path), "--policy-sha256", policy_digest,
+                   "--receipt", str(receipt_path), "--receipt-sha256", receipt_digest,
+                   "--artifact-root", str(self.root), "--as-of", str(NOW),
+                   "--reviewer-public-key", str(self.public_key),
+                   "--reviewer-key-sha256", self.public_key_sha256,
+                   "--reviewer-signature", str(signature)]
+        result = subprocess.run(command, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        output = json.loads(result.stdout)
+        self.assertTrue(output["reviewer_authenticated"])
+        self.assertEqual(output["authenticated_reviewer"], self.policy["reviewer"])
+        self.assertFalse(output["production_qualified"])
+
+    def test_reviewer_key_and_signature_must_be_regular_private_evidence_files(self):
+        _, _, signature = self.sign_receipt()
+        key_alias = self.root / "reviewer-key-alias.pem"
+        os.link(self.public_key, key_alias)
+        with self.assertRaises(ValueError):
+            self.run_review(reviewer_public_key=key_alias,
+                            reviewer_key_sha256=self.public_key_sha256,
+                            reviewer_signature=signature)
+        key_alias.unlink()
+        sig_alias = self.root / "reviewer-signature-alias.sig"
+        sig_alias.symlink_to(signature)
+        with self.assertRaises(OSError):
+            self.run_review(reviewer_public_key=self.public_key,
+                            reviewer_key_sha256=self.public_key_sha256,
+                            reviewer_signature=sig_alias)
+
+    def test_non_ed25519_reviewer_key_is_refused(self):
+        private = self.root / "rsa-private.pem"
+        public = self.root / "rsa-public.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt",
+                        "rsa_keygen_bits:2048", "-out", str(private)],
+                       check=True, capture_output=True, timeout=10)
+        subprocess.run(["openssl", "pkey", "-in", str(private), "-pubout",
+                        "-out", str(public)], check=True, capture_output=True, timeout=5)
+        _, _, signature = self.sign_receipt()
+        with self.assertRaisesRegex(ValueError, "must be Ed25519"):
+            self.run_review(reviewer_public_key=public,
+                            reviewer_key_sha256=self.public_key_sha256,
+                            reviewer_signature=signature)
 
     def test_cli_is_deterministic_and_does_not_mutate_inputs(self):
         policy_path, policy_digest = self.pinned(self.policy, "policy.json")

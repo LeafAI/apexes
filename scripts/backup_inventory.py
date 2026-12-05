@@ -8,7 +8,10 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
+
+import recovery_review_signature as signature
 
 MAX_METADATA = 4 * 1024 * 1024
 MAX_PAIRS = 1000
@@ -273,16 +276,36 @@ def read_metadata(path, expected):
         return value
 
 
-def review(policy_path, policy_sha, inventory_path, inventory_sha, root, as_of):
+def review(policy_path, policy_sha, inventory_path, inventory_sha, root, as_of,
+           reviewer_public_key=None, reviewer_key_sha256=None,
+           reviewer_signature=None):
     require(Path(policy_path).absolute() != Path(inventory_path).absolute(),
             "policy and inventory must be separate files")
+    supplied = (reviewer_public_key is not None, reviewer_key_sha256 is not None,
+                reviewer_signature is not None)
+    require(not any(supplied) or all(supplied),
+            "reviewer key, fingerprint and signature must be supplied together")
     with pinned_metadata(policy_path, policy_sha) as policy, \
             pinned_metadata(inventory_path, inventory_sha) as inventory:
         policy = validate_policy(policy, as_of)
         pairs = validate_inventory(inventory, policy, as_of, root)
         result = plan(pairs, policy, as_of)
+        approval = {}
+        if all(supplied):
+            message = signature.retention_review_message(policy_sha, inventory_sha, as_of)
+            with signature.pinned_bytes(reviewer_public_key,
+                                        signature.MAX_PUBLIC_KEY_BYTES) as public_key_bytes:
+                with signature.pinned_bytes(reviewer_signature,
+                                            signature.ED25519_SIGNATURE_BYTES) as signature_bytes:
+                    approval = signature.verify_ed25519_signature(
+                        message, public_key_bytes, signature_bytes, reviewer_key_sha256)
     result["policy_sha256"] = policy_sha
     result["inventory_sha256"] = inventory_sha
+    result["reviewer_authenticated"] = bool(approval)
+    result["reviewer_approval_valid"] = bool(approval) and result["inventory_ready"]
+    result["authenticated_reviewer"] = policy["reviewer"] if approval else None
+    result["reviewer_key_sha256"] = approval.get("reviewer_key_sha256")
+    result["reviewer_signature_sha256"] = approval.get("reviewer_signature_sha256")
     return result
 
 
@@ -294,13 +317,22 @@ def main():
     parser.add_argument("--inventory-sha256", required=True)
     parser.add_argument("--artifact-root", required=True, type=Path)
     parser.add_argument("--as-of", required=True, type=int, help="Explicit UTC Unix seconds")
+    parser.add_argument("--reviewer-public-key", type=Path,
+                        help="Ed25519 public key for the policy-named approver")
+    parser.add_argument("--reviewer-key-sha256",
+                        help="independently trusted SHA-256 of DER SubjectPublicKeyInfo")
+    parser.add_argument("--reviewer-signature", type=Path,
+                        help="64-byte Ed25519 signature over the pinned retention review inputs")
     args = parser.parse_args()
     try:
         require(args.artifact_root.is_dir() and not args.artifact_root.is_symlink(),
                 "invalid artifact root")
         result = review(args.policy, args.policy_sha256, args.inventory,
-                        args.inventory_sha256, args.artifact_root, args.as_of)
-    except (ValueError, TypeError, OSError, RecursionError, OverflowError):
+                        args.inventory_sha256, args.artifact_root, args.as_of,
+                        args.reviewer_public_key, args.reviewer_key_sha256,
+                        args.reviewer_signature)
+    except (ValueError, TypeError, OSError, RecursionError, OverflowError,
+            subprocess.SubprocessError):
         print("Backup inventory refused; review trusted metadata and artifacts.", file=sys.stderr)
         return 2
     print(canonical(result).decode("ascii"), end="")

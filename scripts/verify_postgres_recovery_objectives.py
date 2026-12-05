@@ -2,16 +2,19 @@
 """Review pinned PostgreSQL recovery evidence against operator-set RPO/RTO objectives.
 
 This is a read-only evidence checker. It does not create backups, restore a
-cluster, authenticate reviewers, or authorize production/deletion decisions.
+cluster or authorize production/deletion decisions. An optional Ed25519
+signature verifies a reviewer key pinned by an independent trust record.
 """
 import argparse
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 import backup_inventory as inventory
+import recovery_review_signature as signature
 
 MAX_AGE_DAYS = 3650
 MAX_SECONDS = 365 * 24 * 60 * 60
@@ -120,15 +123,35 @@ def pinned_json(path, expected_sha256):
 
 
 def review(policy_path, policy_sha256, receipt_path, receipt_sha256,
-           artifact_root, as_of):
+           artifact_root, as_of, reviewer_public_key=None,
+           reviewer_key_sha256=None, reviewer_signature=None):
     if Path(policy_path).absolute() == Path(receipt_path).absolute():
         raise ValueError("policy and receipt must be separate files")
+    supplied = (reviewer_public_key is not None, reviewer_key_sha256 is not None,
+                reviewer_signature is not None)
+    if any(supplied) and not all(supplied):
+        raise ValueError("reviewer key, fingerprint and signature must be supplied together")
     with pinned_json(policy_path, policy_sha256) as policy:
         validate_policy(policy, as_of)
-        with pinned_json(receipt_path, receipt_sha256) as receipt:
+        with signature.pinned_bytes(receipt_path, inventory.MAX_METADATA,
+                                    receipt_sha256) as receipt_bytes:
+            receipt = inventory.parse(receipt_bytes)
             metrics = validate_receipt(receipt, policy, as_of)
             artifact_digests = verify_artifacts(artifact_root, receipt["artifacts"])
+            approval = {}
+            if all(supplied):
+                message = signature.recovery_objective_review_message(
+                    policy_sha256, receipt_sha256, as_of)
+                with signature.pinned_bytes(reviewer_public_key,
+                                            signature.MAX_PUBLIC_KEY_BYTES) as public_key_bytes:
+                    with signature.pinned_bytes(reviewer_signature,
+                                                signature.ED25519_SIGNATURE_BYTES) as signature_bytes:
+                        approval = signature.verify_ed25519_signature(
+                            message, public_key_bytes, signature_bytes,
+                            reviewer_key_sha256,
+                        )
     objectives_met = metrics["rpo_met"] and metrics["rto_met"] and metrics["fresh"]
+    reviewer_authenticated = bool(approval)
     return {
         "schema_version": 1,
         "kind": "postgres_recovery_objective_review",
@@ -148,7 +171,11 @@ def review(policy_path, policy_sha256, receipt_path, receipt_sha256,
         "artifact_sha256": artifact_digests,
         "artifacts_verified": True,
         "objectives_met": objectives_met,
-        "reviewer_authenticated": False,
+        "reviewer_authenticated": reviewer_authenticated,
+        "reviewer_approval_valid": reviewer_authenticated and objectives_met,
+        "authenticated_reviewer": policy["reviewer"] if reviewer_authenticated else None,
+        "reviewer_key_sha256": approval.get("reviewer_key_sha256"),
+        "reviewer_signature_sha256": approval.get("reviewer_signature_sha256"),
         "production_qualified": False,
         "retention_authorized": False,
         "deletion_authorized": False,
@@ -164,13 +191,21 @@ def main():
     parser.add_argument("--artifact-root", type=Path, required=True)
     parser.add_argument("--as-of", type=int, required=True,
                         help="trusted UTC Unix timestamp for deterministic review")
+    parser.add_argument("--reviewer-public-key", type=Path,
+                        help="Ed25519 public key for the policy-named approver")
+    parser.add_argument("--reviewer-key-sha256",
+                        help="independently trusted SHA-256 of DER SubjectPublicKeyInfo")
+    parser.add_argument("--reviewer-signature", type=Path,
+                        help="64-byte Ed25519 signature over pinned policy/receipt digests and review time")
     args = parser.parse_args()
     try:
         result = review(args.policy, args.policy_sha256, args.receipt,
-                        args.receipt_sha256, args.artifact_root, args.as_of)
+                        args.receipt_sha256, args.artifact_root, args.as_of,
+                        args.reviewer_public_key, args.reviewer_key_sha256,
+                        args.reviewer_signature)
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0 if result["objectives_met"] else 1
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
         print("PostgreSQL recovery objective evidence refused", file=sys.stderr)
         return 2
 

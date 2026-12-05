@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import backup_inventory as b
+import recovery_review_signature as signature
 
 NOW = 200 * b.DAY
 
@@ -228,13 +229,103 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(blocked.returncode, 1)
         self.assertFalse(json.loads(blocked.stdout)["inventory_ready"])
 
-    def review(self):
+    def review(self, **approval):
         policy = b.canonical(self.policy)
         inventory = b.canonical(self.inventory)
         self.file("policy.json", policy)
         self.file("inventory.json", inventory)
         return b.review(self.root / "policy.json", b.digest(policy),
-                        self.root / "inventory.json", b.digest(inventory), self.root, NOW)
+                        self.root / "inventory.json", b.digest(inventory), self.root, NOW,
+                        **approval)
+
+    def signed_review_inputs(self, policy=None):
+        policy = b.canonical(self.policy if policy is None else policy)
+        inventory = b.canonical(self.inventory)
+        policy_sha = b.digest(policy)
+        inventory_sha = b.digest(inventory)
+        self.file("policy.json", policy)
+        self.file("inventory.json", inventory)
+        private = self.root / "retention-reviewer-private.pem"
+        public = self.root / "retention-reviewer-public.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(private)],
+                       check=True, capture_output=True, timeout=5)
+        subprocess.run(["openssl", "pkey", "-in", str(private), "-pubout", "-out", str(public)],
+                       check=True, capture_output=True, timeout=5)
+        der = subprocess.run(["openssl", "pkey", "-pubin", "-in", str(public), "-outform", "DER"],
+                             check=True, capture_output=True, timeout=5).stdout
+        key_sha = b.digest(der)
+        message = signature.retention_review_message(policy_sha, inventory_sha, NOW)
+        message_path = self.root / "retention-review-message.bin"
+        message_path.write_bytes(message)
+        approval_path = self.root / "retention-review.sig"
+        subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(private), "-rawin",
+                        "-in", str(message_path), "-out", str(approval_path)],
+                       check=True, capture_output=True, timeout=5)
+        return {
+            "reviewer_public_key": public,
+            "reviewer_key_sha256": key_sha,
+            "reviewer_signature": approval_path,
+            "policy_sha256": policy_sha,
+            "inventory_sha256": inventory_sha,
+        }
+
+
+    def test_signed_retention_review_authenticates_policy_reviewer_without_authorizing_deletion(self):
+        inputs = self.signed_review_inputs()
+        result = self.review(reviewer_public_key=inputs["reviewer_public_key"],
+                             reviewer_key_sha256=inputs["reviewer_key_sha256"],
+                             reviewer_signature=inputs["reviewer_signature"])
+        self.assertTrue(result["reviewer_authenticated"])
+        self.assertEqual(result["authenticated_reviewer"], self.policy["reviewer"])
+        self.assertEqual(result["reviewer_key_sha256"], inputs["reviewer_key_sha256"])
+        self.assertTrue(result["reviewer_approval_valid"])
+        self.assertFalse(result["deletion_authorized"])
+        self.assertFalse(result["production_qualified"])
+
+    def test_authenticated_retention_reviewer_does_not_approve_an_unready_inventory(self):
+        policy = dict(self.policy, max_latest_age_hours=1)
+        inputs = self.signed_review_inputs(policy=policy)
+        self.policy = policy
+        result = self.review(reviewer_public_key=inputs["reviewer_public_key"],
+                             reviewer_key_sha256=inputs["reviewer_key_sha256"],
+                             reviewer_signature=inputs["reviewer_signature"])
+        self.assertTrue(result["reviewer_authenticated"])
+        self.assertFalse(result["reviewer_approval_valid"])
+        self.assertFalse(result["deletion_authorized"])
+
+    def test_signed_retention_review_binds_both_exact_input_digests(self):
+        inputs = self.signed_review_inputs()
+        self.inventory["pairs"].reverse()
+        with self.assertRaisesRegex(ValueError, "signature verification"):
+            self.review(reviewer_public_key=inputs["reviewer_public_key"],
+                        reviewer_key_sha256=inputs["reviewer_key_sha256"],
+                        reviewer_signature=inputs["reviewer_signature"])
+
+    def test_signed_retention_review_requires_the_independently_pinned_key(self):
+        inputs = self.signed_review_inputs()
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            self.review(reviewer_public_key=inputs["reviewer_public_key"],
+                        reviewer_key_sha256="0" * 64,
+                        reviewer_signature=inputs["reviewer_signature"])
+        with self.assertRaisesRegex(ValueError, "supplied together"):
+            self.review(reviewer_public_key=inputs["reviewer_public_key"])
+
+    def test_cli_accepts_signed_retention_approval(self):
+        inputs = self.signed_review_inputs()
+        command = [sys.executable, str(Path(b.__file__).resolve()),
+                   "--policy", str(self.root / "policy.json"),
+                   "--policy-sha256", inputs["policy_sha256"],
+                   "--inventory", str(self.root / "inventory.json"),
+                   "--inventory-sha256", inputs["inventory_sha256"],
+                   "--artifact-root", str(self.root), "--as-of", str(NOW),
+                   "--reviewer-public-key", str(inputs["reviewer_public_key"]),
+                   "--reviewer-key-sha256", inputs["reviewer_key_sha256"],
+                   "--reviewer-signature", str(inputs["reviewer_signature"])]
+        result = subprocess.run(command, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        output = json.loads(result.stdout)
+        self.assertTrue(output["reviewer_authenticated"])
+        self.assertFalse(output["deletion_authorized"])
 
     def test_policy_and_inventory_remain_pinned_during_artifact_review(self):
         original = b.validate_inventory

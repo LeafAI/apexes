@@ -430,15 +430,103 @@ python3 scripts/verify_postgres_recovery_objectives.py \
 
 Exit 0 means the pinned evidence meets the supplied RPO/RTO/freshness limits;
 exit 1 means well-formed evidence misses at least one limit; exit 2 means the
-evidence is refused. The result always sets `reviewer_authenticated`,
-`production_qualified`, `retention_authorized` and `deletion_authorized` to
-false: a reviewer string and SHA-256 pin are not signatures, and this checker
-does not provision, operate or observe the production backup system. A
-production sign-off still requires authenticated reviewer approval, proof of
-the actual database and backup identities, encrypted/off-site/immutable
-retention evidence, an application-level OMS/EMS/checkpoint recovery drill,
-and operational ownership of the approved objectives. No retention or
-deletion action is exposed by this tool.
+evidence is refused. Without reviewer-signature arguments, the result sets
+`reviewer_authenticated=false`. An optional Ed25519 approval can authenticate
+the policy-named reviewer: the caller supplies the reviewer's public key, its
+SHA-256 fingerprint over DER SubjectPublicKeyInfo, and a detached 64-byte
+signature over a domain-separated statement containing the exact pinned policy
+digest, receipt digest and trusted review instant. The fingerprint must come
+from an independently maintained reviewer trust record; a key included only in the
+evidence bundle is not a trust anchor. The policy file is separately pinned,
+so its `reviewer` field identifies the approver whose key is expected. The
+receipt's `reviewer` remains the operator who performed the drill and may be a
+different person.
+
+Create or provision the reviewer's Ed25519 key outside the evidence directory.
+Keep the private key in the reviewer's protected signing environment; never
+put it in Git, CI artifacts or the evidence bundle. For a new key, the public
+key fingerprint can be calculated as follows:
+
+```sh
+openssl genpkey -algorithm ED25519 -out reviewer-private.pem
+openssl pkey -in reviewer-private.pem -pubout -out reviewer-public.pem
+openssl pkey -pubin -in reviewer-public.pem -outform DER | sha256sum
+```
+
+The paired backup-retention inventory reviewer signs a domain-separated
+statement over the exact pinned policy digest, inventory digest and trusted
+review instant. This prevents a signature from being replayed for a different
+inventory, policy revision, review time or review type:
+
+```sh
+POLICY_SHA256=$(sha256sum private/backup-policy.json | cut -d ' ' -f 1)
+INVENTORY_SHA256=$(sha256sum private/backup-inventory.json | cut -d ' ' -f 1)
+printf 'APEXES-REVIEW-SIGNATURE-V1\npostgres_backup_retention\n%s\n%s\n%s\n' \
+  "$POLICY_SHA256" "$INVENTORY_SHA256" "$TRUSTED_REVIEW_UTC_EPOCH" \
+  > private/retention-review-message.bin
+openssl pkeyutl -sign -inkey reviewer-private.pem -rawin \
+  -in private/retention-review-message.bin \
+  -out private/retention-review.sig
+python3 scripts/backup_inventory.py \
+  --policy private/backup-policy.json --policy-sha256 "$POLICY_SHA256" \
+  --inventory private/backup-inventory.json --inventory-sha256 "$INVENTORY_SHA256" \
+  --artifact-root private/backup-artifacts --as-of "$TRUSTED_REVIEW_UTC_EPOCH" \
+  --reviewer-public-key reviewer-public.pem \
+  --reviewer-key-sha256 "$TRUSTED_REVIEWER_KEY_SHA256" \
+  --reviewer-signature private/retention-review.sig
+```
+
+The retention report sets `reviewer_authenticated=true` only after checking
+the independent DER key fingerprint and the signature over those exact input
+digests and review time. It still never authorizes deletion or marks the
+backup system production-qualified.
+
+After reviewing the policy and exact recovery-objective receipt, the
+designated reviewer signs a domain-separated statement over both pinned
+digests and the trusted review instant:
+
+```sh
+printf 'APEXES-REVIEW-SIGNATURE-V1\npostgres_recovery_objectives\n%s\n%s\n%s\n' \
+  "$EXPECTED_POLICY_SHA256" "$EXPECTED_RECEIPT_SHA256" \
+  "$TRUSTED_REVIEW_UTC_EPOCH" > private/recovery-review-message.bin
+openssl pkeyutl -sign -inkey reviewer-private.pem -rawin \
+  -in private/recovery-review-message.bin \
+  -out private/reviewer-approval.sig
+```
+
+Then supply the independently trusted DER fingerprint and the signature:
+
+```sh
+python3 scripts/verify_postgres_recovery_objectives.py \
+  --policy private/postgres-recovery-policy.json \
+  --policy-sha256 "$EXPECTED_POLICY_SHA256" \
+  --receipt private/postgres-recovery-drill.json \
+  --receipt-sha256 "$EXPECTED_RECEIPT_SHA256" \
+  --artifact-root private/postgres-recovery-artifacts \
+  --as-of "$TRUSTED_REVIEW_UTC_EPOCH" \
+  --reviewer-public-key private/reviewer-public.pem \
+  --reviewer-key-sha256 "$TRUSTED_REVIEWER_KEY_SHA256" \
+  --reviewer-signature private/reviewer-approval.sig
+```
+
+The verifier accepts only Ed25519 SubjectPublicKeyInfo keys, checks the
+independent public-key fingerprint, verifies the signature over the exact
+pinned policy/receipt digests and review time, and refuses symlinks, hard links,
+nonregular files, changed metadata or a non-64-byte signature. All three reviewer arguments
+must be supplied together. A successful result reports
+`reviewer_authenticated=true`, the policy-named reviewer, and the public-key
+and signature digests. This establishes possession of the key mapped to that
+reviewer by the external trust record; it does not establish the quality of
+the review, key custody, authorization policy, revocation status or human
+identity beyond that mapping.
+
+Even with a valid signature, `production_qualified`, `retention_authorized`
+and `deletion_authorized` always remain false. The checker does not provision,
+operate or observe the production backup system. A production sign-off still
+requires proof of actual database and backup identities,
+encrypted/off-site/immutable retention evidence, an application-level
+OMS/EMS/checkpoint recovery drill, and operational ownership of the approved
+objectives. No retention or deletion action is exposed by this tool.
 
 Policy JSON has exactly these fields: `schema_version` (1), `policy_id`,
 `deployment`, `reviewer`, `max_rpo_seconds` (0–31,536,000),
