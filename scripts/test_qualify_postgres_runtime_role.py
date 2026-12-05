@@ -40,6 +40,10 @@ class RuntimeRoleHarnessTests(unittest.TestCase):
         source = (Path(__file__).parents[1] / "crates/apexes-engine/src/account_catalog.rs").read_text()
         self.assertIn("AND c.contype <> 'n'", source)
 
+    def test_promotion_schema_check_ignores_postgres_not_null_catalog_entries(self):
+        source = (Path(__file__).parents[1] / "crates/apexes-strategy-registry/src/promotion/store.rs").read_text()
+        self.assertIn("AND c.contype <> 'n'", source)
+
     def test_report_does_not_overstate_positive_or_production_qualification(self):
         report = {
             "positive_restricted_login_qualified": False,
