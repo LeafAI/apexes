@@ -157,3 +157,46 @@ authorization to trade/deploy. No network access is required.
 Ordinary CI runs the synthetic campaign tests alongside the existing
 Eastmoney observation regressions. These tests validate the offline
 review contract rather than live market behavior.
+
+## Selected campaign timing and recovery diagnostics
+
+The same independently selected campaign can be inspected without network
+access:
+
+```sh
+python3 -B scripts/review_eastmoney_timing.py evidence/campaign.json \
+  --sha256 <selected-manifest-sha256>
+```
+
+This optional report preserves the existing window validation and descriptor
+pinning through all timing calculations and final content checks. It reports
+per-scope and per-window request duration, idle time, receipt gaps, signed
+source age, successive successful source timestamp differences, and receipt
+gap minus source timestamp difference. Distributions are count, minimum,
+maximum and sum in seconds as decimal strings (empty extrema are null).
+Numbers are derived from the validated recorded JSON clock values; this
+does not restore precision lost in the original recording.
+
+For successive attempts, the wall receipt gap minus the monotonic end
+delta is reported separately. An absolute discrepancy greater than one
+second is counted as a diagnostic, not a new admission policy or proof of
+clock synchronization. Scope-transition pairs are separate from within-scope
+pairs. No monotonic subtraction crosses window boundaries; those boundaries
+retain the original campaign classification and recorded wall gaps.
+
+Each consecutive transient failure run is identified by attempt ordinal.
+The report distinguishes the request span from first failed request start to
+successful request end, the receipt span from first failure to recovery,
+and the span until the first source timestamp advancing beyond the preceding
+success. Leading failures lack a preceding source observation and are not
+credited with source advancement. Recovery may return a duplicate; separate
+failure runs may share the same later advancing observation. These are
+per-run diagnostics, not counts of independent source advances, and no
+inference of connection reconnection is made. Failure classifications are
+limited to the existing selected transport/HTTP categories.
+
+Negative source ages within the original accepted clock tolerance are
+retained, not corrected. Neither the recorded timestamps nor the response
+bodies prove source authenticity, clock synchronization, continuous coverage,
+market event emission, reconnect qualification or deployment authorization.
+Ordinary CI uses synthetic test fixtures only. Issue #231 remains in progress.
