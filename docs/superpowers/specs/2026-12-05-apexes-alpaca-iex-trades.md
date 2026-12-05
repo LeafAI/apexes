@@ -182,3 +182,85 @@ not contact Alpaca. The review validates the recorded contract, not
 the authenticity of the exit status, independent execution, raw wire
 provenance, source completeness, continuity or deployment readiness.
 Issue #236 stays in progress.
+
+## Selected subscription-epoch comparison
+
+The offline epoch reviewer permits a bounded comparison of two to four
+separately retained observation reports for the same explicit symbol and
+listing-venue scope. It is intended to support an operator's explicit
+reconnect/refusal investigation. It does not start, reconnect or retry a
+subscription, or require a successful epoch. In particular, do not use
+this command as an instruction to reopen a refused or rate-limited
+subscription; follow the provider's access and retry requirements.
+
+Prepare a private evidence directory with fixed paths:
+
+```text
+evidence/
+  epochs.json
+  epoch-01/observation.json
+  epoch-02/observation.json
+```
+
+An optional third or fourth epoch uses the same numbered path convention.
+Each observation file contains the original bounded producer JSON, not a
+regenerated report. Retain its original exit status and SHA-256 independently.
+Write an explicit version-1 manifest with the following fields (replace the
+placeholder digests with the separately retained values):
+
+```json
+{
+  "schema_version": 1,
+  "kind": "alpaca_iex_selected_epochs",
+  "epochs": [
+    {"epoch": 1, "sha256": "FIRST_SELECTED_DIGEST", "exit_status": 1},
+    {"epoch": 2, "sha256": "SECOND_SELECTED_DIGEST", "exit_status": 0}
+  ]
+}
+```
+
+The manifest and each producer file must end with LF. Select the manifest
+digest independently and review:
+
+```sh
+python3 -B scripts/review_alpaca_epochs.py \
+    --root evidence --sha256 "$EXPECTED_MANIFEST_SHA256"
+```
+
+The reviewer holds the directory and all selected child and file
+descriptors through final digest checks. The manifest is at most 4 KiB;
+each producer file is at most 8 MiB and 10,000 rows. Duplicate digests,
+arbitrary paths, changed symbol or listing scope, malformed reports,
+mismatched exit statuses and replaced evidence are refused. No files are
+discovered automatically. The existing single-observation contract is
+validated independently for every selected epoch.
+
+For each adjacent manifest entry, record the signed difference between the
+previous recorded end wall time and the next subscription start, and
+classify it as advanced, equal or regressed. Neither wall timestamps nor
+the supplied manifest order establish the real elapsed reconnect delay.
+Per-symbol source-time boundaries use the last and first retained record
+in receipt order, as well as the previous maximum and next minimum.
+An overlapping source-time range is not proof of replay or continuity;
+missing observations retain null boundary values.
+
+Cross-epoch ID accounting compares each normalized record with the first
+occurrence of its ID within the same selected symbol. A repeat in the
+first occurrence epoch is counted separately from rows repeating the ID
+in later epochs. A later record is classified as matching or differing
+from that first normalized source timestamp, price and quantity. IDs
+are not compared across symbols, and no deduplication, fill inference,
+retransmission attribution or correction reconciliation is performed.
+The per-epoch row counts and totals must reconcile exactly.
+
+A report ending in a failure remains negative evidence even if a later
+selected report appears complete. Failure classes, including access and
+rate refusals, and the next report's admission and completion are
+reported separately. No claim of a successful actual reconnect,
+rate-limit recovery, raw wire provenance, continuity, source completeness
+or deployment authorization is made.
+
+Ordinary CI runs the deterministic selected-epoch regression suite.
+Real upstream access and independent reconnect/rate-limit qualification
+still require separately authorized operator observations. Issue #236
+remains in progress.
