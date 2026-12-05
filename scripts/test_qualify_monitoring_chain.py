@@ -106,9 +106,9 @@ class ConfigurationTests(unittest.TestCase):
                 execute.return_value = subprocess.CompletedProcess([], 0,
                     "prometheus, version " + delivery.VERSION + " (revision fixture)\n", "")
                 self.assertEqual(chain.check_version(binary, "prometheus", delivery.VERSION),
-                                 binary)
+                                 binary.resolve(strict=True))
                 args, kwargs = execute.call_args
-                self.assertEqual(args[0], [str(binary), "--version"])
+                self.assertEqual(args[0], [str(binary.resolve(strict=True)), "--version"])
                 self.assertEqual(kwargs["timeout"], 5)
                 self.assertEqual(set(kwargs["env"]), {"PATH", "LC_ALL"})
                 execute.return_value.stdout = "prometheus, version 1.0.0 (fixture)"
