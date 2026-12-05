@@ -12,11 +12,15 @@ import sys
 from depth_evidence_pinning import pinned_directory, require
 import review_jetstream_failover_campaign as campaign
 import review_jetstream_recovery_suite as suite
+import review_jetstream_outage_campaign as outage_campaign
+import jetstream_outage_index_coverage as outage_coverage
 
 MANIFEST = "qualification.json"
 MAX_MANIFEST = 4096
 SYNTHETIC_DIR = "synthetic"
 ROLES = ("synthetic_suite", "external_campaign")
+V2_ROLES = (*ROLES, "outage_campaign")
+OUTAGE_DIR = "outage-campaign"
 CLAIMS = tuple(sorted(set(suite.CLAIMS) | set(campaign.CLAIMS) | {
     "cross_source_execution_verified",
     "cross_source_node_identity_verified",
@@ -34,16 +38,18 @@ def parse_manifest(raw):
             "qualification index size outside bounds")
     value = suite.decode(raw)
     campaign.external.exact(value, ("schema_version", "kind", "sha256"))
-    campaign.external.integer(value["schema_version"], 1)
+    version = value["schema_version"]
+    require(type(version) is int and version in (1, 2), "unsupported index version")
+    roles = ROLES if version == 1 else V2_ROLES
     require(value["kind"] == "selected_jetstream_qualification_index",
             "unexpected qualification index kind")
     selected = value["sha256"]
-    campaign.external.exact(selected, ROLES)
+    campaign.external.exact(selected, roles)
     for item in selected.values():
         campaign.digest(item)
-    require(len(set(selected.values())) == len(ROLES),
+    require(len(set(selected.values())) == len(roles),
             "repeated component digest")
-    return {role: selected[role] for role in ROLES}
+    return {role: selected[role] for role in roles}
 
 
 def unique_selection(digests, leaves):
@@ -183,16 +189,26 @@ def pin_selection(directory, expected):
                  for name in campaign.external.RECORDS)]
     leaves = [index_leaf, synth_manifest, ext_manifest, *synth_leaves.values(),
               *(leaf for group in ext_leaves for leaf in group)]
+    outage_selected = None
+    if "outage_campaign" in selection:
+        outage_dir = directory.child(OUTAGE_DIR)
+        outage_expected = selection["outage_campaign"]
+        outage_manifest = outage_dir.pin(outage_campaign.MANIFEST)
+        outage_selected = outage_campaign.pin_selection(outage_dir, outage_expected)
+        entries, run_leaves = outage_selected
+        digests.extend([outage_expected, *(entry["sha256"] for entry in entries)])
+        leaves.extend([outage_manifest, *run_leaves])
     unique_selection(digests, leaves)
-    return selection, synth_selected, synth_leaves, ext_selected, ext_leaves, digests, leaves
+    return (selection, synth_selected, synth_leaves, ext_selected, ext_leaves,
+            outage_selected, digests, leaves)
 
 
 def review_selection(expected, pinned):
-    selection, synth_selected, synth_leaves, ext_selected, ext_leaves, _, leaves = pinned
+    selection, synth_selected, synth_leaves, ext_selected, ext_leaves, outage_selected, _, leaves = pinned
     synthetic = suite.review_selection(selection["synthetic_suite"], synth_selected, synth_leaves)
     external = campaign.review_selection(selection["external_campaign"], ext_selected, ext_leaves)
-    return {
-        "schema_version": 1,
+    result = {
+        "schema_version": 2 if outage_selected is not None else 1,
         "kind": "offline_selected_jetstream_qualification_index_review",
         "index_sha256": expected,
         "selected_components": selection,
@@ -206,6 +222,15 @@ def review_selection(expected, pinned):
         "recorded_coverage": summarize(synthetic, external),
         **dict.fromkeys(CLAIMS, False),
     }
+    if outage_selected is not None:
+        repeated = outage_campaign.review_selection(selection["outage_campaign"], *outage_selected)
+        result["selected_outage_receipts"] = repeated["selected_receipts"]
+        result["recorded_coverage"]["outage_campaign"] = outage_coverage.summarize(repeated)
+        result["recorded_coverage"]["gap_inventory"]["outside_selected_contracts"].extend(
+            outage_coverage.OUTSIDE_CONTRACTS)
+        result.update(dict.fromkeys(outage_coverage.CLAIMS, False))
+        result.update(dict.fromkeys(outage_campaign.CLAIMS, False))
+    return result
 
 
 def selected(root, expected):

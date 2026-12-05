@@ -59,6 +59,17 @@ def leader_counts(values):
     return result
 
 
+def transitions(rows, role):
+    """Retain exact observed label pairs, including unchanged leaders."""
+    matrix = {node: dict.fromkeys(drill.NODES, 0) for node in drill.NODES}
+    for row in rows:
+        before = row["before"]["state"][role]["leader"]
+        recovered = row["after"]["recovered"][role]["leader"]
+        require(before in matrix and recovered in matrix, "unknown leader")
+        matrix[before][recovered] += 1
+    return matrix
+
+
 def summarize(rows):
     require(MIN_RUNS <= len(rows) <= MAX_RUNS, "invalid campaign size")
     return {
@@ -81,6 +92,8 @@ def summarize(rows):
         "consumer_leader_changes": sum(
             r["before"]["state"]["consumer"]["leader"] !=
             r["after"]["recovered"]["consumer"]["leader"] for r in rows),
+        "stream_leader_transitions": transitions(rows, "stream"),
+        "consumer_leader_transitions": transitions(rows, "consumer"),
         "redelivery_attempts": [r["after"]["redelivered"]["deliveries"] for r in rows],
         "minimum_quiescent_ns": min(r["quiescent_ns"] for r in rows),
         "maximum_signal_dispatch_ns": max(r["outage"]["signal_dispatch_ns"] for r in rows),
@@ -89,22 +102,33 @@ def summarize(rows):
     }
 
 
-def selected(root, expected):
+def pin_selection(directory, expected):
+    """Pin the manifest and all selected receipts for a composable review."""
     digest(expected)
+    manifest = directory.pin(MANIFEST)
+    receipts = parse_manifest(manifest.read(MAX_MANIFEST, expected))
+    require(expected not in {r["sha256"] for r in receipts}, "reused manifest digest")
+    leaves = [directory.pin(f'run-{row["run"]}.json') for row in receipts]
+    identities = [leaf.before[:2] for leaf in [manifest, *leaves]]
+    require(len(set(identities)) == len(identities), "reused receipt identity")
+    return receipts, leaves
+
+
+def review_selection(expected, receipts, leaves):
+    require(len(receipts) == len(leaves), "outage selection count mismatch")
+    rows = []
+    for row, leaf in zip(receipts, leaves):
+        value = decode(leaf.read(outage.MAX_BYTES, row["sha256"]))
+        outage.review(value)
+        rows.append(value)
+    result = summarize(rows)
+    result.update(manifest_sha256=expected, selected_receipts=receipts)
+    return result
+
+
+def selected(root, expected):
     with pinned_directory(root) as directory:
-        manifest = directory.pin(MANIFEST)
-        receipts = parse_manifest(manifest.read(MAX_MANIFEST, expected))
-        require(expected not in {r["sha256"] for r in receipts}, "reused manifest digest")
-        leaves = [directory.pin(f'run-{row["run"]}.json') for row in receipts]
-        identities = [leaf.before[:2] for leaf in [manifest, *leaves]]
-        require(len(set(identities)) == len(identities), "reused receipt identity")
-        rows = []
-        for row, leaf in zip(receipts, leaves):
-            value = decode(leaf.read(outage.MAX_BYTES, row["sha256"]))
-            outage.review(value)
-            rows.append(value)
-        result = summarize(rows)
-        result.update(manifest_sha256=expected, selected_receipts=receipts)
+        result = review_selection(expected, *pin_selection(directory, expected))
     return result
 
 

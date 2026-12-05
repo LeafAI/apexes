@@ -142,8 +142,8 @@ def selected(root, expected):
         for directory in roots.values():
             directory.recheck()
         outer.recheck()
-        return {
-            "schema_version": 1,
+        result = {
+            "schema_version": recovery["schema_version"],
             "kind": "offline_selected_jetstream_baseline_closure_review",
             "closure_sha256": expected,
             "selected_components": value,
@@ -159,6 +159,10 @@ def selected(root, expected):
             "raw_broker_addresses_emitted": False,
             **dict.fromkeys(CLAIMS, False),
         }
+        if recovery["schema_version"] == 2:
+            result.update(dict.fromkeys(index.outage_coverage.CLAIMS, False))
+            result.update(dict.fromkeys(index.outage_campaign.CLAIMS, False))
+        return result
 
 
 def main(argv=None):
