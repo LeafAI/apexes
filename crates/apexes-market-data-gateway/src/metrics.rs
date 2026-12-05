@@ -1,6 +1,8 @@
 //! Feature 10.2: bounded per-gateway metrics, independent of engine state.
 
 use crate::book_cache::CacheLimits;
+mod sessions;
+use sessions::{ClientGuard, SessionMetrics};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -27,8 +29,7 @@ pub(crate) struct GatewayMetrics {
     cached_levels: AtomicU64,
     cache_invalidations: AtomicU64,
     no_receivers: AtomicU64,
-    clients: AtomicU64,
-    connections: AtomicU64,
+    sessions: Arc<SessionMetrics>,
     lagged_clients: AtomicU64,
     skipped: AtomicU64,
     write_timeouts: AtomicU64,
@@ -62,8 +63,7 @@ impl GatewayMetrics {
             cached_levels: AtomicU64::new(0),
             cache_invalidations: AtomicU64::new(0),
             no_receivers: AtomicU64::new(0),
-            clients: AtomicU64::new(0),
-            connections: AtomicU64::new(0),
+            sessions: Arc::new(SessionMetrics::default()),
             lagged_clients: AtomicU64::new(0),
             skipped: AtomicU64::new(0),
             write_timeouts: AtomicU64::new(0),
@@ -82,10 +82,8 @@ impl GatewayMetrics {
         StreamGuard(Arc::clone(self))
     }
 
-    pub(crate) fn client_guard(self: &Arc<Self>) -> ClientGuard {
-        self.clients.fetch_add(1, Relaxed);
-        self.connections.fetch_add(1, Relaxed);
-        ClientGuard(Arc::clone(self))
+    pub(crate) fn client_guard(self: &Arc<Self>, replay_requested: bool) -> ClientGuard {
+        self.sessions.start(replay_requested)
     }
 
     pub(crate) fn received(&self) {
@@ -146,6 +144,7 @@ impl GatewayMetrics {
             .saturating_sub(self.last_forward_ms.load(Relaxed)) as f64
             / 1000.0;
         let mut result = String::new();
+        let sessions = self.sessions.snapshot();
         // Fixed metric names and no user-controlled labels or secret values.
         macro_rules! metric {
             ($name:literal, $kind:literal, $help:literal, $value:expr) => {{
@@ -293,13 +292,13 @@ impl GatewayMetrics {
             "clients",
             "gauge",
             "Active market WebSocket handlers.",
-            self.clients.load(Relaxed)
+            sessions.active()
         );
         metric!(
             "client_connections_total",
             "counter",
             "Market WebSocket handlers started.",
-            self.connections.load(Relaxed)
+            sessions.started()
         );
         metric!(
             "lagged_clients_total",
@@ -319,6 +318,7 @@ impl GatewayMetrics {
             "Outbound market WebSocket operations exceeding their write deadline.",
             self.write_timeouts.load(Relaxed)
         );
+        sessions.render(&mut result);
         result
     }
 }
@@ -327,13 +327,6 @@ pub(crate) struct StreamGuard(Arc<GatewayMetrics>);
 impl Drop for StreamGuard {
     fn drop(&mut self) {
         self.0.active.store(false, Relaxed);
-    }
-}
-
-pub(crate) struct ClientGuard(Arc<GatewayMetrics>);
-impl Drop for ClientGuard {
-    fn drop(&mut self) {
-        self.0.clients.fetch_sub(1, Relaxed);
     }
 }
 
@@ -359,7 +352,7 @@ mod tests {
         metrics.received();
         metrics.forwarded(false);
         assert!(metrics.render().contains("apexes_gateway_idle_seconds 0\n"));
-        let client = metrics.client_guard();
+        let client = metrics.client_guard(false);
         metrics.lagged(7);
         drop(client);
         drop(stream);

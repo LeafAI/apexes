@@ -159,3 +159,119 @@ async fn metrics_track_real_forwarding_lifecycle_and_rejected_depth() {
     await_metric(&client, &addr, "stream_active", 0).await;
     task.abort();
 }
+
+async fn await_sample(client: &Client, addr: &str, expected: &str) -> String {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let text = scrape(client, addr).await;
+            if text.lines().any(|line| line == expected) {
+                return text;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+fn session_sample(text: &str, suffix: &str, value: u64) {
+    let expected = format!("apexes_gateway_{suffix} {value}");
+    assert!(
+        text.lines().any(|line| line == expected),
+        "missing {expected}"
+    );
+}
+
+#[tokio::test]
+async fn real_live_and_replay_unavailable_sessions_have_separate_outcomes() {
+    let gateway = Arc::new(Gateway::new(Box::new(MockMarketDataProvider::new()), 8));
+    let client = Client::new();
+    let (addr, task) = serve(gateway, true).await;
+    let request = |suffix: &str| {
+        let mut req = format!("ws://{addr}/market{suffix}")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {MARKET_TOKEN}").parse().unwrap(),
+        );
+        req
+    };
+    let (mut live, _) = tokio_tungstenite::connect_async(request("")).await.unwrap();
+    let text = await_sample(
+        &client,
+        &addr,
+        "apexes_gateway_sessions_active{mode=\"live\"} 1",
+    )
+    .await;
+    session_sample(&text, "clients", 1);
+    session_sample(&text, "sessions_started_total{mode=\"live\"}", 1);
+    session_sample(&text, "sessions_active{mode=\"replay_requested\"}", 0);
+    // No storage reader is configured in serve(), so replay is unavailable.
+    let (_replay, _) =
+        tokio_tungstenite::connect_async(request("?replay_from=2026-01-01T00%3A00%3A00Z"))
+            .await
+            .unwrap();
+    let text = await_sample(&client,&addr,"apexes_gateway_sessions_ended_total{mode=\"replay_requested\",reason=\"replay_unavailable\"} 1").await;
+    session_sample(&text, "client_connections_total", 2);
+    session_sample(&text, "clients", 1);
+    session_sample(
+        &text,
+        "session_duration_seconds_count{mode=\"replay_requested\"}",
+        1,
+    );
+    session_sample(&text, "session_duration_seconds_count{mode=\"live\"}", 0);
+    live.close(None).await.unwrap();
+    let text = await_sample(
+        &client,
+        &addr,
+        "apexes_gateway_sessions_ended_total{mode=\"live\",reason=\"peer_close\"} 1",
+    )
+    .await;
+    session_sample(&text, "clients", 0);
+    session_sample(
+        &text,
+        "session_duration_seconds_bucket{mode=\"live\",le=\"+Inf\"}",
+        1,
+    );
+    assert!(!text.contains(MARKET_TOKEN));
+    assert!(!text.contains(TOKEN));
+    assert!(!text.contains("2026-01-01"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn refused_upgrade_does_not_enter_session_accounting() {
+    let gateway = Arc::new(Gateway::new(Box::new(MockMarketDataProvider::new()), 8));
+    let client = Client::new();
+    let (addr, task) = serve(gateway, true).await;
+    for suffix in ["", "?replay_from=2026-01-01T00%3A00%3A00Z"] {
+        let url = format!("ws://{addr}/market{suffix}");
+        assert!(tokio_tungstenite::connect_async(url).await.is_err());
+    }
+    let mut req = format!("ws://{addr}/market?replay_from=private-marker")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {MARKET_TOKEN}").parse().unwrap(),
+    );
+    assert!(tokio_tungstenite::connect_async(req).await.is_err());
+    let text = scrape(&client, &addr).await;
+    session_sample(&text, "client_connections_total", 0);
+    session_sample(&text, "clients", 0);
+    for mode in ["live", "replay_requested"] {
+        session_sample(
+            &text,
+            &format!("sessions_started_total{{mode=\"{mode}\"}}"),
+            0,
+        );
+        session_sample(
+            &text,
+            &format!("session_duration_seconds_count{{mode=\"{mode}\"}}"),
+            0,
+        );
+    }
+    assert!(!text.contains("private-marker"));
+    task.abort();
+}
