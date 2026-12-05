@@ -141,6 +141,14 @@ configuration receipt, full application-level OMS/EMS and journal recovery,
 backup retention and least-privilege role enforcement. Feature row 8.2 is not
 marked done.
 
+PostgreSQL EMS restart qualification now checks the retained Iceberg child
+journal before resuming dispatch. Every prior child must be known to the OMS
+sink and terminal before another visible slice is submitted; malformed,
+non-contiguous, duplicated, missing or over-capacity child history latches
+recovery refusal. The isolated PostgreSQL qualification exercises both safe
+resume and missing-child refusal. This closes one concrete dispatch-recovery
+case but is not a full strategy callback replay or production recovery drill.
+
 The account-wide Spot collection sequence now also queries complete
 `myTrades` history for each selected symbol after the wallet observation. It
 requires an exact match against the selected OMS fills and retains the
