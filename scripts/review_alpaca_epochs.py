@@ -118,6 +118,9 @@ class CrossEpochIDs:
         self.cross = 0
         self.cross_distinct = set()
         self.matches = Counter()
+        self.first_epoch_counts = Counter()
+        self.origin_to_later = Counter()
+        self.origin_to_later_ids = {}
 
     def add(self, epoch, trade):
         identity = trade["trade_id"]
@@ -129,6 +132,7 @@ class CrossEpochIDs:
         prior = self.first.get(identity)
         if prior is None:
             self.first[identity] = (epoch, fingerprint)
+            self.first_epoch_counts[epoch] += 1
         elif prior[0] == epoch:
             self.within += 1
         else:
@@ -136,12 +140,18 @@ class CrossEpochIDs:
             self.cross_distinct.add(identity)
             key = ID_CLASSES[0] if fingerprint == prior[1] else ID_CLASSES[1]
             self.matches[key] += 1
+            pair = prior[0], epoch
+            self.origin_to_later[pair] += 1
+            self.origin_to_later_ids.setdefault(pair, set()).add(identity)
 
     def report(self):
         require(self.count == len(self.first)+self.within+self.cross,
                 "cross-epoch identity accounting mismatch")
         require(sum(self.matches.values()) == self.cross,
                 "cross-epoch match accounting mismatch")
+        require(sum(self.first_epoch_counts.values()) == len(self.first)
+                and sum(self.origin_to_later.values()) == self.cross,
+                "epoch origin accounting mismatch")
         return {
             "recorded_rows": self.count,
             "distinct_recorded_trade_ids": len(self.first),
@@ -150,6 +160,13 @@ class CrossEpochIDs:
             "distinct_ids_repeated_across_epochs": len(self.cross_distinct),
             "cross_epoch_repeat_rows": {key:self.matches[key] for key in ID_CLASSES},
             "rows_by_epoch": {str(epoch): count for epoch, count in sorted(self.epochs.items())},
+            "first_seen_ids_by_epoch": {str(epoch):count for epoch,count in
+                                        sorted(self.first_epoch_counts.items())},
+            "first_seen_to_later_epoch": [
+                {"first_seen_epoch":a, "later_epoch":b, "repeat_rows":count,
+                 "distinct_ids":len(self.origin_to_later_ids[a,b])}
+                for (a,b),count in sorted(self.origin_to_later.items())
+            ],
         }
 
 
@@ -238,11 +255,13 @@ def selected(root, digest):
             "invalid selected manifest digest")
     with pinned_directory(root) as directory:
         entries = manifest(directory.read(MANIFEST, MAX_MANIFEST, digest))
-        # Pin all named child directories before processing their contents.
+        # Pin every selected leaf before parsing any observation. A later
+        # report may not be replaced even before its first content read.
         children = [directory.child(f"epoch-{entry['epoch']:02d}") for entry in entries]
+        leaves = [child.pin("observation.json") for child in children]
         epochs = []
-        for entry, child in zip(entries, children):
-            raw = child.read("observation.json", observation.MAX_BYTES, entry["sha256"])
+        for entry, leaf in zip(entries, leaves):
+            raw = leaf.read(observation.MAX_BYTES, entry["sha256"])
             value = decode(raw)
             result = observation.review(value, entry["exit_status"])
             epochs.append({**entry, "value":value, "review":result})

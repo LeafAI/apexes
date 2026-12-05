@@ -89,6 +89,24 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(result["cross_epoch_repeat_rows"],{
             epochs.ID_CLASSES[0]:2,epochs.ID_CLASSES[1]:1})
         self.assertEqual(result["rows_by_epoch"],{"1":2,"2":2,"3":1})
+        self.assertEqual(result["first_seen_ids_by_epoch"],{"1":1})
+        self.assertEqual(result["first_seen_to_later_epoch"],[
+            {"first_seen_epoch":1,"later_epoch":2,"repeat_rows":2,"distinct_ids":1},
+            {"first_seen_epoch":1,"later_epoch":3,"repeat_rows":1,"distinct_ids":1}])
+
+    def test_origin_matrix_does_not_reassign_later_repeats(self):
+        state = epochs.CrossEpochIDs()
+        a = trade(1,"AAPL",T1,42)["trade"]
+        b = trade(2,"AAPL",T1,43)["trade"]
+        for epoch,value in ((1,a),(2,a),(2,b),(3,a),(3,b),(3,b)):
+            state.add(epoch,value)
+        result = state.report()
+        self.assertEqual(result["first_seen_ids_by_epoch"],{"1":1,"2":1})
+        self.assertEqual(result["first_seen_to_later_epoch"],[
+            {"first_seen_epoch":1,"later_epoch":2,"repeat_rows":1,"distinct_ids":1},
+            {"first_seen_epoch":1,"later_epoch":3,"repeat_rows":1,"distinct_ids":1},
+            {"first_seen_epoch":2,"later_epoch":3,"repeat_rows":2,"distinct_ids":1}])
+        self.assertEqual(result["distinct_ids_repeated_across_epochs"],2)
 
     def test_empty_accounting(self):
         result = epochs.CrossEpochIDs().report()
@@ -249,6 +267,24 @@ class SelectedTests(unittest.TestCase):
             return result
         with patch.object(epochs,"review_epochs",side_effect=mutate),self.assertRaises(ValueError):
             self.verify()
+
+    def test_later_leaf_pinned_before_first_report_validation(self):
+        path = self.root/"epoch-02"/"observation.json"
+        original = observation.review
+        calls = 0
+        def replace_after_first(value,status):
+            nonlocal calls
+            result = original(value,status)
+            calls += 1
+            if calls == 1:
+                alternate = path.with_name("replacement")
+                alternate.write_bytes(path.read_bytes())
+                alternate.replace(path)
+            return result
+        with patch.object(observation,"review",side_effect=replace_after_first), \
+                self.assertRaises(ValueError):
+            self.verify()
+        self.assertEqual(calls,1)
 
     def test_symlinks_and_duplicate_selected_bytes_refused(self):
         path = self.root/"epoch-02"/"observation.json"

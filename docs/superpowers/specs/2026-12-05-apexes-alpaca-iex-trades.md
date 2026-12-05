@@ -227,8 +227,8 @@ python3 -B scripts/review_alpaca_epochs.py \
     --root evidence --sha256 "$EXPECTED_MANIFEST_SHA256"
 ```
 
-The reviewer holds the directory and all selected child and file
-descriptors through final digest checks. The manifest is at most 4 KiB;
+The reviewer pins all selected child directories and files before parsing
+the first observation and holds their descriptors through final digest checks. The manifest is at most 4 KiB;
 each producer file is at most 8 MiB and 10,000 rows. Duplicate digests,
 arbitrary paths, changed symbol or listing scope, malformed reports,
 mismatched exit statuses and replaced evidence are refused. No files are
@@ -251,7 +251,10 @@ in later epochs. A later record is classified as matching or differing
 from that first normalized source timestamp, price and quantity. IDs
 are not compared across symbols, and no deduplication, fill inference,
 retransmission attribution or correction reconciliation is performed.
-The per-epoch row counts and totals must reconcile exactly.
+The per-epoch row counts and totals must reconcile exactly. First-seen ID
+counts and a sparse origin-to-later-epoch matrix reconcile repeated rows
+without moving an ID's origin after a later occurrence. Distinct-ID counts
+across matrix cells are not additive when an ID appears in several epochs.
 
 A report ending in a failure remains negative evidence even if a later
 selected report appears complete. Failure classes, including access and
