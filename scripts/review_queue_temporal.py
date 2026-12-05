@@ -158,6 +158,60 @@ def chronology(rows):
     }
 
 
+def eligible_tape(samples, rows):
+    """Distinguish all retained prints from model-eligible print timing."""
+    require(len(samples) == len(rows), "eligible tape partition mismatch")
+    counts = Counter()
+    first, tail, spacing, empty = [], [], [], []
+    total_eligible = Fraction(0)
+    for sample, row in zip(samples, rows):
+        require(sample.order_id == row["order_id"], "eligible tape identity mismatch")
+        side, limit = row["side"], numeric.positive(row["limit_price"])
+        require(side in ("Buy", "Sell"), "invalid passive side")
+        eligible = []
+        volume = Fraction(0)
+        for trade in row["trades"]:
+            aggressor = trade["side"]
+            price = numeric.positive(trade["price"])
+            quantity = numeric.positive(trade["quantity"])
+            require(aggressor in ("Buy", "Sell"), "invalid aggressor")
+            if aggressor == side:
+                counts["same_side"] += 1
+            elif (side == "Buy" and price > limit or
+                  side == "Sell" and price < limit):
+                counts["opposite_side_outside_limit"] += 1
+            else:
+                counts["eligible"] += 1
+                eligible.append(trade)
+                volume = numeric.representable(volume+quantity)
+        require(volume == sample.traded, "eligible tape volume mismatch")
+        total_eligible = numeric.bounded(total_eligible+volume)
+        accepted = stamp(row["accepted_at"])
+        end = stamp(row["observed_until"])
+        tape = tape_timing({"trades":eligible},accepted,end)
+        spacing.append(tape["maximum_spacing"])
+        if eligible:
+            first.append(tape["first_print_wait"])
+            tail.append(tape["last_print_to_end"])
+        else:
+            empty.append(tape["empty_horizon"])
+    require(sum(counts.values()) == sum(len(row["trades"]) for row in rows),
+            "eligible tape row count mismatch")
+    require(len(first)+len(empty) == len(rows), "eligible order count mismatch")
+    return {
+        "rows_by_model_eligibility": {
+            key:counts[key] for key in ("same_side","opposite_side_outside_limit","eligible")
+        },
+        "sum_eligible_quantity": rational(total_eligible),
+        "orders_with_eligible_prints": len(first),
+        "orders_without_eligible_prints": len(empty),
+        "first_eligible_print_wait": distribution(first),
+        "last_eligible_print_to_end": distribution(tail),
+        "maximum_eligible_spacing_per_order_including_boundaries": distribution(spacing),
+        "no_eligible_print_observation_horizon": distribution(empty),
+    }
+
+
 def residual_runs(errors):
     """Contiguous signs in order-index order, not a time-series significance test."""
     count = Counter()
@@ -209,8 +263,10 @@ def fixed_factor_partition(samples, rows, selected):
     require(combined.signature() == whole.signature(), "chronological halves mismatch")
     runs = residual_runs(errors)
     require(runs["counts"] == whole.report()["error_directions"], "residual signs mismatch")
+    support = chronology(rows)
+    support["model_eligible_tape"] = eligible_tape(samples,rows)
     return {
-        "temporal_support": chronology(rows),
+        "temporal_support": support,
         "fixed_factor_errors": {
             "overall": whole.report(),
             "earlier_half_by_order_count": halves[0].report(),

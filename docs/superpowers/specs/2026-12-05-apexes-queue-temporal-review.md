@@ -51,6 +51,14 @@ retained prints. Maximum spacing per order also includes both boundaries; an
 empty tape contributes its entire observation horizon to this distribution.
 An empty tape may indicate inactivity or missing data; neither is inferred.
 
+Model-eligible prints are also measured separately. Each retained print is
+classified by aggressor side and limit-price eligibility; the eligible
+quantity for every order must exactly reconcile with the numerical review.
+The report distinguishes orders with no eligible prints from orders with
+no retained prints and measures eligible-print spacing and boundary waits.
+This is evidence about the isolated model's admitted input, not a claim
+about actual executions, missing trades or exchange-level coverage.
+
 Consecutive snapshot sequences are classified as advanced, equal, regressed or
 missing. Counts include only adjacent selected snapshots, not intermediate
 updates, and are not a check of native update continuity or a claim about

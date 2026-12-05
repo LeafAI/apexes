@@ -109,6 +109,40 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(tape["maximum_spacing_per_order_including_boundaries"]["p99_ns"],
                              2_000_000_000)
 
+    def test_model_eligible_tape_reconciles_both_sides(self):
+        grid = numeric.review_details(self.inputs,self.report)
+        rows = deepcopy(self.rows[:2])
+        for row in rows:
+            first = row["trades"][0]
+            same_side = dict(first, side=row["side"], trade_id="same-"+row["order_id"])
+            outside = dict(first, price="101" if row["side"]=="Buy" else "100",
+                           trade_id="outside-"+row["order_id"])
+            row["trades"].extend([same_side,outside])
+        result = temporal.eligible_tape(grid.training,rows)
+        self.assertEqual(result["rows_by_model_eligibility"],{
+            "same_side":2,"opposite_side_outside_limit":2,"eligible":2})
+        self.assertEqual(result["sum_eligible_quantity"],wire(11))
+        self.assertEqual(result["orders_with_eligible_prints"],2)
+        self.assertEqual(result["orders_without_eligible_prints"],0)
+        self.assertEqual(result["first_eligible_print_wait"]["mean_ns"],wire(10**9))
+        self.assertEqual(result["maximum_eligible_spacing_per_order_including_boundaries"]["max_ns"],
+                         2*10**9)
+
+    def test_retained_but_no_eligible_prints_and_volume_mismatch(self):
+        grid = numeric.review_details(self.inputs,self.report)
+        row = deepcopy(self.rows[0])
+        row["trades"][0]["side"] = row["side"]
+        sample = grid.training[0]
+        with self.assertRaisesRegex(ValueError,"eligible tape volume mismatch"):
+            temporal.eligible_tape([sample],[row])
+        sample = numeric.Sample(sample.order_id,sample.quantity,F(0),sample.visible,F(0))
+        result = temporal.eligible_tape([sample],[row])
+        self.assertEqual(result["rows_by_model_eligibility"]["same_side"],1)
+        self.assertEqual(result["orders_without_eligible_prints"],1)
+        self.assertEqual(result["first_eligible_print_wait"]["count"],0)
+        self.assertEqual(result["no_eligible_print_observation_horizon"]["mean_ns"],wire(3*10**9))
+        self.assertEqual(result["sum_eligible_quantity"],wire(0))
+
     def test_split_gap_is_exact_and_not_combined_into_partitions(self):
         result = temporal.diagnostics(self.inputs,self.report)
         self.assertEqual(result["split"],{
