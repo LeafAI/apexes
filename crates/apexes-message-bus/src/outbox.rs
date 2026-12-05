@@ -67,7 +67,7 @@ fn persist_checked(
     path: &Path,
     snapshot: &Snapshot,
     before_rename: impl FnOnce() -> Result<(), String>,
-) -> Result<SnapshotStamp, String> {
+) -> Result<(SnapshotStamp, Vec<u8>), String> {
     let bytes = serde_json::to_vec(snapshot).map_err(|_| "encode outbox state")?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err("outbox state exceeds byte limit".into());
@@ -90,7 +90,7 @@ fn persist_checked(
     if committed != bytes {
         return Err("journal committed snapshot differs from expected bytes".into());
     }
-    Ok(stamp)
+    Ok((stamp, bytes))
 }
 
 fn lock(path: &Path, create: bool) -> Result<JournalLock, String> {
@@ -171,6 +171,7 @@ pub struct ProducerOutbox {
     directory: PathBuf,
     lock: JournalLock,
     stamp: SnapshotStamp,
+    committed_bytes: Vec<u8>,
     scope: DurableScope,
     state: Snapshot,
     poisoned: bool,
@@ -196,7 +197,7 @@ impl ProducerOutbox {
             high_water: 0,
             pending: None,
         };
-        let stamp = persist_checked(directory, &state, || {
+        let (stamp, bytes) = persist_checked(directory, &state, || {
             file.verify(&directory.join(LOCK))?;
             match fs::symlink_metadata(directory.join(STATE)) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -204,11 +205,12 @@ impl ProducerOutbox {
             }
         })?;
         file.verify(&directory.join(LOCK))?;
-        stamp.verify_name(&directory.join(STATE))?;
+        stamp.verify_bytes(&directory.join(STATE), MAX_BYTES, &bytes)?;
         Ok(Self {
             directory: directory.into(),
             lock: file,
             stamp,
+            committed_bytes: bytes,
             scope,
             state,
             poisoned: false,
@@ -234,11 +236,12 @@ impl ProducerOutbox {
             Err(e) => return Err(format!("remove uncommitted outbox staging: {e}")),
         }
         file.verify(&directory.join(LOCK))?;
-        stamp.verify_name(&directory.join(STATE))?;
+        stamp.verify_bytes(&directory.join(STATE), MAX_BYTES, &bytes)?;
         Ok(Self {
             directory: directory.into(),
             lock: file,
             stamp,
+            committed_bytes: bytes,
             scope,
             state,
             poisoned: false,
@@ -263,24 +266,29 @@ impl ProducerOutbox {
     fn check_read(&self) -> Result<(), String> {
         self.check()?;
         self.lock.verify(&self.directory.join(LOCK))?;
-        let expected =
-            serde_json::to_vec(&self.state).map_err(|_| "encode current journal snapshot")?;
-        self.stamp
-            .verify_bytes(&self.directory.join(STATE), MAX_BYTES, &expected)?;
+        self.stamp.verify_bytes(
+            &self.directory.join(STATE),
+            MAX_BYTES,
+            &self.committed_bytes,
+        )?;
         self.lock.verify(&self.directory.join(LOCK))
     }
 
     fn commit(&mut self, state: Snapshot) -> Result<(), String> {
         self.verify_continuity()?;
         let _ = state.prepared(&self.scope)?;
-        let stamp =
-            persist_checked(&self.directory, &state, || self.check_read()).and_then(|stamp| {
+        let stamp = persist_checked(&self.directory, &state, || self.check_read()).and_then(
+            |(stamp, bytes)| {
                 self.lock.verify(&self.directory.join(LOCK))?;
-                stamp.verify_name(&self.directory.join(STATE))?;
-                Ok(stamp)
-            });
+                stamp.verify_bytes(&self.directory.join(STATE), MAX_BYTES, &bytes)?;
+                Ok((stamp, bytes))
+            },
+        );
         match stamp {
-            Ok(stamp) => self.stamp = stamp,
+            Ok((stamp, bytes)) => {
+                self.stamp = stamp;
+                self.committed_bytes = bytes;
+            }
             Err(error) => {
                 self.poisoned = true;
                 return Err(error);
