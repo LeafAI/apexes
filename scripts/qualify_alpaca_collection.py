@@ -97,15 +97,26 @@ def check_report(selection, raw, trace_raw=None):
             "observation_review": summary, "startup_review": trace}
 
 
-def selected(root, expected):
+def pin_selection(directory, expected):
     require(type(expected) is str and obs.DIGEST.fullmatch(expected), "invalid selected digest")
+    marker = manifest(directory.read("selection.json", MAX_SELECTION, expected))
+    name = "observation.json" if marker["mode"] == "single" else "reconnect.json"
+    receipt = directory.pin(name)
+    trace = directory.pin("startup.json") if marker["mode"] == "single" else None
+    return marker, receipt, trace
+
+
+def read_selection(marker, receipt, trace):
+    raw = receipt.read(obs.MAX_BYTES, marker["receipt_sha256"])
+    trace_raw = trace.read(MAX_TRACE, marker["startup_sha256"]) if trace is not None else None
+    return raw, trace_raw
+
+
+def selected(root, expected):
     with pinned_directory(root) as directory:
-        marker = manifest(directory.read("selection.json", MAX_SELECTION, expected))
-        name = "observation.json" if marker["mode"] == "single" else "reconnect.json"
-        raw = directory.read(name, obs.MAX_BYTES, marker["receipt_sha256"])
-        trace = (directory.read("startup.json", MAX_TRACE, marker["startup_sha256"])
-                 if marker["mode"] == "single" else None)
-        result = check_report(marker, raw, trace)
+        marker, receipt, trace = pin_selection(directory, expected)
+        raw, trace_raw = read_selection(marker, receipt, trace)
+        result = check_report(marker, raw, trace_raw)
     return {**result, "schema_version": 1, "kind": "offline_alpaca_iex_collection_review",
             "selection_sha256": expected, "selection": marker,
             "selected_bytes_verified": True, "binary_execution_authenticated": False,
