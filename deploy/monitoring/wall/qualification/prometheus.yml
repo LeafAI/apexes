@@ -1,0 +1,7 @@
+# Disposable qualification fixture. No external scrape targets or alert routes.
+global:
+  evaluation_interval: 1s
+rule_files:
+  - /etc/prometheus/synthetic.yml
+  - /etc/prometheus/wall-rules.yml
+scrape_configs: []
