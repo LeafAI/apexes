@@ -410,11 +410,19 @@ deployment identifier, reviewer, maximum RPO seconds, maximum RTO seconds and
 maximum evidence age. The receipt records the incident instant, recovered
 point, restore start and service-restored instant, a database-identity digest,
 and SHA-256/size bindings for the base backup, WAL archive and application
-recovery report. The checker hashes all three artifacts without extracting or
-executing them, refuses symlinks, hard links, duplicate paths/content, changed
-files, unpinned metadata, inconsistent timestamps and mismatched deployment
-identity, then reports measured RPO/RTO and whether the explicit limits were
-met.
+recovery report. Receipt schema v1 remains accepted as legacy evidence, but it
+reports `application_recovery_verified=false` because that artifact is opaque.
+Receipt schema v2 requires the application-recovery artifact to be a bounded,
+exact-schema JSON attestation. It binds the deployment, drill and database
+identity; supervisor/engine readiness and stop timestamps; OMS and EMS journal
+sequence/digest/replay outcomes; checkpoint owner/epoch/sequence/digest and
+restore outcome; and a complete, matched account-reconciliation receipt
+identity. The checker validates these fields and their cross-bindings, hashes
+the three top-level artifacts plus the four component evidence files without
+extracting or executing them, and refuses
+symlinks, hard links, duplicate paths/content, changed files, unpinned
+metadata, inconsistent timestamps and mismatched deployment identity, then
+reports measured RPO/RTO and whether the explicit limits were met.
 
 Example (all paths and digests must refer to independently retained evidence):
 
@@ -531,14 +539,79 @@ objectives. No retention or deletion action is exposed by this tool.
 Policy JSON has exactly these fields: `schema_version` (1), `policy_id`,
 `deployment`, `reviewer`, `max_rpo_seconds` (0–31,536,000),
 `max_rto_seconds` (1–31,536,000) and `max_evidence_age_days` (1–3,650).
-The receipt has exactly `schema_version` (1), `deployment`, `drill_id`,
+The receipt has exactly `schema_version` (1 or 2), `deployment`, `drill_id`,
 `reviewer`, `outcome` (`passed`), `incident_at`, `recovery_point_at`,
 `recovery_started_at`, `service_restored_at`, `database_identity_sha256` and
 `artifacts`. Each of `base_backup`, `wal_archive` and `application_recovery`
-inside `artifacts` has exactly `file`, `bytes` and `sha256`. Artifact names
-are flat ASCII filenames relative to the private artifact root; directories,
-URLs and paths are not accepted. Metadata and artifact contents are pinned
-independently by the caller-supplied SHA-256 values.
+inside `artifacts` has exactly `file`, `bytes` and `sha256`. In schema v2, the
+application-recovery file contains schema version 1 and exact `deployment`,
+`drill_id`, `database_identity_sha256`, `outcome`, `supervisor`, `oms`, `ems`,
+`checkpoint` and `account_reconciliation` fields. Supervisor evidence binds
+`session_id`, `started_at`, `engine_ready_at`, `stopped_at` and `outcome`;
+OMS/EMS evidence each binds `journal_sequence`, `journal_sha256`,
+`replay_outcome` and an `evidence` file spec; checkpoint evidence binds `owner`,
+`epoch`, `sequence`, `sha256`, `restore_outcome` and an `evidence` file spec;
+account reconciliation binds `account`, `sequence`, `receipt_sha256`,
+`complete`, `matched`, `outcome` and an `evidence` file spec. Each component
+file spec has exactly `file`, `bytes` and `sha256`; names and content digests
+must be unique across all seven evidence files. The account reconciliation
+receipt digest must equal its referenced file digest. All outcomes must be
+passed, identities and digests are validated, and supervisor timestamps must
+enclose service restoration. This is a reviewer-pinned attestation schema,
+not independent replay of the referenced journals or validation of the venue
+receipt's origin. Artifact names are flat ASCII filenames relative to the
+private artifact root; directories, URLs and paths are not accepted. Metadata
+and artifact contents are pinned independently by the caller-supplied SHA-256
+values.
+
+A schema-v2 application-recovery attestation has this shape (all identifiers,
+timestamps, sequence values, paths and digests below are illustrative):
+
+```json
+{
+  "schema_version": 1,
+  "deployment": "production-a",
+  "drill_id": "drill-2026-12-01",
+  "database_identity_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "outcome": "passed",
+  "supervisor": {
+    "session_id": "recovery-session-1",
+    "started_at": 1999996500,
+    "engine_ready_at": 1999996800,
+    "stopped_at": 1999997100,
+    "outcome": "passed"
+  },
+  "oms": {
+    "journal_sequence": 100,
+    "journal_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "replay_outcome": "passed",
+    "evidence": {"file": "oms-journal.json", "bytes": 2048, "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+  },
+  "ems": {
+    "journal_sequence": 25,
+    "journal_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "replay_outcome": "passed",
+    "evidence": {"file": "ems-journal.json", "bytes": 1024, "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
+  },
+  "checkpoint": {
+    "owner": "oms-checkpoint-owner",
+    "epoch": 7,
+    "sequence": 100,
+    "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "restore_outcome": "passed",
+    "evidence": {"file": "checkpoint.json", "bytes": 512, "sha256": "1111111111111111111111111111111111111111111111111111111111111111"}
+  },
+  "account_reconciliation": {
+    "account": "spot-main",
+    "sequence": 50,
+    "receipt_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "complete": true,
+    "matched": true,
+    "outcome": "passed",
+    "evidence": {"file": "account-reconciliation.json", "bytes": 768, "sha256": "2222222222222222222222222222222222222222222222222222222222222222"}
+  }
+}
+```
 
 RPO is calculated as `incident_at - recovery_point_at`; RTO is
 `service_restored_at - incident_at`. The four UTC Unix timestamps must be
@@ -546,8 +619,13 @@ monotonic (`recovery_point_at <= incident_at <= recovery_started_at <=
 service_restored_at`) and no later than the explicit review instant. The
 checker requires a non-empty application recovery report artifact so a
 successful physical restore cannot be mistaken for successful OMS/EMS
-application recovery. It does not parse or authenticate that report: its
-content and meaning must be reviewed by the deployment's recovery owner.
+application recovery. For receipt v1 that artifact is opaque and the output
+explicitly reports it unverified. For receipt v2 the checker parses the
+structured attestation, verifies its supervisor/engine lifecycle timestamps,
+checks OMS/EMS/checkpoint/account evidence references and hashes all referenced
+files. It still does not independently replay those journals or authenticate
+the external venue's account-reconciliation source; the deployment recovery
+owner must review the underlying evidence.
 The receipt's database identity digest must be obtained from the actual
 restored database and bound to the deployment's independently retained
 identity evidence. The checker validates digest syntax, not the truth of
