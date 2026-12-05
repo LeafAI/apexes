@@ -6,6 +6,7 @@ use apexes_core::Side;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
 pub const PLOT_POINT_LIMIT: usize = 2048;
+pub const TRADE_ACTIVITY_BUCKET_LIMIT: usize = 256;
 pub const FILL_PAGE_SIZE: usize = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +120,121 @@ impl PlotProjection {
 
     pub fn reduced(&self) -> bool {
         self.indices.len() < self.selected_samples
+    }
+}
+
+/// Bounded, direction-aware cumulative fill counts for the selected UTC
+/// sample window. Equal-time fills remain one aggregate observation rather
+/// than being assigned an invented order within the timestamp.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TradeActivityProjection {
+    pub buy_points: Vec<[f64; 2]>,
+    pub sell_points: Vec<[f64; 2]>,
+    pub buy_volume_points: Vec<[f64; 2]>,
+    pub sell_volume_points: Vec<[f64; 2]>,
+    pub selected_fills: usize,
+    pub selected_buys: usize,
+    pub selected_sells: usize,
+    pub bucket_count: usize,
+    pub active_buckets: usize,
+    pub peak_bucket_fills: usize,
+}
+
+impl TradeActivityProjection {
+    pub fn new(model: &ReportModel, range: SampleRange) -> Option<Self> {
+        if range.first > range.last || range.last >= model.equity().len() {
+            return None;
+        }
+        let window = model.sample_window(range.first, range.last)?;
+        let fills = model.fills_in_window(window);
+        let origin = model.equity()[0].0;
+        let elapsed_ns = |at: chrono::DateTime<chrono::Utc>,
+                          from: chrono::DateTime<chrono::Utc>| {
+            (at.timestamp() as i128 - from.timestamp() as i128) * 1_000_000_000
+                + at.timestamp_subsec_nanos() as i128
+                - from.timestamp_subsec_nanos() as i128
+        };
+        let span_ns = elapsed_ns(window.end, window.start);
+        if span_ns < 0 {
+            return None;
+        }
+        let bucket_count = if span_ns == 0 {
+            1
+        } else {
+            fills.len().clamp(1, TRADE_ACTIVITY_BUCKET_LIMIT)
+        };
+        let mut buys = vec![0usize; bucket_count];
+        let mut sells = vec![0usize; bucket_count];
+        for trade in fills {
+            let bucket = if span_ns == 0 {
+                0
+            } else {
+                let elapsed = elapsed_ns(trade.filled_at, window.start).clamp(0, span_ns);
+                ((elapsed * bucket_count as i128) / span_ns).clamp(0, bucket_count as i128 - 1)
+                    as usize
+            };
+            let count = match trade.side {
+                Side::Buy => &mut buys[bucket],
+                Side::Sell => &mut sells[bucket],
+            };
+            *count = count.checked_add(1)?;
+        }
+        let selected_buys: usize = buys.iter().sum();
+        let selected_sells: usize = sells.iter().sum();
+        let selected_fills = selected_buys.checked_add(selected_sells)?;
+        let active_buckets = buys
+            .iter()
+            .zip(&sells)
+            .filter(|(buy, sell)| **buy > 0 || **sell > 0)
+            .count();
+        let peak_bucket_fills = buys
+            .iter()
+            .zip(&sells)
+            .map(|(buy, sell)| buy.checked_add(*sell))
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+        let start_seconds = elapsed_ns(window.start, origin) as f64 / 1_000_000_000.0;
+        let mut buy_points = vec![[start_seconds, 0.0]];
+        let mut sell_points = vec![[start_seconds, 0.0]];
+        let mut buy_volume_points = Vec::with_capacity(bucket_count);
+        let mut sell_volume_points = Vec::with_capacity(bucket_count);
+        if span_ns == 0 {
+            // There is no timestamp information with which to order fills.
+            buy_points[0][1] = selected_buys as f64;
+            sell_points[0][1] = selected_sells as f64;
+            buy_volume_points.push([start_seconds, selected_buys as f64]);
+            sell_volume_points.push([start_seconds, selected_sells as f64]);
+        } else {
+            let span_seconds = span_ns as f64 / 1_000_000_000.0;
+            let (mut cumulative_buys, mut cumulative_sells) = (0usize, 0usize);
+            for bucket in 0..bucket_count {
+                cumulative_buys = cumulative_buys.checked_add(buys[bucket])?;
+                cumulative_sells = cumulative_sells.checked_add(sells[bucket])?;
+                let bucket_start =
+                    start_seconds + span_seconds * bucket as f64 / bucket_count as f64;
+                let bucket_end =
+                    start_seconds + span_seconds * (bucket + 1) as f64 / bucket_count as f64;
+                let bucket_midpoint = bucket_start + (bucket_end - bucket_start) / 2.0;
+                buy_volume_points.push([bucket_midpoint, buys[bucket] as f64]);
+                sell_volume_points.push([bucket_midpoint, sells[bucket] as f64]);
+                buy_points.push([bucket_end, cumulative_buys as f64]);
+                sell_points.push([bucket_end, cumulative_sells as f64]);
+            }
+        }
+        Some(Self {
+            buy_points,
+            sell_points,
+            buy_volume_points,
+            sell_volume_points,
+            selected_fills,
+            selected_buys,
+            selected_sells,
+            bucket_count,
+            active_buckets,
+            peak_bucket_fills,
+        })
     }
 }
 

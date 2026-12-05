@@ -1,4 +1,4 @@
-use super::projection::{FillCache, PlotCache};
+use super::projection::{FillCache, PlotCache, TradeActivityProjection};
 use super::{
     DrawdownEpisodes, EpisodeFilter, FillFilter, GroupFee, PLOT_POINT_LIMIT, ReportError,
     ReportModel, SampleRange,
@@ -250,6 +250,88 @@ impl ReportApp {
                     plot.line(Line::new(name, PlotPoints::from(projection.points.clone())));
                 }
             });
+        let primary_activity = TradeActivityProjection::new(&self.primary, self.plot_range)
+            .expect("validated primary sample range");
+        let comparison_activity = self.comparison.as_ref().map(|model| {
+            TradeActivityProjection::new(model, self.plot_range)
+                .expect("aligned comparison sample range")
+        });
+        ui.label(format!(
+            "Cumulative fills by side — primary: {} ({} buys, {} sells); comparison: {} ({} buys, {} sells). Counts only; no notional or fee currency conversion.",
+            primary_activity.selected_fills,
+            primary_activity.selected_buys,
+            primary_activity.selected_sells,
+            comparison_activity.as_ref().map_or(0, |activity| activity.selected_fills),
+            comparison_activity.as_ref().map_or(0, |activity| activity.selected_buys),
+            comparison_activity.as_ref().map_or(0, |activity| activity.selected_sells),
+        ));
+        Plot::new((
+            "report-trade-activity",
+            self.primary.id(),
+            self.plot_range.first,
+            self.plot_range.last,
+        ))
+        .height(150.0)
+        .legend(Legend::default())
+        .x_axis_label("Seconds from origin")
+        .y_axis_label("Cumulative fills")
+        .show(ui, |plot| {
+            plot.line(Line::new(
+                "Primary buys",
+                PlotPoints::from(primary_activity.buy_points.clone()),
+            ));
+            plot.line(Line::new(
+                "Primary sells",
+                PlotPoints::from(primary_activity.sell_points.clone()),
+            ));
+            if let Some(activity) = &comparison_activity {
+                plot.line(Line::new(
+                    "Comparison buys",
+                    PlotPoints::from(activity.buy_points.clone()),
+                ));
+                plot.line(Line::new(
+                    "Comparison sells",
+                    PlotPoints::from(activity.sell_points.clone()),
+                ));
+            }
+        });
+        ui.label(format!(
+            "Fill activity density — primary: {} active buckets, peak {} fills/bucket; comparison: {} active buckets, peak {} fills/bucket.",
+            primary_activity.active_buckets,
+            primary_activity.peak_bucket_fills,
+            comparison_activity.as_ref().map_or(0, |activity| activity.active_buckets),
+            comparison_activity.as_ref().map_or(0, |activity| activity.peak_bucket_fills),
+        ));
+        Plot::new((
+            "report-trade-activity-density",
+            self.primary.id(),
+            self.plot_range.first,
+            self.plot_range.last,
+        ))
+        .height(125.0)
+        .legend(Legend::default())
+        .x_axis_label("Seconds from origin")
+        .y_axis_label("Fills per time bucket")
+        .show(ui, |plot| {
+            plot.line(Line::new(
+                "Primary buy volume",
+                PlotPoints::from(primary_activity.buy_volume_points.clone()),
+            ));
+            plot.line(Line::new(
+                "Primary sell volume",
+                PlotPoints::from(primary_activity.sell_volume_points.clone()),
+            ));
+            if let Some(activity) = &comparison_activity {
+                plot.line(Line::new(
+                    "Comparison buy volume",
+                    PlotPoints::from(activity.buy_volume_points.clone()),
+                ));
+                plot.line(Line::new(
+                    "Comparison sell volume",
+                    PlotPoints::from(activity.sell_volume_points.clone()),
+                ));
+            }
+        });
         ui.add(
             egui::Slider::new(&mut self.sample, 0..=self.primary.equity().len() - 1)
                 .text("Exact sample index"),

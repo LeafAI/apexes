@@ -12,6 +12,6 @@ pub use episodes::{DrawdownEpisode, DrawdownEpisodes, EPISODE_PAGE_SIZE, Episode
 pub use model::{FillAttribution, FillWindow, ReportError, ReportModel, TradeRow};
 pub use projection::{
     FILL_PAGE_SIZE, FillFilter, FillSelection, PLOT_POINT_LIMIT, PlotProjection, PlotSeries,
-    SampleRange,
+    SampleRange, TRADE_ACTIVITY_BUCKET_LIMIT, TradeActivityProjection,
 };
 pub use view::ReportApp;

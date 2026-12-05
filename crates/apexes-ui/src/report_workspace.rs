@@ -339,6 +339,12 @@ mod tests {
                 .next()
                 .is_some()
         );
+        assert!(
+            harness
+                .query_all_by_label_contains("Cumulative fills by side")
+                .next()
+                .is_some()
+        );
     }
     struct BuyOnceStrategy {
         bought: bool,
