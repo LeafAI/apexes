@@ -48,12 +48,21 @@ PYTHONPATH="$tmp/site" python3 -B scripts/review_jetstream_crash.py --root "$tmp
 # Complete same-host three-replica process outage; the retained state must
 # recover without provisioning replacement streams or consumers.
 PYTHONPATH="$tmp/site" python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_jetstream_cluster_outage.py
+PYTHONPATH="$tmp/site" python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_jetstream_outage_campaign.py
 PYTHONPATH="$tmp/site" python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_jetstream_recovery_suite.py
 PYTHONPATH="$tmp/site" python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_jetstream_qualification_index.py
 PYTHONPATH="$tmp/site" python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_jetstream_baseline_closure.py
 mkdir "$tmp/cluster-outage-evidence"
 PYTHONPATH="$tmp/site" python3 -B scripts/qualify_jetstream_cluster_outage.py --nats-server "$tmp/nats-server" | tee "$tmp/cluster-outage-evidence/outage.json"
 PYTHONPATH="$tmp/site" python3 -B scripts/review_jetstream_cluster_outage.py --root "$tmp/cluster-outage-evidence" --sha256 "$(selected_digest "$tmp/cluster-outage-evidence/outage.json")"
+# Opt-in repeated same-host recovery qualification; the ordinary CI drill
+# remains unchanged to avoid multiplying broker startup latency on every PR.
+if [[ "${APEXES_JETSTREAM_OUTAGE_CAMPAIGN:-0}" == 1 ]]; then
+    PYTHONPATH="$tmp/site" python3 -B scripts/qualify_jetstream_outage_campaign.py \
+        --nats-server "$tmp/nats-server" --runs 2 --output "$tmp/outage-campaign"
+    PYTHONPATH="$tmp/site" python3 -B scripts/review_jetstream_outage_campaign.py \
+        --root "$tmp/outage-campaign" --sha256 "$(selected_digest "$tmp/outage-campaign/campaign.json")"
+fi
 if [[ "${1:-}" == --rust ]]; then
     command -v openssl >/dev/null
     APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-message-bus --locked --test jetstream_connection -- --ignored --test-threads=1

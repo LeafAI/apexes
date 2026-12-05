@@ -44,6 +44,17 @@ def require(condition, message):
         raise ValueError(message)
 
 
+class StageFailure(RuntimeError):
+    """Bounded diagnostic with a fixed stage name, never broker URLs or tokens."""
+
+
+async def stage(label, operation):
+    try:
+        return await operation
+    except (asyncio.TimeoutError, nats.errors.Error) as error:
+        raise StageFailure(f"{label}: {type(error).__name__}") from error
+
+
 def body(sequence):
     return f"outage-market-{sequence}".encode("ascii")
 
@@ -71,16 +82,16 @@ def consumer_config(name):
 
 
 async def publish(js, sequence, duplicate=False):
-    ack = await js.publish(SUBJECT, body(sequence), timeout=5,
+    ack = await stage(f"publish sequence {sequence}", js.publish(SUBJECT, body(sequence), timeout=5,
                            headers={"Nats-Msg-Id": identity(sequence),
-                                    "Nats-Expected-Stream": STREAM})
+                                    "Nats-Expected-Stream": STREAM}))
     require(ack.stream == STREAM and ack.seq == sequence
             and (ack.duplicate is True) == duplicate, "unexpected publication")
     return {"sequence": sequence, "duplicate": duplicate}
 
 
 async def fetch(sub, sequence, consumer, *, redelivered=False):
-    rows = await sub.fetch(1, timeout=12)
+    rows = await stage(f"fetch {consumer} sequence {sequence}", sub.fetch(1, timeout=12))
     require(len(rows) == 1, "unexpected delivery count")
     msg = rows[0]
     meta = msg.metadata
@@ -132,13 +143,20 @@ def consumer_matches(info, name, floor, pending, unconsumed):
             and replicas.current_cluster(info, set(NODES)))
 
 
+async def observe(label, operation, predicate):
+    # Read-only observation may be repeated by the existing bounded poller.
+    # Do not repeat mutating publish, acknowledgement, or provision operations.
+    try:
+        return await replicas.wait_for(operation, predicate, label)
+    except RuntimeError as error:
+        raise StageFailure(f"{label}: {type(error).__name__}") from error
+
+
 async def snapshot(js, count, floor, pending, unconsumed):
-    stream = await replicas.wait_for(lambda: js.stream_info(STREAM),
-                                    lambda i: stream_matches(i, count),
-                                    "complete retained stream")
-    consumer = await replicas.wait_for(lambda: js.consumer_info(STREAM, DURABLE),
-                                       lambda i: consumer_matches(i, DURABLE, floor, pending, unconsumed),
-                                       "complete retained consumer")
+    stream = await observe(f"retained stream count {count}", lambda: js.stream_info(STREAM),
+                           lambda i: stream_matches(i, count))
+    consumer = await observe(f"retained consumer floor {floor}", lambda: js.consumer_info(STREAM, DURABLE),
+                             lambda i: consumer_matches(i, DURABLE, floor, pending, unconsumed))
     return {"messages": count, "first_sequence": stream.state.first_seq,
             "last_sequence": stream.state.last_seq, "stream": cluster_record(stream),
             "consumer": {**cluster_record(consumer), "ack_floor": consumer.ack_floor.stream_seq,
@@ -147,7 +165,7 @@ async def snapshot(js, count, floor, pending, unconsumed):
 
 
 async def provision(js):
-    await replicas.wait_for(js.account_info, lambda _: True, "metadata leader")
+    await observe("metadata leader", js.account_info, lambda _: True)
     # Reuse the existing placement retry policy: only retry an explicit
     # placement refusal, never an ambiguous timeout or a different error.
     from nats.js.errors import APIError
@@ -160,17 +178,17 @@ async def provision(js):
             if exc.err_code != 10005 or time.monotonic() >= deadline:
                 raise
             await asyncio.sleep(0.5)
-    await js.add_consumer(STREAM, config=consumer_config(DURABLE))
+    await stage("provision durable consumer", js.add_consumer(STREAM, config=consumer_config(DURABLE)))
 
 
 async def before_outage(js):
     await provision(js)
     published = [await publish(js, i) for i in (1, 2, 3)]
-    sub = await js.pull_subscribe_bind(stream=STREAM, consumer=DURABLE)
+    sub = await stage("bind durable consumer", js.pull_subscribe_bind(stream=STREAM, consumer=DURABLE))
     first, first_record = await fetch(sub, 1, DURABLE)
-    await first.ack_sync(timeout=5)
+    await stage("ack durable sequence 1", first.ack_sync(timeout=5))
     second, second_record = await fetch(sub, 2, DURABLE)
-    await second.ack_sync(timeout=5)
+    await stage("ack durable sequence 2", second.ack_sync(timeout=5))
     _, pending = await fetch(sub, 3, DURABLE)
     state = await snapshot(js, 3, 2, 1, 0)
     return {"publications": published, "acked": [first_record, second_record],
@@ -198,25 +216,24 @@ async def after_outage(js):
     # the original recovered stream and durable consumer on all replicas.
     recovered = await snapshot(js, 3, 2, 1, 0)
     duplicate = [await publish(js, i, duplicate=True) for i in (1, 3)]
-    sub = await js.pull_subscribe_bind(stream=STREAM, consumer=DURABLE)
+    sub = await stage("bind durable consumer", js.pull_subscribe_bind(stream=STREAM, consumer=DURABLE))
     message, redelivered = await fetch(sub, 3, DURABLE, redelivered=True)
-    await message.ack_sync(timeout=5)
+    await stage("ack redelivered sequence 3", message.ack_sync(timeout=5))
     fresh = await publish(js, 4)
     message, last = await fetch(sub, 4, DURABLE)
-    await message.ack_sync(timeout=5)
+    await stage("ack durable sequence 4", message.ack_sync(timeout=5))
     final = await snapshot(js, 4, 4, 0, 0)
     await empty(sub)
-    await js.add_consumer(STREAM, config=consumer_config(REPLAY))
-    replay = await js.pull_subscribe_bind(stream=STREAM, consumer=REPLAY)
+    await stage("provision replay consumer", js.add_consumer(STREAM, config=consumer_config(REPLAY)))
+    replay = await stage("bind replay consumer", js.pull_subscribe_bind(stream=STREAM, consumer=REPLAY))
     observed = []
     for i in (1, 2, 3, 4):
         message, record = await fetch(replay, i, REPLAY)
-        await message.ack_sync(timeout=5)
+        await stage(f"ack replay sequence {i}", message.ack_sync(timeout=5))
         observed.append(record)
     await empty(replay)
-    await replicas.wait_for(lambda: js.consumer_info(STREAM, REPLAY),
-                            lambda i: consumer_matches(i, REPLAY, 4, 0, 0),
-                            "fully replicated replay cursor")
+    await observe("fully replicated replay cursor", lambda: js.consumer_info(STREAM, REPLAY),
+                  lambda i: consumer_matches(i, REPLAY, 4, 0, 0))
     return {"recovered": recovered, "duplicates": duplicate, "fresh": fresh,
             "redelivered": redelivered, "last": last, "final": final, "replayed": observed}
 
@@ -249,7 +266,7 @@ async def run(binary):
             configs, urls = cluster_files(root, logs)
             for name in NODES:
                 processes[name] = baseline.start_server(binary, configs[name], logs[name])
-            nc = await baseline.connect(processes[NODES[0]], urls[NODES[0]])
+            nc = await stage("connect isolated cluster", baseline.connect(processes[NODES[0]], urls[NODES[0]]))
             try:
                 before = await before_outage(nc.jetstream(timeout=5))
                 started = time.monotonic_ns()
@@ -264,7 +281,7 @@ async def run(binary):
             # Reopen the same per-node files/stores, never reset or recreate them.
             for name in NODES:
                 processes[name] = baseline.start_server(binary, configs[name], logs[name])
-            nc = await baseline.connect(processes[NODES[0]], urls[NODES[0]])
+            nc = await stage("connect isolated cluster", baseline.connect(processes[NODES[0]], urls[NODES[0]]))
             try:
                 after = await after_outage(nc.jetstream(timeout=5))
             finally:
@@ -303,6 +320,9 @@ def main():
         require(subprocess.check_output([binary, "--version"], text=True, timeout=5).strip()
                 == SERVER, "wrong broker version")
         result = asyncio.run(asyncio.wait_for(run(binary), timeout=DEADLINE))
+    except StageFailure as error:
+        print("JetStream cluster outage qualification refused: " + str(error), file=sys.stderr)
+        return 1
     except (ValueError, OSError, RuntimeError, AssertionError, asyncio.TimeoutError,
             nats.errors.Error, subprocess.SubprocessError) as error:
         print("JetStream cluster outage qualification refused: " + type(error).__name__, file=sys.stderr)
