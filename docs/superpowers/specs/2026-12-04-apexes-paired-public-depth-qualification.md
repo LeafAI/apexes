@@ -165,3 +165,43 @@ reselected contradictory segment reports. The opt-in paired capture
 workflow runs this reviewer on actual retained evidence before upload
 and retains its separate report. A failed accounting review prevents
 successful artifact publication.
+
+## Independent normalized retained book reconstruction
+
+```sh
+python3 -B scripts/review_depth_book.py evidence/capture \
+  --sha256 <selected-pair-sha256>
+```
+
+The stricter reviewer retains the journal accounting and paired selection
+checks while reconstructing each market's normalized depth with a fresh
+price map per snapshot. Bid and ask changes are absolute upserts; zero
+delta quantity deletes a level (an absent delete is counted separately).
+Snapshot quantities must be strictly positive. It checks exact bounded
+decimal values, unique sorted prices, native links, nonempty uncrossed
+books after applying both sides, and the collector's per-side book limit.
+Invalidations discard both maps; no state is carried across segments.
+
+The report includes level-operation counts, snapshot and increment counts,
+per-segment depth level extrema, best-price and best-level change counts,
+last top levels, spread extrema and recorded observation spans/gaps in
+nanoseconds. Exact fractions are reduced numerator and positive denominator
+strings. Best-level changes include quantity-only changes; snapshot resets
+are not credited as changes across segments. A repeated observation time
+can produce a zero gap. No missing observations are imputed.
+
+The bounded review accepts up to 500,000 events and two million normalized
+level rows per market, 1,000 snapshot levels per side, 100,000 delta
+levels per side per event, and 20,000 active levels per side. Larger
+evidence may be refused by this optional review even if otherwise valid.
+The best-price heaps are compacted to keep lazy deletion metadata bounded.
+Both selected market closures remain pinned through reconstruction and
+final content checks. The opt-in paired qualification workflow retains
+the successful review alongside the existing evidence.
+
+This reconstructs only retained normalized levels, not original exchange
+frames or unseen liquidity. It does not establish exchange tick/lot
+alignment, continuous market coverage, Rust execution replay equivalence,
+collector authenticity, upstream completeness or deployment authorization.
+Ordinary CI tests synthetic evidence; actual paired acquisition and
+independent reference coverage remain outstanding under #248.

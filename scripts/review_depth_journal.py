@@ -210,7 +210,7 @@ def inspect(bundle, raw, selection):
             "last_observed_at": events[-1]["Depth"]["timestamp"]}
 
 
-def verify(root, selected):
+def verify(root, selected, *, bundle_inspector=None):
     require(review.valid_digest(selected), "invalid pair digest")
     with pinned_directory(root) as directory:
         pair = paired.validate_pair(acquisition.parse_json(directory.read(paired.PAIR_NAME, paired.MAX_PAIR_BYTES, selected)))
@@ -220,7 +220,7 @@ def verify(root, selected):
         for entry, leaf in zip(pair["markets"], prepared):
             def inspect_selected(bundle, raw, selection):
                 results.append({"market": entry["market"], "selection_sha256": entry["selection_sha256"],
-                                **inspect(bundle, raw, selection)})
+                                **(bundle_inspector or inspect)(bundle, raw, selection)})
             actual = review.verify_prepared(leaf, instrument_validator=paired.validate_instrument_value,
                                             bundle_validator=inspect_selected)
             require(all(actual[key] == entry[key] for key in paired.ENTRY_FIELDS)

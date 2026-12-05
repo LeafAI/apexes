@@ -149,3 +149,40 @@ replacement, final rehash under coalesced stat metadata, strict
 manifest admission, missing coverage, separate discrepancies and
 redacted output. No real service configuration, tokens or audit logs
 are required.
+
+## Shared credential admission (11.2)
+
+Both protected engine and gateway HTTP/WS routes use the same bearer
+header admission routine. Exactly one Authorization header is required;
+multiple values (including identical values) or comma-combined values
+are refused before hashing or identity lookup. The existing case-sensitive
+Bearer scheme and surrounding ASCII space/tab handling are preserved.
+Empty, oversized or non-visible credential bytes are refused. Direct
+programmatic constructors still support short test fixture tokens; real
+configuration uses the bounded validator.
+
+Configured tokens must be 16–4096 visible ASCII bytes excluding commas.
+Named engine identities have at most 256 ASCII name bytes and the combined
+named/shared set at most 512 identities. The names shared, anonymous and
+unauthenticated are reserved for system audit attribution. Colon-bearing
+tokens remain supported. The bounds constrain hashing, identity lookup and
+audit compatibility; they do not establish adequate credential entropy.
+
+Gateway startup now distinguishes a missing APEXES_GATEWAY_TOKEN from a
+present malformed, blank or non-Unicode value: only absence selects the
+previous intentionally unauthenticated mode. Invalid configured values
+fail startup before connecting to upstream market data. To intentionally
+run an unauthenticated local gateway, unset the variable rather than
+setting it to an empty string. Gateway metrics file tokens use the same
+syntax validator; DEX history continues to require a valid configured
+gateway bearer and audit sink. Engine environment blank handling remains
+unchanged for compatibility with its existing optional-control contract;
+live engine startup retains its separate required-token gate.
+
+Tests cover duplicate headers in both orders and identical duplicates,
+combined values, malformed bytes, length and identity bounds, error
+redaction, and authorization decisions on actual loopback engine and
+gateway HTTP/WS routes. Refused requests retain anonymous/denied audit
+attribution rather than arbitrarily selecting an authenticated role.
+This increment is not hot token rotation, per-instrument permissions,
+production TLS verification, user administration or complete 11.2.
