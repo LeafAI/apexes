@@ -369,12 +369,21 @@ def qualify_degraded_states(base, engine_a, engine_b, engine_stale, gateway, pro
         process, log, message="missing or stale feed metric remained visible as current")
 
     gateway.set_state(denied=True)
+    gateway_up = wait_for(
+        lambda: (lambda values: values if values.get(gateway.address) == 0 else None)(
+            by_instance(query(base, 'up{job="apexes-gateway"}'))),
+        process, log, message="unauthorized gateway scrape was not observed")
     unavailable_gateway = wait_for(
         lambda: (lambda values: values if values.get(gateway.address) == 0 else None)(
             by_instance(query(base, gateway_state_expr))),
         process, log, message="unauthorized gateway scrape was not marked unknown")
-    wait_for(lambda: [] if not query(base, "apexes_wall:gateway_received_per_second") else None,
-             process, log, message="failed gateway scrape leaked stale throughput into the wall")
+    wait_for(
+        lambda: (lambda values: values if gateway.address not in values else None)(
+            by_instance(query(base, 'apexes_wall:scrape_fresh{job="apexes-gateway"}'))),
+        process, log, message="failed gateway scrape remained marked fresh")
+    wait_for(
+        lambda: [] if not query(base, "apexes_wall:gateway_received_per_second") else None,
+        process, log, message="failed gateway scrape leaked stale throughput into the wall")
     return {
         "degraded_engine": degraded_engine,
         "degraded_gateway": degraded_gateway,
