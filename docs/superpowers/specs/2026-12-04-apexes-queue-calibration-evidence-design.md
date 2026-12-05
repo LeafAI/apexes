@@ -148,3 +148,50 @@ additional numeric review artifact. A successful comparison does not
 attest the selected executable, validate labels against a venue,
 prove an empirical queue model, qualify a live setting or authorize
 trading. The existing exact-binary replay remains a separate check.
+
+## Exact fit geometry and fixed baseline diagnostics
+
+The optional diagnostic report uses the same pinned selection and fully
+validated rational arithmetic grid. It does not change the model, select
+another factor, execute a binary, or access market/order systems.
+
+```sh
+python3 -B scripts/review_queue_fit_diagnostics.py evidence/selection \
+  --sha256 <trusted-selection-sha256>
+```
+
+For quantity q, eligible volume t, visible ahead v and supplied label y,
+the algebraic prediction is min(q, max(0, t - v*f)), with f in [0,1].
+The reviewer intersects each observation's closed exact-fit interval with
+[0,1]. A zero label requires f >= t/v, a full label requires
+f <= (t-q)/v, and a partial label fixes f = (t-y)/v. With zero visible
+ahead, the prediction is constant: either all factors fit or none do.
+The intersection over a partition is reported as a closed interval or
+null when no common exact fit exists. A feasible rational point need not
+be a configured grid factor or exactly representable as Rust Decimal.
+This is an algebraic diagnostic, not a continuous optimization or
+execution of an off-grid model. Individual feasibility does not imply
+a common factor.
+
+For training the report enumerates exact grid minima and factors within
+the existing numeric rounding band, the next distinct loss gap (null
+for a flat grid), and the selected factor's excess loss. For each of
+training and holdout it separately records fill-label composition,
+individual fit categories, shared exact-fit geometry, factor-insensitive
+observations, mean endpoint span, selected prediction error direction and
+signed error. It compares the unchanged training-selected factor with
+two predefined endpoints: no visible queue (0) and full visible queue
+(1). Differences are selected loss minus baseline loss; negative values
+favor the selected factor on that partition. Only the training-selected
+factor and these two fixed baselines are scored on holdout; holdout
+geometry is descriptive and must not be used to tune a replacement.
+
+Fractions are reduced signed numerator and positive denominator strings,
+rather than approximate decimal displays. The diagnostics inherit the
+selected input and rational work bounds and additionally bound the three
+score passes per observation. The selected file descriptors remain
+pinned through all calculations and final sequential digest checks.
+CI retains the diagnostic report from the actual synthetic CLI output.
+Neither a zero error nor a unique algebraic fit is statistical
+identification, independent source coverage, empirical validation or
+authorization to trade. F03.02 remains in progress.
