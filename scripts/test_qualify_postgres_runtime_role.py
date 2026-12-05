@@ -31,6 +31,10 @@ class RuntimeRoleHarnessTests(unittest.TestCase):
         for forbidden in ("CREATE ROLE", "ALTER TABLE", "DROP ROLE", "PASSWORD", "GRANT ALL"):
             self.assertNotIn(forbidden, script.upper())
 
+    def test_catalog_schema_check_ignores_postgres_not_null_catalog_entries(self):
+        source = (Path(__file__).parents[1] / "crates/apexes-engine/src/account_catalog.rs").read_text()
+        self.assertIn("AND c.contype <> 'n'", source)
+
     def test_report_does_not_overstate_positive_or_production_qualification(self):
         report = {
             "positive_restricted_login_qualified": False,
