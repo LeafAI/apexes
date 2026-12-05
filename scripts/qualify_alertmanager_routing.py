@@ -83,7 +83,7 @@ class Capture:
         self.expected = dict(expected if expected is not None else
                              {PAGE: "page", STALE: "page", WARN: "warn"})
 
-    def observe(self, receiver, payload):
+    def decode_batch(self, receiver, payload):
         require(receiver in ("page", "warn", "default"), "unexpected webhook route")
         require(type(payload) is dict and payload.get("receiver") == receiver,
                 "incorrect receiver")
@@ -118,9 +118,14 @@ class Capture:
         require(len({item[0] for item in observed}) == len(observed), "duplicate alert")
         require(payload["status"] == ("firing" if any(item[1] == "firing"
                 for item in observed) else "resolved"), "group status mismatch")
+        return receiver, group["instance"], tuple(observed)
+
+    def observe(self, receiver, payload):
+        batch = self.decode_batch(receiver, payload)
         with self.lock:
             require(len(self.batches) < MAX_BATCHES, "webhook capacity exceeded")
-            self.batches.append((receiver, group["instance"], tuple(observed)))
+            self.batches.append(batch)
+        return 200
 
     def fail(self):
         with self.lock:
@@ -151,13 +156,14 @@ class Handler(BaseHTTPRequestHandler):
             require(self.headers.get_content_type() == "application/json", "invalid media type")
             body = self.rfile.read(length)
             require(len(body) == length, "incomplete body")
-            self.server.capture.observe(self.path.removeprefix("/"),
+            status = self.server.capture.observe(self.path.removeprefix("/"),
                 json.loads(body.decode("utf-8"), object_pairs_hook=unique_pairs))
+            require(status in (200, 503), "invalid fixture response")
         except (ValueError, OSError, KeyError, TypeError, RecursionError, OverflowError):
             self.server.capture.fail()
             self.send_response(400)
         else:
-            self.send_response(200)
+            self.send_response(status)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
