@@ -1,7 +1,10 @@
 //! Bounded Unix-local idempotent receipt journal. The durable application
 //! effect provided here is the retained event itself, not arbitrary effects.
 use crate::journal_files::{self, JournalLock};
-use crate::{durable::DurableScope, jetstream_consumer::Delivery};
+use crate::{
+    durable::DurableScope,
+    jetstream_consumer::{AckFailure, Delivery},
+};
 use apexes_core::MarketEvent;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -98,6 +101,59 @@ fn persist(path: &Path, state: &Snapshot) -> Result<(), String> {
 pub enum CommitOutcome {
     Appended,
     AlreadyCommitted,
+}
+
+/// Local journal confirmation and delivery coordinates. These are scoped to
+/// the bound producer, stream and consumer, not global identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedDelivery {
+    pub outcome: CommitOutcome,
+    pub producer_sequence: u64,
+    pub stream_sequence: u64,
+    pub delivery_count: i64,
+    pub committed_high_water: u64,
+}
+
+/// A failed commit-and-ack operation. Only AckUnconfirmed proves that the
+/// local journal already contains the exact delivery. Neither ACK failure
+/// variant establishes the broker's final acknowledgment state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitAckFailure {
+    /// The local commit was refused; no ACK was attempted.
+    CommitRefused(String),
+    /// Persistence may have changed the disk state; reopen explicitly before use.
+    /// No ACK was attempted, even if bytes were committed.
+    PersistenceUncertain(String),
+    /// The local commit succeeded, but the broker confirmation was not observed.
+    AckUnconfirmed {
+        committed: CommittedDelivery,
+        failure: AckFailure,
+    },
+}
+
+impl std::fmt::Display for CommitAckFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CommitRefused(reason) | Self::PersistenceUncertain(reason) => f.write_str(reason),
+            Self::AckUnconfirmed { failure, .. } => std::fmt::Display::fmt(failure, f),
+        }
+    }
+}
+
+impl std::error::Error for CommitAckFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::AckUnconfirmed { failure, .. } => Some(failure),
+            Self::CommitRefused(_) | Self::PersistenceUncertain(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DeliveryCoordinates {
+    producer_sequence: u64,
+    stream_sequence: u64,
+    delivery_count: i64,
 }
 
 /// A private, exclusively owned journal starting at producer sequence 1.
@@ -209,9 +265,53 @@ impl ConsumerInbox {
         &mut self,
         delivery: Delivery<'_>,
     ) -> Result<CommitOutcome, String> {
-        let outcome = self.commit(&delivery)?;
-        delivery.ack().await?;
-        Ok(outcome)
+        self.commit_and_ack_observed(delivery)
+            .await
+            .map(|committed| committed.outcome)
+            .map_err(|failure| failure.to_string())
+    }
+
+    /// Return precise local commit coordinates only after the broker confirms
+    /// the ACK, or retain them in AckUnconfirmed on an ambiguous ACK failure.
+    /// Commit errors never poll the ACK future. Cancellation after committing
+    /// can leave an unconfirmed ACK; reopen/reconcile without assuming failure.
+    pub async fn commit_and_ack_observed(
+        &mut self,
+        delivery: Delivery<'_>,
+    ) -> Result<CommittedDelivery, CommitAckFailure> {
+        let coordinates = DeliveryCoordinates {
+            producer_sequence: delivery.sequence(),
+            stream_sequence: delivery.stream_sequence(),
+            delivery_count: delivery.deliveries(),
+        };
+        let result = self.commit(&delivery);
+        self.finish_ack(coordinates, result, delivery.ack_observed())
+            .await
+    }
+
+    async fn finish_ack(
+        &self,
+        coordinates: DeliveryCoordinates,
+        result: Result<CommitOutcome, String>,
+        ack: impl std::future::Future<Output = Result<(), AckFailure>>,
+    ) -> Result<CommittedDelivery, CommitAckFailure> {
+        let outcome = result.map_err(|reason| {
+            if self.poisoned {
+                CommitAckFailure::PersistenceUncertain(reason)
+            } else {
+                CommitAckFailure::CommitRefused(reason)
+            }
+        })?;
+        let committed = CommittedDelivery {
+            outcome,
+            producer_sequence: coordinates.producer_sequence,
+            stream_sequence: coordinates.stream_sequence,
+            delivery_count: coordinates.delivery_count,
+            committed_high_water: self.state.payloads.len() as u64,
+        };
+        ack.await
+            .map_err(|failure| CommitAckFailure::AckUnconfirmed { committed, failure })?;
+        Ok(committed)
     }
 
     fn append(&mut self, sequence: u64, payload: &[u8]) -> Result<CommitOutcome, String> {
@@ -507,5 +607,247 @@ mod tests {
             CommitOutcome::AlreadyCommitted
         );
         assert_eq!(inbox.high_water().unwrap(), MAX_EVENTS as u64);
+    }
+
+    fn coords(sequence: u64, delivery_count: i64) -> DeliveryCoordinates {
+        DeliveryCoordinates {
+            producer_sequence: sequence,
+            stream_sequence: sequence + 100,
+            delivery_count,
+        }
+    }
+
+    fn committed(
+        sequence: u64,
+        deliveries: i64,
+        high_water: u64,
+        outcome: CommitOutcome,
+    ) -> CommittedDelivery {
+        CommittedDelivery {
+            outcome,
+            producer_sequence: sequence,
+            stream_sequence: sequence + 100,
+            delivery_count: deliveries,
+            committed_high_water: high_water,
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_receipt_preserves_coordinates_and_confirms_only_after_ack() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let mut inbox = ConsumerInbox::create(path, scope(), "worker".into()).unwrap();
+        let prepared = scope().prepare(1, event()).unwrap();
+        let result = inbox.append(1, prepared.payload());
+        let observed = inbox
+            .finish_ack(coords(1, 1), result, async {
+                // The persisted journal has already advanced when ACK is polled.
+                let bytes = fs::read(path.join(STATE)).unwrap();
+                let snapshot: Snapshot = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(snapshot.payloads[0].as_bytes(), prepared.payload());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(observed, committed(1, 1, 1, CommitOutcome::Appended));
+        assert_eq!(inbox.high_water().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn exact_replay_reports_current_high_water_not_replayed_sequence() {
+        let root = tempfile::tempdir().unwrap();
+        let mut inbox = ConsumerInbox::create(root.path(), scope(), "worker".into()).unwrap();
+        let first = scope().prepare(1, event()).unwrap();
+        let second = scope().prepare(2, event()).unwrap();
+        inbox.append(1, first.payload()).unwrap();
+        inbox.append(2, second.payload()).unwrap();
+        let bytes = fs::read(root.path().join(STATE)).unwrap();
+        let result = inbox.append(1, first.payload());
+        let observed = inbox
+            .finish_ack(coords(1, 3), result, async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(
+            observed,
+            committed(1, 3, 2, CommitOutcome::AlreadyCommitted)
+        );
+        assert_eq!(fs::read(root.path().join(STATE)).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn commit_refusal_never_polls_ack_and_preserves_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let mut inbox = ConsumerInbox::create(root.path(), scope(), "worker".into()).unwrap();
+        let prepared = scope().prepare(2, event()).unwrap();
+        let result = inbox.append(2, prepared.payload());
+        let error = inbox
+            .finish_ack(coords(2, 1), result, async {
+                panic!("ACK must not be polled after refusal")
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, CommitAckFailure::CommitRefused(_)));
+        assert_eq!(error.to_string(), "inbox producer sequence gap");
+        assert_eq!(inbox.high_water().unwrap(), 0);
+        let first = scope().prepare(1, event()).unwrap();
+        assert_eq!(
+            inbox.append(1, first.payload()).unwrap(),
+            CommitOutcome::Appended
+        );
+        let mut changed = event();
+        if let MarketEvent::Trade(trade) = &mut changed {
+            trade.price = dec!(999);
+        }
+        let conflict = scope().prepare(1, changed).unwrap();
+        let result = inbox.append(1, conflict.payload());
+        let error = inbox
+            .finish_ack(coords(1, 2), result, async {
+                panic!("conflicting replay must not be acknowledged")
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, CommitAckFailure::CommitRefused(_)));
+        assert_eq!(error.to_string(), "conflicting inbox replay");
+        assert_eq!(inbox.event(1).unwrap(), Some(event()));
+    }
+
+    #[tokio::test]
+    async fn persistence_uncertainty_never_polls_ack_even_on_later_calls() {
+        let root = tempfile::tempdir().unwrap();
+        let mut inbox = ConsumerInbox::create(root.path(), scope(), "worker".into()).unwrap();
+        let first = scope().prepare(1, event()).unwrap();
+        fs::write(root.path().join(STAGING), b"interrupted").unwrap();
+        for attempt in 1..=2 {
+            let result = inbox.append(1, first.payload());
+            let error = inbox
+                .finish_ack(coords(1, attempt), result, async {
+                    panic!("uncertain persistence must not be acknowledged")
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(error, CommitAckFailure::PersistenceUncertain(_)));
+            assert!(inbox.high_water().is_err());
+        }
+        drop(inbox);
+        let mut inbox = ConsumerInbox::open(root.path(), scope(), "worker".into()).unwrap();
+        assert_eq!(inbox.high_water().unwrap(), 0);
+        let result = inbox.append(1, first.payload());
+        assert_eq!(
+            inbox
+                .finish_ack(coords(1, 3), result, async { Ok(()) })
+                .await
+                .unwrap(),
+            committed(1, 3, 1, CommitOutcome::Appended)
+        );
+    }
+
+    #[tokio::test]
+    async fn ack_failure_retains_durable_receipt_without_rollback_or_retry() {
+        for failure in [AckFailure::DeadlineElapsed, AckFailure::BrokerOrTransport] {
+            let root = tempfile::tempdir().unwrap();
+            let mut inbox = ConsumerInbox::create(root.path(), scope(), "worker".into()).unwrap();
+            let first = scope().prepare(1, event()).unwrap();
+            let result = inbox.append(1, first.payload());
+            let mut calls = 0;
+            let error = inbox
+                .finish_ack(coords(1, 1), result, async {
+                    calls += 1;
+                    Err(failure)
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(calls, 1);
+            assert_eq!(
+                error,
+                CommitAckFailure::AckUnconfirmed {
+                    committed: committed(1, 1, 1, CommitOutcome::Appended),
+                    failure,
+                }
+            );
+            assert_eq!(error.to_string(), failure.to_string());
+            assert_eq!(inbox.high_water().unwrap(), 1);
+            drop(inbox);
+            let mut inbox = ConsumerInbox::open(root.path(), scope(), "worker".into()).unwrap();
+            assert_eq!(inbox.event(1).unwrap(), Some(event()));
+            let result = inbox.append(1, first.payload());
+            let observed = inbox
+                .finish_ack(coords(1, 2), result, async { Ok(()) })
+                .await
+                .unwrap();
+            assert_eq!(
+                observed,
+                committed(1, 2, 1, CommitOutcome::AlreadyCommitted)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_replay_ack_preserves_already_committed_outcome_and_later_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let mut inbox = ConsumerInbox::create(root.path(), scope(), "worker".into()).unwrap();
+        let first = scope().prepare(1, event()).unwrap();
+        let second = scope().prepare(2, event()).unwrap();
+        inbox.append(1, first.payload()).unwrap();
+        inbox.append(2, second.payload()).unwrap();
+        let bytes = fs::read(root.path().join(STATE)).unwrap();
+        let result = inbox.append(1, first.payload());
+        assert_eq!(
+            inbox
+                .finish_ack(coords(1, 4), result, async {
+                    Err(AckFailure::DeadlineElapsed)
+                })
+                .await
+                .unwrap_err(),
+            CommitAckFailure::AckUnconfirmed {
+                committed: committed(1, 4, 2, CommitOutcome::AlreadyCommitted),
+                failure: AckFailure::DeadlineElapsed,
+            }
+        );
+        assert_eq!(fs::read(root.path().join(STATE)).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn cancelling_ack_wait_leaves_committed_prefix_for_explicit_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let mut inbox = ConsumerInbox::create(root.path(), scope(), "worker".into()).unwrap();
+        let first = scope().prepare(1, event()).unwrap();
+        let result = inbox.append(1, first.payload());
+        let mut future = Box::pin(inbox.finish_ack(coords(1, 1), result, std::future::pending()));
+        assert!(futures::poll!(&mut future).is_pending());
+        drop(future);
+        assert_eq!(inbox.high_water().unwrap(), 1);
+        drop(inbox);
+        let mut inbox = ConsumerInbox::open(root.path(), scope(), "worker".into()).unwrap();
+        let result = inbox.append(1, first.payload());
+        assert_eq!(
+            inbox
+                .finish_ack(coords(1, 2), result, async { Ok(()) })
+                .await
+                .unwrap(),
+            committed(1, 2, 1, CommitOutcome::AlreadyCommitted)
+        );
+    }
+
+    #[test]
+    fn typed_ack_failure_exposes_only_the_fixed_ack_error_as_source() {
+        use std::error::Error;
+        let error = CommitAckFailure::AckUnconfirmed {
+            committed: committed(1, 2, 2, CommitOutcome::AlreadyCommitted),
+            failure: AckFailure::DeadlineElapsed,
+        };
+        assert_eq!(
+            error.source().unwrap().downcast_ref::<AckFailure>(),
+            Some(&AckFailure::DeadlineElapsed),
+        );
+        assert!(
+            CommitAckFailure::CommitRefused("gap".into())
+                .source()
+                .is_none()
+        );
+        assert!(
+            CommitAckFailure::PersistenceUncertain("reopen".into())
+                .source()
+                .is_none()
+        );
     }
 }
