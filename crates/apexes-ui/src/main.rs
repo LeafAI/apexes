@@ -79,8 +79,12 @@ fn main() -> eframe::Result {
     // lifetime (which it does, as a `main` local).
     let runtime = tokio::runtime::Runtime::new().expect("failed to build tokio runtime");
 
+    // Use Binance's standard TLS market-data transport (port 443) for the
+    // public desktop feed. The legacy 9443 endpoint is not reachable from
+    // some operator networks; the quiet-bar mode also finalizes populated
+    // bars during low-volume periods without changing the raw trade stream.
     let bus = Arc::new(MarketEventBus::new(Box::new(
-        BinanceMarketDataProvider::new(),
+        BinanceMarketDataProvider::new().with_quiet_bars(true),
     )));
 
     // Design spec section 4.1: subscribe once at startup and hold the

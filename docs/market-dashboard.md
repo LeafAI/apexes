@@ -1,0 +1,113 @@
+# Real-time market dashboard: depth and trade observations
+
+The `apexes-ui` dashboard is a read-only operator/research view over the existing
+`MarketEventBus`. It does not create orders, reconstruct a trading-grade local
+book, or make execution decisions.
+
+## Data path
+
+- `main.rs` subscribes to the configured Binance Spot instruments and starts the
+  local Axum WebSocket bridge.
+- `/ws` forwards trades and ticks. `/ws/depth` forwards depth events and emits
+  an ordered per-instrument invalidation before forwarding data on every new
+  socket. A client that reconnects therefore cannot mistake pre-disconnect
+  observations for a current book.
+- The client deserializes events and reconnects with bounded exponential
+  backoff (500 ms initial, 30 s maximum). A malformed frame is skipped; a
+  closed upstream subscription closes the socket so the client retries.
+- `DashboardApp::drain_updates` routes events into independent per-symbol
+  depth and trade projections. A disconnect does not erase the last received
+  trade tape; depth is visibly stale while disconnected and is reset by the
+  next `/ws/depth` invalidation.
+
+## Level-2 depth ladder
+
+The depth panel displays up to 20 observed levels per side, best price first.
+Bid and ask quantities use a shared linear scale based on the largest positive
+native quantity in the current observation. The bars are deliberately not
+cumulative depth, quote notional, or cross-asset comparable values. Zero-size
+incremental rows are shown as removals, not available liquidity. The UI reports
+snapshot versus incremental status, sequence, event timestamp, observed input
+level count, and stale/disconnected state.
+
+Depth input is bounded to 20,000 input levels per event before projection.
+Malformed prices/quantities, duplicate prices within a side, invalid source
+ranges, and non-increasing incremental sequences invalidate the current
+observation instead of leaving an apparently valid prior book on screen.
+Snapshots discard zero-size rows. Incremental events are displayed as received;
+they are not merged into a locally reconstructed book. This is intentional:
+without a separately qualified snapshot/delta bridge and recovery protocol, a
+partial delta must never be represented as a complete book.
+
+## Tick-by-tick trade heatmap
+
+The heatmap retains at most 256 observed trades per configured symbol in
+receipt order. The horizontal axis is receipt order (older to newer), the
+vertical axis bins observed prices into 16 relative rows, and intensity is
+normalized against the largest retained native quantity. Buy/sell/unknown side
+is distinguished without guessing an aggressor side when the feed omits it.
+Hovering a cell exposes its timestamp, price, quantity, and side. The panel
+labels the tape as observed receipts, not a complete exchange tape; missing
+messages and exchange-side completeness cannot be inferred from this view.
+
+## Running and checking
+
+Run the dashboard from the workspace with `cargo run --locked -p apexes-ui`.
+The default local bridge port is 9731; `--port` overrides `APEXES_UI_PORT`.
+The application connects to the Binance public market-data feed using the
+standard TLS transport on port 443 (`with_quiet_bars(true)`), which also
+finalizes populated bars during quiet periods without changing the raw trade
+stream. It displays connection/reconnect state in the window.
+
+Focused automated checks:
+
+```sh
+cargo test --locked -p apexes-ui --lib
+cargo test --locked -p apexes-ui --test server_client_roundtrip
+cargo fmt --check
+cargo clippy --locked -p apexes-ui --all-targets -- -D warnings
+```
+
+The integration tests use `MockMarketDataProvider` and a real local WebSocket
+listener. They verify reset-before-depth-data ordering and transport of
+snapshot/delta observations without depending on external services. They are
+not evidence of current Binance availability, exchange feed completeness,
+long-duration reconnect stability, or rendering on a physical display.
+
+## Qualification boundary
+
+Before feature 9.1 can be marked complete, retain a dated operator evidence
+record from a real display session showing: successful initial public feed
+connection; observed depth and trades for a configured symbol; disconnect and
+reconnect with depth invalidation before fresh observations; stale-state
+presentation during interruption; and a clean UI render after recovery. Record
+OS/display details, build revision, feed/session window, reconnect outcome, and
+any dropped/invalidated observations. Do not include API keys or private account
+information. A unit test or mock-server screenshot must not be substituted for
+this real-feed/display evidence.
+
+
+## Qualification
+
+The deterministic suite includes a local WebSocket restart drill: it starts the
+client, confirms the initial depth invalidation, stops the server, observes the
+client enter `Reconnecting`, restarts the server on the same address, confirms
+a second invalidation, and verifies a new depth snapshot reaches the client.
+The dashboard tests also verify per-symbol routing, stale-state semantics,
+invalid depth refusal, receipt-order preservation, bounded projections and
+headless rendering in both light and dark themes.
+
+An opt-in live-feed smoke test checks the real public Binance Spot provider
+without credentials (trade, ticker, synchronized depth snapshot and depth
+delta). Run it deliberately on a workstation with outbound network access:
+
+```sh
+cargo test --locked -p apexes-ui --test live_market_feed -- --ignored --nocapture
+```
+
+The live-feed smoke test passed on 2026-12-06: 19 trades, 91 ticker events,
+one synchronized depth snapshot and one incremental depth event were received
+in 0.89 seconds. The retained run record is `docs/evidence/market-dashboard-live-feed-2026-12-06.md`.
+This is not a sustained availability SLA or a substitute for a manual review
+of the rendered desktop window. The dashboard feature stays In Progress until
+physical-display qualification is retained.
