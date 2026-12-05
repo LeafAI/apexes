@@ -53,29 +53,75 @@ pub(crate) fn lock(path: &Path, create: bool) -> Result<JournalLock, String> {
     file.try_lock()
         .map_err(|e| format!("exclusive journal lock: {e}"))?;
     let guard = JournalLock(file);
-    let named = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    let held = guard.0.metadata().map_err(|e| e.to_string())?;
-    validate(&named).map_err(|e| e.to_string())?;
-    validate(&held).map_err(|e| e.to_string())?;
-    if (named.dev(), named.ino()) != (held.dev(), held.ino()) {
-        return Err("journal lock identity changed".into());
-    }
+    guard.verify(path)?;
     Ok(guard)
 }
 
-fn identity(meta: &std::fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
-    (
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.ctime(),
-        meta.ctime_nsec(),
-    )
+impl JournalLock {
+    pub(crate) fn verify(&self, path: &Path) -> Result<(), String> {
+        let named = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        let held = self.0.metadata().map_err(|e| e.to_string())?;
+        validate(&named).map_err(|e| e.to_string())?;
+        validate(&held).map_err(|e| e.to_string())?;
+        if (named.dev(), named.ino()) != (held.dev(), held.ino()) {
+            return Err("journal lock identity changed".into());
+        }
+        Ok(())
+    }
 }
 
-pub(crate) fn read_snapshot(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+/// A local filesystem observation, not an authenticated history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl SnapshotStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+
+    pub(crate) fn verify_name(&self, path: &Path) -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        validate(&meta).map_err(|e| e.to_string())?;
+        if *self != Self::of(&meta) {
+            return Err("journal snapshot identity changed".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_bytes(
+        &self,
+        path: &Path,
+        limit: u64,
+        expected: &[u8],
+    ) -> Result<(), String> {
+        let (actual, stamp) = read_stamped_snapshot(path, limit)?;
+        if *self != stamp || actual != expected {
+            return Err("journal snapshot continuity changed".into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn read_stamped_snapshot(
+    path: &Path,
+    limit: u64,
+) -> Result<(Vec<u8>, SnapshotStamp), String> {
     let mut file =
         open_private(path, OFlags::RDONLY).map_err(|e| format!("open journal snapshot: {e}"))?;
     let before = file.metadata().map_err(|e| e.to_string())?;
@@ -92,18 +138,22 @@ pub(crate) fn read_snapshot(path: &Path, limit: u64) -> Result<Vec<u8>, String> 
     validate(&after).map_err(|e| e.to_string())?;
     validate(&named).map_err(|e| e.to_string())?;
     if bytes.len() as u64 != before.len()
-        || identity(&before) != identity(&after)
-        || identity(&before) != identity(&named)
+        || SnapshotStamp::of(&before) != SnapshotStamp::of(&after)
+        || SnapshotStamp::of(&before) != SnapshotStamp::of(&named)
     {
         return Err("journal snapshot changed during read".into());
     }
-    Ok(bytes)
+    Ok((bytes, SnapshotStamp::of(&after)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    fn read_snapshot(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+        read_stamped_snapshot(path, limit).map(|(bytes, _)| bytes)
+    }
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
