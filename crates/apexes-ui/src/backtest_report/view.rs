@@ -250,14 +250,21 @@ impl ReportApp {
                     plot.line(Line::new(name, PlotPoints::from(projection.points.clone())));
                 }
             });
-        let primary_activity = TradeActivityProjection::new(&self.primary, self.plot_range)
-            .expect("validated primary sample range");
+        let primary_activity = TradeActivityProjection::filtered(
+            &self.primary,
+            self.plot_range,
+            &self.symbol,
+            self.side,
+        )
+        .expect("validated primary sample range");
         let comparison_activity = self.comparison.as_ref().map(|model| {
-            TradeActivityProjection::new(model, self.plot_range)
+            TradeActivityProjection::filtered(model, self.plot_range, &self.symbol, self.side)
                 .expect("aligned comparison sample range")
         });
         ui.label(format!(
-            "Cumulative fills by side — primary: {} ({} buys, {} sells); comparison: {} ({} buys, {} sells). Counts only; no notional or fee currency conversion.",
+            "Cumulative fills by side — symbol contains {:?}, side {:?}. Primary: {} ({} buys, {} sells); comparison: {} ({} buys, {} sells). Counts only; no notional or fee currency conversion.",
+            self.symbol,
+            self.side,
             primary_activity.selected_fills,
             primary_activity.selected_buys,
             primary_activity.selected_sells,

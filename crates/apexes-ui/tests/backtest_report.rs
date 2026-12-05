@@ -287,6 +287,26 @@ fn trade_activity_projection_reconciles_selected_buy_sell_counts_and_time_bucket
     assert_eq!(selected.buy_points.first().unwrap()[1], 0.0);
     assert_eq!(selected.buy_points.last().unwrap()[1], 1.0);
     assert_eq!(selected.sell_points.last().unwrap()[1], 1.0);
+    let buys_only = TradeActivityProjection::filtered(
+        &model,
+        SampleRange { first: 1, last: 2 },
+        "BTC",
+        Some(apexes_core::Side::Buy),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            buys_only.selected_fills,
+            buys_only.selected_buys,
+            buys_only.selected_sells
+        ),
+        (1, 1, 0)
+    );
+    let no_symbol_match =
+        TradeActivityProjection::filtered(&model, SampleRange { first: 1, last: 2 }, "ETH", None)
+            .unwrap();
+    assert_eq!(no_symbol_match.selected_fills, 0);
+    assert_eq!(no_symbol_match.active_buckets, 0);
 
     // Equal timestamps are aggregated without inventing an order among fills.
     let same_time = fixture.result(&fixture.experiment("same-time", "dataset"), &{

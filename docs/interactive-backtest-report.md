@@ -120,7 +120,9 @@ selected buy/sell totals; the peak is the maximum combined per-bucket count.
 Fills are assigned to buckets using their recorded UTC timestamps and the
 selected inclusive sample window. When the selected window has only one
 timestamp, all same-time fills are aggregated at that timestamp rather than
-assigned an artificial order. Empty activity remains explicitly zero and does
+assigned an artificial order. The existing symbol-substring and side filters
+also apply to both activity charts and their summaries, with primary and
+comparison receipts projected independently. Empty activity remains explicitly zero and does
 not imply missing or unrecorded fills. Stress coverage exercises 20,000 fills
 and verifies monotonic cumulative counts, bucket-volume reconciliation and
 bounded point counts. The existing paginated fill table remains the exact

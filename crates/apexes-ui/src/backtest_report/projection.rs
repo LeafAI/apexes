@@ -142,11 +142,29 @@ pub struct TradeActivityProjection {
 
 impl TradeActivityProjection {
     pub fn new(model: &ReportModel, range: SampleRange) -> Option<Self> {
+        Self::filtered(model, range, "", None)
+    }
+
+    /// Apply the same symbol-substring and side semantics as the exact fill
+    /// table before aggregating the bounded activity projection.
+    pub fn filtered(
+        model: &ReportModel,
+        range: SampleRange,
+        symbol_contains: &str,
+        side: Option<Side>,
+    ) -> Option<Self> {
         if range.first > range.last || range.last >= model.equity().len() {
             return None;
         }
         let window = model.sample_window(range.first, range.last)?;
-        let fills = model.fills_in_window(window);
+        let fills: Vec<_> = model
+            .fills_in_window(window)
+            .iter()
+            .filter(|trade| {
+                trade.symbol.contains(symbol_contains)
+                    && side.is_none_or(|selected| trade.side == selected)
+            })
+            .collect();
         let origin = model.equity()[0].0;
         let elapsed_ns = |at: chrono::DateTime<chrono::Utc>,
                           from: chrono::DateTime<chrono::Utc>| {
