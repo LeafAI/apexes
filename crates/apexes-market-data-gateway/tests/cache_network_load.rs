@@ -1,6 +1,8 @@
 //! 8.4: bounded synthetic cache qualification through actual loopback sockets.
 //! No exchange connectivity, real accounts or production performance claim.
 
+mod support;
+
 use apexes_core::{DepthUpdate, MarketEvent, PriceLevel, Tick, Venue};
 use apexes_market_data_gateway::{CacheLimits, Gateway, build_app_with_metrics};
 use apexes_message_bus::test_support::{MockMarketDataProvider, MockMarketDataProviderHandle};
@@ -315,28 +317,6 @@ fn selected(metrics: &HashMap<String, u64>, expected: &[(&str, u64)]) {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn rss_kib() -> Option<u64> {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()?
-        .lines()
-        .find_map(|line| {
-            let fields = line
-                .strip_prefix("VmRSS:")?
-                .split_whitespace()
-                .collect::<Vec<_>>();
-            if fields.len() != 2 || fields[1] != "kB" {
-                return None;
-            }
-            fields[0].parse().ok()
-        })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn rss_kib() -> Option<u64> {
-    None
-}
-
 #[tokio::test]
 async fn shared_snapshot_work_is_reconciled_across_authenticated_subscribers() {
     let server = Server::start().await;
@@ -426,11 +406,13 @@ async fn authenticated_network_churn_reconstructs_exact_books_and_counts_copies(
     .await;
     assert!(views.iter().all(|view| view == &expected));
     server.wait("clients", 4).await;
-    let baseline_rss = rss_kib();
+    let baseline_rss = support::process_peak_rss_bytes();
     let started = Instant::now();
+    let mut round_latencies_us = Vec::with_capacity(32);
     let mut forwarded = BOOKS as u64;
     let mut sequences = [1; BOOKS];
     for round in 0..32 {
+        let round_started = Instant::now();
         let mut batch = Vec::new();
         for step in 0..8 {
             let index = (round + step) % BOOKS;
@@ -463,9 +445,15 @@ async fn authenticated_network_churn_reconstructs_exact_books_and_counts_copies(
             views.push(fresh_books);
             server.wait("clients", 4).await;
         }
+        round_latencies_us
+            .push(u64::try_from(round_started.elapsed().as_micros()).unwrap_or(u64::MAX));
     }
     let elapsed = started.elapsed();
-    let final_rss = rss_kib();
+    let final_rss = support::process_peak_rss_bytes();
+    let p50_us = support::percentile(&round_latencies_us, 50).unwrap();
+    let p95_us = support::percentile(&round_latencies_us, 95).unwrap();
+    let p99_us = support::percentile(&round_latencies_us, 99).unwrap();
+    assert!(p50_us <= p95_us && p95_us <= p99_us);
     let metrics = server.wait("events_forwarded_total", forwarded).await;
     selected(
         &metrics,
@@ -495,9 +483,56 @@ async fn authenticated_network_churn_reconstructs_exact_books_and_counts_copies(
     // Includes allocations by this test harness and its sockets, not just
     // the gateway cache. Diagnostic only, deliberately no RSS/latency SLA.
     eprintln!(
-        "synthetic network churn: updates=256, peer_deliveries=1024, elapsed_ms={}, process_rss_before_kib={baseline_rss:?}, process_rss_after_kib={final_rss:?}",
+        "synthetic network churn: updates=256, peer_deliveries=1024, rounds=32, elapsed_ms={}, batch_latency_us_p50={p50_us}, batch_latency_us_p95={p95_us}, batch_latency_us_p99={p99_us}, process_peak_rss_before_bytes={baseline_rss:?}, process_peak_rss_after_bytes={final_rss:?}",
         elapsed.as_millis()
     );
+}
+
+#[tokio::test]
+async fn recreated_gateway_starts_empty_and_rebuilds_only_from_fresh_upstream_snapshots() {
+    let previous = Server::start().await;
+    previous.seed().await;
+    assert_eq!(
+        previous.metrics().await.get("cached_books"),
+        Some(&(BOOKS as u64))
+    );
+    drop(previous);
+
+    // A replacement gateway is a cold cache. It cannot expose the previous
+    // process's books and must wait for new upstream snapshots to repopulate.
+    let restarted = Server::start().await;
+    let empty = restarted.metrics().await;
+    selected(
+        &empty,
+        &[
+            ("cached_books", 0),
+            ("cached_levels", 0),
+            ("cache_peak_books", 0),
+        ],
+    );
+    let mut client = restarted.connect().await;
+    let mut expected = BookSet::new();
+    for index in 0..BOOKS {
+        let update = snapshot(index, 100 + index as u64);
+        expected.apply(&update);
+        restarted.push(update);
+    }
+    restarted.wait("cached_books", BOOKS as u64).await;
+    assert_eq!(
+        BookSet::receive_snapshots(&mut client, BOOKS).await,
+        expected
+    );
+    let metrics = restarted.metrics().await;
+    selected(
+        &metrics,
+        &[
+            ("cached_books", BOOKS as u64),
+            ("cache_peak_books", BOOKS as u64),
+            ("cache_snapshot_subscriptions_total", 1),
+        ],
+    );
+    restarted.close(client).await;
+    restarted.wait("clients", 0).await;
 }
 
 #[tokio::test]
@@ -649,4 +684,18 @@ async fn capacity_invalidation_reclaims_space_and_preserves_other_network_books(
         server.close(socket).await;
     }
     server.wait("clients", 0).await;
+}
+
+#[test]
+fn cache_load_percentiles_use_nearest_rank_and_reject_invalid_samples() {
+    assert_eq!(support::percentile(&[50, 10, 40, 20, 30], 50), Some(30));
+    assert_eq!(support::percentile(&[50, 10, 40, 20, 30], 95), Some(50));
+    assert_eq!(support::percentile(&[], 50), None);
+    assert_eq!(support::percentile(&[1, 2], 101), None);
+}
+
+#[test]
+fn process_peak_rss_is_reported_on_linux_and_macos() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert!(support::process_peak_rss_bytes().is_some());
 }

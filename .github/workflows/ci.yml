@@ -320,6 +320,18 @@ jobs:
             "$VK_DRIVER_FILES" "$WGPU_BACKEND" "$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
       # Keep the existing chart-crate exclusion; the UI pixel-level
       # regressions in apexes-ui remain enabled and exercise real rendering.
+      - name: Capture bounded market-data cache performance
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p qualification-evidence
+          cargo test -p apexes-market-data-gateway --locked --test cache_network_load authenticated_network_churn_reconstructs_exact_books_and_counts_copies -- --exact --nocapture --test-threads=1 | tee qualification-evidence/bounded-cache-load.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bounded-market-data-cache-performance
+          path: qualification-evidence/bounded-cache-load.txt
+          if-no-files-found: error
+          retention-days: 30
       - name: Remaining workspace tests
         run: >-
           cargo test --workspace --locked
