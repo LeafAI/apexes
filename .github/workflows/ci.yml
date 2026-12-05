@@ -44,6 +44,12 @@ jobs:
         run: |
           mkdir -p qualification-evidence
           bash scripts/check_wall_provisioning.sh --datasource-receipt qualification-evidence/grafana-wall-datasource.json > qualification-evidence/grafana-wall-provisioning.json
+      - name: Review retained synthetic Grafana wall receipts
+        run: |
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_wall_receipts.py -v
+          provisioning_sha=$(sha256sum qualification-evidence/grafana-wall-provisioning.json | cut -d ' ' -f1)
+          datasource_sha=$(sha256sum qualification-evidence/grafana-wall-datasource.json | cut -d ' ' -f1)
+          python3 -B scripts/review_wall_receipts.py --root qualification-evidence --provisioning-sha256 "$provisioning_sha" --datasource-sha256 "$datasource_sha" > qualification-evidence/grafana-wall-review.json
       - name: Retain synthetic Grafana provisioning receipt
         uses: actions/upload-artifact@v4
         with:
@@ -51,6 +57,7 @@ jobs:
           path: |
             qualification-evidence/grafana-wall-provisioning.json
             qualification-evidence/grafana-wall-datasource.json
+            qualification-evidence/grafana-wall-review.json
           if-no-files-found: error
           retention-days: 30
       - name: Test synthetic OTLP fixture contract
