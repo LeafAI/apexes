@@ -267,3 +267,61 @@ Ordinary CI runs the deterministic selected-epoch regression suite.
 Real upstream access and independent reconnect/rate-limit qualification
 still require separately authorized operator observations. Issue #236
 remains in progress.
+
+## Credential-free startup attempt traces
+
+The optional `AlpacaIexProvider::subscribe_trades_with_startup_trace`
+returns the same fallible stream or failure together with a
+`StartupTrace`. The original subscription interface remains unchanged.
+The trace comes from the actual admission path, not a second probe.
+The observer also exposes `observe_with_startup_trace`, returning the
+existing observation report and the trace from the same admission.
+
+An explicit CLI flag writes a separate JSON trace followed by LF to stderr.
+For example, with the existing explicitly configured credentials:
+
+```sh
+umask 077
+alpaca-observe 30 100 NASDAQ:AAPL,NYSE:IBM --startup-trace \
+    > observation.json 2> startup-trace.json
+```
+
+The optional trace is emitted only after a completed observation call
+(including a recorded admission failure). Stdout retains the existing
+version-1 observation schema; completion and exit status retain their
+existing meaning. Argument or credential validation failures occur before
+subscription and produce the existing redacted diagnostic instead of a
+trace. A process interruption or output failure can leave incomplete files;
+retain and check the original exit status. Do not treat stderr as valid
+trace JSON without parsing and checking the kind/schema. Ordinary CLI use
+without the flag does not emit the trace.
+
+A trace contains zero to three attempt records, monotonic elapsed
+nanoseconds relative to the call start, a fixed terminal failure class
+(or null), and whether subscription admission succeeded. Each record
+contains its one-based ordinal, last entered handshake phase (connect,
+greeting, authentication or subscription), start/end elapsed time, failure
+class (or null on admission), and configured delay before the next attempt
+(or null on the final attempt). The eight-second total handshake timeout
+and 2/4-second backoff policy are unchanged. Scope and busy refusals occur
+before connection attempts. Authentication, entitlement, rate-limit,
+slow-client and protocol failures never schedule a retry, even after an
+earlier transient failure. A phase identifies where local processing
+stopped; it does not establish what was received or committed remotely.
+
+The trace contains no credentials, endpoint, symbol names or arbitrary
+remote error strings. The adapter records only bounded local observations;
+the trace neither authenticates execution nor establishes source
+completeness, reconnect continuity, trading eligibility or deployment
+authorization. Successful admission is not a completed market observation.
+Dropping/cancelling an in-progress call produces no completed trace.
+No retry after an admitted stream's terminal failure is introduced.
+
+Deterministic and isolated loopback regressions cover invalid scope,
+busy provider clones, admitted streams, HTTP rate refusal, phase-specific
+protocol/access failures, the two configured retries, retry exhaustion,
+terminal refusal after retry, timeout and unchanged receipt format.
+The public network is not required by these tests. Hosted workspace
+CI runs the Rust integration and unit tests. Real API credentials,
+market hours, exchange access and independent upstream verification
+remain prerequisites for full qualification of #236.

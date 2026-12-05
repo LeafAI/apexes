@@ -50,3 +50,29 @@ fn missing_or_invalid_credentials_are_refused_without_network_or_echo() {
     assert!(!error.contains("private-marker"));
     assert!(!error.contains("fixture-secret"));
 }
+
+#[test]
+fn optional_trace_flag_does_not_bypass_validation_or_expose_credentials() {
+    for (args, expected) in [
+        (
+            vec!["1", "1", "NASDAQ:AAPL", "--startup-trace"],
+            "credentials required",
+        ),
+        (
+            vec!["0", "1", "NASDAQ:AAPL", "--startup-trace"],
+            "configuration refused",
+        ),
+        (
+            vec!["1", "1", "NASDAQ:AAPL", "--startup-trace", "private-marker"],
+            "usage:",
+        ),
+    ] {
+        let result = cli().args(args).output().unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("private-marker"));
+        assert!(!error.contains("alpaca_iex_startup_trace"));
+    }
+}
