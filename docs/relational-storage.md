@@ -137,9 +137,21 @@ and full production recovery are not demonstrated. No production
 database or exchange is accessed by the drill.
 
 Remaining: supervisor/engine integration with independently approved
-configuration receipt, actual account reconciliation, full application-level
-OMS/EMS and journal recovery, backup retention and least-privilege role
-enforcement. Feature row 8.2 is not marked done.
+configuration receipt, full application-level OMS/EMS and journal recovery,
+backup retention and least-privilege role enforcement. Feature row 8.2 is not
+marked done.
+
+The account-wide Spot collection sequence now also queries complete
+`myTrades` history for each selected symbol after the wallet observation. It
+requires an exact match against the selected OMS fills and retains the
+symbol-scoped exchange trade identities and values, collection window, owner,
+and completeness marker in the checksummed portable collection receipt.
+Incomplete, mismatched, untracked, foreign, duplicated or over-capacity trade
+history prevents collection; the receipt remains historical evidence and is
+not a startup permit. This strengthens the exchange-account side of the
+application recovery preview, but does not replay the OMS/EMS journals or
+prove a production database backup/restore lifecycle.
+
 
 ## Coherent catalog history verification
 
