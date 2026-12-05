@@ -80,6 +80,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_continuous_training.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_source_closure.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_source_coverage.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_source_timing.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_paired_depth.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_journal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_book.py -v
@@ -172,6 +173,9 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_canary_audit.py -v
       - name: Qualify offline shadow cohort routing
         run: python3 -m unittest discover -s scripts -p test_canary_routing.py -v
+      - name: Qualify fenced shadow process supervision
+        timeout-minutes: 3
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_canary_supervisor.py -v
       - name: Qualify synthetic shadow canary lifecycle
         timeout-minutes: 3
         run: |

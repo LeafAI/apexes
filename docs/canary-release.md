@@ -1,9 +1,12 @@
 # 10.4 — Versioned shadow canary policy
 
-This opt-in, local SQLite policy journal is separate from strategy
-promotion authorization (F07.01) and the production release dossier
-(F07.03). It never launches a process, routes orders or changes the
-live configuration. Its CLI always reports deployment_authorized=false.
+This opt-in canary workflow combines a local SQLite policy journal, offline
+cohort assignment, authenticated loopback health sampling and a fenced local
+process supervisor. It is separate from strategy promotion authorization
+(F07.01) and the production release dossier (F07.03). The supervisor starts,
+stops and switches only isolated shadow workloads; it never changes the live
+service, routes live orders or authorizes deployment. Every command reports
+`deployment_authorized=false`.
 
 ## Release and health binding
 
@@ -151,16 +154,16 @@ still require a trusted private local directory; this is not an atomic
 filesystem snapshot or protection against journal replacement.
 CI runs them without production credentials.
 
-Signed, replayable journal snapshots are now available through
+Signed, replayable journal snapshots are available through
 `scripts/canary_audit.py`; see the external audit section below. The snapshot
 and detached Ed25519 signature can be retained in an independently managed
 immutable store, but this CLI does not upload or verify remote retention.
 
-Remaining scope: actual shadow executor/cohort routing, authenticated actor and
-reviewer identity, deployment supervisor, safe live binary/config switching,
-external immutable-store upload/retention, service restart and live
-rollback/reconciliation drills. Feature 10.4 remains In Progress until those
-live deployment and reconciliation gaps are closed.
+Remaining scope: enforceable execution sandboxing, authenticated actor and
+reviewer identity/approval, safe live binary/config switching, external
+immutable-store upload/retention, production service integration/restart and
+live rollback/reconciliation drills. Feature 10.4 remains In Progress until
+those live deployment and reconciliation gaps are closed.
 
 ## Offline artifact verification (#449)
 
@@ -381,7 +384,7 @@ explicitly outside this increment.
 ## Signed external audit snapshots (#274)
 
 The local SQLite policy journal is still a single-host coordination mechanism,
-not an external durable audit log. `scripts/canary_audit.py` now exports a
+not an external durable audit log. `scripts/canary_audit.py` exports a
 read-only, replay-verified snapshot with the exact genesis, ordered commands,
 observation timestamps, resulting states, per-event SHA-256 digests and a
 chained head digest. Database and evidence file reads refuse symlinks,
@@ -419,5 +422,49 @@ external immutable/WORM store. The verifier checks the snapshot chain and
 signature, not the remote store's object-lock mode, retention deadline, account
 identity or replication status. Its result explicitly leaves
 `external_durability_verified`, `deployment_authorized` and
-`production_qualified` false. This is audit evidence, not a process supervisor,
-reviewer identity provider or live rollback mechanism.
+`production_qualified` false. This is audit evidence, not a reviewer identity
+provider or live rollback mechanism.
+
+## Fenced local shadow-process supervision
+
+`scripts/canary_supervisor.py` manages one foreground shadow process for the
+selected `stable` or `candidate` policy role. Before launch it verifies the
+release executable and configuration bytes against the policy digests, and
+requires owner-controlled, non-group/world-writable release directories plus
+a private owner-only work directory. The child receives the exact
+`--shadow-only --orders-disabled` arguments and explicit
+`APEXES_CANARY_SHADOW_ONLY=1`, `APEXES_ORDERS_DISABLED=1`,
+`APEXES_LIVE_TRADING_DISABLED=1`, release ID and monotonic fencing generation
+in its environment. The executable must remain in the foreground and honor
+those shadow-only controls; flags and environment variables are not a sandbox
+against a malicious or incorrectly built binary.
+
+The supervisor serializes operators with a private advisory lock, writes a
+canonical state record atomically with mode 0600, and records PID, process
+start identity, process group, release ID and fencing generation. A one-byte
+startup gate prevents the child from executing before the PID/fence record is
+committed and the policy generation is rechecked. Stop signals only the
+recorded process group after validating PID/start identity; it escalates only
+while the group still has live members. `recover-stale` clears an obsolete
+record without signalling a PID that may have been reused. `switch-shadow`
+performs a stop/start role change while holding the same operator lock and
+advances the fence.
+
+Example (all paths are operator-managed private files/directories):
+
+```sh
+python3 scripts/canary_supervisor.py \
+  --database /var/lib/apexes-canary/policy.db \
+  --genesis-release /etc/apexes-canary/genesis.json \
+  --artifact-root /var/lib/apexes-canary/releases \
+  --state /var/lib/apexes-canary/supervisor.json \
+  --lock /var/lib/apexes-canary/supervisor.lock \
+  --workdir /var/lib/apexes-canary/shadow-work start-shadow --role candidate
+```
+
+Use `status`, `stop-shadow`, `recover-stale`, or `switch-shadow --role stable`
+with the same global arguments. After a policy rollback, switching to `stable`
+starts the exact stable release selected by the journal. This is a single-host
+shadow-process lifecycle drill, not a live binary/config switch, production
+service integration, authenticated reviewer identity, exchange/account
+reconciliation or production rollback drill.
