@@ -79,6 +79,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_journal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_book.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_grid.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_availability.py -v
       - name: Test Spot Testnet launcher preflight
         run: |
           if ! python3 -c 'import yaml'; then
