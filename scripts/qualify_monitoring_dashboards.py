@@ -351,9 +351,10 @@ def qualify_degraded_states(base, engine_a, engine_b, engine_stale, gateway, pro
                  and values.get(engine_stale.address) == 0 else None)(
                      by_instance(query(base, engine_state_expr))),
         process, log, message="missing feed metric was not marked unknown")
-    idle_series = by_instance(query(base, idle_expr))
-    require(set(idle_series) == {engine_a.address},
-            "missing feed metric was imputed as a zero")
+    idle_series = wait_for(
+        lambda: (lambda values: values if set(values) == {engine_a.address} else None)(
+            by_instance(query(base, idle_expr))),
+        process, log, message="missing feed metric was imputed as a zero")
 
     stale_engine = wait_for(
         lambda: (lambda values: values if values.get(engine_a.address) == 2
@@ -361,11 +362,10 @@ def qualify_degraded_states(base, engine_a, engine_b, engine_stale, gateway, pro
                  and values.get(engine_stale.address) == 0 else None)(
                      by_instance(query(base, engine_state_expr))),
         process, log, message="stale feed sample was not marked unknown")
-    stale_idle_series = by_instance(query(base, idle_expr))
-    require(engine_a.address in stale_idle_series
-            and engine_b.address not in stale_idle_series
-            and engine_stale.address not in stale_idle_series,
-            "missing or stale feed metric remained visible as current")
+    stale_idle_series = wait_for(
+        lambda: (lambda values: values if set(values) == {engine_a.address} else None)(
+            by_instance(query(base, idle_expr))),
+        process, log, message="missing or stale feed metric remained visible as current")
 
     gateway.set_state(denied=True)
     unavailable_gateway = wait_for(
