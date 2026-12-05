@@ -83,7 +83,7 @@ class Review:
         return parent.read(name, self.limits[relative], self.selection["sha256"][relative])
 
 
-def verify_prepared(prepared, *, instrument_validator=None):
+def verify_prepared(prepared, *, instrument_validator=None, bundle_validator=None):
     selection = prepared.selection
     run_id, symbol, market = (selection[key] for key in ("run_id", "symbol", "market"))
     completion = parse_json(prepared.read("completion.json"))
@@ -102,6 +102,8 @@ def verify_prepared(prepared, *, instrument_validator=None):
         instrument_validator(instrument, market, symbol)
     bundle = parse_json(prepared.read("qualified.json"))
     dataset = validate_bundle(bundle, journal, run_id, symbol, market)
+    if bundle_validator is not None:
+        bundle_validator(bundle, journal, selection)
     del bundle, journal
     require(dataset["event_count"] == selection["event_count"], "selected event count mismatch")
     replay = parse_json(prepared.read("replay.json"))
