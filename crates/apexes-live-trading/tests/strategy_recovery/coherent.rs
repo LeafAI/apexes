@@ -6030,7 +6030,7 @@ async fn qualify_lineage_account_fixture(
     .unwrap();
     assert_eq!(
         *source.calls.lock().unwrap(),
-        vec!["open_inventory", "wallet", "open_inventory"]
+        vec!["open", "wallet", "open"]
     );
     let path = directory.join("lineage-account");
     receipt.write_new(&path).unwrap();
@@ -6207,7 +6207,7 @@ async fn qualify_lineage_account_fixture(
     );
     assert_eq!(
         *source.calls.lock().unwrap(),
-        vec!["open_inventory", "wallet", "open_inventory"]
+        vec!["open", "wallet", "open"]
     );
     source.after = 0;
     source.calls.lock().unwrap().clear();
