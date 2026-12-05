@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+import hashlib
+from contextlib import closing, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import production_release_gate as gate
+import canary_release as canary_cli
 
 from canary_release import Journal, cohort, identity, read_document
 
@@ -53,6 +56,345 @@ class CanaryTests(unittest.TestCase):
             reopened.apply("rollback", dict(rollback, target=C), 151)
         with self.assertRaises(ValueError):
             Journal(self.path, C)
+
+    def test_operator_intents_bind_current_generation_and_retry_exact_rollback(self):
+        staged = self.j.apply_intent("stage-intent", {
+            "kind": "stage", "actor": "operator", "release": B, "basis_points": 500,
+        }, 100)
+        self.assertEqual(staged["decision_state"]["generation"], 1)
+        promoted = self.j.apply_intent("promote-intent", {
+            "kind": "promote", "actor": "operator", "reviewer": "reviewer",
+            "health": self.promote_command()["health"],
+        }, 141)
+        self.assertEqual(promoted["decision_state"]["stable"], B)
+        rolled_back = self.j.apply_intent("rollback-intent", {
+            "kind": "rollback", "actor": "operator", "reviewer": "reviewer",
+        }, 142)
+        self.assertEqual(rolled_back["decision_state"]["stable"], A)
+        self.assertEqual(rolled_back["decision_state"]["previous"], None)
+        self.assertEqual(self.j.read()["generation"], 3)
+
+        # A retry after a later state change returns the original decision and
+        # never reinterprets the rollback target from the new policy head.
+        self.j.apply_intent("stage-next", {
+            "kind": "stage", "actor": "operator", "release": C, "basis_points": 100,
+        }, 143)
+        retry = self.j.apply_intent("rollback-intent", {
+            "kind": "rollback", "actor": "operator", "reviewer": "reviewer",
+        }, 144)
+        self.assertTrue(retry["historical_retry"])
+        self.assertEqual(retry["decision_state"]["stable"], A)
+        self.assertEqual(retry["current_state"]["candidate"], C)
+        with self.assertRaises(ValueError):
+            self.j.apply_intent("rollback-intent", {
+                "kind": "rollback", "actor": "operator", "reviewer": "operator",
+            }, 145)
+
+    def test_operator_intent_rollback_aborts_canary_and_cli_is_idempotent(self):
+        genesis = self.path.parent / "genesis.json"
+        genesis.write_text(json.dumps(A))
+        artifact_root = self.path.parent / "artifacts"
+        artifact_root.mkdir(mode=0o700)
+        artifact_bytes = b"versioned candidate binary"
+        config_bytes = b"versioned candidate configuration"
+        candidate_release = {
+            "commit": "c" * 40,
+            "artifact_sha256": hashlib.sha256(artifact_bytes).hexdigest(),
+            "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
+        }
+        from canary_release import identity as release_identity
+        bundle = artifact_root / release_identity(candidate_release)
+        bundle.mkdir(mode=0o700)
+        (bundle / "artifact").write_bytes(artifact_bytes)
+        (bundle / "config").write_bytes(config_bytes)
+        (bundle / "artifact").chmod(0o600)
+        (bundle / "config").chmod(0o600)
+        candidate = self.path.parent / "candidate.json"
+        candidate.write_text(json.dumps(candidate_release))
+        cli = [sys.executable, str(Path(__file__).with_name("canary_release.py")),
+               "--database", str(self.path), "--genesis-release", str(genesis)]
+
+        staged = subprocess.run(cli + ["stage", "--operation", "stage-cli", "--actor", "operator",
+                                       "--release", str(candidate), "--artifact-root", str(artifact_root),
+                                       "--basis-points", "100"],
+                                capture_output=True, text=True, check=True)
+        self.assertFalse(json.loads(staged.stdout)["deployment_authorized"])
+        retried = subprocess.run(cli + ["stage", "--operation", "stage-cli", "--actor", "operator",
+                                        "--release", str(candidate), "--artifact-root", str(artifact_root),
+                                        "--basis-points", "100"],
+                                 capture_output=True, text=True, check=True)
+        self.assertTrue(json.loads(retried.stdout)["historical_retry"])
+
+        aborted = subprocess.run(cli + ["rollback", "--operation", "abort-cli", "--actor", "operator",
+                                        "--reviewer", "reviewer"],
+                                 capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(aborted.stdout)["decision_state"]["stable"], A)
+        retried = subprocess.run(cli + ["rollback", "--operation", "abort-cli", "--actor", "operator",
+                                        "--reviewer", "reviewer"],
+                                 capture_output=True, text=True, check=True)
+        self.assertTrue(json.loads(retried.stdout)["historical_retry"])
+        self.assertIsNone(self.j.read()["candidate"])
+        self.assertEqual(self.j.read()["stable"], A)
+
+    def test_typed_cli_stage_promote_and_rollback_end_to_end(self):
+        artifact_root = self.path.parent / "versioned-releases"
+        artifact_root.mkdir(mode=0o700)
+        artifact_bytes = b"release candidate executable bytes"
+        config_bytes = b"release candidate runtime configuration"
+        candidate = {
+            "commit": "e" * 40,
+            "artifact_sha256": hashlib.sha256(artifact_bytes).hexdigest(),
+            "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
+        }
+        from canary_release import identity as release_identity
+        bundle = artifact_root / release_identity(candidate)
+        bundle.mkdir(mode=0o700)
+        for name, raw in (("artifact", artifact_bytes), ("config", config_bytes)):
+            path = bundle / name
+            path.write_bytes(raw)
+            path.chmod(0o600)
+        genesis_path = self.path.parent / "genesis-cli.json"
+        genesis_path.write_text(json.dumps(A))
+        candidate_path = self.path.parent / "candidate-cli.json"
+        candidate_path.write_text(json.dumps(candidate))
+        health_path = self.path.parent / "health-cli.json"
+        base = ["canary_release.py", "--database", str(self.path),
+                "--genesis-release", str(genesis_path)]
+
+        def invoke(arguments, now):
+            output = io.StringIO()
+            with patch("sys.argv", base + arguments), patch("time.time", return_value=now), \
+                    redirect_stdout(output):
+                code = canary_cli.main()
+            return code, json.loads(output.getvalue()) if output.getvalue() else None
+
+        code, staged = invoke(["stage", "--operation", "stage-flow", "--actor", "operator",
+                               "--release", str(candidate_path), "--artifact-root", str(artifact_root),
+                               "--basis-points", "250"], 100)
+        self.assertEqual(code, 0)
+        self.assertEqual(staged["decision_state"]["generation"], 1)
+        health_receipt = {
+            "release_id": release_identity(candidate), "generation": 1,
+            "start": 100, "end": 140, "samples": 100, "errors": 1,
+            "p99_ms": 800, "feed_fresh": True, "reconciled": True,
+            "shadow_only": True,
+        }
+        health_path.write_text(json.dumps(health_receipt))
+        code, promoted = invoke(["promote", "--operation", "promote-flow", "--actor", "operator",
+                                 "--reviewer", "reviewer", "--health", str(health_path)], 141)
+        self.assertEqual(code, 0)
+        self.assertEqual(promoted["decision_state"]["stable"], candidate)
+        self.assertEqual(promoted["decision_state"]["previous"], A)
+
+        code, rolled_back = invoke(["rollback", "--operation", "rollback-flow", "--actor", "operator",
+                                    "--reviewer", "reviewer"], 142)
+        self.assertEqual(code, 0)
+        self.assertEqual(rolled_back["decision_state"]["stable"], A)
+        self.assertIsNone(rolled_back["decision_state"]["previous"])
+        code, retry = invoke(["rollback", "--operation", "rollback-flow", "--actor", "operator",
+                              "--reviewer", "reviewer"], 150)
+        self.assertEqual(code, 0)
+        self.assertTrue(retry["historical_retry"])
+        self.assertEqual(retry["current_state"]["stable"], A)
+
+    def test_typed_cli_promotion_refuses_unhealthy_receipt_without_advancing(self):
+        staged = self.j.apply_intent("stage-for-cli-gate", {
+            "kind": "stage", "actor": "operator", "release": B, "basis_points": 100,
+        }, 100)
+        self.assertEqual(staged["decision_state"]["generation"], 1)
+        health_path = self.path.parent / "bad-health.json"
+        health = {
+            "release_id": identity(B), "generation": 1, "start": 100, "end": 140,
+            "samples": 100, "errors": 2, "p99_ms": 900, "feed_fresh": True,
+            "reconciled": True, "shadow_only": True,
+        }
+        health_path.write_text(json.dumps(health))
+        genesis_path = self.path.parent / "genesis-cli.json"
+        genesis_path.write_text(json.dumps(A))
+        output = io.StringIO()
+        with patch("sys.argv", ["canary_release.py", "--database", str(self.path),
+                                 "--genesis-release", str(genesis_path), "promote",
+                                 "--operation", "bad-promote", "--actor", "operator",
+                                 "--reviewer", "reviewer", "--health", str(health_path)]), \
+                patch("time.time", return_value=141), redirect_stdout(output):
+            code = canary_cli.main()
+        self.assertEqual(code, 1)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(self.j.read()["generation"], 1)
+        with self.j.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
+
+    def test_cli_stage_requires_real_artifact_and_config_bytes_before_mutation(self):
+        genesis = self.path.parent / "genesis.json"
+        genesis.write_text(json.dumps(A))
+        candidate = self.path.parent / "candidate.json"
+        candidate.write_text(json.dumps(B))
+        artifact_root = self.path.parent / "empty-artifacts"
+        artifact_root.mkdir()
+        cli = [sys.executable, str(Path(__file__).with_name("canary_release.py")),
+               "--database", str(self.path), "--genesis-release", str(genesis),
+               "stage", "--operation", "stage-missing", "--actor", "operator",
+               "--release", str(candidate), "--artifact-root", str(artifact_root),
+               "--basis-points", "100"]
+        result = subprocess.run(cli, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.j.read()["generation"], 0)
+
+    def test_same_operation_intent_race_commits_one_event_and_returns_one_retry(self):
+        intent = {
+            "kind": "stage", "actor": "operator", "release": B, "basis_points": 250,
+        }
+
+        def attempt(_):
+            return self.j.apply_intent("same-operation-race", intent, 100)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(attempt, range(2)))
+        self.assertEqual(sum(not result["historical_retry"] for result in results), 1)
+        self.assertEqual(sum(result["historical_retry"] for result in results), 1)
+        self.assertEqual(self.j.read()["generation"], 1)
+        with self.j.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
+
+    def test_reused_operation_id_with_different_intent_is_rejected(self):
+        self.j.apply_intent("intent-conflict", {
+            "kind": "stage", "actor": "operator", "release": B, "basis_points": 250,
+        }, 100)
+        for changed in (
+            {"kind": "stage", "actor": "other", "release": B, "basis_points": 250},
+            {"kind": "stage", "actor": "operator", "release": C, "basis_points": 250},
+            {"kind": "stage", "actor": "operator", "release": B, "basis_points": 251},
+        ):
+            with self.subTest(intent=changed), self.assertRaisesRegex(ValueError, "operation identity conflict"):
+                self.j.apply_intent("intent-conflict", changed, 101)
+        self.assertEqual(self.j.read()["generation"], 1)
+        self.assertEqual(self.j.read()["candidate"], B)
+
+    def test_typed_stage_refuses_invalid_candidate_and_cohort_without_journal_rows(self):
+        invalid = (
+            {"kind": "stage", "actor": "operator", "release": A, "basis_points": 100},
+            {"kind": "stage", "actor": "operator", "release": B, "basis_points": 0},
+            {"kind": "stage", "actor": "operator", "release": B, "basis_points": 1001},
+            {"kind": "stage", "actor": "operator", "release": B, "basis_points": True},
+            {"kind": "stage", "actor": "bad actor", "release": B, "basis_points": 100},
+        )
+        for index, intent in enumerate(invalid):
+            with self.subTest(intent=intent), self.assertRaises(ValueError):
+                self.j.apply_intent(f"invalid-stage-{index}", intent, 100)
+        self.assertEqual(self.j.read()["generation"], 0)
+        with self.j.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0)
+
+    def test_typed_promotion_rejects_extra_or_missing_health_fields(self):
+        self.j.apply_intent("stage-health-schema", {
+            "kind": "stage", "actor": "operator", "release": B, "basis_points": 100,
+        }, 100)
+        valid = self.promote_command()["health"]
+        for health in (dict(valid, deployment_authorized=True),
+                       {key: value for key, value in valid.items() if key != "shadow_only"}):
+            with self.subTest(health=health), self.assertRaises(ValueError):
+                self.j.apply_intent("bad-health-schema", {
+                    "kind": "promote", "actor": "operator", "reviewer": "reviewer",
+                    "health": health,
+                }, 141)
+            self.assertEqual(self.j.read()["generation"], 1)
+
+    def test_typed_rollback_replays_after_restart_and_preserves_later_head(self):
+        self.j.apply_intent("restart-stage", {
+            "kind": "stage", "actor": "operator", "release": B, "basis_points": 500,
+        }, 100)
+        self.j.apply_intent("restart-promote", {
+            "kind": "promote", "actor": "operator", "reviewer": "reviewer",
+            "health": self.promote_command()["health"],
+        }, 141)
+        decision = self.j.apply_intent("restart-rollback", {
+            "kind": "rollback", "actor": "operator", "reviewer": "reviewer",
+        }, 142)
+        reopened = Journal.open_existing(self.path, A)
+        self.assertEqual(reopened.read()["stable"], A)
+        reopened.apply_intent("after-rollback-stage", {
+            "kind": "stage", "actor": "operator", "release": C, "basis_points": 100,
+        }, 143)
+        retry = reopened.apply_intent("restart-rollback", {
+            "kind": "rollback", "actor": "operator", "reviewer": "reviewer",
+        }, 144)
+        self.assertTrue(retry["historical_retry"])
+        self.assertEqual(retry["decision_state"], decision["decision_state"])
+        self.assertEqual(retry["current_state"]["candidate"], C)
+        self.assertEqual(Journal.open_existing(self.path, A).read()["candidate"], C)
+
+    def test_typed_intents_reject_unknown_fields_and_invalid_operation_ids(self):
+        invalid = (
+            ("bad/id", {"kind": "stage", "actor": "operator", "release": B, "basis_points": 100}),
+            ("extra-field", {"kind": "stage", "actor": "operator", "release": B,
+                              "basis_points": 100, "deployment_authorized": True}),
+            ("missing-field", {"kind": "stage", "actor": "operator", "release": B}),
+            ("unknown-kind", {"kind": "deploy", "actor": "operator"}),
+        )
+        for operation, intent in invalid:
+            with self.subTest(operation=operation), self.assertRaises(ValueError):
+                self.j.apply_intent(operation, intent, 100)
+        self.assertEqual(self.j.read()["generation"], 0)
+
+    def test_cli_stage_rejects_symlinked_or_mismatched_artifact_roots(self):
+        genesis = self.path.parent / "genesis.json"
+        genesis.write_text(json.dumps(A))
+        candidate = self.path.parent / "candidate.json"
+        candidate.write_text(json.dumps(B))
+        actual_root = self.path.parent / "actual-artifacts"
+        actual_root.mkdir()
+        alias = self.path.parent / "artifact-alias"
+        alias.symlink_to(actual_root, target_is_directory=True)
+        cli = [sys.executable, str(Path(__file__).with_name("canary_release.py")),
+               "--database", str(self.path), "--genesis-release", str(genesis),
+               "stage", "--operation", "stage-unsafe-root", "--actor", "operator",
+               "--release", str(candidate), "--basis-points", "100"]
+        for root in (alias, actual_root):
+            result = subprocess.run(cli + ["--artifact-root", str(root)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(self.j.read()["generation"], 0)
+
+    def test_precommit_artifact_change_rolls_back_the_policy_transaction(self):
+        checks = 0
+
+        def changing_artifact():
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                raise ValueError("candidate artifact changed before commit")
+
+        with self.assertRaisesRegex(ValueError, "changed before commit"):
+            self.j.apply_intent("stage-race", {
+                "kind": "stage", "actor": "operator", "release": B, "basis_points": 100,
+            }, 100, precommit_check=changing_artifact)
+        self.assertEqual(checks, 2)
+        self.assertEqual(self.j.read()["generation"], 0)
+        with self.j.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0)
+
+    def test_intent_generation_race_has_one_winner(self):
+        def attempt(candidate):
+            try:
+                self.j.apply_intent("stage-" + candidate["commit"], {
+                    "kind": "stage", "actor": "operator", "release": candidate,
+                    "basis_points": 250,
+                }, 100)
+                return True
+            except ValueError:
+                return False
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(attempt, [B, C]))
+        self.assertEqual(sum(outcomes), 1)
+        self.assertEqual(self.j.read()["generation"], 1)
+        self.assertIn(self.j.read()["candidate"], (B, C))
+
+    def test_operator_intent_rollback_refuses_when_no_previous_release_exists(self):
+        with self.assertRaisesRegex(ValueError, "no rollback target"):
+            self.j.apply_intent("rollback-empty", {
+                "kind": "rollback", "actor": "operator", "reviewer": "reviewer",
+            }, 100)
+        self.assertEqual(self.j.read()["generation"], 0)
 
     def test_bad_health_fails_closed_without_consuming_generation(self):
         self.stage()

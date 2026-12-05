@@ -239,6 +239,55 @@ class Journal:
             db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)", (updated["generation"], operation, encoded, now, canonical(updated)))
             return {"historical_retry": False, "decision_state": updated, "current_state": updated}
 
+    def apply_intent(self, operation, intent, now, *, precommit_check=None):
+        """Apply a typed operator intent against the current generation.
+
+        Rollback resolves its exact target under the same SQLite write lock as
+        the generation check and state transition. Operation IDs remain
+        idempotent across retries even after the journal head has advanced.
+        """
+        require(isinstance(operation, str) and IDENT.fullmatch(operation), "invalid operation ID")
+        require(isinstance(intent, dict) and isinstance(intent.get("kind"), str), "invalid intent")
+        kind = intent["kind"]
+        expected = {
+            "stage": {"kind", "actor", "release", "basis_points"},
+            "promote": {"kind", "actor", "reviewer", "health"},
+            "rollback": {"kind", "actor", "reviewer"},
+        }
+        require(kind in expected and set(intent) == expected[kind], "invalid intent fields")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = self.replay(db, self.expected_genesis)
+            prior = db.execute("SELECT command, state FROM events WHERE operation=?", (operation,)).fetchone()
+            if prior:
+                previous = json.loads(prior[0])
+                # For rollback, the target is intentionally derived from the
+                # first attempt and retained in its event, not recomputed from
+                # the newer state during a retry.
+                require(all(previous.get(key) == value for key, value in intent.items()),
+                        "operation identity conflict")
+                return {"historical_retry": True, "decision_state": json.loads(prior[1]),
+                        "current_state": current}
+            require(current["generation"] < 10000, "journal capacity exhausted")
+            command = dict(intent, generation=current["generation"])
+            if kind == "rollback":
+                target = current["stable"] if current["candidate"] is not None else current["previous"]
+                require(target is not None, "no rollback target")
+                command["target"] = target
+            updated = transition(current, command, now)
+            encoded = canonical(command)
+            require(len(encoded) <= 8192, "oversized command")
+            if precommit_check is not None:
+                precommit_check()
+            db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+                       (updated["generation"], operation, encoded, now, canonical(updated)))
+            # A second observation occurs before SQLite commits. The caller
+            # must still protect artifact ancestors from untrusted writers;
+            # this detects ordinary replacement during the journal operation.
+            if precommit_check is not None:
+                precommit_check()
+            return {"historical_retry": False, "decision_state": updated, "current_state": updated}
+
 
 def read_document(path):
     from production_release_gate import identity as file_identity, read_regular, unique_pairs
@@ -282,9 +331,25 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("inspect")
     sub.add_parser("init")
-    apply = sub.add_parser("apply")
+    apply = sub.add_parser("apply", help="apply an exact, pre-authored transition command")
     apply.add_argument("--operation", required=True)
     apply.add_argument("--command", required=True, type=Path)
+    stage = sub.add_parser("stage", help="stage a versioned candidate into a bounded shadow cohort")
+    stage.add_argument("--operation", required=True)
+    stage.add_argument("--actor", required=True)
+    stage.add_argument("--release", required=True, type=Path)
+    stage.add_argument("--artifact-root", required=True, type=Path,
+                       help="directory containing the immutable release-ID/artifact+config bundle")
+    stage.add_argument("--basis-points", required=True, type=int)
+    promote = sub.add_parser("promote", help="promote only with a matching healthy shadow receipt")
+    promote.add_argument("--operation", required=True)
+    promote.add_argument("--actor", required=True)
+    promote.add_argument("--reviewer", required=True)
+    promote.add_argument("--health", required=True, type=Path)
+    rollback = sub.add_parser("rollback", help="restore the exact previous version (or abort a canary)")
+    rollback.add_argument("--operation", required=True)
+    rollback.add_argument("--actor", required=True)
+    rollback.add_argument("--reviewer", required=True)
     args = parser.parse_args()
     try:
         genesis = release(read_document(args.genesis_release))
@@ -293,11 +358,44 @@ def main():
         elif args.action == "init":
             journal = Journal(args.database, genesis)
             result = {"current_state": journal.read()}
-        else:
+        elif args.action == "apply":
             command = read_document(args.command)
             require(IDENT.fullmatch(args.operation), "invalid operation ID")
             journal = Journal.open_existing(args.database, genesis)
             result = journal.apply(args.operation, command, int(time.time()))
+        else:
+            journal = Journal.open_existing(args.database, genesis)
+            if args.action == "stage":
+                candidate = release(read_document(args.release))
+                # A version hash is not a release until both immutable bundle
+                # leaves are present and match it. Verify before mutating the
+                # policy journal, under no-follow directory descriptors.
+                import canary_artifacts
+
+                def verify_candidate():
+                    root_fd = os.open(args.artifact_root,
+                                      os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        canary_artifacts.verify_release(root_fd, candidate)
+                    finally:
+                        os.close(root_fd)
+
+                verify_candidate()
+                intent = {"kind": "stage", "actor": args.actor,
+                          "release": candidate, "basis_points": args.basis_points}
+                result = journal.apply_intent(args.operation, intent, int(time.time()),
+                                              precommit_check=verify_candidate)
+                # Stage is already applied. Do not pass through the common
+                # apply_intent call below a second time.
+                print(canonical({"deployment_authorized": False,
+                                 "shadow_policy_only": True, **result}))
+                return 0
+            elif args.action == "promote":
+                intent = {"kind": "promote", "actor": args.actor,
+                          "reviewer": args.reviewer, "health": read_document(args.health)}
+            else:
+                intent = {"kind": "rollback", "actor": args.actor, "reviewer": args.reviewer}
+            result = journal.apply_intent(args.operation, intent, int(time.time()))
         print(canonical({"deployment_authorized": False, "shadow_policy_only": True, **result}))
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, RecursionError):
         print("canary policy refused or unavailable", file=sys.stderr)
