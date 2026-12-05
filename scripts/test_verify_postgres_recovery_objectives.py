@@ -281,6 +281,29 @@ class RecoveryObjectiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "receipt digest binding mismatch"):
             self.run_review(receipt=receipt)
 
+    def test_receipt_v2_requires_exact_component_file_spec_fields(self):
+        receipt = self.receipt_v2()
+        app_path = self.root / receipt["artifacts"]["application_recovery"]["file"]
+        report = json.loads(app_path.read_bytes())
+        del report["oms"]["evidence"]
+        raw = (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        app_path.write_bytes(raw)
+        receipt["artifacts"]["application_recovery"].update(
+            bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        with self.assertRaises(ValueError):
+            self.run_review(receipt=receipt)
+
+        receipt = self.receipt_v2()
+        app_path = self.root / receipt["artifacts"]["application_recovery"]["file"]
+        report = json.loads(app_path.read_bytes())
+        report["ems"]["evidence"]["extra"] = "not allowed"
+        raw = (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        app_path.write_bytes(raw)
+        receipt["artifacts"]["application_recovery"].update(
+            bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        with self.assertRaises(ValueError):
+            self.run_review(receipt=receipt)
+
     def test_receipt_v2_requires_distinct_pinned_component_evidence_files(self):
         report = self.application_report()
         receipt = self.receipt_v2(report)
