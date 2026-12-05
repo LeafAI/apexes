@@ -3,7 +3,7 @@
 use crate::{
     AccountOpenOrderReconciliation, AccountReconciliationError, CoherentInspectionError,
     CoherentRecoverySelection, EvidenceWindow, OpenOrderCoverage, RecoveryEvidenceWindow,
-    SpotWalletBalance, WalletEvidence, inspect_account_open_orders,
+    SpotWalletBalance, WalletEvidence, inspect_account_open_orders, inspect_account_trades,
 };
 use apexes_core::{AssetClass, Fill, Instrument, Venue};
 use apexes_oms::{OrderStore, SpotEvidenceSource};
@@ -31,6 +31,8 @@ pub enum SpotCollectionError {
 pub struct CollectedSpotEvidence {
     pub window: RecoveryEvidenceWindow,
     pub wallet: WalletEvidence,
+    pub account_trades: Vec<apexes_oms::SpotAccountTradeEvidence>,
+    pub account_trades_window: EvidenceWindow,
     pub inspected_at: DateTime<Utc>,
 }
 
@@ -122,7 +124,27 @@ impl CoherentRecoverySelection {
             let wallet_started = now_after(open_finished)?;
             let balances = source.account_wallet().await.map_err(|_| E::Source)?;
             let wallet_finished = now_after(wallet_started)?;
-            let inspected_at = now_after(wallet_finished)?;
+            let trade_reconciliation = inspect_account_trades(
+                store,
+                ems_postgres_url,
+                self,
+                source,
+                strategy_ref,
+                instruments,
+            )
+            .await
+            .map_err(|error| match error {
+                AccountReconciliationError::Inspection(error) => E::Inspection(error),
+                AccountReconciliationError::Owner => E::Owner,
+                AccountReconciliationError::Source => E::Source,
+                AccountReconciliationError::InvalidEvidence => E::InvalidEvidence,
+                AccountReconciliationError::ChangedOrExpired => E::Deadline,
+            })?;
+            let trades_finished = now_after(trade_reconciliation.finished_at)?;
+            if !trade_reconciliation.is_exact() {
+                return Err(E::InvalidEvidence);
+            }
+            let inspected_at = now_after(trades_finished)?;
             let window = RecoveryEvidenceWindow {
                 terminal_window: EvidenceWindow {
                     started_at,
@@ -169,6 +191,11 @@ impl CoherentRecoverySelection {
             Ok::<_, E>(CollectedSpotEvidence {
                 window,
                 wallet,
+                account_trades: trade_reconciliation.exchange_trades,
+                account_trades_window: EvidenceWindow {
+                    started_at: trade_reconciliation.started_at,
+                    finished_at: trade_reconciliation.finished_at,
+                },
                 inspected_at,
             })
         })

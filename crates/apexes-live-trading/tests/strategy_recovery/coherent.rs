@@ -5941,6 +5941,13 @@ impl apexes_oms::SpotEvidenceSource for LineageAccountSource {
             })
             .collect())
     }
+    async fn account_trades(
+        &self,
+        _: &[Instrument],
+    ) -> Result<Vec<apexes_oms::SpotAccountTradeEvidence>, String> {
+        self.calls.lock().unwrap().push("trades");
+        Ok(Vec::new())
+    }
     async fn account_wallet(
         &self,
     ) -> Result<HashMap<String, apexes_oms::SpotEvidenceBalance>, String> {
@@ -6030,7 +6037,7 @@ async fn qualify_lineage_account_fixture(
     .unwrap();
     assert_eq!(
         *source.calls.lock().unwrap(),
-        vec!["open", "wallet", "open"]
+        vec!["open", "wallet", "trades", "open"]
     );
     let path = directory.join("lineage-account");
     receipt.write_new(&path).unwrap();
@@ -6207,7 +6214,7 @@ async fn qualify_lineage_account_fixture(
     );
     assert_eq!(
         *source.calls.lock().unwrap(),
-        vec!["open", "wallet", "open"]
+        vec!["open", "wallet", "trades", "open"]
     );
     source.after = 0;
     source.calls.lock().unwrap().clear();
@@ -6225,7 +6232,10 @@ async fn qualify_lineage_account_fixture(
         .await
         .is_err()
     );
-    assert_eq!(*source.calls.lock().unwrap(), vec!["open", "wallet"]);
+    assert_eq!(
+        *source.calls.lock().unwrap(),
+        vec!["open", "wallet", "trades"]
+    );
     source.calls.lock().unwrap().clear();
     source.wallet.get_mut("USDT").unwrap().free -= dec!(1);
     source.owner = "0".repeat(64);
@@ -6280,7 +6290,10 @@ async fn qualify_lineage_account_fixture(
         .await
         .is_err()
     );
-    assert_eq!(*source.calls.lock().unwrap(), vec!["open", "wallet"]);
+    assert_eq!(
+        *source.calls.lock().unwrap(),
+        vec!["open", "wallet", "trades"]
+    );
     source.calls.lock().unwrap().clear();
     source.wallet.insert(
         "BTC".into(),
@@ -6303,7 +6316,10 @@ async fn qualify_lineage_account_fixture(
         .await
         .is_err()
     );
-    assert_eq!(*source.calls.lock().unwrap(), vec!["open", "wallet"]);
+    assert_eq!(
+        *source.calls.lock().unwrap(),
+        vec!["open", "wallet", "trades"]
+    );
     source.calls.lock().unwrap().clear();
     source.wallet.get_mut("BNB").unwrap().locked = dec!(0);
     let mut foreign = btc_usdt_instrument();
@@ -10032,6 +10048,12 @@ impl apexes_oms::SpotEvidenceSource for ProgressionClosingSource {
     }
     async fn account_open_orders(&self) -> Result<Vec<apexes_oms::SpotOpenOrderEvidence>, String> {
         self.source.account_open_orders().await
+    }
+    async fn account_trades(
+        &self,
+        instruments: &[Instrument],
+    ) -> Result<Vec<apexes_oms::SpotAccountTradeEvidence>, String> {
+        self.source.account_trades(instruments).await
     }
     async fn account_wallet(
         &self,
@@ -17344,11 +17366,58 @@ impl apexes_oms::SpotEvidenceSource for CollectionSource {
             })
             .collect())
     }
+    async fn account_trades(
+        &self,
+        _: &[Instrument],
+    ) -> Result<Vec<apexes_oms::SpotAccountTradeEvidence>, String> {
+        self.calls.lock().unwrap().push("trades");
+        Ok(Vec::new())
+    }
     async fn account_wallet(
         &self,
     ) -> Result<HashMap<String, apexes_oms::SpotEvidenceBalance>, String> {
         self.calls.lock().unwrap().push("wallet");
         self.wallet.clone().ok_or("wallet unavailable".into())
+    }
+}
+
+struct OverrideAccountTradeSource<'a> {
+    source: &'a CollectionSource,
+    trades: Result<Vec<apexes_oms::SpotAccountTradeEvidence>, String>,
+}
+
+#[async_trait::async_trait]
+impl apexes_oms::SpotEvidenceSource for OverrideAccountTradeSource<'_> {
+    fn owner_fingerprint(
+        &self,
+        strategy: &serde_json::Value,
+        instruments: &[Instrument],
+    ) -> Result<String, String> {
+        self.source.owner_fingerprint(strategy, instruments)
+    }
+    async fn terminal_order(
+        &self,
+        order: &Order,
+    ) -> Result<apexes_oms::TerminalOrderEvidence, String> {
+        self.source.terminal_order(order).await
+    }
+    async fn account_open_order_count(&self) -> Result<usize, String> {
+        self.source.account_open_order_count().await
+    }
+    async fn account_open_orders(&self) -> Result<Vec<apexes_oms::SpotOpenOrderEvidence>, String> {
+        self.source.account_open_orders().await
+    }
+    async fn account_trades(
+        &self,
+        _: &[Instrument],
+    ) -> Result<Vec<apexes_oms::SpotAccountTradeEvidence>, String> {
+        self.source.calls.lock().unwrap().push("trades");
+        self.trades.clone()
+    }
+    async fn account_wallet(
+        &self,
+    ) -> Result<HashMap<String, apexes_oms::SpotEvidenceBalance>, String> {
+        self.source.account_wallet().await
     }
 }
 
@@ -17417,6 +17486,59 @@ async fn read_only_collection_refuses_owner_mismatch_open_orders_and_incomplete_
             .is_err()
     );
     source.wallet = Some(balances);
+    source.calls.lock().unwrap().clear();
+    let unavailable = OverrideAccountTradeSource {
+        source: &source,
+        trades: Err("account trade history unavailable".into()),
+    };
+    assert!(matches!(
+        a.selection
+            .collect_spot_evidence(
+                &mut store,
+                &fixture.url,
+                &unavailable,
+                &strategy,
+                &a.instruments
+            )
+            .await,
+        Err(live::SpotCollectionError::Source)
+    ));
+    assert_eq!(
+        *source.calls.lock().unwrap(),
+        vec!["open", "wallet", "trades"]
+    );
+    source.calls.lock().unwrap().clear();
+    let untracked = OverrideAccountTradeSource {
+        source: &source,
+        trades: Ok(vec![apexes_oms::SpotAccountTradeEvidence {
+            exchange_trade_id: "7".into(),
+            exchange_order_id: "91".into(),
+            symbol: "BTCUSDT".into(),
+            side: Side::Buy,
+            price: dec!(100),
+            quantity: dec!(0.01),
+            fee: dec!(0),
+            fee_currency: "USDT".into(),
+            filled_at: Utc::now(),
+        }]),
+    };
+    assert!(matches!(
+        a.selection
+            .collect_spot_evidence(
+                &mut store,
+                &fixture.url,
+                &untracked,
+                &strategy,
+                &a.instruments
+            )
+            .await,
+        Err(live::SpotCollectionError::InvalidEvidence)
+    ));
+    assert_eq!(
+        *source.calls.lock().unwrap(),
+        vec!["open", "wallet", "trades"]
+    );
+    source.calls.lock().unwrap().clear();
     let result = a
         .selection
         .collect_spot_evidence(&mut store, &fixture.url, &source, &strategy, &a.instruments)
@@ -17448,6 +17570,18 @@ async fn read_only_collection_refuses_owner_mismatch_open_orders_and_incomplete_
         .unwrap();
     assert_eq!(historical.inspected_at, receipt.collected_at());
     assert_eq!(historical.wallet.balances, result.wallet.balances);
+    assert_eq!(historical.account_trades, result.account_trades);
+    assert_eq!(receipt.account_trade_count(), 0);
+    assert!(receipt.account_trades().is_empty());
+    assert_eq!(
+        receipt.account_trades_window().started_at,
+        result.account_trades_window.started_at
+    );
+    assert_eq!(
+        receipt.account_trades_window().finished_at,
+        result.account_trades_window.finished_at
+    );
+    assert!(result.account_trades_window.finished_at <= result.inspected_at);
     assert!(
         a.selection
             .inspect_spot_collection_receipt(&mut store, &fixture.url, &[], &reopened, &digest,)
@@ -17472,6 +17606,16 @@ async fn read_only_collection_refuses_owner_mismatch_open_orders_and_incomplete_
     let altered = dir.join("altered.json");
     std::fs::write(&altered, serde_json::to_vec(&changed).unwrap()).unwrap();
     assert!(live::SpotCollectionReceipt::read(&altered, &digest).is_err());
+    let mut injected: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    injected["body"]["account_trades"]["trades"] = serde_json::json!([{
+        "exchange_trade_id": "7", "exchange_order_id": "91", "symbol": "BTCUSDT",
+        "side": "Buy", "price": "100", "quantity": "0.01", "fee": "0.001",
+        "fee_currency": "USDT", "filled_at": "2026-12-05T00:00:00Z"
+    }]);
+    let injected_path = dir.join("injected-trade.json");
+    std::fs::write(&injected_path, serde_json::to_vec(&injected).unwrap()).unwrap();
+    assert!(live::SpotCollectionReceipt::read(&injected_path, &digest).is_err());
     let noncanonical = dir.join("noncanonical.json");
     let mut padded = bytes;
     padded.push(b' ');
@@ -18998,7 +19142,7 @@ async fn opening_collection_requires_unclaimed_checkpoint_and_independent_alloca
         .unwrap();
     assert_eq!(
         *source.calls.lock().unwrap(),
-        vec!["open", "wallet", "open"]
+        vec!["open", "wallet", "trades", "open"]
     );
     assert_eq!(result.opening.predecessor, *selection.receipt());
     assert_eq!(result.allocation.balances, tracked);

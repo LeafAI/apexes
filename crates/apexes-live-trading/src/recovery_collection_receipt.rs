@@ -8,7 +8,9 @@ use crate::{
     },
 };
 use apexes_core::{AssetClass, Fill, Instrument, Venue};
-use apexes_oms::{CoherentCheckpointReceipt, OrderStore, SpotEvidenceSource};
+use apexes_oms::{
+    CoherentCheckpointReceipt, OrderStore, SpotAccountTradeEvidence, SpotEvidenceSource,
+};
 use apexes_strategy::checkpoint::CheckpointReceipt;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -74,6 +76,85 @@ impl RetainedWallet {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RetainedAccountTrades {
+    window: EvidenceWindow,
+    owner_fingerprint: String,
+    venue: Venue,
+    asset_class: AssetClass,
+    account_wide_complete: bool,
+    trades: Vec<SpotAccountTradeEvidence>,
+}
+
+impl RetainedAccountTrades {
+    fn retain(collected: &CollectedSpotEvidence) -> Self {
+        Self {
+            window: collected.account_trades_window,
+            owner_fingerprint: collected.wallet.owner_fingerprint.clone(),
+            venue: Venue::Binance,
+            asset_class: AssetClass::Spot,
+            account_wide_complete: true,
+            trades: collected.account_trades.clone(),
+        }
+    }
+
+    fn valid(
+        &self,
+        owner: &str,
+        wallet_finished: DateTime<Utc>,
+        inspected_at: DateTime<Utc>,
+    ) -> bool {
+        self.account_wide_complete
+            && self.venue == Venue::Binance
+            && self.asset_class == AssetClass::Spot
+            && self.owner_fingerprint == owner
+            && self.window.started_at >= wallet_finished
+            && self.window.finished_at >= self.window.started_at
+            && inspected_at >= self.window.finished_at
+            && self.trades.len() <= 8192
+            && self.trades.windows(2).all(|pair| {
+                pair[0].symbol < pair[1].symbol
+                    || (pair[0].symbol == pair[1].symbol
+                        && pair[0].exchange_trade_id.parse::<i64>().ok()
+                            < pair[1].exchange_trade_id.parse::<i64>().ok())
+            })
+            && self.trades.iter().all(|trade| {
+                trade
+                    .exchange_trade_id
+                    .parse::<i64>()
+                    .is_ok_and(|id| id >= 0)
+                    && trade
+                        .exchange_trade_id
+                        .parse::<i64>()
+                        .is_ok_and(|id| id.to_string() == trade.exchange_trade_id)
+                    && trade
+                        .exchange_order_id
+                        .parse::<i64>()
+                        .is_ok_and(|id| id > 0)
+                    && trade
+                        .exchange_order_id
+                        .parse::<i64>()
+                        .is_ok_and(|id| id.to_string() == trade.exchange_order_id)
+                    && !trade.symbol.is_empty()
+                    && trade.symbol.len() <= 24
+                    && trade
+                        .symbol
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    && trade.price > rust_decimal::Decimal::ZERO
+                    && trade.quantity > rust_decimal::Decimal::ZERO
+                    && trade.fee >= rust_decimal::Decimal::ZERO
+                    && !trade.fee_currency.is_empty()
+                    && trade.fee_currency.len() <= 24
+                    && trade
+                        .fee_currency
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            })
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Body {
     version: u32,
     predecessor: CheckpointReceipt,
@@ -83,6 +164,7 @@ struct Body {
     instruments_sha256: String,
     window: RecoveryEvidenceWindow,
     wallet: RetainedWallet,
+    account_trades: RetainedAccountTrades,
     inspected_at: DateTime<Utc>,
 }
 
@@ -103,6 +185,7 @@ impl SpotCollectionReceipt {
         instruments: &[Instrument],
         collected: CollectedSpotEvidence,
     ) -> Result<Self, StrategyRecoveryError> {
+        let account_trades = RetainedAccountTrades::retain(&collected);
         let body = Body {
             version: 1,
             predecessor: selection.predecessor.receipt().clone(),
@@ -112,6 +195,7 @@ impl SpotCollectionReceipt {
             instruments_sha256: digest(b"apexes-spot-collection-instruments-v1:", &instruments)?,
             window: collected.window,
             wallet: RetainedWallet::retain(collected.wallet),
+            account_trades,
             inspected_at: collected.inspected_at,
         };
         let sha256 = digest(b"apexes-spot-collection-receipt-v1:", &body)?;
@@ -167,6 +251,11 @@ impl SpotCollectionReceipt {
             || w.terminal_orders.len() as i64 != b.boundary.order_count
             || wallet.balances.len() > 1024
             || !wallet.balances.windows(2).all(|w| w[0].0 < w[1].0)
+            || !b.account_trades.valid(
+                &b.owner_fingerprint,
+                wallet.window.finished_at,
+                b.inspected_at,
+            )
             || self.sha256 != digest(b"apexes-spot-collection-receipt-v1:", b)?
         {
             return Err(StrategyRecoveryError::InvalidReceipt);
@@ -190,6 +279,21 @@ impl SpotCollectionReceipt {
 
     pub fn collected_at(&self) -> DateTime<Utc> {
         self.body.inspected_at
+    }
+
+    /// Number of account-wide exchange trades retained in this exact collection.
+    pub fn account_trade_count(&self) -> usize {
+        self.body.account_trades.trades.len()
+    }
+
+    /// Exact account-wide trade rows retained by this historical collection.
+    pub fn account_trades(&self) -> &[SpotAccountTradeEvidence] {
+        &self.body.account_trades.trades
+    }
+
+    /// Time interval during which the authenticated account-trade pages were collected.
+    pub fn account_trades_window(&self) -> EvidenceWindow {
+        self.body.account_trades.window
     }
 
     pub fn write_new(&self, path: &Path) -> Result<(), StrategyRecoveryError> {
@@ -293,7 +397,120 @@ impl CoherentRecoverySelection {
         Ok(CollectedSpotEvidence {
             window: b.window.clone(),
             wallet,
+            account_trades: b.account_trades.trades.clone(),
+            account_trades_window: b.account_trades.window,
             inspected_at: b.inspected_at,
         })
+    }
+}
+
+#[cfg(test)]
+mod account_trade_coverage_tests {
+    use super::*;
+    use apexes_core::Side;
+    use chrono::TimeZone;
+    use rust_decimal_macros::dec;
+
+    fn coverage(trades: Vec<SpotAccountTradeEvidence>) -> RetainedAccountTrades {
+        RetainedAccountTrades {
+            window: EvidenceWindow {
+                started_at: Utc.with_ymd_and_hms(2026, 12, 5, 0, 0, 1).unwrap(),
+                finished_at: Utc.with_ymd_and_hms(2026, 12, 5, 0, 0, 2).unwrap(),
+            },
+            owner_fingerprint: "a".repeat(64),
+            venue: Venue::Binance,
+            asset_class: AssetClass::Spot,
+            account_wide_complete: true,
+            trades,
+        }
+    }
+
+    fn trade(id: &str) -> SpotAccountTradeEvidence {
+        SpotAccountTradeEvidence {
+            exchange_trade_id: id.into(),
+            exchange_order_id: "91".into(),
+            symbol: "BTCUSDT".into(),
+            side: Side::Buy,
+            price: dec!(100),
+            quantity: dec!(0.01),
+            fee: dec!(0.001),
+            fee_currency: "USDT".into(),
+            filled_at: Utc.with_ymd_and_hms(2026, 12, 5, 0, 0, 1).unwrap(),
+        }
+    }
+
+    #[test]
+    fn exact_empty_and_sorted_account_trade_coverage_is_valid() {
+        let owner = "a".repeat(64);
+        let inspected = Utc.with_ymd_and_hms(2026, 12, 5, 0, 0, 3).unwrap();
+        assert!(coverage(Vec::new()).valid(
+            &owner,
+            Utc.with_ymd_and_hms(2026, 12, 5, 0, 0, 0).unwrap(),
+            inspected,
+        ));
+        assert!(coverage(vec![trade("1"), trade("2")]).valid(
+            &owner,
+            Utc.with_ymd_and_hms(2026, 12, 5, 0, 0, 0).unwrap(),
+            inspected,
+        ));
+        let mut other_symbol = trade("1");
+        other_symbol.symbol = "ETHUSDT".into();
+        assert!(coverage(vec![trade("1"), other_symbol]).valid(
+            &owner,
+            Utc.with_ymd_and_hms(2026, 12, 5, 0, 0, 0).unwrap(),
+            inspected,
+        ));
+    }
+
+    #[test]
+    fn account_trade_coverage_rejects_duplicate_ordering_owner_and_scope_errors() {
+        let owner = "a".repeat(64);
+        let wallet_finished = Utc.with_ymd_and_hms(2026, 12, 5, 0, 0, 0).unwrap();
+        let inspected = Utc.with_ymd_and_hms(2026, 12, 5, 0, 0, 3).unwrap();
+        assert!(!coverage(vec![trade("1"), trade("1")]).valid(&owner, wallet_finished, inspected));
+        assert!(!coverage(vec![trade("2"), trade("1")]).valid(&owner, wallet_finished, inspected));
+        let mut wrong_owner = coverage(Vec::new());
+        wrong_owner.owner_fingerprint = "b".repeat(64);
+        assert!(!wrong_owner.valid(&owner, wallet_finished, inspected));
+        let mut partial = coverage(Vec::new());
+        partial.account_wide_complete = false;
+        assert!(!partial.valid(&owner, wallet_finished, inspected));
+        let mut wrong_scope = coverage(vec![trade("1")]);
+        wrong_scope.trades[0].symbol = "btc/usdt".into();
+        assert!(!wrong_scope.valid(&owner, wallet_finished, inspected));
+        let mut invalid_amount = coverage(vec![trade("1")]);
+        invalid_amount.trades[0].quantity = rust_decimal::Decimal::ZERO;
+        assert!(!invalid_amount.valid(&owner, wallet_finished, inspected));
+        let noncanonical_trade_id = coverage(vec![trade("01")]);
+        assert!(!noncanonical_trade_id.valid(&owner, wallet_finished, inspected));
+        let mut noncanonical_order_id = coverage(vec![trade("1")]);
+        noncanonical_order_id.trades[0].exchange_order_id = "091".into();
+        assert!(!noncanonical_order_id.valid(&owner, wallet_finished, inspected));
+        let mut invalid_fee_asset = coverage(vec![trade("1")]);
+        invalid_fee_asset.trades[0].fee_currency = "usdt".into();
+        assert!(!invalid_fee_asset.valid(&owner, wallet_finished, inspected));
+        let mut late_query = coverage(Vec::new());
+        late_query.window.started_at = inspected;
+        assert!(!late_query.valid(&owner, wallet_finished, inspected));
+        let mut wrong_venue = coverage(Vec::new());
+        wrong_venue.venue = Venue::Okx;
+        assert!(!wrong_venue.valid(&owner, wallet_finished, inspected));
+        let mut wrong_asset_class = coverage(Vec::new());
+        wrong_asset_class.asset_class = AssetClass::Future;
+        assert!(!wrong_asset_class.valid(&owner, wallet_finished, inspected));
+        let mut negative_fee = coverage(vec![trade("1")]);
+        negative_fee.trades[0].fee = -rust_decimal::Decimal::ONE;
+        assert!(!negative_fee.valid(&owner, wallet_finished, inspected));
+        let mut bad_order_id = coverage(vec![trade("1")]);
+        bad_order_id.trades[0].exchange_order_id = "0".into();
+        assert!(!bad_order_id.valid(&owner, wallet_finished, inspected));
+        let mut empty_fee_asset = coverage(vec![trade("1")]);
+        empty_fee_asset.trades[0].fee_currency.clear();
+        assert!(!empty_fee_asset.valid(&owner, wallet_finished, inspected));
+        let mut late_finished = coverage(Vec::new());
+        late_finished.window.finished_at = inspected + chrono::TimeDelta::seconds(1);
+        assert!(!late_finished.valid(&owner, wallet_finished, inspected));
+        let excessive = (0..=8192).map(|id| trade(&id.to_string())).collect();
+        assert!(!coverage(excessive).valid(&owner, wallet_finished, inspected));
     }
 }
