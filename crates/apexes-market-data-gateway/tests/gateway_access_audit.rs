@@ -178,3 +178,117 @@ async fn public_market_is_labeled_anonymous_and_metrics_stays_absent() {
     );
     task.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn offline_policy_reviewer_checks_real_public_and_protected_route_observations() {
+    for secured in [false, true] {
+        let file = AuditFile::new(if secured {
+            "policy-protected"
+        } else {
+            "policy-public"
+        });
+        let policy_path = file.directory.join("policy.json");
+        std::fs::write(
+            &policy_path,
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "routes": {
+                    "market": if secured { "bearer" } else { "public" },
+                    "metrics": if secured { "bearer" } else { "absent" },
+                    "dex-history": "absent",
+                    "dex-live": "absent",
+                },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (addr, task) = serve(&file, secured).await;
+        let client = Client::new();
+        let market = format!("http://{addr}/market?marker={QUERY}");
+        let metrics = format!("http://{addr}/metrics");
+        let request = client.get(&market);
+        let request = if secured {
+            request.bearer_auth(MARKET)
+        } else {
+            request
+        };
+        // A plain HTTP request fails the WebSocket upgrade after successful
+        // authorization. This must not be classified as a policy discrepancy.
+        let response = request.send().await.unwrap();
+        assert!(response.status().is_client_error());
+        assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
+        if secured {
+            assert_eq!(
+                client.get(&market).send().await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                client.get(&metrics).send().await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                client
+                    .get(&metrics)
+                    .bearer_auth(METRICS)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+        } else {
+            assert_eq!(
+                client.get(&metrics).send().await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        task.abort();
+        let _ = task.await;
+        assert_eq!(file.read().len(), if secured { 4 } else { 1 });
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/review_gateway_audit_policy.py");
+        // The fixture computes the selected digests separately before
+        // invoking the same offline CLI that operators use.
+        let result = std::process::Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                r#"import hashlib, os, pathlib, sys
+script, audit, policy = sys.argv[1:]
+def sha(path):
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+os.execv(sys.executable, [sys.executable, "-B", script, audit, "--sha256", sha(audit),
+                         "--policy", policy, "--policy-sha256", sha(policy)])
+"#,
+            ])
+            .arg(script)
+            .arg(&file.path)
+            .arg(&policy_path)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["policy_discrepancies"]["total_records"], 0);
+        assert_eq!(report["runtime_access_policy_verified"], false);
+        assert_eq!(report["record_count"], if secured { 4 } else { 1 });
+        let observations = &report["expected_route_observations"];
+        if secured {
+            assert_eq!(observations["market"]["by_actor"]["market-shared"], 1);
+            assert_eq!(observations["market"]["by_actor"]["denied"], 1);
+            assert_eq!(observations["metrics"]["by_actor"]["metrics-shared"], 1);
+            assert_eq!(observations["metrics"]["by_actor"]["denied"], 1);
+        } else {
+            assert_eq!(observations["market"]["by_actor"]["anonymous"], 1);
+            assert_eq!(observations["metrics"]["access_records"], 0);
+        }
+        let summary = String::from_utf8(result.stdout).unwrap();
+        for secret in [MARKET, METRICS, BAD, QUERY] {
+            assert!(!summary.contains(secret));
+        }
+    }
+}
