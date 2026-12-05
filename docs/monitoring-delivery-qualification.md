@@ -124,3 +124,52 @@ establish exactly-once delivery, recovery across process restart, durable
 notification storage, arbitrary HTTP error retry semantics, external paging,
 or production deployment readiness. No external destination or real trading
 process is used.
+
+## Exact synthetic silence and release (#244)
+
+The independent silence drill starts a fresh pinned Alertmanager 0.35.1
+with loopback-only HTTP, disabled clustering and a private temporary
+store. Its test configuration disables inhibition so silence is the
+only selected suppression mechanism. It never loads deployment
+configuration, production alerts or external webhook destinations.
+
+It creates a bounded five-minute silence through the v2 API using
+four **exact positive** matchers: alert name
+`ApexesReconcileFoundMissedState`, severity `warn`, job
+`apexes-engine` and instance `engine-a`. No regex or negative
+matcher is permitted. The returned UUID is validated and the active
+silence is read back before the synthetic alerts are submitted.
+Alertmanager normalizes a past start to creation time and serializes
+silence timestamps at millisecond resolution; the drill bounds the
+normalized start by the observed POST interval and verifies the
+selected expiry. The silence is not allowed to expire naturally
+during the bounded drill.
+
+A same-instance kill-switch page and another instance's warning
+must both deliver while the selected warning is suppressed. The
+active-alert API must identify exactly the selected silence as the
+suppression source, with no inhibition. The drill samples this state
+for at least three monotonic seconds after both control deliveries,
+also refusing a selected webhook notification before release.
+It then explicitly expires only the selected UUID via DELETE,
+verifies expired silence state and the selected warning's return to
+active, and requires the released firing notification with its
+original start timestamp. Finally all three alerts must resolve
+with the original starts and the chosen resolution boundary.
+
+Run against the trusted pinned binary:
+
+```sh
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_alertmanager_silence.py -v
+python3 -B scripts/qualify_alertmanager_silence.py --alertmanager /path/to/alertmanager
+```
+
+Hosted CI uses the existing checksum-pinned Alertmanager archive.
+The receipt records the selected exact matcher set, configuration
+digest, suppression sampling minimum and poll count, release and
+resolution boundaries, and selected notification lifecycle times.
+The 45-second drill deadline and bounded HTTP bodies and notification
+counts are test-harness limits. The checks are observations of a
+local synthetic run, not proof of continuous production suppression,
+exactly-once delivery, human acknowledgement, external paging, HA
+or deployment authorization. No production silence policy is proposed.

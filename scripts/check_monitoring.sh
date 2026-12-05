@@ -100,3 +100,7 @@ python3 -B scripts/qualify_monitoring_outages.py --prometheus "$tmp/prometheus" 
 # Deliberate synthetic webhook 503 responses must not count as delivery.
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_alertmanager_retry.py -v
 python3 -B scripts/qualify_alertmanager_retry.py --alertmanager "$tmp/alertmanager"
+
+# An exact synthetic operator silence must not suppress unrelated alerts.
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_alertmanager_silence.py -v
+python3 -B scripts/qualify_alertmanager_silence.py --alertmanager "$tmp/alertmanager"
