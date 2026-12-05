@@ -1,0 +1,148 @@
+// F04.01 opt-in offline migration of deploy/strategy.trend_guard.drift.
+// Distinct Binance USDT Spot symbols, multiplier one, positive bounded prices.
+// Same trade-count pacing, indicators, parameters and intent sizing as V1.
+// All counters and indicator instances are per instrument; parameters are shared.
+// The shared step parameter must suit every selected instrument.
+// The per-instrument entry budget does not replace aggregate account risk limits.
+// No production default, profitability or execution claim.
+function on_market_event(event, ctx) {
+  if (event.type != "trade" || event.venue != "binance" ||
+      ctx.market == null || ctx.market.asset_class != "spot" ||
+      ctx.market.quote_currency != "USDT" || ctx.market.multiplier != 1) {
+    return [];
+  }
+
+  let price = event.price;
+  if (price <= 0 || price > 1000000000000) {
+    return [];
+  }
+
+  let notional = param("notional", 50);
+  let step = param("step", 0.0001);
+  let enabled = param("enabled", 1);
+  let entry_pct = param("entry_pct", 0.08);
+  let exit_pct = param("exit_pct", 0.03);
+  let min_vol_pct = param("min_vol_pct", 0.03);
+  let stop_pct = param("stop_pct", 0.6);
+  let target_pct = param("target_pct", 1.5);
+  let cooldown = param("cooldown_trades", 150);
+  let order_gap = param("order_gap_trades", 20);
+  let exit_retry = param("exit_retry_trades", 5);
+  let max_entries = param("max_entries", 15);
+  let min_notional = param("min_notional", 6);
+
+  let trades_seen = ctx.state_get("trades_seen", 0) + 1;
+  let last_order_at = ctx.state_get("last_order_at", -1000000);
+  let last_exit_at = ctx.state_get("last_exit_at", -1000000);
+  let cooldown_until = ctx.state_get("cooldown_until", 0);
+  let entries_sent = ctx.state_get("entries_sent", 0);
+  ctx.state_set("trades_seen", trades_seen);
+
+  // Update every indicator on every trade BEFORE any early return, so they
+  // keep warming up even while we are blocked from trading.
+  let fast = ctx.indicators.ema("fast", 30, price);
+  let slow = ctx.indicators.ema("slow", 120, price);
+  let dev = ctx.indicators.stddev("dispersion", 120, price);
+  // Working orders may change exposure; never assume they have filled.
+  if (ctx.has_open_order(event.symbol)) {
+    return [];
+  }
+
+  let position = ctx.get_position(event.symbol);
+  let held = position.quantity;
+  let in_position = held * price >= min_notional;
+
+  // ---- Exit ----
+  if (in_position) {
+    let entry = position.average_entry_price;
+    let hit_stop = entry > 0 && price <= entry * (1 - stop_pct / 100);
+    let hit_target = entry > 0 && price >= entry * (1 + target_pct / 100);
+    let trend_broke = false;
+    if (fast != null && slow != null) {
+      trend_broke = fast < slow * (1 - exit_pct / 100);
+    }
+    let switched_off = enabled <= 0;
+
+    let should_exit = false;
+    if (hit_stop) {
+      should_exit = true;
+    }
+    if (hit_target) {
+      should_exit = true;
+    }
+    if (trend_broke) {
+      should_exit = true;
+    }
+    if (switched_off) {
+      should_exit = true;
+    }
+
+    if (should_exit) {
+      // Retry pacing is independent of entry cooldown and warm-up.
+      if (trades_seen - last_exit_at < exit_retry) {
+        return [];
+      }
+      // Round DOWN to whole steps. The tiny epsilon only absorbs
+      // floating-point residue; it never rounds a real remainder up, so we
+      // never try to sell more than we hold.
+      let sell_qty = math.floor(held / step + 0.000001) * step;
+      if (sell_qty <= 0) {
+        return [];
+      }
+      ctx.state_set("last_order_at", trades_seen);
+      ctx.state_set("last_exit_at", trades_seen);
+      ctx.state_set("cooldown_until", trades_seen + (hit_stop ? cooldown * 3 : cooldown));
+      return [{
+        symbol: event.symbol,
+        venue: event.venue,
+        asset_class: "spot",
+        side: "sell",
+        order_type: "market",
+        quantity: sell_qty,
+      }];
+    }
+    return [];
+  }
+
+  // ---- Entry ----
+  if (fast == null || slow == null || dev == null) {
+    return [];
+  }
+  if (trades_seen - last_order_at < order_gap) {
+    return [];
+  }
+  if (enabled <= 0) {
+    return [];
+  }
+  if (entries_sent >= max_entries) {
+    return [];
+  }
+  if (trades_seen < cooldown_until) {
+    return [];
+  }
+
+  let trend_up = fast > slow * (1 + entry_pct / 100);
+  if (!trend_up) {
+    return [];
+  }
+  let active = dev / price * 100 >= min_vol_pct;
+  if (!active) {
+    return [];
+  }
+
+  let buy_qty = math.floor(notional / price / step + 0.000001) * step;
+  if (buy_qty <= 0) {
+    return [];
+  }
+
+  ctx.state_set("entries_sent", entries_sent + 1);
+  ctx.state_set("last_order_at", trades_seen);
+  return [{
+    symbol: event.symbol,
+    venue: event.venue,
+    asset_class: "spot",
+    side: "buy",
+    order_type: "market",
+    quantity: buy_qty,
+  }];
+}
