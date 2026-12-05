@@ -956,8 +956,10 @@ fn positions(ui: &mut egui::Ui, s: &apexes_backtest::SessionSnapshot) {
         ui.label(crate::widgets::caption(&palette, "flat"));
         return;
     }
+    let width = ui.available_width();
     egui::ScrollArea::horizontal()
         .id_salt("positions_table_horizontal")
+        .max_width(width)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Grid::new("positions")
@@ -1006,8 +1008,10 @@ fn open_orders(
         ui.label(crate::widgets::caption(&palette, "none working"));
         return;
     }
+    let width = ui.available_width();
     egui::ScrollArea::horizontal()
         .id_salt("open_orders_table_horizontal")
+        .max_width(width)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Grid::new("open_orders")
