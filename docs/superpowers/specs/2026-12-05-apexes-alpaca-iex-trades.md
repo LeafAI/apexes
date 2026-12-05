@@ -123,3 +123,62 @@ loopback subscription with correction termination. CLI refusal tests
 never use live credentials. Real upstream access, throttling behavior,
 source identity and independent provenance still require operator
 qualification. This increment leaves issue #236 in progress.
+
+## Selected offline normalized observation review
+
+An operator can independently select the exact observation bytes and
+recorded process exit status, and review both without network access or
+credentials. Keep the original output named `observation.json` inside
+a private evidence directory. Use the separately retained digest and
+exit status rather than regenerating either from the evidence:
+
+```sh
+python3 -B scripts/review_alpaca_observation.py \
+  --root evidence --sha256 "$EXPECTED_SHA256" --exit-status "$OBSERVE_STATUS"
+```
+
+The reviewer holds the selected directory and regular file descriptors
+through all validation and final content rechecks. It refuses symlinks,
+hardlinks, changed bytes, duplicate JSON keys, malformed output,
+unsupported versions and unknown fields. It limits the input to the
+producer's 8 MiB, requires its final LF and enforces the explicit symbol,
+duration and count bounds. A complete selected report with exit code 1
+can represent meaningful negative evidence; it is never promoted to a
+successful observation. Other process exit statuses and incomplete
+output do not satisfy this report contract.
+
+It independently reconstructs every selected symbol's count, first,
+last, minimum and maximum source timestamp and strict regressions from
+the retained ordered records. It checks contiguous local ordinals,
+nondecreasing monotonic elapsed nanoseconds, matching listing venue,
+IEX-prefixed uint64 trade IDs, exact positive native decimal prices,
+positive uint64 integral shares and absent aggressor side. Source time
+is reconstructed to nanoseconds, not rounded to Python datetime
+microseconds. The review accepts canonical UTC timestamps in four-digit
+Gregorian years, with the producer's 0/3/6/9 fractional-digit forms.
+It reports wall-clock deltas separately without treating wall-clock
+regression as monotonic failure.
+
+The stop reason, observed-symbol completeness and supplied exit status
+must agree with the producer's completion semantics. In particular,
+admission refusal cannot contain observations; count limits require
+the exact configured count; duration limits cannot end before the
+selected duration. Terminal failure, unexpected EOF or an incomplete
+symbol set must be reported with exit status 1.
+
+For each symbol the review additionally reports equal-source-time
+transitions, first and last local elapsed nanoseconds, exact minimum
+and maximum normalized prices, recorded share totals (including
+repeats) and trade-ID reuse. Repeated IDs are classified against their
+first normalized observation within that symbol, not treated as
+globally unique or deduplicated. A matching normalized record is not
+a proof of a retransmission; a differing record does not establish
+a source correction. No inferred exchange volume or price return.
+
+The deterministic regression suite tests exact timestamp and decimal
+bounds, ordered records, scope, stop/exit consistency, repeated IDs and
+selected-byte refusal. It uses synthetic normalized records and does
+not contact Alpaca. The review validates the recorded contract, not
+the authenticity of the exit status, independent execution, raw wire
+provenance, source completeness, continuity or deployment readiness.
+Issue #236 stays in progress.
