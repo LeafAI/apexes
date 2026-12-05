@@ -67,3 +67,68 @@ concurrent lifecycle interleaving, malformed schema, mismatched identities,
 truncation, exact byte selection, relocation, file substitution, nonregular
 files, bounds, chunk boundaries and redacted CLI failure. Ordinary CI runs
 these tests without requiring live credentials, network access or orders.
+
+## Compare against a separately selected route policy
+
+Use the policy reviewer when the expected gateway configuration for the
+selected audit scope is fixed and independently known. The policy is
+credential-free and must not be inferred from the audit under review.
+For example:
+
+```json
+{
+  "schema_version": 1,
+  "routes": {
+    "market": "bearer",
+    "metrics": "bearer",
+    "dex-history": "absent",
+    "dex-live": "absent"
+  }
+}
+```
+
+Every route is required. Supported modes are `bearer`, `absent`, and
+`public` (market only). The installed metrics and DEX routers require
+bearer authentication. An absent route means no observations are expected
+in the selected audit scope; it is not a statement that a process cannot
+serve the route under another configuration. Select a complete quiescent
+log and a policy matching its deployment and scope. Retain both digests
+independently and run:
+
+```sh
+python3 -B scripts/review_gateway_audit_policy.py retained-audit.jsonl \
+  --sha256 <selected-audit-digest> --policy expected-policy.json \
+  --policy-sha256 <selected-policy-digest>
+```
+
+The reviewer preserves the original structural report and adds access
+record counts by route, actor, expected mode and mutually exclusive
+outcome. A bearer route permits the route-specific shared actor and
+authentication denials; anonymous authorized access is a discrepancy.
+A public market permits anonymous authorized access, not shared actor
+labels or denials. Any observation for an absent route is a discrepancy.
+An HTTP error following a valid authorization decision is not itself a
+policy mismatch. Market session-open and session-close observations are
+compared separately with the expected actor. Existing lifecycle and
+schema errors are still hard refusals rather than discrepancy counts.
+
+The total discrepancy count counts records, not unique requests, sessions,
+incidents or confirmed policy violations. Zero discrepancies do not prove
+the configured tokens, enabled routes, completeness of logging, or the
+absence of a breach; unobserved routes are reported with zero records.
+The reviewer does not alter authentication or authorize a deployment.
+
+The policy has a strict versioned schema and 4 KiB byte limit. Both
+selected files and their immediate parent directories stay open throughout
+comparison and a final streaming SHA-256 pass. Observable replacements,
+unsafe file types and changed selected bytes refuse the review. These
+sequential checks are not an atomic filesystem snapshot or protection
+against changes after review; use private immutable evidence storage.
+The output contains fixed aggregate categories and both selected digests,
+not individual session IDs, tokens or raw request data. Invalid input
+produces no positive receipt.
+
+The ordinary CI runs the standalone Python policy tests and the real
+loopback gateway access fixture. The latter emits audit observations for
+public and protected configurations and invokes the actual reviewer on
+those selected bytes. No production credentials or endpoints are used.
