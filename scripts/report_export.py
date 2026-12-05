@@ -24,6 +24,14 @@ REPORT_FIELDS = set(AMOUNTS + COUNTS) | {
     "last_applied_reconciliation", "frozen", "exposure", "exceptions",
 }
 COMMANDS = {"reserve", "reserve_exposed", "reconcile", "fill", "request_cancel", "terminal"}
+REFUSAL_REASONS = {
+    "portfolio_policy_requires_exposed_reservation", "invalid_reservation",
+    "insufficient_available_balance", "strategy_allocation_unavailable",
+    "strategy_budget_exceeded", "missing_portfolio_policy", "invalid_exposure_limit",
+    "reconciliation_requires_portfolio_policy", "empty_or_oversized_fill_batch",
+    "unknown_order", "cancel_not_allowed", "terminal_evidence_mismatch",
+    "exposure_limit_exceeded", "attribution_invariant_violation",
+}
 
 
 def require(condition, reason):
@@ -132,7 +140,7 @@ def amount_maps(report):
 
 def validate_report(report):
     fields(report, REPORT_FIELDS)
-    require(type(report["schema_version"]) is int and report["schema_version"] == 1,
+    require(type(report["schema_version"]) is int and report["schema_version"] in (1, 2),
             "unsupported report version")
     token(report["account"])
     sha(report["journal_sha256"])
@@ -162,7 +170,10 @@ def validate_exceptions(report):
     previous = 0
     refused = frozen = transitions = 0
     for entry in exceptions:
-        fields(entry, {"sequence", "operation", "command", "outcome", "newly_frozen"})
+        expected = {"sequence", "operation", "command", "outcome", "newly_frozen"}
+        if report["schema_version"] == 2:
+            expected.add("refusal_reason")
+        fields(entry, expected)
         seq = count(entry["sequence"], report["sequence"])
         require(seq > previous and seq != report["last_applied_reconciliation"],
                 "exception order or reconciliation mismatch")
@@ -174,6 +185,13 @@ def validate_exceptions(report):
                 "unknown command")
         require(entry["outcome"] in ("refused", "frozen"), "invalid exception outcome")
         require(type(entry["newly_frozen"]) is bool, "invalid freeze marker")
+        if report["schema_version"] == 2:
+            reason = entry["refusal_reason"]
+            if entry["outcome"] == "refused":
+                require(type(reason) is str and reason in REFUSAL_REASONS,
+                        "refused operation has no recognized reason code")
+            else:
+                require(reason is None, "frozen operation cannot claim a refusal reason")
         refused += entry["outcome"] == "refused"
         frozen += entry["outcome"] == "frozen"
         transitions += entry["newly_frozen"]
@@ -231,10 +249,16 @@ def build(source, policy_raw, expected_source, expected_policy):
         (asset, *(format(maps[name].get(asset, Decimal(0)), "f") for name in AMOUNTS))
         for asset in assets
     ])
-    exceptions = csv_bytes(("sequence", "operation", "command", "outcome", "newly_frozen"), [
+    exception_columns = ("sequence", "operation", "command", "outcome", "newly_frozen")
+    exception_rows = [
         (entry["sequence"], entry["operation"], entry["command"], entry["outcome"],
          str(entry["newly_frozen"]).lower()) for entry in report["exceptions"]
-    ])
+    ]
+    if report["schema_version"] == 2:
+        exception_columns += ("refusal_reason",)
+        exception_rows = [row + (entry["refusal_reason"] or "",)
+                          for row, entry in zip(exception_rows, report["exceptions"])]
+    exceptions = csv_bytes(exception_columns, exception_rows)
     summary = {
         "schema_version": 1, "kind": "internal_review_only",
         "account": report["account"], "sequence": report["sequence"],

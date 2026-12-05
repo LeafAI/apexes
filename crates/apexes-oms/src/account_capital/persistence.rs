@@ -325,16 +325,17 @@ pub(super) fn replay_snapshot(
     for (index, row) in journal.iter().enumerate() {
         let command: CapitalCommand = decode(&row.2)?;
         let outcome: CapitalOutcome = decode(&row.3)?;
+        let (actual_outcome, refusal_reason) = replay.apply_detailed(&command);
         if i64::try_from(index + 1).ok() != Some(row.0)
             || row.1.is_nil()
             || !operations.insert(row.1)
-            || replay.apply(&command) != outcome
+            || actual_outcome != outcome
         {
             return Err(invalid("capital journal replay mismatch"));
         }
         if let Some(builder) = &mut builder {
             builder
-                .record(row, &command, outcome, &replay)
+                .record(row, &command, outcome, refusal_reason, &replay)
                 .map_err(invalid)?;
         }
     }

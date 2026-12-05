@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{AccountCapitalState, Amounts, CapitalCommand, CapitalOutcome};
+use super::{AccountCapitalState, Amounts, CapitalCommand, CapitalOutcome, CapitalRefusalReason};
 
 /// Bounded full-prefix report; never silently truncate a journal.
 pub const MAX_REPORT_OPERATIONS: i64 = 10_000;
@@ -20,6 +20,8 @@ pub struct ReportException {
     pub operation: Uuid,
     pub command: String,
     pub outcome: CapitalOutcome,
+    /// Deterministic local replay classification; never an exchange reason.
+    pub refusal_reason: Option<CapitalRefusalReason>,
     /// True only for the first transition into the frozen state.
     pub newly_frozen: bool,
 }
@@ -100,7 +102,7 @@ impl ReportBuilder {
         };
         let mut builder = Self {
             report: PostTradeReport {
-                schema_version: 1,
+                schema_version: 2,
                 account: account.into(),
                 sequence: 0,
                 journal_sha256: String::new(),
@@ -171,6 +173,7 @@ impl ReportBuilder {
         row: &(i64, Uuid, String, String),
         command: &CapitalCommand,
         outcome: CapitalOutcome,
+        refusal_reason: Option<CapitalRefusalReason>,
         state: &AccountCapitalState,
     ) -> Result<(), String> {
         let (sequence, operation, raw_command, raw_outcome) = row;
@@ -208,6 +211,7 @@ impl ReportBuilder {
                 operation: *operation,
                 command: command_name(command).into(),
                 outcome,
+                refusal_reason,
                 newly_frozen: state.frozen() && !self.was_frozen,
             });
         }
@@ -277,14 +281,86 @@ mod tests {
         sequence: i64,
         command: &CapitalCommand,
     ) {
-        let outcome = state.apply(command);
+        let (outcome, refusal_reason) = state.apply_detailed(command);
         let row = (
             sequence,
             Uuid::from_u128(sequence as u128),
             serde_json::to_string(command).unwrap(),
             serde_json::to_string(&outcome).unwrap(),
         );
-        builder.record(&row, command, outcome, state).unwrap();
+        builder
+            .record(&row, command, outcome, refusal_reason, state)
+            .unwrap();
+    }
+
+    #[test]
+    fn report_exposes_deterministic_refusal_reasons_without_claiming_exchange_causes() {
+        let initial = AccountCapitalState::new(Amounts::from([
+            ("USDT".into(), dec!(100)),
+            ("BNB".into(), dec!(2)),
+        ]))
+        .unwrap();
+        let genesis = serde_json::to_string(&initial).unwrap();
+        let mut state = initial.clone();
+        let mut builder = ReportBuilder::new("refusal-report", &genesis, &initial).unwrap();
+        let reserve = CapitalCommand::Reserve {
+            order: Uuid::from_u128(501),
+            strategy: "alpha".into(),
+            spend_asset: "USDT".into(),
+            receive_asset: "BTC".into(),
+            budget: Amounts::from([("USDT".into(), dec!(80))]),
+        };
+        apply_and_record(&mut builder, &mut state, 1, &reserve);
+        let insufficient = CapitalCommand::Reserve {
+            order: Uuid::from_u128(502),
+            strategy: "beta".into(),
+            spend_asset: "USDT".into(),
+            receive_asset: "ETH".into(),
+            budget: Amounts::from([("USDT".into(), dec!(21))]),
+        };
+        apply_and_record(&mut builder, &mut state, 2, &insufficient);
+        let invalid = CapitalCommand::Reserve {
+            order: Uuid::from_u128(503),
+            strategy: "beta".into(),
+            spend_asset: "USDT".into(),
+            receive_asset: "USDT".into(),
+            budget: Amounts::from([("USDT".into(), dec!(1))]),
+        };
+        apply_and_record(&mut builder, &mut state, 3, &invalid);
+        let unknown_cancel = CapitalCommand::RequestCancel {
+            order: Uuid::from_u128(999),
+            strategy: "missing".into(),
+        };
+        apply_and_record(&mut builder, &mut state, 4, &unknown_cancel);
+        let mismatch = CapitalCommand::Terminal {
+            order: Uuid::from_u128(501),
+            strategy: "alpha".into(),
+            expected_fills: BTreeSet::from(["not-recorded".into()]),
+        };
+        apply_and_record(&mut builder, &mut state, 5, &mismatch);
+
+        let report = builder.finish(&state).unwrap();
+        assert_eq!(report.schema_version, 2);
+        assert_eq!(report.refused, 4);
+        assert_eq!(report.exceptions.len(), 4);
+        let wire = serde_json::to_value(&report.exceptions[0]).unwrap();
+        assert_eq!(wire["refusal_reason"], "insufficient_available_balance");
+        assert_eq!(
+            report
+                .exceptions
+                .iter()
+                .map(|e| e.refusal_reason)
+                .collect::<Vec<_>>(),
+            vec![
+                Some(CapitalRefusalReason::InsufficientAvailableBalance),
+                Some(CapitalRefusalReason::InvalidReservation),
+                Some(CapitalRefusalReason::UnknownOrder),
+                Some(CapitalRefusalReason::TerminalEvidenceMismatch),
+            ]
+        );
+        assert!(report.exceptions.iter().all(|exception| {
+            exception.outcome == CapitalOutcome::Refused && !exception.newly_frozen
+        }));
     }
 
     #[test]
