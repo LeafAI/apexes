@@ -27,3 +27,31 @@ This is an explicitly selected data contract, not general interpreter heap seria
 ## Qualification
 
 The actual Drift interpreter tests compare uninterrupted and restored continuations across multiple instruments, including updates to nested object/array globals and exact subsequent intents/checkpoint bytes. Negative cases cover unsupported native-function values, altered exported name sets, absent exports, incorrect verified-source hashes, invalid nested depth/node budgets and legacy schema compatibility. Existing schema-v1 tests remain in the same suite to protect compatibility.
+
+## Callback admission (schema v2)
+
+The opt-in exported-global interpreter now captures the complete bounded
+exported image before each market, offline warm-up or lifecycle notification
+callback. An uncheckpointable starting image prevents execution. After
+callback execution, it checks the updated exported image against the same
+plain-value bounds. A market/warm-up callback commits its staged per-instrument
+state only if the callback return and updated exports are admissible. Script
+errors, invalid returns, rejected scoped operations and invalid export values
+discard the staged writes, restore the old exported image, and suppress any
+market intents from that callback. A valid empty market return still commits
+the state.
+
+Direct order, fill, terminal and parent notifications have no scoped-state
+capability. Their return values remain ignored, but script errors and invalid
+export updates restore the previous exported image. An unexpected rollback
+failure disables further callbacks and refuses checkpoint capture from that
+instance. Existing schema-v1 and unscoped scripts retain their previous
+nontransactional interpreter-global behavior. The wire schema and existing
+source/config identity remain unchanged.
+
+This is an in-memory admission boundary for the explicitly exported values,
+not an interpreter-wide transaction. Unexported variables, closures, native
+side effects and parameter declarations are not rolled back; independent
+notifications are not replayed automatically, and a failed warm-up candidate
+must still be discarded. The whole-payload checkpoint envelope byte ceiling
+and independent live recovery evidence remain separate requirements.
