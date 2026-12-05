@@ -211,25 +211,34 @@ class Accumulator(common.Accumulator):
         }
 
 
+def review_prepared(audit, policy):
+    raw = bytearray()
+    policy.read(raw.extend)
+    modes = parse_policy(bytes(raw), policy.expected)
+    stream = common.Stream(Accumulator(modes, policy.expected))
+    audit.read(stream.consume)
+    return stream.finish(audit.expected)
+
+
+def verify_inputs(inputs):
+    """Check distinct selected inodes, then stream each selected digest again."""
+    require(len({item.before[:2] for item in inputs}) == len(inputs),
+            "same selected input")
+    for item in inputs:
+        item.verify_bytes()
+    for item in inputs:
+        item.recheck()
+
+
 def review(path, expected, policy_path, policy_sha):
     valid_digest(expected)
     valid_digest(policy_sha)
-    # Both files and their immediate directories remain open across parsing,
-    # comparison and a final streaming digest pass. The final checks are
-    # sequential, not an atomic cross-file filesystem snapshot.
+    # Keep both selected descriptors across the semantic pass and final rehash.
     with selected_input(policy_path, MAX_POLICY_BYTES, policy_sha) as policy, \
             selected_input(path, common.MAX_BYTES, expected) as audit:
         require(policy.before[:2] != audit.before[:2], "same selected input")
-        raw = bytearray()
-        policy.read(raw.extend)
-        modes = parse_policy(bytes(raw), policy_sha)
-        stream = common.Stream(Accumulator(modes, policy_sha))
-        audit.read(stream.consume)
-        result = stream.finish(expected)
-        policy.verify_bytes()
-        audit.verify_bytes()
-        policy.recheck()
-        audit.recheck()
+        result = review_prepared(audit, policy)
+        verify_inputs((policy, audit))
         return result
 
 

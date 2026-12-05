@@ -9,13 +9,12 @@ import argparse
 from collections import Counter
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import sys
 
 import review_gateway_audit as common
-from production_release_gate import identity, open_directory, read_regular
+from review_gateway_audit_policy import selected_input, verify_inputs
 
 MAX_POLICY_BYTES = 64 * 1024
 MAX_ACTORS = 512
@@ -59,28 +58,6 @@ def parse_policy(raw, selected):
         require(type(role) is str and role in ROLES, "invalid expected role")
     return actors
 
-
-def read_policy(path, selected):
-    path = Path(path).absolute()
-    parent = open_directory(path.parent)
-    try:
-        parent_before = identity(os.fstat(parent))
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        try:
-            before = identity(os.fstat(fd))
-            raw = bytearray()
-            read_regular(fd, MAX_POLICY_BYTES, raw.extend)
-            result = parse_policy(bytes(raw), selected)
-            require(before == identity(os.fstat(fd))
-                    == identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)),
-                    "role manifest changed")
-            require(parent_before == identity(os.fstat(parent)) == identity(path.parent.lstat()),
-                    "role manifest directory changed")
-            return result
-        finally:
-            os.close(fd)
-    finally:
-        os.close(parent)
 
 
 def valid_decimal(value):
@@ -250,10 +227,22 @@ def parse_record(raw):
     return common.parse_record(raw, allow_string_detail=True)
 
 
+def review_prepared(audit, policy):
+    raw = bytearray()
+    policy.read(raw.extend)
+    actors = parse_policy(bytes(raw), policy.expected)
+    stream = common.Stream(Accumulator(actors, policy.expected), parse_record)
+    audit.read(stream.consume)
+    return stream.finish(audit.expected)
+
+
 def review(path, expected, policy_path, policy_sha):
-    actors = read_policy(policy_path, policy_sha)
-    return common.review(path, expected, accumulator=Accumulator(actors, policy_sha),
-                         record_parser=parse_record)
+    with selected_input(policy_path, MAX_POLICY_BYTES, policy_sha) as policy, \
+            selected_input(path, common.MAX_BYTES, expected) as audit:
+        require(policy.before[:2] != audit.before[:2], "same selected input")
+        result = review_prepared(audit, policy)
+        verify_inputs((policy, audit))
+        return result
 
 
 def main():
