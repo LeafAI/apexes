@@ -1740,7 +1740,6 @@ mod tests {
         let mut config = sample_launch_config(SessionMode::Live {
             network: BinanceNetwork::Testnet,
             risk_limits: apexes_engine::LiveRiskLimits {
-                operator_notice: None,
                 max_order_notional: dec!(100),
                 max_order_quantity: dec!(1),
                 max_position_per_symbol: dec!(2),
@@ -1799,7 +1798,6 @@ mod tests {
         let mut config = sample_launch_config(SessionMode::Live {
             network: BinanceNetwork::Testnet,
             risk_limits: apexes_engine::LiveRiskLimits {
-                operator_notice: None,
                 max_order_notional: dec!(100),
                 max_order_quantity: dec!(1),
                 max_position_per_symbol: dec!(2),
