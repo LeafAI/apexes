@@ -1,6 +1,6 @@
 //! Bounded Unix-local idempotent receipt journal. The durable application
 //! effect provided here is the retained event itself, not arbitrary effects.
-use crate::journal_files::{self, JournalLock};
+use crate::journal_files::{self, JournalLock, SnapshotStamp};
 use crate::{
     durable::DurableScope,
     jetstream_consumer::{AckFailure, Delivery},
@@ -76,7 +76,16 @@ fn lock(path: &Path, durable: &str, create: bool) -> Result<JournalLock, String>
     journal_files::lock(&path.join(LOCK), create)
 }
 
-fn persist(path: &Path, state: &Snapshot) -> Result<(), String> {
+#[cfg(test)]
+fn persist(path: &Path, state: &Snapshot) -> Result<SnapshotStamp, String> {
+    persist_checked(path, state, || Ok(()))
+}
+
+fn persist_checked(
+    path: &Path,
+    state: &Snapshot,
+    before_rename: impl FnOnce() -> Result<(), String>,
+) -> Result<SnapshotStamp, String> {
     let bytes = serde_json::to_vec(state).map_err(|_| "encode inbox state")?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err("inbox byte capacity exceeded".into());
@@ -92,8 +101,14 @@ fn persist(path: &Path, state: &Snapshot) -> Result<(), String> {
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("write inbox staging: {e}"))?;
     drop(file);
+    before_rename()?;
     fs::rename(staging, path.join(STATE)).map_err(|e| format!("commit inbox state: {e}"))?;
-    sync_directory(path)
+    sync_directory(path)?;
+    let (committed, stamp) = journal_files::read_stamped_snapshot(&path.join(STATE), MAX_BYTES)?;
+    if committed != bytes {
+        return Err("journal committed snapshot differs from expected bytes".into());
+    }
+    Ok(stamp)
 }
 
 /// Only the first durable append is new; exact replays are safe to acknowledge.
@@ -162,7 +177,8 @@ struct DeliveryCoordinates {
 /// No pruning, automatic retry, distributed ownership or external effects.
 pub struct ConsumerInbox {
     directory: PathBuf,
-    _lock: JournalLock,
+    lock: JournalLock,
+    stamp: SnapshotStamp,
     scope: DurableScope,
     state: Snapshot,
     poisoned: bool,
@@ -188,10 +204,19 @@ impl ConsumerInbox {
             durable,
             payloads: Vec::new(),
         };
-        persist(directory, &state)?;
+        let stamp = persist_checked(directory, &state, || {
+            file.verify(&directory.join(LOCK))?;
+            match fs::symlink_metadata(directory.join(STATE)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err("new journal state appeared before commit".into()),
+            }
+        })?;
+        file.verify(&directory.join(LOCK))?;
+        stamp.verify_name(&directory.join(STATE))?;
         Ok(Self {
             directory: directory.into(),
-            _lock: file,
+            lock: file,
+            stamp,
             scope,
             state,
             poisoned: false,
@@ -201,7 +226,8 @@ impl ConsumerInbox {
     /// Load and validate the full committed prefix before removing staging.
     pub fn open(directory: &Path, scope: DurableScope, durable: String) -> Result<Self, String> {
         let file = lock(directory, &durable, false)?;
-        let bytes = journal_files::read_snapshot(&directory.join(STATE), MAX_BYTES)?;
+        let (bytes, stamp) =
+            journal_files::read_stamped_snapshot(&directory.join(STATE), MAX_BYTES)?;
         let state: Snapshot = serde_json::from_slice(&bytes).map_err(|_| "invalid inbox state")?;
         if serde_json::to_vec(&state).map_err(|_| "encode inbox state")? != bytes {
             return Err("noncanonical inbox state".into());
@@ -213,9 +239,12 @@ impl ConsumerInbox {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(format!("remove uncommitted inbox staging: {e}")),
         }
+        file.verify(&directory.join(LOCK))?;
+        stamp.verify_name(&directory.join(STATE))?;
         Ok(Self {
             directory: directory.into(),
-            _lock: file,
+            lock: file,
+            stamp,
             scope,
             state,
             poisoned: false,
@@ -229,14 +258,32 @@ impl ConsumerInbox {
         Ok(())
     }
 
-    pub fn high_water(&self) -> Result<u64, String> {
+    fn verify_continuity(&mut self) -> Result<(), String> {
+        let result = self.check_read();
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    fn check_read(&self) -> Result<(), String> {
         self.check()?;
+        self.lock.verify(&self.directory.join(LOCK))?;
+        let expected =
+            serde_json::to_vec(&self.state).map_err(|_| "encode current journal snapshot")?;
+        self.stamp
+            .verify_bytes(&self.directory.join(STATE), MAX_BYTES, &expected)?;
+        self.lock.verify(&self.directory.join(LOCK))
+    }
+
+    pub fn high_water(&self) -> Result<u64, String> {
+        self.check_read()?;
         Ok(self.state.payloads.len() as u64)
     }
 
     /// Read a committed event by producer sequence (one-based).
     pub fn event(&self, sequence: u64) -> Result<Option<MarketEvent>, String> {
-        self.check()?;
+        self.check_read()?;
         let index = sequence.checked_sub(1).ok_or("invalid inbox sequence")?;
         if index >= self.state.payloads.len() as u64 {
             return Ok(None);
@@ -315,9 +362,9 @@ impl ConsumerInbox {
     }
 
     fn append(&mut self, sequence: u64, payload: &[u8]) -> Result<CommitOutcome, String> {
-        self.check()?;
+        self.verify_continuity()?;
         let _ = decode(&self.scope, sequence, payload)?;
-        let high_water = self.high_water()?;
+        let high_water = self.state.payloads.len() as u64;
         if sequence <= high_water {
             if self.state.payloads[(sequence - 1) as usize].as_bytes() != payload {
                 return Err("conflicting inbox replay".into());
@@ -336,9 +383,18 @@ impl ConsumerInbox {
                 .map_err(|_| "invalid inbox payload encoding")?
                 .into(),
         );
-        if let Err(error) = persist(&self.directory, &next) {
-            self.poisoned = true;
-            return Err(error);
+        let stamp =
+            persist_checked(&self.directory, &next, || self.check_read()).and_then(|stamp| {
+                self.lock.verify(&self.directory.join(LOCK))?;
+                stamp.verify_name(&self.directory.join(STATE))?;
+                Ok(stamp)
+            });
+        match stamp {
+            Ok(stamp) => self.stamp = stamp,
+            Err(error) => {
+                self.poisoned = true;
+                return Err(error);
+            }
         }
         self.state = next;
         Ok(CommitOutcome::Appended)
@@ -466,7 +522,7 @@ mod tests {
     use apexes_core::{TradeEvent, Venue};
     use rust_decimal_macros::dec;
 
-    fn scope() -> DurableScope {
+    pub(super) fn scope() -> DurableScope {
         DurableScope::new(
             "MARKET".into(),
             "feed-1".into(),
@@ -476,7 +532,7 @@ mod tests {
         .unwrap()
     }
 
-    fn event() -> MarketEvent {
+    pub(super) fn event() -> MarketEvent {
         MarketEvent::Trade(TradeEvent {
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
@@ -851,3 +907,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "inbox/continuity_tests.rs"]
+mod continuity_tests;

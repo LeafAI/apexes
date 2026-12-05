@@ -353,3 +353,144 @@ async fn legacy_wrapper_preserves_transport_error_and_attempt_gate() {
         receipt(true)
     );
 }
+
+fn replace_state(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let state = path.join(STATE);
+    let replacement = path.join("replacement");
+    fs::write(&replacement, fs::read(&state).unwrap()).unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::rename(replacement, state).unwrap();
+}
+
+#[tokio::test]
+async fn replaced_snapshot_refuses_first_and_explicit_retry_before_transport() {
+    for retry in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+        outbox.stage(event()).unwrap();
+        if retry {
+            let lost = Publisher::new(path, Err("lost".into()));
+            outbox.publish_pending_observed(&lost).await.unwrap_err();
+        }
+        replace_state(path);
+        let raw = fs::read(path.join(STATE)).unwrap();
+        assert!(outbox.pending().is_err());
+        let transport = Publisher::new(path, Ok(receipt(false)));
+        let result = if retry {
+            outbox.retry_pending_observed(&transport).await
+        } else {
+            outbox.publish_pending_observed(&transport).await
+        };
+        assert!(matches!(
+            result,
+            Err(PublishFailure::BeforePublishUncertain {
+                phase: BeforePublishPhase::ContinuityCheck,
+                ..
+            })
+        ));
+        assert!(outbox.poisoned);
+        assert_eq!(transport.calls(), 0);
+        assert_eq!(fs::read(path.join(STATE)).unwrap(), raw);
+    }
+}
+
+#[tokio::test]
+async fn recreated_lock_refuses_transport_and_preserves_pending_marker() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+    outbox.stage(event()).unwrap();
+    fs::remove_file(path.join(LOCK)).unwrap();
+    let other = journal_files::lock(&path.join(LOCK), true).unwrap();
+    let raw = fs::read(path.join(STATE)).unwrap();
+    let transport = Publisher::new(path, Ok(receipt(false)));
+    assert!(matches!(
+        outbox.publish_pending_observed(&transport).await,
+        Err(PublishFailure::BeforePublishUncertain {
+            phase: BeforePublishPhase::ContinuityCheck,
+            ..
+        })
+    ));
+    assert_eq!(transport.calls(), 0);
+    assert_eq!(fs::read(path.join(STATE)).unwrap(), raw);
+    drop(outbox);
+    assert!(ProducerOutbox::open(path, scope()).is_err());
+    drop(other);
+}
+
+struct ReplacingPublisher<'a> {
+    path: &'a Path,
+    confirm: bool,
+}
+
+#[async_trait]
+impl DurablePublisher for ReplacingPublisher<'_> {
+    async fn publish(&self, _: &PreparedEvent) -> Result<PublishReceipt, String> {
+        replace_state(self.path);
+        if self.confirm {
+            Ok(receipt(false))
+        } else {
+            Err("receipt lost".into())
+        }
+    }
+}
+
+#[tokio::test]
+async fn replacement_after_transport_preserves_confirmation_or_ambiguous_result() {
+    for confirm in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+        outbox.stage(event()).unwrap();
+        let failure = outbox
+            .publish_pending_observed(&ReplacingPublisher { path, confirm })
+            .await
+            .unwrap_err();
+        if confirm {
+            let PublishFailure::ConfirmationPersistenceUncertain { confirmed, .. } = failure else {
+                panic!("confirmed receipt missing");
+            };
+            assert_confirmed(&confirmed, 1, false, false);
+        } else {
+            assert_eq!(
+                failure,
+                PublishFailure::PublishUnconfirmed {
+                    producer_sequence: 1,
+                    explicit_retry: false,
+                    reason: "receipt lost".into()
+                }
+            );
+        }
+        assert!(outbox.poisoned);
+        let snapshot: Snapshot =
+            serde_json::from_slice(&fs::read(path.join(STATE)).unwrap()).unwrap();
+        assert!(snapshot.pending.unwrap().attempted);
+        let next = Publisher::new(path, Ok(receipt(true)));
+        assert!(matches!(
+            outbox.retry_pending_observed(&next).await,
+            Err(PublishFailure::BeforePublishUncertain {
+                phase: BeforePublishPhase::PreviouslyPoisoned,
+                ..
+            })
+        ));
+        assert_eq!(next.calls(), 0);
+    }
+}
+
+#[test]
+fn external_high_water_change_never_overwritten_by_stage() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+    let state = path.join(STATE);
+    let mut snapshot: Snapshot = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    snapshot.high_water = 7;
+    let raw = serde_json::to_vec(&snapshot).unwrap();
+    fs::write(&state, &raw).unwrap();
+    assert!(outbox.high_water().is_err());
+    assert!(outbox.stage(event()).is_err());
+    assert!(outbox.poisoned);
+    assert_eq!(fs::read(&state).unwrap(), raw);
+}
