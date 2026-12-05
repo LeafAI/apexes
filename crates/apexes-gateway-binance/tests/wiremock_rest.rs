@@ -481,6 +481,84 @@ async fn account_trade_history_rejects_duplicate_trade_identity() {
 }
 
 #[tokio::test]
+async fn account_trade_history_keeps_trade_ids_symbol_scoped() {
+    use apexes_oms::SpotEvidenceSource;
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    for symbol in ["BTCUSDT", "ETHUSDT"] {
+        Mock::given(method("GET"))
+            .and(path("/api/v3/myTrades"))
+            .and(query_param("symbol", symbol))
+            .and(query_param("fromId", "0"))
+            .and(query_param("limit", "1000"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "id": 1, "orderId": 91, "symbol": symbol, "isBuyer": true,
+                    "price": "100", "qty": "0.01", "commission": "0.001",
+                    "commissionAsset": "USDT", "time": 1700000000000_i64
+                }])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let gateway = gateway_against(&server).await;
+    let instrument = |symbol: &str, base: &str| {
+        Instrument::new(
+            symbol,
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some(base.into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            dec!(1),
+        )
+        .unwrap()
+    };
+    let trades = gateway
+        .account_trades(&[instrument("BTCUSDT", "BTC"), instrument("ETHUSDT", "ETH")])
+        .await
+        .unwrap();
+    assert_eq!(trades.len(), 2);
+    assert_eq!(trades[0].exchange_trade_id, "1");
+    assert_eq!(trades[1].exchange_trade_id, "1");
+    assert_ne!(trades[0].symbol, trades[1].symbol);
+}
+
+#[tokio::test]
+async fn account_trade_history_fails_closed_on_http_and_scope_errors() {
+    use apexes_oms::SpotEvidenceSource;
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/myTrades"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .and(query_param("fromId", "0"))
+        .and(query_param("limit", "1000"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("unavailable"))
+        .expect(4)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    let instrument = Instrument::new(
+        "BTCUSDT",
+        MarketType::Crypto,
+        Venue::Binance,
+        AssetClass::Spot,
+        Some("BTC".into()),
+        Some("USDT".into()),
+        dec!(0.01),
+        dec!(0.001),
+        dec!(1),
+    )
+    .unwrap();
+    assert!(gateway.account_trades(&[]).await.is_err());
+    assert!(gateway.account_trades(&[instrument]).await.is_err());
+}
+
+#[tokio::test]
 async fn cancel_order_sends_symbol_and_order_id() {
     let mock_server = MockServer::start().await;
     mount_clock(&mock_server).await;

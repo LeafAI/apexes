@@ -23,6 +23,8 @@ python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_rev
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_jetstream_baseline.py
 PYTHONPATH="$tmp/site" python3 -B -m unittest discover -s scripts -p test_qualify_jetstream_remote.py
 PYTHONPATH="$tmp/site" python3 -B -m unittest discover -s scripts -p test_jetstream_external_bundle.py
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_jetstream_external.py
+PYTHONPATH="$tmp/site" python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_jetstream_external_observer.py
 PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream.py --nats-server "$tmp/nats-server" | tee "$tmp/baseline.json"
 PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream_replicas.py --nats-server "$tmp/nats-server" | tee "$tmp/replicas.json"
 PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream_scopes.py --nats-server "$tmp/nats-server" | tee "$tmp/scopes.json"

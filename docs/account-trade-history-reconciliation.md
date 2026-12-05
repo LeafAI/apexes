@@ -45,3 +45,12 @@ real-credential drills and independently retained evidence.
 
 See the [Binance Spot account trade list API](https://developers.binance.com/docs/binance-spot-api-docs/rest-api/account-endpoints#account-trade-list-user_data)
 for the current request contract.
+
+
+The coherent Spot recovery collection now invokes this reconciliation after
+its account-wallet observation and before sealing the portable collection
+receipt. It refuses to retain a receipt unless the complete exchange trade set
+exactly matches the selected durable OMS fills. The receipt retains the
+trade rows, owner fingerprint, venue/asset scope, completeness marker and
+query window, all under the collection checksum. Offline receipt inspection
+verifies the retained shape and digest; it does not query the exchange again.

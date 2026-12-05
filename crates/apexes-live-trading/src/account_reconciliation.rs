@@ -240,14 +240,18 @@ fn compare_open_orders(
 /// account row, including manual and foreign client IDs; missing detail fails
 /// closed. The journal is re-inspected after the network call to detect drift.
 fn valid_account_trade(trade: &SpotAccountTradeEvidence, symbols: &HashSet<&str>) -> bool {
-    trade
-        .exchange_trade_id
-        .parse::<i64>()
-        .is_ok_and(|id| id >= 0)
+    !trade.exchange_trade_id.is_empty()
+        && trade.exchange_trade_id.len() <= 64
+        && trade
+            .exchange_trade_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !trade.exchange_order_id.is_empty()
+        && trade.exchange_order_id.len() <= 64
         && trade
             .exchange_order_id
-            .parse::<i64>()
-            .is_ok_and(|id| id > 0)
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         && symbols.contains(trade.symbol.as_str())
         && trade.price > Decimal::ZERO
         && trade.quantity > Decimal::ZERO
@@ -267,6 +271,37 @@ struct AccountTradeComparison {
     mismatched: Vec<MismatchedAccountTrade>,
     untracked: Vec<SpotAccountTradeEvidence>,
     foreign: Vec<SpotAccountTradeEvidence>,
+}
+
+pub(crate) fn account_trade_evidence_matches(
+    orders: &[Order],
+    fills: &[apexes_oms::schema::FillRow],
+    exchange: &[SpotAccountTradeEvidence],
+) -> bool {
+    if exchange.len() > MAX_ACCOUNT_TRADES {
+        return false;
+    }
+    let symbols: HashSet<&str> = orders.iter().map(|order| order.symbol.as_str()).collect();
+    let mut local_ids = HashSet::new();
+    if fills
+        .iter()
+        .any(|fill| !local_ids.insert((fill.symbol.clone(), fill.exchange_trade_id.clone())))
+    {
+        return false;
+    }
+    let mut exchange_ids = HashSet::new();
+    if exchange.iter().any(|trade| {
+        !valid_account_trade(trade, &symbols)
+            || !exchange_ids.insert((trade.symbol.clone(), trade.exchange_trade_id.clone()))
+    }) {
+        return false;
+    }
+    let comparison = compare_account_trades(orders, fills, exchange);
+    comparison.missing.is_empty()
+        && comparison.mismatched.is_empty()
+        && comparison.untracked.is_empty()
+        && comparison.foreign.is_empty()
+        && comparison.matched.len() == exchange.len()
 }
 
 fn compare_account_trades(
@@ -313,7 +348,8 @@ fn compare_account_trades(
             && fill.price == remote.price
             && fill.quantity == remote.quantity
             && fill.fee == remote.fee
-            && fill.fee_currency.as_deref() == Some(remote.fee_currency.as_str())
+            && (fill.fee.is_zero()
+                || fill.fee_currency.as_deref() == Some(remote.fee_currency.as_str()))
             && fill.filled_at == remote.filled_at
             && fill.symbol == remote.symbol;
         if exact {
@@ -337,12 +373,9 @@ fn compare_account_trades(
         }
     }
     let by_trade_id = |a: &LocalTradeIdentity, b: &LocalTradeIdentity| {
-        a.symbol.cmp(&b.symbol).then_with(|| {
-            a.exchange_trade_id
-                .parse::<i64>()
-                .unwrap_or_default()
-                .cmp(&b.exchange_trade_id.parse::<i64>().unwrap_or_default())
-        })
+        a.symbol
+            .cmp(&b.symbol)
+            .then_with(|| a.exchange_trade_id.cmp(&b.exchange_trade_id))
     };
     result.matched.sort_by(by_trade_id);
     result.missing.sort_by(by_trade_id);
@@ -398,10 +431,12 @@ pub async fn inspect_account_trades(
         || snapshot.fills.iter().any(|fill| {
             fill.venue != "Binance"
                 || !instruments.iter().any(|i| i.symbol == fill.symbol)
+                || fill.exchange_trade_id.is_empty()
+                || fill.exchange_trade_id.len() > 64
                 || !fill
                     .exchange_trade_id
-                    .parse::<i64>()
-                    .is_ok_and(|id| id >= 0)
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
                 || fill.price <= Decimal::ZERO
                 || fill.quantity <= Decimal::ZERO
                 || fill.fee < Decimal::ZERO
@@ -419,7 +454,7 @@ pub async fn inspect_account_trades(
                         && order
                             .exchange_order_id
                             .as_ref()
-                            .is_some_and(|id| id.parse::<i64>().is_ok_and(|value| value > 0))
+                            .is_some_and(|id| !id.is_empty() && id.len() <= 64)
                 })
         })
     {
@@ -451,12 +486,9 @@ pub async fn inspect_account_trades(
         }
     }
     exchange.sort_by(|a, b| {
-        a.symbol.cmp(&b.symbol).then_with(|| {
-            a.exchange_trade_id
-                .parse::<i64>()
-                .unwrap_or_default()
-                .cmp(&b.exchange_trade_id.parse::<i64>().unwrap_or_default())
-        })
+        a.symbol
+            .cmp(&b.symbol)
+            .then_with(|| a.exchange_trade_id.cmp(&b.exchange_trade_id))
     });
     let comparison = compare_account_trades(&snapshot.orders, &snapshot.fills, &exchange);
     let after = store
@@ -698,6 +730,21 @@ mod tests {
         );
         assert_eq!(matched.matched.len(), 1);
         assert!(matched.missing.is_empty() && matched.mismatched.is_empty());
+        assert!(account_trade_evidence_matches(
+            std::slice::from_ref(&order),
+            std::slice::from_ref(&fill),
+            std::slice::from_ref(&exact),
+        ));
+        let mut zero_fee_fill = fill.clone();
+        zero_fee_fill.fee = Decimal::ZERO;
+        zero_fee_fill.fee_currency = None;
+        let mut zero_fee_remote = exact.clone();
+        zero_fee_remote.fee = Decimal::ZERO;
+        assert!(account_trade_evidence_matches(
+            std::slice::from_ref(&order),
+            std::slice::from_ref(&zero_fee_fill),
+            std::slice::from_ref(&zero_fee_remote),
+        ));
 
         let missing = compare_account_trades(
             std::slice::from_ref(&order),
@@ -705,6 +752,11 @@ mod tests {
             &[],
         );
         assert_eq!(missing.missing.len(), 1);
+        assert!(!account_trade_evidence_matches(
+            std::slice::from_ref(&order),
+            std::slice::from_ref(&fill),
+            &[],
+        ));
 
         let mut changed = exact.clone();
         changed.fee = dec!(0.02);
