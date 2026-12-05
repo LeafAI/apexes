@@ -440,6 +440,8 @@ async fn startup_trace_records_http_rate_refusal_before_greeting() {
     let (listener, url) = listener().await;
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
+        // The upstream Callback contract requires an unboxed ErrorResponse.
+        #[allow(clippy::result_large_err)]
         let reject = |_: &Request, _: Response| -> Result<Response, ErrorResponse> {
             Err(tokio_tungstenite::tungstenite::http::Response::builder()
                 .status(429)
