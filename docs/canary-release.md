@@ -10,9 +10,13 @@ live configuration. Its CLI always reports deployment_authorized=false.
 Supply immutable genesis and candidate release JSON objects with exactly
 commit (40 lowercase hex digits), artifact_sha256 and config_sha256
 (64 lowercase hex digits each). The release ID is SHA-256 of the sorted
-compact JSON bytes. Select these independently from actual retained
-release artifacts; the policy does not verify artifact bytes or
-authenticate release provenance.
+compact JSON bytes. The convenience `stage` CLI additionally requires an immutable artifact
+root and verifies both `artifact` and `config` bytes in the release-ID
+directory before it mutates the policy journal. The artifact is streamed
+with a 1 GiB limit and config with a 4 MiB limit; no symlinks, hard links or
+special files are accepted. The hashes bind bytes, not signatures or release
+provenance. The lower-level journal API remains a policy primitive and does
+not inspect artifact files.
 
 A stage command records the candidate and deterministic shadow cohort
 threshold (1–1000 basis points). The cohort helper hashes the exact
@@ -45,17 +49,28 @@ match on restart. No rejected command changes the head. Do not interpret
 this as a tamper-proof log; administrators can rewrite or restore a
 coherently altered history. Independently retain accepted receipts.
 
-Initialize a new journal explicitly with `init`, then inspect the policy
-and submit a single reviewed command. `inspect` opens an existing journal
-read-only; `apply` requires an existing journal and validates the genesis
-inside its write transaction. Neither implicitly creates a missing journal.
-This is a CLI compatibility change. Never initialize a replacement for a
-lost journal without independently reconciling the retained history.
+Initialize a new journal explicitly with `init`, then inspect the policy.
+`inspect` opens an existing journal read-only; every mutation command requires
+an existing journal and validates the genesis inside its write transaction.
+Neither implicitly creates a missing journal. Never initialize a replacement
+for a lost journal without independently reconciling the retained history.
+
+The typed `stage`, `promote` and `rollback` commands derive the current
+journal generation and perform the transition in one `BEGIN IMMEDIATE`
+transaction. The operation ID is an idempotency key: an exact intent retry
+returns its original decision and the current head even after later changes;
+reusing the ID for a different actor, reviewer or intent is refused. `rollback`
+selects the currently staged stable release when aborting a canary, or the
+exact immediately previous release after promotion. This removes the need to
+hand-author a target digest or generation for a normal rollback. The lower
+level `apply` command remains available for exact pre-authored command files.
 
 ```sh
 python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json init
 python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json inspect
-python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json apply --operation rollback-42 --command /private/rollback.json
+python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json stage --operation stage-42 --actor operator-a --release /private/candidate.json --artifact-root /private/releases --basis-points 100
+python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json promote --operation promote-43 --actor operator-a --reviewer operator-b --health /private/health-receipt.json
+python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json rollback --operation rollback-44 --actor operator-a --reviewer operator-b
 ```
 
 Example rollback command (replace the target digests and generation with
@@ -67,11 +82,13 @@ the exact independently reviewed values):
 
 A rollback during a canary discards the candidate and preserves stable.
 After promotion it selects exactly the immediately previous release and
-clears the rollback slot; no arbitrary target or repeated toggle.
-The command is a policy selection, not an executable rollback of a live
-engine. Actual deployment needs separate authenticated approval, artifact
-verification, shutdown and reconciliation, and independently qualified
-execution fencing. Do not infer authorization from a successful retry.
+clears the rollback slot; no arbitrary target or repeated toggle. Actor and
+reviewer strings are independent labels, not authenticated identities. The
+command is a policy selection, not an executable rollback of a live engine.
+Actual deployment still needs authenticated approval, a deployment
+supervisor, atomic binary/config switching, shutdown and reconciliation,
+and independently qualified execution fencing. Do not infer authorization
+from a successful retry.
 
 ## Qualification
 
@@ -81,7 +98,9 @@ python3 -m unittest discover -s scripts -p test_canary_release.py -v
 
 The policy tests cover deterministic cohort selection, concurrent
 generation races, stale/wrong/failed health, exact rollback, restart,
-idempotency, tampered retained state, explicit journal initialization,
+idempotency (including rollback retries after later state changes),
+artifact-byte verification before staging, missing-artifact refusal without
+journal mutation, tampered retained state, explicit journal initialization,
 read-only inspection and malformed input refusal. Policy documents must be
 singly linked regular UTF-8 JSON objects, 1–8192 bytes, with no duplicate
 fields or nonfinite constants. Leaf reads reject symlinks and special files
@@ -266,3 +285,45 @@ make deployment or execution authorization true.
 python3 -m unittest discover -s scripts -p test_canary_health.py -v
 cargo test --locked -p apexes-engine canary_health_endpoint -- --test-threads=1
 ```
+
+### Operator command semantics
+
+The typed command path is intentionally narrower than a general release
+manager:
+
+1. Retain the candidate binary and runtime configuration in a private,
+   immutable directory named by the release identity. The release descriptor
+   commits to both SHA-256 values and the source commit.
+2. Run `stage` with a unique operation ID and a shadow-only cohort percentage.
+   The CLI verifies the artifact and config before opening the policy write
+   transaction, then verifies them twice more around the journal insert. A
+   failed verification rolls back the SQLite transaction. Keep the artifact
+   root and all ancestors private and immutable; this is not a filesystem
+   snapshot or protection against a privileged concurrent writer.
+3. Collect a complete health receipt using `scripts/canary_health.py` against
+   the authenticated engine health endpoint. Preserve the original receipt
+   bytes and the token file separately. The promotion command validates the
+   release ID, generation, observation window, sample count, error budget,
+   p99 bound, feed freshness, reconciliation and shadow-only flag.
+4. Run `promote` with an actor and a different reviewer label. The labels are
+   recorded for review but are not cryptographic identity, SSO or approval.
+   A failed gate does not consume a generation. Preserve the receipt and
+   operation ID with the release dossier.
+5. If a canary must be aborted, `rollback` selects the stable release. If a
+   promoted version must be reverted, it selects only the immediately
+   previous release. Retain the command result and journal generation as
+   evidence; do not reuse operation IDs for a different action.
+
+The CLI emits both the state resulting from the original decision and the
+current journal head on an idempotent retry. This distinction matters when a
+retry arrives after another operator action: a historical success is not a
+claim that its release is still selected. Inspect the current state before
+any subsequent action. The journal serializes cooperating local writers;
+it does not authenticate them or provide distributed consensus.
+
+No command here starts, stops, replaces or restarts an engine, changes a
+service's binary/config symlink, moves real workloads, or authorizes exchange
+orders. A production deployment supervisor must separately fence execution,
+reconcile open orders and positions, verify the selected artifact at the point
+of use, and qualify service restart and rollback under failure. Those remain
+explicitly outside this increment.
