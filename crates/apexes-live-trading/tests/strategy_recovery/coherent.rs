@@ -1230,7 +1230,7 @@ async fn completed_direct_callbacks_and_checkpoint_commit_as_one_exact_boundary(
     assert_eq!(historical.wallet.balances, wallet);
     assert_eq!(
         *source.calls.lock().unwrap(),
-        vec!["terminal", "open", "wallet"]
+        vec!["terminal", "open", "wallet", "trades"]
     );
     let mut opening_wallet = wallet_evidence.clone();
     opening_wallet.window = apexes_live_trading::EvidenceWindow {
