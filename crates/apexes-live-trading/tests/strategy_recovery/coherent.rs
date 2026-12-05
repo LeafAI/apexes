@@ -19288,8 +19288,15 @@ fn dual_handoff_qualifies_nonzero_registered_risk_and_rejects_reset() {
         .build()
         .expect("build recovery test runtime")
         .block_on(async {
-            exercise_receipt_bound_successor(RiskPairMode::Retained).await;
-            exercise_receipt_bound_successor(RiskPairMode::Reset).await;
+            // `Runtime::block_on` polls its root future on the calling
+            // libtest thread, not on the configured worker. Spawn the large
+            // recovery graph so it actually receives the 32 MiB worker stack.
+            tokio::spawn(async {
+                exercise_receipt_bound_successor(RiskPairMode::Retained).await;
+                exercise_receipt_bound_successor(RiskPairMode::Reset).await;
+            })
+            .await
+            .expect("dual recovery fixture worker");
         });
 }
 
