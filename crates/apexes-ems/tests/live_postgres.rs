@@ -96,6 +96,40 @@ impl ChildOrderSink for RecordingSink {
 }
 
 #[tokio::test]
+#[ignore = "requires a separately provisioned restricted PostgreSQL runtime login"]
+async fn restricted_runtime_role_accepts_ems_constructor_without_migration_ddl() {
+    let Ok(url) = std::env::var("APEXES_EMS_RUNTIME_TEST_POSTGRES_URL") else {
+        // The isolated qualification harness reruns this ignored test with a
+        // dedicated restricted login; generic workspace test passes do not.
+        return;
+    };
+    let expected = apexes_oms::OrderStore::inspect_connected_database(&url)
+        .await
+        .unwrap();
+    let sink = Arc::new(RecordingSink::new());
+    let ems = PostgresEms::new_runtime_with_database_identity(
+        &url,
+        sink,
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+        None,
+        expected,
+    )
+    .await
+    .unwrap();
+    drop(ems);
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    assert!(
+        sqlx::query("CREATE TABLE apexes_ems_runtime_ddl_probe(id integer)")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn restricted_runtime_constructor_refuses_migration_superuser() {
     let fixture = TestSchema::new().await;

@@ -115,7 +115,8 @@ impl PromotionStore {
                     JOIN pg_class t ON t.oid=c.conrelid
                     JOIN pg_namespace n ON n.oid=t.relnamespace
                     WHERE n.nspname=current_schema()
-                      AND t.relname IN ('release_promotion_stream','release_promotion_journal')) = 5
+                      AND t.relname IN ('release_promotion_stream','release_promotion_journal')
+                      AND c.contype <> 'n') = 5
                 AND (SELECT count(*) FROM pg_constraint c
                     JOIN pg_class t ON t.oid=c.conrelid
                     JOIN pg_namespace n ON n.oid=t.relnamespace

@@ -415,7 +415,8 @@ impl AccountCatalog {
             "SELECT count(*) FROM pg_catalog.pg_constraint c
              JOIN pg_catalog.pg_class t ON t.oid=c.conrelid
              JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
-             WHERE n.nspname=current_schema() AND t.relname=ANY($1::text[])",
+             WHERE n.nspname=current_schema() AND t.relname=ANY($1::text[])
+               AND c.contype <> 'n'",
         )
         .bind([
             "apexes_catalog_migration",

@@ -31,6 +31,19 @@ class RuntimeRoleHarnessTests(unittest.TestCase):
         for forbidden in ("CREATE ROLE", "ALTER TABLE", "DROP ROLE", "PASSWORD", "GRANT ALL"):
             self.assertNotIn(forbidden, script.upper())
 
+    def test_promotion_journal_is_provisioned_before_runtime_grants(self):
+        source = Path(__file__).with_name("qualify_postgres_runtime_role.py").read_text()
+        self.assertLess(source.index("release_promotion_stream (strategy TEXT PRIMARY KEY)"), source.index("grant_postgres_runtime.sql"))
+        self.assertIn("REFERENCES release_promotion_stream(strategy)", source)
+
+    def test_catalog_schema_check_ignores_postgres_not_null_catalog_entries(self):
+        source = (Path(__file__).parents[1] / "crates/apexes-engine/src/account_catalog.rs").read_text()
+        self.assertIn("AND c.contype <> 'n'", source)
+
+    def test_promotion_schema_check_ignores_postgres_not_null_catalog_entries(self):
+        source = (Path(__file__).parents[1] / "crates/apexes-strategy-registry/src/promotion/store.rs").read_text()
+        self.assertIn("AND c.contype <> 'n'", source)
+
     def test_report_does_not_overstate_positive_or_production_qualification(self):
         report = {
             "positive_restricted_login_qualified": False,
