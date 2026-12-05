@@ -88,3 +88,53 @@ the offline verifier. A positive report is not attestation of producer
 authenticity, independent execution, physical multi-host recovery,
 production sizing, or permission to deploy. Partition and remote TLS
 receipt review remains a separate exercise; issue #240 stays in progress.
+
+## Abrupt single-broker process recovery (#240)
+
+The additional synthetic drill uses a private loopback-only single broker,
+a token, a temporary file-backed store, two filtered durable consumers,
+explicit acknowledgement and bounded limits. It kills the owned broker
+process twice with SIGKILL **before** closing the client, checks the
+actual exit signal and restarts the same store without reprovisioning.
+
+Before the first kill, three interleaved market/audit messages have been
+published, two acknowledged and market stream sequence 3 left pending.
+The recovery checks retained cursor boundaries, deduplication of selected
+prior IDs, exact redelivery of sequence 3, independent audit progress,
+max-ack-pending backpressure and successful acknowledgement of subsequent
+events. The second kill occurs after all five events are acknowledged.
+Recovery verifies both original durable cursors, absence of further
+selected deliveries, duplicate publish acknowledgements, full capacity
+refusal and an independent new consumer replay of sequences 1–5,
+including exact fixture bytes and identity headers.
+
+**Important observed limitation:** during initial local development, a
+zero-delay SIGKILL following the broker's acknowledgement and consumer
+info observation recovered a market ack floor of 0 instead of 1,
+with one ack pending and one unconsumed message. Broker acknowledgement
+confirmation is not a guarantee that the latest consumer cursor survives
+immediate process termination. The positive drill therefore deliberately
+allows at least 500 ms of monotonic quiescence before each kill; this
+interval is recorded in nanoseconds. This is a selected test condition,
+not an fsync barrier, a recommended production sleep or a durability SLA.
+The durable application must still handle duplicates idempotently.
+The drill never asserts immediate-crash durability or exactly-once effects.
+
+Run with the existing pinned versions:
+
+```sh
+PYTHONPATH=/path/to/pinned/site python3 -B scripts/qualify_jetstream_crash.py \
+  --nats-server /path/to/pinned/nats-server > crash.json
+PYTHONPATH=/path/to/pinned/site python3 -B scripts/review_jetstream_crash.py \
+  --root /path/to/receipt-directory --sha256 "$SELECTED_CRASH_SHA256"
+```
+
+Retain the selected digest independently. The offline review checks the
+closed receipt schema, exact fixture message identities and hashes,
+cursor states, replay ordering, delivery counts, duplicate acknowledgements
+and quiescent boundaries. It pins the receipt descriptor through final
+rehash. It does not independently execute the broker or attest to the
+producer. CI checks the actual synthetic receipt against its freshly
+computed digest to exercise compatibility, not independent provenance.
+No power-loss, disk failure, arbitrary crash timing, physical multi-host
+durability, external deployment or production authorization is qualified.
