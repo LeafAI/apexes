@@ -359,10 +359,21 @@ pub struct AuditLog {
     path: std::path::PathBuf,
 }
 
+/// Acknowledgment of one synced JSONL append and its exact byte range.
+/// The digest includes the final LF. It is not a signature, a proof of
+/// history integrity, or an acknowledgment of the audited action itself.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct AuditAppendReceipt {
+    pub start_offset: u64,
+    pub end_offset_exclusive: u64,
+    pub record_sha256: String,
+}
+
 struct AuditState {
     file: File,
     failed: bool,
     expected_len: u64,
+    expected_tail: Vec<u8>,
 }
 
 impl Drop for AuditState {
@@ -444,10 +455,11 @@ impl AuditLog {
             file,
             failed: false,
             expected_len: 0,
+            expected_tail: Vec::new(),
         };
         #[cfg(unix)]
         validate_audit_identity(&state.file, path)?;
-        state.expected_len = audit_admission::validate_tail(&state.file)?;
+        (state.expected_len, state.expected_tail) = audit_admission::validate_tail(&state.file)?;
         #[cfg(unix)]
         validate_audit_identity(&state.file, path)?;
         Ok(Self {
@@ -476,6 +488,19 @@ impl AuditLog {
         action: &str,
         detail: &serde_json::Value,
     ) -> io::Result<()> {
+        self.try_record_with_receipt(actor, action, detail)
+            .map(|_| ())
+    }
+
+    /// Append, sync and verify the new record and the preceding bounded
+    /// tail before acknowledging exact byte offsets. Failed acknowledgments
+    /// may leave bytes on disk; no automatic rollback or retry is performed.
+    pub fn try_record_with_receipt(
+        &self,
+        actor: &str,
+        action: &str,
+        detail: &serde_json::Value,
+    ) -> io::Result<AuditAppendReceipt> {
         let bytes = audit_admission::encode(actor, action, detail)?;
         let mut state = self
             .file
@@ -484,10 +509,11 @@ impl AuditLog {
         if state.failed {
             return Err(io::Error::other("audit sink requires reconciliation"));
         }
-        let result: io::Result<()> = (|| {
+        let result: io::Result<AuditAppendReceipt> = (|| {
             #[cfg(unix)]
             validate_audit_identity(&state.file, &self.path)?;
-            audit_admission::require_length(&state.file, state.expected_len)?;
+            let start = state.expected_len;
+            audit_admission::require_tail_at(&state.file, start, start, &state.expected_tail)?;
             let next_len = state
                 .expected_len
                 .checked_add(bytes.len() as u64)
@@ -496,9 +522,20 @@ impl AuditLog {
             state.file.sync_data()?;
             #[cfg(unix)]
             validate_audit_identity(&state.file, &self.path)?;
+            audit_admission::require_tail_at(&state.file, next_len, start, &state.expected_tail)?;
+            audit_admission::require_tail_at(&state.file, next_len, next_len, &bytes)?;
+            // The path must still identify the checked descriptor after read-back.
+            #[cfg(unix)]
+            validate_audit_identity(&state.file, &self.path)?;
             audit_admission::require_length(&state.file, next_len)?;
+            let receipt = AuditAppendReceipt {
+                start_offset: start,
+                end_offset_exclusive: next_len,
+                record_sha256: format!("{:x}", Sha256::digest(&bytes)),
+            };
             state.expected_len = next_len;
-            Ok(())
+            state.expected_tail = bytes;
+            Ok(receipt)
         })();
         if result.is_err() {
             state.failed = true;
@@ -686,6 +723,7 @@ mod tests {
                 file: File::open(&path).unwrap(),
                 failed: false,
                 expected_len: 9,
+                expected_tail: b"existing\n".to_vec(),
             }),
             #[cfg(unix)]
             path: path.clone(),
