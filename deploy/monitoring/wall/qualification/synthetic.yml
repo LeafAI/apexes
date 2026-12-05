@@ -1,0 +1,203 @@
+# Synthetic recording rules: not a production exporter or scrape.
+groups:
+  - name: apexes-wall-qualification-fixture
+    interval: 1s
+    rules:
+      - record: up
+        expr: vector(1)
+        labels:
+          job: apexes-engine
+          instance: engine-healthy
+      - record: apexes_market_data_idle_seconds
+        expr: vector(4)
+        labels:
+          job: apexes-engine
+          instance: engine-healthy
+      - record: apexes_kill_switch_engaged
+        expr: vector(0)
+        labels:
+          job: apexes-engine
+          instance: engine-healthy
+      - record: apexes_unflattened_positions
+        expr: vector(0)
+        labels:
+          job: apexes-engine
+          instance: engine-healthy
+      - record: apexes_stream_connected
+        expr: vector(1)
+        labels:
+          job: apexes-engine
+          instance: engine-healthy
+          family: market
+      - record: up
+        expr: vector(1)
+        labels:
+          job: apexes-engine
+          instance: engine-degraded
+      - record: apexes_market_data_idle_seconds
+        expr: vector(31)
+        labels:
+          job: apexes-engine
+          instance: engine-degraded
+      - record: apexes_kill_switch_engaged
+        expr: vector(1)
+        labels:
+          job: apexes-engine
+          instance: engine-degraded
+      - record: apexes_unflattened_positions
+        expr: vector(2)
+        labels:
+          job: apexes-engine
+          instance: engine-degraded
+      - record: apexes_stream_connected
+        expr: vector(0)
+        labels:
+          job: apexes-engine
+          instance: engine-degraded
+          family: market
+      - record: up
+        expr: vector(0)
+        labels:
+          job: apexes-engine
+          instance: engine-down
+      - record: apexes_market_data_idle_seconds
+        expr: vector(1)
+        labels:
+          job: apexes-engine
+          instance: engine-down
+      - record: apexes_kill_switch_engaged
+        expr: vector(0)
+        labels:
+          job: apexes-engine
+          instance: engine-down
+      - record: apexes_unflattened_positions
+        expr: vector(0)
+        labels:
+          job: apexes-engine
+          instance: engine-down
+      - record: apexes_stream_connected
+        expr: vector(1)
+        labels:
+          job: apexes-engine
+          instance: engine-down
+          family: market
+      - record: up
+        expr: vector(1)
+        labels:
+          job: apexes-engine
+          instance: engine-missing
+      - record: up
+        expr: vector(1)
+        labels:
+          job: apexes-gateway
+          instance: gateway-healthy
+      - record: apexes_gateway_idle_seconds
+        expr: vector(2)
+        labels:
+          job: apexes-gateway
+          instance: gateway-healthy
+      - record: apexes_gateway_stream_active
+        expr: vector(1)
+        labels:
+          job: apexes-gateway
+          instance: gateway-healthy
+      - record: apexes_gateway_cached_books
+        expr: vector(20)
+        labels:
+          job: apexes-gateway
+          instance: gateway-healthy
+      - record: apexes_gateway_cache_book_limit
+        expr: vector(100)
+        labels:
+          job: apexes-gateway
+          instance: gateway-healthy
+      - record: apexes_gateway_cached_levels
+        expr: vector(100)
+        labels:
+          job: apexes-gateway
+          instance: gateway-healthy
+      - record: apexes_gateway_cache_total_levels_limit
+        expr: vector(1000)
+        labels:
+          job: apexes-gateway
+          instance: gateway-healthy
+      - record: up
+        expr: vector(1)
+        labels:
+          job: apexes-gateway
+          instance: gateway-degraded
+      - record: apexes_gateway_idle_seconds
+        expr: vector(2)
+        labels:
+          job: apexes-gateway
+          instance: gateway-degraded
+      - record: apexes_gateway_stream_active
+        expr: vector(0)
+        labels:
+          job: apexes-gateway
+          instance: gateway-degraded
+      - record: apexes_gateway_cached_books
+        expr: vector(100)
+        labels:
+          job: apexes-gateway
+          instance: gateway-degraded
+      - record: apexes_gateway_cache_book_limit
+        expr: vector(100)
+        labels:
+          job: apexes-gateway
+          instance: gateway-degraded
+      - record: apexes_gateway_cached_levels
+        expr: vector(101)
+        labels:
+          job: apexes-gateway
+          instance: gateway-degraded
+      - record: apexes_gateway_cache_total_levels_limit
+        expr: vector(100)
+        labels:
+          job: apexes-gateway
+          instance: gateway-degraded
+      - record: up
+        expr: vector(0)
+        labels:
+          job: apexes-gateway
+          instance: gateway-down
+      - record: apexes_gateway_idle_seconds
+        expr: vector(1)
+        labels:
+          job: apexes-gateway
+          instance: gateway-down
+      - record: apexes_gateway_stream_active
+        expr: vector(1)
+        labels:
+          job: apexes-gateway
+          instance: gateway-down
+      - record: apexes_gateway_cached_books
+        expr: vector(1)
+        labels:
+          job: apexes-gateway
+          instance: gateway-down
+      - record: apexes_gateway_cache_book_limit
+        expr: vector(100)
+        labels:
+          job: apexes-gateway
+          instance: gateway-down
+      - record: apexes_gateway_cached_levels
+        expr: vector(1)
+        labels:
+          job: apexes-gateway
+          instance: gateway-down
+      - record: apexes_gateway_cache_total_levels_limit
+        expr: vector(100)
+        labels:
+          job: apexes-gateway
+          instance: gateway-down
+      - record: up
+        expr: vector(1)
+        labels:
+          job: apexes-gateway
+          instance: gateway-missing
+      - record: apexes_gateway_idle_seconds
+        expr: vector(1)
+        labels:
+          job: apexes-gateway
+          instance: gateway-missing
