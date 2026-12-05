@@ -125,3 +125,54 @@ these observations establish actual request execution, exchange identity,
 book-field semantics, executable quotes, continuous coverage, reconnect
 qualification or deployment authorization. Feature 1.2.1 and #231 remain
 in progress.
+
+## Runtime polling attempt stream
+
+The Rust observed-quote poller exposes an opt-in finite
+`EastmoneyQuotePoller::into_attempt_stream(max_attempts, max_consecutive_retries)`
+for callers that need all completed logical fetch outcomes, rather than
+only advancing quote snapshots. This does not change the legacy
+`into_observation_stream` result or the direct `poll` interface.
+
+Each record contains a one-based attempt ordinal, monotonic start/end
+offsets from construction of the finite stream, remaining fetch budget,
+the current consecutive transient failure count, an outcome, and the
+local continuation disposition. An updated outcome carries the accepted
+normalized quote. An exact duplicate is unchanged. Failed outcomes
+carry only the fixed transient or fatal class: no arbitrary error text,
+endpoint URL or upstream error body is returned in the new interface.
+
+A successful fetch (including an exact duplicate) resets the consecutive
+transient count. A transient failure increments it, including a final
+failed attempt; it is retried only if both the remaining attempt and
+consecutive retry budgets permit. Fatal failures stop the stream even
+if budget remains. A final transient failure records either attempt
+limit or retry limit, with attempt limit taking precedence if both
+apply. A final successful attempt records attempt limit. A fatal
+failure preserves the preceding consecutive transient count without
+classifying itself as transient.
+
+Both stream interfaces use the same bounded state machine, retaining
+the existing per-fetch transport classification and source-age and
+identity checks. The quote-only stream filters unchanged records and
+intermediate transient retries, and still returns terminal error
+messages. The attempt stream does not return the legacy error string.
+A disposition of Continue or Retry describes what the stream would
+do if polled again; it does not assert another request happened.
+
+NotDue waits do not consume a fetch or emit a record. The existing
+monotonic completion-based network cadence remains in force; record
+completion includes local validation and may follow the deadline
+anchor slightly. Offsets are not network latency or source time.
+Polling is pull-driven and single-instrument; no background task,
+cross-instrument rate gate, or automatic restart is introduced.
+Dropping the stream stops further requests. In-flight cancellation or
+process interruption may leave an attempt unrecorded.
+
+The existing workspace tests exercise the actual loopback HTTP
+transport. New regressions cover every outcome, retry-reset after
+duplicates, final-attempt exhaustion, fatal refusal with budget
+remaining, no speculative requests, budget validation, and an
+existing pending deadline. These records are local normalized
+observations, not raw HTTP receipts, independently authenticated
+exchange evidence, executable market data, or deployment approval.

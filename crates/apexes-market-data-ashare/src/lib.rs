@@ -20,4 +20,7 @@ pub use eastmoney_provider::{
 };
 pub use level2::Level2MarketDataProvider;
 
-pub use observed_polling::{EastmoneyQuotePoller, QuotePollOutcome};
+pub use observed_polling::{
+    EastmoneyQuotePoller, QuoteAttempt, QuoteAttemptDisposition, QuoteAttemptFailure,
+    QuoteAttemptOutcome, QuotePollOutcome,
+};
