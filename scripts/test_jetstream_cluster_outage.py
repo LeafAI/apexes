@@ -223,6 +223,33 @@ class LivePredicateTests(unittest.TestCase):
 
 
 class CallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stage_timeout_reports_fixed_context_without_secret(self):
+        operation = AsyncMock(side_effect=asyncio.TimeoutError("private URL"))
+        with self.assertRaisesRegex(drill.StageFailure, "^fetch outage-worker sequence 3: TimeoutError$"):
+            await drill.stage("fetch outage-worker sequence 3", operation())
+        operation.assert_awaited_once()
+
+    async def test_stage_preserves_contract_failure_and_cancellation(self):
+        for error in (ValueError("bad cursor"), asyncio.CancelledError()):
+            operation = AsyncMock(side_effect=error)
+            with self.assertRaises(type(error)):
+                await drill.stage("fixed stage", operation())
+        self.assertEqual(await drill.stage("fixed stage", AsyncMock(return_value=7)()), 7)
+
+    async def test_observation_failure_has_boundary_context(self):
+        operation = AsyncMock()
+        predicate = lambda _: False
+        with patch.object(drill.replicas, "wait_for", AsyncMock(
+                side_effect=RuntimeError("private endpoint"))) as poll:
+            with self.assertRaisesRegex(drill.StageFailure, "^retained stream count 3: RuntimeError$"):
+                await drill.observe("retained stream count 3", operation, predicate)
+            poll.assert_awaited_once_with(operation, predicate, "retained stream count 3")
+
+    async def test_observation_preserves_result(self):
+        result = object()
+        with patch.object(drill.replicas, "wait_for", AsyncMock(return_value=result)):
+            self.assertIs(await drill.observe("metadata leader", AsyncMock(), bool), result)
+
     async def test_recovered_state_must_precede_publish_or_reprovision(self):
         js = SimpleNamespace(publish=AsyncMock(), add_stream=AsyncMock(), add_consumer=AsyncMock())
         with patch.object(drill, "snapshot", AsyncMock(side_effect=ValueError("bad cursor"))):
