@@ -292,3 +292,63 @@ os.execv(sys.executable, [sys.executable, "-B", script, audit, "--sha256", sha(a
         }
     }
 }
+
+#[tokio::test]
+async fn ambiguous_credentials_are_denied_on_market_and_metrics_routes() {
+    use tokio_tungstenite::tungstenite::Error;
+    let file = AuditFile::new("ambiguous");
+    let (addr, task) = serve(&file, true).await;
+    let client = Client::new();
+    for (first, second) in [(METRICS, MARKET), (MARKET, METRICS), (METRICS, METRICS)] {
+        let response = client
+            .get(format!("http://{addr}/metrics"))
+            .header("authorization", format!("Bearer {first}"))
+            .header("authorization", format!("Bearer {second}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()["www-authenticate"], "Bearer");
+    }
+    let url = format!("ws://{addr}/market");
+    for (first, second) in [(MARKET, METRICS), (METRICS, MARKET), (MARKET, MARKET)] {
+        let mut request = url.as_str().into_client_request().unwrap();
+        request
+            .headers_mut()
+            .append("authorization", format!("Bearer {first}").parse().unwrap());
+        request
+            .headers_mut()
+            .append("authorization", format!("Bearer {second}").parse().unwrap());
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio_tungstenite::connect_async(request),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(matches!(error, Error::Http(response) if response.status() == 401));
+    }
+    let mut request = url.as_str().into_client_request().unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {MARKET},Bearer {METRICS}").parse().unwrap(),
+    );
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio_tungstenite::connect_async(request),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(error, Error::Http(response) if response.status() == 401));
+    let records = strip_timestamps(file.read());
+    assert_eq!(
+        records,
+        [
+            vec![record("denied", "metrics", false, 401); 3],
+            vec![record("denied", "market", false, 401); 4],
+        ]
+        .concat()
+    );
+    task.abort();
+}
