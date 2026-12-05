@@ -52,7 +52,7 @@ def records(raw):
         yield acquisition.parse_json(line)
 
 
-def journal(raw, selection):
+def parse_journal(raw, selection):
     stream = iter(records(raw))
     header = next(stream, None)
     fields(header, {"kind", "schema_version", "run_id", "symbol", "market", "started_at"})
@@ -80,8 +80,14 @@ def journal(raw, selection):
         fields(commit, {"kind", "batch_index"})
         require(commit["kind"] == "commit" and integer(commit["batch_index"]) == len(batches),
                 "missing or mismatched commit")
-        batches.append((count, invalidations))
+        batches.append((count, invalidations, item["payload_sha256"]))
     raise ValueError("missing terminal receipt")
+
+
+def journal(raw, selection):
+    """Preserve the accounting-only interface for existing reviewers."""
+    header, batches = parse_journal(raw, selection)
+    return header, [(count, invalidations) for count, invalidations, _ in batches]
 
 
 def depth(event, symbol):
