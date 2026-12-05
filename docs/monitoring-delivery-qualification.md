@@ -173,3 +173,47 @@ counts are test-harness limits. The checks are observations of a
 local synthetic run, not proof of continuous production suppression,
 exactly-once delivery, human acknowledgement, external paging, HA
 or deployment authorization. No production silence policy is proposed.
+
+## Offline selected Alertmanager receipt review (#244)
+
+Retain the three synthetic routing, retry and exact-silence outputs as
+`routing.json`, `retry.json` and `silence.json` in one selected directory.
+Obtain each expected SHA-256 from an independently trusted selection
+(e.g. an operator-approved record from the acquisition step). Computing the
+hash from an untrusted replacement proves only self-consistency.
+
+```sh
+python3 -B scripts/review_alertmanager_receipts.py \\
+    --root /path/to/selected-receipts \\
+    --routing-sha256 "$ROUTING_SHA256" \\
+    --retry-sha256 "$RETRY_SHA256" \\
+    --silence-sha256 "$SILENCE_SHA256"
+```
+
+The offline reviewer requires all three roles, schema versions, pinned
+Alertmanager version, exact field sets, bounded counts and independently
+selected digests. It refuses unknown fields, duplicate JSON keys, incorrect
+role assignment and symlink or hardlink receipt aliases. All selected file
+descriptors stay open across review and a final content/identity recheck;
+this detects observed replacements but is not a filesystem snapshot or
+protection against a malicious local host.
+
+For retries it reconstructs the selected four lifecycle identities, validates
+two deliberate HTTP 503 responses before successful page delivery in each
+phase, checks independent warning acceptance and recomputes response totals.
+Duplicate successful attempts remain counted. For silence it checks the
+exact four matchers, suppression sampling summary and three distinct lifecycle
+identities, including control delivery before release and the selected
+warning's delivery after release. All retained timestamps are explicit UTC;
+starts are shared within each drill and resolution boundaries must be ordered.
+
+The routing receipt contains only summary flags and a count, so the reviewer
+does not reconstruct unretained events. The silence receipt does not retain
+raw suppression samples. Configuration hashes are validated as identifiers,
+not matched against unavailable configuration bytes. The report therefore
+does not attest to independent execution, producer authenticity, external
+paging, human acknowledgement, exactly-once delivery or deployment approval.
+CI selects the fresh synthetic outputs by digest to exercise the complete
+producer-to-reviewer interface, not to establish independently trusted
+operational evidence. No real service or external destination is contacted
+by the reviewer.
