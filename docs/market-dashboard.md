@@ -105,7 +105,9 @@ delta). Run it deliberately on a workstation with outbound network access:
 cargo test --locked -p apexes-ui --test live_market_feed -- --ignored --nocapture
 ```
 
-This smoke test is evidence that the public feed delivered those event types
-during one bounded run; it is not a sustained availability SLA or a substitute
-for a manual review of the rendered desktop window. The dashboard feature stays
-In Progress until live-feed and physical-display qualification are retained.
+The live-feed smoke test passed on 2026-12-06: 19 trades, 91 ticker events,
+one synchronized depth snapshot and one incremental depth event were received
+in 0.89 seconds. The retained run record is `docs/evidence/market-dashboard-live-feed-2026-12-06.md`.
+This is not a sustained availability SLA or a substitute for a manual review
+of the rendered desktop window. The dashboard feature stays In Progress until
+physical-display qualification is retained.
