@@ -121,6 +121,7 @@ const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 const DB_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_POV_AGE: Duration = Duration::from_secs(2);
 const MAX_PENDING_DISPATCH_REPAIRS: i64 = 128;
+const MAX_ICEBERG_RECOVERY_CHILDREN: i64 = 8192;
 
 impl PostgresEms {
     /// Apply EMS schema migrations without constructing schedulers, recovery
@@ -689,7 +690,9 @@ impl PostgresEms {
         {
             Ok(json) => json.into(),
             Err(error) => {
-                tracing::error!(?error, parent_id = ?parent_id, "PostgresEms: failed to deserialize algo_spec, cannot schedule");
+                tracing::error!(?error, parent_id = ?parent_id, "PostgresEms: failed to deserialize persisted algo_spec");
+                self.state
+                    .trip("invalid persisted EMS algorithm specification");
                 return;
             }
         };
@@ -861,6 +864,11 @@ impl SchedulingDeps {
         parent_id: ParentOrderId,
         visible_qty: Decimal,
     ) -> Result<(), EmsError> {
+        // A process may stop after the OMS accepted a child but before that
+        // child reaches a terminal exchange state. Reconcile every retained
+        // child before scheduling another visible slice; otherwise restart
+        // can place overlapping iceberg orders.
+        self.wait_for_existing_iceberg_children(parent_id).await?;
         loop {
             let Some(row) = self.load_parent_order(parent_id).await? else {
                 return Ok(());
@@ -880,21 +888,65 @@ impl SchedulingDeps {
             // matches InMemoryEms::Iceberg's own "wait for terminal,
             // then refill" contract, just paced by real sleeps instead
             // of virtual-clock on_market_event calls.
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                let status = self.sink.order_status(child_order_id).await?;
-                let terminal = matches!(
-                    status.map(|order| order.status),
-                    Some(
-                        apexes_core::OrderStatus::Filled
-                            | apexes_core::OrderStatus::Cancelled
-                            | apexes_core::OrderStatus::Rejected
-                    )
-                );
-                if terminal {
-                    break;
-                }
+            self.wait_for_child_terminal(child_order_id).await?;
+        }
+    }
+
+    async fn wait_for_existing_iceberg_children(
+        &self,
+        parent_id: ParentOrderId,
+    ) -> Result<(), EmsError> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM parent_order_children WHERE parent_order_id=$1",
+        )
+        .bind(parent_id.0)
+        .fetch_one(&self.pool)
+        .await?;
+        if !(0..=MAX_ICEBERG_RECOVERY_CHILDREN).contains(&count) {
+            return Err(EmsError::SchedulingSuspended);
+        }
+        let children: Vec<(i32, Uuid)> = sqlx::query_as(
+            "SELECT sequence_number,child_order_id FROM parent_order_children
+             WHERE parent_order_id=$1 ORDER BY sequence_number,child_order_id",
+        )
+        .bind(parent_id.0)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut child_ids = std::collections::HashSet::with_capacity(children.len());
+        if children.len() as i64 != count
+            || children
+                .iter()
+                .enumerate()
+                .any(|(index, (sequence, id))| *sequence != index as i32 || !child_ids.insert(*id))
+        {
+            return Err(EmsError::SchedulingSuspended);
+        }
+        for (_, child) in children {
+            self.wait_for_child_terminal(apexes_core::OrderId(child))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn wait_for_child_terminal(
+        &self,
+        child_order_id: apexes_core::OrderId,
+    ) -> Result<(), EmsError> {
+        loop {
+            let status = self
+                .sink
+                .order_status(child_order_id)
+                .await?
+                .ok_or(EmsError::SchedulingSuspended)?;
+            if matches!(
+                status.status,
+                apexes_core::OrderStatus::Filled
+                    | apexes_core::OrderStatus::Cancelled
+                    | apexes_core::OrderStatus::Rejected
+            ) {
+                return Ok(());
             }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     }
 
@@ -1383,9 +1435,178 @@ fn parse_side(s: &str) -> Result<Side, EmsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use apexes_core::OrderId;
+    use apexes_core::{AssetClass, Order, OrderId, OrderStatus, OrderType};
     use apexes_strategy::{ExecutionAlgoSpec, OrderRouting, PriceAndFeeScorer};
     use rust_decimal_macros::dec;
+    use std::sync::Mutex as StdMutex;
+
+    struct RestartSink {
+        orders: StdMutex<HashMap<OrderId, apexes_core::Order>>,
+        submitted: StdMutex<Vec<OrderId>>,
+    }
+
+    impl RestartSink {
+        fn new(statuses: impl IntoIterator<Item = (OrderId, OrderStatus)>) -> Self {
+            let now = Utc::now();
+            let orders = statuses
+                .into_iter()
+                .map(|(id, status)| {
+                    (
+                        id,
+                        Order {
+                            id,
+                            exchange_order_id: None,
+                            symbol: "BTCUSDT".into(),
+                            venue: Venue::Binance,
+                            asset_class: AssetClass::Spot,
+                            side: Side::Buy,
+                            order_type: OrderType::Limit,
+                            quantity: dec!(0.5),
+                            price: Some(dec!(100)),
+                            stop_price: None,
+                            leverage: None,
+                            margin_mode: None,
+                            filled_quantity: if status == OrderStatus::Filled {
+                                dec!(0.5)
+                            } else {
+                                Decimal::ZERO
+                            },
+                            status,
+                            created_at: now,
+                            updated_at: now,
+                        },
+                    )
+                })
+                .collect();
+            Self {
+                orders: StdMutex::new(orders),
+                submitted: StdMutex::new(Vec::new()),
+            }
+        }
+
+        fn set_status(&self, id: OrderId, status: OrderStatus) {
+            let mut orders = self.orders.lock().unwrap();
+            let order = orders.get_mut(&id).expect("test order exists");
+            order.status = status;
+            order.filled_quantity = if status == OrderStatus::Filled {
+                order.quantity
+            } else {
+                Decimal::ZERO
+            };
+            order.updated_at = Utc::now();
+        }
+
+        fn submitted(&self) -> Vec<OrderId> {
+            self.submitted.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ChildOrderSink for RestartSink {
+        async fn submit_child_order(
+            &self,
+            intent: ChildOrderIntent,
+        ) -> Result<(OrderId, Vec<apexes_core::Fill>), EmsError> {
+            let id = OrderId(Uuid::new_v4());
+            let now = Utc::now();
+            let order = Order {
+                id,
+                exchange_order_id: None,
+                symbol: intent.symbol,
+                venue: intent.venue,
+                asset_class: intent.asset_class,
+                side: intent.side,
+                order_type: OrderType::Limit,
+                quantity: intent.quantity,
+                price: Some(dec!(100)),
+                stop_price: None,
+                leverage: intent.leverage,
+                margin_mode: intent.margin_mode,
+                filled_quantity: Decimal::ZERO,
+                status: OrderStatus::New,
+                created_at: now,
+                updated_at: now,
+            };
+            self.orders.lock().unwrap().insert(id, order);
+            self.submitted.lock().unwrap().push(id);
+            Ok((id, Vec::new()))
+        }
+
+        async fn cancel_child_order(&self, _: OrderId) -> Result<(), EmsError> {
+            Ok(())
+        }
+
+        async fn order_status(&self, id: OrderId) -> Result<Option<Order>, EmsError> {
+            Ok(self.orders.lock().unwrap().get(&id).cloned())
+        }
+    }
+
+    fn postgres_test_url() -> String {
+        std::env::var("APEXES_TEST_POSTGRES_URL")
+            .unwrap_or_else(|_| "postgres://apexes:apexes@localhost:5432/apexes".into())
+    }
+
+    fn schema_url(base: &str, schema: &str) -> String {
+        let separator = if base.contains('?') { '&' } else { '?' };
+        format!("{base}{separator}options[search_path]={schema}")
+    }
+
+    async fn seed_iceberg_parent(pool: &PgPool, child_ids: &[Uuid]) -> Uuid {
+        let parent = Uuid::new_v4();
+        let now = Utc::now();
+        let algo = serde_json::to_value(AlgoSpecJson::Iceberg {
+            visible_qty: dec!(0.5),
+        })
+        .unwrap();
+        let routing = serde_json::to_value(RoutingJson::Fixed).unwrap();
+        sqlx::query(
+            "INSERT INTO parent_orders
+             (id,symbol,venue,side,total_quantity,filled_quantity,algo_spec,routing,
+              status,failure_reason,dispatch_pending,created_at,updated_at)
+             VALUES ($1,'BTCUSDT','Binance','Buy',1,0.5,$2,$3,'Scheduling',NULL,FALSE,$4,$4)",
+        )
+        .bind(parent)
+        .bind(algo)
+        .bind(routing)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+        for (sequence, child) in child_ids.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO parent_order_children
+                 (parent_order_id,child_order_id,sequence_number,created_at,dispatch_id)
+                 VALUES ($1,$2,$3,$4,$5)",
+            )
+            .bind(parent)
+            .bind(child)
+            .bind(i32::try_from(sequence).unwrap())
+            .bind(now)
+            .bind(Uuid::new_v4())
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        parent
+    }
+
+    async fn create_ems_test_schema(base_url: &str) -> (PgPool, String, String) {
+        let admin = PgPool::connect(base_url).await.unwrap();
+        let schema = format!("ems_restart_{}", Uuid::new_v4().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let url = schema_url(base_url, &schema);
+        (admin, schema, url)
+    }
+
+    async fn drop_ems_test_schema(admin: &PgPool, schema: &str) {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(admin)
+            .await
+            .unwrap();
+    }
 
     struct NoDispatch;
     #[async_trait]
@@ -1402,6 +1623,199 @@ mod tests {
         async fn order_status(&self, _: OrderId) -> Result<Option<apexes_core::Order>, EmsError> {
             Ok(None)
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn iceberg_restart_waits_for_every_retained_child_before_dispatch() {
+        let base_url = postgres_test_url();
+        let (admin, schema, url) = create_ems_test_schema(&base_url).await;
+        let bootstrap = PostgresEms::new_with_kill_switch(
+            &url,
+            Arc::new(NoDispatch),
+            Arc::new(PriceAndFeeScorer),
+            HashMap::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        bootstrap.pool.close().await;
+        drop(bootstrap);
+
+        let pool = PgPool::connect(&url).await.unwrap();
+        let first = OrderId(Uuid::new_v4());
+        let second = OrderId(Uuid::new_v4());
+        let parent = seed_iceberg_parent(&pool, &[first.0, second.0]).await;
+        pool.close().await;
+
+        let sink = Arc::new(RestartSink::new([
+            (first, OrderStatus::Cancelled),
+            (second, OrderStatus::New),
+        ]));
+        let ems = PostgresEms::new_with_kill_switch(
+            &url,
+            sink.clone(),
+            Arc::new(PriceAndFeeScorer),
+            HashMap::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(
+            sink.submitted().is_empty(),
+            "active retained child must block a new slice"
+        );
+        sink.set_status(second, OrderStatus::Rejected);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while sink.submitted().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("recovery should submit exactly one successor after the active child terminates");
+        let successor = sink.submitted()[0];
+        sink.set_status(successor, OrderStatus::Filled);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let status: String =
+                    sqlx::query_scalar("SELECT status FROM parent_orders WHERE id=$1")
+                        .bind(parent)
+                        .fetch_one(&ems.pool)
+                        .await
+                        .unwrap();
+                if status == "Completed" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fully submitted parent should become terminal");
+        let child_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM parent_order_children WHERE parent_order_id=$1",
+        )
+        .bind(parent)
+        .fetch_one(&ems.pool)
+        .await
+        .unwrap();
+        assert_eq!(child_count, 3, "restart must not duplicate a visible child");
+        assert_eq!(sink.submitted().len(), 1);
+        ems.pool.close().await;
+        drop(ems);
+        drop_ems_test_schema(&admin, &schema).await;
+        admin.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn iceberg_restart_refuses_non_contiguous_child_journal() {
+        let base_url = postgres_test_url();
+        let (admin, schema, url) = create_ems_test_schema(&base_url).await;
+        let bootstrap = PostgresEms::new_with_kill_switch(
+            &url,
+            Arc::new(NoDispatch),
+            Arc::new(PriceAndFeeScorer),
+            HashMap::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        bootstrap.pool.close().await;
+        drop(bootstrap);
+
+        let pool = PgPool::connect(&url).await.unwrap();
+        let child = OrderId(Uuid::new_v4());
+        let parent = seed_iceberg_parent(&pool, &[child.0]).await;
+        sqlx::query("UPDATE parent_order_children SET sequence_number=3 WHERE parent_order_id=$1")
+            .bind(parent)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let sink = Arc::new(RestartSink::new([(child, OrderStatus::Filled)]));
+        let ems = PostgresEms::new_with_kill_switch(
+            &url,
+            sink.clone(),
+            Arc::new(PriceAndFeeScorer),
+            HashMap::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while ems.state.healthy() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("non-contiguous child journal must latch recovery refusal");
+        assert!(sink.submitted().is_empty());
+        ems.pool.close().await;
+        drop(ems);
+        drop_ems_test_schema(&admin, &schema).await;
+        admin.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn iceberg_restart_refuses_missing_retained_child_instead_of_resubmitting() {
+        let base_url = postgres_test_url();
+        let (admin, schema, url) = create_ems_test_schema(&base_url).await;
+        let bootstrap = PostgresEms::new_with_kill_switch(
+            &url,
+            Arc::new(NoDispatch),
+            Arc::new(PriceAndFeeScorer),
+            HashMap::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        bootstrap.pool.close().await;
+        drop(bootstrap);
+
+        let pool = PgPool::connect(&url).await.unwrap();
+        let missing = OrderId(Uuid::new_v4());
+        let parent = seed_iceberg_parent(&pool, &[missing.0]).await;
+        pool.close().await;
+        let sink = Arc::new(RestartSink::new([]));
+        let ems = PostgresEms::new_with_kill_switch(
+            &url,
+            sink.clone(),
+            Arc::new(PriceAndFeeScorer),
+            HashMap::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while ems.state.healthy() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("unknown child identity must latch recovery refusal");
+        assert!(sink.submitted().is_empty());
+        let status: String = sqlx::query_scalar("SELECT status FROM parent_orders WHERE id=$1")
+            .bind(parent)
+            .fetch_one(&ems.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            status, "Scheduling",
+            "refusal must not mutate durable parent state"
+        );
+        ems.pool.close().await;
+        drop(ems);
+        drop_ems_test_schema(&admin, &schema).await;
+        admin.close().await;
     }
 
     #[tokio::test]
