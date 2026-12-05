@@ -355,7 +355,7 @@ async fn qualify_consumer(
 async fn qualify_outbox(publisher: &JetStreamPublisher, scope: DurableScope, event: MarketEvent) {
     use apexes_message_bus::{
         durable::{DurablePublisher, PreparedEvent, PublishReceipt},
-        outbox::ProducerOutbox,
+        outbox::{ProducerOutbox, PublishFailure},
     };
 
     struct LostReceipt<'a>(&'a JetStreamPublisher);
@@ -377,18 +377,25 @@ async fn qualify_outbox(publisher: &JetStreamPublisher, scope: DurableScope, eve
     let mut outbox = ProducerOutbox::open(root.path(), scope.clone()).unwrap();
     assert_eq!(
         outbox
-            .publish_pending(&LostReceipt(publisher))
+            .publish_pending_observed(&LostReceipt(publisher))
             .await
             .unwrap_err(),
-        "injected lost receipt after broker acceptance"
+        PublishFailure::PublishUnconfirmed {
+            producer_sequence: 1,
+            explicit_retry: false,
+            reason: "injected lost receipt after broker acceptance".into(),
+        }
     );
     drop(outbox);
     let mut outbox = ProducerOutbox::open(root.path(), scope.clone()).unwrap();
     assert!(outbox.pending_attempted().unwrap());
     assert!(outbox.publish_pending(publisher).await.is_err());
-    let receipt = outbox.retry_pending(publisher).await.unwrap();
-    assert_eq!(receipt.stream_sequence, 1);
-    assert!(receipt.duplicate);
+    let confirmed = outbox.retry_pending_observed(publisher).await.unwrap();
+    assert_eq!(confirmed.producer_sequence, 1);
+    assert!(confirmed.explicit_retry);
+    assert_eq!(confirmed.receipt.stream, "MARKET");
+    assert_eq!(confirmed.receipt.stream_sequence, 1);
+    assert!(confirmed.receipt.duplicate);
     drop(outbox);
     let mut outbox = ProducerOutbox::open(root.path(), scope).unwrap();
     assert!(outbox.pending().unwrap().is_none());
