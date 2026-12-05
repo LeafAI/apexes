@@ -8,8 +8,10 @@ an independently selected coherent OMS/EMS journal.
 The adapter contract is deliberately strict. `SpotEvidenceSource::account_open_orders`
 must return every account order, including manual orders and client IDs that
 are not Apexes UUIDs. Missing fields, unsupported order types/statuses,
-duplicate client/exchange IDs, or inventories above the bounded evidence
-capacity fail closed. The Binance adapter retains foreign client IDs and
+duplicate client/exchange IDs within the same symbol, or inventories above
+the bounded evidence capacity fail closed. Binance order identities are
+symbol-scoped, matching the exchange's order-query key. The adapter retains
+foreign client IDs and
 validates symbol, side, type, original/executed quantities, price/stop-price
 shape and open status before returning evidence.
 
