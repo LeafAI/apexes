@@ -117,3 +117,43 @@ fresh metric recovery. The structural test binds these expressions to the
 fixture so dashboard query changes cannot silently bypass coverage. The
 PromQL assertions are prepared for the pinned Prometheus CI runner; local
 execution remains blocked by the unavailable Docker daemon.
+
+## Operator desktop monitoring view
+
+The desktop operator shell also exposes a **Monitoring wall** tab beside the
+Launcher and per-session consoles. It renders one read-only card per open
+console; switching views does not close sessions. Closing a console aborts
+its telemetry poller as well as its WebSocket client. This in-window view
+complements the authenticated Grafana screens above; it does not replace them
+or provide a detachable native window.
+
+Each open console starts an independent poller against its engine's `/metrics`
+endpoint. The poller derives the HTTP(S) origin from the configured `ws://` or
+`wss://` control URL, discards the WebSocket path/query, and sends the same
+bearer token used by the console. Redirects are disabled. Scrapes run every
+two seconds after the preceding request completes, with a three-second timeout
+and a streamed 2 MiB response bound. A malformed, oversized, unauthorized or
+unavailable response is surfaced as degraded; the last good sample remains
+visible with its age instead of being replaced with zeros. Samples older than
+six seconds are stale. Counter resets suppress the corresponding throughput
+rate until a new baseline is available.
+
+The desktop cards show order-submit p95 latency from the histogram bucket
+upper bound; order submissions and fills per second from counter deltas; an
+order error percentage (rejected and uncertain outcomes divided by accepted,
+rejected and uncertain outcomes); REST 4xx/5xx percentage; market-data idle
+time; user-data stream connectivity/reconnect totals; REST rate limits; open
+orders/positions; kill-switch state; and the existing heartbeat/snapshot
+freshness. Risk-policy rejections and kill-switch blocks are excluded from the
+desktop technical order-error rate, though the Prometheus/Grafana dashboards
+above retain their separately documented nonaccepted-outcome definition.
+
+Automated desktop coverage includes Prometheus parsing, malformed/oversized
+payload refusal, histogram quantiles, counter resets, throughput/error-rate
+calculation, WebSocket-to-HTTP URL derivation, bearer-token propagation,
+401/403 degradation, stale-sample handling, multi-session rendering, missing
+metric presentation, and tab/console lifecycle. The complete UI crate test
+suite and strict Clippy run are required CI gates. A successful scrape is not
+proof of exchange connectivity or account reconciliation; manual visual review
+at production screen sizes and multi-process deployment qualification remain
+operational follow-up evidence.
