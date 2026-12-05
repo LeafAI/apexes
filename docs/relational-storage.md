@@ -341,12 +341,17 @@ migration-capable behavior is preserved for development. Any other value
 fails closed. The verifier does not replace OS-level secret isolation, TLS
 policy, backup storage, or privileges in unrelated schemas.
 
-The runtime flag is opt-in. The ignored PostgreSQL regressions verify that
-migration/superuser principals are refused by OMS, catalog and EMS runtime
-constructors. The CI qualification harness runs those refusal tests in an
-isolated local PostgreSQL cluster. A positive end-to-end test using a
-separately authenticated non-owner runtime login, including the full
-launcher/engine lifecycle and privilege-change revocation, remains required
-before claiming production qualification. Existing owner/superuser
-deployments continue to work through legacy constructors and are not thereby
-least-privilege qualified.
+The runtime flag is opt-in. The isolated PostgreSQL qualification harness
+verifies both refusal and positive paths: it provisions separate schema-owner
+and non-owner runtime logins, applies all migrations as the owner, applies the
+runtime grant policy, then opens OMS, account-capital, catalog, EMS and
+promotion stores through the restricted login. It also exercises OMS order
+DML and catalog publication, confirms DDL is denied, and revokes a required
+runtime privilege to prove that a fresh OMS preflight refuses the changed
+role. These are synthetic local-cluster qualifications, not production
+credential or deployment evidence. A positive end-to-end test using the
+restricted login through the full graphical-launcher/supervisor/engine
+lifecycle, including live privilege-change revocation across all pools,
+remains required before claiming production qualification. Existing
+owner/superuser deployments continue to work through legacy constructors and
+are not thereby least-privilege qualified.
