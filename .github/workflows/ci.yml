@@ -135,6 +135,7 @@ jobs:
         run: |
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_backup_inventory.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_recovery_review_signature.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_verify_s3_object_lock_retention.py -v
       - name: Test paired recovery capture coverage
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_recovery_coverage.py -v
       - name: Test production release evidence gate

@@ -142,5 +142,13 @@ class ReviewSignatureTests(unittest.TestCase):
                                               self.key_sha)
 
 
+    def test_object_lock_review_message_has_separate_domain(self):
+        message = approval.object_lock_review_message("a" * 64, "b" * 64, 123)
+        self.assertIn(b"s3_object_lock_retention", message)
+        self.assertNotEqual(
+            message,
+            approval.retention_review_message("a" * 64, "b" * 64, 123),
+        )
+
 if __name__ == "__main__":
     unittest.main()
