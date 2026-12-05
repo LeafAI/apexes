@@ -7,6 +7,7 @@ may round: compare with a fixed absolute tolerance. No execution,
 source attestation, empirical calibration or trading authorization.
 """
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
@@ -254,7 +255,16 @@ def compare_score(actual, expected):
                 "numeric score fraction mismatch")
 
 
-def review_arithmetic(root, report):
+@dataclass(frozen=True)
+class ReviewedGrid:
+    summary: dict
+    training: list
+    holdout: list
+    errors: dict
+    selected: Fraction
+
+
+def review_details(root, report):
     base.report_shape(root, report)
     _, orders, holdout_ids = base.input_shape(root)
     factors = sorted(exact(factor) for factor in root["factors"])
@@ -276,7 +286,7 @@ def review_arithmetic(root, report):
         for field, computed in (("visible_ahead", sample.visible), ("eligible_volume", sample.traded),
                                 ("predicted_filled", predicted)):
             require(exact(observed_row[field]) == computed, "numeric holdout quantity mismatch")
-    return {
+    summary = {
         "training_samples": len(training),
         "holdout_samples": len(holdout),
         "training_factors_checked": len(factors),
@@ -286,9 +296,16 @@ def review_arithmetic(root, report):
         "selected_factor_is_exact_minimum": errors[selected] == best,
         "score_absolute_tolerance": "0.00000000000000000001",
     }
+    return ReviewedGrid(summary, training, holdout, errors, selected)
 
 
-def review(root, selected):
+def review_arithmetic(root, report):
+    return review_details(root, report).summary
+
+
+@contextmanager
+def selected_inputs(root, selected):
+    """Hold the same selected bytes across any independent arithmetic review."""
     require(base.valid_digest(selected), "invalid selected marker digest")
     with base.selected_directory(root) as read:
         marker = read("selection.json", base.MAX_SELECTION)
@@ -299,7 +316,12 @@ def review(root, selected):
         report = read("report.json", base.MAX_REPORT)
         expected = base.selection_for(raw, report, value["binary_sha256"])
         require(base.selection_bytes(expected) == marker, "selection contract mismatch")
-        result = review_arithmetic(evidence.parse_json(raw), evidence.parse_json(report))
+        yield value, evidence.parse_json(raw), evidence.parse_json(report)
+
+
+def review(root, selected):
+    with selected_inputs(root, selected) as (value, inputs, report):
+        result = review_arithmetic(inputs, report)
     return {
         "schema_version": 1, "kind": "queue_calibration_numeric_review",
         "selection_sha256": selected, "input_sha256": value["input_sha256"],
