@@ -28,8 +28,9 @@ pub use checkpoint_store::{
 mod execution_report;
 pub use execution_report::{
     ExecutionJournalException, ExecutionQuantityKey, MAX_EXECUTION_REPORT_FILLS,
-    MAX_EXECUTION_REPORT_ORDERS, MAX_EXECUTION_REPORT_TEXT_BYTES, PostTradeExecutionReport,
-    ReservationBreachEvidence,
+    MAX_EXECUTION_REPORT_ORDERS, MAX_EXECUTION_REPORT_RISK_REFUSALS,
+    MAX_EXECUTION_REPORT_TEXT_BYTES, PostTradeExecutionReport, PreTradeRiskRefusalEvidence,
+    PreTradeRiskViolationEvidence, ReservationBreachEvidence,
 };
 #[path = "fill_reconciliation.rs"]
 mod fill_reconciliation;

@@ -85,6 +85,23 @@ integrity commitment, not a signature or proof of exchange completeness. It
 performs no writes, migrations, exchange requests, account repairs or trading
 commands.
 
+Execution report schema version 2 also includes immutable
+`oms_pre_trade_risk_refusals` evidence. When a configured `CompositeRiskChecker`
+refuses an intent, OMS writes the exact order-intent fields and every typed
+violation's stable local code plus its original `Display` detail before
+returning `RiskCheckFailed`. If that audit write fails, submission fails closed
+and no gateway request is made. The report reads these rows in the same
+repeatable-read snapshot, validates the known code set and size bounds, and
+binds the exact refusal rows into its journal digest. Refusals are separately
+counted evidence; they do not make an otherwise consistent order/fill report
+unreconciled, and they are not counted as submitted orders.
+
+The refusal journal covers only failures returned by the configured
+pre-trade risk checker. It does not yet capture every earlier managed-inventory
+or health refusal, raw exchange rejection text, or operator-authored reasons.
+It remains schema-wide because the OMS order/fill model has no account key.
+Migration 2 adds this table without changing the immutable version-1 baseline.
+
 Unit coverage:
 
 ```sh
@@ -129,11 +146,11 @@ operation, deterministic reopen, report serialization and rejection of
 tampered outcomes, missing rows and oversized heads.
 
 Remaining scope: independent external venue reconciliation, time-window
-reporting, historical market marks, raw operator/exchange rejection text and
-legacy OMS pre-trade refusal persistence, independent report signing, and
-regulatory policy/report delivery. The capital-ledger refusal codes in report
-schema v2 are deterministic local replay classifications, not substitutes for
-those raw external reasons. No regulatory conclusion is asserted.
+reporting, historical market marks, managed-inventory/health refusal evidence,
+raw exchange rejection text, independent report signing, and regulatory
+policy/report delivery. The capital-ledger and OMS risk-refusal codes are local
+classifications, not substitutes for raw external reasons. No regulatory
+conclusion is asserted.
 The authoritative feature row remains unchanged until full qualification.
 
 ## Portable offline audit evidence
@@ -195,3 +212,11 @@ validates the codes and adds them to the v2 `exceptions.csv` output while
 preserving the v1 export format. The report explicitly distinguishes these
 local replay classifications from exchange rejection reasons and unrecorded
 operator explanations.
+
+
+2026-12-06: OMS execution report schema version 2 adds a bounded, append-only
+pre-trade risk-refusal journal. Configured risk-checker refusals persist the
+exact order intent and all stable violation codes/details before returning;
+audit persistence failure blocks submission. The repeatable-read report
+includes and hashes these rows separately from submitted orders/fills. The
+additive OMS migration preserves the immutable version-1 baseline.

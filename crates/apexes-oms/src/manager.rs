@@ -1220,15 +1220,21 @@ impl OrderManager {
                     position.quantity = evidence.owned_quantity;
                 }
             }
+            let risk_evaluated_at = Utc::now();
             if let Some(checker) = &self.risk_checker
                 && let Err(violations) = checker.check(
                     &risk_intent,
                     &risk_positions,
                     balances,
                     &self.open_orders,
-                    Utc::now(),
+                    risk_evaluated_at,
                 )
             {
+                // Persist the exact checked intent and stable violation
+                // classifications before returning; no gateway call occurs.
+                self.store
+                    .record_pre_trade_risk_refusal(&risk_intent, &violations, risk_evaluated_at)
+                    .await?;
                 apexes_telemetry::metrics()
                     .orders_submitted
                     .with_label_values(&[apexes_telemetry::order_result::RISK_REJECTED])
@@ -2344,6 +2350,17 @@ mod tests {
 
         assert!(matches!(result, Err(OmsError::RiskCheckFailed { .. })));
         assert!(manager.open_orders().is_empty());
+        let report = manager.store.post_trade_execution_report().await.unwrap();
+        assert_eq!(report.pre_trade_risk_refusal_count, 1);
+        assert_eq!(report.pre_trade_risk_refusals.len(), 1);
+        let refusal = &report.pre_trade_risk_refusals[0];
+        assert_eq!(refusal.symbol, "BTCUSDT");
+        assert_eq!(refusal.quantity, dec!(1));
+        assert_eq!(refusal.violations[0].code, "symbol_blacklisted");
+        assert_eq!(
+            refusal.violations[0].detail,
+            "symbol BTCUSDT is blacklisted"
+        );
     }
 
     #[tokio::test]

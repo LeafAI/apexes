@@ -442,6 +442,14 @@ async fn oms_execution_report_reconciles_authoritative_orders_fills_and_breaches
         .await
         .unwrap();
     store.upsert_order(&pending).await.unwrap();
+    let refusal_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO oms_pre_trade_risk_refusals (id,occurred_at,symbol,venue,asset_class,side,order_type,quantity,violations) VALUES ($1,NOW(),$2,'Binance','Spot','Buy','Market',1,$3::jsonb)")
+        .bind(refusal_id)
+        .bind(&symbol)
+        .bind(r#"[{"code":"symbol_blacklisted","detail":"symbol refused by local policy"}]"#)
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE orders SET reservation_breached=TRUE, reserved_spend_asset='USDT', reserved_receipt_asset='BTC', reserved_amount=1, reserved_owned_quantity=0, reserved_reference_price=90, reserved_market_buy_cap=90, reserved_discount_asset='BNB', reserved_discount_amount=0.1, reserved_discount_price=300, reserved_discount_at=NOW() WHERE id=$1")
         .bind(filled_id)
         .execute(&pool)
@@ -449,6 +457,26 @@ async fn oms_execution_report_reconciles_authoritative_orders_fills_and_breaches
         .unwrap();
 
     let report = store.post_trade_execution_report().await.unwrap();
+    assert_eq!(report.schema_version, 2);
+    assert_eq!(
+        report.pre_trade_risk_refusal_count,
+        before.pre_trade_risk_refusal_count + 1
+    );
+    assert_eq!(
+        report.pre_trade_risk_refusals.len(),
+        before.pre_trade_risk_refusals.len() + 1
+    );
+    let refusal = report
+        .pre_trade_risk_refusals
+        .iter()
+        .find(|item| item.id == refusal_id)
+        .unwrap();
+    assert_eq!(refusal.symbol, symbol);
+    assert_eq!(refusal.violations[0].code, "symbol_blacklisted");
+    assert_eq!(
+        refusal.violations[0].detail,
+        "symbol refused by local policy"
+    );
     assert_eq!(report.order_count, before.order_count + 2);
     assert_eq!(report.fill_count, before.fill_count + 2);
     assert_eq!(report.working_orders, before.working_orders + 1);
@@ -504,6 +532,11 @@ async fn oms_execution_report_reconciles_authoritative_orders_fills_and_breaches
         .unwrap();
     sqlx::query("DELETE FROM orders WHERE id = ANY($1)")
         .bind(vec![filled_id, pending_id])
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM oms_pre_trade_risk_refusals WHERE id=$1")
+        .bind(refusal_id)
         .execute(&pool)
         .await
         .unwrap();
