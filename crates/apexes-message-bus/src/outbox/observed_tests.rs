@@ -1,0 +1,355 @@
+use super::{
+    tests::{event, scope},
+    *,
+};
+use async_trait::async_trait;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn receipt(duplicate: bool) -> PublishReceipt {
+    PublishReceipt {
+        stream: "MARKET".into(),
+        stream_sequence: 41,
+        duplicate,
+    }
+}
+
+struct Publisher<'a> {
+    path: &'a Path,
+    result: Result<PublishReceipt, String>,
+    calls: AtomicUsize,
+    block_cleanup: bool,
+    pending: bool,
+}
+
+impl<'a> Publisher<'a> {
+    fn new(path: &'a Path, result: Result<PublishReceipt, String>) -> Self {
+        Self {
+            path,
+            result,
+            calls: AtomicUsize::new(0),
+            block_cleanup: false,
+            pending: false,
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl DurablePublisher for Publisher<'_> {
+    async fn publish(&self, prepared: &PreparedEvent) -> Result<PublishReceipt, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        // Read the actual committed state, not the in-memory marker.
+        let raw = fs::read(self.path.join(STATE)).unwrap();
+        let snapshot: Snapshot = serde_json::from_slice(&raw).unwrap();
+        let pending = snapshot.pending.unwrap();
+        assert!(pending.attempted);
+        assert_eq!(pending.payload, prepared.payload());
+        assert_eq!(
+            prepared.message_id(),
+            scope().message_id(snapshot.high_water)
+        );
+        if self.block_cleanup {
+            // Fail the next durable commit, after the transport call.
+            fs::write(self.path.join(STAGING), b"interrupted cleanup").unwrap();
+        }
+        if self.pending {
+            std::future::pending::<()>().await;
+        }
+        self.result.clone()
+    }
+}
+
+fn assert_confirmed(value: &ConfirmedPublish, sequence: u64, retry: bool, duplicate: bool) {
+    assert_eq!(value.producer_sequence, sequence);
+    assert_eq!(value.explicit_retry, retry);
+    assert_eq!(value.receipt, receipt(duplicate));
+}
+
+#[tokio::test]
+async fn confirmed_first_submission_clears_pending_and_persists_sequence() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+    let transport = Publisher::new(path, Ok(receipt(false)));
+    for sequence in 1..=2 {
+        assert_eq!(outbox.stage(event()).unwrap(), sequence);
+        let result = outbox.publish_pending_observed(&transport).await.unwrap();
+        assert_confirmed(&result, sequence, false, false);
+        assert!(outbox.pending().unwrap().is_none());
+        assert_eq!(outbox.high_water().unwrap(), sequence);
+        drop(outbox);
+        outbox = ProducerOutbox::open(path, scope()).unwrap();
+        assert_eq!(outbox.high_water().unwrap(), sequence);
+        assert!(outbox.pending().unwrap().is_none());
+    }
+    assert_eq!(transport.calls(), 2);
+}
+
+#[tokio::test]
+async fn missing_pending_and_wrong_mode_never_call_transport() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+    let transport = Publisher::new(path, Ok(receipt(false)));
+    assert!(matches!(outbox.publish_pending_observed(&transport).await,
+        Err(PublishFailure::Refused(reason)) if reason == "outbox has no pending event"));
+    assert!(matches!(
+        outbox.retry_pending_observed(&transport).await,
+        Err(PublishFailure::Refused(_))
+    ));
+    outbox.stage(event()).unwrap();
+    let raw = fs::read(path.join(STATE)).unwrap();
+    assert!(matches!(
+        outbox.retry_pending_observed(&transport).await,
+        Err(PublishFailure::Refused(_))
+    ));
+    assert_eq!(fs::read(path.join(STATE)).unwrap(), raw);
+    assert!(!outbox.pending_attempted().unwrap());
+    assert_eq!(transport.calls(), 0);
+}
+
+#[tokio::test]
+async fn marker_persistence_failure_never_submits_and_latches_handle() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+    outbox.stage(event()).unwrap();
+    let original = fs::read(path.join(STATE)).unwrap();
+    fs::write(path.join(STAGING), b"interrupted").unwrap();
+    let transport = Publisher::new(path, Ok(receipt(false)));
+    let failure = outbox
+        .publish_pending_observed(&transport)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        &failure,
+        PublishFailure::BeforePublishUncertain {
+            phase: BeforePublishPhase::MarkAttempt,
+            ..
+        }
+    ));
+    assert!(outbox.pending_attempted().is_err());
+    for retry in [false, true] {
+        let result = if retry {
+            outbox.retry_pending_observed(&transport).await
+        } else {
+            outbox.publish_pending_observed(&transport).await
+        };
+        assert!(matches!(
+            result,
+            Err(PublishFailure::BeforePublishUncertain {
+                phase: BeforePublishPhase::PreviouslyPoisoned,
+                ..
+            })
+        ));
+    }
+    assert_eq!(transport.calls(), 0);
+    assert_eq!(fs::read(path.join(STATE)).unwrap(), original);
+    drop(outbox);
+    let mut recovered = ProducerOutbox::open(path, scope()).unwrap();
+    assert!(!recovered.pending_attempted().unwrap());
+    assert!(!path.join(STAGING).exists());
+    assert_confirmed(
+        &recovered
+            .publish_pending_observed(&transport)
+            .await
+            .unwrap(),
+        1,
+        false,
+        false,
+    );
+}
+
+#[tokio::test]
+async fn unconfirmed_receipt_keeps_same_payload_across_explicit_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+    outbox.stage(event()).unwrap();
+    let payload = outbox.pending().unwrap().unwrap().payload().to_vec();
+    let lost = Publisher::new(path, Err("lost receipt".into()));
+    for retry in [false, true] {
+        let result = if retry {
+            outbox.retry_pending_observed(&lost).await
+        } else {
+            outbox.publish_pending_observed(&lost).await
+        };
+        assert_eq!(
+            result.unwrap_err(),
+            PublishFailure::PublishUnconfirmed {
+                producer_sequence: 1,
+                explicit_retry: retry,
+                reason: "lost receipt".into(),
+            }
+        );
+        assert!(outbox.pending_attempted().unwrap());
+        assert_eq!(outbox.pending().unwrap().unwrap().payload(), payload);
+        drop(outbox);
+        outbox = ProducerOutbox::open(path, scope()).unwrap();
+    }
+    assert_eq!(lost.calls(), 2);
+    assert!(matches!(
+        outbox.publish_pending_observed(&lost).await,
+        Err(PublishFailure::Refused(_))
+    ));
+    assert_eq!(lost.calls(), 2);
+    let accepted = Publisher::new(path, Ok(receipt(true)));
+    assert_confirmed(
+        &outbox.retry_pending_observed(&accepted).await.unwrap(),
+        1,
+        true,
+        true,
+    );
+    assert!(outbox.pending().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn invalid_transport_receipts_are_not_confirmed() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+    outbox.stage(event()).unwrap();
+    for (retry, invalid) in [
+        (
+            false,
+            PublishReceipt {
+                stream: "OTHER".into(),
+                ..receipt(false)
+            },
+        ),
+        (
+            true,
+            PublishReceipt {
+                stream_sequence: 0,
+                ..receipt(true)
+            },
+        ),
+    ] {
+        let transport = Publisher::new(path, Ok(invalid));
+        let result = if retry {
+            outbox.retry_pending_observed(&transport).await
+        } else {
+            outbox.publish_pending_observed(&transport).await
+        };
+        assert_eq!(
+            result.unwrap_err(),
+            PublishFailure::PublishUnconfirmed {
+                producer_sequence: 1,
+                explicit_retry: retry,
+                reason: "durable publish acknowledgment mismatch".into(),
+            }
+        );
+        assert_eq!(transport.calls(), 1);
+        assert!(outbox.pending_attempted().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn cleanup_failure_preserves_confirmed_receipt_and_forbids_further_use() {
+    for retry in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+        outbox.stage(event()).unwrap();
+        if retry {
+            let lost = Publisher::new(path, Err("lost receipt".into()));
+            outbox.publish_pending_observed(&lost).await.unwrap_err();
+        }
+        let mut transport = Publisher::new(path, Ok(receipt(retry)));
+        transport.block_cleanup = true;
+        let result = if retry {
+            outbox.retry_pending_observed(&transport).await
+        } else {
+            outbox.publish_pending_observed(&transport).await
+        };
+        let failure = result.unwrap_err();
+        let PublishFailure::ConfirmationPersistenceUncertain { confirmed, reason } = &failure
+        else {
+            panic!("expected confirmed receipt and uncertain cleanup");
+        };
+        assert_confirmed(confirmed, 1, retry, retry);
+        assert_eq!(failure.to_string(), *reason);
+        assert_eq!(transport.calls(), 1);
+        assert!(outbox.high_water().is_err());
+        assert!(outbox.pending().is_err());
+        assert!(outbox.stage(event()).is_err());
+        assert!(matches!(
+            outbox.retry_pending_observed(&transport).await,
+            Err(PublishFailure::BeforePublishUncertain {
+                phase: BeforePublishPhase::PreviouslyPoisoned,
+                ..
+            })
+        ));
+        assert_eq!(transport.calls(), 1);
+        drop(outbox);
+        let mut recovered = ProducerOutbox::open(path, scope()).unwrap();
+        // This fixture fails before rename, so the earlier committed marker survives.
+        // A real failure after rename may instead reopen without pending.
+        assert!(recovered.pending_attempted().unwrap());
+        assert_eq!(recovered.high_water().unwrap(), 1);
+        let accepted = Publisher::new(path, Ok(receipt(true)));
+        assert_confirmed(
+            &recovered.retry_pending_observed(&accepted).await.unwrap(),
+            1,
+            true,
+            true,
+        );
+        assert!(recovered.pending().unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn cancellation_retains_attempt_marker_for_explicit_reconciliation() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+    outbox.stage(event()).unwrap();
+    let mut transport = Publisher::new(path, Ok(receipt(false)));
+    transport.pending = true;
+    {
+        let mut future = Box::pin(outbox.publish_pending_observed(&transport));
+        assert!(futures::poll!(&mut future).is_pending());
+    }
+    assert_eq!(transport.calls(), 1);
+    assert!(outbox.pending_attempted().unwrap());
+    drop(outbox);
+    let mut recovered = ProducerOutbox::open(path, scope()).unwrap();
+    assert!(matches!(
+        recovered.publish_pending_observed(&transport).await,
+        Err(PublishFailure::Refused(_))
+    ));
+    assert_eq!(transport.calls(), 1);
+    let accepted = Publisher::new(path, Ok(receipt(true)));
+    assert_confirmed(
+        &recovered.retry_pending_observed(&accepted).await.unwrap(),
+        1,
+        true,
+        true,
+    );
+}
+
+#[tokio::test]
+async fn legacy_wrapper_preserves_transport_error_and_attempt_gate() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let mut outbox = ProducerOutbox::create(path, scope()).unwrap();
+    outbox.stage(event()).unwrap();
+    let transport = Publisher::new(path, Err("legacy ambiguous".into()));
+    assert_eq!(
+        outbox.publish_pending(&transport).await.unwrap_err(),
+        "legacy ambiguous"
+    );
+    assert_eq!(
+        outbox.publish_pending(&transport).await.unwrap_err(),
+        "outbox attempt state mismatch; explicit retry required after ambiguous attempt"
+    );
+    assert_eq!(transport.calls(), 1);
+    let accepted = Publisher::new(path, Ok(receipt(true)));
+    assert_eq!(
+        outbox.retry_pending(&accepted).await.unwrap(),
+        receipt(true)
+    );
+}
