@@ -321,6 +321,8 @@ mod tests {
             recent_orders: Vec::new(),
             price_history: HashMap::new(),
             equity_priced: true,
+            risk_limits: None,
+            operator_notice: None,
             timestamp: chrono::Utc::now(),
         }
     }

@@ -48,6 +48,8 @@ fn snapshot() -> SessionSnapshot {
             status: "New".to_string(),
             created_at: Utc::now(),
         }],
+        risk_limits: None,
+        operator_notice: None,
         timestamp: Utc::now(),
     }
 }
@@ -56,7 +58,7 @@ fn snapshot() -> SessionSnapshot {
 struct Engine {
     kill_switch: Arc<KillSwitch>,
     _snapshot_tx: watch::Sender<SessionSnapshot>,
-    _command_rx: mpsc::UnboundedReceiver<SessionCommand>,
+    commands: mpsc::UnboundedReceiver<SessionCommand>,
     _stop_rx: tokio::sync::oneshot::Receiver<()>,
 }
 
@@ -83,7 +85,7 @@ fn engine_router() -> (axum::Router, Engine) {
         Engine {
             kill_switch,
             _snapshot_tx: snapshot_tx,
-            _command_rx: command_rx,
+            commands: command_rx,
             _stop_rx: stop_rx,
         },
     )
@@ -238,6 +240,95 @@ async fn a_wrong_token_never_connects() {
     }
     assert!(!console.state.connected());
     assert!(console.state.snapshot.is_none());
+}
+
+#[tokio::test]
+async fn live_operator_order_entry_cancel_and_risk_updates_reach_the_engine_command_channel() {
+    let (app, mut engine) = engine_router();
+    let port = serve(app).await;
+    let mut console = start_console(port, Some(ALICE));
+    console
+        .pump_until("operator identity + snapshot", |s| {
+            s.can_command() && s.snapshot.is_some()
+        })
+        .await;
+
+    let mut live = console.state.snapshot.clone().unwrap();
+    live.identity = Some(apexes_backtest::SessionIdentity {
+        session_id: "live-testnet".into(),
+        network: Some("testnet".into()),
+        mode: "live".into(),
+        strategy: "manual-test".into(),
+        fee_label: None,
+        equity_currency: Some("USDT".into()),
+    });
+    live.risk_limits = Some(apexes_risk::RiskLimits {
+        max_order_quantity: Some(dec!(1)),
+        max_order_notional: Some(dec!(1000)),
+        max_position_per_symbol: Some(dec!(2)),
+        max_daily_trade_count: Some(20),
+        min_account_equity: None,
+        max_daily_volume: None,
+    });
+    console
+        .state
+        .apply(apexes_engine::SessionMessage::Snapshot(live));
+
+    assert_eq!(
+        console.state.request_manual_order(
+            "BTCUSDT",
+            apexes_core::Side::Buy,
+            apexes_core::OrderType::Limit,
+            dec!(0.01),
+            Some(dec!(50000)),
+        ),
+        Requested::NeedsConfirmation
+    );
+    let confirmed_order = console.state.confirm().unwrap();
+    console.send(confirmed_order);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), engine.commands.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        SessionCommand::ManualOrder { symbol, quantity, .. }
+            if symbol == "BTCUSDT" && quantity == dec!(0.01)
+    ));
+
+    // Authenticated transport forwards cancellation; the engine loop
+    // resolves the order ID against the live OMS before acting on it.
+    console.send(SessionCommand::CancelOrder {
+        order_id: "o-1".into(),
+    });
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), engine.commands.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        SessionCommand::CancelOrder { order_id } if order_id == "o-1"
+    ));
+
+    let limits = apexes_risk::RiskLimits {
+        max_order_quantity: Some(dec!(0.5)),
+        max_order_notional: Some(dec!(500)),
+        max_position_per_symbol: Some(dec!(1)),
+        max_daily_trade_count: Some(10),
+        min_account_equity: None,
+        max_daily_volume: None,
+    };
+    assert_eq!(
+        console.state.request_risk_limit_update(limits.clone()),
+        Requested::NeedsConfirmation
+    );
+    let confirmed_limits = console.state.confirm().unwrap();
+    console.send(confirmed_limits);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), engine.commands.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        SessionCommand::UpdateRiskLimits { limits: received } if received == limits
+    ));
 }
 
 #[tokio::test]

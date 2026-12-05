@@ -93,6 +93,8 @@ fn snapshot(symbols: &[&str], priced: bool) -> SessionSnapshot {
         params: HashMap::from([("threshold".to_string(), dec!(5))]),
         paused: false,
         open_orders: Vec::new(),
+        risk_limits: None,
+        operator_notice: None,
         timestamp: Utc::now(),
     }
 }

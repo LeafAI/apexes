@@ -17,6 +17,7 @@ apexes-backtest = { path = "../apexes-backtest" }
 apexes-research = { path = "../apexes-research" }
 apexes-engine = { path = "../apexes-engine" }
 apexes-security = { path = "../apexes-security" }
+apexes-risk = { path = "../apexes-risk" }
 apexes-supervisor = { path = "../apexes-supervisor" }
 apexes-strategy-loader = { path = "../apexes-strategy-loader" }
 apexes-telemetry = { path = "../apexes-telemetry" }

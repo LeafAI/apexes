@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use apexes_core::{OrderType, Side};
 use apexes_strategy::{Position, PositionMarginStatus};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -52,6 +53,18 @@ pub enum SessionCommand {
     },
     /// Releases the kill switch and resumes strategy dispatch.
     ResumeTrading,
+    /// Submit a manual order through the live OMS and configured risk gates.
+    ManualOrder {
+        symbol: String,
+        side: Side,
+        order_type: OrderType,
+        quantity: Decimal,
+        price: Option<Decimal>,
+    },
+    /// Cancel one working exchange order by its client order ID.
+    CancelOrder { order_id: String },
+    /// Replace validated live risk thresholds without restarting the engine.
+    UpdateRiskLimits { limits: apexes_risk::RiskLimits },
 }
 
 /// A point-in-time view of a running session's state, pushed by the
@@ -121,6 +134,14 @@ pub struct SessionSnapshot {
     /// backtest/paper: the simulated book's). Absent in older engines.
     #[serde(default)]
     pub open_orders: Vec<OpenOrderView>,
+    /// Active validated live risk limits. Absent for older engines and
+    /// non-live sessions without a registered live checker.
+    #[serde(default)]
+    pub risk_limits: Option<apexes_risk::RiskLimits>,
+    /// Most recent operator-command result or refusal, shown in the console.
+    /// Older engines omit this field.
+    #[serde(default)]
+    pub operator_notice: Option<String>,
     /// Who this session is (network, id, strategy). Set once from the
     /// session's launch config; `None` from older engines and for sessions
     /// that were not given an identity.
@@ -187,11 +208,33 @@ pub struct ControlHandle {
     last_pushed: Option<Instant>,
     paused: bool,
     lifetime_spot_pnl: Option<watch::Receiver<Option<crate::spot_accounting::LifetimeSpotPnl>>>,
+    risk_limits: Option<apexes_risk::RiskLimits>,
+    operator_notice: Option<String>,
 }
 
 /// The outcome of one [`ControlHandle::drain_commands`] call.
 pub(crate) struct DrainResult {
     pub stop_requested: bool,
+    /// Risk-sensitive operator commands retain their authenticated arrival
+    /// order. Grouping by command type could otherwise submit an order under
+    /// an old policy even when a tighter policy update arrived first.
+    pub operator_commands: Vec<OperatorCommand>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum OperatorCommand {
+    ManualOrder(ManualOrderRequest),
+    CancelOrder(String),
+    UpdateRiskLimits(apexes_risk::RiskLimits),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ManualOrderRequest {
+    pub symbol: String,
+    pub side: Side,
+    pub order_type: OrderType,
+    pub quantity: Decimal,
+    pub price: Option<Decimal>,
 }
 
 impl ControlHandle {
@@ -206,6 +249,8 @@ impl ControlHandle {
         mpsc::UnboundedSender<SessionCommand>,
         watch::Receiver<SessionSnapshot>,
     ) {
+        let risk_limits = initial_snapshot.risk_limits.clone();
+        let operator_notice = initial_snapshot.operator_notice.clone();
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let handle = Self {
@@ -220,6 +265,8 @@ impl ControlHandle {
             last_pushed: None,
             paused: false,
             lifetime_spot_pnl: None,
+            risk_limits,
+            operator_notice,
         };
         (handle, command_tx, snapshot_rx)
     }
@@ -234,6 +281,39 @@ impl ControlHandle {
     pub fn with_limits(mut self, limits: crate::evaluation::LimitSpec) -> Self {
         self.limits = limits;
         self
+    }
+
+    /// The active risk policy displayed to operators and updated only after
+    /// the live checker accepts a validated replacement.
+    pub fn with_risk_limits(mut self, limits: apexes_risk::RiskLimits) -> Self {
+        self.risk_limits = Some(limits.clone());
+        self.snapshot_tx
+            .send_modify(|snapshot| snapshot.risk_limits = Some(limits));
+        self
+    }
+
+    pub(crate) fn set_risk_limits(&mut self, limits: apexes_risk::RiskLimits) {
+        self.limits = crate::evaluation::LimitSpec {
+            max_position_per_symbol: limits.max_position_per_symbol,
+            max_daily_fills: limits.max_daily_trade_count,
+        };
+        self.risk_limits = Some(limits.clone());
+        self.snapshot_tx
+            .send_modify(|snapshot| snapshot.risk_limits = Some(limits));
+    }
+
+    pub(crate) fn risk_limits(&self) -> Option<apexes_risk::RiskLimits> {
+        self.risk_limits.clone()
+    }
+
+    pub(crate) fn set_operator_notice(&mut self, notice: Option<String>) {
+        self.operator_notice = notice.clone();
+        self.snapshot_tx
+            .send_modify(|snapshot| snapshot.operator_notice = notice);
+    }
+
+    pub(crate) fn operator_notice(&self) -> Option<String> {
+        self.operator_notice.clone()
     }
 
     /// Receive independent durable accounting snapshots without I/O on the loop.
@@ -266,6 +346,7 @@ impl ControlHandle {
         strategy: &mut dyn apexes_strategy::Strategy,
     ) -> DrainResult {
         let mut stop_requested = false;
+        let mut operator_commands = Vec::new();
         loop {
             match self.command_rx.try_recv() {
                 Ok(command) => match command {
@@ -284,12 +365,36 @@ impl ControlHandle {
                     SessionCommand::Stop => stop_requested = true,
                     SessionCommand::Halt { .. } => self.paused = true,
                     SessionCommand::ResumeTrading => self.paused = false,
+                    SessionCommand::ManualOrder {
+                        symbol,
+                        side,
+                        order_type,
+                        quantity,
+                        price,
+                    } => {
+                        operator_commands.push(OperatorCommand::ManualOrder(ManualOrderRequest {
+                            symbol,
+                            side,
+                            order_type,
+                            quantity,
+                            price,
+                        }));
+                    }
+                    SessionCommand::CancelOrder { order_id } => {
+                        operator_commands.push(OperatorCommand::CancelOrder(order_id));
+                    }
+                    SessionCommand::UpdateRiskLimits { limits } => {
+                        operator_commands.push(OperatorCommand::UpdateRiskLimits(limits));
+                    }
                 },
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => break,
             }
         }
-        DrainResult { stop_requested }
+        DrainResult {
+            stop_requested,
+            operator_commands,
+        }
     }
 
     pub(crate) fn is_paused(&self) -> bool {
@@ -359,6 +464,8 @@ mod tests {
             params: HashMap::new(),
             paused: false,
             open_orders: Vec::new(),
+            risk_limits: None,
+            operator_notice: None,
             timestamp: Utc::now(),
         }
     }
@@ -390,6 +497,16 @@ mod tests {
                 .push((name.to_string(), value));
             Ok(())
         }
+    }
+
+    #[test]
+    fn older_session_snapshots_default_new_operator_fields() {
+        let mut value = serde_json::to_value(empty_snapshot()).unwrap();
+        value.as_object_mut().unwrap().remove("risk_limits");
+        value.as_object_mut().unwrap().remove("operator_notice");
+        let decoded: SessionSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.risk_limits, None);
+        assert_eq!(decoded.operator_notice, None);
     }
 
     #[test]
@@ -462,6 +579,144 @@ mod tests {
             *received.lock().unwrap(),
             vec![("threshold".to_string(), dec!(42))]
         );
+    }
+
+    #[test]
+    fn drain_commands_returns_operator_order_entry_and_cancel_requests() {
+        let (mut handle, command_tx, _snapshot_rx) =
+            ControlHandle::new(Duration::from_secs(3600), empty_snapshot());
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut strategy = RecordingStrategy { received };
+        let order_id = uuid::Uuid::new_v4().to_string();
+        command_tx
+            .send(SessionCommand::ManualOrder {
+                symbol: "BTCUSDT".into(),
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                quantity: dec!(0.01),
+                price: Some(dec!(50000)),
+            })
+            .unwrap();
+        command_tx
+            .send(SessionCommand::CancelOrder {
+                order_id: order_id.clone(),
+            })
+            .unwrap();
+
+        let drained = handle.drain_commands(&mut strategy);
+        assert!(!drained.stop_requested);
+        assert_eq!(drained.operator_commands.len(), 2);
+        assert!(matches!(
+            &drained.operator_commands[0],
+            OperatorCommand::ManualOrder(order)
+                if order.symbol == "BTCUSDT" && order.quantity == dec!(0.01)
+        ));
+        assert_eq!(
+            drained.operator_commands[1],
+            OperatorCommand::CancelOrder(order_id)
+        );
+    }
+
+    #[test]
+    fn validated_risk_limit_update_is_drained_for_the_live_checker() {
+        let (mut handle, command_tx, _) =
+            ControlHandle::new(Duration::from_secs(3600), empty_snapshot());
+        let limits = apexes_risk::RiskLimits {
+            max_order_quantity: Some(dec!(1)),
+            max_order_notional: Some(dec!(100)),
+            max_position_per_symbol: Some(dec!(2)),
+            max_daily_trade_count: Some(10),
+            min_account_equity: None,
+            max_daily_volume: None,
+        };
+        command_tx
+            .send(SessionCommand::UpdateRiskLimits {
+                limits: limits.clone(),
+            })
+            .unwrap();
+        let drained = handle.drain_commands(&mut RecordingStrategy {
+            received: Arc::new(Mutex::new(Vec::new())),
+        });
+        assert_eq!(
+            drained.operator_commands,
+            vec![OperatorCommand::UpdateRiskLimits(limits)]
+        );
+    }
+
+    #[test]
+    fn risk_sensitive_operator_commands_preserve_authenticated_arrival_order() {
+        let (mut handle, command_tx, _) =
+            ControlHandle::new(Duration::from_secs(3600), empty_snapshot());
+        let limits = apexes_risk::RiskLimits {
+            max_order_quantity: Some(dec!(0.5)),
+            max_order_notional: Some(dec!(50)),
+            max_position_per_symbol: Some(dec!(1)),
+            max_daily_trade_count: Some(10),
+            min_account_equity: None,
+            max_daily_volume: None,
+        };
+        let order = SessionCommand::ManualOrder {
+            symbol: "BTCUSDT".into(),
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            quantity: dec!(0.01),
+            price: None,
+        };
+        let cancel = SessionCommand::CancelOrder {
+            order_id: "order-1".into(),
+        };
+        command_tx
+            .send(SessionCommand::UpdateRiskLimits {
+                limits: limits.clone(),
+            })
+            .unwrap();
+        command_tx.send(order.clone()).unwrap();
+        command_tx.send(cancel.clone()).unwrap();
+
+        let drained = handle.drain_commands(&mut RecordingStrategy {
+            received: Arc::new(Mutex::new(Vec::new())),
+        });
+        assert_eq!(
+            drained.operator_commands,
+            vec![
+                OperatorCommand::UpdateRiskLimits(limits),
+                OperatorCommand::ManualOrder(ManualOrderRequest {
+                    symbol: "BTCUSDT".into(),
+                    side: Side::Buy,
+                    order_type: OrderType::Market,
+                    quantity: dec!(0.01),
+                    price: None,
+                }),
+                OperatorCommand::CancelOrder("order-1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn operator_order_commands_round_trip_over_the_authenticated_wire_format() {
+        let command = SessionCommand::ManualOrder {
+            symbol: "BTCUSDT".into(),
+            side: Side::Sell,
+            order_type: OrderType::Market,
+            quantity: dec!(0.02),
+            price: None,
+        };
+        let encoded = serde_json::to_vec(&command).unwrap();
+        let decoded: SessionCommand = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, command);
+
+        let limits = apexes_risk::RiskLimits {
+            max_order_quantity: Some(dec!(1)),
+            max_order_notional: Some(dec!(100)),
+            max_position_per_symbol: Some(dec!(2)),
+            max_daily_trade_count: Some(10),
+            min_account_equity: None,
+            max_daily_volume: None,
+        };
+        let command = SessionCommand::UpdateRiskLimits { limits };
+        let encoded = serde_json::to_vec(&command).unwrap();
+        let decoded: SessionCommand = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, command);
     }
 
     #[test]

@@ -67,4 +67,10 @@ pub trait PreTradeCheck: Send + Sync {
     /// rejects never used up any allowance. Counting inside `check` made each
     /// order count twice and let rejected orders exhaust the daily cap.
     fn on_order_accepted(&self, _intent: &OrderIntent, _now: DateTime<Utc>) {}
+
+    /// Replace the built-in live limit set when this checker supports it.
+    /// Custom checkers keep their existing policy and return `false`.
+    fn update_live_limits(&mut self, _limits: &crate::RiskLimits) -> bool {
+        false
+    }
 }

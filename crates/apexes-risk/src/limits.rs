@@ -96,6 +96,37 @@ impl LimitChecker {
         })
     }
 
+    /// Live sessions require every core protection dimension to remain
+    /// configured. Optional equity/volume constraints may be omitted, but
+    /// supplied values must be positive (or nonnegative for the equity floor).
+    pub fn validate_live(limits: &RiskLimits) -> Result<(), &'static str> {
+        for (name, value) in [
+            ("max_order_quantity", limits.max_order_quantity),
+            ("max_order_notional", limits.max_order_notional),
+            ("max_position_per_symbol", limits.max_position_per_symbol),
+        ] {
+            if value.is_none_or(|value| value <= Decimal::ZERO) {
+                return Err(name);
+            }
+        }
+        if limits.max_daily_trade_count.is_none_or(|count| count == 0) {
+            return Err("max_daily_trade_count");
+        }
+        if limits
+            .min_account_equity
+            .is_some_and(|value| value < Decimal::ZERO)
+        {
+            return Err("min_account_equity");
+        }
+        if limits
+            .max_daily_volume
+            .is_some_and(|value| value <= Decimal::ZERO)
+        {
+            return Err("max_daily_volume");
+        }
+        Ok(())
+    }
+
     pub fn new(limits: RiskLimits) -> Self {
         Self {
             limits,
@@ -287,6 +318,11 @@ impl LimitChecker {
 }
 
 impl PreTradeCheck for LimitChecker {
+    fn update_live_limits(&mut self, limits: &RiskLimits) -> bool {
+        self.limits = limits.clone();
+        true
+    }
+
     fn inspect_registered_state(
         &self,
     ) -> Result<crate::RegisteredRiskState, crate::RiskStateError> {
@@ -381,6 +417,40 @@ mod tests {
     }
 
     use chrono::TimeZone;
+
+    #[test]
+    fn live_limit_validation_requires_positive_core_guards() {
+        let valid = RiskLimits {
+            max_order_quantity: Some(dec!(1)),
+            max_order_notional: Some(dec!(100)),
+            max_position_per_symbol: Some(dec!(2)),
+            max_daily_trade_count: Some(10),
+            min_account_equity: None,
+            max_daily_volume: None,
+        };
+        assert!(LimitChecker::validate_live(&valid).is_ok());
+        assert_eq!(
+            LimitChecker::validate_live(&RiskLimits {
+                max_order_quantity: None,
+                ..valid.clone()
+            }),
+            Err("max_order_quantity")
+        );
+        assert_eq!(
+            LimitChecker::validate_live(&RiskLimits {
+                max_daily_trade_count: Some(0),
+                ..valid.clone()
+            }),
+            Err("max_daily_trade_count")
+        );
+        assert_eq!(
+            LimitChecker::validate_live(&RiskLimits {
+                min_account_equity: Some(dec!(-1)),
+                ..valid
+            }),
+            Err("min_account_equity")
+        );
+    }
 
     #[test]
     fn checkpoint_inspects_actual_accepted_budget_without_reset() {

@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant};
 
 use apexes_backtest::SessionCommand;
+use apexes_core::{OrderType, Side};
 use apexes_engine::SessionMessage;
 use chrono::Utc;
 use egui::Color32;
@@ -86,7 +87,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut OperatorState) -> Vec<SessionCommand>
                     .id_salt("recent_orders_scroll")
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| side_column(ui, state, &palette));
+                    .show(ui, |ui| side_column(ui, state, &palette, &mut out));
             });
     }
 
@@ -152,6 +153,8 @@ fn body(
     ui.add_space(crate::widgets::GAP);
     crate::chart_view::chart_card(ui, &mut state.chart, &snapshot);
     ui.add_space(crate::widgets::GAP);
+    manual_order_entry(ui, state, out);
+    ui.add_space(crate::widgets::GAP);
 
     // Wide window: the main column is Details, and everything else about what
     // the session holds and is bound by lives in the right-hand panel under the
@@ -172,7 +175,7 @@ fn body(
             |ui| {
                 details(ui);
                 ui.add_space(crate::widgets::GAP);
-                positions_card(ui, &palette, &snapshot);
+                positions_card(ui, &palette, &snapshot, state, out);
             },
             |ui| limits_and_balances(ui, &palette, &snapshot, risk_current),
         );
@@ -183,6 +186,8 @@ fn body(
         crate::widgets::card(ui, &palette, |ui| {
             orders_view::show(ui, &snapshot);
         });
+        ui.add_space(crate::widgets::GAP);
+        crate::widgets::card(ui, &palette, |ui| risk_limits_editor(ui, state));
     }
     ui.add_space(crate::widgets::GAP);
     crate::widgets::card(ui, &palette, |ui| {
@@ -191,16 +196,222 @@ fn body(
     ui.add_space(crate::widgets::GAP);
 }
 
+fn manual_order_entry(ui: &mut egui::Ui, state: &mut OperatorState, out: &mut Vec<SessionCommand>) {
+    if !state.can_command() {
+        return;
+    }
+    let Some(snapshot) = state.snapshot.as_ref() else {
+        return;
+    };
+    if !snapshot
+        .identity
+        .as_ref()
+        .is_some_and(|identity| identity.mode == "live")
+    {
+        return;
+    }
+    crate::widgets::card(ui, &crate::theme::palette_of(ui.ctx()), |ui| {
+        ui.heading("Manual order entry");
+        ui.weak("Orders are sent through the live OMS and the session's exchange/risk checks. Every submission requires confirmation.");
+        egui::Grid::new("manual_order_entry")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Symbol");
+                ui.text_edit_singleline(&mut state.manual_order_symbol);
+                ui.end_row();
+                ui.label("Side");
+                egui::ComboBox::from_id_salt("manual_order_side")
+                    .selected_text(if state.manual_order_side == "Sell" {
+                        "Sell"
+                    } else {
+                        "Buy"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut state.manual_order_side, "Buy".into(), "Buy");
+                        ui.selectable_value(&mut state.manual_order_side, "Sell".into(), "Sell");
+                    });
+                ui.end_row();
+                ui.label("Type");
+                egui::ComboBox::from_id_salt("manual_order_type")
+                    .selected_text(if state.manual_order_type == "Limit" {
+                        "Limit"
+                    } else {
+                        "Market"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.manual_order_type,
+                            "Market".into(),
+                            "Market",
+                        );
+                        ui.selectable_value(&mut state.manual_order_type, "Limit".into(), "Limit");
+                    });
+                ui.end_row();
+                ui.label("Quantity");
+                ui.text_edit_singleline(&mut state.manual_order_quantity);
+                ui.end_row();
+                if state.manual_order_type == "Limit" {
+                    ui.label("Limit price");
+                    ui.text_edit_singleline(&mut state.manual_order_price);
+                    ui.end_row();
+                }
+            });
+        if ui.button("Review manual order…").clicked() {
+            let quantity = state
+                .manual_order_quantity
+                .trim()
+                .parse::<rust_decimal::Decimal>();
+            let price = if state.manual_order_type == "Limit" {
+                state
+                    .manual_order_price
+                    .trim()
+                    .parse::<rust_decimal::Decimal>()
+                    .ok()
+            } else {
+                None
+            };
+            match quantity {
+                Ok(quantity) => {
+                    let side = if state.manual_order_side == "Sell" {
+                        Side::Sell
+                    } else {
+                        Side::Buy
+                    };
+                    let order_type = if state.manual_order_type == "Limit" {
+                        OrderType::Limit
+                    } else {
+                        OrderType::Market
+                    };
+                    let symbol = state.manual_order_symbol.clone();
+                    match state.request_manual_order(&symbol, side, order_type, quantity, price) {
+                        crate::operator::Requested::Send(command) => out.push(command),
+                        crate::operator::Requested::NeedsConfirmation
+                        | crate::operator::Requested::Refused(_) => {}
+                    }
+                }
+                Err(_) => state.notice = Some("quantity must be a positive decimal".into()),
+            }
+        }
+    });
+}
+
+fn risk_limits_editor(ui: &mut egui::Ui, state: &mut OperatorState) {
+    if !state.can_command() {
+        ui.heading("Live risk limits");
+        ui.weak("Risk-limit editing is available only to authenticated operators.");
+        return;
+    }
+    let Some(limits) = state
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.risk_limits.clone())
+    else {
+        ui.heading("Live risk limits");
+        ui.weak("No live risk policy is available from this session.");
+        return;
+    };
+    let defaults = [
+        (
+            "max_order_quantity",
+            limits
+                .max_order_quantity
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        ),
+        (
+            "max_order_notional",
+            limits
+                .max_order_notional
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        ),
+        (
+            "max_position_per_symbol",
+            limits
+                .max_position_per_symbol
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        ),
+        (
+            "max_daily_trade_count",
+            limits
+                .max_daily_trade_count
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        ),
+        (
+            "min_account_equity",
+            limits
+                .min_account_equity
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        ),
+        (
+            "max_daily_volume",
+            limits
+                .max_daily_volume
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        ),
+    ];
+    for (key, value) in defaults {
+        state.risk_limit_edits.entry(key.into()).or_insert(value);
+    }
+    ui.heading("Edit live risk limits");
+    ui.weak("Core limits must stay positive. Updates take effect in the running engine only after confirmation and validation.");
+    egui::Grid::new("live_risk_limit_editor")
+        .num_columns(2)
+        .show(ui, |ui| {
+            for (key, label) in [
+                ("max_order_quantity", "Max order quantity"),
+                ("max_order_notional", "Max order notional"),
+                ("max_position_per_symbol", "Max position / symbol"),
+                ("max_daily_trade_count", "Max accepted orders / UTC day"),
+                ("min_account_equity", "Minimum balance floor (optional)"),
+                ("max_daily_volume", "Max daily volume (optional)"),
+            ] {
+                ui.label(label);
+                ui.text_edit_singleline(state.risk_limit_edits.entry(key.into()).or_default());
+                ui.end_row();
+            }
+        });
+    if ui.button("Review risk-limit changes…").clicked() {
+        let decimal = |key: &str| {
+            state
+                .risk_limit_edits
+                .get(key)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::parse::<rust_decimal::Decimal>)
+                .transpose()
+        };
+        let count = state
+            .risk_limit_edits
+            .get("max_daily_trade_count")
+            .map(|s| s.trim().parse::<u32>())
+            .transpose();
+        match (decimal("max_order_quantity"), decimal("max_order_notional"), decimal("max_position_per_symbol"), count, decimal("min_account_equity"), decimal("max_daily_volume")) {
+            (Ok(Some(max_order_quantity)), Ok(Some(max_order_notional)), Ok(Some(max_position_per_symbol)), Ok(Some(max_daily_trade_count)), Ok(min_account_equity), Ok(max_daily_volume)) => {
+                let next = apexes_risk::RiskLimits { max_order_quantity: Some(max_order_quantity), max_order_notional: Some(max_order_notional), max_position_per_symbol: Some(max_position_per_symbol), max_daily_trade_count: Some(max_daily_trade_count), min_account_equity, max_daily_volume };
+                let _ = state.request_risk_limit_update(next);
+            }
+            _ => state.notice = Some("risk limits must be valid decimals; required limits and daily count cannot be blank".into()),
+        }
+    }
+}
+
 /// What the session holds and has working: its positions, then its open orders.
 fn positions_card(
     ui: &mut egui::Ui,
     palette: &crate::theme::Palette,
     snapshot: &apexes_backtest::SessionSnapshot,
+    state: &mut OperatorState,
+    out: &mut Vec<SessionCommand>,
 ) {
     crate::widgets::card(ui, palette, |ui| {
         positions(ui, snapshot);
         ui.add_space(10.0);
-        open_orders(ui, snapshot);
+        open_orders(ui, snapshot, state, out);
     });
 }
 
@@ -235,7 +446,12 @@ fn limits_and_balances(
 
 /// The right-hand column of a wide window, top to bottom: Recent orders,
 /// Positions (with Open orders), Risk limits, Balances.
-fn side_column(ui: &mut egui::Ui, state: &mut OperatorState, palette: &crate::theme::Palette) {
+fn side_column(
+    ui: &mut egui::Ui,
+    state: &mut OperatorState,
+    palette: &crate::theme::Palette,
+    out: &mut Vec<SessionCommand>,
+) {
     let Some(snapshot) = state.snapshot.clone() else {
         crate::widgets::card(ui, palette, |ui| {
             ui.label(crate::widgets::caption(
@@ -249,7 +465,7 @@ fn side_column(ui: &mut egui::Ui, state: &mut OperatorState, palette: &crate::th
         orders_view::show(ui, &snapshot);
     });
     ui.add_space(crate::widgets::GAP);
-    positions_card(ui, palette, &snapshot);
+    positions_card(ui, palette, &snapshot, state, out);
     ui.add_space(crate::widgets::GAP);
     limits_and_balances(
         ui,
@@ -257,6 +473,8 @@ fn side_column(ui: &mut egui::Ui, state: &mut OperatorState, palette: &crate::th
         &snapshot,
         risk_evidence_current(state, &snapshot),
     );
+    ui.add_space(crate::widgets::GAP);
+    crate::widgets::card(ui, palette, |ui| risk_limits_editor(ui, state));
 }
 
 /// Why the details card is empty: a session still waiting for a price of an
@@ -768,7 +986,12 @@ fn positions(ui: &mut egui::Ui, s: &apexes_backtest::SessionSnapshot) {
         });
 }
 
-fn open_orders(ui: &mut egui::Ui, s: &apexes_backtest::SessionSnapshot) {
+fn open_orders(
+    ui: &mut egui::Ui,
+    s: &apexes_backtest::SessionSnapshot,
+    state: &mut OperatorState,
+    out: &mut Vec<SessionCommand>,
+) {
     let palette = palette_of(ui.ctx());
     crate::widgets::section_title(ui, &format!("Open orders ({})", s.open_orders.len()));
     if s.open_orders.is_empty() {
@@ -780,7 +1003,7 @@ fn open_orders(ui: &mut egui::Ui, s: &apexes_backtest::SessionSnapshot) {
         .spacing([18.0, 5.0])
         .show(ui, |ui| {
             for h in [
-                "Symbol", "Side", "Type", "Qty", "Filled", "Price", "Status", "Age",
+                "Symbol", "Side", "Type", "Qty", "Filled", "Price", "Status", "Age", "",
             ] {
                 ui.label(crate::widgets::caption(&palette, h));
             }
@@ -798,6 +1021,19 @@ fn open_orders(ui: &mut egui::Ui, s: &apexes_backtest::SessionSnapshot) {
                 );
                 ui.label(&o.status);
                 ui.label(format!("{age}s"));
+                let live_session = s
+                    .identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.mode == "live");
+                if state.can_command() && live_session && ui.small_button("Cancel").clicked() {
+                    match state.request_cancel_order(&o.id) {
+                        crate::operator::Requested::Send(command) => out.push(command),
+                        crate::operator::Requested::NeedsConfirmation
+                        | crate::operator::Requested::Refused(_) => {}
+                    }
+                } else {
+                    ui.label("");
+                }
                 ui.end_row();
             }
         });

@@ -91,6 +91,8 @@ fn snapshot_spanning(network: &str, span: Duration, points: i64) -> SessionSnaps
         params: HashMap::from([("notional".to_string(), dec!(20))]),
         paused: false,
         open_orders: Vec::new(),
+        risk_limits: None,
+        operator_notice: None,
         timestamp: Utc::now(),
     }
 }

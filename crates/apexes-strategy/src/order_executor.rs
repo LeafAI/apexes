@@ -41,6 +41,12 @@ pub type SimulatedDirectCheck<'a> = dyn FnMut(&[Fill], Decimal) -> Result<(), St
 
 #[async_trait]
 pub trait OrderExecutor: Send + Sync {
+    /// Whether this executor represents a live OMS with an authenticated
+    /// operator-control surface. Simulated executors remain read-only.
+    fn supports_operator_controls(&self) -> bool {
+        false
+    }
+
     /// Submits `intent`, returning the accepted `Order` plus any fills
     /// that happened immediately as a direct result of this call.
     /// `Vec::new()` is a completely normal, expected return (a resting
@@ -62,6 +68,29 @@ pub trait OrderExecutor: Send + Sync {
         balances: &HashMap<String, Decimal>,
         now: DateTime<Utc>,
     ) -> Result<(Order, Vec<Fill>), ApexesError>;
+
+    /// Operator-authored order entry. Simulated executors refuse by default;
+    /// only the live OMS adapter opts in, so a client cannot turn a paper or
+    /// backtest session into an unintended manual execution surface.
+    async fn submit_manual(
+        &self,
+        _intent: &OrderIntent,
+        _positions: &HashMap<String, Position>,
+        _balances: &HashMap<String, Decimal>,
+        _now: DateTime<Utc>,
+    ) -> Result<(Order, Vec<Fill>), ApexesError> {
+        Err(ApexesError::OrderRejected {
+            reason: "manual order entry is only available for live OMS sessions".into(),
+        })
+    }
+
+    /// Cancel one working order from the live OMS. Simulated executors refuse
+    /// by default rather than pretending a cancel reached an exchange.
+    async fn cancel_manual(&self, _order_id: OrderId) -> Result<(), ApexesError> {
+        Err(ApexesError::OrderRejected {
+            reason: "operator order cancellation is only available for live OMS sessions".into(),
+        })
+    }
 
     /// Optional strategy correlation at the actual submission boundary.
     /// Legacy/simulated executors retain the original submission path.
