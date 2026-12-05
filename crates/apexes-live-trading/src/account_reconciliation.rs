@@ -240,14 +240,18 @@ fn compare_open_orders(
 /// account row, including manual and foreign client IDs; missing detail fails
 /// closed. The journal is re-inspected after the network call to detect drift.
 fn valid_account_trade(trade: &SpotAccountTradeEvidence, symbols: &HashSet<&str>) -> bool {
-    trade
-        .exchange_trade_id
-        .parse::<i64>()
-        .is_ok_and(|id| id >= 0)
+    !trade.exchange_trade_id.is_empty()
+        && trade.exchange_trade_id.len() <= 64
+        && trade
+            .exchange_trade_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !trade.exchange_order_id.is_empty()
+        && trade.exchange_order_id.len() <= 64
         && trade
             .exchange_order_id
-            .parse::<i64>()
-            .is_ok_and(|id| id > 0)
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         && symbols.contains(trade.symbol.as_str())
         && trade.price > Decimal::ZERO
         && trade.quantity > Decimal::ZERO
@@ -344,7 +348,8 @@ fn compare_account_trades(
             && fill.price == remote.price
             && fill.quantity == remote.quantity
             && fill.fee == remote.fee
-            && fill.fee_currency.as_deref() == Some(remote.fee_currency.as_str())
+            && (fill.fee.is_zero()
+                || fill.fee_currency.as_deref() == Some(remote.fee_currency.as_str()))
             && fill.filled_at == remote.filled_at
             && fill.symbol == remote.symbol;
         if exact {
@@ -368,12 +373,9 @@ fn compare_account_trades(
         }
     }
     let by_trade_id = |a: &LocalTradeIdentity, b: &LocalTradeIdentity| {
-        a.symbol.cmp(&b.symbol).then_with(|| {
-            a.exchange_trade_id
-                .parse::<i64>()
-                .unwrap_or_default()
-                .cmp(&b.exchange_trade_id.parse::<i64>().unwrap_or_default())
-        })
+        a.symbol
+            .cmp(&b.symbol)
+            .then_with(|| a.exchange_trade_id.cmp(&b.exchange_trade_id))
     };
     result.matched.sort_by(by_trade_id);
     result.missing.sort_by(by_trade_id);
@@ -429,10 +431,12 @@ pub async fn inspect_account_trades(
         || snapshot.fills.iter().any(|fill| {
             fill.venue != "Binance"
                 || !instruments.iter().any(|i| i.symbol == fill.symbol)
+                || fill.exchange_trade_id.is_empty()
+                || fill.exchange_trade_id.len() > 64
                 || !fill
                     .exchange_trade_id
-                    .parse::<i64>()
-                    .is_ok_and(|id| id >= 0)
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
                 || fill.price <= Decimal::ZERO
                 || fill.quantity <= Decimal::ZERO
                 || fill.fee < Decimal::ZERO
@@ -450,7 +454,7 @@ pub async fn inspect_account_trades(
                         && order
                             .exchange_order_id
                             .as_ref()
-                            .is_some_and(|id| id.parse::<i64>().is_ok_and(|value| value > 0))
+                            .is_some_and(|id| !id.is_empty() && id.len() <= 64)
                 })
         })
     {
@@ -482,12 +486,9 @@ pub async fn inspect_account_trades(
         }
     }
     exchange.sort_by(|a, b| {
-        a.symbol.cmp(&b.symbol).then_with(|| {
-            a.exchange_trade_id
-                .parse::<i64>()
-                .unwrap_or_default()
-                .cmp(&b.exchange_trade_id.parse::<i64>().unwrap_or_default())
-        })
+        a.symbol
+            .cmp(&b.symbol)
+            .then_with(|| a.exchange_trade_id.cmp(&b.exchange_trade_id))
     });
     let comparison = compare_account_trades(&snapshot.orders, &snapshot.fills, &exchange);
     let after = store

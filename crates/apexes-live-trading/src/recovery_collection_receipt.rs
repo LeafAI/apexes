@@ -114,8 +114,7 @@ impl RetainedAccountTrades {
             && self.trades.windows(2).all(|pair| {
                 pair[0].symbol < pair[1].symbol
                     || (pair[0].symbol == pair[1].symbol
-                        && pair[0].exchange_trade_id.parse::<i64>().ok()
-                            < pair[1].exchange_trade_id.parse::<i64>().ok())
+                        && pair[0].exchange_trade_id < pair[1].exchange_trade_id)
             })
             && self.trades.iter().all(|trade| {
                 trade
@@ -488,11 +487,12 @@ mod account_trade_coverage_tests {
         let mut invalid_amount = coverage(vec![trade("1")]);
         invalid_amount.trades[0].quantity = rust_decimal::Decimal::ZERO;
         assert!(!invalid_amount.valid(&owner, wallet_finished, inspected));
-        let noncanonical_trade_id = coverage(vec![trade("01")]);
-        assert!(!noncanonical_trade_id.valid(&owner, wallet_finished, inspected));
-        let mut noncanonical_order_id = coverage(vec![trade("1")]);
-        noncanonical_order_id.trades[0].exchange_order_id = "091".into();
-        assert!(!noncanonical_order_id.valid(&owner, wallet_finished, inspected));
+        let mut invalid_trade_id = coverage(vec![trade("1")]);
+        invalid_trade_id.trades[0].exchange_trade_id = "trade/id".into();
+        assert!(!invalid_trade_id.valid(&owner, wallet_finished, inspected));
+        let mut invalid_order_id = coverage(vec![trade("1")]);
+        invalid_order_id.trades[0].exchange_order_id = "order/id".into();
+        assert!(!invalid_order_id.valid(&owner, wallet_finished, inspected));
         let mut invalid_fee_asset = coverage(vec![trade("1")]);
         invalid_fee_asset.trades[0].fee_currency = "usdt".into();
         assert!(!invalid_fee_asset.valid(&owner, wallet_finished, inspected));
