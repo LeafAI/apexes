@@ -365,6 +365,17 @@ struct AuditState {
     expected_len: u64,
 }
 
+impl Drop for AuditState {
+    fn drop(&mut self) {
+        // Closing only our descriptor may leave the open description alive
+        // briefly in a concurrent fork before exec, retaining its flock.
+        // Release the cooperative ownership explicitly at teardown.
+        if let Err(error) = self.file.unlock() {
+            tracing::warn!(target: "audit", kind = ?error.kind(), "could not explicitly unlock audit writer");
+        }
+    }
+}
+
 #[cfg(unix)]
 fn validate_audit_identity(file: &File, path: &Path) -> io::Result<()> {
     let held = file.metadata()?;
@@ -427,17 +438,20 @@ impl AuditLog {
         // description. Never wait for or steal another writer's lock.
         file.try_lock()
             .map_err(|_| io::Error::other("audit writer already active or lock unavailable"))?;
+        // Establish the drop guard immediately, including on a refused
+        // startup tail/identity check.
+        let mut state = AuditState {
+            file,
+            failed: false,
+            expected_len: 0,
+        };
         #[cfg(unix)]
-        validate_audit_identity(&file, path)?;
-        let expected_len = audit_admission::validate_tail(&file)?;
+        validate_audit_identity(&state.file, path)?;
+        state.expected_len = audit_admission::validate_tail(&state.file)?;
         #[cfg(unix)]
-        validate_audit_identity(&file, path)?;
+        validate_audit_identity(&state.file, path)?;
         Ok(Self {
-            file: Mutex::new(AuditState {
-                file,
-                failed: false,
-                expected_len,
-            }),
+            file: Mutex::new(state),
             #[cfg(unix)]
             path: absolute,
         })
@@ -685,6 +699,25 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"existing\n");
         drop(log);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_drop_unlocks_even_with_retained_open_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let log = AuditLog::open(&path).unwrap();
+        let inherited = log.file.lock().unwrap().file.try_clone().unwrap();
+        assert!(AuditLog::open(&path).is_err());
+        drop(log);
+        // Simulate a concurrent fork's inherited descriptor. The original
+        // open description remains alive, but ownership has been released.
+        let next = AuditLog::open(&path).unwrap();
+        next.try_record("alice", "restart", &serde_json::json!({}))
+            .unwrap();
+        drop(inherited);
+        drop(next);
+        assert!(AuditLog::open(&path).is_ok());
     }
 
     #[test]
