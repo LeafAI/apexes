@@ -177,6 +177,24 @@ fn single_header(headers: &HeaderMap, name: async_nats::HeaderName) -> Result<&s
     Ok(value.as_str())
 }
 
+/// A failed confirmation does not establish whether the broker applied the ACK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckFailure {
+    DeadlineElapsed,
+    BrokerOrTransport,
+}
+
+impl std::fmt::Display for AckFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::DeadlineElapsed => "JetStream ack deadline elapsed (outcome ambiguous)",
+            Self::BrokerOrTransport => "JetStream ack failed (outcome may be ambiguous)",
+        })
+    }
+}
+
+impl std::error::Error for AckFailure {}
+
 /// Borrowing the consumer prevents overlapping pulls through this handle.
 /// Ack only after the application has durably and idempotently processed the
 /// event. A separate process could still bind the same durable; the API does
@@ -222,9 +240,66 @@ impl Delivery<'_> {
     /// Await the broker's confirmation of an explicit ack. Timeout or error
     /// is ambiguous; do not assume either delivery or acknowledgment failed.
     pub async fn ack(self) -> Result<(), String> {
-        tokio::time::timeout(self.timeout, self.message.double_ack())
+        self.ack_observed()
             .await
-            .map_err(|_| "JetStream ack deadline elapsed (outcome ambiguous)".to_string())?
-            .map_err(|_| "JetStream ack failed (outcome may be ambiguous)".to_string())
+            .map_err(|failure| failure.to_string())
+    }
+
+    /// Typed version of the same explicit broker-confirmed ACK operation.
+    /// No retry or negative acknowledgment is issued on failure.
+    pub async fn ack_observed(self) -> Result<(), AckFailure> {
+        confirm_ack(self.timeout, self.message.double_ack()).await
+    }
+}
+
+async fn confirm_ack<E>(
+    timeout: Duration,
+    ack: impl std::future::Future<Output = Result<(), E>>,
+) -> Result<(), AckFailure> {
+    tokio::time::timeout(timeout, ack)
+        .await
+        .map_err(|_| AckFailure::DeadlineElapsed)?
+        .map_err(|_| AckFailure::BrokerOrTransport)
+}
+
+#[cfg(test)]
+mod ack_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn typed_ack_confirmation_preserves_success_and_masks_transport_details() {
+        assert_eq!(
+            confirm_ack(Duration::from_secs(1), async { Ok::<(), ()>(()) }).await,
+            Ok(())
+        );
+        let mut calls = 0;
+        let failure = confirm_ack(Duration::from_secs(1), async {
+            calls += 1;
+            Err::<(), _>("private endpoint and credential")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(failure, AckFailure::BrokerOrTransport);
+        assert_eq!(
+            failure.to_string(),
+            "JetStream ack failed (outcome may be ambiguous)"
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_ack_timeout_is_ambiguous_and_distinct_from_transport_error() {
+        let failure = confirm_ack(
+            Duration::from_millis(10),
+            std::future::pending::<Result<(), ()>>(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure, AckFailure::DeadlineElapsed);
+        assert_eq!(
+            failure.to_string(),
+            "JetStream ack deadline elapsed (outcome ambiguous)"
+        );
+        assert_ne!(failure, AckFailure::BrokerOrTransport);
     }
 }

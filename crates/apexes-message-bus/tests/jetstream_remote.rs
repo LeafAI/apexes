@@ -111,10 +111,12 @@ async fn remote_tls_partition_worker() {
             assert_eq!(delivery.sequence(), seq);
             assert_eq!(delivery.event(), &event);
             if seq == 1 {
-                assert_eq!(
-                    inbox.commit_and_ack(delivery).await.unwrap(),
-                    CommitOutcome::Appended
-                );
+                let committed = inbox.commit_and_ack_observed(delivery).await.unwrap();
+                assert_eq!(committed.outcome, CommitOutcome::Appended);
+                assert_eq!(committed.producer_sequence, 1);
+                assert_eq!(committed.stream_sequence, 1);
+                assert_eq!(committed.delivery_count, 1);
+                assert_eq!(committed.committed_high_water, 1);
             } else {
                 // Commit the second event but deliberately leave the broker ACK
                 // outstanding. Drop the delivery before the partition.
@@ -141,10 +143,12 @@ async fn remote_tls_partition_worker() {
         assert_eq!(delivery.sequence(), 2);
         assert!(delivery.deliveries() >= 2);
         assert_eq!(delivery.event(), &event);
-        assert_eq!(
-            inbox.commit_and_ack(delivery).await.unwrap(),
-            CommitOutcome::AlreadyCommitted
-        );
+        let committed = inbox.commit_and_ack_observed(delivery).await.unwrap();
+        assert_eq!(committed.outcome, CommitOutcome::AlreadyCommitted);
+        assert_eq!(committed.producer_sequence, 2);
+        assert_eq!(committed.stream_sequence, 2);
+        assert!(committed.delivery_count >= 2);
+        assert_eq!(committed.committed_high_water, 2);
         let duplicate = scope
             .prepare(1, event.clone())
             .unwrap()

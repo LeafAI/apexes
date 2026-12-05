@@ -254,10 +254,12 @@ async fn qualify_consumer(
         use apexes_message_bus::inbox::{CommitOutcome, ConsumerInbox};
         let mut inbox =
             ConsumerInbox::open(inbox_root.path(), scope.clone(), "worker".into()).unwrap();
-        assert_eq!(
-            inbox.commit_and_ack(retry).await.unwrap(),
-            CommitOutcome::AlreadyCommitted
-        );
+        let receipt = inbox.commit_and_ack_observed(retry).await.unwrap();
+        assert_eq!(receipt.outcome, CommitOutcome::AlreadyCommitted);
+        assert_eq!(receipt.producer_sequence, 1);
+        assert_eq!(receipt.stream_sequence, 1);
+        assert!(receipt.delivery_count >= 2);
+        assert_eq!(receipt.committed_high_water, 1);
         assert_eq!(inbox.high_water().unwrap(), 1);
         assert_eq!(inbox.event(1).unwrap(), Some(event.clone()));
     }
