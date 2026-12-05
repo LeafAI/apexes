@@ -83,3 +83,77 @@ Both source and reconnect qualification remain in progress.
 
 Ordinary CI runs deterministic regressions with a synthetic clock and
 responses. No live Eastmoney query is performed by these tests.
+
+## Selected multi-window campaign review
+
+Use the offline campaign reviewer to compare independently retained
+successful sustained baseline receipts across distinct acquisition
+windows. Copy the original canonical receipts into one private
+directory and create a versioned selection manifest in that directory.
+Use separately retained SHA-256 digests, not values derived from
+untrusted replacement files. For example, with placeholder digests:
+
+```json
+{
+  "schema_version": 1,
+  "windows": [
+    {"file": "window-01.json", "sha256": "<first-selected-sha256>"},
+    {"file": "window-02.json", "sha256": "<second-selected-sha256>"}
+  ]
+}
+```
+
+Replace placeholders with the actual lowercase hexadecimal digests and
+retain the manifest SHA-256 independently. Then run:
+
+```sh
+python3 -B scripts/review_eastmoney_campaign.py evidence/campaign.json \
+  --sha256 <selected-manifest-sha256>
+```
+
+The manifest selects 2 to 16 receipts in strictly increasing order of
+recorded attempt-receipt wall times; equal or overlapping endpoints
+are refused. Monotonic clocks can restart between windows and are
+checked only within each original receipt. The reviewer replays the
+unchanged sustained validation contract, including all fixed scopes,
+cadence, original response bodies, success/failure classification and
+source freshness checks. It refuses duplicate filenames or digests,
+missing files, unsupported schemas and noncanonical receipts. Only
+bounded ASCII JSON basenames are accepted; no nested paths, traversal,
+absolute paths or arbitrary acquisition URLs.
+
+The report binds the exact manifest and each original receipt digest.
+It aggregates successful responses, failures, duplicate observations,
+advancing observations and recovery counts strictly **within** windows.
+Per-scope boundary diagnostics separately compare the last successful
+observation of one selected window with the first successful
+observation of the next: advanced, duplicate, conflicting or regressed
+source timestamp. For equal source timestamps, a conflict means a
+change to the parsed baseline tuple, not a difference in raw response
+format. Discrepancies remain visible in the report. Neither advancement
+nor a matching tuple proves uninterrupted delivery during the gap.
+Recorded receipt-time gaps are not measured network downtime or
+market-session durations. In particular, an initial failure in a new
+window cannot be promoted into a recovery after a preceding window.
+
+The manifest is bounded to 16 KiB, each receipt to 2 MiB, and the
+review holds at most 18 descriptors (directory, manifest, 16 receipts).
+All selected leaves are pinned before receipt semantic validation.
+The final streaming digest and identity checks cover all retained
+leaves and the containing directory, refusing observed late mutation
+or replacement. These sequential checks do not provide an atomic
+filesystem snapshot; keep the directory and ancestors controlled and
+immutable during review. Relocating an unchanged selection preserves
+the report; raw response bodies and selected filenames are omitted
+from the report, and refusals print no positive receipt.
+
+This tool compares selected successful observation windows, not all
+acquisition attempts, and does not authenticate wall clocks or remote
+source identities. Missing windows and rejected live acquisitions are
+not represented. It does not establish a continuous feed, reconnect
+qualification, market event validity, exchange field semantics or
+authorization to trade/deploy. No network access is required.
+
+Ordinary CI runs the synthetic campaign tests alongside the existing
+Eastmoney observation regressions. These tests validate the offline
+review contract rather than live market behavior.
