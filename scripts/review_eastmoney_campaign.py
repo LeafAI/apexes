@@ -214,7 +214,7 @@ class Campaign:
         }
 
 
-def review(manifest, selected):
+def review(manifest, selected, *, campaign_factory=None):
     require(evidence.digest(selected), "invalid manifest digest")
     manifest = Path(manifest).absolute()
     with ExitStack() as stack:
@@ -235,7 +235,7 @@ def review(manifest, selected):
         identifiers = [leaf.before[:2] for leaf in [selection, *leaves]]
         require(len(set(identifiers)) == len(identifiers), "duplicate selected file identity")
         recheck_root()
-        campaign = Campaign()
+        campaign = (campaign_factory or Campaign)()
         for leaf in leaves:
             campaign.add(leaf.selected, leaf.bytes())
         result = campaign.report(selected)
