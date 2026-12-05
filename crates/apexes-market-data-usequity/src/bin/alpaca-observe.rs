@@ -1,11 +1,12 @@
 //! Explicit opt-in IEX observation, no trading or gateway configuration.
 use apexes_market_data_usequity::alpaca::{
     AlpacaIexProvider,
-    observation::{ObservationConfig, observe},
+    observation::{ObservationConfig, observe_with_startup_trace},
 };
 use std::io::{self, Write};
 
-const USAGE: &str = "usage: alpaca-observe <seconds> <max-trades> <NASDAQ:AAPL,NYSE:IBM>";
+const USAGE: &str =
+    "usage: alpaca-observe <seconds> <max-trades> <NASDAQ:AAPL,NYSE:IBM> [--startup-trace]";
 
 async fn run() -> Result<bool, &'static str> {
     let mut args = std::env::args_os().skip(1);
@@ -23,6 +24,11 @@ async fn run() -> Result<bool, &'static str> {
         .next()
         .and_then(|v| v.into_string().ok())
         .ok_or(USAGE)?;
+    let emit_trace = match args.next() {
+        None => false,
+        Some(arg) if arg == "--startup-trace" => true,
+        Some(_) => return Err(USAGE),
+    };
     if args.next().is_some() {
         return Err(USAGE);
     }
@@ -37,8 +43,19 @@ async fn run() -> Result<bool, &'static str> {
         AlpacaIexProvider::new(&key, &secret).map_err(|_| "Alpaca credentials refused")?;
     drop(key);
     drop(secret);
-    let report = observe(&provider, &config).await;
+    let (report, trace) = observe_with_startup_trace(&provider, &config).await;
     let bytes = report.encode().map_err(|_| "observation report refused")?;
+    // Keep the existing stdout receipt schema and exit semantics unchanged.
+    // Trace emission is opt-in, contains no endpoint, symbols or credentials,
+    // and does not initiate a second subscription.
+    if emit_trace {
+        let mut trace_bytes = serde_json::to_vec(&trace).map_err(|_| "startup trace refused")?;
+        trace_bytes.push(b'\n');
+        io::stderr()
+            .lock()
+            .write_all(&trace_bytes)
+            .map_err(|_| "startup trace output failed")?;
+    }
     io::stdout()
         .lock()
         .write_all(&bytes)

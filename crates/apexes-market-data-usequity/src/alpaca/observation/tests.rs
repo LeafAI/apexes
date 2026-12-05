@@ -290,9 +290,18 @@ async fn actual_loopback_stream_retains_normalized_trade_before_terminal_correct
     let provider = AlpacaIexProvider::new("fixture-key", "fixture-secret").unwrap();
     let wall = Utc::now();
     let started = Instant::now();
-    let result = provider.subscribe_at(&selected.instruments, &url).await;
+    let (result, trace) = provider
+        .subscribe_at_with_trace(&selected.instruments, &url)
+        .await;
     let report = finish_attempt(&selected, wall, started, result).await;
     assert_eq!(report.count, 1);
+    assert!(trace.admitted());
+    assert_eq!(trace.attempts().len(), 1);
+    assert!(trace.terminal_failure().is_none());
+    assert!(trace.elapsed_ns() <= report.subscription_elapsed_ns);
+    // Subsequent correction invalidates the observation, not the recorded
+    // successful admission. Keep the original observation JSON contract.
+    assert!(output(&report).get("startup_trace").is_none());
     assert_eq!(
         report.stop,
         Stop::StreamFailure {
