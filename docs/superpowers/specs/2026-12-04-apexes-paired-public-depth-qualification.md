@@ -77,20 +77,43 @@ decimal fields, and checks both child results against their pair entries.
 The original receipt paths are labels, not locators; a copied tree is
 reviewable without contacting the capture store.
 
+The paired reviewer opens the capture root and both market directories by
+pinned directory descriptors, reads both independently selected markers,
+and opens all twelve selected child leaves before either semantic review.
+It holds these and the pair marker until both market reviews complete. The
+full closure is rechecked against its original descriptor and directory
+entry identities; each successfully read file is also streamed through
+SHA-256 again, retaining no second large artifact. This catches late
+observable same-byte replacements and changed bytes even when filesystem
+timestamps coalesce. The paired closure holds 18 descriptors in total;
+the fixed depth, child and leaf limits reject unbounded directory traversal.
+All descriptors close on success, validation failure, and partial open
+failure. The acquisition path also performs the shared review before
+publishing the pair marker and reviews it again after publication. The
+receipt format and existing byte limits remain unchanged.
+
 The requested duration is recorded but not independently measured. The
 captures are sequential, not synchronized; this is not a cross-market clock
 or price comparison. The pair is not a signature, independent attestation,
 proof of exchange completeness, production coverage, permission to deploy,
 or evidence of fill realism. It does not execute replay during offline
-review. Review assumes trusted, quiescent directories, not an adversary
-actively replacing a previously reviewed child after that child's review.
+review. Review assumes trusted, quiescent directories. The final checks
+are sequential, not an atomic filesystem snapshot; they do not establish
+that bytes were never transiently changed and restored between observations,
+that indistinguishable same-byte in-place rewrites never occurred, or that
+files remain unchanged after the final check. Use isolated evidence storage
+and a separately retained trusted digest.
 
 ## Validation
 
 The deterministic tests exercise distinct synthetic run IDs, refusal of a
 second-market failure and repeated run IDs, exact selected digests, relocation,
 schema and instrument mismatch, changed artifacts, missing and symlinked
-child directories, pair mutation and CLI error behavior. These fixtures
+child directories, pair mutation and CLI error behavior. Additional
+regressions cover descriptor lifetime and cleanup, unsafe file types,
+strict component and capacity limits, final streaming digest checks,
+late cross-market replacements, and failure before or after marker
+publication. These fixtures
 establish orchestration and review behavior only. A real hosted run must
 succeed before claiming durable public-market qualification. F03.03 remains
 in progress.

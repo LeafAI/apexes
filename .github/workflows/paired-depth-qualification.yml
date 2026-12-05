@@ -40,6 +40,7 @@ jobs:
         run: |
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_acquire_depth_evidence.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_verify_depth_selection.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_depth_evidence_pinning.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_paired_depth.py -v
       - name: Build capture and replay from the selected revision
         run: |

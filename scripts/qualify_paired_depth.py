@@ -15,6 +15,7 @@ import uuid
 
 import acquire_depth_evidence as acquisition
 import verify_depth_selection as review
+from depth_evidence_pinning import pinned_directory
 
 MARKETS = ("spot", "usd_m_perpetual")
 PAIR_NAME = "pair.json"
@@ -107,9 +108,9 @@ def validate_pair(value):
     return value
 
 
-def review_market(root, market, symbol, digest):
-    result = review.verify(root / market, digest,
-                           instrument_validator=validate_instrument_value)
+def review_market(prepared, market, symbol, digest):
+    result = review.verify_prepared(prepared, instrument_validator=validate_instrument_value)
+    require(result["selection_sha256"] == digest, "market selection mismatch")
     require(result["market"] == market and result["symbol"] == symbol,
             "market review identity mismatch")
     require(result["artifact_bytes_verified"] is True
@@ -128,21 +129,29 @@ def make_pair(symbol, duration, entries):
     })
 
 
+def review_entries(directory, pair):
+    # Prepare both closures first. Keep the parent, both markets, their receipt
+    # directories and every selected leaf pinned throughout both validations.
+    prepared = [review.Review(directory.child(entry["market"]), entry["selection_sha256"])
+                for entry in pair["markets"]]
+    for entry, selected in zip(pair["markets"], prepared):
+        actual = review_market(selected, entry["market"], pair["symbol"],
+                               entry["selection_sha256"])
+        require(actual == entry, "market entry mismatch")
+
+
 def verify_pair(root, expected):
     """Review both complete selections against a separately retained pair digest."""
     require(review.valid_digest(expected), "invalid pair digest")
-    root = Path(root).absolute()
-    observed = {}
-    raw = acquisition.read_bytes(root / PAIR_NAME, MAX_PAIR_BYTES, observed=observed)
-    require(sha256(raw) == expected, "pair digest mismatch")
-    pair = validate_pair(acquisition.parse_json(raw))
-    for entry in pair["markets"]:
-        actual = review_market(root, entry["market"], pair["symbol"],
-                               entry["selection_sha256"])
-        require(actual == entry, "market entry mismatch")
-    # Repeat the pair read to detect replacement while reviewing its children.
-    require(acquisition.read_bytes(root / PAIR_NAME, MAX_PAIR_BYTES, observed=observed)
-            == raw, "pair changed during review")
+    with pinned_directory(root) as directory:
+        try:
+            raw = directory.read(PAIR_NAME, MAX_PAIR_BYTES, expected)
+        except ValueError as error:
+            raise PairError("pair marker verification failed") from error
+        pair = validate_pair(acquisition.parse_json(raw))
+        review_entries(directory, pair)
+        # The shared context rechecks every pinned identity, not merely the
+        # pair marker. No success receipt escapes before that recheck.
     return {
         "schema_version": 1, "kind": "paired_public_depth_review",
         "pair_sha256": expected, "symbol": pair["symbol"],
@@ -188,13 +197,13 @@ def qualify(args):
                                           acquisition.MAX_INSTRUMENT_BYTES)
         require(retained == raw_instruments[market], "retained instrument changed")
         digest = sha256(acquisition.read_bytes(marker, review.MAX_SELECTION))
-        entries.append(review_market(root, market, args.symbol, digest))
+        with pinned_directory(root / market) as directory:
+            entries.append(review_market(review.Review(directory, digest), market, args.symbol, digest))
     pair = make_pair(args.symbol, args.duration_seconds, entries)
-    # Review both selections again before publishing the pair.
-    for entry in entries:
-        require(review_market(root, entry["market"], args.symbol,
-                              entry["selection_sha256"]) == entry,
-                "market entry changed")
+    # Perform the shared review before publishing, then again after publication
+    # against the exact pair marker. Failed publication is still ambiguous.
+    with pinned_directory(root) as directory:
+        review_entries(directory, pair)
     data = (json.dumps(pair, sort_keys=True, indent=2) + "\n").encode("utf-8")
     # Exclusive final marker, synced only after both children succeeded.
     acquisition.write_bytes(root / PAIR_NAME, data)
