@@ -5,16 +5,16 @@
 // The shared step parameter must suit every selected instrument.
 // The per-instrument entry budget does not replace aggregate account risk limits.
 // No production default, profitability or execution claim.
-function on_market_event(event, ctx) {
+function observe_trade(event, ctx, market) {
   if (event.type != "trade" || event.venue != "binance" ||
-      ctx.market == null || ctx.market.asset_class != "spot" ||
-      ctx.market.quote_currency != "USDT" || ctx.market.multiplier != 1) {
-    return [];
+      market == null || market.asset_class != "spot" ||
+      market.quote_currency != "USDT" || market.multiplier != 1) {
+    return null;
   }
 
   let price = event.price;
   if (price <= 0 || price > 1000000000000) {
-    return [];
+    return null;
   }
 
   let notional = param("notional", 50);
@@ -32,10 +32,6 @@ function on_market_event(event, ctx) {
   let min_notional = param("min_notional", 6);
 
   let trades_seen = ctx.state_get("trades_seen", 0) + 1;
-  let last_order_at = ctx.state_get("last_order_at", -1000000);
-  let last_exit_at = ctx.state_get("last_exit_at", -1000000);
-  let cooldown_until = ctx.state_get("cooldown_until", 0);
-  let entries_sent = ctx.state_get("entries_sent", 0);
   ctx.state_set("trades_seen", trades_seen);
 
   // Update every indicator on every trade BEFORE any early return, so they
@@ -43,6 +39,62 @@ function on_market_event(event, ctx) {
   let fast = ctx.indicators.ema("fast", 30, price);
   let slow = ctx.indicators.ema("slow", 120, price);
   let dev = ctx.indicators.stddev("dispersion", 120, price);
+  return {
+    price: price,
+    trades_seen: trades_seen,
+    fast: fast,
+    slow: slow,
+    dev: dev,
+    notional: notional,
+    step: step,
+    enabled: enabled,
+    entry_pct: entry_pct,
+    exit_pct: exit_pct,
+    min_vol_pct: min_vol_pct,
+    stop_pct: stop_pct,
+    target_pct: target_pct,
+    cooldown: cooldown,
+    order_gap: order_gap,
+    exit_retry: exit_retry,
+    max_entries: max_entries,
+    min_notional: min_notional
+  };
+}
+
+// Recovery observes the same scoped history, without simulating orders.
+function on_warmup_event(event, ctx) {
+  observe_trade(event, ctx, ctx.configured_market);
+  return [];
+}
+
+function on_market_event(event, ctx) {
+  let observation = observe_trade(event, ctx, ctx.market);
+  if (observation == null) {
+    return [];
+  }
+  let price = observation.price;
+  let trades_seen = observation.trades_seen;
+  let fast = observation.fast;
+  let slow = observation.slow;
+  let dev = observation.dev;
+  let notional = observation.notional;
+  let step = observation.step;
+  let enabled = observation.enabled;
+  let entry_pct = observation.entry_pct;
+  let exit_pct = observation.exit_pct;
+  let min_vol_pct = observation.min_vol_pct;
+  let stop_pct = observation.stop_pct;
+  let target_pct = observation.target_pct;
+  let cooldown = observation.cooldown;
+  let order_gap = observation.order_gap;
+  let exit_retry = observation.exit_retry;
+  let max_entries = observation.max_entries;
+  let min_notional = observation.min_notional;
+  let last_order_at = ctx.state_get("last_order_at", -1000000);
+  let last_exit_at = ctx.state_get("last_exit_at", -1000000);
+  let cooldown_until = ctx.state_get("cooldown_until", 0);
+  let entries_sent = ctx.state_get("entries_sent", 0);
+
   // Working orders may change exposure; never assume they have filled.
   if (ctx.has_open_order(event.symbol)) {
     return [];
