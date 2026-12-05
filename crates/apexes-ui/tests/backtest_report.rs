@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use apexes_research::{Artifact, ArtifactKind, Experiment, ResearchStore};
 use apexes_ui::backtest_report::{ReportApp, ReportError, ReportModel};
-use egui_kittest::Harness;
+use egui_kittest::{Harness, kittest::Queryable};
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -230,6 +230,286 @@ fn retained_report_and_comparison_render_headlessly() {
     let mut harness =
         Harness::builder().build_eframe(|_cc| ReportApp::new(primary, Some(comparison)).unwrap());
     harness.step();
+    assert!(
+        harness
+            .query_all_by_label_contains("Cumulative fills by side")
+            .next()
+            .is_some()
+    );
+}
+
+#[test]
+fn trade_activity_projection_reconciles_selected_buy_sell_counts_and_time_buckets() {
+    use apexes_ui::backtest_report::{SampleRange, TradeActivityProjection};
+    let fixture = Fixture::new();
+    let mut data = output();
+    let fills = data["trades"].as_array_mut().unwrap();
+    let mut buy = fills[0].clone();
+    buy["filled_at"] = json!("2026-01-01T00:01:00Z");
+    buy["side"] = json!("Buy");
+    let mut sell = buy.clone();
+    sell["filled_at"] = json!("2026-01-01T00:02:00Z");
+    sell["side"] = json!("Sell");
+    let mut outside = buy.clone();
+    outside["filled_at"] = json!("2026-01-01T00:03:00Z");
+    fills.clear();
+    fills.extend([buy.clone(), sell.clone(), outside]);
+    let id = fixture.result(&fixture.experiment("activity", "dataset"), &data);
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    let selected = TradeActivityProjection::new(&model, SampleRange { first: 1, last: 2 }).unwrap();
+    assert_eq!(
+        (
+            selected.selected_fills,
+            selected.selected_buys,
+            selected.selected_sells
+        ),
+        (2, 1, 1)
+    );
+    assert_eq!(selected.bucket_count, 2);
+    assert_eq!(selected.active_buckets, 2);
+    assert_eq!(selected.peak_bucket_fills, 1);
+    assert_eq!(
+        selected
+            .buy_volume_points
+            .iter()
+            .map(|point| point[1])
+            .sum::<f64>(),
+        1.0
+    );
+    assert_eq!(
+        selected
+            .sell_volume_points
+            .iter()
+            .map(|point| point[1])
+            .sum::<f64>(),
+        1.0
+    );
+    assert_eq!(selected.buy_points.first().unwrap()[1], 0.0);
+    assert_eq!(selected.buy_points.last().unwrap()[1], 1.0);
+    assert_eq!(selected.sell_points.last().unwrap()[1], 1.0);
+    let buys_only = TradeActivityProjection::filtered(
+        &model,
+        SampleRange { first: 1, last: 2 },
+        "BTC",
+        Some(apexes_core::Side::Buy),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            buys_only.selected_fills,
+            buys_only.selected_buys,
+            buys_only.selected_sells
+        ),
+        (1, 1, 0)
+    );
+    let no_symbol_match =
+        TradeActivityProjection::filtered(&model, SampleRange { first: 1, last: 2 }, "ETH", None)
+            .unwrap();
+    assert_eq!(no_symbol_match.selected_fills, 0);
+    assert_eq!(no_symbol_match.active_buckets, 0);
+
+    // Equal timestamps are aggregated without inventing an order among fills.
+    let same_time = fixture.result(&fixture.experiment("same-time", "dataset"), &{
+        let mut same = output();
+        let rows = same["trades"].as_array_mut().unwrap();
+        rows[0]["filled_at"] = json!("2026-01-01T00:01:00Z");
+        let mut second = rows[0].clone();
+        second["side"] = json!("Sell");
+        rows.push(second);
+        same
+    });
+    let same_model = ReportModel::load(&fixture.store, &same_time).unwrap();
+    let aggregate =
+        TradeActivityProjection::new(&same_model, SampleRange { first: 1, last: 1 }).unwrap();
+    assert_eq!((aggregate.selected_buys, aggregate.selected_sells), (1, 1));
+    assert_eq!(aggregate.bucket_count, 1);
+    assert_eq!(aggregate.active_buckets, 1);
+    assert_eq!(aggregate.peak_bucket_fills, 2);
+    assert_eq!(
+        aggregate.buy_volume_points,
+        vec![[aggregate.buy_points[0][0], 1.0]]
+    );
+    assert_eq!(
+        aggregate.sell_volume_points,
+        vec![[aggregate.sell_points[0][0], 1.0]]
+    );
+    assert_eq!(aggregate.buy_points.len(), 1);
+    assert_eq!(aggregate.sell_points.len(), 1);
+    assert_eq!(aggregate.buy_points[0][1], 1.0);
+    assert_eq!(aggregate.sell_points[0][1], 1.0);
+    assert!(TradeActivityProjection::new(&model, SampleRange { first: 2, last: 1 }).is_none());
+    assert!(TradeActivityProjection::new(&model, SampleRange { first: 0, last: 4 }).is_none());
+}
+
+#[test]
+fn trade_activity_projection_reports_skewed_bucket_density_without_losing_fills() {
+    use apexes_ui::backtest_report::{SampleRange, TradeActivityProjection};
+    let fixture = Fixture::new();
+    let mut data = output();
+    let rows = data["trades"].as_array_mut().unwrap();
+    let template = rows[0].clone();
+    rows.clear();
+    for (seconds, side) in [
+        (0, "Buy"),
+        (10, "Sell"),
+        (20, "Buy"),
+        (60, "Buy"),
+        (180, "Sell"),
+    ] {
+        let mut fill = template.clone();
+        fill["filled_at"] = json!(format!(
+            "2026-01-01T00:{:02}:{:02}Z",
+            seconds / 60,
+            seconds % 60
+        ));
+        fill["side"] = json!(side);
+        rows.push(fill);
+    }
+    let id = fixture.result(&fixture.experiment("skewed-activity", "dataset"), &data);
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    let activity = TradeActivityProjection::new(&model, SampleRange::all(&model)).unwrap();
+    assert_eq!(
+        (
+            activity.selected_fills,
+            activity.selected_buys,
+            activity.selected_sells
+        ),
+        (5, 3, 2)
+    );
+    assert_eq!(activity.bucket_count, 5);
+    assert_eq!(activity.active_buckets, 3);
+    assert_eq!(activity.peak_bucket_fills, 3);
+    assert_eq!(
+        activity
+            .buy_volume_points
+            .iter()
+            .map(|point| point[1])
+            .sum::<f64>(),
+        3.0
+    );
+    assert_eq!(
+        activity
+            .sell_volume_points
+            .iter()
+            .map(|point| point[1])
+            .sum::<f64>(),
+        2.0
+    );
+    assert_eq!(activity.buy_points.last().unwrap()[1], 3.0);
+    assert_eq!(activity.sell_points.last().unwrap()[1], 2.0);
+}
+
+#[test]
+fn trade_activity_projection_is_bounded_for_large_retained_trade_sets() {
+    use apexes_ui::backtest_report::{
+        SampleRange, TRADE_ACTIVITY_BUCKET_LIMIT, TradeActivityProjection,
+    };
+    let fixture = Fixture::new();
+    let id = fixture.result(
+        &fixture.experiment("large-activity", "dataset"),
+        &large_output(20_000),
+    );
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    let activity = TradeActivityProjection::new(&model, SampleRange::all(&model)).unwrap();
+    assert_eq!(activity.selected_fills, 20_000);
+    assert_eq!(activity.selected_buys + activity.selected_sells, 20_000);
+    assert!(activity.bucket_count <= TRADE_ACTIVITY_BUCKET_LIMIT);
+    assert!(activity.buy_points.len() <= TRADE_ACTIVITY_BUCKET_LIMIT + 1);
+    assert!(activity.sell_points.len() <= TRADE_ACTIVITY_BUCKET_LIMIT + 1);
+    assert_eq!(
+        activity.buy_points.last().unwrap()[1],
+        activity.selected_buys as f64
+    );
+    assert_eq!(
+        activity.sell_points.last().unwrap()[1],
+        activity.selected_sells as f64
+    );
+    assert_eq!(activity.buy_volume_points.len(), activity.bucket_count);
+    assert_eq!(activity.sell_volume_points.len(), activity.bucket_count);
+    assert_eq!(
+        activity
+            .buy_volume_points
+            .iter()
+            .map(|point| point[1])
+            .sum::<f64>(),
+        activity.selected_buys as f64
+    );
+    assert_eq!(
+        activity
+            .sell_volume_points
+            .iter()
+            .map(|point| point[1])
+            .sum::<f64>(),
+        activity.selected_sells as f64
+    );
+    assert!(activity.peak_bucket_fills <= activity.selected_fills);
+    for points in [&activity.buy_points, &activity.sell_points] {
+        assert!(points.windows(2).all(|pair| pair[0][0] < pair[1][0]));
+        assert!(points.windows(2).all(|pair| pair[0][1] <= pair[1][1]));
+    }
+    for points in [&activity.buy_volume_points, &activity.sell_volume_points] {
+        assert!(points.windows(2).all(|pair| pair[0][0] < pair[1][0]));
+        assert!(points.iter().all(|point| point[1] >= 0.0));
+    }
+}
+
+#[test]
+fn trade_activity_comparison_projections_keep_each_receipts_fill_counts_separate() {
+    use apexes_ui::backtest_report::{SampleRange, TradeActivityProjection};
+    let fixture = Fixture::new();
+    let primary_id = fixture.result(
+        &fixture.experiment("activity-primary", "dataset"),
+        &output(),
+    );
+    let primary = ReportModel::load(&fixture.store, &primary_id).unwrap();
+    let mut comparison_data = output();
+    let template = comparison_data["trades"][0].clone();
+    comparison_data["trades"] = json!([
+        template.clone(),
+        { "filled_at": "2026-01-01T00:02:00Z", "symbol": "BTCUSDT",
+          "venue": "Binance", "side": "Sell", "price": "100.12",
+          "quantity": "0.25", "fee": "0", "fee_currency": "BNB" },
+        { "filled_at": "2026-01-01T00:03:00Z", "symbol": "BTCUSDT",
+          "venue": "Binance", "side": "Buy", "price": "100.12",
+          "quantity": "0.25", "fee": "0", "fee_currency": "BNB" }
+    ]);
+    let comparison_id = fixture.result(
+        &fixture.experiment("activity-comparison", "dataset"),
+        &comparison_data,
+    );
+    let comparison = ReportModel::load(&fixture.store, &comparison_id).unwrap();
+    assert!(primary.compare(&comparison).is_ok());
+    let range = SampleRange::all(&primary);
+    let primary_activity = TradeActivityProjection::new(&primary, range).unwrap();
+    let comparison_activity = TradeActivityProjection::new(&comparison, range).unwrap();
+    assert_eq!(primary_activity.selected_fills, 1);
+    assert_eq!(primary_activity.selected_buys, 1);
+    assert_eq!(primary_activity.selected_sells, 0);
+    assert_eq!(comparison_activity.selected_fills, 3);
+    assert_eq!(comparison_activity.selected_buys, 2);
+    assert_eq!(comparison_activity.selected_sells, 1);
+    assert_ne!(primary_activity.buy_points, comparison_activity.buy_points);
+}
+
+#[test]
+fn trade_activity_projection_keeps_empty_windows_explicit_and_bounded() {
+    use apexes_ui::backtest_report::{SampleRange, TradeActivityProjection};
+    let fixture = Fixture::new();
+    let mut data = output();
+    data["trades"] = json!([]);
+    let id = fixture.result(&fixture.experiment("empty-activity", "dataset"), &data);
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    let activity = TradeActivityProjection::new(&model, SampleRange::all(&model)).unwrap();
+    assert_eq!(activity.selected_fills, 0);
+    assert_eq!(activity.selected_buys, 0);
+    assert_eq!(activity.selected_sells, 0);
+    assert_eq!(activity.active_buckets, 0);
+    assert_eq!(activity.peak_bucket_fills, 0);
+    assert_eq!(activity.bucket_count, 1);
+    assert_eq!(activity.buy_volume_points.len(), 1);
+    assert_eq!(activity.sell_volume_points.len(), 1);
+    assert_eq!(activity.buy_volume_points[0][1], 0.0);
+    assert_eq!(activity.sell_volume_points[0][1], 0.0);
 }
 
 #[test]

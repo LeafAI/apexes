@@ -101,3 +101,31 @@ refuses missing stores and incompatible comparisons, and embeds the same
 headless-tested report view without affecting open session consoles. The
 operator workspace, worker refusal paths and embedded headless render are
 covered by shell and report-workspace tests.
+
+
+## Trade activity visualization
+
+The retained report view now includes two direction-aware trade-activity
+visualizations for the currently selected equity-sample window. The cumulative
+chart shows buy and sell fill counts independently for the primary result and,
+when present, the comparison result. A second density chart shows per-bucket
+fill counts, with active-bucket and peak-bucket summaries. Both views use fill
+rows rather than the report's source trade-count metric. They report activity
+only: they do not infer notional, position size, realized P&L, fee conversion
+or causal fill-to-equity attribution.
+
+The projection is bounded to 256 time buckets per result, even when a retained
+report contains the maximum 100,000 fills. Bucket counts reconcile exactly to
+selected buy/sell totals; the peak is the maximum combined per-bucket count.
+Fills are assigned to buckets using their recorded UTC timestamps and the
+selected inclusive sample window. When the selected window has only one
+timestamp, all same-time fills are aggregated at that timestamp rather than
+assigned an artificial order. The existing symbol-substring and side filters
+also apply to both activity charts and their summaries, with primary and
+comparison receipts projected independently. Empty activity remains explicitly zero and does
+not imply missing or unrecorded fills. Stress coverage exercises 20,000 fills
+and verifies monotonic cumulative counts, bucket-volume reconciliation and
+bounded point counts. The existing paginated fill table remains the exact
+row-level inspection path; changing the
+sample window updates the activity chart and fill filters without modifying
+retained evidence.
