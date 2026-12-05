@@ -34,7 +34,7 @@ use chrono::{TimeZone, Utc};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use rust_decimal_macros::dec;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 /// Each test constructs its own isolated `Registry` (rather than using
 /// the process-wide `apexes_core::registry::global()`), so each test's
@@ -447,18 +447,19 @@ async fn liquidation_breach_is_logged_but_never_submits_an_order() {
         submit_count: AtomicUsize::new(0),
     });
 
-    // A provider whose single mark-price update arrives 100ms in, so
-    // the exchange-update branch is guaranteed to have applied the
-    // leveraged fill (and thus created the position) first; the stream
-    // then stays open so the loop survives until the stop signal.
-    struct DelayedMarkPriceProvider;
+    // Do not infer ordering from a wall-clock sleep: wait for the actual
+    // exchange-fill callback before publishing the liquidation mark event.
+    struct FillGatedMarkPriceProvider {
+        filled: watch::Receiver<bool>,
+    }
 
     #[async_trait]
-    impl MarketDataProvider for DelayedMarkPriceProvider {
+    impl MarketDataProvider for FillGatedMarkPriceProvider {
         async fn subscribe(
             &self,
             _instruments: &[Instrument],
         ) -> Result<BoxStream<'static, MarketEvent>, apexes_core::ApexesError> {
+            let mut filled = self.filled.clone();
             let event = MarketEvent::MarkPrice(MarkPriceUpdate {
                 symbol: "BTCUSDT".to_string(),
                 venue: Venue::Binance,
@@ -467,7 +468,10 @@ async fn liquidation_breach_is_logged_but_never_submits_an_order() {
             });
             Ok(Box::pin(
                 futures::stream::once(async move {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    filled
+                        .wait_for(|ready| *ready)
+                        .await
+                        .expect("seed fill signal");
                     event
                 })
                 .chain(futures::stream::pending()),
@@ -475,7 +479,38 @@ async fn liquidation_breach_is_logged_but_never_submits_an_order() {
         }
     }
 
-    let provider: Arc<dyn MarketDataProvider> = Arc::new(DelayedMarkPriceProvider);
+    struct SeedFillSignal {
+        seed: OrderId,
+        filled: watch::Sender<bool>,
+        stop: Option<oneshot::Sender<()>>,
+    }
+
+    impl Strategy for SeedFillSignal {
+        fn on_fill(&mut self, outcome: &apexes_strategy::FillOutcome<'_>) {
+            assert_eq!(outcome.fill.order_id, self.seed);
+            assert_eq!(outcome.fill.quantity, dec!(1));
+            self.filled
+                .send(true)
+                .expect("mark-price subscription alive");
+            let stop = self.stop.take().expect("one seed fill");
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let _ = stop.send(());
+            });
+        }
+
+        fn on_market_event(
+            &mut self,
+            _event: &MarketEvent,
+            _ctx: &StrategyContext,
+        ) -> Vec<OrderIntent> {
+            Vec::new()
+        }
+    }
+
+    let (filled_tx, filled_rx) = watch::channel(false);
+    let provider: Arc<dyn MarketDataProvider> =
+        Arc::new(FillGatedMarkPriceProvider { filled: filled_rx });
     let registry = registry_with(gateway.clone() as Arc<dyn ExecutionGateway>, provider);
 
     let store = OrderStore::new(POSTGRES_URL).await.unwrap();
@@ -532,10 +567,6 @@ async fn liquidation_breach_is_logged_but_never_submits_an_order() {
     .chain(futures::stream::pending());
 
     let (tx, rx_stop) = oneshot::channel();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let _ = tx.send(());
-    });
 
     // At mark 50 the position's margin ratio is (10 - 50) / (50 *
     // 0.005) = -160 -- deep past the 1.0 liquidation threshold.
@@ -573,7 +604,11 @@ async fn liquidation_breach_is_logged_but_never_submits_an_order() {
     let report = run_live_trading(
         config,
         &registry,
-        BuyOnceStrategy { bought: true }, // emits no intents
+        SeedFillSignal {
+            seed: order_id,
+            filled: filled_tx,
+            stop: Some(tx),
+        },
         order_manager,
         exchange_updates,
         rx_stop,

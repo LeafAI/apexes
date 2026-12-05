@@ -61,7 +61,7 @@ groups:
           unless on(job,instance) (apexes_wall:order_submit_bucket_rate{le="2.5"} > on(job,instance) apexes_wall:order_submit_bucket_rate{le="5"})
           unless on(job,instance) (apexes_wall:order_submit_bucket_rate{le="5"} > on(job,instance) apexes_wall:order_submit_bucket_rate{le="+Inf"})
       - record: apexes_wall:gateway_received_per_second
-        expr: rate(apexes_gateway_events_received_total{job="apexes-gateway"}[5m]) and (time() - timestamp(apexes_gateway_events_received_total{job="apexes-gateway"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh
+        expr: rate(apexes_gateway_events_received_total{job="apexes-gateway"}[5m]) and (time() - timestamp(apexes_gateway_events_received_total{job="apexes-gateway"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh and on(job,instance) (up{job="apexes-gateway"} == 1) or on(job,instance) (0 * (up{job="apexes-gateway"} == 0))
       - record: apexes_wall:gateway_depth_rejected_per_second
         expr: rate(apexes_gateway_depth_rejected_total{job="apexes-gateway"}[5m]) and (time() - timestamp(apexes_gateway_depth_rejected_total{job="apexes-gateway"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh
 

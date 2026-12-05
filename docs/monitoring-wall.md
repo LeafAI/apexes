@@ -57,11 +57,22 @@ as unknown, not as healthy cached visuals.
 
 ```sh
 python3 scripts/test_monitoring_wall.py
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_monitoring_dashboards.py -v
+python3 -B scripts/qualify_monitoring_dashboards.py --prometheus /path/to/prometheus-3.16.0
 bash scripts/check_monitoring.sh
 ```
 
-The latter uses the existing pinned Prometheus image to validate both
-Compose configurations and test the synthetic recording rules:
+The monitoring check uses the existing pinned Prometheus image to validate both
+Compose configurations and test the synthetic recording rules. It also runs
+every expression from the four provisioned Grafana dashboards against a real
+Prometheus 3.16.0 process with two synthetic engine instances and one gateway.
+The runtime query drill checks healthy/degraded/unauthorized/missing/stale feed
+states, per-instance isolation, nonaccepted percentage, complete histogram
+p99, cache ratios and snapshot reuse. It records the dashboard/rule digests and
+uses a one-second test-only recording interval while preserving the exact
+production PromQL expressions. It does not start Grafana or an Apexes service.
+
+The synthetic recording-rule cases cover:
 fresh/degraded/missing/stale/recovered feeds, per-instance isolation,
 positive throughput, a 25% nonaccepted example, denominator zero,
 scrape failure and no-observation latency. The structural checks
@@ -104,19 +115,20 @@ from a missing stream. A reported disengaged kill switch or connected stream
 is not a green readiness verdict. No aggregate across accounts, control
 command or automatic incident response is introduced.
 
-2026-12-03: all three offline dashboard structure/provisioning tests passed.
-Container-backed Prometheus/Compose qualification remains required; the local
+2026-12-03: the offline dashboard structure/provisioning tests passed. The
+pinned Prometheus/Compose check remains the CI integration gate; the local
 Docker daemon was unavailable. Physical display and live telemetry review
 remain outstanding.
 
-The risk-screen qualification now includes 28 synthetic PromQL assertions
+The risk-screen qualification includes 28 synthetic PromQL assertions
 covering all seven exact dashboard expressions (counter rates checked for
 positive versus observed zero), two independent engine instances, a missing
 metric instance, failed scrape, stale metrics after scrape recovery, and
 fresh metric recovery. The structural test binds these expressions to the
-fixture so dashboard query changes cannot silently bypass coverage. The
-PromQL assertions are prepared for the pinned Prometheus CI runner; local
-execution remains blocked by the unavailable Docker daemon.
+fixture so dashboard query changes cannot silently bypass coverage. The new
+runtime query qualification in `check_monitoring.sh` executes every panel query
+against the pinned Prometheus CI runner; local execution remains blocked by
+the unavailable Docker daemon.
 
 ## Operator desktop monitoring view
 
@@ -157,3 +169,23 @@ suite and strict Clippy run are required CI gates. A successful scrape is not
 proof of exchange connectivity or account reconciliation; manual visual review
 at production screen sizes and multi-process deployment qualification remain
 operational follow-up evidence.
+
+
+### Runtime dashboard query qualification (#271)
+
+`scripts/qualify_monitoring_dashboards.py` starts the trusted Prometheus 3.16.0
+executable against three authenticated loopback-only synthetic exporters: two
+engines and one gateway. It loads the repository's wall recording rules and
+executes every PromQL target extracted from the execution, gateway, risk and
+snapshot-work dashboards through the actual Prometheus query API. All panel
+queries must return data before the state-transition checks begin.
+
+The drill verifies per-instance engine isolation, gateway isolation, healthy
+feed state, degraded idle state, unauthorized scrape, missing health metric,
+stale health sample, and suppression of stale throughput. It also checks the
+observed nonaccepted order percentage, complete histogram p99, gateway cache
+book percentage and snapshot book-reuse percentage. The receipt binds exact
+JSON dashboard bytes and the source recording-rule file. The fixture
+accelerates only the recording-rule evaluation interval to one second; every
+PromQL expression remains byte-for-byte unchanged. It does not run Grafana,
+verify rendered pixels, use real feeds or establish production thresholds.

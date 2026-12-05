@@ -67,6 +67,8 @@ docker cp "$container:/bin/prometheus" "$tmp/prometheus"
 docker rm "$container" >/dev/null
 trap 'rm -rf "$tmp"' EXIT
 chmod 0700 "$tmp/prometheus"
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_monitoring_dashboards.py -v
+python3 -B scripts/qualify_monitoring_dashboards.py --prometheus "$tmp/prometheus" | tee "$tmp/dashboards.json"
 mkdir "$tmp/chain-evidence"
 cp deploy/prometheus/alerts.yml "$tmp/chain-evidence/alerts.yml"
 python3 -B scripts/qualify_monitoring_delivery.py --prometheus "$tmp/prometheus" | tee "$tmp/chain-evidence/delivery.json"
