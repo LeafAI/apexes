@@ -12,6 +12,11 @@ function on_market_event(event, ctx) {
     return [];
   }
 
+  let price = event.price;
+  if (price <= 0 || price > 1000000000000) {
+    return [];
+  }
+
   let notional = param("notional", 50);
   let step = param("step", 0.0001);
   let enabled = param("enabled", 1);
@@ -26,10 +31,6 @@ function on_market_event(event, ctx) {
   let max_entries = param("max_entries", 15);
   let min_notional = param("min_notional", 6);
 
-  let price = event.price;
-  if (price <= 0 || price > 1000000000000) {
-    return [];
-  }
   let trades_seen = ctx.state_get("trades_seen", 0) + 1;
   let last_order_at = ctx.state_get("last_order_at", -1000000);
   let last_exit_at = ctx.state_get("last_exit_at", -1000000);
