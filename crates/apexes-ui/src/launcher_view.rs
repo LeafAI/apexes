@@ -12,6 +12,8 @@ use crate::theme::{Palette, palette_of};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LauncherAction {
     Launch,
+    VerifyCatalogSelection,
+    LoadCatalogSelection,
     Refresh,
     Connect {
         session_id: String,
@@ -38,7 +40,7 @@ pub fn show(
     ui.heading("Start a Binance Spot session");
     network_picker(ui, state);
     ui.add_space(4.0);
-    form_fields(ui, state);
+    form_fields(ui, state, &mut actions);
     ui.add_space(6.0);
     launch_button(ui, state, &mut actions);
     ui.separator();
@@ -85,7 +87,7 @@ fn network_picker(ui: &mut egui::Ui, state: &mut LauncherState) {
     }
 }
 
-fn form_fields(ui: &mut egui::Ui, state: &mut LauncherState) {
+fn form_fields(ui: &mut egui::Ui, state: &mut LauncherState, actions: &mut Vec<LauncherAction>) {
     egui::Grid::new("launcher_form")
         .num_columns(2)
         .spacing([16.0, 6.0])
@@ -137,11 +139,72 @@ fn form_fields(ui: &mut egui::Ui, state: &mut LauncherState) {
                 ui.label("Research store directory");
                 ui.text_edit_singleline(&mut form.promotion_research_store_path);
                 ui.end_row();
+                ui.label("Independent receipt-chain JSON");
+                ui.text_edit_singleline(&mut form.catalog_selection_file);
+                ui.end_row();
+                ui.label("Selected catalog revision");
+                ui.text_edit_singleline(&mut form.catalog_selected_revision);
+                ui.end_row();
+                ui.label("Portable launch-evidence JSON");
+                ui.text_edit_singleline(&mut form.catalog_runtime_evidence_file);
+                ui.end_row();
             }
             ui.label("Session id (optional)");
             ui.text_edit_singleline(&mut form.session_id);
             ui.end_row();
         });
+
+    if state.form.network == BinanceNetwork::Mainnet {
+        ui.horizontal(|ui| {
+            let verify = ui.add_enabled(
+                !state.catalog_selection_busy,
+                egui::Button::new("Verify receipts against Postgres and export"),
+            );
+            if verify.clicked() {
+                actions.push(LauncherAction::VerifyCatalogSelection);
+            }
+            let load = ui.add_enabled(
+                !state.catalog_selection_busy,
+                egui::Button::new("Load saved launch evidence"),
+            );
+            if load.clicked() {
+                actions.push(LauncherAction::LoadCatalogSelection);
+            }
+            if state.catalog_selection_busy {
+                ui.spinner();
+            }
+        });
+        if let Some(selection) = &state.form.catalog_runtime_selection {
+            let matches_current_form = state.form.to_request().is_ok();
+            let message = format!(
+                "Account {} · {} · revision {} · {}",
+                selection.selection.identity.account_id,
+                selection.selection.identity.credentials_ref,
+                selection.selected_receipt.revision,
+                selection.selected_receipt.sha256,
+            );
+            ui.colored_label(
+                if matches_current_form {
+                    palette_of(ui.ctx()).good
+                } else {
+                    palette_of(ui.ctx()).warn
+                },
+                if matches_current_form {
+                    format!("Verified selection matches launch inputs: {message}")
+                } else {
+                    format!("Verified evidence loaded, but launch inputs do not match: {message}")
+                },
+            );
+        } else {
+            ui.colored_label(
+                palette_of(ui.ctx()).warn,
+                "Mainnet is locked until independently retained receipts are verified and loaded.",
+            );
+        }
+        if let Some(status) = &state.catalog_selection_status {
+            ui.weak(status);
+        }
+    }
 
     if !state.available_strategies.is_empty() {
         ui.horizontal_wrapped(|ui| {

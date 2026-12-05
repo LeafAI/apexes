@@ -225,3 +225,47 @@ current graphical launcher does not yet collect/export this selection, so its
 mainnet path fails closed until that UI workflow is added; testnet launch is
 unaffected. This intentionally avoids silently falling back to mutable or
 operator-typed mainnet account settings.
+
+### Graphical mainnet account-receipt workflow
+
+The graphical launcher accepts an independently retained `CatalogSelection`
+JSON file (the immutable account identity and complete ordered receipt chain),
+a selected historical revision, and a destination for the portable runtime
+evidence. The operator chooses the Postgres URL already used by the session.
+The launcher verifies the selection against one consistent catalog snapshot,
+exports the exact selected revision plus its full history, and creates the
+portable evidence file with owner-only permissions without overwriting an
+existing path. A separate load action revalidates the portable file offline;
+it is suitable for restoring the selection after restarting the UI or for
+transferring the independently retained evidence to another trusted host.
+
+The mainnet launch button stays disabled until valid evidence is loaded. The
+UI checks that the selected evidence matches the current network, credential
+alias, symbols, risk limits and stale-data timeout, and the supervisor and
+engine repeat those checks at their trust boundaries. Changing any of those
+fields after evidence selection therefore invalidates the launch until the
+operator selects evidence for the exact requested configuration. Receipt
+files contain account identifiers, aliases, config and digests, never exchange
+API credentials. Protect them as operational evidence; the file is not a
+cryptographic operator signature or exchange-account ownership proof.
+
+The imported receipt-chain file has this JSON shape (the SHA-256 values and
+account ID must come from the independently retained operator evidence):
+
+```json
+{
+  "identity": {
+    "account_id": "00000000-0000-0000-0000-000000000042",
+    "network": "mainnet",
+    "credentials_ref": "binance-main"
+  },
+  "receipts": [
+    { "account_id": "00000000-0000-0000-0000-000000000042", "revision": 1, "sha256": "<64 lowercase hex characters>" }
+  ]
+}
+```
+
+Receipts must cover the complete ordered revision sequence beginning at one.
+The selected revision field chooses one of those exact receipts; it does not
+implicitly choose the current database head. The output path must not already
+exist, so an earlier retained evidence file cannot be overwritten by mistake.
