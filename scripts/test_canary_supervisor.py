@@ -13,6 +13,34 @@ import canary_supervisor as supervisor
 from canary_release import Journal, canonical, identity
 
 
+class ChildIdentityTests(unittest.TestCase):
+    def test_waits_for_child_session_without_releasing_gate(self):
+        with patch.object(supervisor, "process_start_identity", return_value="kernel-token"), \
+             patch.object(supervisor.os, "getpgid", side_effect=[19, 42]), \
+             patch.object(supervisor, "process_is_zombie", return_value=False), \
+             patch.object(supervisor.time, "sleep") as sleep:
+            self.assertEqual(supervisor.await_child_identity(42), "kernel-token")
+            sleep.assert_called_once()
+
+    def test_refuses_child_that_never_establishes_session(self):
+        with patch.object(supervisor, "process_start_identity", return_value="kernel-token"), \
+             patch.object(supervisor.os, "getpgid", return_value=19), \
+             patch.object(supervisor, "process_is_zombie", return_value=False):
+            with self.assertRaisesRegex(ValueError, "cannot establish child process identity"):
+                supervisor.await_child_identity(42, timeout=0)
+
+    def test_refuses_exited_or_zombie_child(self):
+        with patch.object(supervisor, "process_start_identity", return_value="kernel-token"), \
+             patch.object(supervisor.os, "getpgid", side_effect=ProcessLookupError):
+            with self.assertRaises(ValueError):
+                supervisor.await_child_identity(42)
+        with patch.object(supervisor, "process_start_identity", return_value="kernel-token"), \
+             patch.object(supervisor.os, "getpgid", return_value=42), \
+             patch.object(supervisor, "process_is_zombie", return_value=True):
+            with self.assertRaises(ValueError):
+                supervisor.await_child_identity(42)
+
+
 class ShadowSupervisorTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
