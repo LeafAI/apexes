@@ -352,11 +352,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p qualification-evidence
-          cargo test -p apexes-market-data-gateway --locked --test cache_network_load authenticated_network_churn_reconstructs_exact_books_and_counts_copies -- --exact --nocapture --test-threads=1 | tee qualification-evidence/bounded-cache-load.txt
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_cache_performance.py -v
+          cargo test --color never -p apexes-market-data-gateway --locked --test cache_network_load authenticated_network_churn_reconstructs_exact_books_and_counts_copies -- --exact --nocapture --test-threads=1 --color never 2>&1 | tee qualification-evidence/bounded-cache-load.txt
+          digest="$(sha256sum qualification-evidence/bounded-cache-load.txt | cut -d ' ' -f 1)"
+          python3 -B scripts/review_cache_performance.py --kind synthetic --log qualification-evidence/bounded-cache-load.txt --sha256 "$digest" > qualification-evidence/bounded-cache-review.json.tmp
+          mv qualification-evidence/bounded-cache-review.json.tmp qualification-evidence/bounded-cache-review.json
       - uses: actions/upload-artifact@v4
         with:
           name: bounded-market-data-cache-performance
-          path: qualification-evidence/bounded-cache-load.txt
+          path: |
+            qualification-evidence/bounded-cache-load.txt
+            qualification-evidence/bounded-cache-review.json
           if-no-files-found: error
           retention-days: 30
       - name: Remaining workspace tests
