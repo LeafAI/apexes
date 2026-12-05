@@ -292,9 +292,16 @@ fn live_manual_order_review_requires_confirmation_before_emitting_command() {
 fn live_order_cancellation_requires_confirmation_and_viewers_get_no_mutation_controls() {
     let mut h = harness(live_operator_state("operator"));
     h.run();
+    // The action is at the far end of the horizontally scrolling table.
+    h.get_by_label("Cancel").scroll_to_me();
+    h.run();
     h.get_by_label("Cancel").click();
     h.run();
     assert!(h.state().1.is_empty());
+    assert!(
+        h.state().0.pending.is_some(),
+        "cancellation must enter review"
+    );
     h.get_by_label("Confirm").click();
     h.run();
     assert_eq!(
@@ -335,9 +342,16 @@ fn live_risk_limit_edits_are_validated_and_confirmed_in_the_console() {
             .insert("max_daily_trade_count".into(), "10".into());
     }
     h.run();
+    // The risk editor lives in a separately scrolling side column.
+    h.get_by_label("Review risk-limit changes…").scroll_to_me();
+    h.run();
     h.get_by_label("Review risk-limit changes…").click();
     h.run();
     assert!(h.state().1.is_empty());
+    assert!(
+        h.state().0.pending.is_some(),
+        "risk edits must enter review"
+    );
     h.get_by_label("Confirm").click();
     h.run();
     assert_eq!(

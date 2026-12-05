@@ -1046,14 +1046,13 @@ fn open_orders(
                             .identity
                             .as_ref()
                             .is_some_and(|identity| identity.mode == "live");
-                        if state.can_command()
-                            && live_session
-                            && ui.small_button("Cancel").clicked()
-                        {
-                            match state.request_cancel_order(&o.id) {
-                                crate::operator::Requested::Send(command) => out.push(command),
-                                crate::operator::Requested::NeedsConfirmation
-                                | crate::operator::Requested::Refused(_) => {}
+                        if state.can_command() && live_session {
+                            if ui.small_button("Cancel").clicked() {
+                                match state.request_cancel_order(&o.id) {
+                                    crate::operator::Requested::Send(command) => out.push(command),
+                                    crate::operator::Requested::NeedsConfirmation
+                                    | crate::operator::Requested::Refused(_) => {}
+                                }
                             }
                         } else {
                             ui.label("");
