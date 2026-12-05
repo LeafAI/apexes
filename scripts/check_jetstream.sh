@@ -36,6 +36,12 @@ python3 -B scripts/review_jetstream_baseline.py --example-root deploy/jetstream 
     --replicas "$tmp/replicas.json" "$(selected_digest "$tmp/replicas.json")" \
     --scopes "$tmp/scopes.json" "$(selected_digest "$tmp/scopes.json")" \
     --acl "$tmp/acl.json" "$(selected_digest "$tmp/acl.json")"
+# Separate abrupt termination drill: the selected 500ms quiescence is
+# deliberately not a broker fsync or immediate-crash durability guarantee.
+PYTHONPATH="$tmp/site" python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_jetstream_crash.py
+mkdir "$tmp/crash-evidence"
+PYTHONPATH="$tmp/site" python3 -B scripts/qualify_jetstream_crash.py --nats-server "$tmp/nats-server" | tee "$tmp/crash-evidence/crash.json"
+PYTHONPATH="$tmp/site" python3 -B scripts/review_jetstream_crash.py --root "$tmp/crash-evidence" --sha256 "$(selected_digest "$tmp/crash-evidence/crash.json")"
 if [[ "${1:-}" == --rust ]]; then
     command -v openssl >/dev/null
     APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-message-bus --locked --test jetstream_connection -- --ignored --test-threads=1

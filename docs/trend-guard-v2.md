@@ -135,6 +135,6 @@ asymmetric warm-up, fees, working orders, cold risk exits, duplicate
 bars, entry budgets and checkpoint continuation. Synthetic positions
 model fills for the callback tests; no exchange order is sent.
 The checkpoint tests qualify strategy state only, not account recovery
-or production deployment. The separate mean-reversion migration remains
-open because its original 600-period windows exceed the current scoped
-512-period limit.
+or production deployment. The separate opt-in mean-reversion migration preserves its original
+600-trade windows using the extended scoped SMA/stddev bound; the V2
+strategy and its existing windows remain unchanged.

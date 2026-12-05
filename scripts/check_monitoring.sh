@@ -67,7 +67,9 @@ docker cp "$container:/bin/prometheus" "$tmp/prometheus"
 docker rm "$container" >/dev/null
 trap 'rm -rf "$tmp"' EXIT
 chmod 0700 "$tmp/prometheus"
-python3 -B scripts/qualify_monitoring_delivery.py --prometheus "$tmp/prometheus"
+mkdir "$tmp/chain-evidence"
+cp deploy/prometheus/alerts.yml "$tmp/chain-evidence/alerts.yml"
+python3 -B scripts/qualify_monitoring_delivery.py --prometheus "$tmp/prometheus" | tee "$tmp/chain-evidence/delivery.json"
 
 # Real Alertmanager, isolated from external notification systems. Pin the
 # upstream Linux amd64 release archive by content, not merely the tag.
@@ -91,11 +93,19 @@ tar -xzf "$alertmanager_archive" -C "$tmp" --strip-components=1 \
 chmod 0700 "$tmp/alertmanager"
 python3 -B scripts/qualify_alertmanager_routing.py --alertmanager "$tmp/alertmanager" | tee "$tmp/routing.json"
 python3 -B -m unittest discover -s scripts -p test_qualify_monitoring_chain.py -v
-python3 -B scripts/qualify_monitoring_chain.py --prometheus "$tmp/prometheus" --alertmanager "$tmp/alertmanager"
+python3 -B scripts/qualify_monitoring_chain.py --prometheus "$tmp/prometheus" --alertmanager "$tmp/alertmanager" | tee "$tmp/chain-evidence/chain.json"
 
 # Preserve the real one-minute hold durations; do not rewrite alert rules.
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_monitoring_outages.py -v
-python3 -B scripts/qualify_monitoring_outages.py --prometheus "$tmp/prometheus" --alertmanager "$tmp/alertmanager"
+python3 -B scripts/qualify_monitoring_outages.py --prometheus "$tmp/prometheus" --alertmanager "$tmp/alertmanager" | tee "$tmp/chain-evidence/outages.json"
+
+# Bind the three successful drill outputs to the same retained rule bytes.
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_monitoring_chain_receipts.py -v
+python3 -B scripts/review_monitoring_chain_receipts.py --root "$tmp/chain-evidence" \
+    --rules-sha256 "$(sha256sum "$tmp/chain-evidence/alerts.yml" | cut -d ' ' -f 1)" \
+    --delivery-sha256 "$(sha256sum "$tmp/chain-evidence/delivery.json" | cut -d ' ' -f 1)" \
+    --chain-sha256 "$(sha256sum "$tmp/chain-evidence/chain.json" | cut -d ' ' -f 1)" \
+    --outages-sha256 "$(sha256sum "$tmp/chain-evidence/outages.json" | cut -d ' ' -f 1)"
 
 # Deliberate synthetic webhook 503 responses must not count as delivery.
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_alertmanager_retry.py -v

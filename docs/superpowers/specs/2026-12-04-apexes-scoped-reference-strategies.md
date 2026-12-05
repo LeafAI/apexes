@@ -34,9 +34,9 @@ fee hurdle, exit thresholds, or cooldown periods within this scope.
 Relative strength is intentionally not migrated: it depends on
 cross-instrument benchmark observations and requires a separately
 designed shared-state policy. The deployed trade-based mean reversion
-script is also unchanged; its 600-sample windows exceed the current
-512-period scoped indicator limit. Silently reducing the window would
-change decision semantics.
+script is also unchanged; its 600-sample windows originally exceeded the
+512-period scoped indicator limit. The separate opt-in migration now uses
+the extended SMA/stddev limit; no window shortening is required.
 
 ## Verification
 

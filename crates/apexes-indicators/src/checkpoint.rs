@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 pub const MAX_PERIOD: usize = 512;
+/// Longer rolling windows for the opt-in 600-trade mean-reversion migration.
+pub const MAX_ROLLING_PERIOD: usize = 600;
 const MAX_PRICE: Decimal = Decimal::from_parts(3_567_587_328, 232, 0, false, 0); // 1e12
 
 #[derive(Debug, thiserror::Error)]
@@ -47,7 +49,7 @@ fn plausible_sum(actual: Decimal, recomputed: Decimal, full: bool) -> bool {
 }
 
 fn window(p: usize, w: &VecDeque<Decimal>, sum: Decimal) -> Result<()> {
-    period(p)?;
+    require((1..=MAX_ROLLING_PERIOD).contains(&p))?;
     require(
         w.len() <= p
             && w.iter().copied().all(price)
@@ -301,6 +303,7 @@ impl BollingerState {
         }
     }
     pub fn restore(self, expected: usize, width: Decimal) -> Result<Bollinger> {
+        period(expected)?;
         require(
             self.width == width
                 && width >= Decimal::ZERO
@@ -320,6 +323,74 @@ impl BollingerState {
 mod tests {
     use super::*;
     use crate::Indicator;
+
+    #[test]
+    fn extended_rolling_windows_roundtrip_before_and_after_eviction() {
+        let mut sma = Sma::new(MAX_ROLLING_PERIOD);
+        let mut stddev = RollingStdDev::new(MAX_ROLLING_PERIOD);
+        for n in 0..MAX_ROLLING_PERIOD - 1 {
+            let price = Decimal::from(1000 + n % 5);
+            assert_eq!(sma.update(price), None);
+            assert_eq!(stddev.update(price), None);
+        }
+        let mut restored_sma = SmaState::capture(&sma).restore(MAX_ROLLING_PERIOD).unwrap();
+        let mut restored_stddev = StddevState::capture(&stddev)
+            .restore(MAX_ROLLING_PERIOD)
+            .unwrap();
+        for n in 0..650 {
+            let price = Decimal::from(999 + n % 7);
+            let mean = sma.update(price);
+            let dev = stddev.update(price);
+            assert!(mean.is_some() && dev.is_some());
+            assert_eq!(restored_sma.update(price), mean);
+            assert_eq!(restored_stddev.update(price), dev);
+        }
+        let mut sma2 = SmaState::capture(&sma).restore(MAX_ROLLING_PERIOD).unwrap();
+        let mut stddev2 = StddevState::capture(&stddev)
+            .restore(MAX_ROLLING_PERIOD)
+            .unwrap();
+        assert_eq!(
+            sma2.update(Decimal::from(1001)),
+            sma.update(Decimal::from(1001))
+        );
+        assert_eq!(
+            stddev2.update(Decimal::from(1001)),
+            stddev.update(Decimal::from(1001))
+        );
+    }
+
+    #[test]
+    fn only_sma_and_stddev_receive_extended_period_bound() {
+        for n in [MAX_PERIOD, MAX_ROLLING_PERIOD] {
+            assert!(SmaState::capture(&Sma::new(n)).restore(n).is_ok());
+            assert!(
+                StddevState::capture(&RollingStdDev::new(n))
+                    .restore(n)
+                    .is_ok()
+            );
+        }
+        let n = MAX_ROLLING_PERIOD + 1;
+        assert!(SmaState::capture(&Sma::new(n)).restore(n).is_err());
+        assert!(
+            StddevState::capture(&RollingStdDev::new(n))
+                .restore(n)
+                .is_err()
+        );
+        let n = MAX_PERIOD + 1;
+        assert!(EmaState::capture(&Ema::new(n)).restore(n).is_err());
+        assert!(RsiState::capture(&Rsi::new(n)).restore(n).is_err());
+        assert!(AtrState::capture(&Atr::new(n)).restore(n).is_err());
+        assert!(
+            BollingerState::capture(&Bollinger::new(n, Decimal::ONE))
+                .restore(n, Decimal::ONE)
+                .is_err()
+        );
+        assert!(
+            MacdState::capture(&Macd::new(2, n, 3))
+                .restore(2, n, 3)
+                .is_err()
+        );
+    }
 
     #[test]
     fn window_checkpoints_refuse_inconsistent_accumulators() {

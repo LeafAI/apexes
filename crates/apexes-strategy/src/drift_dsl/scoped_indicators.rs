@@ -9,7 +9,8 @@ use rust_decimal::Decimal;
 
 use crate::checkpoint::CheckpointError;
 use apexes_indicators::checkpoint::{
-    AtrState, BollingerState, EmaState, MAX_PERIOD, MacdState, RsiState, SmaState, StddevState,
+    AtrState, BollingerState, EmaState, MAX_PERIOD, MAX_ROLLING_PERIOD, MacdState, RsiState,
+    SmaState, StddevState,
 };
 pub(super) const MAX_INDICATORS: usize = 16;
 
@@ -49,10 +50,16 @@ impl Kind {
 
     pub(super) fn parse(self, args: &[DriftValue]) -> Result<(Spec, Input), DriftValue> {
         let name = self.name();
+        let maximum = match self {
+            Self::Sma | Self::Stddev => MAX_ROLLING_PERIOD,
+            _ => MAX_PERIOD,
+        };
         let period = |index| {
             let value = require_positive_usize(args, index, name)?;
-            if value > MAX_PERIOD {
-                return Err(error_object("scoped indicator period exceeds 512".into()));
+            if value > maximum {
+                return Err(error_object(format!(
+                    "scoped indicator period exceeds {maximum}"
+                )));
             }
             Ok(value)
         };
@@ -311,5 +318,53 @@ impl InstanceCheckpoint {
             spec,
             native: native.map_err(|_| CheckpointError::Payload)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod period_tests {
+    use super::*;
+
+    fn args(kind: Kind, p: usize) -> Vec<DriftValue> {
+        let mut args = vec![DriftValue::Null, DriftValue::Number(p as f64)];
+        match kind {
+            Kind::Macd => {
+                args.push(DriftValue::Number(30.0));
+                args.push(DriftValue::Number(9.0));
+            }
+            Kind::Bollinger => args.push(DriftValue::Number(2.0)),
+            _ => {}
+        }
+        args.push(DriftValue::Number(100.0));
+        args
+    }
+
+    #[test]
+    fn rolling_period_admission_and_native_restore_agree() {
+        for kind in [Kind::Sma, Kind::Stddev] {
+            for p in [MAX_PERIOD, MAX_PERIOD + 1, MAX_ROLLING_PERIOD] {
+                let Ok((spec, input)) = kind.parse(&args(kind, p)) else {
+                    panic!("rolling period rejected");
+                };
+                let Ok(mut native) = Instance::new(spec) else {
+                    panic!("rolling instance rejected");
+                };
+                assert!(matches!(native.update(spec, input), Ok(DriftValue::Null)));
+                assert!(native.checkpoint().unwrap().restore().is_ok());
+            }
+            assert!(kind.parse(&args(kind, MAX_ROLLING_PERIOD + 1)).is_err());
+        }
+    }
+
+    #[test]
+    fn unrelated_indicators_keep_existing_period_bound() {
+        for kind in [Kind::Ema, Kind::Rsi, Kind::Atr, Kind::Macd, Kind::Bollinger] {
+            assert!(kind.parse(&args(kind, MAX_PERIOD + 1)).is_err());
+        }
+        for index in [2, 3] {
+            let mut a = args(Kind::Macd, 10);
+            a[index] = DriftValue::Number((MAX_PERIOD + 1) as f64);
+            assert!(Kind::Macd.parse(&a).is_err());
+        }
     }
 }
