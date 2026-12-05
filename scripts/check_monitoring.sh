@@ -93,11 +93,11 @@ tar -xzf "$alertmanager_archive" -C "$tmp" --strip-components=1 \
 chmod 0700 "$tmp/alertmanager"
 python3 -B scripts/qualify_alertmanager_routing.py --alertmanager "$tmp/alertmanager" | tee "$tmp/routing.json"
 python3 -B -m unittest discover -s scripts -p test_qualify_monitoring_chain.py -v
-python3 -B scripts/qualify_monitoring_chain.py --prometheus "$tmp/prometheus" --alertmanager "$tmp/alertmanager" | tee "$tmp/chain-evidence/chain.json"
+python3 -B scripts/qualify_monitoring_chain.py --prometheus "$tmp/prometheus" --alertmanager "$tmp/alertmanager" --evidence-dir "$tmp/chain-config-closure" | tee "$tmp/chain-evidence/chain.json"
 
 # Preserve the real one-minute hold durations; do not rewrite alert rules.
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_monitoring_outages.py -v
-python3 -B scripts/qualify_monitoring_outages.py --prometheus "$tmp/prometheus" --alertmanager "$tmp/alertmanager" | tee "$tmp/chain-evidence/outages.json"
+python3 -B scripts/qualify_monitoring_outages.py --prometheus "$tmp/prometheus" --alertmanager "$tmp/alertmanager" --evidence-dir "$tmp/outages-config-closure" | tee "$tmp/chain-evidence/outages.json"
 
 # Bind the three successful drill outputs to the same retained rule bytes.
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_monitoring_chain_receipts.py -v
@@ -106,6 +106,15 @@ python3 -B scripts/review_monitoring_chain_receipts.py --root "$tmp/chain-eviden
     --delivery-sha256 "$(sha256sum "$tmp/chain-evidence/delivery.json" | cut -d ' ' -f 1)" \
     --chain-sha256 "$(sha256sum "$tmp/chain-evidence/chain.json" | cut -d ' ' -f 1)" \
     --outages-sha256 "$(sha256sum "$tmp/chain-evidence/outages.json" | cut -d ' ' -f 1)"
+
+# Independently reconstruct the isolated topology from the exact retained config bytes.
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_monitoring_config_closure.py -v
+for role in chain outages; do
+    cmp "$tmp/chain-evidence/$role.json" "$tmp/$role-config-closure/receipt.json"
+    cmp "$tmp/chain-evidence/alerts.yml" "$tmp/$role-config-closure/alerts.yml"
+    python3 -B scripts/review_monitoring_config_closure.py --root "$tmp/$role-config-closure" \
+        --role "$role" --sha256 "$(sha256sum "$tmp/chain-evidence/$role.json" | cut -d ' ' -f 1)"
+done
 
 # Deliberate synthetic webhook 503 responses must not count as delivery.
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_alertmanager_retry.py -v

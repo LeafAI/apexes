@@ -229,17 +229,19 @@ def receipt(rules, prom_config, manager_config, instance, incidents, exporter, c
     }
 
 
-def qualify(prometheus, alertmanager):
-    return chain.qualify_chain(prometheus, alertmanager, Exporter(), capture_factory, exercise, receipt)
+def qualify(prometheus, alertmanager, *, evidence_dir=None):
+    return chain.qualify_chain(prometheus, alertmanager, Exporter(), capture_factory, exercise, receipt,
+                               evidence_dir=evidence_dir, role="outages")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prometheus", type=Path, required=True)
     parser.add_argument("--alertmanager", type=Path, required=True)
+    parser.add_argument("--evidence-dir", type=Path, help="new private synthetic configuration closure")
     args = parser.parse_args()
     try:
-        result = qualify(args.prometheus, args.alertmanager)
+        result = qualify(args.prometheus, args.alertmanager, evidence_dir=args.evidence_dir)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError,
             KeyError, TypeError, RecursionError, OverflowError):
         print("Synthetic monitoring outage qualification refused", file=sys.stderr)
