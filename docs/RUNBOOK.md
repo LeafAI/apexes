@@ -214,6 +214,8 @@ limits, and watching several sessions at once.
 
 ## Monitoring
 
+The operator desktop also provides a read-only multi-session telemetry wall; see [monitoring-wall.md](monitoring-wall.md) for scrape authentication, freshness semantics and displayed rates.
+
 Prometheus scrapes `http://<engine>:9100/metrics` (send
 `Authorization: Bearer <any valid token, viewer included>`). Ready-to-load rules are in
 `deploy/prometheus/alerts.yml` (same thresholds as below). An importable Grafana dashboard is in

@@ -9,6 +9,8 @@ pub mod depth_view;
 pub mod evaluation_view;
 pub mod launcher;
 pub mod launcher_view;
+pub mod metrics_monitor;
+pub mod monitoring_wall;
 pub mod number_format;
 pub mod operator;
 pub mod operator_client;
