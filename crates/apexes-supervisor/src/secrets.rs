@@ -186,7 +186,11 @@ mod tests {
     fn fifo_is_refused_without_waiting_for_a_peer() {
         let dir = temp_dir("fifo");
         let path = dir.join("fifo");
-        rustix::fs::mkfifoat(rustix::fs::CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo utility must be available on supported Unix hosts");
+        assert!(status.success(), "mkfifo failed for {path:?}");
         assert!(read_trimmed(&path).is_none());
         assert!(write_private(&path, "secret").is_err());
         assert!(open_private_log(&path).is_err());

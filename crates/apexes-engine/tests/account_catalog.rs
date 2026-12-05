@@ -2,7 +2,7 @@ use apexes_core::binance_network::BinanceNetwork;
 use apexes_engine::LiveRiskLimits;
 use apexes_engine::account_catalog::{
     AccountCatalog, AccountConfig, AccountIdentity, CatalogError, CatalogHistoryEvidence,
-    CatalogSelection,
+    CatalogRuntimeSelection, CatalogSelection, ConfigReceipt,
 };
 use rust_decimal_macros::dec;
 use sqlx::PgPool;
@@ -110,6 +110,30 @@ async fn catalog_reopens_and_preserves_exact_revision_selection() {
         receipts: expected.to_vec(),
     };
     let bundle = reopened.export_history(&selection).await.unwrap();
+    let runtime = reopened
+        .export_runtime_selection(&selection, &receipt)
+        .await
+        .unwrap();
+    let selected_runtime = runtime.resolve().unwrap();
+    assert_eq!(selected_runtime.receipt, receipt);
+    assert_eq!(selected_runtime.config, original);
+    let runtime_wire = serde_json::to_vec(&runtime).unwrap();
+    let runtime_round_trip: CatalogRuntimeSelection =
+        serde_json::from_slice(&runtime_wire).unwrap();
+    assert_eq!(runtime_round_trip.resolve().unwrap(), historic);
+    assert!(matches!(
+        reopened
+            .export_runtime_selection(
+                &selection,
+                &ConfigReceipt {
+                    account_id: Uuid::new_v4(),
+                    revision: 1,
+                    sha256: "0".repeat(64),
+                }
+            )
+            .await,
+        Err(CatalogError::Conflict)
+    ));
     let wire = bundle.encode(&selection).unwrap();
     assert_eq!(
         CatalogHistoryEvidence::decode(wire.as_slice(), &selection)

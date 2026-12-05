@@ -118,7 +118,11 @@ mod tests {
         std::fs::remove_file(&alias).unwrap();
         assert!(supervisor.lock_session(&id).is_ok());
         std::fs::remove_file(&path).unwrap();
-        rustix::fs::mkfifoat(rustix::fs::CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo utility must be available on supported Unix hosts");
+        assert!(status.success(), "mkfifo failed for {path:?}");
         assert!(supervisor.lock_session(&id).is_err());
         std::fs::remove_file(&path).unwrap();
         assert!(supervisor.lock_session(&id).is_ok());
