@@ -82,6 +82,7 @@ async fn main() {
         "control_tokens": std::env::var("APEXES_CONTROL_TOKENS").ok(),
         "gateway_token": std::env::var("APEXES_GATEWAY_TOKEN").ok(),
         "audit_log": std::env::var("APEXES_AUDIT_LOG").ok(),
+        "postgres_runtime_role_required": std::env::var("APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED").ok(),
         "home": std::env::var("HOME").ok(),
         "own_process_group": own_process_group(),
     });

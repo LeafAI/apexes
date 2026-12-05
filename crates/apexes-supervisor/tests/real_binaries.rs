@@ -35,7 +35,16 @@ fn workspace() -> PathBuf {
 }
 
 fn supervisor(home: &std::path::Path, key: &str, secret: &str) -> Supervisor {
-    let vars: HashMap<String, String> = HashMap::from([
+    supervisor_with_runtime_role(home, key, secret, None)
+}
+
+fn supervisor_with_runtime_role(
+    home: &std::path::Path,
+    key: &str,
+    secret: &str,
+    runtime_role: Option<&str>,
+) -> Supervisor {
+    let mut vars: HashMap<String, String> = HashMap::from([
         (
             "PATH".to_string(),
             std::env::var("PATH").unwrap_or_default(),
@@ -49,6 +58,12 @@ fn supervisor(home: &std::path::Path, key: &str, secret: &str) -> Supervisor {
             secret.to_string(),
         ),
     ]);
+    if let Some(flag) = runtime_role {
+        vars.insert(
+            "APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED".to_string(),
+            flag.to_string(),
+        );
+    }
     let env: apexes_supervisor::process::EnvLookup = Arc::new(move |name| vars.get(name).cloned());
     Supervisor::with_env(home, env)
         .with_binaries(
@@ -79,7 +94,8 @@ fn request(id: &str) -> LaunchRequest {
             min_account_equity: None,
             max_daily_volume: None,
         },
-        ems_postgres_url: "postgres://apexes:apexes@localhost:5432/apexes".to_string(),
+        ems_postgres_url: std::env::var("APEXES_RUNTIME_TEST_POSTGRES_URL")
+            .unwrap_or_else(|_| "postgres://apexes:apexes@localhost:5432/apexes".to_string()),
         promotion: None,
         stale_data_timeout_secs: Some(30),
         snapshot_min_interval: Duration::from_millis(500),
@@ -162,6 +178,47 @@ fn real_testnet_session_launches_runs_and_stops_cleanly() {
     let stopped = sup.request_stop(&id, Duration::from_secs(30), false);
     cleanup(&sup, &home);
     stopped.expect("a clean stop through the control endpoint");
+}
+
+/// Exercises the production supervisor and engine binaries with the same
+/// restricted PostgreSQL principal used by the isolated role qualification
+/// harness. A successful launch proves the runtime-role flag survived the
+/// supervisor's environment allow-list: without it, the engine would attempt
+/// migration-capable constructors and the restricted login would be refused.
+#[test]
+#[ignore = "needs Binance testnet credentials and APEXES_RUNTIME_TEST_POSTGRES_URL"]
+fn restricted_runtime_role_survives_real_supervisor_engine_lifecycle() {
+    let (Ok(key), Ok(secret), Ok(database_url)) = (
+        std::env::var("APEXES_TESTNET_API_KEY"),
+        std::env::var("APEXES_TESTNET_API_SECRET"),
+        std::env::var("APEXES_RUNTIME_TEST_POSTGRES_URL"),
+    ) else {
+        panic!("set testnet credentials and APEXES_RUNTIME_TEST_POSTGRES_URL");
+    };
+    assert!(
+        database_url.contains("apexes_runtime@"),
+        "test must use restricted login"
+    );
+    let home = temp_home("restricted-runtime");
+    let sup = supervisor_with_runtime_role(&home, &key, &secret, Some("1"));
+    let id = SessionId::parse("t-restricted-runtime").unwrap();
+    let launched = sup.launch(request("t-restricted-runtime"));
+    let log = std::fs::read_to_string(sup.paths().session_log(&id)).unwrap_or_default();
+    let launched = match launched {
+        Ok(launched) => launched,
+        Err(error) => {
+            println!("--- restricted runtime engine log ---\n{log}");
+            cleanup(&sup, &home);
+            panic!("restricted-role engine launch failed: {error}");
+        }
+    };
+    assert!(
+        launched.info.alive,
+        "engine exited during restricted-role startup: {log}"
+    );
+    let stopped = sup.request_stop(&id, Duration::from_secs(30), false);
+    cleanup(&sup, &home);
+    stopped.expect("restricted-role engine should stop through the supervisor");
 }
 
 /// The whole chain, for real: supervisor -> real gateway (testnet market

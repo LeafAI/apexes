@@ -367,3 +367,137 @@ lifecycle, including live privilege-change revocation across all pools,
 remains required before claiming production qualification. Existing
 owner/superuser deployments continue to work through legacy constructors and
 are not thereby least-privilege qualified.
+
+### Optional real supervisor/engine runtime-role qualification
+
+The isolated role harness also supports an opt-in real process-chain check. Set
+`APEXES_TESTNET_API_KEY` and `APEXES_TESTNET_API_SECRET` to disposable Binance
+Spot testnet credentials before running
+`python3 -B scripts/qualify_postgres_runtime_role.py --pg-bindir "$(pg_config --bindir)"`.
+When both are present, the harness builds the real engine and gateway, then
+runs the ignored `restricted_runtime_role_survives_real_supervisor_engine_lifecycle`
+test through the actual supervisor. The test uses the ephemeral cluster's
+restricted `apexes_runtime` URL, verifies the supervisor passes the explicit
+runtime-role flag, requires a successful engine launch, and stops the session
+through the supervisor. Without testnet credentials, the synthetic role suite
+runs as usual and the report marks the real lifecycle check as not qualified.
+This remains testnet integration evidence, not proof of production account
+credentials, deployment hardening, backup retention or recovery objectives.
+
+### Operator-set PostgreSQL recovery objectives
+
+The synthetic named-PITR drill proves that PostgreSQL can recover to an exact
+restore point in an isolated cluster; its measured startup time is not a
+production RTO. The paired backup inventory review also requires operator
+policy and independent successful restore receipts, but neither mechanism
+establishes production recovery objectives. Production owners must explicitly
+set RPO, RTO and evidence freshness limits for each deployment; no universal
+values are assumed by this repository.
+
+`scripts/verify_postgres_recovery_objectives.py` provides a read-only review
+contract for an actual, separately executed deployment recovery drill. The
+operator supplies a pinned policy JSON, a separately pinned drill receipt, an
+artifact directory and a trusted UTC `--as-of` timestamp. The policy binds a
+deployment identifier, reviewer, maximum RPO seconds, maximum RTO seconds and
+maximum evidence age. The receipt records the incident instant, recovered
+point, restore start and service-restored instant, a database-identity digest,
+and SHA-256/size bindings for the base backup, WAL archive and application
+recovery report. The checker hashes all three artifacts without extracting or
+executing them, refuses symlinks, hard links, duplicate paths/content, changed
+files, unpinned metadata, inconsistent timestamps and mismatched deployment
+identity, then reports measured RPO/RTO and whether the explicit limits were
+met.
+
+Example (all paths and digests must refer to independently retained evidence):
+
+```sh
+python3 scripts/verify_postgres_recovery_objectives.py \
+  --policy private/postgres-recovery-policy.json \
+  --policy-sha256 "$EXPECTED_POLICY_SHA256" \
+  --receipt private/postgres-recovery-drill.json \
+  --receipt-sha256 "$EXPECTED_RECEIPT_SHA256" \
+  --artifact-root private/postgres-recovery-artifacts \
+  --as-of "$TRUSTED_REVIEW_UTC_EPOCH"
+```
+
+Exit 0 means the pinned evidence meets the supplied RPO/RTO/freshness limits;
+exit 1 means well-formed evidence misses at least one limit; exit 2 means the
+evidence is refused. The result always sets `reviewer_authenticated`,
+`production_qualified`, `retention_authorized` and `deletion_authorized` to
+false: a reviewer string and SHA-256 pin are not signatures, and this checker
+does not provision, operate or observe the production backup system. A
+production sign-off still requires authenticated reviewer approval, proof of
+the actual database and backup identities, encrypted/off-site/immutable
+retention evidence, an application-level OMS/EMS/checkpoint recovery drill,
+and operational ownership of the approved objectives. No retention or
+deletion action is exposed by this tool.
+
+Policy JSON has exactly these fields: `schema_version` (1), `policy_id`,
+`deployment`, `reviewer`, `max_rpo_seconds` (0–31,536,000),
+`max_rto_seconds` (1–31,536,000) and `max_evidence_age_days` (1–3,650).
+The receipt has exactly `schema_version` (1), `deployment`, `drill_id`,
+`reviewer`, `outcome` (`passed`), `incident_at`, `recovery_point_at`,
+`recovery_started_at`, `service_restored_at`, `database_identity_sha256` and
+`artifacts`. Each of `base_backup`, `wal_archive` and `application_recovery`
+inside `artifacts` has exactly `file`, `bytes` and `sha256`. Artifact names
+are flat ASCII filenames relative to the private artifact root; directories,
+URLs and paths are not accepted. Metadata and artifact contents are pinned
+independently by the caller-supplied SHA-256 values.
+
+RPO is calculated as `incident_at - recovery_point_at`; RTO is
+`service_restored_at - incident_at`. The four UTC Unix timestamps must be
+monotonic (`recovery_point_at <= incident_at <= recovery_started_at <=
+service_restored_at`) and no later than the explicit review instant. The
+checker requires a non-empty application recovery report artifact so a
+successful physical restore cannot be mistaken for successful OMS/EMS
+application recovery. It does not parse or authenticate that report: its
+content and meaning must be reviewed by the deployment's recovery owner.
+The receipt's database identity digest must be obtained from the actual
+restored database and bound to the deployment's independently retained
+identity evidence. The checker validates digest syntax, not the truth of
+that assertion.
+
+A minimal policy example (replace every value with approved deployment
+values; these numbers are illustrative only and are not project defaults):
+
+```json
+{
+  "schema_version": 1,
+  "policy_id": "production-recovery-policy-v1",
+  "deployment": "production-a",
+  "reviewer": "storage-owner",
+  "max_rpo_seconds": 300,
+  "max_rto_seconds": 1800,
+  "max_evidence_age_days": 90
+}
+```
+
+The evidence receipt is created by the deployment's independently controlled
+drill process after it captures and restores the real artifacts. Do not create
+a passing receipt by copying values from the synthetic PITR output. The
+verifier deliberately has no command to create or modify a receipt, and no
+receipt alone is an authenticated sign-off.
+
+The receipt shape is intentionally explicit; all hashes must be computed from
+the actual independently retained artifacts, and the times must come from the
+deployment's incident and recovery records:
+
+```json
+{
+  "schema_version": 1,
+  "deployment": "production-a",
+  "drill_id": "drill-2026-12-01",
+  "reviewer": "recovery-reviewer",
+  "outcome": "passed",
+  "incident_at": 1796083200,
+  "recovery_point_at": 1796082900,
+  "recovery_started_at": 1796083260,
+  "service_restored_at": 1796084100,
+  "database_identity_sha256": "<64 lowercase hex characters>",
+  "artifacts": {
+    "base_backup": {"file": "base.tar", "bytes": 123, "sha256": "<64 lowercase hex characters>"},
+    "wal_archive": {"file": "wal.tar", "bytes": 456, "sha256": "<64 lowercase hex characters>"},
+    "application_recovery": {"file": "application.json", "bytes": 789, "sha256": "<64 lowercase hex characters>"}
+  }
+}
+```

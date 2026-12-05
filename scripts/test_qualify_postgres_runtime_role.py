@@ -43,6 +43,32 @@ class RuntimeRoleHarnessTests(unittest.TestCase):
     def test_promotion_schema_check_ignores_postgres_not_null_catalog_entries(self):
         source = (Path(__file__).parents[1] / "crates/apexes-strategy-registry/src/promotion/store.rs").read_text()
         self.assertIn("AND c.contype <> 'n'", source)
+    def test_real_lifecycle_requires_both_testnet_credentials(self):
+        self.assertFalse(qualification.has_testnet_credentials({}))
+        self.assertFalse(qualification.has_testnet_credentials({
+            "APEXES_TESTNET_API_KEY": "test-key",
+        }))
+        self.assertFalse(qualification.has_testnet_credentials({
+            "APEXES_TESTNET_API_SECRET": "test-secret",
+        }))
+        self.assertTrue(qualification.has_testnet_credentials({
+            "APEXES_TESTNET_API_KEY": "test-key",
+            "APEXES_TESTNET_API_SECRET": "test-secret",
+        }))
+
+    def test_real_lifecycle_test_is_ignored_and_uses_restricted_role(self):
+        source = (Path(__file__).parents[1] / "crates/apexes-supervisor/tests/real_binaries.rs").read_text()
+        self.assertIn("restricted_runtime_role_survives_real_supervisor_engine_lifecycle", source)
+        self.assertIn("APEXES_RUNTIME_TEST_POSTGRES_URL", source)
+        self.assertIn('Some("1")', source)
+        self.assertIn('#[ignore = "needs Binance testnet credentials and APEXES_RUNTIME_TEST_POSTGRES_URL"]', source)
+
+    def test_supervisor_test_double_records_runtime_role_mode(self):
+        fake = (Path(__file__).parents[1] / "crates/apexes-supervisor/src/bin/fake-engine.rs").read_text()
+        launch = (Path(__file__).parents[1] / "crates/apexes-supervisor/tests/launch.rs").read_text()
+        self.assertIn('"postgres_runtime_role_required"', fake)
+        self.assertIn("runtime_role_requirement_reaches_engine_child", launch)
+        self.assertIn("runtime_role_requirement_is_not_synthesized", launch)
 
     def test_report_does_not_overstate_positive_or_production_qualification(self):
         report = {
