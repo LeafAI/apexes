@@ -133,6 +133,7 @@ struct RestingOrder {
     /// Estimated external queue ahead at admission, depleted by causal
     /// trade volume shared across eligible same-side simulated orders.
     external_ahead_remaining: Decimal,
+    queue_revision: u64,
 }
 
 impl MatchingEngine {
@@ -776,6 +777,7 @@ impl MatchingEngine {
             order: order.clone(),
             remaining_quantity: order.quantity - order.filled_quantity,
             external_ahead_remaining: visible_volume_at_price * self.queue_position_factor,
+            queue_revision: book.queue_revision(order.side),
         };
         self.resting_orders
             .entry((order.venue, order.symbol.clone()))

@@ -24,6 +24,8 @@ pub struct ReplayOrderBook {
     consumed_asks: HashMap<Decimal, Decimal>,
     strict_watermark: Option<DateTime<Utc>>,
     strict_ready: bool,
+    bid_queue_revision: u64,
+    ask_queue_revision: u64,
 }
 
 impl ReplayOrderBook {
@@ -46,6 +48,18 @@ impl ReplayOrderBook {
                 .is_some_and(|(old, new)| new <= old))
         {
             return;
+        }
+        if update.is_snapshot || !update.bids.is_empty() {
+            self.bid_queue_revision = self
+                .bid_queue_revision
+                .checked_add(1)
+                .expect("queue revision exhausted");
+        }
+        if update.is_snapshot || !update.asks.is_empty() {
+            self.ask_queue_revision = self
+                .ask_queue_revision
+                .checked_add(1)
+                .expect("queue revision exhausted");
         }
         if update.is_snapshot {
             self.consumed_bids.clear();
@@ -173,6 +187,14 @@ impl ReplayOrderBook {
     }
 
     fn invalidate(&mut self, at: DateTime<Utc>) {
+        self.bid_queue_revision = self
+            .bid_queue_revision
+            .checked_add(1)
+            .expect("queue revision exhausted");
+        self.ask_queue_revision = self
+            .ask_queue_revision
+            .checked_add(1)
+            .expect("queue revision exhausted");
         self.inner = OrderBook::default();
         self.observed_at = None;
         self.sequence = None;
@@ -256,12 +278,24 @@ impl ReplayOrderBook {
         self.observed_at.is_some_and(|at| at <= now)
     }
 
+    /// Local same-side book revision, not an exchange sequence. Only
+    /// orders admitted against the same revision share estimated queue credit.
+    pub(crate) fn queue_revision(&self, side: Side) -> u64 {
+        match side {
+            Side::Buy => self.bid_queue_revision,
+            Side::Sell => self.ask_queue_revision,
+        }
+    }
+
     /// Consume from the opposite side without altering historical depth.
     pub fn consume(&mut self, side: Side, price: Decimal, quantity: Decimal) {
-        let consumed = match side {
-            Side::Buy => &mut self.consumed_asks,
-            Side::Sell => &mut self.consumed_bids,
+        let (consumed, revision) = match side {
+            Side::Buy => (&mut self.consumed_asks, &mut self.ask_queue_revision),
+            Side::Sell => (&mut self.consumed_bids, &mut self.bid_queue_revision),
         };
+        if !quantity.is_zero() {
+            *revision = revision.checked_add(1).expect("queue revision exhausted");
+        }
         *consumed.entry(price).or_default() += quantity;
     }
 }
@@ -637,5 +671,119 @@ mod tests {
         assert_eq!(bids[1].price, dec!(99));
         assert_eq!(asks[0].price, dec!(101)); // lowest ask first
         assert_eq!(asks[1].price, dec!(102));
+    }
+
+    fn revisions(book: &ReplayOrderBook) -> (u64, u64) {
+        (
+            book.queue_revision(Side::Buy),
+            book.queue_revision(Side::Sell),
+        )
+    }
+
+    #[test]
+    fn queue_revisions_track_accepted_side_updates_not_exchange_ids() {
+        let mut book = ReplayOrderBook::new();
+        let mut snap = snapshot(
+            vec![PriceLevel {
+                price: dec!(99),
+                quantity: dec!(3),
+            }],
+            vec![PriceLevel {
+                price: dec!(101),
+                quantity: dec!(4),
+            }],
+        );
+        snap.sequence = Some(100);
+        let at = snap.timestamp;
+        assert_eq!(revisions(&book), (0, 0));
+        book.apply(&snap);
+        assert_eq!(revisions(&book), (1, 1));
+        book.apply(&snap);
+        assert_eq!(revisions(&book), (1, 1));
+        let mut update = diff(101, vec![], vec![]);
+        update.timestamp = at + chrono::TimeDelta::milliseconds(1);
+        book.apply(&update);
+        assert_eq!(revisions(&book), (1, 1));
+        update.sequence = Some(102);
+        update.timestamp += chrono::TimeDelta::milliseconds(1);
+        update.bids.push(PriceLevel {
+            price: dec!(99),
+            quantity: dec!(0),
+        });
+        book.apply(&update);
+        assert_eq!(revisions(&book), (2, 1));
+        assert!(book.bids().is_empty());
+        update.sequence = Some(101);
+        update.asks.push(PriceLevel {
+            price: dec!(101),
+            quantity: dec!(5),
+        });
+        book.apply(&update);
+        assert_eq!(revisions(&book), (2, 1));
+        snap.timestamp = at + chrono::TimeDelta::milliseconds(3);
+        snap.sequence = Some(103);
+        book.apply(&snap);
+        assert_eq!(revisions(&book), (3, 2));
+        assert_eq!(book.bids()[0].quantity, dec!(3));
+    }
+
+    #[test]
+    fn only_consumed_side_changes_queue_revision() {
+        let mut book = ReplayOrderBook::new();
+        book.apply(&snapshot(
+            vec![PriceLevel {
+                price: dec!(99),
+                quantity: dec!(3),
+            }],
+            vec![PriceLevel {
+                price: dec!(101),
+                quantity: dec!(4),
+            }],
+        ));
+        book.consume(Side::Buy, dec!(101), dec!(2));
+        assert_eq!(revisions(&book), (1, 2));
+        assert_eq!(book.asks()[0].quantity, dec!(2));
+        book.consume(Side::Sell, dec!(99), dec!(1));
+        assert_eq!(revisions(&book), (2, 2));
+        assert_eq!(book.bids()[0].quantity, dec!(2));
+        book.consume(Side::Buy, dec!(101), Decimal::ZERO);
+        assert_eq!(revisions(&book), (2, 2));
+        let _ = book.bids();
+        let _ = book.asks();
+        assert_eq!(revisions(&book), (2, 2));
+    }
+
+    #[test]
+    fn strict_invalidated_book_cannot_reuse_previous_revision() {
+        let mut book = ReplayOrderBook::new();
+        let policy = strict_policy();
+        let mut snap = snapshot(
+            vec![PriceLevel {
+                price: dec!(99),
+                quantity: dec!(3),
+            }],
+            vec![PriceLevel {
+                price: dec!(101),
+                quantity: dec!(4),
+            }],
+        );
+        let at = snap.timestamp;
+        assert!(!book.apply_strict(&snap, policy));
+        assert_eq!(revisions(&book), (1, 1));
+        let mut gap = diff(3, vec![], vec![]);
+        gap.timestamp = at + chrono::TimeDelta::milliseconds(1);
+        assert!(book.apply_strict(&gap, policy));
+        assert_eq!(revisions(&book), (2, 2));
+        assert!(!book.fresh_at(gap.timestamp, policy));
+        snap.timestamp = at + chrono::TimeDelta::milliseconds(2);
+        snap.sequence = Some(4);
+        assert!(!book.apply_strict(&snap, policy));
+        assert_eq!(revisions(&book), (3, 3));
+        assert!(book.fresh_at(snap.timestamp, policy));
+        book.expire_at(
+            snap.timestamp + policy.max_age() + chrono::TimeDelta::nanoseconds(1),
+            policy,
+        );
+        assert_eq!(revisions(&book), (4, 4));
     }
 }
