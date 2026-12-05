@@ -78,3 +78,74 @@ reviewer on its emitted synthetic audit log on Unix. No real actor
 or credential is acquired. The summary does not prove runtime token
 configuration, command effects, complete logging, independent
 provenance or deployment authorization. Issue #245 remains in progress.
+
+## Joint selected engine and gateway audit set
+
+A standalone engine review now retains both the selected audit and its
+role manifest descriptors through the entire comparison, followed by
+a final streaming digest pass and identity checks. The existing
+gateway policy review uses the same prepared-input contract. Neither
+standalone report schema changes.
+
+For a separately selected, quiescent pair of logs, the optional joint
+review takes a directory with five fixed, singly linked regular files:
+
+- `engine.jsonl`: one engine-only audit log.
+- `engine-roles.json`: independently selected expected engine roles.
+- `gateway.jsonl`: one gateway-only audit log.
+- `gateway-policy.json`: independently selected expected route modes.
+- `audit-set.json`: a schema-version-1 selection manifest.
+
+The manifest shape is:
+
+```json
+{
+  "schema_version": 1,
+  "kind": "selected_engine_gateway_audit_set",
+  "sha256": {
+    "engine.jsonl": "<64 lowercase hex digits>",
+    "engine-roles.json": "<64 lowercase hex digits>",
+    "gateway.jsonl": "<64 lowercase hex digits>",
+    "gateway-policy.json": "<64 lowercase hex digits>"
+  }
+}
+```
+
+Use exact SHA-256 digests and retain the manifest digest independently
+of the review directory. Do not include authentication secrets,
+arbitrary paths, or unrelated logs. Select each policy from the
+intended fixed configuration rather than inferring it from observed
+audit rows. The CLI is read-only:
+
+```sh
+python3 -B scripts/review_audit_evidence_set.py evidence/audit \
+  --sha256 <independently-selected-manifest-digest>
+```
+
+The reviewer opens all five selected files and retains their immediate
+directory descriptors before either component's semantic pass. It
+checks distinct regular-file identities, fixed manifest keys,
+individual byte limits and exact selected digests. Both semantic
+passes reuse the existing streaming parsers. All five inputs receive
+a final streaming digest pass and identity checks before successful
+report publication. It is not an atomic filesystem snapshot; provide
+a stable, trusted evidence directory.
+
+The report includes both unchanged component reports and separate
+observed coverage for engine roles/command kinds and gateway route
+modes. A matching connection, pre-effect operator command, viewer
+denial, or bearer authorization is only an observation. Missing
+observations are not proof of absence or noncompliance. Discrepancy
+indicators are separate by service: overlapping engine categories
+must not be summed into unique discrepant rows. No timestamp join,
+cross-service identity mapping or command/session correlation is
+inferred. A structurally valid selection with discrepancies still
+produces a report for investigation, not a policy pass or deployment
+authorization. Missing, malformed or changed evidence refuses with
+no positive report and no raw log details in diagnostics.
+
+Local tests cover descriptor retention and cleanup, cross-component
+replacement, final rehash under coalesced stat metadata, strict
+manifest admission, missing coverage, separate discrepancies and
+redacted output. No real service configuration, tokens or audit logs
+are required.
