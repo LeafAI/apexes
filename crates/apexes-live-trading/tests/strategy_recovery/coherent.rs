@@ -19279,25 +19279,24 @@ enum RiskPairMode {
 #[ignore = "requires isolated PostgreSQL"]
 fn dual_handoff_qualifies_nonzero_registered_risk_and_rejects_reset() {
     // This fixture intentionally traverses two complete recovery graphs.
-    // Keep its async state machine on a worker with a larger stack rather
-    // than overflowing libtest's default test-thread stack on Linux CI.
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_stack_size(32 * 1024 * 1024)
-        .enable_all()
-        .build()
-        .expect("build recovery test runtime")
-        .block_on(async {
-            // `Runtime::block_on` polls its root future on the calling
-            // libtest thread, not on the configured worker. Spawn the large
-            // recovery graph so it actually receives the 32 MiB worker stack.
-            tokio::spawn(async {
-                exercise_receipt_bound_successor(RiskPairMode::Retained).await;
-                exercise_receipt_bound_successor(RiskPairMode::Reset).await;
-            })
-            .await
-            .expect("dual recovery fixture worker");
-        });
+    // Give libtest's synchronous test thread enough stack for the nested
+    // state machines; the future is not Send because strategies are local.
+    std::thread::Builder::new()
+        .name("dual-handoff-recovery".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build recovery test runtime")
+                .block_on(async {
+                    exercise_receipt_bound_successor(RiskPairMode::Retained).await;
+                    exercise_receipt_bound_successor(RiskPairMode::Reset).await;
+                });
+        })
+        .expect("spawn large-stack recovery test thread")
+        .join()
+        .expect("dual recovery fixture thread");
 }
 
 // Test-only initial historical risk state, constructed through built-in
