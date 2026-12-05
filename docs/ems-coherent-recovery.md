@@ -53,3 +53,30 @@ hash is over those exact UTF-8 bytes plus the row identity, matching the
 publication-time witness algorithm. The 64 MiB cap is checked before loading
 the row payloads, and count mismatches or oversized snapshots are refused
 rather than truncated.
+
+
+## PostgreSQL EMS restart qualification
+
+`PostgresEms` reconstructs scheduling from the persisted parent row and child
+journal after process restart. Iceberg recovery now inspects the complete
+retained child sequence before submitting another visible slice. It waits for
+every prior child to reach `Filled`, `Cancelled` or `Rejected`; a missing OMS
+child identity, a non-contiguous sequence, duplicate child identity or more
+than 8,192 retained children refuses scheduling and trips the EMS recovery
+latch. The same terminal-state poll is used after a newly submitted slice, so
+fresh and restarted execution share one single-resting-child invariant.
+
+The isolated PostgreSQL qualification starts a fresh `PostgresEms` against a
+previous process's parent/child rows. It proves that an active last child
+blocks a successor while earlier terminal children remain in the journal,
+then allows exactly one successor after the active child becomes terminal.
+Additional cases prove that an unknown retained child identity and a
+non-contiguous child sequence do not trigger a replacement submission; the
+missing-child case also leaves the durable parent untouched. CI runs
+these tests against a disposable socket-only PostgreSQL cluster.
+
+This is bounded EMS dispatch recovery evidence, not a complete strategy
+callback replay or production recovery sign-off. It does not prove external
+exchange account ownership, reconcile every venue's open orders/trades, restore
+all strategy risk state, authenticate a reviewer, or qualify production RPO,
+RTO and backup retention.
