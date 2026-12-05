@@ -316,7 +316,8 @@ def qualify_degraded_states(base, engine_a, engine_b, engine_stale, gateway, pro
     engine_state_expr = "apexes_wall:engine_feed_state"
     gateway_state_expr = "apexes_wall:gateway_feed_state"
     attempts_expr = "apexes_wall:order_attempts_per_second"
-    idle_expr = 'apexes_market_data_idle_seconds{job="apexes-engine"}'
+    idle_expr = ('apexes_market_data_idle_seconds{job="apexes-engine"} '
+                 'and (time() - timestamp(apexes_market_data_idle_seconds{job="apexes-engine"}) <= 3)')
 
     engine_a.set_state(idle=20)
     degraded_engine = wait_for(
