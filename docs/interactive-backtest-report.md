@@ -129,3 +129,6 @@ bounded point counts. The existing paginated fill table remains the exact
 row-level inspection path; changing the
 sample window updates the activity chart and fill filters without modifying
 retained evidence.
+
+
+2026-12-06: the current retained-report branch passes all 19 report integration tests, including large comparison rendering (12,000 samples and fills per report across repeated headless frames), bounded 20,000-fill activity projection, exact fee attribution and comparison guards. Feature 9.5 is now recorded In Progress. Manual visual review against a real retained run, production-scale latency profiling and producer schema evolution remain open; no production-readiness or profitability claim is made.
