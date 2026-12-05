@@ -16,6 +16,7 @@
 pub mod error;
 
 pub mod alternative_comparison;
+pub mod bar_trade_review;
 pub mod collector_receipts;
 pub mod collector_replay;
 pub mod collector_segments;
