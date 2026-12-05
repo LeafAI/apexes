@@ -54,7 +54,7 @@ def run_runtime_test(name, package, target, test, environment):
     result = subprocess.run(command, cwd=ROOT, env=environment,
                             capture_output=True, text=True, timeout=240, check=False)
     if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip().splitlines()[-12:]
+        detail = (result.stdout + "\n" + result.stderr).strip().splitlines()[-30:]
         raise RuntimeError(f"{name} failed: {' | '.join(detail)[:2048]}")
 
 
