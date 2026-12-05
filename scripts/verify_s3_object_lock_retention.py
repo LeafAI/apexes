@@ -16,7 +16,6 @@ import re
 import subprocess
 import sys
 
-import backup_inventory as inventory
 import recovery_review_signature as signature
 
 MAX_METADATA = 4 * 1024 * 1024
