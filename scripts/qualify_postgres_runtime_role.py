@@ -210,8 +210,8 @@ def main():
     args = parser.parse_args()
     try:
         result = qualify(args.pg_bindir)
-    except (RuntimeError, OSError, subprocess.TimeoutExpired):
-        print("PostgreSQL runtime-role qualification failed", file=sys.stderr)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        print(f"PostgreSQL runtime-role qualification failed: {error}", file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
