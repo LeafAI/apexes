@@ -956,33 +956,41 @@ fn positions(ui: &mut egui::Ui, s: &apexes_backtest::SessionSnapshot) {
         ui.label(crate::widgets::caption(&palette, "flat"));
         return;
     }
-    egui::Grid::new("positions")
-        .striped(true)
-        .spacing([18.0, 5.0])
+    egui::ScrollArea::horizontal()
+        .id_salt("positions_table_horizontal")
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            for h in [
-                "Symbol",
-                "Qty",
-                "Entry",
-                "Leverage",
-                "Margin ratio",
-                "Liq. price",
-            ] {
-                ui.label(crate::widgets::caption(&palette, h));
-            }
-            ui.end_row();
-            for p in rows {
-                let margin = s.margin_status.get(&p.symbol);
-                ui.label(&p.symbol);
-                ui.label(egui::RichText::new(number_format::amount(p.quantity)).monospace());
-                ui.label(
-                    egui::RichText::new(number_format::price(p.average_entry_price)).monospace(),
-                );
-                ui.label(dash(p.leverage));
-                ui.label(dash(margin.and_then(|m| m.margin_ratio)));
-                ui.label(dash(margin.and_then(|m| m.liquidation_price)));
-                ui.end_row();
-            }
+            egui::Grid::new("positions")
+                .striped(true)
+                .spacing([18.0, 5.0])
+                .show(ui, |ui| {
+                    for h in [
+                        "Symbol",
+                        "Qty",
+                        "Entry",
+                        "Leverage",
+                        "Margin ratio",
+                        "Liq. price",
+                    ] {
+                        ui.label(crate::widgets::caption(&palette, h));
+                    }
+                    ui.end_row();
+                    for p in rows {
+                        let margin = s.margin_status.get(&p.symbol);
+                        ui.label(&p.symbol);
+                        ui.label(
+                            egui::RichText::new(number_format::amount(p.quantity)).monospace(),
+                        );
+                        ui.label(
+                            egui::RichText::new(number_format::price(p.average_entry_price))
+                                .monospace(),
+                        );
+                        ui.label(dash(p.leverage));
+                        ui.label(dash(margin.and_then(|m| m.margin_ratio)));
+                        ui.label(dash(margin.and_then(|m| m.liquidation_price)));
+                        ui.end_row();
+                    }
+                });
         });
 }
 
@@ -998,44 +1006,57 @@ fn open_orders(
         ui.label(crate::widgets::caption(&palette, "none working"));
         return;
     }
-    egui::Grid::new("open_orders")
-        .striped(true)
-        .spacing([18.0, 5.0])
+    egui::ScrollArea::horizontal()
+        .id_salt("open_orders_table_horizontal")
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            for h in [
-                "Symbol", "Side", "Type", "Qty", "Filled", "Price", "Status", "Age", "",
-            ] {
-                ui.label(crate::widgets::caption(&palette, h));
-            }
-            ui.end_row();
-            for o in &s.open_orders {
-                let age = (Utc::now() - o.created_at).num_seconds().max(0);
-                ui.label(&o.symbol);
-                ui.label(&o.side);
-                ui.label(&o.order_type);
-                ui.label(egui::RichText::new(number_format::amount(o.quantity)).monospace());
-                ui.label(egui::RichText::new(number_format::amount(o.filled_quantity)).monospace());
-                ui.label(
-                    o.price
-                        .map_or_else(|| "-".to_string(), number_format::price),
-                );
-                ui.label(&o.status);
-                ui.label(format!("{age}s"));
-                let live_session = s
-                    .identity
-                    .as_ref()
-                    .is_some_and(|identity| identity.mode == "live");
-                if state.can_command() && live_session && ui.small_button("Cancel").clicked() {
-                    match state.request_cancel_order(&o.id) {
-                        crate::operator::Requested::Send(command) => out.push(command),
-                        crate::operator::Requested::NeedsConfirmation
-                        | crate::operator::Requested::Refused(_) => {}
+            egui::Grid::new("open_orders")
+                .striped(true)
+                .spacing([18.0, 5.0])
+                .show(ui, |ui| {
+                    for h in [
+                        "Symbol", "Side", "Type", "Qty", "Filled", "Price", "Status", "Age", "",
+                    ] {
+                        ui.label(crate::widgets::caption(&palette, h));
                     }
-                } else {
-                    ui.label("");
-                }
-                ui.end_row();
-            }
+                    ui.end_row();
+                    for o in &s.open_orders {
+                        let age = (Utc::now() - o.created_at).num_seconds().max(0);
+                        ui.label(&o.symbol);
+                        ui.label(&o.side);
+                        ui.label(&o.order_type);
+                        ui.label(
+                            egui::RichText::new(number_format::amount(o.quantity)).monospace(),
+                        );
+                        ui.label(
+                            egui::RichText::new(number_format::amount(o.filled_quantity))
+                                .monospace(),
+                        );
+                        ui.label(
+                            o.price
+                                .map_or_else(|| "-".to_string(), number_format::price),
+                        );
+                        ui.label(&o.status);
+                        ui.label(format!("{age}s"));
+                        let live_session = s
+                            .identity
+                            .as_ref()
+                            .is_some_and(|identity| identity.mode == "live");
+                        if state.can_command()
+                            && live_session
+                            && ui.small_button("Cancel").clicked()
+                        {
+                            match state.request_cancel_order(&o.id) {
+                                crate::operator::Requested::Send(command) => out.push(command),
+                                crate::operator::Requested::NeedsConfirmation
+                                | crate::operator::Requested::Refused(_) => {}
+                            }
+                        } else {
+                            ui.label("");
+                        }
+                        ui.end_row();
+                    }
+                });
         });
 }
 
