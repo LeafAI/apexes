@@ -107,9 +107,9 @@ def qualify_positive_runtime_role(cluster, environment):
     # before calculating grants for the restricted runtime principal.
     run(cluster.tool("psql"), owner_url, "-X", "-q", "-v", "ON_ERROR_STOP=1",
         input_text="""
-        CREATE TABLE IF NOT EXISTS apexes.release_promotion_stream (strategy TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS apexes.release_promotion_journal (
-            strategy TEXT NOT NULL REFERENCES apexes.release_promotion_stream(strategy),
+        CREATE TABLE IF NOT EXISTS release_promotion_stream (strategy TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS release_promotion_journal (
+            strategy TEXT NOT NULL REFERENCES release_promotion_stream(strategy),
             sequence BIGINT NOT NULL CHECK(sequence > 0),
             operation TEXT NOT NULL, entry TEXT NOT NULL,
             PRIMARY KEY(strategy,sequence), UNIQUE(strategy,operation)
