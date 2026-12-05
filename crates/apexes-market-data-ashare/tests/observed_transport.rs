@@ -531,3 +531,298 @@ async fn invalid_utf8_and_complete_invalid_json_are_terminal() {
         server.finish(1).await;
     }
 }
+
+mod attempt_stream {
+    use super::*;
+    use apexes_market_data_ashare::{
+        QuoteAttempt, QuoteAttemptDisposition as D, QuoteAttemptFailure as F,
+        QuoteAttemptOutcome as O,
+    };
+
+    type Attempts = BoxStream<'static, QuoteAttempt>;
+
+    fn selected(url: String, attempts: u16, retries: u8) -> Attempts {
+        poller(url, "600000", Venue::Sse)
+            .into_attempt_stream(attempts, retries)
+            .unwrap()
+    }
+
+    async fn next_record(stream: &mut Attempts) -> QuoteAttempt {
+        tokio::time::timeout(WAIT, stream.next())
+            .await
+            .expect("attempt timed out")
+            .expect("expected attempt record")
+    }
+
+    async fn exhausted(stream: &mut Attempts) {
+        for _ in 0..2 {
+            assert!(
+                tokio::time::timeout(WAIT, stream.next())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    fn assert_accounting(records: &[QuoteAttempt], max_attempts: u16) {
+        for (i, record) in records.iter().enumerate() {
+            assert_eq!(record.ordinal as usize, i + 1);
+            assert_eq!(record.remaining_attempts, max_attempts - record.ordinal);
+            assert!(record.started_elapsed <= record.ended_elapsed);
+            if i > 0 {
+                // The underlying fetch deadline precedes acceptance and record
+                // assembly, so the gap between *records* may be marginally
+                // shorter than the actual request-completion interval.
+                assert!(record.started_elapsed >= records[i - 1].ended_elapsed);
+                assert!(record.started_elapsed - records[i - 1].started_elapsed >= INTERVAL);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_logical_attempt_visible_with_shared_retry_budget() {
+        let server = MockServer::start().await;
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let timestamp = stamp();
+        scoped("1.600000")
+            .respond_with(
+                move |_: &Request| match seen.fetch_add(1, Ordering::SeqCst) {
+                    0 | 2 | 4 => ResponseTemplate::new(503),
+                    1 | 3 => {
+                        ResponseTemplate::new(200).set_body_json(quote("600000", timestamp, 1000))
+                    }
+                    5 => ResponseTemplate::new(200).set_body_json(quote(
+                        "600000",
+                        timestamp + 1,
+                        1001,
+                    )),
+                    _ => ResponseTemplate::new(500),
+                },
+            )
+            .expect(6)
+            .mount(&server)
+            .await;
+        let mut attempts = selected(server.uri(), 6, 1);
+        let mut records = Vec::new();
+        for i in 1..=6 {
+            records.push(next_record(&mut attempts).await);
+            assert_eq!(count.load(Ordering::SeqCst), i);
+        }
+        exhausted(&mut attempts).await;
+        assert_accounting(&records, 6);
+        assert_eq!(
+            records.iter().map(|r| r.disposition).collect::<Vec<_>>(),
+            vec![
+                D::Retry,
+                D::Continue,
+                D::Retry,
+                D::Continue,
+                D::Retry,
+                D::AttemptLimit
+            ]
+        );
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| r.consecutive_transient_failures)
+                .collect::<Vec<_>>(),
+            vec![1, 0, 1, 0, 1, 0]
+        );
+        for i in [0, 2, 4] {
+            assert_eq!(records[i].outcome, O::Failed(F::Transient));
+        }
+        assert!(
+            matches!(&records[1].outcome,O::Updated(q) if q.source_timestamp.timestamp()==timestamp)
+        );
+        assert_eq!(records[3].outcome, O::Unchanged);
+        assert!(
+            matches!(&records[5].outcome,O::Updated(q) if q.source_timestamp.timestamp()==timestamp+1)
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_exhaustion_records_final_duplicate() {
+        let server = MockServer::start().await;
+        scoped("1.600000")
+            .respond_with(ResponseTemplate::new(200).set_body_json(quote("600000", stamp(), 1000)))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let mut attempts = selected(server.uri(), 2, 0);
+        let first = next_record(&mut attempts).await;
+        assert!(matches!(first.outcome, O::Updated(_)));
+        assert_eq!(first.disposition, D::Continue);
+        let last = next_record(&mut attempts).await;
+        assert_eq!(last.outcome, O::Unchanged);
+        assert_eq!(last.disposition, D::AttemptLimit);
+        assert_eq!(last.remaining_attempts, 0);
+        exhausted(&mut attempts).await;
+    }
+
+    #[tokio::test]
+    async fn final_transient_failure_distinguishes_budget_causes() {
+        for (limit, retries, expected, disposition) in [
+            (1, 8, 1, D::AttemptLimit),
+            (4, 0, 1, D::RetryLimit),
+            (2, 8, 2, D::AttemptLimit),
+            (4, 1, 2, D::RetryLimit),
+        ] {
+            let server = MockServer::start().await;
+            scoped("1.600000")
+                .respond_with(ResponseTemplate::new(502))
+                .expect(expected)
+                .mount(&server)
+                .await;
+            let mut attempts = selected(server.uri(), limit, retries);
+            let mut records = Vec::new();
+            for _ in 0..expected {
+                records.push(next_record(&mut attempts).await);
+            }
+            exhausted(&mut attempts).await;
+            assert_accounting(&records, limit);
+            for r in &records[..records.len() - 1] {
+                assert_eq!(r.outcome, O::Failed(F::Transient));
+                assert_eq!(r.disposition, D::Retry);
+            }
+            let last = records.last().unwrap();
+            assert_eq!(last.outcome, O::Failed(F::Transient));
+            assert_eq!(last.disposition, disposition);
+            assert_eq!(last.consecutive_transient_failures, expected as u8);
+        }
+    }
+
+    #[tokio::test]
+    async fn fatal_access_failure_never_uses_remaining_retry_budget() {
+        for status in [301, 401, 403, 429, 501] {
+            let server = MockServer::start().await;
+            scoped("1.600000")
+                .respond_with(ResponseTemplate::new(status).set_body_string("private-marker"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut attempts = selected(server.uri(), 4, 8);
+            let last = next_record(&mut attempts).await;
+            assert_eq!(last.outcome, O::Failed(F::Fatal));
+            assert_eq!(last.disposition, D::Fatal);
+            assert_eq!(last.remaining_attempts, 3);
+            assert_eq!(last.consecutive_transient_failures, 0);
+            assert!(!format!("{last:?}").contains("private-marker"));
+            assert!(!format!("{last:?}").contains(&server.uri()));
+            exhausted(&mut attempts).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn fatal_after_retry_retains_prior_transient_count() {
+        let server = MockServer::start().await;
+        let count = AtomicUsize::new(0);
+        scoped("1.600000")
+            .respond_with(move |_: &Request| {
+                ResponseTemplate::new(if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    503
+                } else {
+                    429
+                })
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let mut attempts = selected(server.uri(), 4, 8);
+        let first = next_record(&mut attempts).await;
+        let second = next_record(&mut attempts).await;
+        assert_eq!(first.disposition, D::Retry);
+        assert_eq!(second.outcome, O::Failed(F::Fatal));
+        assert_eq!(second.disposition, D::Fatal);
+        assert_eq!(second.consecutive_transient_failures, 1);
+        assert_eq!(second.remaining_attempts, 2);
+        exhausted(&mut attempts).await;
+    }
+
+    #[tokio::test]
+    async fn conflicting_observation_terminates_without_extra_fetch() {
+        let server = MockServer::start().await;
+        let count = AtomicUsize::new(0);
+        let timestamp = stamp();
+        scoped("1.600000")
+            .respond_with(move |_: &Request| {
+                let price = 1000 + count.fetch_add(1, Ordering::SeqCst) as i64;
+                ResponseTemplate::new(200).set_body_json(quote("600000", timestamp, price))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let mut attempts = selected(server.uri(), 4, 8);
+        let first = next_record(&mut attempts).await;
+        assert!(matches!(first.outcome, O::Updated(_)));
+        let second = next_record(&mut attempts).await;
+        assert_eq!(second.outcome, O::Failed(F::Fatal));
+        assert_eq!(second.disposition, D::Fatal);
+        exhausted(&mut attempts).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_after_retry_does_not_spawn_background_requests() {
+        let server = MockServer::start().await;
+        scoped("1.600000")
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut attempts = selected(server.uri(), 4, 8);
+        let first = next_record(&mut attempts).await;
+        assert_eq!(first.disposition, D::Retry);
+        drop(attempts);
+        tokio::time::sleep(INTERVAL + Duration::from_millis(50)).await;
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_budgets_are_refused_before_network() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        for (attempts, retries) in [(0, 0), (1025, 0), (1, 9)] {
+            assert!(
+                poller(server.uri(), "600000", Venue::Sse)
+                    .into_attempt_stream(attempts, retries)
+                    .is_err()
+            );
+        }
+        // Construct but do not poll the maximum permitted budget.
+        drop(selected(server.uri(), 1024, 8));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn pending_deadline_does_not_create_an_attempt_record() {
+        let server = MockServer::start().await;
+        scoped("1.600000")
+            .respond_with(ResponseTemplate::new(200).set_body_json(quote("600000", stamp(), 1000)))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let mut p = poller(server.uri(), "600000", Venue::Sse);
+        assert!(matches!(
+            p.poll().await.unwrap(),
+            QuotePollOutcome::Updated(_)
+        ));
+        let mut attempts = p.into_attempt_stream(1, 0).unwrap();
+        // Cancelling next() while it waits does not make the underlying
+        // unfold future disappear; resuming the stream completes it.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), attempts.next())
+                .await
+                .is_err()
+        );
+        let r = next_record(&mut attempts).await;
+        assert_eq!(r.ordinal, 1);
+        assert_eq!(r.outcome, O::Unchanged);
+        assert_eq!(r.disposition, D::AttemptLimit);
+        exhausted(&mut attempts).await;
+    }
+}
