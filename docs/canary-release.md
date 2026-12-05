@@ -133,6 +133,82 @@ supervisor, atomic binary/config switching, shutdown and reconciliation,
 and independently qualified execution fencing. Do not infer authorization
 from a successful retry.
 
+## Atomic independent approval for shadow policy transitions
+
+`scripts/canary_approval.py` can verify two independent Ed25519 signatures, but
+its standalone verification result is observation-only. It does not authorize a
+later journal write. For an approval-gated policy change, use
+`scripts/canary_authorized_release.py`: it reconstructs the exact current
+promotion or rollback intent, checks that it is byte-for-byte the command in
+the signed statement, verifies the actor and reviewer signatures against the
+pinned registry, and repeats that verification immediately before the SQLite
+transaction commits. The selected executable and configuration are also
+verified before commit. A stale generation, changed command, expired approval,
+invalid signature, artifact mutation or changed receipt refuses the transition
+without advancing the policy generation.
+
+The read-only `approval-command` subcommand emits the exact command for the
+current policy state. Extract its `command` member as the input to the existing
+`canary_approval.py prepare` workflow; the operation ID used to prepare the
+statement must be the same ID used by the final authorized transition. Sign the
+actor and reviewer messages independently using their distinct role domains,
+then pass the statement, pinned registry, public keys and signatures to the
+coordinator. Keep every input, key and signature in a private directory; never
+put private keys in the registry or journal. This is the intended operator path
+when independent approval is required; plain `canary_release.py promote` and
+`rollback` remain unauthenticated local policy primitives and must not be used
+as substitutes for this gate.
+
+Example promotion flow (the signing steps are intentionally performed by the
+separate actor and reviewer):
+
+```sh
+python3 scripts/canary_authorized_release.py \
+  --database /private/canary.db --genesis-release /private/genesis.json \
+  --artifact-root /private/releases approval-command --kind promote \
+  --actor operator-a --reviewer operator-b --health /private/health.json \
+  > /private/approval-request.json
+jq -c '.command' /private/approval-request.json > /private/approval-command.json
+python3 scripts/canary_approval.py --registry /private/registry.json \
+  --registry-sha256 "$REGISTRY_SHA256" prepare \
+  --database /private/canary.db --genesis-release /private/genesis.json \
+  --operation promote-43 --command /private/approval-command.json \
+  --lifetime 60 > /private/statement.json
+# Each signer obtains its role-specific message and signs it independently.
+python3 scripts/canary_approval.py --registry /private/registry.json \
+  --registry-sha256 "$REGISTRY_SHA256" message \
+  --statement /private/statement.json --role actor > /private/actor.message
+python3 scripts/canary_approval.py --registry /private/registry.json \
+  --registry-sha256 "$REGISTRY_SHA256" message \
+  --statement /private/statement.json --role reviewer > /private/reviewer.message
+# The signatures are supplied after independent offline signing.
+python3 scripts/canary_authorized_release.py \
+  --database /private/canary.db --genesis-release /private/genesis.json \
+  --artifact-root /private/releases promote --operation promote-43 \
+  --actor operator-a --reviewer operator-b --health /private/health.json \
+  --registry /private/registry.json --registry-sha256 "$REGISTRY_SHA256" \
+  --statement /private/statement.json \
+  --actor-key /private/actor.pub --actor-signature /private/actor.sig \
+  --reviewer-key /private/reviewer.pub --reviewer-signature /private/reviewer.sig
+```
+
+For rollback, use `approval-command --kind rollback`, prepare a statement with
+the same operation ID intended for the final `rollback` invocation, and omit
+`--health` from both rollback commands. The coordinator derives and signs the
+exact rollback target from the locked policy state; callers cannot substitute
+an arbitrary target. Exact operation retries return the original approval and
+artifact receipts as historical evidence without re-verifying or changing the
+journal. The stored approval receipt binds the operation, policy generation,
+statement and decision digests, registry digest, review time and distinct signer
+key/signature digests. Journal replay validates its schema, policy binding and
+non-authorization claims. The journal is still a local SQLite policy record,
+not a tamper-proof audit store; retain the signed statement and source
+signatures separately for independent verification.
+
+This coordinator remains shadow-policy-only. It always reports
+`deployment_authorized=false`; neither a valid signature nor a committed policy
+transition switches a live process, routes live cohorts or authorizes trading.
+
 ## Qualification
 
 ```sh

@@ -95,6 +95,50 @@ def validate_artifact_verification(value, selected):
     return value
 
 
+def validate_approval_verification(value, state, now):
+    """Validate the compact receipt produced by the independent signer gate."""
+    fields = {"version", "operation", "namespace", "generation", "statement_sha256",
+              "decision_sha256", "registry_sha256", "state_sha256", "reviewed_at",
+              "signatures", "approval_verified", "deployment_authorized", "journal_mutated"}
+    require(type(value) is dict and set(value) == fields,
+            "invalid approval verification receipt")
+    require(type(value["version"]) is int and value["version"] == 1
+            and type(value["operation"]) is str and IDENT.fullmatch(value["operation"])
+            and type(value["namespace"]) is str and IDENT.fullmatch(value["namespace"]),
+            "invalid approval receipt identity")
+    require(type(value["generation"]) is int and value["generation"] == state["generation"]
+            and type(value["reviewed_at"]) is int and value["reviewed_at"] == now,
+            "approval receipt generation or time mismatch")
+    for key in ("statement_sha256", "decision_sha256", "registry_sha256", "state_sha256"):
+        require(type(value[key]) is str and HEX.fullmatch(value[key]),
+                "invalid approval receipt digest")
+    state_digest = hashlib.sha256((canonical(state) + "\n").encode("ascii")).hexdigest()
+    require(value["state_sha256"] == state_digest,
+            "approval receipt does not bind current policy")
+    signatures = value["signatures"]
+    require(type(signatures) is dict and set(signatures) == {"actor", "reviewer"},
+            "invalid approval signatures")
+    identities, keys = set(), set()
+    for role in ("actor", "reviewer"):
+        item = signatures[role]
+        require(type(item) is dict and set(item) == {"identity", "key_sha256", "signature_sha256"}
+                and type(item["identity"]) is str and IDENT.fullmatch(item["identity"]),
+                "invalid approval signature identity")
+        identities.add(item["identity"])
+        for key in ("key_sha256", "signature_sha256"):
+            require(type(item[key]) is str and HEX.fullmatch(item[key]),
+                    "invalid approval signature digest")
+            if key == "key_sha256":
+                keys.add(item[key])
+    require(len(identities) == 2 and len(keys) == 2,
+            "independent actor and reviewer required")
+    require(value["approval_verified"] is True
+            and value["deployment_authorized"] is False
+            and value["journal_mutated"] is False,
+            "invalid approval receipt claims")
+    return value
+
+
 def transition(state, command, now):
     require(number(now, state["updated"], 2**63 - 1), "clock regression")
     require(isinstance(command, dict), "invalid command")
@@ -107,8 +151,10 @@ def transition(state, command, now):
     }
     require(isinstance(kind, str) and kind in extra, "invalid command kind")
     expected_fields = fields | extra[kind]
-    require(set(command) in (expected_fields, expected_fields | {"artifact_verification"}),
-            "invalid command fields")
+    allowed = (expected_fields, expected_fields | {"artifact_verification"},
+               expected_fields | {"approval_verification"},
+               expected_fields | {"artifact_verification", "approval_verification"})
+    require(set(command) in allowed, "invalid command fields")
     require(type(command["generation"]) is int and command["generation"] == state["generation"], "stale generation")
     actor = command["actor"]
     require(isinstance(actor, str) and IDENT.fullmatch(actor), "invalid actor")
@@ -139,6 +185,9 @@ def transition(state, command, now):
     if "artifact_verification" in command:
         selected = result["candidate"] if kind == "stage" else result["stable"]
         validate_artifact_verification(command["artifact_verification"], selected)
+    if "approval_verification" in command:
+        require(kind in ("promote", "rollback"), "approval is only valid for promotion or rollback")
+        validate_approval_verification(command["approval_verification"], state, now)
     result.update(generation=state["generation"] + 1, updated=now)
     return result
 
@@ -226,6 +275,9 @@ class Journal:
             command = json.loads(encoded, object_pairs_hook=unique_pairs)
             require(canonical(command) == encoded, "noncanonical command")
             state = transition(state, command, at)
+            if "approval_verification" in command:
+                require(command["approval_verification"]["operation"] == op,
+                        "approval operation does not match journal event")
             require(canonical(state) == retained, "journal replay mismatch")
         return state
 
@@ -265,7 +317,8 @@ class Journal:
             db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)", (updated["generation"], operation, encoded, now, canonical(updated)))
             return {"historical_retry": False, "decision_state": updated, "current_state": updated}
 
-    def apply_intent(self, operation, intent, now, *, precommit_check=None):
+    def apply_intent(self, operation, intent, now, *, precommit_check=None,
+                     authorization_check=None):
         """Apply a typed operator intent against the current generation.
 
         Rollback resolves its exact target under the same SQLite write lock as
@@ -294,7 +347,8 @@ class Journal:
                         "operation identity conflict")
                 return {"historical_retry": True, "decision_state": json.loads(prior[1]),
                         "current_state": current,
-                        "artifact_verification": previous.get("artifact_verification")}
+                        "artifact_verification": previous.get("artifact_verification"),
+                        "approval_verification": previous.get("approval_verification")}
             require(current["generation"] < 10000, "journal capacity exhausted")
             command = dict(intent, generation=current["generation"])
             if kind == "rollback":
@@ -302,6 +356,14 @@ class Journal:
                 require(target is not None, "no rollback target")
                 command["target"] = target
             updated = transition(current, command, now)
+            approval_receipt = None
+            if authorization_check is not None:
+                approval_receipt = authorization_check(current, dict(command), updated)
+                require(isinstance(approval_receipt, dict), "approval verifier returned no receipt")
+                command["approval_verification"] = approval_receipt
+                verified_updated = transition(current, command, now)
+                require(verified_updated == updated, "approval receipt changed policy selection")
+                updated = verified_updated
             verification = None
             if precommit_check is not None:
                 verification = precommit_check(updated)
@@ -316,11 +378,17 @@ class Journal:
                        (updated["generation"], operation, encoded, now, canonical(updated)))
             # Re-hash the exact selected release before SQLite commits and
             # compare the second observation with the journaled byte receipt.
+            if authorization_check is not None:
+                retry_command = {key: value for key, value in command.items()
+                                 if key not in ("approval_verification", "artifact_verification")}
+                require(authorization_check(current, retry_command, updated) == approval_receipt,
+                        "approval evidence changed before journal commit")
             if precommit_check is not None:
                 require(precommit_check(updated) == verification,
                         "artifact changed before journal commit")
             return {"historical_retry": False, "decision_state": updated,
-                    "current_state": updated, "artifact_verification": verification}
+                    "current_state": updated, "artifact_verification": verification,
+                    "approval_verification": approval_receipt}
 
 
 def read_document(path):
