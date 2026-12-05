@@ -13,7 +13,8 @@ import tempfile
 MAX_PUBLIC_KEY_BYTES = 4096
 ED25519_SIGNATURE_BYTES = 64
 ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
-REVIEW_DOMAINS = {"postgres_backup_retention", "postgres_recovery_objectives"}
+REVIEW_DOMAINS = {"postgres_backup_retention", "postgres_recovery_objectives",
+                 "s3_object_lock_retention"}
 
 
 def require(condition, reason):
@@ -155,4 +156,9 @@ def retention_review_message(policy_sha256, inventory_sha256, as_of):
 
 def recovery_objective_review_message(policy_sha256, receipt_sha256, as_of):
     return review_message("postgres_recovery_objectives", policy_sha256,
+                          receipt_sha256, as_of)
+
+
+def object_lock_review_message(policy_sha256, receipt_sha256, as_of):
+    return review_message("s3_object_lock_retention", policy_sha256,
                           receipt_sha256, as_of)

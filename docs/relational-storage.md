@@ -675,3 +675,49 @@ deployment's incident and recovery records:
   }
 }
 ```
+
+## S3 Object Lock and off-site replica review
+
+The offline `scripts/verify_s3_object_lock_retention.py` checker reviews a
+separately captured S3 Object Lock receipt against the exact digest-pinned
+PostgreSQL/ClickHouse backup inventory. It refuses unversioned buckets,
+missing Object Lock, non-COMPLIANCE object retention, insufficient remaining
+retention, an unapproved replica bucket, incomplete per-object replication,
+or a replica whose version, byte count, digest, or own COMPLIANCE retention is
+not independently recorded. The receipt must cover exactly the two database
+artifacts in every inventory pair; extra, missing, duplicated, or substituted
+objects are rejected. Optional Ed25519 approval uses a domain-separated
+signature over the policy digest, receipt digest, and review time.
+
+Capture the source and destination bucket versioning, Object Lock configuration
+and replication configuration with read-only `aws s3api get-bucket-versioning`,
+`get-object-lock-configuration`, and `get-bucket-replication` calls. For every
+inventory object version, capture `head-object`, `get-object-retention`, and
+`get-object-legal-hold`; repeat the object/version checks against the configured
+replica bucket after replication reports `COMPLETED`. Build the receipt from
+those exact responses, recording source and replica version IDs, byte counts,
+checksums, retention modes/deadlines and legal-hold states. Pin the receipt and
+policy digests independently before review:
+
+```sh
+python3 -B scripts/verify_s3_object_lock_retention.py \\
+  --policy retention-policy.json --policy-sha256 "$POLICY_SHA256" \\
+  --inventory backup-inventory.json --inventory-sha256 "$INVENTORY_SHA256" \\
+  --receipt s3-object-lock-receipt.json --receipt-sha256 "$RECEIPT_SHA256" \\
+  --as-of "$REVIEW_EPOCH"
+```
+
+The checker is deliberately offline: it does not call AWS, mutate retention,
+change legal holds, delete objects, or establish that the capture operator
+queried the genuine intended account. Preserve raw command outputs, account and
+role identity, region, bucket ARN, request IDs, and capture provenance alongside
+the normalized receipt. Reviewer authentication is separate from production
+qualification. Even a passing signed review reports
+`production_qualified: false` and `deletion_authorized: false`; it is not a
+retention controller or a substitute for restore drills and deployment review.
+
+The S3 Object Lock receipt policy also pins the source AWS account ID, region and
+bucket ARN, together with the expected replica account, region and bucket ARN.
+Cross-account and cross-region replication are independently required by
+policy and are verified against those exact identities; bucket names alone do
+not establish an off-site destination.
