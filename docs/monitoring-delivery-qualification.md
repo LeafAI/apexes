@@ -87,3 +87,40 @@ No external delivery, live end-to-end Prometheus-to-pager integration,
 production inhibition policy, operator acknowledgement, HA or deployment
 authorization is claimed. The local host and executable are trusted;
 loopback is not a sandbox against other local processes.
+
+## Retry after a temporary webhook receiver failure (#244)
+
+The retry drill uses the same pinned Alertmanager binary and loopback-only
+webhook parser as the routing drill. It submits a synthetic page for engine A
+and a warning for engine B through the local v2 API. The test policy has no
+inhibition, a 15-second group interval and a one-hour repeat interval; these
+are qualification parameters, not deployment settings. The entire exercise
+is bounded to 80 seconds, plus process startup and teardown.
+
+For each of the page's firing and resolved phases, the receiver deliberately
+returns HTTP 503 to the first two valid requests, then HTTP 200. The warning
+route returns HTTP 200 without consuming the page's failure budget. Before
+resolution is submitted, both firing phases must have received a 200 from the
+fixture. Each subsequent resolved phase must preserve its original start time
+and satisfy the chosen resolution boundary. All selected retry attempts must
+preserve the same route, instance, alert, status and lifecycle timestamps.
+Malformed payloads return 400 and invalidate the entire run rather than
+consume a synthetic failure. The attempt limit is shared across both routes
+and both lifecycle phases; concurrent requests cannot race the failure budget.
+
+Run locally against the same trusted release:
+
+```sh
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_alertmanager_retry.py -v
+python3 -B scripts/qualify_alertmanager_retry.py --alertmanager /path/to/alertmanager
+```
+
+The receipt binds the generated configuration by SHA-256 and records the
+selected response sequences, identities, lifecycle times and counts of 503
+and 200 responses separately. A 200 records the fixture's response decision,
+not proof of a remote consumer's durable commit. Further identical successful
+attempts are retained rather than silently deduplicated. The test does not
+establish exactly-once delivery, recovery across process restart, durable
+notification storage, arbitrary HTTP error retry semantics, external paging,
+or production deployment readiness. No external destination or real trading
+process is used.

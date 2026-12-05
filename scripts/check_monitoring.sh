@@ -96,3 +96,7 @@ python3 -B scripts/qualify_monitoring_chain.py --prometheus "$tmp/prometheus" --
 # Preserve the real one-minute hold durations; do not rewrite alert rules.
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_monitoring_outages.py -v
 python3 -B scripts/qualify_monitoring_outages.py --prometheus "$tmp/prometheus" --alertmanager "$tmp/alertmanager"
+
+# Deliberate synthetic webhook 503 responses must not count as delivery.
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_alertmanager_retry.py -v
+python3 -B scripts/qualify_alertmanager_retry.py --alertmanager "$tmp/alertmanager"
