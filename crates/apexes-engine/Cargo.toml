@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 async-nats = { version = "=0.53.0", default-features = false, features = ["jetstream", "ring", "nuid", "server_2_10"] }
 apexes-backtest = { path = "../apexes-backtest" }
+apexes-ems = { path = "../apexes-ems" }
 apexes-core = { path = "../apexes-core" }
 apexes-gateway-binance = { path = "../apexes-gateway-binance" }
 apexes-live-trading = { path = "../apexes-live-trading" }

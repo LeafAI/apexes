@@ -5,6 +5,7 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+apexes-oms = { path = "../apexes-oms" }
 apexes-strategy = { path = "../apexes-strategy" }
 apexes-storage = { path = "../apexes-storage" }
 apexes-optimize = { path = "../apexes-optimize" }

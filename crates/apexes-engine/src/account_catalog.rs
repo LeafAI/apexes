@@ -341,6 +341,13 @@ impl AccountCatalog {
     /// Apply the immutable first migration once under a schema-specific lock.
     /// Unknown versions and changed migration bytes are refused.
     pub async fn new(pool: PgPool) -> Result<Self, CatalogError> {
+        Self::migrate_schema(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    /// Apply catalog DDL and its immutable checksum ledger without creating
+    /// a runtime catalog handle.
+    pub async fn migrate_schema(pool: &PgPool) -> Result<(), CatalogError> {
         let mut tx = pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
@@ -367,6 +374,66 @@ impl AccountCatalog {
                 .execute(&mut *tx)
                 .await?;
             }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Open a pre-migrated catalog using the OMS-verified least-privilege
+    /// runtime principal. This path is read-only during initialization.
+    pub async fn new_runtime(pool: PgPool) -> Result<Self, CatalogError> {
+        apexes_oms::verify_postgres_runtime_role(
+            &pool,
+            &["apexes_catalog_accounts", "apexes_catalog_configs"],
+            &[],
+            &["apexes_catalog_migration"],
+        )
+        .await
+        .map_err(|_| CatalogError::Migration)?;
+        let mut tx = pool.begin().await?;
+        let table_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM information_schema.tables
+             WHERE table_schema=current_schema() AND table_name=ANY($1::text[])",
+        )
+        .bind([
+            "apexes_catalog_migration",
+            "apexes_catalog_accounts",
+            "apexes_catalog_configs",
+        ])
+        .fetch_one(&mut *tx)
+        .await?;
+        let columns: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM information_schema.columns
+             WHERE table_schema=current_schema() AND
+               ((table_name='apexes_catalog_migration' AND column_name IN ('singleton','version','sha256')) OR
+                (table_name='apexes_catalog_accounts' AND column_name IN ('account_id','network','credentials_ref')) OR
+                (table_name='apexes_catalog_configs' AND column_name IN ('account_id','revision','payload','sha256')))",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let constraints: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_catalog.pg_constraint c
+             JOIN pg_catalog.pg_class t ON t.oid=c.conrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+             WHERE n.nspname=current_schema() AND t.relname=ANY($1::text[])",
+        )
+        .bind([
+            "apexes_catalog_migration",
+            "apexes_catalog_accounts",
+            "apexes_catalog_configs",
+        ])
+        .fetch_one(&mut *tx)
+        .await?;
+        let migration: Option<(i64, String)> =
+            sqlx::query_as("SELECT version,sha256 FROM apexes_catalog_migration WHERE singleton")
+                .fetch_optional(&mut *tx)
+                .await?;
+        if table_count != 3
+            || columns != 10
+            || constraints != 12
+            || migration != Some((1, sha256(MIGRATION.as_bytes())))
+        {
+            return Err(CatalogError::Migration);
         }
         tx.commit().await?;
         Ok(Self { pool })

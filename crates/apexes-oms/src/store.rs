@@ -38,7 +38,10 @@ mod migrations;
 #[path = "parent_capital.rs"]
 mod parent_capital;
 use crate::schema::{FillRow, OrderRow};
-pub(crate) use migrations::apply_schema_migrations;
+pub(crate) use migrations::{apply_schema_migrations, verify_existing_schema, verify_runtime_role};
+pub use migrations::{
+    parse_runtime_role_setting, postgres_runtime_role_required, verify_runtime_role_for_objects,
+};
 
 /// Durable submission state, separate from the exchange order lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +265,107 @@ impl OrderStore {
         store.connected_identity = Some(expected.clone());
         store.identity_gate = gate;
         Ok(store)
+    }
+
+    /// Apply OMS schema migrations without opening a trading store or
+    /// performing parent-capital recovery. Intended for the deployment-only
+    /// migration binary, never for a runtime session.
+    pub async fn migrate_schema(url: &str) -> Result<(), OmsError> {
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(url)
+            .await
+            .map_err(|_| OmsError::ConnectionFailed {
+                reason: "PostgreSQL migration connection unavailable".into(),
+            })?;
+        apply_schema_migrations(&pool).await?;
+        pool.close().await;
+        Ok(())
+    }
+
+    /// Connect to a pre-migrated schema with a restricted DML-only role.
+    /// Unlike `new_qualified`, this constructor never attempts DDL or schema
+    /// migration. A separate deployment principal must apply migrations.
+    pub async fn new_runtime(
+        url: &str,
+        expected: &ConnectedDatabaseIdentity,
+    ) -> Result<Self, OmsError> {
+        Self::new_runtime_with_health(url, expected, None).await
+    }
+
+    /// Least-privilege counterpart to `new_qualified_with_health` for a
+    /// schema already migrated by a separate deployment principal.
+    pub async fn new_runtime_with_health(
+        url: &str,
+        expected: &ConnectedDatabaseIdentity,
+        gate: Option<std::sync::Arc<crate::KillSwitch>>,
+    ) -> Result<Self, OmsError> {
+        if Self::inspect_connected_database(url).await.ok().as_ref() != Some(expected) {
+            if let Some(gate) = &gate {
+                gate.fault("OMS connected database identity refused");
+            }
+            return Err(OmsError::InvalidRow {
+                reason: "connected database identity mismatch".into(),
+            });
+        }
+        let connect_expected = expected.clone();
+        let checkout_expected = expected.clone();
+        let connect_gate = gate.clone();
+        let checkout_gate = gate.clone();
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .after_connect(move |connection, _| {
+                let expected = connect_expected.clone();
+                let gate = connect_gate.clone();
+                Box::pin(async move {
+                    if expected.verify_connection(connection).await.is_err() {
+                        if let Some(gate) = gate {
+                            gate.fault("OMS connected database identity refused");
+                        }
+                        return Err(sqlx::Error::Protocol(
+                            "connected database identity mismatch".into(),
+                        ));
+                    }
+                    Ok(())
+                })
+            })
+            .before_acquire(move |connection, _| {
+                let expected = checkout_expected.clone();
+                let gate = checkout_gate.clone();
+                Box::pin(async move {
+                    if expected.verify_connection(connection).await.is_err() {
+                        if let Some(gate) = gate {
+                            gate.fault("OMS connected database identity refused");
+                        }
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })
+            })
+            .connect(url)
+            .await
+            .map_err(|_| OmsError::ConnectionFailed {
+                reason: "restricted PostgreSQL runtime connection unavailable".into(),
+            })?;
+        if verify_existing_schema(&pool).await.is_err() || verify_runtime_role(&pool).await.is_err()
+        {
+            pool.close().await;
+            if let Some(gate) = &gate {
+                gate.fault("OMS least-privilege database preflight refused");
+            }
+            return Err(OmsError::InvalidRow {
+                reason: "OMS schema or least-privilege runtime role refused".into(),
+            });
+        }
+        Self::recover_parent_capital(&pool).await?;
+        Ok(Self {
+            pool,
+            inventory_lease: None,
+            inventory_owner: None,
+            checkpoint_database_sha256: sha2::Sha256::digest(url.as_bytes()).into(),
+            connected_identity: Some(expected.clone()),
+            identity_gate: gate,
+        })
     }
 
     async fn initialize(url: &str, pool: PgPool) -> Result<Self, OmsError> {
