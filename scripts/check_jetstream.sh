@@ -20,12 +20,22 @@ python3 -m zipfile -e "$tmp/client.whl" "$tmp/site"
 PYTHONPATH="$tmp/site" python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_jetstream_example_contract.py
 PYTHONPATH="$tmp/site" python3 -B -m unittest discover -s scripts -p test_jetstream_replay_readiness.py
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_jetstream_drills.py
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_jetstream_baseline.py
 PYTHONPATH="$tmp/site" python3 -B -m unittest discover -s scripts -p test_qualify_jetstream_remote.py
 PYTHONPATH="$tmp/site" python3 -B -m unittest discover -s scripts -p test_jetstream_external_bundle.py
-PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream.py --nats-server "$tmp/nats-server"
-PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream_replicas.py --nats-server "$tmp/nats-server"
-PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream_scopes.py --nats-server "$tmp/nats-server"
-PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream_acl.py --nats-server "$tmp/nats-server"
+PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream.py --nats-server "$tmp/nats-server" | tee "$tmp/baseline.json"
+PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream_replicas.py --nats-server "$tmp/nats-server" | tee "$tmp/replicas.json"
+PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream_scopes.py --nats-server "$tmp/nats-server" | tee "$tmp/scopes.json"
+PYTHONPATH="$tmp/site" python3 scripts/qualify_jetstream_acl.py --nats-server "$tmp/nats-server" | tee "$tmp/acl.json"
+# Verify the exact four synthetic outputs against the selected examples.
+selected_digest() {
+    sha256sum "$1" | cut -d ' ' -f 1
+}
+python3 -B scripts/review_jetstream_baseline.py --example-root deploy/jetstream \
+    --baseline "$tmp/baseline.json" "$(selected_digest "$tmp/baseline.json")" \
+    --replicas "$tmp/replicas.json" "$(selected_digest "$tmp/replicas.json")" \
+    --scopes "$tmp/scopes.json" "$(selected_digest "$tmp/scopes.json")" \
+    --acl "$tmp/acl.json" "$(selected_digest "$tmp/acl.json")"
 if [[ "${1:-}" == --rust ]]; then
     command -v openssl >/dev/null
     APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-message-bus --locked --test jetstream_connection -- --ignored --test-threads=1
@@ -71,9 +81,6 @@ if [[ "${2:-}" == --partition || "${1:-}" == --partition ]]; then
     command -v openssl >/dev/null
     run_partition scripts/qualify_jetstream_remote.py --nats-server "$tmp/nats-server" | tee "$tmp/python-tls.json"
     run_partition scripts/test_jetstream_external_preflight.py --nats-server "$tmp/nats-server"
-    selected_digest() {
-        sha256sum "$1" | cut -d ' ' -f 1
-    }
     review_args=(--partition "$tmp/partition.json" "$(selected_digest "$tmp/partition.json")"
                  --python-tls "$tmp/python-tls.json" "$(selected_digest "$tmp/python-tls.json")")
     if [[ -n "${remote_worker:-}" ]]; then
