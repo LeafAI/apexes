@@ -5922,8 +5922,11 @@ impl apexes_oms::SpotEvidenceSource for LineageAccountSource {
         Ok(if after { self.after } else { 0 })
     }
     async fn account_open_orders(&self) -> Result<Vec<apexes_oms::SpotOpenOrderEvidence>, String> {
-        self.calls.lock().unwrap().push("open_inventory");
-        Ok((0..self.after)
+        let mut calls = self.calls.lock().unwrap();
+        let after = calls.contains(&"wallet");
+        calls.push("open");
+        drop(calls);
+        Ok((0..if after { self.after } else { 0 })
             .map(|index| apexes_oms::SpotOpenOrderEvidence {
                 client_order_id: format!("manual-{index}"),
                 exchange_order_id: (index + 1).to_string(),
