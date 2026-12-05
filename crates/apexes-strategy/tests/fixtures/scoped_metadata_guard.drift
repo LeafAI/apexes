@@ -1,0 +1,17 @@
+// Deliberately accepts absent market metadata: the host owns scope admission.
+// All supported state domains advance only on admitted callbacks.
+export let calls = 0;
+function on_market_event(event, ctx) {
+    if (event.type != "trade") { return []; }
+    calls = calls + 1;
+    let count = ctx.state_get("count", 0) + 1;
+    ctx.state_set("count", count);
+    let mean = ctx.indicators.sma("mean", 2, event.price);
+    let permitted = ctx.time.try_cooldown("entry", 1000);
+    let hot = param("hot", 1);
+    if (!permitted || mean == null) { return []; }
+    return [{
+        symbol: event.symbol, venue: event.venue, asset_class: "spot",
+        side: "buy", order_type: "market", quantity: count + calls + mean + hot,
+    }];
+}
