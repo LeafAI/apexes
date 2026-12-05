@@ -47,3 +47,44 @@ throughput or recovery of downstream state. Production sizing and
 monitoring, Rust integration, replay/checkpoint protocol, operational
 deployment and independent review remain separate gates. No live
 exchange or existing bus was contacted.
+
+## Selected baseline evidence review
+
+The ordinary single-host qualification now checks the four successful
+synthetic JSON outputs together: baseline replay, three-replica failover,
+network-scoped streams, and ACL isolation. The offline reviewer also
+accepts explicitly selected receipt paths and their trusted SHA-256
+digests, together with the original example directory:
+
+```sh
+python3 -B scripts/review_jetstream_baseline.py \
+  --example-root /path/to/retained/jetstream-examples \
+  --baseline /path/to/baseline.json "$BASELINE_SHA256" \
+  --replicas /path/to/replicas.json "$REPLICAS_SHA256" \
+  --scopes /path/to/scopes.json "$SCOPES_SHA256" \
+  --acl /path/to/acl.json "$ACL_SHA256"
+```
+
+All four receipt roles are mandatory; a digest must come from a separately
+trusted selection, not from an arbitrary replacement file. CI derives
+the digests from fresh successful outputs for compatibility testing only.
+The reviewer enforces closed receipt fields, pinned component versions,
+strict typed assertions, exact replay sequence, and distinct known
+failed/elected replica leaders. The scope and ACL summaries must reference
+the identical nine example digests. All eight JSON example contracts are
+validated, and the expected number of negative permission cases is
+recomputed from both scoped denial matrices (100 for the current
+contract). A count alone does not establish individual denial events.
+
+The account include is checked for exact selected bytes and UTF-8 with
+no NUL bytes, not interpreted as a NATS policy. The actual broker drill
+remains responsible for validating permission semantics. The verifier
+holds all four receipt descriptors and nine example descriptors through
+the semantic checks and final streaming content/identity checks. It
+refuses linked, missing, replaced, or modified selections; this is not an
+atomic filesystem snapshot or protection against a hostile local host.
+Use private, quiescent evidence directories. No service is started by
+the offline verifier. A positive report is not attestation of producer
+authenticity, independent execution, physical multi-host recovery,
+production sizing, or permission to deploy. Partition and remote TLS
+receipt review remains a separate exercise; issue #240 stays in progress.

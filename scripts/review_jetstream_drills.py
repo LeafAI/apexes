@@ -103,10 +103,11 @@ def parse(raw, selected, kind):
 class Leaf:
     """A singly linked selected receipt and its containing directory."""
 
-    def __init__(self, stack, path, selected):
+    def __init__(self, stack, path, selected, *, max_bytes=MAX_RECEIPT):
         require(digest(selected), "invalid selected digest")
         self.path = Path(path).absolute()
         self.selected = selected
+        self.max_bytes = max_bytes
         self.parent = open_directory(self.path.parent)
         stack.callback(os.close, self.parent)
         self.parent_before = identity(os.fstat(self.parent))
@@ -116,7 +117,7 @@ class Leaf:
         info = os.fstat(self.fd)
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
                 "expected singly linked regular receipt")
-        require(0 < info.st_size <= MAX_RECEIPT, "receipt size outside bounds")
+        require(0 < info.st_size <= self.max_bytes, "receipt size outside bounds")
         self.before = identity(info)
         self.recheck()
 
@@ -130,7 +131,7 @@ class Leaf:
     def read(self, consume):
         self.recheck()
         os.lseek(self.fd, 0, os.SEEK_SET)
-        read_regular(self.fd, MAX_RECEIPT, consume)
+        read_regular(self.fd, self.max_bytes, consume)
         self.recheck()
 
     def bytes(self):
