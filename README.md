@@ -83,7 +83,7 @@ Strategies are written either as Rust types implementing the `Strategy` trait or
 
 ## Status
 
-[`docs/FEATURES.md`](docs/FEATURES.md) is the authoritative, row-by-row feature table (103 rows; currently 54 done, 27 in progress, 10 planned, 11 not started, 1 deferred). [`docs/PLAN.md`](docs/PLAN.md) tracks what is being built now and next.
+[`docs/FEATURES.md`](docs/FEATURES.md) is the authoritative, row-by-row feature table (103 rows; currently 56 done, 32 in progress, 7 planned, 7 not started, 1 deferred). [`docs/PLAN.md`](docs/PLAN.md) tracks what is being built now and next.
 
 **Implemented**
 - Binance Spot market data, ClickHouse historical storage, tick-level backtesting with matching simulation and cost models.
@@ -91,19 +91,20 @@ Strategies are written either as Rust types implementing the `Strategy` trait or
 - Pre-trade and in-trade risk controls, margin/leverage monitoring, extreme-market circuit breakers with automatic de-risking.
 - Paper trading and a live Binance trading path sharing one event loop with backtesting; OMS, EMS (execution algorithms) and multi-account tracking.
 - An in-process market-event bus, a market-data gateway with persistence and replay, a multi-process session engine, and an egui dashboard foundation with a chart engine.
-- Live-trading safety and operations groundwork: a kill switch with cancel-all and flatten, a stale-market-data watchdog, startup recovery from exchange state, crash-safe order persistence, authenticated and audited control endpoints, Prometheus metrics with alert rules and a Grafana dashboard, container images, CI, and an operations runbook ([`docs/RUNBOOK.md`](docs/RUNBOOK.md)). Several of these map to `FEATURES.md` rows 10.x and 11.x that are still marked Not Started, so the table lags the code here.
+- Live-trading safety and operations groundwork: a kill switch with cancel-all and flatten, a stale-market-data watchdog, startup recovery from exchange state, crash-safe order persistence, authenticated and audited control endpoints, Prometheus metrics with alert rules, authenticated multi-screen Grafana dashboards, container images, CI, and an operations runbook ([`docs/RUNBOOK.md`](docs/RUNBOOK.md)). Live deployment supervision, service restart and reconciliation remain unqualified.
 
 **In progress**
 - F05.01 [offline research framework](docs/research.md): immutable, schema-versioned strategy/dataset/hypothesis/configuration artifacts and reproducible experiment receipts; retained-input V1 backtest replay test. Research and V1 replay tests plus workspace build/lint pass; full-suite GPU/PostgreSQL prerequisites and CI qualification remain open. No production promotion implied.
 - Quantitative trading enhancement: reproducible strategy baseline, followed by execution reliability, accounting, realistic backtesting and Drift runtime improvements. See [feature plan](docs/superpowers/plans/2026-11-25-apexes-quantitative-enhancement.md).
 - Binance Spot **testnet** trading from the GUI (rows 9.3, 9.4): built, and verified end to end against the real Spot Test Network (launch, authenticated console, halt, stop), but not yet exercised by a human clicking through the window, with a real strategy-driven trade, or through a testnet reset. See [`docs/PLAN.md`](docs/PLAN.md) for exactly what is and is not verified. **Mainnet has never been run.**
 - A-share, H-share, US-equity and DEX market data and gateways — scaffolded, with explicit scope limits recorded in `FEATURES.md`.
+- Interactive backtest report visualization, multi-screen monitoring-wall qualification, post-trade risk/compliance reporting, PostgreSQL production recovery, and canary release/rollback policy. Each remains in progress with the specific production/visual qualification gaps documented in `FEATURES.md`.
 
 **Not started**
-- Backtest report visualization, the system monitoring wall, and order entry/cancel from the UI.
+- Order entry/cancel from the UI.
 - Distributed tracing (OpenTelemetry), high availability and disaster recovery.
-- KMS/HSM key management, TLS/mTLS, regulatory reporting, post-trade compliance.
-- A cross-machine message bus (NATS JetStream or a ring buffer; the current bus is in-process only), general PostgreSQL storage, and a shared cache.
+- KMS/HSM key management, TLS/mTLS, and full regulatory certification/report delivery.
+- A cross-machine message bus (NATS JetStream or a ring buffer; the current bus is in-process only) and a shared cache.
 
 **Platform scope:** developed and tested on macOS and Linux.
 

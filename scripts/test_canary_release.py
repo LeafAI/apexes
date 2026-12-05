@@ -14,9 +14,13 @@ from unittest.mock import patch
 import production_release_gate as gate
 import canary_release as canary_cli
 
-from canary_release import Journal, cohort, identity, read_document
+from canary_release import Journal, canonical, cohort, identity, read_document
 
-A = {"commit": "a"*40, "artifact_sha256": "a"*64, "config_sha256": "b"*64}
+A_ARTIFACT = b"stable release executable bytes"
+A_CONFIG = b"stable release runtime configuration"
+A = {"commit": "a"*40,
+     "artifact_sha256": hashlib.sha256(A_ARTIFACT).hexdigest(),
+     "config_sha256": hashlib.sha256(A_CONFIG).hexdigest()}
 B = {"commit": "b"*40, "artifact_sha256": "c"*64, "config_sha256": "d"*64}
 C = {"commit": "c"*40, "artifact_sha256": "e"*64, "config_sha256": "f"*64}
 
@@ -30,6 +34,11 @@ class CanaryTests(unittest.TestCase):
 
     def stage(self):
         return self.j.apply("stage", {"kind": "stage", "generation": 0, "actor": "operator", "release": B, "basis_points": 500}, 100)
+
+    def event_command(self, operation):
+        with self.j.connect() as db:
+            row = db.execute("SELECT command FROM events WHERE operation=?", (operation,)).fetchone()
+        return json.loads(row[0])
 
     def promote_command(self):
         return {"kind": "promote", "generation": 1, "actor": "operator", "reviewer": "reviewer",
@@ -95,6 +104,13 @@ class CanaryTests(unittest.TestCase):
         genesis.write_text(json.dumps(A))
         artifact_root = self.path.parent / "artifacts"
         artifact_root.mkdir(mode=0o700)
+        from canary_release import identity as release_identity
+        stable_bundle = artifact_root / release_identity(A)
+        stable_bundle.mkdir(mode=0o700)
+        (stable_bundle / "artifact").write_bytes(A_ARTIFACT)
+        (stable_bundle / "config").write_bytes(A_CONFIG)
+        (stable_bundle / "artifact").chmod(0o600)
+        (stable_bundle / "config").chmod(0o600)
         artifact_bytes = b"versioned candidate binary"
         config_bytes = b"versioned candidate configuration"
         candidate_release = {
@@ -102,7 +118,6 @@ class CanaryTests(unittest.TestCase):
             "artifact_sha256": hashlib.sha256(artifact_bytes).hexdigest(),
             "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
         }
-        from canary_release import identity as release_identity
         bundle = artifact_root / release_identity(candidate_release)
         bundle.mkdir(mode=0o700)
         (bundle / "artifact").write_bytes(artifact_bytes)
@@ -126,76 +141,135 @@ class CanaryTests(unittest.TestCase):
         self.assertTrue(json.loads(retried.stdout)["historical_retry"])
 
         aborted = subprocess.run(cli + ["rollback", "--operation", "abort-cli", "--actor", "operator",
-                                        "--reviewer", "reviewer"],
+                                        "--reviewer", "reviewer", "--artifact-root", str(artifact_root)],
                                  capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(aborted.stdout)["decision_state"]["stable"], A)
         retried = subprocess.run(cli + ["rollback", "--operation", "abort-cli", "--actor", "operator",
-                                        "--reviewer", "reviewer"],
+                                        "--reviewer", "reviewer", "--artifact-root", str(artifact_root)],
                                  capture_output=True, text=True, check=True)
         self.assertTrue(json.loads(retried.stdout)["historical_retry"])
         self.assertIsNone(self.j.read()["candidate"])
         self.assertEqual(self.j.read()["stable"], A)
 
-    def test_typed_cli_stage_promote_and_rollback_end_to_end(self):
-        artifact_root = self.path.parent / "versioned-releases"
+    def prepare_cli_flow(self, prefix):
+        artifact_root = self.path.parent / f"{prefix}-artifacts"
         artifact_root.mkdir(mode=0o700)
-        artifact_bytes = b"release candidate executable bytes"
-        config_bytes = b"release candidate runtime configuration"
-        candidate = {
-            "commit": "e" * 40,
-            "artifact_sha256": hashlib.sha256(artifact_bytes).hexdigest(),
-            "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
-        }
         from canary_release import identity as release_identity
+        stable_bundle = artifact_root / release_identity(A)
+        stable_bundle.mkdir(mode=0o700)
+        for name, raw in (("artifact", A_ARTIFACT), ("config", A_CONFIG)):
+            path = stable_bundle / name
+            path.write_bytes(raw)
+            path.chmod(0o600)
+        artifact_bytes = b"release candidate executable bytes"
+        config_bytes = b"release candidate config bytes"
+        candidate = {"commit": "c" * 40,
+                     "artifact_sha256": hashlib.sha256(artifact_bytes).hexdigest(),
+                     "config_sha256": hashlib.sha256(config_bytes).hexdigest()}
         bundle = artifact_root / release_identity(candidate)
         bundle.mkdir(mode=0o700)
         for name, raw in (("artifact", artifact_bytes), ("config", config_bytes)):
             path = bundle / name
             path.write_bytes(raw)
             path.chmod(0o600)
-        genesis_path = self.path.parent / "genesis-cli.json"
-        genesis_path.write_text(json.dumps(A))
-        candidate_path = self.path.parent / "candidate-cli.json"
+        candidate_path = self.path.parent / f"{prefix}-candidate.json"
         candidate_path.write_text(json.dumps(candidate))
-        health_path = self.path.parent / "health-cli.json"
-        base = ["canary_release.py", "--database", str(self.path),
-                "--genesis-release", str(genesis_path)]
-
-        def invoke(arguments, now):
-            output = io.StringIO()
-            with patch("sys.argv", base + arguments), patch("time.time", return_value=now), \
-                    redirect_stdout(output):
-                code = canary_cli.main()
-            return code, json.loads(output.getvalue()) if output.getvalue() else None
-
-        code, staged = invoke(["stage", "--operation", "stage-flow", "--actor", "operator",
-                               "--release", str(candidate_path), "--artifact-root", str(artifact_root),
-                               "--basis-points", "250"], 100)
-        self.assertEqual(code, 0)
-        self.assertEqual(staged["decision_state"]["generation"], 1)
-        health_receipt = {
+        health_path = self.path.parent / f"{prefix}-health.json"
+        health_path.write_text(json.dumps({
             "release_id": release_identity(candidate), "generation": 1,
             "start": 100, "end": 140, "samples": 100, "errors": 1,
             "p99_ms": 800, "feed_fresh": True, "reconciled": True,
             "shadow_only": True,
-        }
-        health_path.write_text(json.dumps(health_receipt))
-        code, promoted = invoke(["promote", "--operation", "promote-flow", "--actor", "operator",
-                                 "--reviewer", "reviewer", "--health", str(health_path)], 141)
-        self.assertEqual(code, 0)
-        self.assertEqual(promoted["decision_state"]["stable"], candidate)
-        self.assertEqual(promoted["decision_state"]["previous"], A)
+        }))
+        genesis_path = self.path.parent / f"{prefix}-genesis.json"
+        genesis_path.write_text(json.dumps(A))
+        base = ["canary_release.py", "--database", str(self.path),
+                "--genesis-release", str(genesis_path)]
+        return artifact_root, stable_bundle, bundle, candidate, candidate_path, health_path, base
 
-        code, rolled_back = invoke(["rollback", "--operation", "rollback-flow", "--actor", "operator",
-                                    "--reviewer", "reviewer"], 142)
+    def invoke_cli(self, base, arguments, now):
+        output = io.StringIO()
+        with patch("sys.argv", base + arguments), patch("time.time", return_value=now), \
+                redirect_stdout(output):
+            code = canary_cli.main()
+        return code, output.getvalue()
+
+    def test_typed_cli_stage_promote_and_rollback_journal_artifact_receipts(self):
+        root, _stable, _bundle, candidate, candidate_path, health, base = self.prepare_cli_flow("typed-flow")
+        code, staged = self.invoke_cli(base, ["stage", "--operation", "stage-flow",
+            "--actor", "operator", "--release", str(candidate_path),
+            "--artifact-root", str(root), "--basis-points", "250"], 100)
         self.assertEqual(code, 0)
-        self.assertEqual(rolled_back["decision_state"]["stable"], A)
-        self.assertIsNone(rolled_back["decision_state"]["previous"])
-        code, retry = invoke(["rollback", "--operation", "rollback-flow", "--actor", "operator",
-                              "--reviewer", "reviewer"], 150)
+        self.assertEqual(json.loads(staged)["decision_state"]["generation"], 1)
+        self.assertEqual(self.event_command("stage-flow")["artifact_verification"]["release_id"],
+                         identity(candidate))
+
+        code, promoted = self.invoke_cli(base, ["promote", "--operation", "promote-flow",
+            "--actor", "operator", "--reviewer", "reviewer", "--health", str(health),
+            "--artifact-root", str(root)], 141)
         self.assertEqual(code, 0)
-        self.assertTrue(retry["historical_retry"])
-        self.assertEqual(retry["current_state"]["stable"], A)
+        self.assertEqual(json.loads(promoted)["decision_state"]["stable"], candidate)
+        self.assertEqual(self.event_command("promote-flow")["artifact_verification"]["release_id"],
+                         identity(candidate))
+
+        code, rolled_back = self.invoke_cli(base, ["rollback", "--operation", "rollback-flow",
+            "--actor", "operator", "--reviewer", "reviewer", "--artifact-root", str(root)], 142)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(rolled_back)["decision_state"]["stable"], A)
+        self.assertEqual(self.event_command("rollback-flow")["artifact_verification"]["release_id"],
+                         identity(A))
+        code, retry = self.invoke_cli(base, ["rollback", "--operation", "rollback-flow",
+            "--actor", "operator", "--reviewer", "reviewer", "--artifact-root", str(root)], 150)
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(retry)["historical_retry"])
+
+    def test_cli_promotion_reverifies_candidate_before_journal_commit(self):
+        root, _stable, bundle, candidate, candidate_path, health, base = self.prepare_cli_flow("promote-check")
+        code, _ = self.invoke_cli(base, ["stage", "--operation", "stage-check",
+            "--actor", "operator", "--release", str(candidate_path),
+            "--artifact-root", str(root), "--basis-points", "250"], 100)
+        self.assertEqual(code, 0)
+        candidate_binary = bundle / "artifact"
+        original = candidate_binary.read_bytes()
+        candidate_binary.write_bytes(b"tampered candidate")
+        code, output = self.invoke_cli(base, ["promote", "--operation", "bad-promote",
+            "--actor", "operator", "--reviewer", "reviewer", "--health", str(health),
+            "--artifact-root", str(root)], 141)
+        self.assertEqual((code, output), (1, ""))
+        self.assertEqual(self.j.read()["generation"], 1)
+        self.assertEqual(self.j.read()["stable"], A)
+        candidate_binary.write_bytes(original)
+        code, _ = self.invoke_cli(base, ["promote", "--operation", "good-promote",
+            "--actor", "operator", "--reviewer", "reviewer", "--health", str(health),
+            "--artifact-root", str(root)], 142)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.j.read()["generation"], 2)
+        self.assertEqual(self.j.read()["stable"], candidate)
+
+    def test_cli_rollback_reverifies_previous_release_before_journal_commit(self):
+        root, stable, _bundle, candidate, candidate_path, health, base = self.prepare_cli_flow("rollback-check")
+        code, _ = self.invoke_cli(base, ["stage", "--operation", "stage-rollback-check",
+            "--actor", "operator", "--release", str(candidate_path),
+            "--artifact-root", str(root), "--basis-points", "250"], 100)
+        self.assertEqual(code, 0)
+        code, _ = self.invoke_cli(base, ["promote", "--operation", "promote-rollback-check",
+            "--actor", "operator", "--reviewer", "reviewer", "--health", str(health),
+            "--artifact-root", str(root)], 141)
+        self.assertEqual(code, 0)
+        stable_binary = stable / "artifact"
+        original = stable_binary.read_bytes()
+        stable_binary.write_bytes(b"tampered rollback target")
+        code, output = self.invoke_cli(base, ["rollback", "--operation", "bad-rollback",
+            "--actor", "operator", "--reviewer", "reviewer", "--artifact-root", str(root)], 142)
+        self.assertEqual((code, output), (1, ""))
+        self.assertEqual(self.j.read()["generation"], 2)
+        self.assertEqual(self.j.read()["stable"], candidate)
+        stable_binary.write_bytes(original)
+        code, _ = self.invoke_cli(base, ["rollback", "--operation", "good-rollback",
+            "--actor", "operator", "--reviewer", "reviewer", "--artifact-root", str(root)], 143)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.j.read()["generation"], 3)
+        self.assertEqual(self.j.read()["stable"], A)
 
     def test_typed_cli_promotion_refuses_unhealthy_receipt_without_advancing(self):
         staged = self.j.apply_intent("stage-for-cli-gate", {
@@ -211,11 +285,14 @@ class CanaryTests(unittest.TestCase):
         health_path.write_text(json.dumps(health))
         genesis_path = self.path.parent / "genesis-cli.json"
         genesis_path.write_text(json.dumps(A))
+        artifact_root = self.path.parent / "empty-cli-artifacts"
+        artifact_root.mkdir(mode=0o700)
         output = io.StringIO()
         with patch("sys.argv", ["canary_release.py", "--database", str(self.path),
                                  "--genesis-release", str(genesis_path), "promote",
                                  "--operation", "bad-promote", "--actor", "operator",
-                                 "--reviewer", "reviewer", "--health", str(health_path)]), \
+                                 "--reviewer", "reviewer", "--health", str(health_path),
+                                 "--artifact-root", str(artifact_root)]), \
                 patch("time.time", return_value=141), redirect_stdout(output):
             code = canary_cli.main()
         self.assertEqual(code, 1)
@@ -357,11 +434,17 @@ class CanaryTests(unittest.TestCase):
     def test_precommit_artifact_change_rolls_back_the_policy_transaction(self):
         checks = 0
 
-        def changing_artifact():
+        def changing_artifact(state):
             nonlocal checks
             checks += 1
             if checks == 2:
                 raise ValueError("candidate artifact changed before commit")
+            selected = state["candidate"]
+            return {
+                "release_id": identity(selected),
+                "artifact": {"bytes": 10, "sha256": selected["artifact_sha256"]},
+                "config": {"bytes": 10, "sha256": selected["config_sha256"]},
+            }
 
         with self.assertRaisesRegex(ValueError, "changed before commit"):
             self.j.apply_intent("stage-race", {
@@ -371,6 +454,95 @@ class CanaryTests(unittest.TestCase):
         self.assertEqual(self.j.read()["generation"], 0)
         with self.j.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0)
+
+    def test_artifact_verification_receipt_is_replayed_and_bound_to_selected_release(self):
+        receipt = {
+            "release_id": identity(B),
+            "artifact": {"bytes": 10, "sha256": B["artifact_sha256"]},
+            "config": {"bytes": 20, "sha256": B["config_sha256"]},
+        }
+        result = self.j.apply_intent("receipt-stage", {
+            "kind": "stage", "actor": "operator", "release": B, "basis_points": 100,
+        }, 100, precommit_check=lambda _state: receipt)
+        self.assertEqual(result["artifact_verification"], receipt)
+        self.assertEqual(self.event_command("receipt-stage")["artifact_verification"], receipt)
+        self.assertEqual(self.j.read()["candidate"], B)
+
+        command = self.event_command("receipt-stage")
+        command["artifact_verification"]["release_id"] = "0" * 64
+        with self.j.connect() as db:
+            db.execute("UPDATE events SET command=? WHERE operation=?",
+                       (canonical(command), "receipt-stage"))
+        with self.assertRaisesRegex(ValueError, "artifact verification release mismatch"):
+            self.j.read()
+
+    def test_typed_intent_refuses_malformed_artifact_verification_receipts(self):
+        valid = {
+            "release_id": identity(B),
+            "artifact": {"bytes": 10, "sha256": B["artifact_sha256"]},
+            "config": {"bytes": 20, "sha256": B["config_sha256"]},
+        }
+        invalid = []
+        wrong_digest = json.loads(json.dumps(valid))
+        wrong_digest["artifact"]["sha256"] = "0" * 64
+        invalid.append(wrong_digest)
+        wrong_size = json.loads(json.dumps(valid))
+        wrong_size["config"]["bytes"] = 0
+        invalid.append(wrong_size)
+        wrong_release = json.loads(json.dumps(valid))
+        wrong_release["release_id"] = "0" * 64
+        invalid.append(wrong_release)
+        wrong_config = json.loads(json.dumps(valid))
+        wrong_config["config"]["sha256"] = "0" * 64
+        invalid.append(wrong_config)
+        boolean_size = json.loads(json.dumps(valid))
+        boolean_size["artifact"]["bytes"] = True
+        invalid.append(boolean_size)
+        extra = dict(valid, deployment_authorized=True)
+        invalid.append(extra)
+        for index, receipt in enumerate(invalid):
+            with self.subTest(receipt=receipt), self.assertRaises(ValueError):
+                self.j.apply_intent(f"bad-artifact-receipt-{index}", {
+                    "kind": "stage", "actor": "operator", "release": B, "basis_points": 100,
+                }, 100, precommit_check=lambda _state, value=receipt: value)
+        self.assertEqual(self.j.read()["generation"], 0)
+        with self.j.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0)
+
+    def test_exact_historical_retry_returns_original_artifact_receipt_without_rechecking(self):
+        receipt = {
+            "release_id": identity(B),
+            "artifact": {"bytes": 10, "sha256": B["artifact_sha256"]},
+            "config": {"bytes": 20, "sha256": B["config_sha256"]},
+        }
+        checks = 0
+
+        def verify(_state):
+            nonlocal checks
+            checks += 1
+            return receipt
+
+        intent = {"kind": "stage", "actor": "operator", "release": B, "basis_points": 100}
+        first = self.j.apply_intent("receipt-retry", intent, 100, precommit_check=verify)
+        self.assertEqual(checks, 2)
+        retry = self.j.apply_intent("receipt-retry", intent, 101)
+        self.assertTrue(retry["historical_retry"])
+        self.assertEqual(retry["artifact_verification"], first["artifact_verification"])
+        self.assertEqual(checks, 2)
+
+    def test_low_level_apply_cannot_forge_coordinator_artifact_receipt(self):
+        command = {
+            "kind": "stage", "generation": 0, "actor": "operator",
+            "release": B, "basis_points": 100,
+            "artifact_verification": {
+                "release_id": identity(B),
+                "artifact": {"bytes": 10, "sha256": B["artifact_sha256"]},
+                "config": {"bytes": 20, "sha256": B["config_sha256"]},
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "coordinator-generated"):
+            self.j.apply("forged-receipt", command, 100)
+        self.assertEqual(self.j.read()["generation"], 0)
 
     def test_intent_generation_race_has_one_winner(self):
         def attempt(candidate):
