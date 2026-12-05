@@ -37,7 +37,7 @@ pub use store::verify_runtime_role_for_objects as verify_postgres_runtime_role;
 pub use store::{
     BatchCommitState, BatchPublicationError, CheckpointStoreError, CoherentCheckpointReceipt,
     CoherentRecoverySnapshot, ConnectedDatabaseIdentity, EmsCheckpointReceipt,
-    EmsParentCallbackReceipt, ExecutionJournalException, ExecutionQuantityKey,
+    EmsParentCallbackReceipt, EmsRecoverySnapshot, ExecutionJournalException, ExecutionQuantityKey,
     MAX_EXECUTION_REPORT_FILLS, MAX_EXECUTION_REPORT_ORDERS, MAX_EXECUTION_REPORT_TEXT_BYTES,
     OrderStore, PostTradeExecutionReport, RecoveryTurnoverReceipt, ReservationBreachEvidence,
     RollbackBatchMember, SubmissionState, TerminalEvidence,
@@ -55,4 +55,6 @@ pub use terminal_recovery_audit::{
 };
 
 pub mod spot_evidence_source;
-pub use spot_evidence_source::{SpotEvidenceBalance, SpotEvidenceSource, SpotOpenOrderEvidence};
+pub use spot_evidence_source::{
+    SpotAccountTradeEvidence, SpotEvidenceBalance, SpotEvidenceSource, SpotOpenOrderEvidence,
+};

@@ -75,6 +75,7 @@ pub struct DriftScriptStrategy {
     checkpoint_config: Option<ScopedConfig>,
     checkpoint_config_sha256: Option<String>,
     checkpoint_global_config: Option<ScopedGlobalConfig>,
+    global_state_invalid: bool,
 }
 
 impl DriftScriptStrategy {
@@ -319,6 +320,25 @@ impl DriftScriptStrategy {
             return Err(StrategyError::ParentCallbackNotCallable);
         }
 
+        if checkpoint_globals
+            && [
+                "on_market_event",
+                "on_warmup_event",
+                "on_order_outcome",
+                "on_fill",
+                "on_order_terminal",
+                "on_parent_outcome",
+            ]
+            .iter()
+            .any(|name| {
+                matches!(interpreter.env().get(name), Some(DriftValue::Function(function)) if function.async_)
+            })
+        {
+            // Drift async functions spawn a task immediately. Such work
+            // cannot be contained by the synchronous rollback boundary.
+            return Err(CheckpointError::Unsupported.into());
+        }
+
         let checkpoint_config = match checkpoint_scope {
             Some(instruments) => Some(ScopedConfig {
                 source_sha256,
@@ -369,6 +389,7 @@ impl DriftScriptStrategy {
             checkpoint_config,
             checkpoint_config_sha256,
             checkpoint_global_config,
+            global_state_invalid: false,
         })
     }
 }
@@ -396,7 +417,7 @@ fn exported_mutable_globals(stmts: &[Stmt]) -> Result<Vec<String>, CheckpointErr
 }
 
 /// Explicit offline warm-up failure. A failed candidate must be discarded;
-/// interpreter globals and parameter writes are not transactional.
+/// non-exported interpreter globals and parameter writes are not transactional.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum WarmupError {
     #[error("scoped checkpoints and a callable on_warmup_event are required")]
@@ -412,6 +433,65 @@ pub enum WarmupError {
 }
 
 impl DriftScriptStrategy {
+    /// Legacy/v1 strategies retain their previous callback semantics.
+    /// V2 must start from a bounded checkpointable exported-global image.
+    fn begin_global_callback(&self) -> Result<Option<GlobalCheckpoint>, CheckpointError> {
+        if self.global_state_invalid {
+            return Err(CheckpointError::Payload);
+        }
+        self.checkpoint_global_config
+            .as_ref()
+            .map(|config| GlobalCheckpoint::capture(&self.interpreter, &config.global_names))
+            .transpose()
+    }
+
+    fn callback_is_admissible(&self, callback: &DriftValue) -> bool {
+        self.checkpoint_global_config.is_none()
+            || matches!(callback, DriftValue::Function(function) if !function.async_)
+    }
+
+    fn globals_checkpointable(&self) -> bool {
+        self.begin_global_callback().is_ok()
+    }
+
+    fn rollback_global_callback(&mut self, before: Option<GlobalCheckpoint>) {
+        if let (Some(before), Some(config)) = (before, &self.checkpoint_global_config)
+            && before
+                .restore(&self.interpreter, &config.global_names)
+                .is_err()
+        {
+            // Do not resume callbacks or publish a checkpoint after an
+            // unexpected failure to restore the previously admitted state.
+            self.global_state_invalid = true;
+            tracing::error!("exported global rollback failed; strategy callbacks disabled");
+        }
+    }
+
+    fn call_outcome(&mut self, callback: DriftValue, value: DriftValue, name: &str) {
+        if !self.callback_is_admissible(&callback) {
+            tracing::error!(
+                callback = name,
+                "asynchronous scoped-global callback refused"
+            );
+            return;
+        }
+        let Ok(before) = self.begin_global_callback() else {
+            tracing::error!(callback = name, "exported global admission refused");
+            return;
+        };
+        let handle = tokio::runtime::Handle::current();
+        let success = handle
+            .block_on(self.interpreter.call(callback, vec![value]))
+            .is_ok();
+        if !success || !self.globals_checkpointable() {
+            self.rollback_global_callback(before);
+            tracing::error!(
+                callback = name,
+                "outcome callback or exported global admission failed"
+            );
+        }
+    }
+
     /// Offline only, on an isolated candidate. No order, position, wallet,
     /// risk, or execution context is supplied, and the ordinary strategy
     /// callback is never invoked. The caller must verify the complete
@@ -437,6 +517,12 @@ impl DriftScriptStrategy {
             .get("on_warmup_event")
             .filter(|f| matches!(f, DriftValue::Function(_)))
             .ok_or(WarmupError::Unsupported)?;
+        if !self.callback_is_admissible(&callback) {
+            return Err(WarmupError::Unsupported);
+        }
+        let before = self
+            .begin_global_callback()
+            .map_err(|_| WarmupError::State)?;
         let mut ctx = DriftValue::Object(HashMap::from([(
             "now".into(),
             DriftValue::String(Arc::new(observed_at.to_rfc3339())),
@@ -454,7 +540,17 @@ impl DriftScriptStrategy {
             Ok(_) => Err(WarmupError::NonemptyReturn),
             Err(_) => Err(WarmupError::Callback),
         };
+        let valid = valid.and_then(|()| {
+            if self.globals_checkpointable() {
+                Ok(())
+            } else {
+                Err(WarmupError::State)
+            }
+        });
         let committed = self.symbol_state.finish(event, state, valid.is_ok());
+        if !committed {
+            self.rollback_global_callback(before);
+        }
         valid?;
         if !committed {
             return Err(WarmupError::State);
@@ -480,6 +576,14 @@ impl Strategy for DriftScriptStrategy {
             );
             return Vec::new();
         }
+        if !self.callback_is_admissible(&self.on_market_event_fn) {
+            tracing::error!("asynchronous scoped-global market callback refused");
+            return Vec::new();
+        }
+        let Ok(before) = self.begin_global_callback() else {
+            tracing::error!("exported global admission refused; skipping market callback");
+            return Vec::new();
+        };
         let mut ctx_value = build_ctx_drift_value(
             ctx.positions.clone(),
             ctx.balances.clone(),
@@ -511,73 +615,51 @@ impl Strategy for DriftScriptStrategy {
                 None
             }
         };
-        if self.symbol_state.finish(event, state, result.is_some()) {
+        let admissible = result.is_some() && self.globals_checkpointable();
+        if self.symbol_state.finish(event, state, admissible) {
             result.unwrap_or_default()
         } else {
+            self.rollback_global_callback(before);
             if result.is_some() {
-                tracing::error!(symbol = event.symbol(), venue = ?event.venue(), "symbol state operation rejected; discarding callback writes and intents");
+                tracing::error!(symbol = event.symbol(), venue = ?event.venue(), "symbol state or exported global operation rejected; discarding callback writes and intents");
             }
             vec![]
         }
     }
 
     fn on_order_outcome(&mut self, outcome: &crate::OrderOutcome<'_>) {
-        if let Some(callback) = &self.on_order_outcome_fn {
-            let handle = tokio::runtime::Handle::current();
-            if handle
-                .block_on(self.interpreter.call(
-                    callback.clone(),
-                    vec![super::order_outcome::to_value(outcome)],
-                ))
-                .is_err()
-            {
-                tracing::error!("on_order_outcome script error");
-            }
+        if let Some(callback) = self.on_order_outcome_fn.clone() {
+            self.call_outcome(
+                callback,
+                super::order_outcome::to_value(outcome),
+                "on_order_outcome",
+            );
         }
     }
 
     fn on_fill(&mut self, outcome: &crate::FillOutcome<'_>) {
-        if let Some(callback) = &self.on_fill_fn {
-            let handle = tokio::runtime::Handle::current();
-            if handle
-                .block_on(self.interpreter.call(
-                    callback.clone(),
-                    vec![super::fill_outcome::to_value(outcome)],
-                ))
-                .is_err()
-            {
-                tracing::error!("on_fill script error");
-            }
+        if let Some(callback) = self.on_fill_fn.clone() {
+            self.call_outcome(callback, super::fill_outcome::to_value(outcome), "on_fill");
         }
     }
 
     fn on_order_terminal(&mut self, outcome: &crate::TerminalOutcome<'_>) {
-        if let Some(callback) = &self.on_order_terminal_fn {
-            let handle = tokio::runtime::Handle::current();
-            if handle
-                .block_on(self.interpreter.call(
-                    callback.clone(),
-                    vec![super::terminal_outcome::to_value(outcome)],
-                ))
-                .is_err()
-            {
-                tracing::error!("on_order_terminal script error");
-            }
+        if let Some(callback) = self.on_order_terminal_fn.clone() {
+            self.call_outcome(
+                callback,
+                super::terminal_outcome::to_value(outcome),
+                "on_order_terminal",
+            );
         }
     }
 
     fn on_parent_outcome(&mut self, outcome: &crate::ParentOutcome<'_>) {
-        if let Some(callback) = &self.on_parent_outcome_fn {
-            let handle = tokio::runtime::Handle::current();
-            if handle
-                .block_on(self.interpreter.call(
-                    callback.clone(),
-                    vec![super::parent_outcome::to_value(outcome)],
-                ))
-                .is_err()
-            {
-                tracing::error!("on_parent_outcome script error");
-            }
+        if let Some(callback) = self.on_parent_outcome_fn.clone() {
+            self.call_outcome(
+                callback,
+                super::parent_outcome::to_value(outcome),
+                "on_parent_outcome",
+            );
         }
     }
 
@@ -598,6 +680,9 @@ impl Strategy for DriftScriptStrategy {
     }
 
     fn checkpoint_payload(&self) -> Result<String, CheckpointError> {
+        if self.global_state_invalid {
+            return Err(CheckpointError::Payload);
+        }
         if let Some(config) = &self.checkpoint_global_config {
             let payload = ScopedGlobalPayload {
                 config: config.clone(),
@@ -620,6 +705,9 @@ impl Strategy for DriftScriptStrategy {
     }
 
     fn restore_checkpoint(&mut self, state: &ValidatedState<'_>) -> Result<(), CheckpointError> {
+        if self.global_state_invalid {
+            return Err(CheckpointError::Payload);
+        }
         if state.identity().payload_version == 2 {
             let config = self
                 .checkpoint_global_config

@@ -11,6 +11,8 @@ use std::fs::File;
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
 use std::io::{self, Write};
+mod audit_admission;
+pub use audit_admission::MAX_AUDIT_RECORD_BYTES;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -360,6 +362,18 @@ pub struct AuditLog {
 struct AuditState {
     file: File,
     failed: bool,
+    expected_len: u64,
+}
+
+impl Drop for AuditState {
+    fn drop(&mut self) {
+        // Closing only our descriptor may leave the open description alive
+        // briefly in a concurrent fork before exec, retaining its flock.
+        // Release the cooperative ownership explicitly at teardown.
+        if let Err(error) = self.file.unlock() {
+            tracing::warn!(target: "audit", kind = ?error.kind(), "could not explicitly unlock audit writer");
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -387,6 +401,8 @@ impl AuditLog {
     /// Opens for append, creating parent directories as needed.
     /// New Unix files have mode 0600 (subject to umask); existing modes
     /// are unchanged; Unix rejects unsafe identities and permissions.
+    /// Requires read/append access, an exclusive cooperative file lock and
+    /// an empty file or a complete, bounded final JSON record. No repair.
     pub fn open(path: &Path) -> std::io::Result<Self> {
         #[cfg(unix)]
         let absolute = std::path::absolute(path)?;
@@ -400,7 +416,7 @@ impl AuditLog {
             use rustix::fs::{Mode, OFlags};
             let fd = rustix::fs::open(
                 path,
-                OFlags::WRONLY
+                OFlags::RDWR
                     | OFlags::APPEND
                     | OFlags::CREATE
                     | OFlags::NOFOLLOW
@@ -413,12 +429,29 @@ impl AuditLog {
             file
         };
         #[cfg(not(unix))]
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        // Cooperative exclusive ownership for the lifetime of this open
+        // description. Never wait for or steal another writer's lock.
+        file.try_lock()
+            .map_err(|_| io::Error::other("audit writer already active or lock unavailable"))?;
+        // Establish the drop guard immediately, including on a refused
+        // startup tail/identity check.
+        let mut state = AuditState {
+            file,
+            failed: false,
+            expected_len: 0,
+        };
+        #[cfg(unix)]
+        validate_audit_identity(&state.file, path)?;
+        state.expected_len = audit_admission::validate_tail(&state.file)?;
+        #[cfg(unix)]
+        validate_audit_identity(&state.file, path)?;
         Ok(Self {
-            file: Mutex::new(AuditState {
-                file,
-                failed: false,
-            }),
+            file: Mutex::new(state),
             #[cfg(unix)]
             path: absolute,
         })
@@ -430,7 +463,7 @@ impl AuditLog {
         match self.try_record(actor, action, &detail) {
             Ok(()) => tracing::info!(target: "audit", actor, action, %detail, "audit"),
             Err(error) => {
-                tracing::error!(target: "audit", ?error, actor, action, %detail, "FAILED to write audit record")
+                tracing::error!(target: "audit", kind = ?error.kind(), "FAILED to write audit record")
             }
         }
     }
@@ -443,14 +476,7 @@ impl AuditLog {
         action: &str,
         detail: &serde_json::Value,
     ) -> io::Result<()> {
-        let line = serde_json::json!({
-            "ts": chrono::Utc::now().to_rfc3339(),
-            "actor": actor,
-            "action": action,
-            "detail": detail,
-        });
-        let mut bytes = serde_json::to_vec(&line).map_err(io::Error::other)?;
-        bytes.push(b'\n');
+        let bytes = audit_admission::encode(actor, action, detail)?;
         let mut state = self
             .file
             .lock()
@@ -461,10 +487,17 @@ impl AuditLog {
         let result: io::Result<()> = (|| {
             #[cfg(unix)]
             validate_audit_identity(&state.file, &self.path)?;
+            audit_admission::require_length(&state.file, state.expected_len)?;
+            let next_len = state
+                .expected_len
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| io::Error::other("audit length overflow"))?;
             state.file.write_all(&bytes)?;
             state.file.sync_data()?;
             #[cfg(unix)]
             validate_audit_identity(&state.file, &self.path)?;
+            audit_admission::require_length(&state.file, next_len)?;
+            state.expected_len = next_len;
             Ok(())
         })();
         if result.is_err() {
@@ -652,6 +685,7 @@ mod tests {
             file: Mutex::new(AuditState {
                 file: File::open(&path).unwrap(),
                 failed: false,
+                expected_len: 9,
             }),
             #[cfg(unix)]
             path: path.clone(),
@@ -665,6 +699,25 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"existing\n");
         drop(log);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_drop_unlocks_even_with_retained_open_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let log = AuditLog::open(&path).unwrap();
+        let inherited = log.file.lock().unwrap().file.try_clone().unwrap();
+        assert!(AuditLog::open(&path).is_err());
+        drop(log);
+        // Simulate a concurrent fork's inherited descriptor. The original
+        // open description remains alive, but ownership has been released.
+        let next = AuditLog::open(&path).unwrap();
+        next.try_record("alice", "restart", &serde_json::json!({}))
+            .unwrap();
+        drop(inherited);
+        drop(next);
+        assert!(AuditLog::open(&path).is_ok());
     }
 
     #[test]

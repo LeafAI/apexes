@@ -245,3 +245,5 @@ fn legacy_scoped_constructor_keeps_schema_v1_and_does_not_capture_globals() {
         .unwrap();
     });
 }
+
+mod transaction;

@@ -1,0 +1,17 @@
+// A callback must not get a chance to conceal an invalid starting image.
+export let invalid = math.mean;
+function on_market_event(event, ctx) {
+    invalid = 1;
+    return [{
+        symbol: event.symbol,
+        venue: event.venue,
+        asset_class: "spot",
+        side: "buy",
+        order_type: "market",
+        quantity: 1,
+    }];
+}
+function on_warmup_event(event, ctx) {
+    invalid = 1;
+    return [];
+}

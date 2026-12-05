@@ -1,0 +1,78 @@
+// These mutable exports and event-bound state form a single admitted decision.
+export let counter = 0;
+export var ledger = { updates: 0, history: [0, 0] };
+export let marker = 0;
+let local_attempts = 0;
+
+function update_globals(price) {
+    counter = counter + 1;
+    ledger.updates = ledger.updates + 1;
+    ledger.history[0] = ledger.history[1];
+    ledger.history[1] = price;
+    local_attempts = local_attempts + 1;
+}
+
+function mutate(event, ctx) {
+    update_globals(event.price);
+    let count = ctx.state_get("count", 0) + 1;
+    ctx.state_set("count", count);
+    if (event.price == 991) {
+        ctx.state_set("invalid", { value: 1 });
+    }
+    if (event.price == 992) {
+        marker = math.mean;
+    }
+    if (event.price == 993) {
+        // A native function call with an undefined callee is a script error.
+        nonexistent_callback();
+    }
+    if (event.price == 994) {
+        marker = { nested: [math.mean] };
+    }
+    if (event.price == 995) {
+        marker = 0 / 0;
+    }
+    return count;
+}
+
+function on_market_event(event, ctx) {
+    let count = mutate(event, ctx);
+    if (event.price == 990) { return 42; }
+    if (event.price == 996) { return []; }
+    return [{
+        symbol: event.symbol,
+        venue: event.venue,
+        asset_class: "spot",
+        side: "buy",
+        order_type: "market",
+        quantity: counter + count + ledger.updates,
+    }];
+}
+
+function on_warmup_event(event, ctx) {
+    mutate(event, ctx);
+    if (event.price == 990) { return [1]; }
+    return [];
+}
+
+// Each notification is independently admitted. Ordinary returns are ignored.
+function on_order_outcome(outcome) {
+    update_globals(11);
+    if (outcome.kind == "rejected") {
+        marker = math.mean;
+    }
+}
+
+function on_fill(outcome) {
+    update_globals(12);
+    marker = math.mean;
+}
+
+function on_order_terminal(outcome) {
+    update_globals(13);
+    nonexistent_callback();
+}
+
+function on_parent_outcome(outcome) {
+    update_globals(14);
+}

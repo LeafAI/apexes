@@ -186,3 +186,51 @@ gateway HTTP/WS routes. Refused requests retain anonymous/denied audit
 attribution rather than arbitrarily selecting an authenticated role.
 This increment is not hot token rotation, per-instrument permissions,
 production TLS verification, user administration or complete 11.2.
+
+## Bounded append and restart admission (#245)
+
+The shared audit writer used by engine, gateway and custody now requires
+one cooperative exclusive file lock per opened log. Share a single
+`Arc<AuditLog>` within a service and give separate processes separate
+audit destinations. An independently opened second writer is refused,
+not blocked or silently redirected. Locking needs filesystem support;
+this is not a distributed lease. Existing Unix owner, mode, link and
+named/held identity checks remain. Opening now needs read access as well
+as append access.
+
+On open, an empty file is permitted. For a nonempty file, only the final
+bounded JSON object record is checked, including its required LF, top-level
+schema and parseable timestamp. The check reads at most 4097 bytes from
+the file end regardless of log size. A torn, malformed or oversized tail
+is refused without truncation or automatic repair. Preserve the original
+and independently review/reconcile it before selecting a valid new sink.
+Earlier records and nested detail provenance are not certified by this
+startup check.
+
+The writer admits nonblank actor/action strings of at most 256 UTF-8 bytes
+without control characters, bounds nested detail traversal and encodes a
+complete record including LF within 4096 bytes. Pre-write admission
+refusals do not poison the sink; no partial record is written. The
+fallback failure log no longer echoes actor/action/detail. The normal
+success log retains existing audit content and semantics. Callers still
+must avoid sensitive data in valid detail objects.
+
+The writer records the admitted file length and checks it before each
+append and after data sync, in addition to Unix identity checks. An
+observable unexpected append or truncation, write/sync failure or path
+replacement latches the existing reconciliation-required state; restoring
+the old length does not reset that instance. This is cooperative local
+append protection, not tamper evidence: same-length modifications,
+racing noncooperating writers and changes restored before observation
+may not be detected. Parent directories and filesystem must be trusted.
+No guarantee of physical-media durability or complete audit history is
+introduced. Existing role-specific pinned offline reviews remain required
+for evidence qualification. Gateway/engine access policy and custody
+failure handling are unchanged by this increment.
+
+Regression command:
+`cargo test --locked -p apexes-security --test audit_append_admission`.
+Tests cover independent-process lock exclusion, concurrent shared writer,
+restart, torn/invalid tail, boundary size, oversized/nested detail refusal,
+and unexpected append/truncation. Issue #245 remains in progress for
+token rotation, per-instrument RBAC and independent qualification.
