@@ -17,6 +17,51 @@ pub enum QuotePollOutcome {
     NotDue(Duration),
 }
 
+/// Local classification of a completed failed observation attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteAttemptFailure {
+    Transient,
+    Fatal,
+}
+
+/// Whether the finite stream will make another logical fetch if polled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteAttemptDisposition {
+    Continue,
+    Retry,
+    AttemptLimit,
+    RetryLimit,
+    Fatal,
+}
+
+/// One completed logical fetch, including suppressed duplicates and failures.
+/// No error response body, URL or arbitrary upstream diagnostic is retained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuoteAttemptOutcome {
+    Updated(EastmoneyObservedQuote),
+    Unchanged,
+    Failed(QuoteAttemptFailure),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteAttempt {
+    pub ordinal: u16,
+    /// Monotonic offsets from construction of this finite stream.
+    pub started_elapsed: Duration,
+    pub ended_elapsed: Duration,
+    pub outcome: QuoteAttemptOutcome,
+    pub disposition: QuoteAttemptDisposition,
+    pub consecutive_transient_failures: u8,
+    pub remaining_attempts: u16,
+}
+
+// Keep the legacy error string internal; the new API exposes only the
+// fixed failure class. Both APIs consume the same bounded state machine.
+struct InternalAttempt {
+    record: QuoteAttempt,
+    legacy_error: Option<String>,
+}
+
 /// Caller-owned, in-memory polling state. Not a durable checkpoint,
 /// trade stream, exchange heartbeat or proof of market availability.
 pub struct EastmoneyQuotePoller {
@@ -106,35 +151,135 @@ impl EastmoneyQuotePoller {
         max_attempts: u16,
         max_consecutive_retries: u8,
     ) -> Result<BoxStream<'static, Result<EastmoneyObservedQuote, String>>, String> {
-        if !(1..=1024).contains(&max_attempts) || max_consecutive_retries > 8 {
-            return Err("invalid quote observation stream budget".into());
-        }
-        Ok(stream::unfold(
-            (self, max_attempts, 0u8),
-            move |(mut poller, mut remaining, mut retries)| async move {
-                while remaining > 0 {
-                    match poller.poll_typed().await {
-                        Ok(QuotePollOutcome::NotDue(delay)) => tokio::time::sleep(delay).await,
-                        Ok(QuotePollOutcome::Updated(quote)) => {
-                            return Some((Ok(quote), (poller, remaining - 1, 0)));
-                        }
-                        Ok(QuotePollOutcome::Unchanged) => {
-                            remaining -= 1;
-                            retries = 0;
-                        }
-                        Err(QuoteRequestError::Transient(message))
-                            if remaining > 1 && retries < max_consecutive_retries =>
-                        {
-                            remaining -= 1;
-                            retries += 1;
-                            tracing::warn!(attempt = retries, reason = %message, "retrying Eastmoney observation");
-                        }
-                        Err(error) => {
-                            return Some((Err(error.into_message()), (poller, 0, 0)));
+        Ok(self
+            .attempt_stream(max_attempts, max_consecutive_retries)?
+            .filter_map(|attempt| async move {
+                match attempt.record.outcome {
+                    QuoteAttemptOutcome::Updated(quote) => Some(Ok(quote)),
+                    QuoteAttemptOutcome::Unchanged => None,
+                    QuoteAttemptOutcome::Failed(_) => {
+                        let message = attempt.legacy_error.expect("failed attempt has error");
+                        if attempt.record.disposition == QuoteAttemptDisposition::Retry {
+                            tracing::warn!(
+                                attempt = attempt.record.consecutive_transient_failures,
+                                reason = %message,
+                                "retrying Eastmoney observation"
+                            );
+                            None
+                        } else {
+                            Some(Err(message))
                         }
                     }
                 }
-                None
+            })
+            .fuse()
+            .boxed())
+    }
+
+    /// Observe every completed logical fetch in receipt order, including
+    /// exact duplicates, retryable errors and terminal failures. The
+    /// disposition states the local continuation policy, not that the next
+    /// attempt occurred. No task is spawned; dropping the stream stops it.
+    /// NotDue waits do not consume a record or a fetch budget.
+    pub fn into_attempt_stream(
+        self,
+        max_attempts: u16,
+        max_consecutive_retries: u8,
+    ) -> Result<BoxStream<'static, QuoteAttempt>, String> {
+        Ok(self
+            .attempt_stream(max_attempts, max_consecutive_retries)?
+            .map(|attempt| attempt.record)
+            .fuse()
+            .boxed())
+    }
+
+    fn attempt_stream(
+        self,
+        max_attempts: u16,
+        max_consecutive_retries: u8,
+    ) -> Result<BoxStream<'static, InternalAttempt>, String> {
+        if !(1..=1024).contains(&max_attempts) || max_consecutive_retries > 8 {
+            return Err("invalid quote observation stream budget".into());
+        }
+        let origin = Instant::now();
+        Ok(stream::unfold(
+            (self, max_attempts, 0u8, false),
+            move |(mut poller, remaining, mut retries, terminal)| async move {
+                if remaining == 0 || terminal {
+                    return None;
+                }
+                let (started_elapsed, result) = loop {
+                    let started = origin.elapsed();
+                    match poller.poll_typed().await {
+                        Ok(QuotePollOutcome::NotDue(delay)) => tokio::time::sleep(delay).await,
+                        result => break (started, result),
+                    }
+                };
+                let ended_elapsed = origin.elapsed();
+                let ordinal = max_attempts - remaining + 1;
+                let remaining = remaining - 1;
+                let success_disposition = if remaining == 0 {
+                    QuoteAttemptDisposition::AttemptLimit
+                } else {
+                    QuoteAttemptDisposition::Continue
+                };
+                let (outcome, disposition, legacy_error) = match result {
+                    Ok(QuotePollOutcome::Updated(quote)) => {
+                        retries = 0;
+                        (
+                            QuoteAttemptOutcome::Updated(quote),
+                            success_disposition,
+                            None,
+                        )
+                    }
+                    Ok(QuotePollOutcome::Unchanged) => {
+                        retries = 0;
+                        (QuoteAttemptOutcome::Unchanged, success_disposition, None)
+                    }
+                    Ok(QuotePollOutcome::NotDue(_)) => unreachable!("wait handled above"),
+                    Err(QuoteRequestError::Transient(message)) => {
+                        // Count the failed attempt even when it exhausts the
+                        // configured retry budget. At most nine failures.
+                        retries += 1;
+                        let disposition = if remaining == 0 {
+                            QuoteAttemptDisposition::AttemptLimit
+                        } else if retries > max_consecutive_retries {
+                            QuoteAttemptDisposition::RetryLimit
+                        } else {
+                            QuoteAttemptDisposition::Retry
+                        };
+                        (
+                            QuoteAttemptOutcome::Failed(QuoteAttemptFailure::Transient),
+                            disposition,
+                            Some(message),
+                        )
+                    }
+                    Err(QuoteRequestError::Fatal(message)) => (
+                        QuoteAttemptOutcome::Failed(QuoteAttemptFailure::Fatal),
+                        QuoteAttemptDisposition::Fatal,
+                        Some(message),
+                    ),
+                };
+                let terminal = !matches!(
+                    disposition,
+                    QuoteAttemptDisposition::Continue | QuoteAttemptDisposition::Retry
+                );
+                let record = QuoteAttempt {
+                    ordinal,
+                    started_elapsed,
+                    ended_elapsed,
+                    outcome,
+                    disposition,
+                    consecutive_transient_failures: retries,
+                    remaining_attempts: remaining,
+                };
+                Some((
+                    InternalAttempt {
+                        record,
+                        legacy_error,
+                    },
+                    (poller, remaining, retries, terminal),
+                ))
             },
         )
         .fuse()
