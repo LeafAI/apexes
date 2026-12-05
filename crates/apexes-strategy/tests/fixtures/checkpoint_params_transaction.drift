@@ -1,0 +1,66 @@
+// Parameter declarations participate in schema-v2 admission.
+let initial = param("initial", 4);
+export let admitted = 0;
+export let marker = 0;
+
+function mutate(event, ctx) {
+    admitted = admitted + 1;
+    let count = ctx.state_get("count", 0) + 1;
+    ctx.state_set("count", count);
+    if (event.price >= 990 && event.price <= 995) {
+        param("lazy", 90);
+        param("rejected_only", 1);
+        param("override", 91);
+    } else {
+        param("lazy", 5);
+        param("override", 6);
+    }
+    if (event.price == 991) { ctx.state_set("invalid", { bad: 1 }); }
+    if (event.price == 992) { marker = math.mean; }
+    if (event.price == 993) { nonexistent_callback(); }
+    if (event.price == 994) { marker = { bad: [math.mean] }; }
+    if (event.price == 995) { marker = 0 / 0; }
+    return count;
+}
+
+function on_market_event(event, ctx) {
+    let count = mutate(event, ctx);
+    if (event.price == 990) { return 42; }
+    if (event.price == 996) { param("empty_return", 8); return []; }
+    return [{
+        symbol: event.symbol, venue: event.venue, asset_class: "spot",
+        side: "buy", order_type: "market",
+        quantity: count + admitted + param("lazy", 7) + param("override", 6) + initial,
+    }];
+}
+
+function on_warmup_event(event, ctx) {
+    mutate(event, ctx);
+    if (event.price == 990) { return [1]; }
+    return [];
+}
+
+function on_order_outcome(outcome) {
+    admitted = admitted + 1;
+    if (outcome.kind == "rejected") {
+        param("order", 90);
+        marker = math.mean;
+    } else {
+        param("order", 2);
+    }
+}
+
+function on_fill(outcome) {
+    param("fill", 90);
+    marker = math.mean;
+}
+
+function on_order_terminal(outcome) {
+    param("terminal", 90);
+    nonexistent_callback();
+}
+
+function on_parent_outcome(outcome) {
+    param("parent", 3);
+    admitted = admitted + 1;
+}
