@@ -166,44 +166,51 @@ def summarize(synthetic, external):
     }
 
 
-def selected(root, expected):
+def pin_selection(directory, expected):
     campaign.digest(expected)
+    index_leaf = directory.pin(MANIFEST)
+    selection = parse_manifest(index_leaf.read(MAX_MANIFEST, expected))
+    synthetic_dir = directory.child(SYNTHETIC_DIR)
+    synthetic_expected = selection["synthetic_suite"]
+    external_expected = selection["external_campaign"]
+    synth_manifest = synthetic_dir.pin(suite.MANIFEST)
+    ext_manifest = directory.pin(campaign.MANIFEST)
+    synth_selected, synth_leaves = suite.pin_selection(synthetic_dir, synthetic_expected)
+    ext_selected, ext_leaves = campaign.pin_selection(directory, external_expected)
+    digests = [expected, synthetic_expected, external_expected,
+               *synth_selected.values(),
+               *(entry["sha256"][name] for entry in ext_selected
+                 for name in campaign.external.RECORDS)]
+    leaves = [index_leaf, synth_manifest, ext_manifest, *synth_leaves.values(),
+              *(leaf for group in ext_leaves for leaf in group)]
+    unique_selection(digests, leaves)
+    return selection, synth_selected, synth_leaves, ext_selected, ext_leaves, digests, leaves
+
+
+def review_selection(expected, pinned):
+    selection, synth_selected, synth_leaves, ext_selected, ext_leaves, _, leaves = pinned
+    synthetic = suite.review_selection(selection["synthetic_suite"], synth_selected, synth_leaves)
+    external = campaign.review_selection(selection["external_campaign"], ext_selected, ext_leaves)
+    return {
+        "schema_version": 1,
+        "kind": "offline_selected_jetstream_qualification_index_review",
+        "index_sha256": expected,
+        "selected_components": selection,
+        "selected_synthetic_receipts": synth_selected,
+        "selected_external_runs": ext_selected,
+        "selected_file_count": len(leaves),
+        "all_selected_record_bytes_verified": True,
+        "all_selected_contracts_verified": True,
+        "raw_server_ids_emitted": False,
+        "raw_broker_addresses_emitted": False,
+        "recorded_coverage": summarize(synthetic, external),
+        **dict.fromkeys(CLAIMS, False),
+    }
+
+
+def selected(root, expected):
     with pinned_directory(root) as directory:
-        index_leaf = directory.pin(MANIFEST)
-        selection = parse_manifest(index_leaf.read(MAX_MANIFEST, expected))
-        synthetic_dir = directory.child(SYNTHETIC_DIR)
-        synthetic_expected = selection["synthetic_suite"]
-        external_expected = selection["external_campaign"]
-        synth_manifest = synthetic_dir.pin(suite.MANIFEST)
-        ext_manifest = directory.pin(campaign.MANIFEST)
-        synth_selected, synth_leaves = suite.pin_selection(synthetic_dir, synthetic_expected)
-        ext_selected, ext_leaves = campaign.pin_selection(directory, external_expected)
-        # All selected descriptors remain open until both reviews and the final
-        # recursive digest recheck finish. No summary files are trusted.
-        digests = [expected, synthetic_expected, external_expected,
-                   *synth_selected.values(),
-                   *(entry["sha256"][name] for entry in ext_selected
-                     for name in campaign.external.RECORDS)]
-        leaves = [index_leaf, synth_manifest, ext_manifest, *synth_leaves.values(),
-                  *(leaf for group in ext_leaves for leaf in group)]
-        unique_selection(digests, leaves)
-        synthetic = suite.review_selection(synthetic_expected, synth_selected, synth_leaves)
-        external = campaign.review_selection(external_expected, ext_selected, ext_leaves)
-        result = {
-            "schema_version": 1,
-            "kind": "offline_selected_jetstream_qualification_index_review",
-            "index_sha256": expected,
-            "selected_components": selection,
-            "selected_synthetic_receipts": synth_selected,
-            "selected_external_runs": ext_selected,
-            "selected_file_count": len(leaves),
-            "all_selected_record_bytes_verified": True,
-            "all_selected_contracts_verified": True,
-            "raw_server_ids_emitted": False,
-            "raw_broker_addresses_emitted": False,
-            "recorded_coverage": summarize(synthetic, external),
-            **dict.fromkeys(CLAIMS, False),
-        }
+        result = review_selection(expected, pin_selection(directory, expected))
     return result
 
 
