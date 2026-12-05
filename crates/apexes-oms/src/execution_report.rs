@@ -7,11 +7,13 @@
 
 use std::collections::BTreeMap;
 
+use apexes_risk::RiskViolation;
+use apexes_strategy::OrderIntent;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::FromRow;
+use sqlx::{FromRow, types::Json};
 use uuid::Uuid;
 
 use crate::{OmsError, store::OrderStore};
@@ -20,6 +22,9 @@ use crate::{OmsError, store::OrderStore};
 pub const MAX_EXECUTION_REPORT_ORDERS: i64 = 10_000;
 pub const MAX_EXECUTION_REPORT_FILLS: i64 = 50_000;
 pub const MAX_EXECUTION_REPORT_TEXT_BYTES: i64 = 64 * 1024 * 1024;
+pub const MAX_EXECUTION_REPORT_RISK_REFUSALS: i64 = 20_000;
+pub const MAX_RISK_REFUSAL_VIOLATIONS: usize = 32;
+pub const MAX_RISK_REFUSAL_DETAIL_BYTES: usize = 2_048;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ExecutionQuantityKey {
@@ -32,6 +37,32 @@ pub struct ExecutionJournalException {
     pub code: String,
     pub order_id: Option<Uuid>,
     pub fill_id: Option<Uuid>,
+}
+
+/// Stable local classification plus the exact human-readable risk violation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreTradeRiskViolationEvidence {
+    pub code: String,
+    pub detail: String,
+}
+
+/// Immutable snapshot of an intent refused by the configured pre-trade risk
+/// checker. This is not an order and never implies exchange submission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreTradeRiskRefusalEvidence {
+    pub id: Uuid,
+    pub occurred_at: DateTime<Utc>,
+    pub symbol: String,
+    pub venue: String,
+    pub asset_class: String,
+    pub side: String,
+    pub order_type: String,
+    pub quantity: Decimal,
+    pub price: Option<Decimal>,
+    pub stop_price: Option<Decimal>,
+    pub leverage: Option<Decimal>,
+    pub margin_mode: Option<String>,
+    pub violations: Vec<PreTradeRiskViolationEvidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,7 +86,7 @@ pub struct ReservationBreachEvidence {
 
 /// Deterministic report over every order and fill in one connected schema.
 /// Quantities remain grouped by symbol/side and fees by native fee asset;
-/// no quote currency, account, FX rate or risk refusal reason is inferred.
+/// no quote currency, account, FX rate or unrecorded risk refusal is inferred.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostTradeExecutionReport {
     pub schema_version: u32,
@@ -67,6 +98,8 @@ pub struct PostTradeExecutionReport {
     pub working_orders: u64,
     pub reservation_breach_orders: u64,
     pub reservation_breaches: Vec<ReservationBreachEvidence>,
+    pub pre_trade_risk_refusal_count: u64,
+    pub pre_trade_risk_refusals: Vec<PreTradeRiskRefusalEvidence>,
     pub unresolved_submissions: u64,
     pub unpriced_fee_count: u64,
     pub order_status_counts: BTreeMap<String, u64>,
@@ -112,6 +145,23 @@ struct OrderJournalRow {
     parent_allocation_id: Option<Uuid>,
     ems_parent_id: Option<Uuid>,
     ems_dispatch_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+struct RiskRefusalJournalRow {
+    id: Uuid,
+    occurred_at: DateTime<Utc>,
+    symbol: String,
+    venue: String,
+    asset_class: String,
+    side: String,
+    order_type: String,
+    quantity: Decimal,
+    price: Option<Decimal>,
+    stop_price: Option<Decimal>,
+    leverage: Option<Decimal>,
+    margin_mode: Option<String>,
+    violations: Json<Vec<PreTradeRiskViolationEvidence>>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -185,11 +235,12 @@ fn build_report(
     schema: String,
     orders: &[OrderJournalRow],
     fills: &[FillJournalRow],
+    risk_refusals: &[RiskRefusalJournalRow],
 ) -> Result<PostTradeExecutionReport, OmsError> {
     let mut order_by_id = BTreeMap::new();
     let mut report = PostTradeExecutionReport {
-        schema_version: 1,
-        scope: "all_orders_and_fills_in_connected_schema".into(),
+        schema_version: 2,
+        scope: "all_oms_execution_and_refusal_evidence_in_connected_schema".into(),
         database: database.clone(),
         schema: schema.clone(),
         order_count: orders.len() as u64,
@@ -197,6 +248,8 @@ fn build_report(
         working_orders: 0,
         reservation_breach_orders: 0,
         reservation_breaches: Vec::new(),
+        pre_trade_risk_refusal_count: risk_refusals.len() as u64,
+        pre_trade_risk_refusals: Vec::with_capacity(risk_refusals.len()),
         unresolved_submissions: 0,
         unpriced_fee_count: 0,
         order_status_counts: BTreeMap::new(),
@@ -208,9 +261,41 @@ fn build_report(
         journal_sha256: String::new(),
     };
     let mut hash = Sha256::new();
-    hash.update(b"apexes-post-trade-execution-report-v1\0");
+    hash.update(b"apexes-post-trade-execution-report-v2\0");
     hash_row(&mut hash, &database)?;
     hash_row(&mut hash, &schema)?;
+    for refusal in risk_refusals {
+        if refusal.symbol.trim().is_empty()
+            || refusal.quantity <= Decimal::ZERO
+            || refusal.violations.0.is_empty()
+            || refusal.violations.0.len() > MAX_RISK_REFUSAL_VIOLATIONS
+            || refusal.violations.0.iter().any(|item| {
+                !is_known_risk_violation_code(&item.code)
+                    || item.detail.is_empty()
+                    || item.detail.len() > MAX_RISK_REFUSAL_DETAIL_BYTES
+            })
+        {
+            return Err(invalid("invalid persisted pre-trade risk refusal evidence"));
+        }
+        hash_row(&mut hash, refusal)?;
+        report
+            .pre_trade_risk_refusals
+            .push(PreTradeRiskRefusalEvidence {
+                id: refusal.id,
+                occurred_at: refusal.occurred_at,
+                symbol: refusal.symbol.clone(),
+                venue: refusal.venue.clone(),
+                asset_class: refusal.asset_class.clone(),
+                side: refusal.side.clone(),
+                order_type: refusal.order_type.clone(),
+                quantity: refusal.quantity,
+                price: refusal.price,
+                stop_price: refusal.stop_price,
+                leverage: refusal.leverage,
+                margin_mode: refusal.margin_mode.clone(),
+                violations: refusal.violations.0.clone(),
+            });
+    }
     for order in orders {
         if order_by_id.insert(order.id, order).is_some() {
             return Err(invalid(
@@ -529,7 +614,107 @@ fn build_report(
     Ok(report)
 }
 
+fn is_known_risk_violation_code(code: &str) -> bool {
+    matches!(
+        code,
+        "order_quantity_exceeded"
+            | "order_notional_exceeded"
+            | "position_limit_exceeded"
+            | "equity_floor_breached"
+            | "daily_trade_count_exceeded"
+            | "daily_volume_exceeded"
+            | "symbol_blacklisted"
+            | "symbol_not_whitelisted"
+            | "venue_blacklisted"
+            | "venue_not_whitelisted"
+            | "self_trade_risk"
+            | "circuit_breaker_open"
+            | "margin_ratio_breached"
+            | "market_condition_breached"
+            | "account_wide_market_condition_breached"
+    )
+}
+
+fn risk_violation_code(violation: &RiskViolation) -> &'static str {
+    match violation {
+        RiskViolation::OrderQuantityExceeded { .. } => "order_quantity_exceeded",
+        RiskViolation::OrderNotionalExceeded { .. } => "order_notional_exceeded",
+        RiskViolation::PositionLimitExceeded { .. } => "position_limit_exceeded",
+        RiskViolation::EquityFloorBreached { .. } => "equity_floor_breached",
+        RiskViolation::DailyTradeCountExceeded { .. } => "daily_trade_count_exceeded",
+        RiskViolation::DailyVolumeExceeded { .. } => "daily_volume_exceeded",
+        RiskViolation::SymbolBlacklisted { .. } => "symbol_blacklisted",
+        RiskViolation::SymbolNotWhitelisted { .. } => "symbol_not_whitelisted",
+        RiskViolation::VenueBlacklisted { .. } => "venue_blacklisted",
+        RiskViolation::VenueNotWhitelisted { .. } => "venue_not_whitelisted",
+        RiskViolation::SelfTradeRisk { .. } => "self_trade_risk",
+        RiskViolation::CircuitBreakerOpen { .. } => "circuit_breaker_open",
+        RiskViolation::MarginRatioBreached { .. } => "margin_ratio_breached",
+        RiskViolation::MarketConditionBreached { .. } => "market_condition_breached",
+        RiskViolation::AccountWideMarketConditionBreached { .. } => {
+            "account_wide_market_condition_breached"
+        }
+    }
+}
+
 impl OrderStore {
+    /// Persist the exact order intent and all local pre-trade risk violations
+    /// before returning a refusal to the caller. Failure to retain this audit
+    /// record is itself a submission refusal; no order is sent to the gateway.
+    pub(crate) async fn record_pre_trade_risk_refusal(
+        &self,
+        intent: &OrderIntent,
+        violations: &[RiskViolation],
+        occurred_at: DateTime<Utc>,
+    ) -> Result<(), OmsError> {
+        if violations.is_empty() || violations.len() > MAX_RISK_REFUSAL_VIOLATIONS {
+            return Err(invalid("invalid pre-trade risk refusal violation count"));
+        }
+        let evidence: Vec<PreTradeRiskViolationEvidence> = violations
+            .iter()
+            .map(|violation| PreTradeRiskViolationEvidence {
+                code: risk_violation_code(violation).into(),
+                detail: violation.to_string(),
+            })
+            .collect();
+        if evidence
+            .iter()
+            .any(|item| item.detail.is_empty() || item.detail.len() > MAX_RISK_REFUSAL_DETAIL_BYTES)
+        {
+            return Err(invalid(
+                "pre-trade risk refusal detail exceeds report bounds",
+            ));
+        }
+        let encoded = serde_json::to_vec(&evidence)
+            .map_err(|_| invalid("pre-trade risk refusal serialization failed"))?;
+        if encoded.len() > 16_384 {
+            return Err(invalid(
+                "pre-trade risk refusal evidence exceeds storage bounds",
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO oms_pre_trade_risk_refusals
+                (id,occurred_at,symbol,venue,asset_class,side,order_type,quantity,price,stop_price,leverage,margin_mode,violations)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(occurred_at)
+        .bind(&intent.symbol)
+        .bind(format!("{:?}", intent.venue))
+        .bind(format!("{:?}", intent.asset_class))
+        .bind(format!("{:?}", intent.side))
+        .bind(format!("{:?}", intent.order_type))
+        .bind(intent.quantity)
+        .bind(intent.price)
+        .bind(intent.stop_price)
+        .bind(intent.leverage)
+        .bind(intent.margin_mode.map(|mode| format!("{:?}", mode)))
+        .bind(Json(evidence))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Reconcile every durable order and fill in the connected PostgreSQL
     /// schema using one repeatable-read snapshot. The schema currently has no
     /// account key on these tables, so the result is never account-scoped.
@@ -551,13 +736,21 @@ impl OrderStore {
         let fill_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills")
             .fetch_one(&mut *tx)
             .await?;
-        if order_count > MAX_EXECUTION_REPORT_ORDERS || fill_count > MAX_EXECUTION_REPORT_FILLS {
+        let risk_refusal_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM oms_pre_trade_risk_refusals")
+                .fetch_one(&mut *tx)
+                .await?;
+        if order_count > MAX_EXECUTION_REPORT_ORDERS
+            || fill_count > MAX_EXECUTION_REPORT_FILLS
+            || risk_refusal_count > MAX_EXECUTION_REPORT_RISK_REFUSALS
+        {
             return Err(invalid("OMS execution journal exceeds report row bounds"));
         }
         let text_bytes: i64 = sqlx::query_scalar(
             "SELECT
                 COALESCE((SELECT SUM(octet_length(symbol)+octet_length(venue)+octet_length(asset_class)+octet_length(side)+octet_length(order_type)+COALESCE(octet_length(exchange_order_id),0)+octet_length(status)+octet_length(submission_state)+COALESCE(octet_length(margin_mode),0)+COALESCE(octet_length(reserved_spend_asset),0)+COALESCE(octet_length(reserved_receipt_asset),0)+COALESCE(octet_length(reserved_discount_asset),0)) FROM orders),0)
-              + COALESCE((SELECT SUM(octet_length(symbol)+octet_length(venue)+octet_length(side)+octet_length(exchange_trade_id)+COALESCE(octet_length(fee_currency),0)) FROM fills),0)",
+              + COALESCE((SELECT SUM(octet_length(symbol)+octet_length(venue)+octet_length(side)+octet_length(exchange_trade_id)+COALESCE(octet_length(fee_currency),0)) FROM fills),0)
+              + COALESCE((SELECT SUM(octet_length(symbol)+octet_length(venue)+octet_length(asset_class)+octet_length(side)+octet_length(order_type)+COALESCE(octet_length(margin_mode),0)+octet_length(violations::text)) FROM oms_pre_trade_risk_refusals),0)",
         )
         .fetch_one(&mut *tx)
         .await?;
@@ -582,7 +775,14 @@ impl OrderStore {
         )
         .fetch_all(&mut *tx)
         .await?;
-        let report = build_report(database, schema, &orders, &fills)?;
+        let risk_refusals: Vec<RiskRefusalJournalRow> = sqlx::query_as(
+            "SELECT id, occurred_at, symbol, venue, asset_class, side, order_type,
+                    quantity, price, stop_price, leverage, margin_mode, violations
+             FROM oms_pre_trade_risk_refusals ORDER BY occurred_at,id",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let report = build_report(database, schema, &orders, &fills, &risk_refusals)?;
         tx.commit().await?;
         Ok(report)
     }
@@ -655,8 +855,8 @@ mod tests {
             fill(order_id, Uuid::new_v4(), "trade-1", Decimal::ONE),
             fill(order_id, Uuid::new_v4(), "trade-2", Decimal::ONE),
         ];
-        let first = build_report("oms".into(), "public".into(), &orders, &fills).unwrap();
-        let second = build_report("oms".into(), "public".into(), &orders, &fills).unwrap();
+        let first = build_report("oms".into(), "public".into(), &orders, &fills, &[]).unwrap();
+        let second = build_report("oms".into(), "public".into(), &orders, &fills, &[]).unwrap();
         assert!(first.reconciled);
         assert_eq!(first, second);
         assert_eq!(first.order_count, 1);
@@ -693,7 +893,7 @@ mod tests {
         fill.venue = "UnknownVenue".into();
         fill.side = "UnknownSide".into();
         fill.fee_currency = None;
-        let report = build_report("oms".into(), "public".into(), &[order], &[fill]).unwrap();
+        let report = build_report("oms".into(), "public".into(), &[order], &[fill], &[]).unwrap();
         assert!(!report.reconciled);
         assert_eq!(report.reservation_breach_orders, 1);
         assert_eq!(report.reservation_breaches.len(), 1);
@@ -721,6 +921,66 @@ mod tests {
     }
 
     #[test]
+    fn report_binds_pre_trade_risk_refusals_and_validates_stable_codes() {
+        let refusal = RiskRefusalJournalRow {
+            id: Uuid::new_v4(),
+            occurred_at: Utc::now(),
+            symbol: "BTCUSDT".into(),
+            venue: "Binance".into(),
+            asset_class: "Spot".into(),
+            side: "Buy".into(),
+            order_type: "Market".into(),
+            quantity: Decimal::ONE,
+            price: None,
+            stop_price: None,
+            leverage: None,
+            margin_mode: None,
+            violations: Json(vec![PreTradeRiskViolationEvidence {
+                code: "symbol_blacklisted".into(),
+                detail: "symbol BTCUSDT is blacklisted".into(),
+            }]),
+        };
+        let report = build_report(
+            "oms".into(),
+            "public".into(),
+            &[],
+            &[],
+            std::slice::from_ref(&refusal),
+        )
+        .unwrap();
+        assert_eq!(report.schema_version, 2);
+        assert_eq!(report.pre_trade_risk_refusal_count, 1);
+        assert_eq!(report.pre_trade_risk_refusals.len(), 1);
+        assert_eq!(
+            report.pre_trade_risk_refusals[0].violations[0].code,
+            "symbol_blacklisted"
+        );
+        assert_eq!(
+            report.pre_trade_risk_refusals[0].violations[0].detail,
+            "symbol BTCUSDT is blacklisted"
+        );
+        assert!(report.reconciled);
+        let changed = RiskRefusalJournalRow {
+            violations: Json(vec![PreTradeRiskViolationEvidence {
+                code: "symbol_blacklisted".into(),
+                detail: "symbol BTCUSDT is no longer allowed".into(),
+            }]),
+            ..refusal.clone()
+        };
+        let changed_report =
+            build_report("oms".into(), "public".into(), &[], &[], &[changed]).unwrap();
+        assert_ne!(report.journal_sha256, changed_report.journal_sha256);
+        let invalid = RiskRefusalJournalRow {
+            violations: Json(vec![PreTradeRiskViolationEvidence {
+                code: "made_up_reason".into(),
+                detail: "unknown".into(),
+            }]),
+            ..refusal
+        };
+        assert!(build_report("oms".into(), "public".into(), &[], &[], &[invalid]).is_err());
+    }
+
+    #[test]
     fn report_detects_duplicate_exchange_trades_and_orphan_fills() {
         let first_id = Uuid::new_v4();
         let second_id = Uuid::new_v4();
@@ -730,7 +990,7 @@ mod tests {
             fill(second_id, Uuid::new_v4(), "same-trade", Decimal::from(2)),
             fill(Uuid::new_v4(), Uuid::new_v4(), "orphan", Decimal::ONE),
         ];
-        let report = build_report("oms".into(), "public".into(), &orders, &fills).unwrap();
+        let report = build_report("oms".into(), "public".into(), &orders, &fills, &[]).unwrap();
         let codes: BTreeSet<_> = report.exceptions.iter().map(|e| e.code.as_str()).collect();
         assert!(codes.contains("duplicate_exchange_trade_identity"));
         assert!(codes.contains("orphan_fill_without_order"));
@@ -756,6 +1016,7 @@ mod tests {
                 "public".into(),
                 &[first_order.clone(), second_order.clone()],
                 &[first_fill.clone(), second_fill.clone()],
+                &[],
             )
             .is_err()
         );
@@ -768,6 +1029,7 @@ mod tests {
                 "public".into(),
                 &[first_order, second_order],
                 &[first_fill, second_fill],
+                &[],
             )
             .is_err()
         );
@@ -791,8 +1053,11 @@ mod tests {
 
     #[test]
     fn report_does_not_claim_account_scope_or_infer_quote_currency() {
-        let report = build_report("oms".into(), "public".into(), &[], &[]).unwrap();
-        assert_eq!(report.scope, "all_orders_and_fills_in_connected_schema");
+        let report = build_report("oms".into(), "public".into(), &[], &[], &[]).unwrap();
+        assert_eq!(
+            report.scope,
+            "all_oms_execution_and_refusal_evidence_in_connected_schema"
+        );
         assert!(report.filled_quantity_by_symbol_side.is_empty());
         assert!(report.fees_by_asset.is_empty());
         assert!(report.reconciled);

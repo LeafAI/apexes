@@ -115,7 +115,10 @@ def schema():
 EMS_MIGRATION_CHECKSUM = migration_checksum(migration_statements(EMS_SCHEMA.read_text()))
 _oms_source = OMS_MIGRATIONS.read_text()
 _oms_statements = oms_migration_statements(_oms_source, OMS_SCHEMA.read_text())
-OMS_MIGRATION_NAME = exact_match(_oms_source, r'name: "([^"]+)"')
+OMS_MIGRATION_NAME = exact_match(
+    _oms_source,
+    r'const MIGRATIONS: &\[Migration\] = &\[\s*Migration \{\s*version: 1,\s*name: "([^"]+)"',
+)
 OMS_MIGRATION_CHECKSUM = oms_migration_checksum(_oms_statements, OMS_MIGRATION_NAME)
 SEED = """
 INSERT INTO oms_schema_migrations(version,name,checksum,applied_at)

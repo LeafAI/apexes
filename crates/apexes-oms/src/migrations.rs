@@ -66,11 +66,23 @@ const BASELINE_STATEMENTS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS account_capital_journal (account_id TEXT NOT NULL REFERENCES account_capital_state(account_id), sequence BIGINT NOT NULL CHECK(sequence > 0), operation UUID NOT NULL, command TEXT NOT NULL, outcome TEXT NOT NULL, PRIMARY KEY(account_id, sequence), UNIQUE(account_id, operation))",
 ];
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "oms-orders-fills-capital-and-checkpoints",
-    statements: BASELINE_STATEMENTS,
-}];
+const RISK_REFUSAL_STATEMENTS: &[&str] = &[
+    "CREATE TABLE oms_pre_trade_risk_refusals (id UUID PRIMARY KEY, occurred_at TIMESTAMPTZ NOT NULL, symbol TEXT NOT NULL CHECK(octet_length(symbol) BETWEEN 1 AND 256), venue TEXT NOT NULL CHECK(octet_length(venue) BETWEEN 1 AND 64), asset_class TEXT NOT NULL CHECK(octet_length(asset_class) BETWEEN 1 AND 64), side TEXT NOT NULL CHECK(side IN ('Buy','Sell')), order_type TEXT NOT NULL CHECK(order_type IN ('Market','Limit','Stop','StopLimit')), quantity NUMERIC(38,10) NOT NULL CHECK(quantity > 0), price NUMERIC(38,10), stop_price NUMERIC(38,10), leverage NUMERIC(38,10), margin_mode TEXT, violations JSONB NOT NULL CHECK(jsonb_typeof(violations)='array' AND octet_length(violations::text) BETWEEN 2 AND 16384))",
+    "CREATE INDEX idx_oms_pre_trade_risk_refusals_time ON oms_pre_trade_risk_refusals(occurred_at,id)",
+];
+
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "oms-orders-fills-capital-and-checkpoints",
+        statements: BASELINE_STATEMENTS,
+    },
+    Migration {
+        version: 2,
+        name: "oms-pre-trade-risk-refusal-evidence",
+        statements: RISK_REFUSAL_STATEMENTS,
+    },
+];
 
 const REQUIRED_TABLES: &[&str] = &[
     "orders",
@@ -84,6 +96,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "strategy_checkpoint_batch_members",
     "account_capital_state",
     "account_capital_journal",
+    "oms_pre_trade_risk_refusals",
 ];
 
 const REQUIRED_READ_ONLY_TABLES: &[&str] = &["oms_schema_migrations"];
@@ -98,6 +111,7 @@ const REQUIRED_INDEXES: &[&str] = &[
     "idx_fills_delivery_seq",
     "idx_fills_exchange_identity",
     "idx_orders_parent_allocation",
+    "idx_oms_pre_trade_risk_refusals_time",
 ];
 
 const REQUIRED_SEQUENCES: &[&str] = &["oms_terminal_delivery_seq", "fills_delivery_seq_seq"];
@@ -110,6 +124,13 @@ const REQUIRED_CONSTRAINTS: &[&str] = &[
     "fills_order_id_fkey",
     "orders_parent_allocation_id_fkey",
     "account_capital_journal_account_id_fkey",
+    "oms_pre_trade_risk_refusals_symbol_check",
+    "oms_pre_trade_risk_refusals_venue_check",
+    "oms_pre_trade_risk_refusals_asset_class_check",
+    "oms_pre_trade_risk_refusals_side_check",
+    "oms_pre_trade_risk_refusals_order_type_check",
+    "oms_pre_trade_risk_refusals_quantity_check",
+    "oms_pre_trade_risk_refusals_violations_check",
     "strategy_checkpoint_batch_members_batch_sha256_fkey",
     "oms_schema_migrations_pkey",
     "oms_schema_migrations_version_check",
@@ -136,6 +157,10 @@ const REQUIRED_COLUMN_TYPES: &[(&str, &str, &str)] = &[
     ("account_capital_state", "sequence", "int8"),
     ("account_capital_journal", "operation", "uuid"),
     ("account_capital_journal", "sequence", "int8"),
+    ("oms_pre_trade_risk_refusals", "id", "uuid"),
+    ("oms_pre_trade_risk_refusals", "occurred_at", "timestamptz"),
+    ("oms_pre_trade_risk_refusals", "quantity", "numeric"),
+    ("oms_pre_trade_risk_refusals", "violations", "jsonb"),
 ];
 
 const REQUIRED_COLUMNS: &[(&str, &str)] = &[
@@ -250,6 +275,19 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("account_capital_journal", "operation"),
     ("account_capital_journal", "command"),
     ("account_capital_journal", "outcome"),
+    ("oms_pre_trade_risk_refusals", "id"),
+    ("oms_pre_trade_risk_refusals", "occurred_at"),
+    ("oms_pre_trade_risk_refusals", "symbol"),
+    ("oms_pre_trade_risk_refusals", "venue"),
+    ("oms_pre_trade_risk_refusals", "asset_class"),
+    ("oms_pre_trade_risk_refusals", "side"),
+    ("oms_pre_trade_risk_refusals", "order_type"),
+    ("oms_pre_trade_risk_refusals", "quantity"),
+    ("oms_pre_trade_risk_refusals", "price"),
+    ("oms_pre_trade_risk_refusals", "stop_price"),
+    ("oms_pre_trade_risk_refusals", "leverage"),
+    ("oms_pre_trade_risk_refusals", "margin_mode"),
+    ("oms_pre_trade_risk_refusals", "violations"),
 ];
 
 fn migration_checksum(migration: &Migration) -> [u8; 32] {
@@ -698,7 +736,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
         verify_schema_in_pool(&pool).await.unwrap();
         second_pool.close().await;
 
@@ -832,6 +870,34 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL"]
+    async fn version_one_schema_upgrades_with_bounded_risk_refusal_evidence() {
+        let (admin, pool, schema) = isolated_pools().await;
+        sqlx::query(OMS_SCHEMA_MIGRATIONS_TABLE_DDL)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for statement in BASELINE_STATEMENTS {
+            sqlx::query(*statement).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO oms_schema_migrations(version,name,checksum) VALUES(1,$1,$2)")
+            .bind(MIGRATIONS[0].name)
+            .bind(migration_checksum(&MIGRATIONS[0]).as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        apply_schema_migrations(&pool).await.unwrap();
+        let versions: Vec<i32> =
+            sqlx::query_scalar("SELECT version FROM oms_schema_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(versions, vec![1, 2]);
+        verify_schema_in_pool(&pool).await.unwrap();
+        drop_schema(&admin, pool, &schema).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
     async fn checksum_tampering_and_external_schema_drift_refuse_startup() {
         let (admin, pool, schema) = isolated_pools().await;
         apply_schema_migrations(&pool).await.unwrap();
@@ -874,7 +940,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO oms_schema_migrations(version,name,checksum) VALUES(2,'future',decode(repeat('00',32),'hex'))",
+            "INSERT INTO oms_schema_migrations(version,name,checksum) VALUES(3,'future',decode(repeat('00',32),'hex'))",
         )
         .execute(&pool)
         .await
