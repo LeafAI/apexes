@@ -84,8 +84,7 @@ fn observed_funding_value(observation: &crate::ObservedFundingContext) -> DriftV
     ])
 }
 
-fn market_value(market: InstrumentContext<'_>) -> DriftValue {
-    let instrument = market.instrument();
+fn instrument_value(instrument: &apexes_core::Instrument) -> DriftValue {
     let asset_class = match instrument.asset_class {
         AssetClass::Spot => "spot",
         AssetClass::Perpetual => "perpetual",
@@ -117,6 +116,25 @@ fn market_value(market: InstrumentContext<'_>) -> DriftValue {
         ("tick_size", number(instrument.tick_size)),
         ("lot_size", number(instrument.lot_size)),
         ("multiplier", number(instrument.multiplier)),
+    ])
+}
+
+/// Only immutable constructor metadata, not a session rule or account snapshot.
+pub(super) fn configured_market_value(
+    event: &MarketEvent,
+    instruments: &[apexes_core::Instrument],
+) -> DriftValue {
+    let rules = HashMap::new();
+    InstrumentContext::for_event(event, instruments, &rules).map_or(DriftValue::Null, |market| {
+        instrument_value(market.instrument())
+    })
+}
+
+fn market_value(market: InstrumentContext<'_>) -> DriftValue {
+    let DriftValue::Object(mut fields) = instrument_value(market.instrument()) else {
+        unreachable!("instrument metadata is an object");
+    };
+    let DriftValue::Object(extra) = object([
         (
             "rules",
             market.rules().map_or(DriftValue::Null, rules_value),
@@ -147,7 +165,11 @@ fn market_value(market: InstrumentContext<'_>) -> DriftValue {
                     }
                 }),
         ),
-    ])
+    ]) else {
+        unreachable!("additional market metadata is an object");
+    };
+    fields.extend(extra);
+    DriftValue::Object(fields)
 }
 
 fn level_value(level: apexes_core::PriceLevel) -> DriftValue {

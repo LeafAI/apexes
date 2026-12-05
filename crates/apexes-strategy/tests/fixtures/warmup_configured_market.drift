@@ -1,0 +1,28 @@
+// Inspect the detached constructor metadata, never a session market snapshot.
+function on_warmup_event(event, ctx) {
+    let market = ctx.configured_market;
+    if (market == null) {
+        ctx.state_set("scope", "ambiguous");
+        return [];
+    }
+    ctx.state_set("scope", market.symbol);
+    ctx.state_set("venue", market.venue);
+    ctx.state_set("asset", market.asset_class);
+    ctx.state_set("quote", market.quote_currency);
+    ctx.state_set("lot", market.lot_size);
+    ctx.state_set("tick", market.tick_size);
+    ctx.state_set("multiplier", market.multiplier);
+    // Absent fields must never expose session/account data.
+    if (ctx.market != null || ctx.costs != null || ctx.book != null ||
+        ctx.get_position != null || ctx.has_open_order != null ||
+        market.rules != null || market.observed_funding != null ||
+        market.historical_rules != null || market.rules_source != null) {
+        return [1];
+    }
+    // Mutation of this detached value must not mutate host metadata.
+    market.lot_size = 999;
+    return [];
+}
+function on_market_event(event, ctx) {
+    return [];
+}

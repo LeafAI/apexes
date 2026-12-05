@@ -11,9 +11,11 @@ source completeness, or authorize a startup or post-execution transition.
 
 The script supplies a separate callable `on_warmup_event(event, ctx)`.
 It may share pure indicator/state logic with the normal decision callback.
-The warm-up context exposes only the receipt's observation time and scoped
-state, indicators and time gates; no wallet, positions, orders, parent
-orders, costs, market-rule or risk context is supplied. Exactly an empty
+The warm-up context exposes the receipt's observation time and scoped
+state, indicators and time gates. The additive configured_market field
+provides detached, uniquely resolved constructor instrument metadata;
+it is null for ambiguous symbols. No wallet, positions, orders, parent
+orders, costs, session market context, market-rule or risk context is supplied. Exactly an empty
 array is accepted. A missing hook, malformed/nonempty result, interpreter
 error or rejected scoped state operation fails qualification. Discard the
 whole candidate on any failure; interpreter globals and parameter writes
