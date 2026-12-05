@@ -226,8 +226,9 @@ pub use recovery_successor::{
 mod account_reconciliation;
 mod recovery_collection;
 pub use account_reconciliation::{
-    AccountOpenOrderReconciliation, AccountReconciliationError, MismatchedOpenOrder,
-    inspect_account_open_orders,
+    AccountOpenOrderReconciliation, AccountReconciliationError, AccountTradeReconciliation,
+    LocalTradeIdentity, MismatchedAccountTrade, MismatchedOpenOrder, inspect_account_open_orders,
+    inspect_account_trades,
 };
 pub use recovery_collection::{CollectedSpotEvidence, SpotCollectionError};
 

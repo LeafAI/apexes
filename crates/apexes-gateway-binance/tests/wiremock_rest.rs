@@ -4,7 +4,9 @@
 //! `GatewayOutcome`, using a local `wiremock` server instead of real
 //! Binance endpoints -- no network access required.
 
-use apexes_core::{AssetClass, Order, OrderId, OrderStatus, OrderType, Side, Venue};
+use apexes_core::{
+    AssetClass, Instrument, MarketType, Order, OrderId, OrderStatus, OrderType, Side, Venue,
+};
 use apexes_gateway_binance::{BinanceExecutionGateway, BinanceGatewayConfig};
 use apexes_oms::{ExecutionGateway, GatewayOutcome};
 use chrono::Utc;
@@ -378,6 +380,104 @@ async fn query_fills_for_order_parses_trade_list() {
     assert_eq!(fills[0].quantity, dec!(0.5));
     assert_eq!(fills[0].fee, dec!(1.2));
     assert_eq!(fills[0].fee_currency, Some("USDT".to_string()));
+}
+
+#[tokio::test]
+async fn account_trade_history_paginates_oldest_first_and_advances_from_id() {
+    use apexes_oms::SpotEvidenceSource;
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    let first_page: Vec<_> = (0..1000_i64)
+        .map(|id| {
+            serde_json::json!({
+                "id": id, "orderId": 91, "symbol": "BTCUSDT", "isBuyer": true,
+                "price": "100", "qty": "0.01", "commission": "0.001",
+                "commissionAsset": "USDT", "time": 1700000000000_i64
+            })
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/api/v3/myTrades"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .and(query_param("fromId", "0"))
+        .and(query_param("limit", "1000"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(first_page))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/myTrades"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .and(query_param("fromId", "1000"))
+        .and(query_param("limit", "1000"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "id": 1000, "orderId": 92, "symbol": "BTCUSDT", "isBuyer": false,
+                "price": "101", "qty": "0.02", "commission": "0.002",
+                "commissionAsset": "BNB", "time": 1700000001000_i64
+            }])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    let instrument = Instrument::new(
+        "BTCUSDT",
+        MarketType::Crypto,
+        Venue::Binance,
+        AssetClass::Spot,
+        Some("BTC".into()),
+        Some("USDT".into()),
+        dec!(0.01),
+        dec!(0.001),
+        dec!(1),
+    )
+    .unwrap();
+    let trades = gateway.account_trades(&[instrument]).await.unwrap();
+    assert_eq!(trades.len(), 1001);
+    assert_eq!(trades[0].exchange_trade_id, "0");
+    assert_eq!(trades[999].exchange_trade_id, "999");
+    assert_eq!(trades[1000].exchange_trade_id, "1000");
+    assert_eq!(trades[1000].side, Side::Sell);
+    assert_eq!(trades[1000].fee_currency, "BNB");
+}
+
+#[tokio::test]
+async fn account_trade_history_rejects_duplicate_trade_identity() {
+    use apexes_oms::SpotEvidenceSource;
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    let duplicate = serde_json::json!([
+        {"id": 7, "orderId": 91, "symbol": "BTCUSDT", "isBuyer": true,
+         "price": "100", "qty": "0.01", "commission": "0.001",
+         "commissionAsset": "USDT", "time": 1700000000000_i64},
+        {"id": 7, "orderId": 92, "symbol": "BTCUSDT", "isBuyer": false,
+         "price": "101", "qty": "0.02", "commission": "0.002",
+         "commissionAsset": "BNB", "time": 1700000001000_i64}
+    ]);
+    Mock::given(method("GET"))
+        .and(path("/api/v3/myTrades"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .and(query_param("fromId", "0"))
+        .and(query_param("limit", "1000"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(duplicate))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    let instrument = Instrument::new(
+        "BTCUSDT",
+        MarketType::Crypto,
+        Venue::Binance,
+        AssetClass::Spot,
+        Some("BTC".into()),
+        Some("USDT".into()),
+        dec!(0.01),
+        dec!(0.001),
+        dec!(1),
+    )
+    .unwrap();
+    assert!(gateway.account_trades(&[instrument]).await.is_err());
 }
 
 #[tokio::test]
