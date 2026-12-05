@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use apexes_backtest::{SessionCommand, SessionSnapshot};
+use apexes_core::{OrderType, Side};
 use apexes_engine::{EngineStatus, SessionMessage};
 use rust_decimal::Decimal;
 
@@ -38,6 +39,19 @@ pub enum OperatorAction {
         name: String,
         value: Decimal,
     },
+    ManualOrder {
+        symbol: String,
+        side: Side,
+        order_type: OrderType,
+        quantity: Decimal,
+        price: Option<Decimal>,
+    },
+    CancelOrder {
+        order_id: String,
+    },
+    UpdateRiskLimits {
+        limits: apexes_risk::RiskLimits,
+    },
 }
 
 impl OperatorAction {
@@ -45,7 +59,12 @@ impl OperatorAction {
     pub fn needs_confirmation(&self) -> bool {
         matches!(
             self,
-            OperatorAction::HaltAndFlatten | OperatorAction::ResumeTrading | OperatorAction::Stop
+            OperatorAction::HaltAndFlatten
+                | OperatorAction::ResumeTrading
+                | OperatorAction::Stop
+                | OperatorAction::ManualOrder { .. }
+                | OperatorAction::CancelOrder { .. }
+                | OperatorAction::UpdateRiskLimits { .. }
         )
     }
 
@@ -57,6 +76,15 @@ impl OperatorAction {
             }
             OperatorAction::ResumeTrading => "Resume trading? New orders will be accepted again.",
             OperatorAction::Stop => "Stop this session?",
+            OperatorAction::ManualOrder { .. } => {
+                "Submit this manual order to the live exchange? It will pass through the session risk checks."
+            }
+            OperatorAction::CancelOrder { .. } => {
+                "Cancel this working exchange order? A fill may race with cancellation."
+            }
+            OperatorAction::UpdateRiskLimits { .. } => {
+                "Apply these validated risk limits to the running live session?"
+            }
             _ => "",
         }
     }
@@ -78,6 +106,25 @@ impl OperatorAction {
             OperatorAction::SetParam { name, value } => SessionCommand::SetParam {
                 name: name.clone(),
                 value: *value,
+            },
+            OperatorAction::ManualOrder {
+                symbol,
+                side,
+                order_type,
+                quantity,
+                price,
+            } => SessionCommand::ManualOrder {
+                symbol: symbol.clone(),
+                side: *side,
+                order_type: *order_type,
+                quantity: *quantity,
+                price: *price,
+            },
+            OperatorAction::CancelOrder { order_id } => SessionCommand::CancelOrder {
+                order_id: order_id.clone(),
+            },
+            OperatorAction::UpdateRiskLimits { limits } => SessionCommand::UpdateRiskLimits {
+                limits: limits.clone(),
             },
         }
     }
@@ -115,6 +162,14 @@ pub struct OperatorState {
     pub chart: crate::chart_view::ChartView,
     /// The engine this console talks to, for the connection's hover text.
     pub engine_url: String,
+    pub manual_order_symbol: String,
+    pub manual_order_quantity: String,
+    pub manual_order_price: String,
+    pub manual_order_side: String,
+    pub manual_order_type: String,
+    pub risk_limit_edits: BTreeMap<String, String>,
+    risk_limits_last_snapshot: Option<apexes_risk::RiskLimits>,
+    risk_limits_session_id: Option<String>,
 }
 
 impl OperatorState {
@@ -138,6 +193,75 @@ impl OperatorState {
             // The engine's "nothing pushed yet" value is not account state.
             SessionMessage::Snapshot(snapshot) if snapshot.is_placeholder() => {}
             SessionMessage::Snapshot(snapshot) => {
+                self.notice = snapshot.operator_notice.clone();
+                let session_id = snapshot
+                    .identity
+                    .as_ref()
+                    .map(|identity| identity.session_id.clone());
+                if self.risk_limits_session_id.is_some()
+                    && session_id != self.risk_limits_session_id
+                {
+                    // A confirmation belongs to the session on which it was
+                    // reviewed. Never carry it across a multi-session switch.
+                    self.pending = None;
+                    self.pending_params.clear();
+                    self.notice = Some("session changed; pending action was discarded".into());
+                }
+                if session_id != self.risk_limits_session_id
+                    || snapshot.risk_limits != self.risk_limits_last_snapshot
+                {
+                    self.risk_limit_edits.clear();
+                    if let Some(limits) = &snapshot.risk_limits {
+                        for (key, value) in [
+                            (
+                                "max_order_quantity",
+                                limits
+                                    .max_order_quantity
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default(),
+                            ),
+                            (
+                                "max_order_notional",
+                                limits
+                                    .max_order_notional
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default(),
+                            ),
+                            (
+                                "max_position_per_symbol",
+                                limits
+                                    .max_position_per_symbol
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default(),
+                            ),
+                            (
+                                "max_daily_trade_count",
+                                limits
+                                    .max_daily_trade_count
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default(),
+                            ),
+                            (
+                                "min_account_equity",
+                                limits
+                                    .min_account_equity
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default(),
+                            ),
+                            (
+                                "max_daily_volume",
+                                limits
+                                    .max_daily_volume
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default(),
+                            ),
+                        ] {
+                            self.risk_limit_edits.insert(key.into(), value);
+                        }
+                    }
+                    self.risk_limits_last_snapshot = snapshot.risk_limits.clone();
+                    self.risk_limits_session_id = session_id;
+                }
                 // Keep half-typed edits for params that still exist.
                 self.param_edits
                     .retain(|name, _| snapshot.params.contains_key(name));
@@ -212,6 +336,87 @@ impl OperatorState {
         Requested::Send(action.command())
     }
 
+    /// Request a manual live order. Only a positive Market order without a
+    /// price or a positive Limit order with a positive price is accepted.
+    pub fn request_manual_order(
+        &mut self,
+        symbol: &str,
+        side: Side,
+        order_type: OrderType,
+        quantity: Decimal,
+        price: Option<Decimal>,
+    ) -> Requested {
+        if !self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.identity.as_ref())
+            .is_some_and(|i| i.mode == "live")
+        {
+            return self.refuse("manual order entry is available only for a live session");
+        }
+        let valid = !symbol.trim().is_empty()
+            && symbol.trim().len() <= 64
+            && quantity > Decimal::ZERO
+            && match order_type {
+                OrderType::Market => price.is_none(),
+                OrderType::Limit => price.is_some_and(|value| value > Decimal::ZERO),
+                _ => false,
+            };
+        if !valid {
+            return self.refuse("invalid manual order: enter a symbol, positive quantity and a valid Market/Limit price");
+        }
+        self.request(OperatorAction::ManualOrder {
+            symbol: symbol.trim().to_ascii_uppercase(),
+            side,
+            order_type,
+            quantity,
+            price,
+        })
+    }
+
+    /// A cancel request is tied to an order that is still in the latest
+    /// authoritative open-order snapshot, not an arbitrary caller ID.
+    pub fn request_cancel_order(&mut self, order_id: &str) -> Requested {
+        if !self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.identity.as_ref())
+            .is_some_and(|i| i.mode == "live")
+        {
+            return self.refuse("order cancellation is available only for a live session");
+        }
+        let exists = self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot
+                .open_orders
+                .iter()
+                .any(|order| order.id == order_id)
+        });
+        if !exists {
+            return self
+                .refuse("order is no longer reported as working; refresh before cancelling");
+        }
+        self.request(OperatorAction::CancelOrder {
+            order_id: order_id.to_string(),
+        })
+    }
+
+    pub fn request_risk_limit_update(&mut self, limits: apexes_risk::RiskLimits) -> Requested {
+        if !self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.identity.as_ref())
+            .is_some_and(|i| i.mode == "live")
+        {
+            return self.refuse("risk-limit editing is available only for a live session");
+        }
+        if let Err(field) = apexes_risk::LimitChecker::validate_live(&limits) {
+            return self.refuse(&format!(
+                "invalid live risk limit: {field} must remain positive/configured"
+            ));
+        }
+        self.request(OperatorAction::UpdateRiskLimits { limits })
+    }
+
     /// The operator confirmed the pending action.
     pub fn confirm(&mut self) -> Option<SessionCommand> {
         let action = self.pending.take()?;
@@ -219,6 +424,41 @@ impl OperatorState {
         // have changed while the dialog was open.
         if !self.can_command() {
             self.notice = Some("not connected as an operator; nothing sent".to_string());
+            return None;
+        }
+        let live_session = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.identity.as_ref())
+            .is_some_and(|identity| identity.mode == "live");
+        match &action {
+            OperatorAction::ManualOrder { .. } | OperatorAction::CancelOrder { .. }
+                if !live_session =>
+            {
+                self.notice = Some("selected session is no longer live; nothing sent".into());
+                return None;
+            }
+            OperatorAction::UpdateRiskLimits { limits } => {
+                if !live_session {
+                    self.notice = Some("selected session is no longer live; nothing sent".into());
+                    return None;
+                }
+                if let Err(field) = apexes_risk::LimitChecker::validate_live(limits) {
+                    self.notice = Some(format!("invalid live risk limit: {field}; nothing sent"));
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        if let OperatorAction::CancelOrder { order_id } = &action
+            && !self.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot
+                    .open_orders
+                    .iter()
+                    .any(|order| &order.id == order_id)
+            })
+        {
+            self.notice = Some("order is no longer reported as working; nothing sent".to_string());
             return None;
         }
         self.notice = None;
@@ -300,6 +540,8 @@ mod tests {
             params: params.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             paused,
             open_orders: Vec::new(),
+            risk_limits: None,
+            operator_notice: None,
             timestamp: Utc::now(),
         }
     }
@@ -309,6 +551,126 @@ mod tests {
         s.set_connection(ConnectionStatus::Connected);
         s.apply(SessionMessage::Status(status("operator", false)));
         s
+    }
+
+    fn live_operator() -> OperatorState {
+        let mut state = operator();
+        let mut current = snapshot(&[], false);
+        current.identity = Some(apexes_backtest::SessionIdentity {
+            session_id: "live-session".into(),
+            network: Some("testnet".into()),
+            mode: "live".into(),
+            strategy: "manual-test".into(),
+            fee_label: None,
+            equity_currency: Some("USDT".into()),
+        });
+        state.apply(SessionMessage::Snapshot(current));
+        state
+    }
+
+    #[test]
+    fn manual_order_requires_live_operator_positive_size_and_confirmation() {
+        let mut state = live_operator();
+        assert!(matches!(
+            state.request_manual_order(
+                "btcusdt",
+                Side::Buy,
+                OrderType::Limit,
+                dec!(0.01),
+                Some(dec!(50000))
+            ),
+            Requested::NeedsConfirmation
+        ));
+        assert!(
+            matches!(state.confirm(), Some(SessionCommand::ManualOrder { symbol, .. }) if symbol == "BTCUSDT")
+        );
+        assert!(matches!(
+            state.request_manual_order("BTCUSDT", Side::Buy, OrderType::Market, dec!(0), None),
+            Requested::Refused(_)
+        ));
+        assert!(matches!(
+            state.request_manual_order(
+                "BTCUSDT",
+                Side::Buy,
+                OrderType::Market,
+                dec!(1),
+                Some(dec!(100))
+            ),
+            Requested::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn cancellation_is_bound_to_latest_open_order_and_rechecked_on_confirm() {
+        let mut state = live_operator();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut current = state.snapshot.clone().unwrap();
+        current.open_orders.push(apexes_backtest::OpenOrderView {
+            id: id.clone(),
+            symbol: "BTCUSDT".into(),
+            side: "Buy".into(),
+            order_type: "Limit".into(),
+            quantity: dec!(1),
+            filled_quantity: Decimal::ZERO,
+            price: Some(dec!(50000)),
+            status: "New".into(),
+            created_at: Utc::now(),
+        });
+        state.apply(SessionMessage::Snapshot(current.clone()));
+        assert_eq!(
+            state.request_cancel_order(&id),
+            Requested::NeedsConfirmation
+        );
+        current.open_orders.clear();
+        state.apply(SessionMessage::Snapshot(current));
+        assert_eq!(state.confirm(), None);
+        assert!(state.notice.as_deref().unwrap().contains("no longer"));
+    }
+
+    #[test]
+    fn live_risk_limits_require_all_mandatory_guards_and_confirmation() {
+        let mut state = live_operator();
+        let limits = apexes_risk::RiskLimits {
+            max_order_quantity: Some(dec!(1)),
+            max_order_notional: Some(dec!(100)),
+            max_position_per_symbol: Some(dec!(2)),
+            max_daily_trade_count: Some(10),
+            min_account_equity: None,
+            max_daily_volume: None,
+        };
+        assert_eq!(
+            state.request_risk_limit_update(limits.clone()),
+            Requested::NeedsConfirmation
+        );
+        assert!(
+            matches!(state.confirm(), Some(SessionCommand::UpdateRiskLimits { limits: sent }) if sent == limits)
+        );
+        assert!(matches!(
+            state.request_risk_limit_update(apexes_risk::RiskLimits::default()),
+            Requested::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn pending_live_mutation_is_discarded_when_operator_switches_sessions() {
+        let mut state = live_operator();
+        assert_eq!(
+            state.request_manual_order("BTCUSDT", Side::Buy, OrderType::Market, dec!(0.01), None,),
+            Requested::NeedsConfirmation
+        );
+        let mut other = snapshot(&[], false);
+        other.identity = Some(apexes_backtest::SessionIdentity {
+            session_id: "paper-session".into(),
+            network: None,
+            mode: "paper".into(),
+            strategy: "paper-strategy".into(),
+            fee_label: None,
+            equity_currency: Some("USDT".into()),
+        });
+        state.apply(SessionMessage::Snapshot(other));
+        assert!(state.pending.is_none());
+        assert!(state.confirm().is_none());
+        assert!(state.notice.as_deref().unwrap().contains("session changed"));
     }
 
     #[test]
@@ -486,6 +848,18 @@ mod tests {
             s.request_set_param("missing"),
             Requested::Refused(_)
         ));
+    }
+
+    #[test]
+    fn operator_notices_from_engine_snapshots_are_visible_to_the_console() {
+        let mut state = operator();
+        let mut current = snapshot(&[], false);
+        current.operator_notice = Some("Manual order refused by risk checks".into());
+        state.apply(SessionMessage::Snapshot(current));
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("Manual order refused by risk checks")
+        );
     }
 
     #[test]

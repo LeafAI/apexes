@@ -176,6 +176,31 @@ fn live_book_observation(event: &MarketEvent, now: DateTime<Utc>) -> Option<Book
 
 #[async_trait]
 impl OrderExecutor for OrderManagerExecutor {
+    fn supports_operator_controls(&self) -> bool {
+        true
+    }
+
+    async fn submit_manual(
+        &self,
+        intent: &OrderIntent,
+        positions: &HashMap<String, Position>,
+        balances: &HashMap<String, Decimal>,
+        now: DateTime<Utc>,
+    ) -> Result<(Order, Vec<Fill>), ApexesError> {
+        self.submit(intent, positions, balances, now).await
+    }
+
+    async fn cancel_manual(&self, order_id: OrderId) -> Result<(), ApexesError> {
+        self.order_manager
+            .lock()
+            .await
+            .cancel_order(order_id)
+            .await
+            .map_err(|error| ApexesError::OrderRejected {
+                reason: format!("manual cancellation refused: {error}"),
+            })
+    }
+
     fn checkpoint_predecessor(&self) -> Option<apexes_strategy::checkpoint::CheckpointReceipt> {
         self.stop_checkpoint
             .as_ref()

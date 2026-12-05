@@ -40,6 +40,26 @@ impl CompositeRiskChecker {
         Self::default()
     }
 
+    /// Atomically replace every registered live-limit checker after strict
+    /// validation. Returns an error if no checker accepts live limit updates.
+    pub fn update_live_limits(&self, limits: crate::RiskLimits) -> Result<(), &'static str> {
+        crate::LimitChecker::validate_live(&limits)?;
+        let mut checks = self
+            .pre_trade_checks
+            .lock()
+            .map_err(|_| "risk checker lock poisoned")?;
+        let mut updated = 0usize;
+        for check in checks.iter_mut() {
+            if check.update_live_limits(&limits) {
+                updated += 1;
+            }
+        }
+        if updated == 0 {
+            return Err("no live limit checker is registered");
+        }
+        Ok(())
+    }
+
     pub fn with_pre_trade_check(self, check: Box<dyn PreTradeCheck>) -> Self {
         self.pre_trade_checks
             .lock()
@@ -802,6 +822,57 @@ mod tests {
         ) -> Result<(), Vec<RiskViolation>> {
             Err(vec![self.0.clone()])
         }
+    }
+
+    #[test]
+    fn validated_live_limit_update_changes_the_registered_pretrade_gate() {
+        let checker = CompositeRiskChecker::new().with_pre_trade_check(Box::new(
+            crate::LimitChecker::new(crate::RiskLimits {
+                max_order_quantity: Some(dec!(10)),
+                max_order_notional: Some(dec!(1000)),
+                max_position_per_symbol: Some(dec!(20)),
+                max_daily_trade_count: Some(100),
+                min_account_equity: None,
+                max_daily_volume: None,
+            }),
+        ));
+        let intent = sample_intent();
+        assert!(
+            checker
+                .check(
+                    &intent,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    now()
+                )
+                .is_ok()
+        );
+        checker
+            .update_live_limits(crate::RiskLimits {
+                max_order_quantity: Some(dec!(0.5)),
+                max_order_notional: Some(dec!(50)),
+                max_position_per_symbol: Some(dec!(1)),
+                max_daily_trade_count: Some(10),
+                min_account_equity: None,
+                max_daily_volume: None,
+            })
+            .unwrap();
+        assert!(
+            checker
+                .check(
+                    &intent,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    now()
+                )
+                .is_err()
+        );
+        assert_eq!(
+            checker.update_live_limits(crate::RiskLimits::default()),
+            Err("max_order_quantity")
+        );
     }
 
     #[test]

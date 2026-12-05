@@ -93,6 +93,8 @@ fn snapshot(symbols: &[&str], priced: bool) -> SessionSnapshot {
         params: HashMap::from([("threshold".to_string(), dec!(5))]),
         paused: false,
         open_orders: Vec::new(),
+        risk_limits: None,
+        operator_notice: None,
         timestamp: Utc::now(),
     }
 }
@@ -294,9 +296,9 @@ fn a_priced_session_shows_the_equity_number() {
 
 // ---- layout ------------------------------------------------------------
 
-/// Wide window: the right column is the orders panel and holds, top to bottom,
-/// Recent orders, Positions (with Open orders), Risk limits, Balances. The main
-/// column keeps Details and the parameters.
+/// Wide window: the right column holds Recent orders, Open orders, Positions,
+/// Risk limits, and Balances as separate cards. The main column keeps Details
+/// and the parameters.
 #[test]
 fn the_right_column_runs_orders_then_positions_then_limits_then_balances() {
     let mut h = harness(state(snapshot(&["BTCUSDT"], true)), 1180.0);
@@ -319,18 +321,9 @@ fn the_right_column_runs_orders_then_positions_then_limits_then_balances() {
             "{name} shares Recent orders' column: {r:?} vs {orders:?}"
         );
     }
-    assert!(
-        positions.min.y > orders.min.y,
-        "positions under the orders list"
-    );
-    assert!(
-        open.min.y > positions.min.y,
-        "open orders are in the positions card"
-    );
-    assert!(
-        limits.min.y > open.min.y,
-        "limits under positions (and its open orders)"
-    );
+    assert!(open.min.y > orders.min.y, "open orders under recent orders");
+    assert!(positions.min.y > open.min.y, "positions under open orders");
+    assert!(limits.min.y > positions.min.y, "limits under positions");
     assert!(balances.min.y > limits.min.y, "balances under limits");
     assert!(
         orders.min.x > details.min.x + 300.0,

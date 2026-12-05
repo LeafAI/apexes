@@ -199,6 +199,8 @@ fn build_control_handle(
         // The UNIX epoch marks "no real snapshot pushed yet" (see
         // `apexes_backtest::SessionSnapshot::is_placeholder`): clients must
         // not present this all-zero state as real.
+        risk_limits: None,
+        operator_notice: None,
         timestamp: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
     };
     apexes_backtest::ControlHandle::new(snapshot_min_interval, initial_snapshot)
@@ -832,6 +834,12 @@ async fn run_inner(
     let control_handle = control_handle
         .with_identity(launch_config.identity())
         .with_limits(launch_config.limit_spec());
+    let control_handle = match &launch_config.mode {
+        SessionMode::Live { risk_limits, .. } => {
+            control_handle.with_risk_limits(risk_limits.to_risk_limits())
+        }
+        _ => control_handle,
+    };
 
     // Before binding anything: a live session must not start without
     // authentication and an audit trail on its control endpoint.

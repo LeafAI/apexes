@@ -187,3 +187,40 @@ currency, and suppresses partial P&L or overflow totals. Backward-compatible
 session identity decoding, common/mixed quote identity, deterministic subtotal
 and rendered operator-console tests passed. External alert delivery, shared
 acknowledgement and live/multi-host incident drills remain outstanding.
+
+## Operator order and risk controls
+
+The live operator console exposes confirmed manual Market/Limit order entry,
+per-order cancellation, and runtime editing of the active live risk limits.
+These controls are available only to authenticated operators on live sessions;
+viewers see the monitoring/position/order views but no mutation controls.
+Manual entry currently supports configured Spot instruments only. Perpetual
+orders are refused until explicit leverage and margin-mode controls are
+provided; the UI must not silently turn a spot-style order into a leveraged
+contract request.
+
+Manual orders are not a second execution path. The unified event loop resolves
+the symbol against the session's configured instruments, validates the
+Market/Limit price shape, conforms quantity and price to exchange symbol rules,
+checks the registered pre-trade risk checker and market-condition gate, then
+submits through the same live OMS. The OMS kill switch and its independent
+pre-trade checks remain authoritative. Simulated executors refuse operator
+manual orders by default. Cancellation resolves a client order ID against the
+live OMS, which rejects missing, terminal, or exchange-unidentifiable orders;
+a cancellation acknowledgement is not represented as a fill or final
+exchange state because fills may race with cancellation.
+
+Risk-limit updates require positive configured order-quantity, order-notional,
+per-symbol-position and daily-order-count limits. An optional minimum balance
+floor may be zero or greater, and optional daily volume must be positive.
+Updates are validated before the registered live `LimitChecker` is changed;
+its accepted-order daily counters are retained, so tightening limits takes
+effect against the already accumulated count/volume rather than resetting the
+budget. The UI requires a second confirmation for manual orders, cancellations
+and risk-limit updates. The engine audits authenticated command requests
+before forwarding them, records unauthorized attempts as denied, and returns
+operator-visible acceptance/refusal notices in the next session snapshot.
+
+The multi-session monitoring wall remains read-only: it aggregates session
+identity, heartbeat/snapshot freshness, health, alerts, and engine metrics. It
+does not issue orders or combine separate session balances into one account.

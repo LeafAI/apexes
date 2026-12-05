@@ -41,12 +41,12 @@ use crate::latency::LatencyModel;
 use crate::ledger::PortfolioLedger;
 use crate::performance::PerformanceTracker;
 use crate::report::BacktestReport;
-use apexes_core::{ApexesError, Fill, FillId, Instrument, MarketEvent, OrderType};
+use apexes_core::{ApexesError, Fill, FillId, Instrument, MarketEvent, OrderId, OrderType};
 use apexes_ems::Ems;
 use apexes_risk::{CompositeRiskChecker, MarketConditionEventMonitor, PreTradeCheck};
 use apexes_strategy::{
-    LiquidationPolicy, LiquidationReason, OrderExecutor, ParentOrderId, ParentOrderStatus,
-    Position, Strategy, StrategyContext, SupplementalFillSource,
+    LiquidationPolicy, LiquidationReason, OrderExecutor, OrderIntent, OrderRouting, ParentOrderId,
+    ParentOrderStatus, Position, Strategy, StrategyContext, SupplementalFillSource,
 };
 use futures::{Stream, StreamExt};
 use rust_decimal::Decimal;
@@ -1910,6 +1910,130 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                         break;
                     }
 
+                    for command in drain_result.operator_commands {
+                        match command {
+                            crate::control::OperatorCommand::UpdateRiskLimits(limits) => {
+                                handle.set_operator_notice(None);
+                                if !executor.supports_operator_controls() {
+                                    handle.set_operator_notice(Some("Risk-limit update refused: runtime editing is only available for live OMS sessions.".into()));
+                                    tracing::warn!("operator risk-limit update refused: executor is not a live OMS");
+                                    continue;
+                                }
+                                match risk_checker.as_ref() {
+                                    Some(checker) => match checker.update_live_limits(limits.clone()) {
+                                        Ok(()) => {
+                                            handle.set_risk_limits(limits);
+                                            handle.set_operator_notice(Some("Live risk limits updated and active.".into()));
+                                        }
+                                        Err(reason) => {
+                                            handle.set_operator_notice(Some(format!("Risk-limit update refused: {reason}")));
+                                            tracing::warn!(%reason, "operator risk-limit update refused");
+                                        }
+                                    },
+                                    None => {
+                                        handle.set_operator_notice(Some("Risk-limit update refused: no live risk checker is configured.".into()));
+                                        tracing::warn!("operator risk-limit update refused: no live risk checker is configured");
+                                    }
+                                }
+                            }
+                            crate::control::OperatorCommand::ManualOrder(request) => {
+                                handle.set_operator_notice(None);
+                                let Some(instrument) = instruments_by_symbol.get(&request.symbol) else {
+                                    handle.set_operator_notice(Some(format!("Manual order refused: {} is not configured for this session.", request.symbol)));
+                                    tracing::warn!(symbol = %request.symbol, "manual order refused: symbol is not configured for this session");
+                                    continue;
+                                };
+                                if instrument.asset_class != apexes_core::AssetClass::Spot {
+                                    handle.set_operator_notice(Some("Manual order entry currently supports spot instruments only; perpetual orders require explicit leverage and margin-mode controls.".into()));
+                                    tracing::warn!(symbol = %request.symbol, "manual order refused: explicit leverage/margin controls are required for perpetual instruments");
+                                    continue;
+                                }
+                                let valid_shape = request.quantity > Decimal::ZERO
+                                    && match request.order_type {
+                                        OrderType::Market => request.price.is_none(),
+                                        OrderType::Limit => request.price.is_some_and(|price| price > Decimal::ZERO),
+                                        _ => false,
+                                    };
+                                if !valid_shape {
+                                    handle.set_operator_notice(Some("Manual order refused: use a positive quantity and a valid Market/Limit price combination.".into()));
+                                    tracing::warn!(symbol = %request.symbol, "manual order refused: quantity or order type/price combination is invalid");
+                                    continue;
+                                }
+                                let intent = OrderIntent {
+                                    symbol: instrument.symbol.clone(),
+                                    venue: instrument.venue,
+                                    asset_class: instrument.asset_class,
+                                    side: request.side,
+                                    order_type: request.order_type,
+                                    quantity: request.quantity,
+                                    price: request.price,
+                                    stop_price: None,
+                                    execution_algo: None,
+                                    routing: OrderRouting::Fixed,
+                                    leverage: None,
+                                    margin_mode: None,
+                                };
+                                let intent = match conform_to_rules(&intent, &config.symbol_rules, &instruments_by_symbol, &last_prices) {
+                                    Ok(intent) => intent,
+                                    Err(error) => {
+                                        if let Some(log) = &mut order_log { record_refusal(log, &intent, timestamp, &error.to_string()); }
+                                        handle.set_operator_notice(Some(format!("Manual order refused by exchange symbol rules: {error}")));
+                                        tracing::warn!(symbol = %intent.symbol, reason = %error, "manual order refused by exchange symbol rules");
+                                        continue;
+                                    }
+                                };
+                                let open_orders = executor.open_orders().await;
+                                let checked = priced_for_risk_check(&intent, &instruments_by_symbol, &last_prices);
+                                let risk_refusal = risk_checker.as_ref().and_then(|checker| checker.check(&checked, ledger.positions(), ledger.balances(), &open_orders, timestamp).err())
+                                    .map(|violations| join_violations(&violations));
+                                let market_refusal = market_condition_monitor.as_ref().and_then(|(checker, _, _)| checker.check(&checked, ledger.positions(), ledger.balances(), &open_orders, timestamp).err())
+                                    .map(|violations| join_violations(&violations));
+                                if let Some(reason) = risk_refusal.or(market_refusal) {
+                                    if let Some(log) = &mut order_log { record_refusal(log, &intent, timestamp, &reason); }
+                                    handle.set_operator_notice(Some(format!("Manual order refused by risk checks: {reason}")));
+                                    tracing::warn!(symbol = %intent.symbol, %reason, "manual order refused by risk checks");
+                                    continue;
+                                }
+                                match executor.submit_manual(&intent, ledger.positions(), ledger.balances(), timestamp).await {
+                                    Ok((order, fills)) => {
+                                        if let Some(log) = &mut order_log {
+                                            log.submitted(&order);
+                                            log.filled(&fills);
+                                            log.terminal_submission(&order);
+                                        }
+                                        if let Some(checker) = &risk_checker { checker.on_order_accepted(&intent, timestamp); }
+                                        handle.set_operator_notice(Some(format!("Manual order {} accepted by the OMS; exchange fill updates remain authoritative.", order.id.0)));
+                                        if !fills.is_empty() {
+                                            tracing::error!(order_id = %order.id.0, "live manual order unexpectedly returned synchronous fills; supplemental exchange delivery remains authoritative");
+                                        }
+                                    }
+                                    Err(error) => {
+                                        if let Some(log) = &mut order_log { record_refusal(log, &intent, timestamp, &error.to_string()); }
+                                        handle.set_operator_notice(Some(format!("Manual order submission refused: {error}")));
+                                        tracing::warn!(symbol = %intent.symbol, error = %error, "manual order submission refused");
+                                    }
+                                }
+                            }
+                            crate::control::OperatorCommand::CancelOrder(order_id) => {
+                                handle.set_operator_notice(None);
+                                let parsed = uuid::Uuid::parse_str(&order_id).map(OrderId);
+                                match parsed {
+                                    Ok(id) => match executor.cancel_manual(id).await {
+                                        Ok(()) => handle.set_operator_notice(Some(format!("Cancellation request for {order_id} was processed; wait for exchange reconciliation."))),
+                                        Err(error) => {
+                                            handle.set_operator_notice(Some(format!("Order cancellation refused: {error}")));
+                                            tracing::warn!(%order_id, error = %error, "operator order cancellation refused");
+                                        }
+                                    },
+                                    Err(error) => {
+                                        handle.set_operator_notice(Some("Order cancellation refused: invalid client order ID.".into()));
+                                        tracing::warn!(%order_id, %error, "operator order cancellation refused: invalid client order ID");
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Throttle check happens BEFORE constructing/cloning
                     // the `SessionSnapshot` -- avoids a wasted
                     // allocation on a snapshot that would just be
@@ -1964,6 +2088,8 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                         };
                         let snapshot = SessionSnapshot {
                             identity: handle.identity(),
+                            risk_limits: handle.risk_limits(),
+                            operator_notice: handle.operator_notice(),
                             evaluation: evaluation_summary,
                             equity_history,
                             positions: ledger.positions().clone(),
@@ -5046,6 +5172,8 @@ mod tests {
             params: HashMap::new(),
             paused: false,
             open_orders: Vec::new(),
+            risk_limits: None,
+            operator_notice: None,
             timestamp: Utc::now(),
         }
     }

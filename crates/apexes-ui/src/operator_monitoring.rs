@@ -416,6 +416,8 @@ mod alert_tests {
             }],
             price_history: Default::default(),
             equity_priced: true,
+            risk_limits: None,
+            operator_notice: None,
             timestamp: Utc::now(),
         };
         let view = MonitoringView {

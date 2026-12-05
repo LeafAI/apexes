@@ -53,6 +53,8 @@ fn snapshot() -> SessionSnapshot {
             status: "PartiallyFilled".to_string(),
             created_at: Utc::now(),
         }],
+        risk_limits: None,
+        operator_notice: None,
         timestamp: Utc::now(),
     }
 }
@@ -222,6 +224,148 @@ fn a_disconnected_console_warns_and_disables_controls() {
         h.get_by_label("HALT TRADING")
             .accesskit_node()
             .is_disabled()
+    );
+}
+
+fn live_operator_state(role: &str) -> OperatorState {
+    let mut s = state(role, false);
+    let mut snapshot = s.snapshot.clone().unwrap();
+    snapshot.identity = Some(apexes_backtest::SessionIdentity {
+        session_id: "live-testnet-1".into(),
+        network: Some("testnet".into()),
+        mode: "live".into(),
+        strategy: "operator-test".into(),
+        fee_label: None,
+        equity_currency: Some("USDT".into()),
+    });
+    snapshot.open_orders[0].id = uuid::Uuid::nil().to_string();
+    snapshot.risk_limits = Some(apexes_risk::RiskLimits {
+        max_order_quantity: Some(dec!(1)),
+        max_order_notional: Some(dec!(1000)),
+        max_position_per_symbol: Some(dec!(2)),
+        max_daily_trade_count: Some(20),
+        min_account_equity: None,
+        max_daily_volume: None,
+    });
+    s.apply(SessionMessage::Snapshot(snapshot));
+    s
+}
+
+#[test]
+fn live_manual_order_review_requires_confirmation_before_emitting_command() {
+    let mut s = live_operator_state("operator");
+    s.manual_order_symbol = "btcusdt".into();
+    s.manual_order_side = "Buy".into();
+    s.manual_order_type = "Limit".into();
+    s.manual_order_quantity = "0.01".into();
+    s.manual_order_price = "50000".into();
+    let mut h = harness(s);
+    h.run();
+    assert!(h.query_by_label("Manual order entry").is_some());
+
+    h.get_by_label("Review manual order…").click();
+    h.run();
+    assert!(
+        h.state().1.is_empty(),
+        "review is not an exchange submission"
+    );
+    assert!(
+        h.query_all_by_label_contains("Submit this manual order")
+            .next()
+            .is_some()
+    );
+    h.get_by_label("Confirm").click();
+    h.run();
+    assert_eq!(
+        h.state().1,
+        vec![SessionCommand::ManualOrder {
+            symbol: "BTCUSDT".into(),
+            side: apexes_core::Side::Buy,
+            order_type: apexes_core::OrderType::Limit,
+            quantity: dec!(0.01),
+            price: Some(dec!(50000)),
+        }]
+    );
+}
+
+#[test]
+fn live_order_cancellation_requires_confirmation_and_viewers_get_no_mutation_controls() {
+    let mut h = harness(live_operator_state("operator"));
+    h.run();
+    // The action is at the far end of the horizontally scrolling table.
+    h.get_by_label("Cancel").scroll_to_me();
+    h.run();
+    h.get_by_label("Cancel").click();
+    h.run();
+    assert!(h.state().1.is_empty());
+    assert!(
+        h.state().0.pending.is_some(),
+        "cancellation must enter review"
+    );
+    h.get_by_label("Confirm").click();
+    h.run();
+    assert_eq!(
+        h.state().1,
+        vec![SessionCommand::CancelOrder {
+            order_id: uuid::Uuid::nil().to_string(),
+        }]
+    );
+
+    let mut viewer = harness(live_operator_state("viewer"));
+    viewer.run();
+    assert!(viewer.query_by_label("Manual order entry").is_none());
+    assert!(
+        viewer
+            .query_by_label("Review risk-limit changes…")
+            .is_none()
+    );
+    assert!(viewer.query_by_label("Cancel").is_none());
+}
+
+#[test]
+fn live_risk_limit_edits_are_validated_and_confirmed_in_the_console() {
+    let mut h = harness(live_operator_state("operator"));
+    h.run();
+    {
+        let state = &mut h.state_mut().0;
+        state
+            .risk_limit_edits
+            .insert("max_order_quantity".into(), "0.5".into());
+        state
+            .risk_limit_edits
+            .insert("max_order_notional".into(), "500".into());
+        state
+            .risk_limit_edits
+            .insert("max_position_per_symbol".into(), "1".into());
+        state
+            .risk_limit_edits
+            .insert("max_daily_trade_count".into(), "10".into());
+    }
+    h.run();
+    // The risk editor lives in a separately scrolling side column.
+    h.get_by_label("Review risk-limit changes…").scroll_to_me();
+    h.run();
+    h.get_by_label("Review risk-limit changes…").click();
+    h.run();
+    assert!(h.state().1.is_empty());
+    assert!(
+        h.state().0.pending.is_some(),
+        "risk edits must enter review"
+    );
+    h.get_by_label("Confirm").click();
+    h.run();
+    assert_eq!(
+        h.state().1,
+        vec![SessionCommand::UpdateRiskLimits {
+            limits: apexes_risk::RiskLimits {
+                max_order_quantity: Some(dec!(0.5)),
+                max_order_notional: Some(dec!(500)),
+                max_position_per_symbol: Some(dec!(1)),
+                max_daily_trade_count: Some(10),
+                min_account_equity: None,
+                max_daily_volume: None,
+            }
+        }]
     );
 }
 

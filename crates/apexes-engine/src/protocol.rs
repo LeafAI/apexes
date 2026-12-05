@@ -90,6 +90,8 @@ mod tests {
             params: HashMap::new(),
             paused: false,
             open_orders: Vec::new(),
+            risk_limits: None,
+            operator_notice: None,
             timestamp: Utc::now(),
         }
     }
