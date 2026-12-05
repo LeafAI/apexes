@@ -74,6 +74,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_calibration_numeric.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_fit_diagnostics.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_cohorts.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_temporal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_paired_depth.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_journal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_book.py -v
@@ -451,6 +452,10 @@ jobs:
             qualification-evidence/queue-calibration --sha256 "$digest" \
             > qualification-evidence/queue-cohort-diagnostics.json
           python3 -c 'import json; p=json.load(open("qualification-evidence/queue-cohort-diagnostics.json")); assert p["selected_factor"]=={"numerator":"1","denominator":"2"} and p["holdout"]["overall"]["samples"]==2 and p["holdout"]["overall"]["error_directions"]["exact"]==2 and p["holdout_used_for_factor_selection"] is False'
+          python3 -B scripts/review_queue_temporal.py \
+            qualification-evidence/queue-calibration --sha256 "$digest" \
+            > qualification-evidence/queue-temporal-diagnostics.json
+          python3 -c 'import json; p=json.load(open("qualification-evidence/queue-temporal-diagnostics.json")); assert p["selected_factor"]=={"numerator":"1","denominator":"2"} and p["holdout"]["temporal_support"]["orders"]==2 and p["split"]["training_end_to_holdout_snapshot_ns"]==6950000000 and p["holdout"]["fixed_factor_errors"]["residual_sign_runs"]["counts"]["exact"]==2 and p["native_trade_coverage_verified"] is False'
           printf 'Selected queue calibration SHA-256: %s\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
       - name: Retain synthetic calibration evidence
         uses: actions/upload-artifact@v4
@@ -465,6 +470,7 @@ jobs:
             qualification-evidence/queue-calibration-numeric-review.json
             qualification-evidence/queue-fit-diagnostics.json
             qualification-evidence/queue-cohort-diagnostics.json
+            qualification-evidence/queue-temporal-diagnostics.json
           if-no-files-found: error
           retention-days: 30
 
