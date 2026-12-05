@@ -73,6 +73,7 @@ pub struct DriftScriptStrategy {
     params: Arc<ParamStore>,
     symbol_state: super::symbol_state::ScriptState,
     checkpoint_config: Option<ScopedConfig>,
+    checkpoint_instruments: Option<Vec<apexes_core::Instrument>>,
     checkpoint_config_sha256: Option<String>,
     checkpoint_global_config: Option<ScopedGlobalConfig>,
     global_state_invalid: bool,
@@ -387,6 +388,7 @@ impl DriftScriptStrategy {
             params,
             symbol_state: Default::default(),
             checkpoint_config,
+            checkpoint_instruments: checkpoint_instruments.map(<[_]>::to_vec),
             checkpoint_config_sha256,
             checkpoint_global_config,
             global_state_invalid: false,
@@ -573,6 +575,24 @@ impl Strategy for DriftScriptStrategy {
             tracing::error!(
                 symbol = event.symbol(),
                 "event outside scoped checkpoint universe"
+            );
+            return Vec::new();
+        }
+        // The checkpoint identity includes full configured instrument metadata.
+        // Never let an explicitly supplied conflicting market context warm or
+        // mutate that instrument's state. Missing optional metadata remains
+        // supported, including data-only strategies and legacy callers.
+        if let (Some(instruments), Some(market)) = (&self.checkpoint_instruments, ctx.market)
+            && !instruments.iter().any(|instrument| {
+                instrument.venue == event.venue()
+                    && instrument.symbol == event.symbol()
+                    && instrument == market.instrument()
+            })
+        {
+            tracing::error!(
+                symbol = event.symbol(),
+                venue = ?event.venue(),
+                "market context differs from scoped checkpoint instrument"
             );
             return Vec::new();
         }
