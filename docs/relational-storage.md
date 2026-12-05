@@ -715,3 +715,9 @@ the normalized receipt. Reviewer authentication is separate from production
 qualification. Even a passing signed review reports
 `production_qualified: false` and `deletion_authorized: false`; it is not a
 retention controller or a substitute for restore drills and deployment review.
+
+The S3 Object Lock receipt policy also pins the source AWS account ID, region and
+bucket ARN, together with the expected replica account, region and bucket ARN.
+Cross-account and cross-region replication are independently required by
+policy and are verified against those exact identities; bucket names alone do
+not establish an off-site destination.
