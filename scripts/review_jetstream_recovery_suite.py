@@ -130,30 +130,40 @@ def coverage(observed):
     }
 
 
-def selected(root, expected):
+def pin_selection(directory, expected):
+    """Pin every selected synthetic receipt before parsing any of them."""
     require(drills.digest(expected), "invalid suite digest")
+    selection = parse_manifest(directory.read(MANIFEST, MAX_MANIFEST, expected))
+    require(expected not in selection.values(), "suite digest reused as receipt")
+    leaves = {role: directory.pin(FILES[role]) for role in selection}
+    identities = [leaf.before[:2] for leaf in leaves.values()]
+    require(len(set(identities)) == len(identities), "duplicate selected file identity")
+    return selection, leaves
+
+
+def review_selection(expected, selection, leaves):
+    observed = {}
+    for role, digest in selection.items():
+        raw = leaves[role].read(LIMITS[role], digest)
+        observed[role] = observation(role, parse_receipt(role, raw, digest))
+    return {
+        "schema_version": 1,
+        "kind": "offline_selected_synthetic_jetstream_recovery_suite_review",
+        "suite_sha256": expected,
+        "selected_receipt_count": len(selection),
+        "selected_sha256": selection,
+        "recorded_observations": observed,
+        "recorded_coverage": coverage(observed),
+        "selected_receipt_bytes_verified": True,
+        "all_selected_contracts_verified": True,
+        **dict.fromkeys(CLAIMS, False),
+    }
+
+
+def selected(root, expected):
     with pinned_directory(root) as directory:
-        selection = parse_manifest(directory.read(MANIFEST, MAX_MANIFEST, expected))
-        require(expected not in selection.values(), "suite digest reused as receipt")
-        leaves = {role: directory.pin(FILES[role]) for role in selection}
-        identities = [leaf.before[:2] for leaf in leaves.values()]
-        require(len(set(identities)) == len(identities), "duplicate selected file identity")
-        observed = {}
-        for role, digest in selection.items():
-            raw = leaves[role].read(LIMITS[role], digest)
-            observed[role] = observation(role, parse_receipt(role, raw, digest))
-        result = {
-            "schema_version": 1,
-            "kind": "offline_selected_synthetic_jetstream_recovery_suite_review",
-            "suite_sha256": expected,
-            "selected_receipt_count": len(selection),
-            "selected_sha256": selection,
-            "recorded_observations": observed,
-            "recorded_coverage": coverage(observed),
-            "selected_receipt_bytes_verified": True,
-            "all_selected_contracts_verified": True,
-            **dict.fromkeys(CLAIMS, False),
-        }
+        selection, leaves = pin_selection(directory, expected)
+        result = review_selection(expected, selection, leaves)
     return result
 
 

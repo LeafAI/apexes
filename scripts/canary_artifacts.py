@@ -64,6 +64,29 @@ def verify_release(root_fd, value, observed=None):
     return {'release_id': key, 'artifact': binary, 'config': config}
 
 
+def verify_release_root(root_path, value):
+    """Verify one selected release while pinning its root and parent identities."""
+    root = Path(root_path).absolute()
+    require(root.name not in ("", ".", ".."), "invalid artifact root")
+    parent = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parent_before = file_identity(os.fstat(parent))
+        root_fd = os.open(root.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                          dir_fd=parent)
+        try:
+            root_before = file_identity(os.fstat(root_fd))
+            check_directory(root_fd, root.name, root_before, dir_fd=parent)
+            result = verify_release(root_fd, value)
+            check_directory(root_fd, root.name, root_before, dir_fd=parent)
+            require(parent_before == file_identity(os.fstat(parent))
+                    == file_identity(root.parent.lstat()), "artifact root parent changed")
+            return result
+        finally:
+            os.close(root_fd)
+    finally:
+        os.close(parent)
+
+
 def verify_snapshot(database, genesis, root, expected_state_sha256):
     require(isinstance(expected_state_sha256, str) and HEX.fullmatch(expected_state_sha256),
             "invalid expected policy digest")

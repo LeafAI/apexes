@@ -57,20 +57,60 @@ for a lost journal without independently reconciling the retained history.
 
 The typed `stage`, `promote` and `rollback` commands derive the current
 journal generation and perform the transition in one `BEGIN IMMEDIATE`
-transaction. The operation ID is an idempotency key: an exact intent retry
-returns its original decision and the current head even after later changes;
-reusing the ID for a different actor, reviewer or intent is refused. `rollback`
-selects the currently staged stable release when aborting a canary, or the
-exact immediately previous release after promotion. This removes the need to
-hand-author a target digest or generation for a normal rollback. The lower
-level `apply` command remains available for exact pre-authored command files.
+transaction. All three require `--artifact-root`. `stage` verifies the candidate
+release before entering the transaction and again on both sides of the journal
+insert. `promote` verifies the exact candidate selected as the new stable
+release twice inside the transaction. `rollback` verifies the exact stable
+release selected by the rollback transition twice inside the transaction,
+including the previous release's executable and configuration bytes. Root,
+parent, release-directory and leaf identities are pinned; symlinks, hard links,
+changed files and replaced directories are refused without advancing the
+journal generation. Each typed CLI transition stores the verifier result in
+its journal command as `artifact_verification`: the exact release identity,
+executable byte count/SHA-256 and configuration byte count/SHA-256. Journal
+replay validates that receipt against the release selected by that transition,
+so a later inspection can distinguish a receipt-backed selection from a legacy
+policy event. Legacy events without this field remain replayable but are not
+retroactively treated as artifact-verified. The low-level `apply` command
+cannot inject or forge this coordinator-generated field. The receipt is a
+compact JSON object containing `release_id`, `artifact: {bytes, sha256}` and
+`config: {bytes, sha256}`; replay verifies its exact schema and binding to the
+selected release. A stored command contains a receipt of this form:
+
+```json
+{
+  "artifact_verification": {
+    "release_id": "<sha256 of the canonical release identity>",
+    "artifact": {"bytes": 12345678, "sha256": "<pinned executable digest>"},
+    "config": {"bytes": 4096, "sha256": "<pinned configuration digest>"}
+  }
+}
+```
+
+The placeholders above are descriptive, not accepted values. It is not a
+signature, provenance attestation or proof of a live process switch.
+
+An exact operation retry returns the stored artifact receipt as historical
+evidence without re-hashing current files. A new promotion or rollback always
+performs a fresh check. The receipt does not prove that a live process was
+switched, restarted or fenced; deployment authorization remains false.
+
+The operation ID is an idempotency key: an exact intent retry returns its
+original decision and the current head even after later changes; reusing the ID
+for a different actor, reviewer or intent is refused. `rollback` selects the
+currently staged stable release when aborting a canary, or the exact immediately
+previous release after promotion. This removes the need to hand-author a target
+digest or generation for a normal rollback. A historical retry remains an
+idempotency response, not a fresh artifact check or deployment authorization.
+The lower-level `apply` command remains available for exact pre-authored local
+policy commands and does not provide deployment authorization.
 
 ```sh
 python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json init
 python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json inspect
 python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json stage --operation stage-42 --actor operator-a --release /private/candidate.json --artifact-root /private/releases --basis-points 100
-python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json promote --operation promote-43 --actor operator-a --reviewer operator-b --health /private/health-receipt.json
-python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json rollback --operation rollback-44 --actor operator-a --reviewer operator-b
+python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json promote --operation promote-43 --actor operator-a --reviewer operator-b --health /private/health-receipt.json --artifact-root /private/releases
+python3 scripts/canary_release.py --database /private/canary.db --genesis-release /private/genesis.json rollback --operation rollback-44 --actor operator-a --reviewer operator-b --artifact-root /private/releases
 ```
 
 Example rollback command (replace the target digests and generation with
@@ -99,8 +139,10 @@ python3 -m unittest discover -s scripts -p test_canary_release.py -v
 The policy tests cover deterministic cohort selection, concurrent
 generation races, stale/wrong/failed health, exact rollback, restart,
 idempotency (including rollback retries after later state changes),
-artifact-byte verification before staging, missing-artifact refusal without
-journal mutation, tampered retained state, explicit journal initialization,
+artifact-byte verification before staging, promotion and rollback, missing or
+changed-target refusal without journal mutation, root/parent/leaf replacement
+and hard-link refusal, journaled artifact-verification receipt replay,
+forged-receipt refusal, tampered retained state, explicit journal initialization,
 read-only inspection and malformed input refusal. Policy documents must be
 singly linked regular UTF-8 JSON objects, 1–8192 bytes, with no duplicate
 fields or nonfinite constants. Leaf reads reject symlinks and special files
@@ -110,10 +152,10 @@ filesystem snapshot or protection against journal replacement.
 CI runs them without production credentials.
 
 Remaining scope: actual shadow executor/cohort routing, authenticated
-health acquisition, deployment supervisor, safe binary/config switch
-and verified prior artifact, external durable audit, service restart
-and live rollback/reconciliation drills. The authoritative 10.4 row
-remains unchanged.
+health acquisition, deployment supervisor, safe live binary/config switching,
+external durable audit, service restart and live rollback/reconciliation
+drills. Feature 10.4 remains In Progress until those live deployment and
+reconciliation gaps are closed.
 
 ## Offline artifact verification (#449)
 
@@ -305,14 +347,16 @@ manager:
    bytes and the token file separately. The promotion command validates the
    release ID, generation, observation window, sample count, error budget,
    p99 bound, feed freshness, reconciliation and shadow-only flag.
-4. Run `promote` with an actor and a different reviewer label. The labels are
-   recorded for review but are not cryptographic identity, SSO or approval.
-   A failed gate does not consume a generation. Preserve the receipt and
-   operation ID with the release dossier.
+4. Run `promote` with an actor and a different reviewer label and the same
+   immutable artifact root. The CLI re-verifies the exact candidate executable
+   and configuration, then stores their byte counts and SHA-256 values in the
+   journal event. Labels are review metadata, not cryptographic identity, SSO
+   or approval. A failed gate does not consume a generation.
 5. If a canary must be aborted, `rollback` selects the stable release. If a
-   promoted version must be reverted, it selects only the immediately
-   previous release. Retain the command result and journal generation as
-   evidence; do not reuse operation IDs for a different action.
+   promoted version must be reverted, it selects only the immediately previous
+   release and verifies those exact executable/configuration bytes before
+   committing. Retain the command result, byte receipt and journal generation
+   as evidence; do not reuse operation IDs for a different action.
 
 The CLI emits both the state resulting from the original decision and the
 current journal head on an idempotent retry. This distinction matters when a

@@ -128,7 +128,7 @@ Sub-project numbers refer to the table in §3 of the vision/roadmap doc: `#0` Fo
 | 10.1 | Distributed logging & full-chain tracing (tracing + OpenTelemetry) | #14 | 🔲 Not Started | |
 | 10.2 | Metrics collection & alerting (Prometheus + Grafana) | #14 | 🚧 In Progress | Engine exposes Prometheus `/metrics` (kill-switch state, stream connectivity and reconnects, market-data idle time, reconcile runs, order submit latency/results, rate-limit hits, equity/PnL gauges), with ready-to-load alert rules (`deploy/prometheus/alerts.yml`) and an importable Grafana dashboard (`deploy/grafana/apexes-engine.json`); see `docs/RUNBOOK.md`. Opt-in Compose monitoring overlay with digest-pinned Prometheus/Grafana, file-based credentials, loopback ports, dashboard provisioning, and synthetic engine-down/stale-feed alert rule tests. Opt-in, separately authenticated gateway metrics (forwarding, idle age, rejected depth, client lag and stream lifecycle), optional scrape overlay and four gateway alert rules. Not done: external alert routing, running-stack and degraded-service qualification. |
 | 10.3 | High availability & disaster recovery (multi-active, Raft state replication, sub-second failover) | #14 | 🔲 Not Started | |
-| 10.4 | Canary release & one-click rollback | #14 | 🔲 Not Started | |
+| 10.4 | Canary release & one-click rollback | #14 | 🚧 In Progress | PR #746 adds typed generation-bound stage/promote/rollback policy commands, health gates and idempotent rollback selection. This follow-up verifies the exact selected candidate or prior executable/configuration bytes at stage, promotion and rollback, twice inside the journal transaction, with root/parent/leaf identity and hard-link/symlink checks. Remaining: actual shadow executor/cohort routing, authenticated health acquisition, deployment supervisor, atomic live binary/config switch, external durable audit, service restart and live rollback/reconciliation drills. See `docs/canary-release.md`; PR #746 and current follow-up. |
 
 ## 11. Security & Compliance
 
@@ -199,10 +199,10 @@ See the [feature plan](superpowers/plans/2026-11-25-apexes-quantitative-enhancem
 
 | Status | Count |
 |---|---|
-| 🔲 Not Started | 8 |
+| 🔲 Not Started | 7 |
 | 📝 Designing | 0 |
 | 📋 Planned | 7 |
-| 🚧 In Progress | 31 |
+| 🚧 In Progress | 32 |
 | ✅ Done | 56 |
 | ⏸️ Deferred | 1 |
 | **Total** | **103** |
@@ -215,3 +215,6 @@ See the [feature plan](superpowers/plans/2026-11-25-apexes-quantitative-enhancem
 
 
 **Current active work:** Feature 6.3 post-trade risk/compliance reporting is In Progress: the account-capital journal and schema-wide OMS execution journal reports are implemented and reconciled, and this follow-up adds deterministic refusal-reason codes to report schema v2. External venue reconciliation, time-window/historical marks, raw exchange/OMS rejection reasons, signed report delivery and regulatory qualification remain open. The GitHub Project item #267 remains In Progress; no PLAN.md sequencing edits were made.
+
+
+**Current active work:** Feature 10.4 canary release/rollback is In Progress: typed policy transitions, health gating and idempotent rollback selection are implemented; this follow-up binds stage/promote/rollback decisions to re-verified executable and configuration bytes. Live deployment supervision, actual shadow routing, authenticated health, atomic switching and service restart/reconciliation remain open. GitHub Project item #274 remains In Progress; no PLAN.md sequencing edits were made.
