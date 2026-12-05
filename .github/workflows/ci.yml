@@ -102,6 +102,8 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_eastmoney_sustained.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_eastmoney_campaign.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_eastmoney_timing.py -v
+      - name: Review deterministic Alpaca normalized observation evidence
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_alpaca_observation.py -v
       - name: Test backup inventory and retention review
         run: python3 -m unittest discover -s scripts -p test_backup_inventory.py -v
       - name: Test paired recovery capture coverage
