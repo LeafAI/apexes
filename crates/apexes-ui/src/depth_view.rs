@@ -3,6 +3,7 @@
 use apexes_core::{DepthUpdate, PriceLevel, Venue};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use std::collections::{BTreeMap, BTreeSet};
 const MAX_INPUT_LEVELS: usize = 20_000;
 const DISPLAY_LEVELS: usize = 20;
@@ -23,6 +24,23 @@ pub struct Observation {
     pub bids: Vec<PriceLevel>,
     pub asks: Vec<PriceLevel>,
     pub observed_levels: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepthSide {
+    Bid,
+    Ask,
+}
+
+/// A bounded visual projection of one observed level. `relative_size` is
+/// normalized against the largest positive quantity in the current
+/// observation; it is not a quote-notional or cumulative-depth estimate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DepthLevelBar {
+    pub side: DepthSide,
+    pub price: Decimal,
+    pub quantity: Decimal,
+    pub relative_size: f32,
 }
 impl Observation {
     fn empty(status: DepthStatus) -> Self {
@@ -57,6 +75,40 @@ impl DepthView {
     }
     pub fn observation(&self, symbol: &str) -> Option<&Observation> {
         self.observations.get(symbol)
+    }
+
+    /// Return the displayed bid/ask levels with a shared, per-observation
+    /// quantity scale. Incremental zero-quantity rows remain visible as
+    /// removals, but never contribute to the scale.
+    pub fn bars(&self, symbol: &str) -> Vec<DepthLevelBar> {
+        let Some(observation) = self.observation(symbol) else {
+            return Vec::new();
+        };
+        let largest = observation
+            .bids
+            .iter()
+            .chain(&observation.asks)
+            .map(|level| level.quantity)
+            .filter(|quantity| *quantity > Decimal::ZERO)
+            .max()
+            .unwrap_or(Decimal::ONE);
+        observation
+            .bids
+            .iter()
+            .map(|level| (DepthSide::Bid, level))
+            .chain(observation.asks.iter().map(|level| (DepthSide::Ask, level)))
+            .map(|(side, level)| DepthLevelBar {
+                side,
+                price: level.price,
+                quantity: level.quantity,
+                relative_size: level
+                    .quantity
+                    .checked_div(largest)
+                    .and_then(|value| value.to_f32())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0),
+            })
+            .collect()
     }
     pub fn observe(&mut self, update: &DepthUpdate) {
         if update.venue != Venue::Binance {
@@ -150,28 +202,40 @@ impl DepthView {
                     o.timestamp
                         .map_or_else(|| "unknown".into(), |t| t.to_string())
                 ));
-                egui::Grid::new("depth_observation_grid")
-                    .striped(true)
-                    .show(ui, |ui| {
-                        ui.strong("Bid price");
-                        ui.strong("Quantity");
-                        ui.strong("Ask price");
-                        ui.strong("Quantity");
-                        ui.end_row();
-                        for i in 0..o.bids.len().max(o.asks.len()) {
-                            for side in [&o.bids, &o.asks] {
-                                if let Some(l) = side.get(i) {
-                                    ui.label(l.price.to_string());
-                                    ui.label(l.quantity.to_string());
-                                } else {
-                                    ui.label("—");
-                                    ui.label("—");
-                                }
-                            }
-                            ui.end_row();
+                let bars = self.bars(symbol);
+                let bids: Vec<_> = bars
+                    .iter()
+                    .filter(|bar| bar.side == DepthSide::Bid)
+                    .collect();
+                let asks: Vec<_> = bars
+                    .iter()
+                    .filter(|bar| bar.side == DepthSide::Ask)
+                    .collect();
+                let palette = crate::theme::palette_of(ui.ctx());
+                ui.columns(2, |columns| {
+                    for (column, heading, levels, fill) in [
+                        (0, "Bids", bids, palette.good),
+                        (1, "Asks", asks, palette.danger),
+                    ] {
+                        columns[column].strong(heading);
+                        for level in levels {
+                            let quantity = if level.quantity.is_zero() {
+                                "remove".to_owned()
+                            } else {
+                                level.quantity.to_string()
+                            };
+                            let label = format!("{}  {quantity}", level.price);
+                            let width = columns[column].available_width().max(1.0);
+                            columns[column].add_sized(
+                                [width, 19.0],
+                                egui::ProgressBar::new(level.relative_size)
+                                    .fill(fill)
+                                    .text(label),
+                            );
                         }
-                    });
-                ui.label("At most 20 price levels per side. Zero incremental quantity denotes removal, not available liquidity.");
+                    }
+                });
+                ui.label("Bars compare observed native quantities within this update; they are not cumulative liquidity. At most 20 levels per side. Zero incremental quantity denotes removal, not available liquidity.");
             }
         }
     }
@@ -274,5 +338,138 @@ mod tests {
             view.observation("ETHUSDT").unwrap().status,
             DepthStatus::Incremental
         );
+    }
+
+    #[test]
+    fn depth_bars_share_one_scale_and_keep_incremental_removals_visible() {
+        let mut view = DepthView::new(&["ETHUSDT".into()]);
+        let mut snapshot = update(true, Some(1));
+        snapshot.bids[0].quantity = dec!(2);
+        snapshot.bids[1].quantity = dec!(4);
+        snapshot.asks[0].quantity = dec!(8);
+        snapshot.asks[1].quantity = dec!(0);
+        view.observe(&snapshot);
+
+        let bars = view.bars("ETHUSDT");
+        assert_eq!(bars.len(), 3, "zero snapshot quantities are not liquidity");
+        let bid_99 = bars.iter().find(|bar| bar.price == dec!(99)).unwrap();
+        let bid_100 = bars.iter().find(|bar| bar.price == dec!(100)).unwrap();
+        let ask_102 = bars.iter().find(|bar| bar.price == dec!(102)).unwrap();
+        assert_eq!(bid_99.side, DepthSide::Bid);
+        assert_eq!(bid_99.relative_size, 0.25);
+        assert_eq!(bid_100.relative_size, 0.5);
+        assert_eq!(ask_102.side, DepthSide::Ask);
+        assert_eq!(ask_102.relative_size, 1.0);
+
+        let mut delta = update(false, Some(2));
+        delta.bids[0].quantity = Decimal::ZERO;
+        delta.bids[1].quantity = dec!(4);
+        delta.asks[0].quantity = dec!(8);
+        delta.asks[1].quantity = Decimal::ZERO;
+        view.observe(&delta);
+        let bars = view.bars("ETHUSDT");
+        assert_eq!(bars.len(), 4);
+        let removed_bid = bars.iter().find(|bar| bar.price == dec!(99)).unwrap();
+        let removed_ask = bars.iter().find(|bar| bar.price == dec!(101)).unwrap();
+        let active_ask = bars.iter().find(|bar| bar.price == dec!(102)).unwrap();
+        assert_eq!(removed_bid.relative_size, 0.0);
+        assert_eq!(removed_bid.quantity, Decimal::ZERO);
+        assert_eq!(removed_ask.relative_size, 0.0);
+        assert_eq!(active_ask.relative_size, 1.0);
+    }
+
+    #[test]
+    fn depth_freshness_requires_connected_non_future_observations_within_five_seconds() {
+        let now = Utc::now();
+        let observation = Observation {
+            status: DepthStatus::Snapshot,
+            sequence: Some(1),
+            timestamp: Some(now),
+            bids: Vec::new(),
+            asks: Vec::new(),
+            observed_levels: 0,
+        };
+        assert!(observation.current(true, now));
+        assert!(observation.current(true, now + chrono::Duration::seconds(5)));
+        assert!(!observation.current(true, now + chrono::Duration::milliseconds(5_001)));
+        assert!(!observation.current(false, now));
+        assert!(!observation.current(true, now - chrono::Duration::milliseconds(1)));
+        assert!(!Observation::empty(DepthStatus::Waiting).current(true, now));
+    }
+
+    #[test]
+    fn depth_ladder_sorts_best_first_and_caps_each_side_independently() {
+        let mut view = DepthView::new(&["ETHUSDT".into()]);
+        let mut snapshot = update(true, Some(1));
+        snapshot.bids = (1..=30)
+            .rev()
+            .map(|price| PriceLevel {
+                price: Decimal::from(price),
+                quantity: Decimal::from(price),
+            })
+            .collect();
+        snapshot.asks = (31..=60)
+            .rev()
+            .map(|price| PriceLevel {
+                price: Decimal::from(price),
+                quantity: Decimal::from(price),
+            })
+            .collect();
+        view.observe(&snapshot);
+        let bars = view.bars("ETHUSDT");
+        let bids: Vec<_> = bars
+            .iter()
+            .filter(|bar| bar.side == DepthSide::Bid)
+            .collect();
+        let asks: Vec<_> = bars
+            .iter()
+            .filter(|bar| bar.side == DepthSide::Ask)
+            .collect();
+        assert_eq!(bids.len(), DISPLAY_LEVELS);
+        assert_eq!(asks.len(), DISPLAY_LEVELS);
+        assert_eq!(bids.first().unwrap().price, dec!(30));
+        assert_eq!(bids.last().unwrap().price, dec!(11));
+        assert_eq!(asks.first().unwrap().price, dec!(31));
+        assert_eq!(asks.last().unwrap().price, dec!(50));
+        assert!(
+            bars.iter()
+                .all(|bar| (0.0..=1.0).contains(&bar.relative_size))
+        );
+    }
+
+    #[test]
+    fn invalid_or_unconfigured_depth_has_no_visual_bars() {
+        let mut view = DepthView::new(&["ETHUSDT".into()]);
+        assert!(view.bars("UNKNOWN").is_empty());
+        assert!(view.bars("ETHUSDT").is_empty());
+        view.observe(&update(true, Some(1)));
+        assert!(!view.bars("ETHUSDT").is_empty());
+        view.observe(&update(false, Some(1)));
+        assert!(view.bars("ETHUSDT").is_empty());
+    }
+
+    #[test]
+    fn depth_ladder_renders_in_both_themes_and_after_invalidation() {
+        let mut view = DepthView::new(&["ETHUSDT".into()]);
+        view.observe(&update(true, Some(1)));
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let mut harness = egui_kittest::Harness::builder()
+                .with_theme(theme)
+                .build_ui(|ui| view.show(ui, "ETHUSDT", true, Utc::now()));
+            harness.run();
+        }
+        let invalidation = DepthUpdate {
+            bids: Vec::new(),
+            asks: Vec::new(),
+            sequence: None,
+            source_range: None,
+            is_snapshot: true,
+            timestamp: Utc::now(),
+            ..update(true, Some(2))
+        };
+        view.observe(&invalidation);
+        let mut harness = egui_kittest::Harness::builder()
+            .build_ui(|ui| view.show(ui, "ETHUSDT", false, Utc::now()));
+        harness.run();
     }
 }

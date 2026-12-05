@@ -227,6 +227,56 @@ mod tests {
     }
 
     #[test]
+    fn receipt_order_is_not_rewritten_to_exchange_timestamp_order() {
+        let mut map = TradeHeatmap::new(&["ETHUSDT".into()]);
+        map.observe(&trade("ETHUSDT", dec!(100), dec!(1), Some(Side::Buy), 20));
+        map.observe(&trade("ETHUSDT", dec!(101), dec!(2), Some(Side::Sell), 10));
+        let tape = map.trades("ETHUSDT").unwrap();
+        assert_eq!(tape[0].timestamp.timestamp(), 20);
+        assert_eq!(tape[1].timestamp.timestamp(), 10);
+        let cells = map.cells("ETHUSDT");
+        assert_eq!(cells[0].column, 0);
+        assert_eq!(cells[1].column, 1);
+        assert_eq!(cells[0].row, 0);
+        assert_eq!(cells[1].row, PRICE_ROWS - 1);
+    }
+
+    #[test]
+    fn flat_price_and_extreme_quantity_ranges_remain_finite_and_bounded() {
+        let mut map = TradeHeatmap::new(&["ETHUSDT".into()]);
+        map.observe(&trade("ETHUSDT", Decimal::MAX, Decimal::MAX, None, 1));
+        map.observe(&trade(
+            "ETHUSDT",
+            Decimal::MAX,
+            Decimal::ONE,
+            Some(Side::Buy),
+            2,
+        ));
+        let cells = map.cells("ETHUSDT");
+        assert_eq!(cells.len(), 2);
+        assert!(cells.iter().all(|cell| cell.row == PRICE_ROWS / 2));
+        assert!(cells.iter().all(|cell| cell.intensity.is_finite()));
+        assert!(
+            cells
+                .iter()
+                .all(|cell| (0.0..=1.0).contains(&cell.intensity))
+        );
+    }
+
+    #[test]
+    fn empty_heatmap_and_both_themes_render_without_data() {
+        let map = TradeHeatmap::new(&["ETHUSDT".into()]);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let mut harness = egui_kittest::Harness::builder()
+                .with_theme(theme)
+                .build_ui(|ui| map.show(ui, "ETHUSDT", false));
+            harness.run();
+        }
+        assert!(map.cells("ETHUSDT").is_empty());
+        assert!(map.cells("UNKNOWN").is_empty());
+    }
+
+    #[test]
     fn heat_cells_encode_price_native_quantity_and_unknown_side() {
         let mut map = TradeHeatmap::new(&["ETHUSDT".into()]);
         for (price, qty, side) in [

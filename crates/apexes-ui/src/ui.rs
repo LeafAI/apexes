@@ -348,7 +348,7 @@ impl DashboardApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use apexes_core::{TradeEvent, Venue};
+    use apexes_core::{DepthUpdate, PriceLevel, TradeEvent, Venue};
     use chrono::Utc;
     use rust_decimal_macros::dec;
 
@@ -373,6 +373,82 @@ mod tests {
             trade_id: None,
             timestamp: Utc::now(),
         })
+    }
+
+    fn depth_event(symbol: &str, price: rust_decimal::Decimal, sequence: u64) -> MarketEvent {
+        MarketEvent::Depth(DepthUpdate {
+            symbol: symbol.to_string(),
+            venue: Venue::Binance,
+            bids: vec![PriceLevel {
+                price,
+                quantity: dec!(2),
+            }],
+            asks: vec![PriceLevel {
+                price: price + dec!(1),
+                quantity: dec!(3),
+            }],
+            sequence: Some(sequence),
+            source_range: None,
+            is_snapshot: true,
+            timestamp: Utc::now(),
+        })
+    }
+
+    #[test]
+    fn dashboard_routes_depth_and_trades_to_their_symbol_scoped_visualizations() {
+        let (mut app, tx) = app_with_channels();
+        tx.send(depth_event("BTCUSDT", dec!(100), 7)).unwrap();
+        tx.send(trade_event("ETHUSDT", dec!(200))).unwrap();
+        app.drain_updates();
+
+        let btc = app.depth_view.observation("BTCUSDT").unwrap();
+        assert_eq!(btc.status, crate::depth_view::DepthStatus::Snapshot);
+        assert_eq!(btc.sequence, Some(7));
+        assert_eq!(
+            app.depth_view.observation("ETHUSDT").unwrap().status,
+            crate::depth_view::DepthStatus::Waiting
+        );
+        assert!(app.trade_heatmap.trades("BTCUSDT").unwrap().is_empty());
+        assert_eq!(app.trade_heatmap.trades("ETHUSDT").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn dashboard_keeps_observations_on_disconnect_but_marks_depth_stale() {
+        let (mut app, tx) = app_with_channels();
+        tx.send(depth_event("BTCUSDT", dec!(100), 7)).unwrap();
+        app.drain_updates();
+        let observed_at = app
+            .depth_view
+            .observation("BTCUSDT")
+            .unwrap()
+            .timestamp
+            .unwrap();
+        assert!(
+            app.depth_view
+                .observation("BTCUSDT")
+                .unwrap()
+                .current(true, observed_at)
+        );
+        assert!(
+            !app.depth_view
+                .observation("BTCUSDT")
+                .unwrap()
+                .current(false, observed_at)
+        );
+        assert_eq!(
+            app.depth_view.observation("BTCUSDT").unwrap().sequence,
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn dashboard_ignores_unconfigured_market_symbols_in_visualizations() {
+        let (mut app, tx) = app_with_channels();
+        tx.send(depth_event("SOLUSDT", dec!(100), 7)).unwrap();
+        tx.send(trade_event("SOLUSDT", dec!(200))).unwrap();
+        app.drain_updates();
+        assert!(app.depth_view.observation("SOLUSDT").is_none());
+        assert!(app.trade_heatmap.trades("SOLUSDT").is_none());
     }
 
     #[test]

@@ -213,3 +213,104 @@ async fn depth_endpoint_resets_then_delivers_observations_in_order() {
     client.abort();
     server.abort();
 }
+
+#[tokio::test]
+async fn client_reconnects_after_server_restart_and_receives_fresh_depth() {
+    use apexes_core::{DepthUpdate, PriceLevel};
+    use tokio::sync::watch;
+
+    fn server_parts() -> (
+        apexes_message_bus::test_support::MockMarketDataProviderHandle,
+        axum::Router,
+    ) {
+        let mock = MockMarketDataProvider::new();
+        let handle = mock.handle();
+        let bus = Arc::new(MarketEventBus::new(Box::new(mock)));
+        (handle, apexes_ui::server::build_app(bus, vec![btc_usdt()]))
+    }
+
+    let (first_handle, first_app) = server_parts();
+    let first_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = first_listener.local_addr().unwrap();
+    let first_server = tokio::spawn(async move {
+        axum::serve(first_listener, first_app).await.unwrap();
+    });
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (status_tx, mut status_rx) = watch::channel(ConnectionStatus::default());
+    let url = format!("ws://{address}/ws/depth");
+    let client = tokio::spawn(apexes_ui::client::run(url, tx, status_tx));
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        status_rx.wait_for(|status| *status == ConnectionStatus::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let first_reset = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first_reset, MarketEvent::Depth(depth) if depth.is_invalidation()));
+
+    // End the upstream subscription so the WebSocket handler sends an
+    // explicit close frame; aborting only the listener would leave its
+    // already-upgraded socket task alive.
+    first_handle.close_stream();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        status_rx.wait_for(|status| *status == ConnectionStatus::Reconnecting),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    first_server.abort();
+    let _ = first_server.await;
+
+    let (restarted_handle, restarted_app) = server_parts();
+    let restarted_listener = TcpListener::bind(address).await.unwrap();
+    let restarted_server = tokio::spawn(async move {
+        axum::serve(restarted_listener, restarted_app)
+            .await
+            .unwrap();
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        status_rx.wait_for(|status| *status == ConnectionStatus::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let second_reset = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(second_reset, MarketEvent::Depth(depth) if depth.is_invalidation()));
+
+    let fresh = DepthUpdate {
+        symbol: "BTCUSDT".into(),
+        venue: Venue::Binance,
+        bids: vec![PriceLevel {
+            price: dec!(99),
+            quantity: dec!(2),
+        }],
+        asks: vec![PriceLevel {
+            price: dec!(101),
+            quantity: dec!(3),
+        }],
+        sequence: Some(42),
+        source_range: None,
+        is_snapshot: true,
+        timestamp: chrono::Utc::now(),
+    };
+    restarted_handle.push_event(MarketEvent::Depth(fresh.clone()));
+    let received = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, MarketEvent::Depth(fresh));
+
+    client.abort();
+    restarted_server.abort();
+}
