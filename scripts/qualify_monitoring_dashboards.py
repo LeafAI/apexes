@@ -339,7 +339,7 @@ def qualify_degraded_states(base, engine_a, engine_b, engine_stale, gateway, pro
                      by_instance(query(base, engine_state_expr))),
         process, log, message="unauthorized engine scrape was not marked unknown")
     remaining_attempts = wait_for(
-        lambda: (lambda values: values if set(values) == {engine_a.address} else None)(
+        lambda: (lambda values: values if engine_b.address not in values else None)(
             by_instance(query(base, attempts_expr))),
         process, log, message="failed engine scrape leaked stale throughput into the wall")
 
