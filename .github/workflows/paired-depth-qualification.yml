@@ -43,6 +43,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_depth_evidence_pinning.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_paired_depth.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_journal.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_book.py -v
       - name: Build capture and replay from the selected revision
         run: |
           cargo build --locked -p apexes-market-data --bin raw-depth-collect
@@ -78,6 +79,7 @@ jobs:
             --sha256 "$digest" > qualification-evidence/offline-review.json
           cmp qualification-evidence/paired-review.json qualification-evidence/offline-review.json
           python3 -B scripts/review_depth_journal.py qualification-evidence/capture --sha256 "$digest" > qualification-evidence/journal-review.json
+          python3 -B scripts/review_depth_book.py qualification-evidence/capture --sha256 "$digest" > qualification-evidence/book-review.json
           printf 'Selected pair SHA-256: %s\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
       - name: Retain successful public evidence only
         uses: actions/upload-artifact@v4
@@ -94,5 +96,6 @@ jobs:
             qualification-evidence/paired-review.json
             qualification-evidence/offline-review.json
             qualification-evidence/journal-review.json
+            qualification-evidence/book-review.json
           if-no-files-found: error
           retention-days: 30
