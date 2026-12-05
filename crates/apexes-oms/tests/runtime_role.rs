@@ -5,7 +5,7 @@ use apexes_oms::{
     OrderStore,
     account_capital::{AccountCapitalStore, Amounts},
 };
-use chrono::Utc;
+use chrono::{Timelike, Utc};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use sqlx::PgPool;
@@ -24,7 +24,11 @@ async fn restricted_runtime_role_accepts_oms_dml_without_ddl() {
     let expected = OrderStore::inspect_connected_database(&url).await.unwrap();
     let store = OrderStore::new_runtime(&url, &expected).await.unwrap();
     let id = OrderId(Uuid::new_v4());
+    // PostgreSQL TIMESTAMPTZ persists microseconds, not nanoseconds.
     let now = Utc::now();
+    let now = now
+        .with_nanosecond((now.nanosecond() / 1_000) * 1_000)
+        .expect("microsecond-aligned timestamp");
     let order = Order {
         id,
         exchange_order_id: None,
