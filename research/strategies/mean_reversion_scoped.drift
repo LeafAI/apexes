@@ -10,6 +10,11 @@ function on_market_event(event, ctx) {
     return [];
   }
 
+  let price = event.price;
+  if (price <= 0 || price > 1000000000000) {
+    return [];
+  }
+
   let notional = param("notional", 50);
   let step = param("step", 0.0001);
   let enabled = param("enabled", 1);
@@ -24,10 +29,6 @@ function on_market_event(event, ctx) {
   let guard_resync = param("guard_resync", 30);
   let min_notional = param("min_notional", 6);
 
-  let price = event.price;
-  if (price <= 0 || price > 1000000000000) {
-    return [];
-  }
   let guard_px = ctx.state_get("guard_px", null);
   let guard_rejects = ctx.state_get("guard_rejects", 0);
   let seen = ctx.state_get("seen", 0);
