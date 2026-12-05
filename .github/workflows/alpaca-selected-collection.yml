@@ -1,0 +1,80 @@
+name: Alpaca selected IEX qualification receipts
+
+# Explicit operator authorization only; external data is not a PR gate.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Single observation or bounded reconnect experiment
+        type: choice
+        options:
+          - single
+          - reconnect
+        default: single
+
+permissions:
+  contents: read
+
+jobs:
+  selected-collection:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify deterministic collection contracts
+        run: |
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p 'test_review_alpaca*.py' -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_alpaca_collection.py -v
+      - name: Build selected collector
+        run: cargo build --locked --release -p apexes-market-data-usequity --bin alpaca-observe
+      - name: Collect one selected invocation
+        id: collect
+        env:
+          MODE: ${{ inputs.mode }}
+          APEXES_ALPACA_KEY_ID: ${{ secrets.APEXES_ALPACA_KEY_ID }}
+          APEXES_ALPACA_SECRET_KEY: ${{ secrets.APEXES_ALPACA_SECRET_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir qualification-evidence
+          case "$MODE" in
+            single) extra=() ;;
+            reconnect) extra=(--epochs 3) ;;
+            *) exit 2 ;;
+          esac
+          status=0
+          python3 -B scripts/qualify_alpaca_collection.py collect \
+            --root qualification-evidence/selected --binary target/release/alpaca-observe \
+            --mode "$MODE" --seconds 30 --max-trades 1000 "${extra[@]}" \
+            > qualification-evidence/collection-review.json || status=$?
+          test "$status" = 0 || test "$status" = 1
+          digest=$(sha256sum qualification-evidence/selected/selection.json | cut -d ' ' -f 1)
+          printf 'digest=%s\nstatus=%s\n' "$digest" "$status" >> "$GITHUB_OUTPUT"
+      - name: Review selected positive or negative receipt
+        env:
+          SELECTED_DIGEST: ${{ steps.collect.outputs.digest }}
+          SELECTED_STATUS: ${{ steps.collect.outputs.status }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/qualify_alpaca_collection.py review \
+            --root qualification-evidence/selected --sha256 "$SELECTED_DIGEST" \
+            > qualification-evidence/offline-review.json
+          cmp qualification-evidence/collection-review.json qualification-evidence/offline-review.json
+          python3 -c 'import json,os; r=json.load(open("qualification-evidence/offline-review.json")); assert int(os.environ["SELECTED_STATUS"]) == r["selection"]["exit_status"]'
+          printf 'Selected collection SHA-256: %s\n' "$SELECTED_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain only reviewed selected evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpaca-selected-${{ github.run_id }}-${{ github.run_attempt }}
+          path: qualification-evidence/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Require a positive selected result
+        env:
+          SELECTED_STATUS: ${{ steps.collect.outputs.status }}
+        run: test "$SELECTED_STATUS" = 0
