@@ -8668,6 +8668,7 @@ async fn managed_mark_histories_qualify_replacement_and_refuse_expiry_or_reorder
                     })
                     .collect(),
             ),
+            trades: Vec::new(),
             calls: Default::default(),
         };
         let strategy = serde_json::json!({"RustNative":{"name":"fixture"}});
@@ -8874,6 +8875,7 @@ async fn managed_multi_asset_opening_preview_qualifies_but_cold_progression_refu
                 })
                 .collect(),
         ),
+        trades: Vec::new(),
         calls: Default::default(),
     };
     let strategy = serde_json::json!({"RustNative":{"name":"fixture"}});
@@ -9578,6 +9580,7 @@ async fn exercise_seeded_mark_history(history: MarkHistory) {
                 })
                 .collect(),
         ),
+        trades: Vec::new(),
         calls: Default::default(),
     };
     let strategy = serde_json::json!({"RustNative":{"name":"fixture"}});
@@ -13674,6 +13677,7 @@ async fn run_execution_progression_inner(
                 })
                 .collect(),
         ),
+        trades: Vec::new(),
         calls: Default::default(),
     };
     let mut store = fixture.store().await;
@@ -19338,6 +19342,7 @@ async fn receipt_bound_transition_requires_both_selected_collections_and_full_qu
                 })
                 .collect(),
         ),
+        trades: Vec::new(),
         calls: Default::default(),
     };
     let opening = selection
@@ -19653,6 +19658,7 @@ async fn exercise_receipt_bound_successor(mode: RiskPairMode) {
                 })
                 .collect(),
         ),
+        trades: Vec::new(),
         calls: Default::default(),
     };
     let previous = first.seed().await;

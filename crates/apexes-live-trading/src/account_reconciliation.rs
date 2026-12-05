@@ -735,6 +735,16 @@ mod tests {
             std::slice::from_ref(&fill),
             std::slice::from_ref(&exact),
         ));
+        let mut zero_fee_fill = fill.clone();
+        zero_fee_fill.fee = Decimal::ZERO;
+        zero_fee_fill.fee_currency = None;
+        let mut zero_fee_remote = exact.clone();
+        zero_fee_remote.fee = Decimal::ZERO;
+        assert!(account_trade_evidence_matches(
+            std::slice::from_ref(&order),
+            std::slice::from_ref(&zero_fee_fill),
+            std::slice::from_ref(&zero_fee_remote),
+        ));
 
         let missing = compare_account_trades(
             std::slice::from_ref(&order),
