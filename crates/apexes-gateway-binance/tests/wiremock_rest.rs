@@ -821,6 +821,124 @@ async fn strict_spot_evidence_reads_complete_terminal_and_account_responses() {
 }
 
 #[tokio::test]
+async fn account_wide_open_order_evidence_preserves_foreign_orders_and_full_identity() {
+    use apexes_oms::SpotEvidenceSource;
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    let local_id = Uuid::new_v4();
+    Mock::given(method("GET"))
+        .and(path("/api/v3/openOrders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "orderId": 123, "clientOrderId": local_id.to_string(),
+                "symbol": "BTCUSDT", "side": "BUY", "type": "LIMIT",
+                "origQty": "2", "executedQty": "0.5", "price": "100",
+                "stopPrice": "0", "status": "PARTIALLY_FILLED"
+            },
+            {
+                "orderId": 456, "clientOrderId": "manual-order",
+                "symbol": "ETHUSDT", "side": "SELL", "type": "MARKET",
+                "origQty": "1", "executedQty": "0", "price": "0",
+                "stopPrice": "0", "status": "NEW"
+            }
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    let evidence = gateway.account_open_orders().await.unwrap();
+    assert_eq!(evidence.len(), 2);
+    assert_eq!(evidence[0].client_order_id, local_id.to_string());
+    assert_eq!(evidence[0].exchange_order_id, "123");
+    assert_eq!(evidence[0].original_quantity, dec!(2));
+    assert_eq!(evidence[0].executed_quantity, dec!(0.5));
+    assert_eq!(evidence[0].price, Some(dec!(100)));
+    assert_eq!(evidence[1].client_order_id, "manual-order");
+    assert_eq!(evidence[1].order_type, OrderType::Market);
+    assert_eq!(evidence[1].price, None);
+}
+
+#[tokio::test]
+async fn account_wide_open_order_evidence_fails_closed_on_missing_fields() {
+    use apexes_oms::SpotEvidenceSource;
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/openOrders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"orderId": 1, "clientOrderId": "manual", "status": "NEW"}
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    assert!(gateway.account_open_orders().await.is_err());
+}
+
+#[tokio::test]
+async fn account_wide_open_order_evidence_refuses_duplicate_exchange_and_client_ids() {
+    use apexes_oms::SpotEvidenceSource;
+    for duplicate_field in ["orderId", "clientOrderId"] {
+        let server = MockServer::start().await;
+        mount_clock(&server).await;
+        let first = serde_json::json!({
+            "orderId": 123, "clientOrderId": "local-one", "symbol": "BTCUSDT",
+            "side": "BUY", "type": "LIMIT", "origQty": "2",
+            "executedQty": "0", "price": "100", "stopPrice": "0", "status": "NEW"
+        });
+        let mut second = first.clone();
+        second["orderId"] = serde_json::json!(456);
+        second["clientOrderId"] = serde_json::json!("local-two");
+        if duplicate_field == "orderId" {
+            second["orderId"] = first["orderId"].clone();
+        } else {
+            second["clientOrderId"] = first["clientOrderId"].clone();
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/v3/openOrders"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([first, second])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(
+            gateway_against(&server)
+                .await
+                .account_open_orders()
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn account_wide_open_order_evidence_refuses_unmapped_exchange_status() {
+    use apexes_oms::SpotEvidenceSource;
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/openOrders"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "orderId": 123, "clientOrderId": "manual-order", "symbol": "BTCUSDT",
+                "side": "BUY", "type": "LIMIT", "origQty": "2",
+                "executedQty": "0", "price": "100", "stopPrice": "0", "status": "PENDING_CANCEL"
+            }])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(
+        gateway_against(&server)
+            .await
+            .account_open_orders()
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn strict_spot_evidence_refuses_partial_trades_and_invalid_identity() {
     use apexes_oms::SpotEvidenceSource;
     for (symbol, quantity) in [("BTCUSDT", "0.5"), ("ETHUSDT", "1")] {

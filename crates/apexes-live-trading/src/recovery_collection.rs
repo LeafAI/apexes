@@ -1,8 +1,9 @@
 //! Read-only collection against an independently selected coherent journal.
 //! Never reconciles, cancels, consumes a claim or authorizes startup.
 use crate::{
-    CoherentInspectionError, CoherentRecoverySelection, EvidenceWindow, OpenOrderCoverage,
-    RecoveryEvidenceWindow, SpotWalletBalance, WalletEvidence,
+    AccountOpenOrderReconciliation, AccountReconciliationError, CoherentInspectionError,
+    CoherentRecoverySelection, EvidenceWindow, OpenOrderCoverage, RecoveryEvidenceWindow,
+    SpotWalletBalance, WalletEvidence, inspect_account_open_orders,
 };
 use apexes_core::{AssetClass, Fill, Instrument, Venue};
 use apexes_oms::{OrderStore, SpotEvidenceSource};
@@ -17,6 +18,10 @@ pub enum SpotCollectionError {
     Owner,
     #[error("read-only evidence query failed")]
     Source,
+    #[error("account-wide open-order inventory is not quiescent or exact: {0:?}")]
+    OpenOrders(Box<AccountOpenOrderReconciliation>),
+    #[error("account-wide open-order evidence is invalid or incomplete")]
+    InvalidEvidence,
     #[error("collection exceeded the evidence deadline or clock regressed")]
     Deadline,
 }
@@ -89,17 +94,30 @@ impl CoherentRecoverySelection {
             }
             let terminal_finished = now_after(last)?;
             let open_started = now_after(terminal_finished)?;
-            let open_count = source
-                .account_open_order_count()
-                .await
-                .map_err(|_| E::Source)?;
+            let open_order_reconciliation = inspect_account_open_orders(
+                store,
+                ems_postgres_url,
+                self,
+                source,
+                strategy_ref,
+                instruments,
+            )
+            .await
+            .map_err(|error| match error {
+                AccountReconciliationError::Inspection(error) => E::Inspection(error),
+                AccountReconciliationError::Owner => E::Owner,
+                AccountReconciliationError::Source => E::Source,
+                AccountReconciliationError::InvalidEvidence => E::InvalidEvidence,
+                AccountReconciliationError::ChangedOrExpired => E::Deadline,
+            })?;
             let open_finished = now_after(open_started)?;
-            // Never label unfamiliar rows as absent. Any row fails the
-            // existing quiescence check; no wallet request is necessary.
-            if open_count != 0 {
-                return Err(
-                    CoherentInspectionError::from(crate::EvidenceWindowError::OpenOrders).into(),
-                );
+            // A perfect match is not enough for this recovery path: the
+            // account must be quiescent before wallet/terminal evidence is
+            // accepted. Preserve the full comparison on refusal.
+            if !open_order_reconciliation.is_exact()
+                || !open_order_reconciliation.exchange_open_orders.is_empty()
+            {
+                return Err(E::OpenOrders(Box::new(open_order_reconciliation)));
             }
             let wallet_started = now_after(open_finished)?;
             let balances = source.account_wallet().await.map_err(|_| E::Source)?;

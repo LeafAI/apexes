@@ -223,7 +223,12 @@ pub use recovery_successor::{
     inspect_seeded_risk_successor,
 };
 
+mod account_reconciliation;
 mod recovery_collection;
+pub use account_reconciliation::{
+    AccountOpenOrderReconciliation, AccountReconciliationError, MismatchedOpenOrder,
+    inspect_account_open_orders,
+};
 pub use recovery_collection::{CollectedSpotEvidence, SpotCollectionError};
 
 mod recovery_collection_receipt;

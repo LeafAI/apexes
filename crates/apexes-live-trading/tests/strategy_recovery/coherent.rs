@@ -5921,6 +5921,14 @@ impl apexes_oms::SpotEvidenceSource for LineageAccountSource {
         calls.push("open");
         Ok(if after { self.after } else { 0 })
     }
+    async fn account_open_orders(&self) -> Result<Vec<apexes_oms::SpotOpenOrderEvidence>, String> {
+        self.calls.lock().unwrap().push("open_inventory");
+        if self.after == 0 {
+            Ok(Vec::new())
+        } else {
+            Err("fixture does not model nonempty account orders".into())
+        }
+    }
     async fn account_wallet(
         &self,
     ) -> Result<HashMap<String, apexes_oms::SpotEvidenceBalance>, String> {
@@ -10009,6 +10017,9 @@ impl apexes_oms::SpotEvidenceSource for ProgressionClosingSource {
     }
     async fn account_open_order_count(&self) -> Result<usize, String> {
         self.source.account_open_order_count().await
+    }
+    async fn account_open_orders(&self) -> Result<Vec<apexes_oms::SpotOpenOrderEvidence>, String> {
+        self.source.account_open_orders().await
     }
     async fn account_wallet(
         &self,
@@ -17304,6 +17315,23 @@ impl apexes_oms::SpotEvidenceSource for CollectionSource {
         self.calls.lock().unwrap().push("open");
         Ok(self.open)
     }
+    async fn account_open_orders(&self) -> Result<Vec<apexes_oms::SpotOpenOrderEvidence>, String> {
+        self.calls.lock().unwrap().push("open");
+        Ok((0..self.open)
+            .map(|index| apexes_oms::SpotOpenOrderEvidence {
+                client_order_id: format!("manual-{index}"),
+                exchange_order_id: (index + 1).to_string(),
+                symbol: "BTCUSDT".into(),
+                side: apexes_core::Side::Buy,
+                order_type: apexes_core::OrderType::Limit,
+                original_quantity: rust_decimal_macros::dec!(1),
+                executed_quantity: rust_decimal_macros::dec!(0),
+                price: Some(rust_decimal_macros::dec!(100)),
+                stop_price: None,
+                status: apexes_core::OrderStatus::New,
+            })
+            .collect())
+    }
     async fn account_wallet(
         &self,
     ) -> Result<HashMap<String, apexes_oms::SpotEvidenceBalance>, String> {
@@ -17357,9 +17385,7 @@ async fn read_only_collection_refuses_owner_mismatch_open_orders_and_incomplete_
         a.selection
             .collect_spot_evidence(&mut store, &fixture.url, &source, &strategy, &a.instruments)
             .await,
-        Err(live::SpotCollectionError::Inspection(
-            live::CoherentInspectionError::EvidenceWindow(live::EvidenceWindowError::OpenOrders)
-        ))
+        Err(live::SpotCollectionError::OpenOrders(_))
     ));
     assert_eq!(*source.calls.lock().unwrap(), vec!["open"]);
     source.calls.lock().unwrap().clear();
