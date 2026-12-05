@@ -21,6 +21,14 @@ class DashboardQueryTests(unittest.TestCase):
             self.assertTrue(all(expr.strip() for expr in queries[name]))
             self.assertFalse(any("$__" in expr or "${" in expr for expr in queries[name]))
 
+    def test_gateway_throughput_requires_a_current_successful_scrape(self):
+        rules = qualification.RULES.read_text()
+        record = "- record: apexes_wall:gateway_received_per_second"
+        start = rules.index(record)
+        expression = rules[start:rules.index("\n      - record:", start + len(record))]
+        self.assertIn('up{job="apexes-gateway"} == 1', expression)
+        self.assertIn("apexes_wall:scrape_fresh", expression)
+
     def test_refuses_empty_panel_expressions_and_unresolved_variables(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
