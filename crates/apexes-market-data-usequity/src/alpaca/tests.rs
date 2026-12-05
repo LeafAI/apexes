@@ -691,3 +691,369 @@ async fn startup_trace_timeout_reports_last_entered_phase() {
     assert!(stream.next().await.unwrap().is_ok());
     server.await.unwrap();
 }
+
+mod batches {
+    use super::*;
+
+    async fn subscribe(
+        provider: &AlpacaIexProvider,
+        url: &str,
+    ) -> (TradeBatchStream, StartupTrace) {
+        let (result, trace) = provider
+            .subscribe_batches_at_with_trace(&[instrument("AAPL", Venue::Nasdaq)], url)
+            .await;
+        assert_trace(&trace, &[(StartupPhase::Subscription, None, None)], None);
+        (result.unwrap(), trace)
+    }
+
+    fn message(rows: &[&str]) -> String {
+        format!(
+            "[{}]",
+            rows.iter()
+                .map(|s| s.trim_matches(['[', ']']))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+
+    #[tokio::test]
+    async fn complete_messages_keep_ordinals_order_and_duplicate_ids() {
+        let (listener, url) = listener().await;
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            handshake(&mut socket).await;
+            let second = TRADE.replace("\"i\":42", "\"i\":41");
+            text(&mut socket, &message(&[TRADE, &second, TRADE])).await;
+            socket.send(Message::Ping(vec![7].into())).await.unwrap();
+            text(&mut socket, &second).await;
+            socket.send(Message::Close(None)).await.unwrap();
+        });
+        let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+        let (mut stream, _) = subscribe(&provider, &url).await;
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.ordinal(), 1);
+        assert_eq!(
+            first
+                .trades()
+                .iter()
+                .map(|t| t.trade_id.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            ["V:42", "V:41", "V:42"]
+        );
+        assert_eq!(first.trades()[0].price, dec!(172.60000000000000000001));
+        let second = stream.next().await.unwrap().unwrap();
+        assert_eq!(second.ordinal(), 2);
+        assert_eq!(second.into_trades()[0].trade_id.as_deref(), Some("V:41"));
+        assert_eq!(stream.next().await.unwrap(), Err(FeedFailure::Disconnected));
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_stream_preserves_interleaved_listing_scopes() {
+        let (listener, url) = listener().await;
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            text(&mut socket, r#"[{"T":"success","msg":"connected"}]"#).await;
+            assert_eq!(receive(&mut socket).await["action"], "auth");
+            text(&mut socket, r#"[{"T":"success","msg":"authenticated"}]"#).await;
+            assert_eq!(
+                receive(&mut socket).await,
+                json!({"action":"subscribe","trades":["AAPL","IBM"]})
+            );
+            text(
+                &mut socket,
+                &ACK.replace("[\"AAPL\"]", "[\"AAPL\",\"IBM\"]"),
+            )
+            .await;
+            let ibm = TRADE.replace("AAPL", "IBM").replace("\"C\"", "\"A\"");
+            text(&mut socket, &message(&[TRADE, &ibm, TRADE])).await;
+            socket.send(Message::Close(None)).await.unwrap();
+        });
+        let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+        let (result, _) = provider
+            .subscribe_batches_at_with_trace(
+                &[
+                    instrument("IBM", Venue::Nyse),
+                    instrument("AAPL", Venue::Nasdaq),
+                ],
+                &url,
+            )
+            .await;
+        let mut stream = result.unwrap();
+        let batch = stream.next().await.unwrap().unwrap();
+        assert_eq!(
+            batch
+                .trades()
+                .iter()
+                .map(|row| row.venue)
+                .collect::<Vec<_>>(),
+            [Venue::Nasdaq, Venue::Nyse, Venue::Nasdaq]
+        );
+        assert!(batch.trades().iter().all(|row| row.side.is_none()));
+        assert_eq!(stream.next().await.unwrap(), Err(FeedFailure::Disconnected));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_batch_never_exposes_valid_prefix_and_releases_gate() {
+        for (bad, expected) in [
+            (
+                r#"{"T":"c","S":"AAPL"}"#.to_owned(),
+                FeedFailure::Correction,
+            ),
+            (
+                r#"{"T":"x","S":"AAPL"}"#.to_owned(),
+                FeedFailure::Correction,
+            ),
+            (
+                r#"{"T":"error","code":406,"msg":"private-marker"}"#.to_owned(),
+                FeedFailure::Limit,
+            ),
+            (TRADE.replace("AAPL", "MSFT"), FeedFailure::Scope),
+            (
+                TRADE.replace("172.60000000000000000001", "0"),
+                FeedFailure::Protocol,
+            ),
+        ] {
+            let (listener, url) = listener().await;
+            let server = tokio::spawn(async move {
+                let mut socket = accept(&listener).await;
+                handshake(&mut socket).await;
+                text(&mut socket, TRADE).await;
+                text(&mut socket, &message(&[TRADE, &bad])).await;
+                // Terminal admission should drop the first socket before the
+                // caller polls EOF, permitting a fresh explicit subscription.
+                while socket.next().await.is_some_and(|r| r.is_ok()) {}
+                let mut second = accept(&listener).await;
+                handshake(&mut second).await;
+                text(&mut second, TRADE).await;
+            });
+            let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+            let (mut stream, _) = subscribe(&provider, &url).await;
+            assert_eq!(stream.next().await.unwrap().unwrap().ordinal(), 1);
+            assert_eq!(stream.next().await.unwrap(), Err(expected));
+            let (mut new, _) = timeout(Duration::from_secs(3), subscribe(&provider, &url))
+                .await
+                .unwrap();
+            assert_eq!(new.next().await.unwrap().unwrap().ordinal(), 1);
+            assert!(stream.next().await.is_none());
+            assert!(stream.next().await.is_none());
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_gate_covers_both_interfaces_and_drop_releases() {
+        let (listener, url) = listener().await;
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let mut socket = accept(&listener).await;
+                handshake(&mut socket).await;
+                text(&mut socket, &message(&[TRADE, TRADE])).await;
+                while socket.next().await.is_some_and(|r| r.is_ok()) {}
+            }
+        });
+        let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+        let instruments = [instrument("AAPL", Venue::Nasdaq)];
+        let (stream, _) = subscribe(&provider, &url).await;
+        let (blocked, trace) = provider
+            .clone()
+            .subscribe_at_with_trace(&instruments, &url)
+            .await;
+        assert!(matches!(blocked, Err(FeedFailure::Busy)));
+        assert_trace(&trace, &[], Some(FeedFailure::Busy));
+        drop(stream);
+        let mut trades = provider.subscribe_at(&instruments, &url).await.unwrap();
+        assert!(trades.next().await.unwrap().is_ok());
+        // The legacy stream still owns the pending second row and connection.
+        let (blocked, trace) = provider
+            .subscribe_batches_at_with_trace(&instruments, &url)
+            .await;
+        assert!(matches!(blocked, Err(FeedFailure::Busy)));
+        assert_trace(&trace, &[], Some(FeedFailure::Busy));
+        drop(trades);
+        timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_flatten_preserves_rows_and_releases_on_terminal_without_eof_poll() {
+        let (listener, url) = listener().await;
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let mut socket = accept(&listener).await;
+                handshake(&mut socket).await;
+                text(&mut socket, &message(&[TRADE, TRADE])).await;
+                socket.send(Message::Close(None)).await.unwrap();
+            }
+        });
+        let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+        let instruments = [instrument("AAPL", Venue::Nasdaq)];
+        let mut legacy = provider.subscribe_at(&instruments, &url).await.unwrap();
+        let first = legacy.next().await.unwrap().unwrap();
+        assert_eq!(legacy.next().await.unwrap().unwrap(), first);
+        assert_eq!(legacy.next().await.unwrap(), Err(FeedFailure::Disconnected));
+        let (mut batch, _) = subscribe(&provider, &url).await;
+        assert_eq!(
+            batch.next().await.unwrap().unwrap().into_trades(),
+            [first.clone(), first]
+        );
+        assert!(legacy.next().await.is_none());
+        assert!(legacy.next().await.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_message_limit_and_over_limit_batch_refusal() {
+        let (listener, url) = listener().await;
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            handshake(&mut socket).await;
+            let raw = message(&vec![TRADE; MAX_BATCH]);
+            assert!(raw.len() < MAX_MESSAGE);
+            text(&mut socket, &raw).await;
+            text(&mut socket, &message(&vec![TRADE; MAX_BATCH + 1])).await;
+        });
+        let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+        let (mut stream, _) = subscribe(&provider, &url).await;
+        let batch = stream.next().await.unwrap().unwrap();
+        assert_eq!(batch.trades().len(), MAX_BATCH);
+        assert_eq!(batch.ordinal(), 1);
+        assert_eq!(stream.next().await.unwrap(), Err(FeedFailure::Protocol));
+        assert!(stream.next().await.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_read_can_be_cancelled_then_resumed_without_losing_batch() {
+        let (listener, url) = listener().await;
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            handshake(&mut socket).await;
+            recv.await.unwrap();
+            text(&mut socket, TRADE).await;
+            socket.send(Message::Close(None)).await.unwrap();
+        });
+        let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+        let (mut stream, _) = subscribe(&provider, &url).await;
+        assert!(
+            timeout(Duration::from_millis(20), stream.next())
+                .await
+                .is_err()
+        );
+        let (_, trace) = provider
+            .subscribe_trade_batches_with_startup_trace(&[instrument("AAPL", Venue::Nasdaq)])
+            .await;
+        assert_trace(&trace, &[], Some(FeedFailure::Busy));
+        send.send(()).unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap().ordinal(), 1);
+        assert_eq!(stream.next().await.unwrap(), Err(FeedFailure::Disconnected));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_pending_read_and_stream_releases_connection() {
+        let (listener, url) = listener().await;
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            handshake(&mut socket).await;
+            while socket.next().await.is_some_and(|r| r.is_ok()) {}
+            let mut next = accept(&listener).await;
+            handshake(&mut next).await;
+            text(&mut next, TRADE).await;
+        });
+        let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+        let (mut stream, _) = subscribe(&provider, &url).await;
+        assert!(
+            timeout(Duration::from_millis(20), stream.next())
+                .await
+                .is_err()
+        );
+        drop(stream);
+        let (mut next, _) = subscribe(&provider, &url).await;
+        assert_eq!(next.next().await.unwrap().unwrap().ordinal(), 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn public_batch_admission_refuses_invalid_scope_without_network() {
+        let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+        assert!(matches!(
+            provider.subscribe_trade_batches(&[]).await,
+            Err(FeedFailure::Scope)
+        ));
+        let (result, trace) = provider
+            .subscribe_trade_batches_with_startup_trace(&[])
+            .await;
+        assert!(matches!(result, Err(FeedFailure::Scope)));
+        assert_trace(&trace, &[], Some(FeedFailure::Scope));
+    }
+    #[tokio::test]
+    async fn non_trade_messages_do_not_advance_the_batch_ordinal() {
+        for invalid in [
+            Message::Text("[]".into()),
+            Message::Text("{}".into()),
+            Message::Text(r#"[{"T":"success","msg":"authenticated"}]"#.into()),
+            Message::Binary(vec![1, 2, 3].into()),
+        ] {
+            let (listener, url) = listener().await;
+            let server = tokio::spawn(async move {
+                let mut socket = accept(&listener).await;
+                handshake(&mut socket).await;
+                text(&mut socket, TRADE).await;
+                socket.send(invalid).await.unwrap();
+            });
+            let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+            let (mut stream, _) = subscribe(&provider, &url).await;
+            assert_eq!(stream.next().await.unwrap().unwrap().ordinal(), 1);
+            assert_eq!(stream.next().await.unwrap(), Err(FeedFailure::Protocol));
+            assert!(stream.next().await.is_none());
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_startup_releases_shared_gate() {
+        let (listener, url) = listener().await;
+        let (entered, greeting_received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut first = accept(&listener).await;
+            text(&mut first, r#"[{"T":"success","msg":"connected"}]"#).await;
+            assert_eq!(receive(&mut first).await["action"], "auth");
+            entered.send(()).unwrap();
+            // Do not finish the authentication phase.
+            while first.next().await.is_some_and(|r| r.is_ok()) {}
+            let mut second = accept(&listener).await;
+            handshake(&mut second).await;
+            text(&mut second, TRADE).await;
+        });
+        let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+        let instruments = [instrument("AAPL", Venue::Nasdaq)];
+        let mut admission = Box::pin(provider.subscribe_batches_at_with_trace(&instruments, &url));
+        tokio::select! {
+            result = &mut admission => panic!("startup unexpectedly ended: {:?}", result.1.terminal_failure()),
+            result = greeting_received => result.unwrap(),
+        }
+        let (blocked, trace) = provider.subscribe_at_with_trace(&instruments, &url).await;
+        assert!(matches!(blocked, Err(FeedFailure::Busy)));
+        assert_trace(&trace, &[], Some(FeedFailure::Busy));
+        drop(admission);
+        let mut legacy = timeout(
+            Duration::from_secs(3),
+            provider.subscribe_at(&instruments, &url),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            legacy.next().await.unwrap().unwrap().trade_id.as_deref(),
+            Some("V:42")
+        );
+        server.await.unwrap();
+    }
+}
