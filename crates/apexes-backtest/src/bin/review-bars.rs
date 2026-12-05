@@ -1,5 +1,6 @@
 //! Local bounded, read-only selected bar/trade reconciliation.
 use apexes_backtest::{
+    bar_trade_review::cross_interval::{CrossIntervalScope, review_selected_intervals},
     bar_trade_review::{BarTradeScope, MAX_COVERAGE_BYTES, MAX_EVENT_BYTES, review_selected_bars},
     historical_dataset::DatasetManifest,
 };
@@ -29,10 +30,14 @@ fn read(path: &Path, max: usize) -> io::Result<Vec<u8>> {
 }
 
 fn run() -> Result<(), &'static str> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let cross = args.first().is_some_and(|arg| arg == "--cross-interval");
+    if cross {
+        args.remove(0);
+    }
     if args.len() != 6 {
         return Err(
-            "usage: review-bars <selected-manifest> <manifest-digest> <events.json> <coverage.json> <coverage-sha256> <scope.json>",
+            "usage: review-bars [--cross-interval] <selected-manifest> <manifest-digest> <events.json> <coverage.json> <coverage-sha256> <scope.json>",
         );
     }
     let manifest_sha = args[1].to_str().ok_or("invalid manifest digest")?;
@@ -44,23 +49,39 @@ fn run() -> Result<(), &'static str> {
     .map_err(|_| "manifest read refused")?;
     let coverage =
         read(Path::new(&args[3]), MAX_COVERAGE_BYTES).map_err(|_| "coverage read refused")?;
-    let scope: BarTradeScope =
-        serde_json::from_slice(&read(Path::new(&args[5]), 4096).map_err(|_| "scope read refused")?)
-            .map_err(|_| "scope decode refused")?;
+    let scope_bytes = read(Path::new(&args[5]), 4096).map_err(|_| "scope read refused")?;
     let events: Vec<MarketEvent> = serde_json::from_slice(
         &read(Path::new(&args[2]), MAX_EVENT_BYTES).map_err(|_| "events read refused")?,
     )
     .map_err(|_| "events decode refused")?;
-    let report = review_selected_bars(
-        &manifest,
-        manifest_sha,
-        &events,
-        &coverage,
-        coverage_sha,
-        scope,
-    )
-    .map_err(|_| "selected bar review refused")?;
-    let mut bytes = serde_json::to_vec_pretty(&report).map_err(|_| "report encoding refused")?;
+    let mut bytes = if cross {
+        let scope: CrossIntervalScope =
+            serde_json::from_slice(&scope_bytes).map_err(|_| "scope decode refused")?;
+        let report = review_selected_intervals(
+            &manifest,
+            manifest_sha,
+            &events,
+            &coverage,
+            coverage_sha,
+            scope,
+        )
+        .map_err(|_| "selected cross-interval review refused")?;
+        serde_json::to_vec_pretty(&report)
+    } else {
+        let scope: BarTradeScope =
+            serde_json::from_slice(&scope_bytes).map_err(|_| "scope decode refused")?;
+        let report = review_selected_bars(
+            &manifest,
+            manifest_sha,
+            &events,
+            &coverage,
+            coverage_sha,
+            scope,
+        )
+        .map_err(|_| "selected bar review refused")?;
+        serde_json::to_vec_pretty(&report)
+    }
+    .map_err(|_| "report encoding refused")?;
     bytes.push(b'\n');
     io::stdout()
         .lock()
