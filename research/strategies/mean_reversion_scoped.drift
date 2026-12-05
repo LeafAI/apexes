@@ -1,0 +1,150 @@
+// F04.01 opt-in migration of deploy/strategy.mean_reversion.drift.
+// Offline only: distinct Binance USDT Spot instruments, multiplier one.
+// Preserve the original 600 accepted-trade window, glitch guard and pacing.
+// Per-symbol caps are not aggregate account risk limits; shared parameters
+// (including step) must fit all selected instruments. No deployment default.
+function on_market_event(event, ctx) {
+  if (event.type != "trade" || event.venue != "binance" ||
+      ctx.market == null || ctx.market.asset_class != "spot" ||
+      ctx.market.quote_currency != "USDT" || ctx.market.multiplier != 1) {
+    return [];
+  }
+
+  let notional = param("notional", 50);
+  let step = param("step", 0.0001);
+  let enabled = param("enabled", 1);
+  let entry_z = param("entry_z", 2.0);
+  let min_edge = param("min_edge_pct", 0.1);
+  let stop_pct = param("stop_pct", 0.5);
+  let max_hold = param("max_hold", 2000);
+  let cooldown = param("cooldown", 20);
+  let order_gap = param("order_gap", 5);
+  let max_entries = param("max_entries", 20);
+  let guard_pct = param("guard_pct", 1.0);
+  let guard_resync = param("guard_resync", 30);
+  let min_notional = param("min_notional", 6);
+
+  let price = event.price;
+  if (price <= 0 || price > 1000000000000) {
+    return [];
+  }
+  let guard_px = ctx.state_get("guard_px", null);
+  let guard_rejects = ctx.state_get("guard_rejects", 0);
+  let seen = ctx.state_get("seen", 0);
+  let last_order_at = ctx.state_get("last_order_at", -1000000);
+  let cooldown_until = ctx.state_get("cooldown_until", 0);
+  let entry_at = ctx.state_get("entry_at", 0);
+  let entries_sent = ctx.state_get("entries_sent", 0);
+
+  // ---- Glitch guard: runs first, and a rejected print feeds nothing ----
+  if (guard_px == null) {
+    guard_px = price;
+  } else {
+    let off_pct = math.abs(price / guard_px - 1) * 100;
+    if (off_pct > guard_pct) {
+      guard_rejects = guard_rejects + 1;
+      if (guard_rejects < guard_resync) {
+        ctx.state_set("guard_rejects", guard_rejects);
+        return [];
+      }
+      // The market really moved: re-anchor on it and accept this print.
+      guard_px = price;
+      guard_rejects = 0;
+    } else {
+      guard_rejects = 0;
+      guard_px = guard_px + (price - guard_px) * 2 / 201;
+    }
+  }
+
+  seen = seen + 1;
+  ctx.state_set("guard_px", guard_px);
+  ctx.state_set("guard_rejects", guard_rejects);
+  ctx.state_set("seen", seen);
+  let mean = ctx.indicators.sma("mean", 600, price);
+  let dev = ctx.indicators.stddev("dispersion", 600, price);
+  if (mean == null) {
+    return [];
+  }
+  if (dev == null) {
+    return [];
+  }
+
+  if (ctx.has_open_order(event.symbol)) {
+    return [];
+  }
+  if (seen - last_order_at < order_gap) {
+    return [];
+  }
+
+  let z = 0;
+  if (dev > 0) {
+    z = (price - mean) / dev;
+  }
+
+  let position = ctx.get_position(event.symbol);
+  let held = position.quantity;
+  let in_position = held * price >= min_notional;
+
+  // ---- Exit ----
+  if (in_position) {
+    let entry = position.average_entry_price;
+    let hit_stop = entry > 0 && price <= entry * (1 - stop_pct / 100);
+    let reverted = z >= 0;
+    let timed_out = seen - entry_at >= max_hold;
+    let switched_off = enabled <= 0;
+
+    if (hit_stop || reverted || timed_out || switched_off) {
+      // Round DOWN to whole steps; the epsilon only absorbs float residue.
+      let sell_qty = math.floor(held / step + 0.000001) * step;
+      if (sell_qty <= 0) {
+        return [];
+      }
+      ctx.state_set("last_order_at", seen);
+      ctx.state_set("cooldown_until", seen + cooldown);
+      return [{
+        symbol: event.symbol,
+        venue: event.venue,
+        asset_class: "spot",
+        side: "sell",
+        order_type: "market",
+        quantity: sell_qty,
+      }];
+    }
+    return [];
+  }
+
+  // ---- Entry ----
+  if (enabled <= 0) {
+    return [];
+  }
+  if (entries_sent >= max_entries) {
+    return [];
+  }
+  if (seen < cooldown_until) {
+    return [];
+  }
+  if (z > 0 - entry_z) {
+    return [];
+  }
+  let edge_pct = (mean - price) / price * 100;
+  if (edge_pct < min_edge) {
+    return [];
+  }
+
+  let buy_qty = math.floor(notional / price / step + 0.000001) * step;
+  if (buy_qty <= 0) {
+    return [];
+  }
+
+  ctx.state_set("entries_sent", entries_sent + 1);
+  ctx.state_set("last_order_at", seen);
+  ctx.state_set("entry_at", seen);
+  return [{
+    symbol: event.symbol,
+    venue: event.venue,
+    asset_class: "spot",
+    side: "buy",
+    order_type: "market",
+    quantity: buy_qty,
+  }];
+}

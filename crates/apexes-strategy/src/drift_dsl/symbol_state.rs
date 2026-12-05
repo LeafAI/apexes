@@ -549,7 +549,7 @@ mod tests {
         assert!(matches!(
             futures::executor::block_on(update(vec![
                 string("s0"),
-                DriftValue::Number(513.0),
+                DriftValue::Number(601.0),
                 DriftValue::Number(30.0)
             ])),
             DriftValue::Object(_)

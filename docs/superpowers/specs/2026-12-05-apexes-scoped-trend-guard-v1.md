@@ -63,5 +63,5 @@ both continuation intents and deterministic checkpoint bytes.
 No changes to the production runtime, risk policy, original strategies,
 or shared limits are made. These fixtures do not prove profitability,
 execution quality, live deployment readiness or durable account recovery.
-The 600-trade mean-reversion migration still requires a separately
-designed bounded indicator-period policy; it is not shortened here.
+The separate 600-trade mean-reversion migration uses an extended bound
+for only SMA and standard deviation; Trend Guard V1 remains unchanged.

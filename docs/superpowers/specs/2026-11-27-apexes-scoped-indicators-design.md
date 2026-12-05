@@ -13,7 +13,8 @@ Use the existing callback transaction for both data and indicator
 state; clone native state, commit both together only on a valid
 callback, invalidate retained closures. Bounds: 128 populated
 instrument keys shared with data state, 16 indicator names per key,
-64-byte names, periods 1..512. No silent reset or eviction. Legacy
+64-byte names, periods 1..512 (SMA and standard deviation now 1..600
+for the opt-in mean-reversion migration). No silent reset or eviction. Legacy
 global factories remain unchanged, including Trend Guard V1.
 Migration requires explicitly choosing named scoped calls, not
 rewriting strategy semantics. No disk persistence or bar scheduling.
