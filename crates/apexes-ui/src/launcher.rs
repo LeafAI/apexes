@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use apexes_core::binance_network::BinanceNetwork;
 use apexes_engine::LiveRiskLimits;
+use apexes_engine::account_catalog::CatalogRuntimeSelection;
 use apexes_engine::launch_config::PromotionRuntimeConfig;
 use apexes_strategy_loader::StrategyRef;
 use apexes_supervisor::{LaunchRequest, MAINNET_CONFIRMATION, SessionInfo};
@@ -68,6 +69,14 @@ pub struct LauncherForm {
     pub promotion_validation_receipt_id: String,
     pub promotion_clickhouse_url: String,
     pub promotion_research_store_path: String,
+    /// Independent receipt-chain JSON supplied by the operator.
+    pub catalog_selection_file: String,
+    /// Verified, portable runtime evidence written by the launcher.
+    pub catalog_runtime_evidence_file: String,
+    /// Exact historical catalog revision to bind to this launch.
+    pub catalog_selected_revision: String,
+    /// Loaded only after verifying the independent receipts against Postgres.
+    pub catalog_runtime_selection: Option<CatalogRuntimeSelection>,
     /// Blank: generated.
     pub session_id: String,
 }
@@ -97,6 +106,10 @@ impl Default for LauncherForm {
             promotion_validation_receipt_id: String::new(),
             promotion_clickhouse_url: "http://localhost:8123".to_string(),
             promotion_research_store_path: "data/research".to_string(),
+            catalog_selection_file: "data/mainnet-account-receipts.json".to_string(),
+            catalog_runtime_evidence_file: "data/mainnet-launch-evidence.json".to_string(),
+            catalog_selected_revision: "1".to_string(),
+            catalog_runtime_selection: None,
             session_id: String::new(),
         }
     }
@@ -229,6 +242,14 @@ impl LauncherForm {
             } else {
                 self.promotion_strategy_name.trim().to_string()
             };
+            if self.catalog_runtime_selection.is_none() {
+                problems.push(FieldProblem {
+                    field: "catalog_runtime_selection",
+                    message:
+                        "verify and load independently retained account/configuration receipts"
+                            .into(),
+                });
+            }
             if self.promotion_validation_receipt_id.trim().is_empty() {
                 problems.push(FieldProblem {
                     field: "promotion_validation_receipt_id",
@@ -241,7 +262,7 @@ impl LauncherForm {
                 strategy_name,
                 version: u32::try_from(version).unwrap_or_default(),
                 validation_receipt_id: self.promotion_validation_receipt_id.trim().to_string(),
-                catalog_selection: None,
+                catalog_selection: self.catalog_runtime_selection.clone(),
             };
             if version == 0 || u32::try_from(version).is_err() {
                 problems.push(FieldProblem {
@@ -275,6 +296,37 @@ impl LauncherForm {
                 field: "risk_limits",
                 message: error.to_string(),
             });
+        }
+        if self.network == BinanceNetwork::Mainnet
+            && let Some(selection) = &self.catalog_runtime_selection
+        {
+            match selection.resolve() {
+                Ok(stored) => {
+                    let mut symbols = self.symbol_list();
+                    symbols.sort();
+                    if stored.receipt.revision
+                        != self
+                            .catalog_selected_revision
+                            .trim()
+                            .parse::<i64>()
+                            .unwrap_or_default()
+                        || stored.identity.network != self.network
+                        || stored.identity.credentials_ref != self.credentials_ref.trim()
+                        || stored.config.symbols != symbols
+                        || stored.config.risk_limits != risk_limits
+                        || stored.config.stale_data_timeout_secs != Some(stale)
+                    {
+                        problems.push(FieldProblem {
+                            field: "catalog_runtime_selection",
+                            message: "verified receipt does not match the current network, credential alias, symbols, risk limits or stale-data timeout".into(),
+                        });
+                    }
+                }
+                Err(error) => problems.push(FieldProblem {
+                    field: "catalog_runtime_selection",
+                    message: format!("saved receipt evidence is invalid: {error}"),
+                }),
+            }
         }
         if !problems.is_empty() {
             return Err(problems);
@@ -323,6 +375,8 @@ pub struct LauncherState {
     /// Strategy files found in `form.strategies_dir`.
     pub available_strategies: Vec<PathBuf>,
     pub notice: Option<String>,
+    pub catalog_selection_busy: bool,
+    pub catalog_selection_status: Option<String>,
 }
 
 impl LauncherState {
@@ -332,7 +386,10 @@ impl LauncherState {
 
     /// Whether the Launch button may be pressed.
     pub fn can_launch(&self) -> bool {
-        !self.busy() && self.missing_credential.is_none() && self.form.to_request().is_ok()
+        !self.busy()
+            && !self.catalog_selection_busy
+            && self.missing_credential.is_none()
+            && self.form.to_request().is_ok()
     }
 
     /// Why Launch is disabled, for the tooltip. `None` when it is enabled.
@@ -377,6 +434,61 @@ mod tests {
             .unwrap_or_default()
     }
 
+    fn valid_mainnet_catalog_selection() -> CatalogRuntimeSelection {
+        use apexes_engine::account_catalog::{
+            AccountConfig, AccountIdentity, CatalogRuntimeSelection, CatalogSelection,
+            ConfigReceipt,
+        };
+        use sha2::{Digest, Sha256};
+        let identity = AccountIdentity {
+            account_id: uuid::Uuid::from_u128(42),
+            network: BinanceNetwork::Mainnet,
+            credentials_ref: "binance-main".into(),
+        };
+        let config = AccountConfig {
+            symbols: vec!["BTCUSDT".into()],
+            risk_limits: LiveRiskLimits {
+                max_order_notional: dec!(100),
+                max_order_quantity: dec!(1),
+                max_position_per_symbol: dec!(1),
+                max_daily_trade_count: 50,
+                min_account_equity: None,
+                max_daily_volume: None,
+            },
+            stale_data_timeout_secs: Some(30),
+        };
+        let payload = serde_json::to_string(&config).unwrap();
+        let mut digest = Sha256::new();
+        digest.update(b"apexes-account-config-v1");
+        digest.update(identity.account_id.as_bytes());
+        digest.update(1_i64.to_be_bytes());
+        for field in [
+            "mainnet",
+            identity.credentials_ref.as_str(),
+            payload.as_str(),
+        ] {
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        let sha256 = format!("{:x}", digest.finalize());
+        let receipt = ConfigReceipt {
+            account_id: identity.account_id,
+            revision: 1,
+            sha256: sha256.clone(),
+        };
+        let selection = CatalogSelection {
+            identity: identity.clone(),
+            receipts: vec![receipt.clone()],
+        };
+        let evidence = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "identity": identity,
+            "rows": [[1, payload, sha256]],
+        }))
+        .unwrap();
+        CatalogRuntimeSelection::new(selection, receipt, evidence).unwrap()
+    }
+
     #[test]
     fn the_defaults_are_testnet_small_and_valid() {
         let form = LauncherForm::default();
@@ -400,7 +512,7 @@ mod tests {
         form.promotion_clickhouse_url = "file:///tmp/not-clickhouse".into();
         assert!(problem_fields(&form).contains(&"promotion"));
         form.promotion_clickhouse_url = "http://localhost:8123".into();
-        assert!(problem_fields(&form).is_empty());
+        assert!(problem_fields(&form).contains(&"catalog_runtime_selection"));
     }
 
     #[test]
@@ -408,11 +520,48 @@ mod tests {
         let mut form = LauncherForm::default();
         form.set_network(BinanceNetwork::Mainnet);
         form.promotion_validation_receipt_id = "accepted-receipt".into();
-        assert_eq!(problem_fields(&form), vec!["mainnet_confirmation"]);
+        assert_eq!(
+            problem_fields(&form),
+            vec!["mainnet_confirmation", "catalog_runtime_selection"]
+        );
         form.mainnet_confirmation = "mainnet".to_string();
         assert!(!problem_fields(&form).is_empty(), "case matters");
         form.mainnet_confirmation = "MAINNET".to_string();
+        assert!(problem_fields(&form).contains(&"catalog_runtime_selection"));
+    }
+
+    #[test]
+    fn loaded_catalog_evidence_is_carried_into_the_mainnet_promotion_request() {
+        let selection = valid_mainnet_catalog_selection();
+        let mut form = LauncherForm::default();
+        form.set_network(BinanceNetwork::Mainnet);
+        form.mainnet_confirmation = "MAINNET".into();
+        form.promotion_validation_receipt_id = "accepted-receipt".into();
+        form.catalog_runtime_selection = Some(selection.clone());
+        let request = form.to_request().unwrap();
+        assert_eq!(
+            request.promotion.unwrap().catalog_selection,
+            Some(selection)
+        );
+    }
+
+    #[test]
+    fn changing_any_account_bound_runtime_field_invalidates_loaded_evidence() {
+        let mut form = LauncherForm::default();
+        form.set_network(BinanceNetwork::Mainnet);
+        form.mainnet_confirmation = "MAINNET".into();
+        form.promotion_validation_receipt_id = "accepted-receipt".into();
+        form.catalog_runtime_selection = Some(valid_mainnet_catalog_selection());
         assert!(form.to_request().is_ok());
+        form.max_order_notional = "101".into();
+        assert!(problem_fields(&form).contains(&"catalog_runtime_selection"));
+        form.max_order_notional = "100".into();
+        form.credentials_ref = "binance-main".into();
+        form.catalog_selected_revision = "2".into();
+        assert!(problem_fields(&form).contains(&"catalog_runtime_selection"));
+        form.catalog_selected_revision = "1".into();
+        form.credentials_ref = "different-account".into();
+        assert!(problem_fields(&form).contains(&"catalog_runtime_selection"));
     }
 
     #[test]
