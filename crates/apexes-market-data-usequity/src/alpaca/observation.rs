@@ -2,7 +2,7 @@
 //! This is normalized trade evidence, not raw wire capture or an attestation
 //! of source completeness. No implicit reconnect or trading operations.
 
-use super::{AlpacaIexProvider, FeedFailure, Scope, TradeStream, scope};
+use super::{AlpacaIexProvider, FeedFailure, Scope, StartupTrace, TradeStream, scope};
 use apexes_core::{AssetClass, Instrument, MarketType, TradeEvent, Venue};
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
@@ -234,10 +234,21 @@ pub async fn observe(
     provider: &AlpacaIexProvider,
     config: &ObservationConfig,
 ) -> ObservationReport {
+    observe_with_startup_trace(provider, config).await.0
+}
+
+/// Retain the unchanged observation report and a separate startup trace
+/// from the very same admission call, including a failed admission.
+pub async fn observe_with_startup_trace(
+    provider: &AlpacaIexProvider,
+    config: &ObservationConfig,
+) -> (ObservationReport, StartupTrace) {
     let wall = Utc::now();
     let started = Instant::now();
-    let stream = provider.subscribe_trades(&config.instruments).await;
-    finish_attempt(config, wall, started, stream).await
+    let (stream, trace) = provider
+        .subscribe_trades_with_startup_trace(&config.instruments)
+        .await;
+    (finish_attempt(config, wall, started, stream).await, trace)
 }
 
 async fn finish_attempt(

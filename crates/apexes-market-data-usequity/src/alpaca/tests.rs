@@ -345,3 +345,349 @@ async fn transient_startup_failure_reconnects_with_bounded_delay() {
     );
     server.await.unwrap();
 }
+
+fn assert_trace(
+    trace: &StartupTrace,
+    expected: &[(StartupPhase, Option<FeedFailure>, Option<u64>)],
+    failure: Option<FeedFailure>,
+) {
+    assert_eq!(trace.terminal_failure(), failure);
+    assert_eq!(trace.admitted(), failure.is_none());
+    assert_eq!(trace.attempts().len(), expected.len());
+    let mut prior_end = 0;
+    for (index, (attempt, &(phase, error, delay))) in
+        trace.attempts().iter().zip(expected).enumerate()
+    {
+        assert_eq!(attempt.ordinal(), index + 1);
+        assert_eq!(attempt.phase(), phase);
+        assert_eq!(attempt.failure(), error);
+        assert_eq!(attempt.retry_delay_seconds(), delay);
+        assert!(attempt.started_elapsed_ns() >= prior_end);
+        assert!(attempt.ended_elapsed_ns() >= attempt.started_elapsed_ns());
+        assert!(attempt.ended_elapsed_ns() <= trace.elapsed_ns());
+        if let Some(delay) = delay {
+            let next = &trace.attempts()[index + 1];
+            assert!(
+                next.started_elapsed_ns() - attempt.ended_elapsed_ns()
+                    >= Duration::from_secs(delay).as_nanos() as u64
+            );
+        }
+        prior_end = attempt.ended_elapsed_ns();
+    }
+    let raw = serde_json::to_string(trace).unwrap();
+    assert!(raw.len() < 4096);
+    for private in [KEY, SECRET, "AAPL", "127.0.0.1", "private-marker"] {
+        assert!(!raw.contains(private), "trace retained private detail");
+    }
+    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["kind"], "alpaca_iex_startup_trace");
+    assert_eq!(value["handshake_timeout_seconds"], 8);
+    assert_eq!(value["configured_retry_delays_seconds"], json!([2, 4]));
+    assert_eq!(value["admitted"], failure.is_none());
+    for key in [
+        "source_completeness_verified",
+        "continuity_verified",
+        "independent_execution_verified",
+        "deployment_authorized",
+    ] {
+        assert_eq!(value[key], false);
+    }
+}
+
+#[tokio::test]
+async fn startup_trace_preserves_scope_and_busy_refusals_without_connection_attempts() {
+    let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+    // Public method must refuse invalid scope before any network activity.
+    let (result, trace) = provider.subscribe_trades_with_startup_trace(&[]).await;
+    assert!(matches!(result, Err(FeedFailure::Scope)));
+    assert_trace(&trace, &[], Some(FeedFailure::Scope));
+
+    let (listener, url) = listener().await;
+    let server = tokio::spawn(async move {
+        let mut socket = accept(&listener).await;
+        handshake(&mut socket).await;
+        text(&mut socket, TRADE).await;
+        socket.send(Message::Close(None)).await.unwrap();
+    });
+    let instruments = [instrument("AAPL", Venue::Nasdaq)];
+    let (result, trace) = provider.subscribe_at_with_trace(&instruments, &url).await;
+    assert_trace(&trace, &[(StartupPhase::Subscription, None, None)], None);
+    let mut stream = result.unwrap();
+    let (busy, busy_trace) = provider
+        .clone()
+        .subscribe_trades_with_startup_trace(&instruments)
+        .await;
+    assert!(matches!(busy, Err(FeedFailure::Busy)));
+    assert_trace(&busy_trace, &[], Some(FeedFailure::Busy));
+    assert_eq!(
+        stream.next().await.unwrap().unwrap().trade_id.as_deref(),
+        Some("V:42")
+    );
+    assert_eq!(stream.next().await.unwrap(), Err(FeedFailure::Disconnected));
+    assert!(stream.next().await.is_none());
+    server.await.unwrap();
+    // Terminal stream errors cannot retroactively change admission history.
+    assert_trace(&trace, &[(StartupPhase::Subscription, None, None)], None);
+}
+
+#[tokio::test]
+async fn startup_trace_records_http_rate_refusal_before_greeting() {
+    use tokio_tungstenite::{
+        accept_hdr_async,
+        tungstenite::handshake::server::{ErrorResponse, Request, Response},
+    };
+    let (listener, url) = listener().await;
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        // The upstream Callback contract requires an unboxed ErrorResponse.
+        #[allow(clippy::result_large_err)]
+        let reject = |_: &Request, _: Response| -> Result<Response, ErrorResponse> {
+            Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(429)
+                .body(Some("private-marker".into()))
+                .unwrap())
+        };
+        assert!(accept_hdr_async(socket, reject).await.is_err());
+    });
+    let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+    let (result, trace) = timeout(
+        Duration::from_secs(1),
+        provider.subscribe_at_with_trace(&[instrument("AAPL", Venue::Nasdaq)], &url),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(FeedFailure::Limit)));
+    assert_trace(
+        &trace,
+        &[(StartupPhase::Connect, Some(FeedFailure::Limit), None)],
+        Some(FeedFailure::Limit),
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_trace_records_greeting_authentication_and_subscription_failures() {
+    for (phase, code, failure) in [
+        (StartupPhase::Greeting, 406, FeedFailure::Limit),
+        (
+            StartupPhase::Authentication,
+            402,
+            FeedFailure::Authentication,
+        ),
+        (StartupPhase::Authentication, 407, FeedFailure::SlowClient),
+        (StartupPhase::Subscription, 409, FeedFailure::Entitlement),
+        (StartupPhase::Subscription, 999, FeedFailure::Protocol),
+    ] {
+        let (listener, url) = listener().await;
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            if phase != StartupPhase::Greeting {
+                text(&mut socket, r#"[{"T":"success","msg":"connected"}]"#).await;
+                assert_eq!(receive(&mut socket).await["action"], "auth");
+            }
+            if phase == StartupPhase::Subscription {
+                text(&mut socket, r#"[{"T":"success","msg":"authenticated"}]"#).await;
+                assert_eq!(receive(&mut socket).await["action"], "subscribe");
+            }
+            text(
+                &mut socket,
+                &format!(r#"[{{"T":"error","code":{code},"msg":"private-marker"}}]"#),
+            )
+            .await;
+        });
+        let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+        let (result, trace) = timeout(
+            Duration::from_secs(1),
+            provider.subscribe_at_with_trace(&[instrument("AAPL", Venue::Nasdaq)], &url),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(error) if error == failure));
+        assert_trace(&trace, &[(phase, Some(failure), None)], Some(failure));
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn startup_trace_records_two_transient_retries_then_admission() {
+    let (listener, url) = listener().await;
+    let server = tokio::spawn(async move {
+        let mut first = accept(&listener).await;
+        text(
+            &mut first,
+            r#"[{"T":"error","code":500,"msg":"private-marker"}]"#,
+        )
+        .await;
+        drop(first);
+
+        let mut second = accept(&listener).await;
+        text(&mut second, r#"[{"T":"success","msg":"connected"}]"#).await;
+        assert_eq!(receive(&mut second).await["action"], "auth");
+        text(
+            &mut second,
+            r#"[{"T":"error","code":500,"msg":"private-marker"}]"#,
+        )
+        .await;
+        drop(second);
+
+        let mut third = accept(&listener).await;
+        handshake(&mut third).await;
+        text(&mut third, TRADE).await;
+    });
+    let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+    let (result, trace) = timeout(
+        Duration::from_secs(15),
+        provider.subscribe_at_with_trace(&[instrument("AAPL", Venue::Nasdaq)], &url),
+    )
+    .await
+    .unwrap();
+    assert_trace(
+        &trace,
+        &[
+            (
+                StartupPhase::Greeting,
+                Some(FeedFailure::Transport),
+                Some(2),
+            ),
+            (
+                StartupPhase::Authentication,
+                Some(FeedFailure::Transport),
+                Some(4),
+            ),
+            (StartupPhase::Subscription, None, None),
+        ],
+        None,
+    );
+    let mut stream = result.unwrap();
+    assert_eq!(
+        stream.next().await.unwrap().unwrap().price,
+        dec!(172.60000000000000000001)
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_trace_exhausts_budget_without_fourth_connection() {
+    let (listener, url) = listener().await;
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let mut socket = accept(&listener).await;
+            text(
+                &mut socket,
+                r#"[{"T":"error","code":500,"msg":"private-marker"}]"#,
+            )
+            .await;
+        }
+        assert!(
+            timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+    let (result, trace) = timeout(
+        Duration::from_secs(15),
+        provider.subscribe_at_with_trace(&[instrument("AAPL", Venue::Nasdaq)], &url),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(FeedFailure::Transport)));
+    assert_trace(
+        &trace,
+        &[
+            (
+                StartupPhase::Greeting,
+                Some(FeedFailure::Transport),
+                Some(2),
+            ),
+            (
+                StartupPhase::Greeting,
+                Some(FeedFailure::Transport),
+                Some(4),
+            ),
+            (StartupPhase::Greeting, Some(FeedFailure::Transport), None),
+        ],
+        Some(FeedFailure::Transport),
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_trace_refusal_after_retry_is_terminal_even_with_budget_remaining() {
+    let (listener, url) = listener().await;
+    let server = tokio::spawn(async move {
+        let mut first = accept(&listener).await;
+        text(&mut first, r#"[{"T":"error","code":500,"msg":"fixture"}]"#).await;
+        drop(first);
+        let mut second = accept(&listener).await;
+        text(&mut second, r#"[{"T":"error","code":406,"msg":"fixture"}]"#).await;
+        drop(second);
+        assert!(
+            timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+    let (result, trace) = timeout(
+        Duration::from_secs(5),
+        provider.subscribe_at_with_trace(&[instrument("AAPL", Venue::Nasdaq)], &url),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(FeedFailure::Limit)));
+    assert_trace(
+        &trace,
+        &[
+            (
+                StartupPhase::Greeting,
+                Some(FeedFailure::Transport),
+                Some(2),
+            ),
+            (StartupPhase::Greeting, Some(FeedFailure::Limit), None),
+        ],
+        Some(FeedFailure::Limit),
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_trace_timeout_reports_last_entered_phase() {
+    let (listener, url) = listener().await;
+    let server = tokio::spawn(async move {
+        let mut first = accept(&listener).await;
+        text(&mut first, r#"[{"T":"success","msg":"connected"}]"#).await;
+        assert_eq!(receive(&mut first).await["action"], "auth");
+        // Retain the first peer without acknowledging authentication until
+        // the client times out and closes it.
+        assert!(timeout(Duration::from_secs(10), first.next()).await.is_ok());
+        let mut second = accept(&listener).await;
+        handshake(&mut second).await;
+        text(&mut second, TRADE).await;
+    });
+    let provider = AlpacaIexProvider::new(KEY, SECRET).unwrap();
+    let (result, trace) = timeout(
+        Duration::from_secs(20),
+        provider.subscribe_at_with_trace(&[instrument("AAPL", Venue::Nasdaq)], &url),
+    )
+    .await
+    .unwrap();
+    assert_trace(
+        &trace,
+        &[
+            (
+                StartupPhase::Authentication,
+                Some(FeedFailure::Timeout),
+                Some(2),
+            ),
+            (StartupPhase::Subscription, None, None),
+        ],
+        None,
+    );
+    let first = &trace.attempts()[0];
+    assert!(first.ended_elapsed_ns() - first.started_elapsed_ns() >= 8_000_000_000);
+    let mut stream = result.unwrap();
+    assert!(stream.next().await.unwrap().is_ok());
+    server.await.unwrap();
+}

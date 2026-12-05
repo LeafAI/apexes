@@ -24,7 +24,7 @@ use std::{
 use tokio::{
     net::TcpStream,
     sync::{OwnedSemaphorePermit, Semaphore},
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
@@ -32,6 +32,8 @@ use tokio_tungstenite::{
 };
 
 pub mod observation;
+mod startup;
+pub use startup::{StartupAttempt, StartupPhase, StartupTrace};
 
 const ENDPOINT: &str = "wss://stream.data.alpaca.markets/v2/iex";
 const MAX_SYMBOLS: usize = 30;
@@ -112,13 +114,51 @@ impl AlpacaIexProvider {
         &self,
         instruments: &[Instrument],
     ) -> Result<TradeStream, FeedFailure> {
-        self.subscribe_at(instruments, ENDPOINT).await
+        self.subscribe_trades_with_startup_trace(instruments)
+            .await
+            .0
     }
 
+    /// Observe the bounded startup attempt history, including failed admission.
+    /// No credentials, symbols, raw response text, or endpoint are retained.
+    /// Cancelling this future yields no completed trace. The existing retry
+    /// policy and terminal stream behavior are unchanged.
+    pub async fn subscribe_trades_with_startup_trace(
+        &self,
+        instruments: &[Instrument],
+    ) -> (Result<TradeStream, FeedFailure>, StartupTrace) {
+        self.subscribe_at_with_trace(instruments, ENDPOINT).await
+    }
+
+    #[cfg(test)]
     async fn subscribe_at(
         &self,
         instruments: &[Instrument],
         endpoint: &str,
+    ) -> Result<TradeStream, FeedFailure> {
+        self.subscribe_at_with_trace(instruments, endpoint).await.0
+    }
+
+    async fn subscribe_at_with_trace(
+        &self,
+        instruments: &[Instrument],
+        endpoint: &str,
+    ) -> (Result<TradeStream, FeedFailure>, StartupTrace) {
+        let started = Instant::now();
+        let mut trace = StartupTrace::new();
+        let result = self
+            .subscribe_inner(instruments, endpoint, started, &mut trace)
+            .await;
+        trace.finish(started.elapsed(), result.as_ref().err().copied());
+        (result, trace)
+    }
+
+    async fn subscribe_inner(
+        &self,
+        instruments: &[Instrument],
+        endpoint: &str,
+        started: Instant,
+        trace: &mut StartupTrace,
     ) -> Result<TradeStream, FeedFailure> {
         let scope = scope(instruments)?;
         let permit = self
@@ -128,18 +168,32 @@ impl AlpacaIexProvider {
             .map_err(|_| FeedFailure::Busy)?;
         let mut retries = RETRY_DELAYS.into_iter();
         let socket = loop {
-            let error = match timeout(HANDSHAKE, self.connect(endpoint, &scope)).await {
-                Ok(Ok(socket)) => break socket,
-                Ok(Err(error)) => error,
-                Err(_) => FeedFailure::Timeout,
+            let attempt_started = started.elapsed();
+            let mut phase = StartupPhase::Connect;
+            let outcome = match timeout(HANDSHAKE, self.connect(endpoint, &scope, &mut phase)).await
+            {
+                Ok(result) => result,
+                Err(_) => Err(FeedFailure::Timeout),
             };
-            if !error.retryable_startup() {
-                return Err(error);
+            let attempt_ended = started.elapsed();
+            match outcome {
+                Ok(socket) => {
+                    trace.record(phase, attempt_started, attempt_ended, None, None);
+                    break socket;
+                }
+                Err(error) => {
+                    let delay = if error.retryable_startup() {
+                        retries.next()
+                    } else {
+                        None
+                    };
+                    trace.record(phase, attempt_started, attempt_ended, Some(error), delay);
+                    let Some(delay) = delay else {
+                        return Err(error);
+                    };
+                    sleep(Duration::from_secs(delay)).await;
+                }
             }
-            let Some(delay) = retries.next() else {
-                return Err(error);
-            };
-            sleep(Duration::from_secs(delay)).await;
         };
         let state = Session {
             socket,
@@ -163,20 +217,28 @@ impl AlpacaIexProvider {
         .boxed())
     }
 
-    async fn connect(&self, endpoint: &str, scope: &Scope) -> Result<Socket, FeedFailure> {
+    async fn connect(
+        &self,
+        endpoint: &str,
+        scope: &Scope,
+        phase: &mut StartupPhase,
+    ) -> Result<Socket, FeedFailure> {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE))
             .max_frame_size(Some(MAX_MESSAGE));
         let (mut socket, _) = connect_async_with_config(endpoint, Some(config), false)
             .await
             .map_err(classify_socket)?;
+        *phase = StartupPhase::Greeting;
         success(&read_frame(&mut socket).await?, "connected")?;
+        *phase = StartupPhase::Authentication;
         send(
             &mut socket,
             json!({"action":"auth","key":self.key.as_ref(),"secret":self.secret.as_ref()}),
         )
         .await?;
         success(&read_frame(&mut socket).await?, "authenticated")?;
+        *phase = StartupPhase::Subscription;
         send(
             &mut socket,
             json!({"action":"subscribe","trades":scope.keys().collect::<Vec<_>>()}),
