@@ -115,7 +115,7 @@ def report(selected, digests, engine_result, gateway_result):
     }
 
 
-def verify(root, selected):
+def verify(root, selected, *, engine_review=None, gateway_review=None):
     root = Path(root).absolute()
     with ExitStack() as stack:
         manifest = stack.enter_context(gateway.selected_input(root / MANIFEST,
@@ -131,8 +131,10 @@ def verify(root, selected):
                 "same selected input")
         require(all(item.parent_before == manifest.parent_before for item in closure),
                 "selected evidence directories differ")
-        engine_result = engine.review_prepared(inputs["engine.jsonl"], inputs["engine-roles.json"])
-        gateway_result = gateway.review_prepared(inputs["gateway.jsonl"], inputs["gateway-policy.json"])
+        engine_result = (engine_review or engine.review_prepared)(
+            inputs["engine.jsonl"], inputs["engine-roles.json"])
+        gateway_result = (gateway_review or gateway.review_prepared)(
+            inputs["gateway.jsonl"], inputs["gateway-policy.json"])
         result = report(selected, digests, engine_result, gateway_result)
         gateway.verify_inputs(closure)
         return result
