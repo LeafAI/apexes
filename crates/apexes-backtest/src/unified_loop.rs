@@ -5926,6 +5926,7 @@ mod tests {
             instruments: vec![btcusdt_spot_instrument()],
             initial_balances: HashMap::new(),
             initial_positions: HashMap::new(),
+            initial_ledger: None,
             initial_prices: HashMap::from([("BTCUSDT".to_string(), initial_price)]),
             funding_rate_bps: None,
             risk_free_return: Decimal::ZERO,

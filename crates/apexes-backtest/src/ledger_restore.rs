@@ -56,7 +56,7 @@ impl LedgerRestoreSnapshot {
     pub fn from_captured_observations(
         capture: &crate::observation_receipt::CapturedObservations,
     ) -> Result<Self, ObservationError> {
-        capture.validate()?;
+        capture.validate_for_recovery()?;
         let evidence = capture.ledger.as_ref().ok_or(ObservationError::Mismatch)?;
         Self::from_evidence(evidence)
     }

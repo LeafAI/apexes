@@ -370,6 +370,7 @@ mod tests {
                 venue: Venue::Binance,
                 mark_price: dec!(50000),
                 timestamp: observed_at,
+                funding: None,
             }),
         };
         let records = vec![record(1, first_at), record(2, settlement_at)];
@@ -385,6 +386,7 @@ mod tests {
             source_id: None,
             source_sha256: None,
             source_receipt: None,
+            rate_observations: vec![],
             settlements: vec![settlement.clone()],
         };
         evidence
@@ -432,6 +434,7 @@ mod tests {
             source_id: None,
             source_sha256: None,
             source_receipt: None,
+            rate_observations: vec![],
             settlements: vec![sample()],
         };
         legacy
