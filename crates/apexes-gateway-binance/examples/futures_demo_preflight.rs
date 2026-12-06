@@ -47,6 +47,20 @@ async fn run() -> Result<(), String> {
         "Exchange max notional: {}",
         observation.exchange_max_notional
     );
+    let instrument = observation
+        .symbol_rules
+        .instrument()
+        .map_err(|err| err.to_string())?;
+    println!("Price tick: {}", instrument.tick_size);
+    println!("Limit quantity step: {}", instrument.lot_size);
+    println!(
+        "Market quantity step: {}",
+        observation.symbol_rules.market_quantity_step()
+    );
+    println!(
+        "Minimum notional: {}",
+        observation.symbol_rules.minimum_notional()
+    );
     println!("Read-only observation; strategy/order authorization not established.");
     Ok(())
 }
