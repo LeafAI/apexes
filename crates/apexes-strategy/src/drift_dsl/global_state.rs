@@ -124,8 +124,7 @@ pub(super) struct GlobalCheckpoint {
 
 impl GlobalCheckpoint {
     pub(super) fn validate_names(names: &[String]) -> Result<()> {
-        if names.is_empty()
-            || names.len() > MAX_GLOBALS
+        if names.len() > MAX_GLOBALS
             || !names.iter().all(|name| {
                 !name.is_empty()
                     && name.len() <= MAX_NAME_BYTES
@@ -272,10 +271,9 @@ mod tests {
 
     #[test]
     fn global_names_must_be_bounded_sorted_and_unique() {
-        assert_eq!(
-            GlobalCheckpoint::validate_names(&[]),
-            Err(CheckpointError::Identity)
-        );
+        // Explicit V2 may declare no exported mutable globals. The legacy
+        // global-required constructor still refuses that inventory.
+        assert!(GlobalCheckpoint::validate_names(&[]).is_ok());
         assert_eq!(
             GlobalCheckpoint::validate_names(&["b".into(), "a".into()]),
             Err(CheckpointError::Identity)
