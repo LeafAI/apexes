@@ -3,7 +3,8 @@ use super::*;
 use apexes_core::{Side, Venue};
 
 pub(super) fn validate_scope(order: &Order) -> Result<(), String> {
-    if order.asset_class != AssetClass::Spot
+    if order.reduce_only
+        || order.asset_class != AssetClass::Spot
         || order.venue != Venue::Binance
         || order.id.0.is_nil()
         || order.symbol.is_empty()

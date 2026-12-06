@@ -173,6 +173,7 @@ fn intent(
     price: Option<Decimal>,
 ) -> OrderIntent {
     OrderIntent {
+        reduce_only: false,
         symbol: SYMBOL.into(),
         venue: Venue::Binance,
         asset_class,

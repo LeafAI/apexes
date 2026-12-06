@@ -59,6 +59,7 @@ fn round_step(value: Decimal, step: Decimal, up: bool) -> Result<Decimal, String
 fn conform_shape(intent: &mut OrderIntent, row: &Value) -> Result<(), String> {
     if intent.venue != Venue::Binance
         || intent.asset_class != AssetClass::Spot
+        || intent.reduce_only
         || intent.leverage.is_some()
         || intent.margin_mode.is_some()
         || intent.stop_price.is_some()

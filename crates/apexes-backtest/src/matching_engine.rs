@@ -657,6 +657,7 @@ impl MatchingEngine {
         };
 
         let order = Order {
+            reduce_only: false,
             id: order_id,
             exchange_order_id: None,
             symbol: intent.symbol.clone(),
@@ -726,6 +727,7 @@ impl MatchingEngine {
             });
         }
         let order = Order {
+            reduce_only: false,
             id: self.ids.order(),
             exchange_order_id: None,
             symbol: intent.symbol.clone(),
@@ -839,6 +841,7 @@ impl MatchingEngine {
 
         let order_id = self.ids.order();
         let order = Order {
+            reduce_only: false,
             id: order_id,
             exchange_order_id: None,
             symbol: intent.symbol.clone(),
@@ -1236,6 +1239,7 @@ mod tests {
 
     fn buy_intent(symbol: &str, quantity: Decimal) -> OrderIntent {
         OrderIntent {
+            reduce_only: false,
             symbol: symbol.to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -1571,6 +1575,7 @@ mod tests {
         ));
 
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -1647,6 +1652,7 @@ mod tests {
     fn submit_limit_order_rests_without_immediate_fill() {
         let mut engine = no_fee_engine();
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -1682,6 +1688,7 @@ mod tests {
         );
 
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -1722,6 +1729,7 @@ mod tests {
         );
 
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -1770,6 +1778,7 @@ mod tests {
         ));
 
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -1816,6 +1825,7 @@ mod tests {
         );
 
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -1859,6 +1869,7 @@ mod tests {
         );
 
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -1885,6 +1896,7 @@ mod tests {
     fn trade_event_for_different_symbol_does_not_affect_resting_order() {
         let mut engine = no_fee_engine();
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -1912,6 +1924,7 @@ mod tests {
 
         for quantity in [dec!(0), dec!(-1)] {
             let intent = OrderIntent {
+                reduce_only: false,
                 symbol: "BTCUSDT".to_string(),
                 venue: Venue::Binance,
                 asset_class: AssetClass::Spot,
@@ -1941,6 +1954,7 @@ mod tests {
 
         for quantity in [dec!(0), dec!(-1)] {
             let intent = OrderIntent {
+                reduce_only: false,
                 symbol: "BTCUSDT".to_string(),
                 venue: Venue::Binance,
                 asset_class: AssetClass::Spot,
@@ -1968,6 +1982,7 @@ mod tests {
     fn submit_stop_order_rests_as_pending_trigger() {
         let mut engine = no_fee_engine();
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -1992,6 +2007,7 @@ mod tests {
     fn submit_stop_order_rejects_stop_limit_without_price() {
         let mut engine = no_fee_engine();
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -2015,6 +2031,7 @@ mod tests {
     fn submit_stop_order_rejects_missing_stop_price() {
         let mut engine = no_fee_engine();
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -2050,6 +2067,7 @@ mod tests {
 
         for quantity in [dec!(0), dec!(-1)] {
             let intent = OrderIntent {
+                reduce_only: false,
                 symbol: "BTCUSDT".to_string(),
                 venue: Venue::Binance,
                 asset_class: AssetClass::Spot,
@@ -2086,6 +2104,7 @@ mod tests {
         ));
 
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -2123,6 +2142,7 @@ mod tests {
         let (_order, fills) = engine
             .submit_market_order(
                 &OrderIntent {
+                    reduce_only: false,
                     symbol: "BTCUSDT".to_string(),
                     venue: Venue::Binance,
                     asset_class: AssetClass::Spot,
@@ -2146,6 +2166,7 @@ mod tests {
     fn buy_stop_does_not_trigger_when_price_stays_below_stop() {
         let mut engine = no_fee_engine();
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -2169,6 +2190,7 @@ mod tests {
         let (_order, fills) = engine
             .submit_market_order(
                 &OrderIntent {
+                    reduce_only: false,
                     symbol: "BTCUSDT".to_string(),
                     venue: Venue::Binance,
                     asset_class: AssetClass::Spot,
@@ -2201,6 +2223,7 @@ mod tests {
         ));
 
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -2233,6 +2256,7 @@ mod tests {
         let (_order, fills) = engine
             .submit_market_order(
                 &OrderIntent {
+                    reduce_only: false,
                     symbol: "BTCUSDT".to_string(),
                     venue: Venue::Binance,
                     asset_class: AssetClass::Spot,
@@ -2265,6 +2289,7 @@ mod tests {
         ));
 
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,

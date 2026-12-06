@@ -526,6 +526,7 @@ pub fn order_intents_from_drift_value(value: DriftValue) -> Result<Vec<OrderInte
                 (order_type, quantity, price, stop_price),
             )?;
             Ok(OrderIntent {
+                reduce_only: false,
                 symbol,
                 venue,
                 asset_class,

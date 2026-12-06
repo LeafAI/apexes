@@ -29,6 +29,7 @@ impl Strategy for BuyOnceStrategy {
         if let MarketEvent::Trade(trade) = event {
             self.has_bought = true;
             return vec![OrderIntent {
+                reduce_only: false,
                 symbol: trade.symbol.clone(),
                 venue: trade.venue,
                 asset_class: AssetClass::Spot,
@@ -181,6 +182,7 @@ impl Strategy for BuyStopOnceStrategy {
         if let MarketEvent::Trade(trade) = event {
             self.has_placed = true;
             return vec![OrderIntent {
+                reduce_only: false,
                 symbol: trade.symbol.clone(),
                 venue: trade.venue,
                 asset_class: AssetClass::Spot,
@@ -336,6 +338,7 @@ impl Strategy for TwapOnceStrategy {
         if let MarketEvent::Depth(update) = event {
             self.has_submitted = true;
             return vec![OrderIntent {
+                reduce_only: false,
                 symbol: update.symbol.clone(),
                 venue: update.venue,
                 asset_class: AssetClass::Spot,
@@ -487,6 +490,7 @@ impl Strategy for IcebergOnceStrategy {
         if let MarketEvent::Depth(update) = event {
             self.has_submitted = true;
             return vec![OrderIntent {
+                reduce_only: false,
                 symbol: update.symbol.clone(),
                 venue: update.venue,
                 asset_class: AssetClass::Spot,

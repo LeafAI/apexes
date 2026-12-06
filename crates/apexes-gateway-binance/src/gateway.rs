@@ -757,6 +757,57 @@ struct OrderResponseBody {
     order_id: i64,
 }
 
+/// Successful HTTP alone is not proof of an enforceable reduction.
+fn valid_futures_order_id(id: &str) -> bool {
+    id.parse::<i64>()
+        .is_ok_and(|value| value > 0 && value.to_string() == id)
+}
+
+fn reduce_only_response(body: &str, order: &Order) -> Result<String, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Ack {
+        order_id: i64,
+        client_order_id: String,
+        symbol: String,
+        side: String,
+        #[serde(rename = "type")]
+        kind: String,
+        position_side: String,
+        reduce_only: bool,
+        orig_qty: String,
+        price: String,
+    }
+    let ack: Ack =
+        serde_json::from_str(body).map_err(|_| "invalid reduce-only acknowledgment".to_owned())?;
+    let side = match order.side {
+        apexes_core::Side::Buy => "BUY",
+        apexes_core::Side::Sell => "SELL",
+    };
+    let kind = match order.order_type {
+        apexes_core::OrderType::Market => "MARKET",
+        apexes_core::OrderType::Limit => "LIMIT",
+        _ => "",
+    };
+    if ack.order_id <= 0
+        || ack.client_order_id != order.id.0.to_string()
+        || ack.symbol != order.symbol
+        || ack.side != side
+        || ack.kind != kind
+        || ack.position_side != "BOTH"
+        || !ack.reduce_only
+        || Decimal::from_str_exact(&ack.orig_qty).ok() != Some(order.quantity)
+        || Decimal::from_str_exact(&ack.price).ok() != Some(order.price.unwrap_or(Decimal::ZERO))
+        || order
+            .exchange_order_id
+            .as_ref()
+            .is_some_and(|id| id != &ack.order_id.to_string())
+    {
+        return Err("reduce-only acknowledgment identity mismatch".into());
+    }
+    Ok(ack.order_id.to_string())
+}
+
 /// Binance's open-order-list entry shape (`GET /api/v3/openOrders` /
 /// `GET /fapi/v1/openOrders`), only the fields this gateway needs.
 #[derive(Debug, Deserialize)]
@@ -936,6 +987,9 @@ fn parse_client_identity(body: &str, order: &Order) -> Result<(String, OrderStat
         symbol: String,
         status: String,
     }
+    if order.reduce_only {
+        reduce_only_response(body, order)?;
+    }
     let parsed: Response = serde_json::from_str(body)
         .map_err(|_| "invalid client-order lookup response".to_owned())?;
     if parsed.order_id <= 0
@@ -1003,12 +1057,30 @@ fn millis_to_datetime(millis: i64) -> Result<DateTime<Utc>, String> {
 
 impl BinanceExecutionGateway {
     async fn submit_order_wire(&self, order: &Order, immediate_or_cancel: bool) -> GatewayOutcome {
+        if order.reduce_only
+            && (self.spot_only
+                || immediate_or_cancel
+                || !order.valid_reduce_only_scope()
+                || wire_decimal(order.quantity)
+                    .ok()
+                    .and_then(|s| s.parse::<Decimal>().ok())
+                    != Some(order.quantity)
+                || order.price.is_some_and(|p| {
+                    wire_decimal(p).ok().and_then(|s| s.parse::<Decimal>().ok()) != Some(p)
+                }))
+        {
+            return GatewayOutcome::Rejected {
+                reason: "invalid reduce-only Futures order".into(),
+            };
+        }
         if order.asset_class == AssetClass::Spot
             && let Err(reason) = spot_order_response::validate_scope(order)
         {
             return GatewayOutcome::Rejected { reason };
         }
-        if let (Some(leverage), Some(margin_mode)) = (order.leverage, order.margin_mode)
+        // Closing orders never change account margin or leverage settings.
+        if !order.reduce_only
+            && let (Some(leverage), Some(margin_mode)) = (order.leverage, order.margin_mode)
             && let Err(reason) = self
                 .ensure_leverage_and_margin_mode(&order.symbol, leverage, margin_mode)
                 .await
@@ -1060,6 +1132,9 @@ impl BinanceExecutionGateway {
             "symbol={}&side={side}&type={order_type}&quantity={quantity}&newClientOrderId={}",
             order.symbol, order.id.0
         );
+        if order.reduce_only {
+            params.push_str("&positionSide=BOTH&reduceOnly=true");
+        }
         if let Some(price) = order.price {
             let price = match wire_decimal(price) {
                 Ok(price) => price,
@@ -1102,6 +1177,14 @@ impl BinanceExecutionGateway {
                 }
             }
 
+            Ok((status, body)) if order.reduce_only && status.is_success() => {
+                match reduce_only_response(&body, order) {
+                    Ok(id) => GatewayOutcome::Accepted {
+                        exchange_order_id: id,
+                    },
+                    Err(reason) => GatewayOutcome::Uncertain { reason },
+                }
+            }
             Ok((status, body)) => match Self::map_order_response(status, &body) {
                 Ok(parsed) => GatewayOutcome::Accepted {
                     exchange_order_id: parsed.order_id.to_string(),
@@ -1115,6 +1198,9 @@ impl BinanceExecutionGateway {
 
 #[async_trait]
 impl ExecutionGateway for BinanceExecutionGateway {
+    fn supports_reduce_only(&self) -> bool {
+        !self.spot_only
+    }
     async fn spot_fee_schedule(&self, instrument: &Instrument) -> Result<SpotFeeSchedule, String> {
         if instrument.venue != Venue::Binance || instrument.asset_class != AssetClass::Spot {
             return Err("live Spot fee schedule requires Binance Spot".into());
@@ -1194,7 +1280,8 @@ impl ExecutionGateway for BinanceExecutionGateway {
     }
 
     async fn submit_bounded_spot_buy(&self, order: &Order, cap: Decimal) -> GatewayOutcome {
-        if order.asset_class != apexes_core::AssetClass::Spot
+        if order.reduce_only
+            || order.asset_class != apexes_core::AssetClass::Spot
             || order.venue != apexes_core::Venue::Binance
             || order.side != apexes_core::Side::Buy
             || order.order_type != apexes_core::OrderType::Market
@@ -1224,6 +1311,18 @@ impl ExecutionGateway for BinanceExecutionGateway {
     }
 
     async fn cancel_order(&self, order: &Order) -> GatewayOutcome {
+        if order.reduce_only
+            && (self.spot_only
+                || !order.valid_reduce_only_scope()
+                || !order
+                    .exchange_order_id
+                    .as_deref()
+                    .is_some_and(valid_futures_order_id))
+        {
+            return GatewayOutcome::Rejected {
+                reason: "invalid reduce-only cancellation identity".into(),
+            };
+        }
         let family = ApiFamily::from(order.asset_class);
         let Some(exchange_order_id) = &order.exchange_order_id else {
             return GatewayOutcome::Rejected {
@@ -1236,7 +1335,7 @@ impl ExecutionGateway for BinanceExecutionGateway {
             return GatewayOutcome::Rejected { reason };
         }
         let mut params = format!("symbol={}&orderId={exchange_order_id}", order.symbol);
-        if family == ApiFamily::Spot {
+        if family == ApiFamily::Spot || order.reduce_only {
             // Match both IDs at Binance before changing state.
             params.push_str(&format!("&origClientOrderId={}", order.id.0));
         }
@@ -1256,6 +1355,14 @@ impl ExecutionGateway for BinanceExecutionGateway {
                 }
             }
 
+            Ok((status, body)) if order.reduce_only && status.is_success() => {
+                match reduce_only_response(&body, order) {
+                    Ok(id) => GatewayOutcome::Accepted {
+                        exchange_order_id: id,
+                    },
+                    Err(reason) => GatewayOutcome::Uncertain { reason },
+                }
+            }
             Ok((status, body)) => match Self::map_order_response(status, &body) {
                 Ok(parsed) => GatewayOutcome::Accepted {
                     exchange_order_id: parsed.order_id.to_string(),
@@ -1267,6 +1374,16 @@ impl ExecutionGateway for BinanceExecutionGateway {
     }
 
     async fn query_order_status(&self, order: &Order) -> Result<Option<OrderStatus>, String> {
+        if order.reduce_only
+            && (self.spot_only
+                || !order.valid_reduce_only_scope()
+                || !order
+                    .exchange_order_id
+                    .as_deref()
+                    .is_some_and(valid_futures_order_id))
+        {
+            return Err("invalid reduce-only lookup identity".into());
+        }
         let family = ApiFamily::from(order.asset_class);
         let Some(exchange_order_id) = &order.exchange_order_id else {
             return Ok(None);
@@ -1297,6 +1414,9 @@ impl ExecutionGateway for BinanceExecutionGateway {
             return Err(format!("HTTP {status}: {body}"));
         }
 
+        if order.reduce_only {
+            reduce_only_response(&body, order)?;
+        }
         #[derive(Deserialize)]
         struct SingleOrderStatus {
             status: String,
@@ -1310,6 +1430,16 @@ impl ExecutionGateway for BinanceExecutionGateway {
         &self,
         order: &Order,
     ) -> Result<apexes_oms::OrderExecutionSnapshot, String> {
+        if order.reduce_only
+            && (self.spot_only
+                || !order.valid_reduce_only_scope()
+                || !order
+                    .exchange_order_id
+                    .as_deref()
+                    .is_some_and(valid_futures_order_id))
+        {
+            return Err("invalid reduce-only lookup identity".into());
+        }
         let family = ApiFamily::from(order.asset_class);
         let exchange_id = order
             .exchange_order_id
@@ -1328,6 +1458,9 @@ impl ExecutionGateway for BinanceExecutionGateway {
         }
         if family == ApiFamily::Spot {
             return spot_order_response::execution(&body, order);
+        }
+        if order.reduce_only {
+            reduce_only_response(&body, order)?;
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -1358,6 +1491,9 @@ impl ExecutionGateway for BinanceExecutionGateway {
         &self,
         order: &Order,
     ) -> Result<Option<(String, OrderStatus)>, String> {
+        if order.reduce_only && (self.spot_only || !order.valid_reduce_only_scope()) {
+            return Err("invalid reduce-only client lookup scope".into());
+        }
         let family = ApiFamily::from(order.asset_class);
         if family == ApiFamily::Spot {
             spot_order_response::validate_scope(order)?;

@@ -482,6 +482,7 @@ mod tests {
             if !self.bought && matches!(event, apexes_core::MarketEvent::Trade(_)) {
                 self.bought = true;
                 return vec![OrderIntent {
+                    reduce_only: false,
                     symbol: "BTCUSDT".to_string(),
                     venue: Venue::Binance,
                     asset_class: AssetClass::Spot,

@@ -30,6 +30,7 @@ async fn restricted_runtime_role_accepts_oms_dml_without_ddl() {
         .with_nanosecond((now.nanosecond() / 1_000) * 1_000)
         .expect("microsecond-aligned timestamp");
     let order = Order {
+        reduce_only: false,
         id,
         exchange_order_id: None,
         symbol: "BTCUSDT".into(),

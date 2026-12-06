@@ -54,6 +54,7 @@ impl MatchingEngineChildOrderSink {
         now: chrono::DateTime<Utc>,
     ) -> Result<(OrderId, Vec<apexes_core::Fill>), EmsError> {
         let order_intent = OrderIntent {
+            reduce_only: false,
             symbol: intent.symbol,
             venue: intent.venue,
             asset_class: intent.asset_class,
@@ -98,6 +99,7 @@ impl ChildOrderSink for MatchingEngineChildOrderSink {
     ) -> Result<(), EmsError> {
         let engine = self.engine.lock().unwrap_or_else(|p| p.into_inner());
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: request.symbol.clone(),
             venue: request.venue,
             asset_class: if self.arrivals.is_some() && request.leverage.is_some() {
@@ -270,6 +272,7 @@ mod tests {
                 timestamp: at,
             });
             let direct = OrderIntent {
+                reduce_only: false,
                 symbol: child.symbol.clone(),
                 venue: child.venue,
                 asset_class: child.asset_class,

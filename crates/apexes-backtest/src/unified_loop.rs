@@ -1348,6 +1348,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                         continue;
                     }
                     let liquidation_intent = apexes_strategy::OrderIntent {
+                        reduce_only: false,
                         symbol: symbol.clone(),
                         venue: instruments_by_symbol
                             .get(&symbol)
@@ -1460,6 +1461,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                             continue;
                         }
                         let de_risk_intent = apexes_strategy::OrderIntent {
+                            reduce_only: false,
                             symbol: symbol.clone(),
                             venue: instruments_by_symbol
                                 .get(&symbol)
@@ -1576,6 +1578,16 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                         queue.release(&intent);
                     }
                     let trace = diagnostics.intent(&intent, if arriving {"strategy_arrival"} else {"strategy"}, timestamp);
+                    // Shared strategy/EMS execution has not yet qualified
+                    // reduce-only semantics. Refuse before any transformation.
+                    if intent.reduce_only {
+                        trace.outcome("rules_rejected", "reduce_only_unqualified");
+                        notify_direct(&mut strategy, &intent, timestamp, stage, OrderOutcomeKind::Rejected { code: "reduce_only_unqualified" }, intent_id);
+                        if let Some(log) = &mut order_log {
+                            record_refusal(log, &intent, timestamp, "reduce-only strategy execution is not qualified");
+                        }
+                        continue;
+                    }
                     if emergency_event && let Some(queue) = &mut arrivals {
                         queue.report.emergency_intents_refused += 1;
                         trace.outcome("rules_rejected", "emergency_preemption");
@@ -2001,6 +2013,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                                     continue;
                                 }
                                 let intent = OrderIntent {
+                                    reduce_only: false,
                                     symbol: instrument.symbol.clone(),
                                     venue: instrument.venue,
                                     asset_class: instrument.asset_class,
@@ -2540,6 +2553,9 @@ fn intent_capital_hold(
     positions: &HashMap<String, Position>,
 ) -> Result<Option<crate::event_latency::CapitalHold>, String> {
     use apexes_core::{AssetClass, Side};
+    if intent.reduce_only {
+        return Err("reduce-only simulated reservation is not qualified".into());
+    }
     let leveraged = intent.asset_class == AssetClass::Perpetual;
     if queue.has_closing_owner(&intent.symbol) {
         return Err("another simulated order owns closing quantity".into());
@@ -3468,6 +3484,7 @@ mod tests {
             if matches!(event, MarketEvent::Trade(_)) {
                 self.bought = true;
                 return vec![OrderIntent {
+                    reduce_only: false,
                     symbol: "BTCUSDT".to_string(),
                     venue: apexes_core::Venue::Binance,
                     asset_class: AssetClass::Perpetual,
@@ -3502,6 +3519,7 @@ mod tests {
             if !self.bought && matches!(event, MarketEvent::Trade(_)) {
                 self.bought = true;
                 return vec![OrderIntent {
+                    reduce_only: false,
                     symbol: "BTCUSDT".to_string(),
                     venue: apexes_core::Venue::Binance,
                     asset_class: AssetClass::Perpetual,
@@ -4055,6 +4073,7 @@ mod tests {
         };
         let fill = live_fill(Side::Buy, dec!(0.01), Decimal::ZERO, "USDT");
         let order = apexes_core::Order {
+            reduce_only: false,
             id: fill.order_id,
             exchange_order_id: Some("fixture".into()),
             symbol: fill.symbol.clone(),
@@ -4514,6 +4533,7 @@ mod tests {
                     return vec![];
                 }
                 vec![OrderIntent {
+                    reduce_only: false,
                     symbol: "BTCUSDT".into(),
                     venue: apexes_core::Venue::Binance,
                     asset_class: AssetClass::Spot,
@@ -4579,6 +4599,7 @@ mod tests {
                     return vec![];
                 }
                 vec![OrderIntent {
+                    reduce_only: false,
                     symbol: "BTCUSDT".into(),
                     venue: apexes_core::Venue::Binance,
                     asset_class: AssetClass::Perpetual,
@@ -4793,6 +4814,7 @@ mod tests {
                 if !self.bought && matches!(event, MarketEvent::Trade(_)) {
                     self.bought = true;
                     return vec![OrderIntent {
+                        reduce_only: false,
                         symbol: "BTCUSDT".to_string(),
                         venue: apexes_core::Venue::Binance,
                         asset_class: AssetClass::Perpetual,
@@ -5172,6 +5194,7 @@ mod tests {
             _ctx: &StrategyContext,
         ) -> Vec<OrderIntent> {
             vec![OrderIntent {
+                reduce_only: false,
                 symbol: "BTCUSDT".to_string(),
                 venue: apexes_core::Venue::Binance,
                 asset_class: AssetClass::Perpetual,
@@ -5604,6 +5627,7 @@ mod tests {
                 return Vec::new();
             }
             vec![OrderIntent {
+                reduce_only: false,
                 symbol: "BTCUSDT".to_string(),
                 venue: apexes_core::Venue::Binance,
                 asset_class: AssetClass::Perpetual,
@@ -5841,6 +5865,7 @@ mod tests {
             let threshold = *self.threshold.lock().unwrap_or_else(|p| p.into_inner());
             if trade.price > threshold {
                 return vec![OrderIntent {
+                    reduce_only: false,
                     symbol: "BTCUSDT".to_string(),
                     venue: apexes_core::Venue::Binance,
                     asset_class: AssetClass::Perpetual,

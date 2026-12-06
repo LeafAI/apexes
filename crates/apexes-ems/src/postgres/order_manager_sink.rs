@@ -53,6 +53,7 @@ fn parent_error(id: ParentOrderId, error: apexes_oms::OmsError) -> EmsError {
 }
 fn child_intent(intent: ChildOrderIntent) -> OrderIntent {
     OrderIntent {
+        reduce_only: false,
         symbol: intent.symbol,
         venue: intent.venue,
         asset_class: intent.asset_class,
@@ -76,6 +77,7 @@ impl ChildOrderSink for OrderManagerChildOrderSink {
         request: &crate::AlgoOrderRequest,
     ) -> Result<(), EmsError> {
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: request.symbol.clone(),
             venue: request.venue,
             asset_class: apexes_core::AssetClass::Spot,

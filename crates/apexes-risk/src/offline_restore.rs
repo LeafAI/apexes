@@ -834,6 +834,7 @@ mod tests {
             .with_timezone(&Utc);
         let day2 = day1 + chrono::TimeDelta::seconds(2);
         let mut intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,

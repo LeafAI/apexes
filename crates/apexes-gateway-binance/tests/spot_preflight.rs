@@ -145,6 +145,7 @@ async fn disabled_discount_uses_quote_fallback_without_querying_discount_asset()
 
         let gateway = gateway_against(&server).await;
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -247,6 +248,7 @@ async fn spot_preflight_enforces_dynamic_percent_price_filters_by_side() {
 
     let gateway = gateway_against(&server).await;
     let mut intent = OrderIntent {
+        reduce_only: false,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         asset_class: AssetClass::Spot,
@@ -332,6 +334,7 @@ async fn spot_preflight_enforces_generic_percent_price_filter() {
 
     let gateway = gateway_against(&server).await;
     let mut intent = OrderIntent {
+        reduce_only: false,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         asset_class: AssetClass::Spot,
@@ -404,6 +407,7 @@ async fn spot_preflight_rejects_stale_percent_price_reference() {
 
     let gateway = gateway_against(&server).await;
     let intent = OrderIntent {
+        reduce_only: false,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         asset_class: AssetClass::Spot,
@@ -464,6 +468,7 @@ async fn limit_maker_sell_preflight_never_rounds_above_its_execution_price_cap()
 
     let gateway = gateway_against(&server).await;
     let intent = OrderIntent {
+        reduce_only: false,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         asset_class: AssetClass::Spot,

@@ -218,6 +218,7 @@ mod tests {
         open_orders.insert(
             id,
             Order {
+                reduce_only: false,
                 id,
                 exchange_order_id: None,
                 symbol: "BTCUSDT".to_string(),

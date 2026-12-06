@@ -89,6 +89,7 @@ pub struct OrderRow {
     pub stop_price: Option<Decimal>,
     pub leverage: Option<Decimal>,
     pub margin_mode: Option<String>,
+    pub reduce_only: bool,
     pub filled_quantity: Decimal,
     pub status: String,
     pub created_at: DateTime<Utc>,
@@ -110,6 +111,7 @@ impl From<&Order> for OrderRow {
             stop_price: order.stop_price,
             leverage: order.leverage,
             margin_mode: order.margin_mode.map(|m| format!("{:?}", m)),
+            reduce_only: order.reduce_only,
             filled_quantity: order.filled_quantity,
             status: format!("{:?}", order.status),
             created_at: order.created_at,
@@ -122,7 +124,8 @@ impl TryFrom<OrderRow> for Order {
     type Error = OmsError;
 
     fn try_from(row: OrderRow) -> Result<Self, OmsError> {
-        Ok(Order {
+        let order = Order {
+            reduce_only: row.reduce_only,
             id: OrderId(row.id),
             exchange_order_id: row.exchange_order_id,
             symbol: row.symbol,
@@ -143,7 +146,13 @@ impl TryFrom<OrderRow> for Order {
             status: parse_order_status(&row.status)?,
             created_at: row.created_at,
             updated_at: row.updated_at,
-        })
+        };
+        if order.reduce_only && !order.valid_reduce_only_scope() {
+            return Err(OmsError::InvalidRow {
+                reason: "invalid durable reduce-only order scope".into(),
+            });
+        }
+        Ok(order)
     }
 }
 
@@ -288,6 +297,7 @@ mod tests {
 
     fn sample_order() -> Order {
         Order {
+            reduce_only: false,
             id: OrderId(Uuid::new_v4()),
             exchange_order_id: Some("EX123".to_string()),
             symbol: "BTCUSDT".to_string(),
@@ -313,6 +323,35 @@ mod tests {
         let row = OrderRow::from(&order);
         let back = Order::try_from(row).unwrap();
         assert_eq!(back, order);
+    }
+
+    #[test]
+    fn reduce_only_row_round_trip_and_legacy_json() {
+        let mut order = sample_order();
+        let legacy = serde_json::to_value(&order).unwrap();
+        assert!(legacy.get("reduce_only").is_none());
+        assert!(!serde_json::from_value::<Order>(legacy).unwrap().reduce_only);
+        order.asset_class = AssetClass::Perpetual;
+        order.reduce_only = true;
+        let row = OrderRow::from(&order);
+        assert!(row.reduce_only);
+        assert_eq!(Order::try_from(row).unwrap(), order);
+        let encoded = serde_json::to_value(&order).unwrap();
+        assert_eq!(encoded["reduce_only"], true);
+        assert_eq!(serde_json::from_value::<Order>(encoded).unwrap(), order);
+    }
+
+    #[test]
+    fn malformed_protective_rows_do_not_recover_as_orders() {
+        let mut order = sample_order();
+        order.reduce_only = true;
+        assert!(Order::try_from(OrderRow::from(&order)).is_err());
+        order.asset_class = AssetClass::Perpetual;
+        order.stop_price = Some(dec!(100));
+        assert!(Order::try_from(OrderRow::from(&order)).is_err());
+        order.stop_price = None;
+        order.symbol = "BTCUSD".into();
+        assert!(Order::try_from(OrderRow::from(&order)).is_err());
     }
 
     #[test]

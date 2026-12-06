@@ -366,6 +366,9 @@ pub enum ParentOrderStatus {
 /// identity and begins tracking its status.
 #[derive(Debug, Clone)]
 pub struct OrderIntent {
+    /// Explicit exchange-enforced close/reduction. Unsupported execution
+    /// paths must reject, never turn this into an ordinary order.
+    pub reduce_only: bool,
     pub symbol: String,
     pub venue: Venue,
     pub asset_class: AssetClass,
@@ -394,6 +397,35 @@ pub struct OrderIntent {
     /// `MarginMode::Isolated` (the safer default -- an isolated
     /// position's liquidation cannot cascade into other positions).
     pub margin_mode: Option<MarginMode>,
+}
+
+impl OrderIntent {
+    pub fn valid_reduce_only_scope(&self) -> bool {
+        self.reduce_only
+            && self.execution_algo.is_none()
+            && self.routing == OrderRouting::Fixed
+            && apexes_core::order::reduce_only_scope(
+                self.asset_class,
+                self.venue,
+                &self.symbol,
+                self.order_type,
+                self.quantity,
+                self.price,
+                self.stop_price,
+            )
+    }
+
+    /// Signed owned position must oppose the requested side and cover the
+    /// entire quantity. Exchange enforcement is still essential.
+    pub fn reduces_position(&self, position: &Position) -> bool {
+        self.valid_reduce_only_scope()
+            && self.symbol == position.symbol
+            && self.quantity <= position.quantity.abs()
+            && ((self.side == Side::Sell && position.quantity > Decimal::ZERO)
+                || (self.side == Side::Buy && position.quantity < Decimal::ZERO))
+            && self.leverage == position.leverage
+            && self.margin_mode == position.margin_mode
+    }
 }
 
 /// A net position in a single symbol.
@@ -449,6 +481,7 @@ mod tests {
             _ctx: &StrategyContext,
         ) -> Vec<OrderIntent> {
             vec![OrderIntent {
+                reduce_only: false,
                 symbol: self.symbol.clone(),
                 venue: self.venue,
                 asset_class: AssetClass::Spot,
@@ -481,6 +514,7 @@ mod tests {
             }
         }
         let intent = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,

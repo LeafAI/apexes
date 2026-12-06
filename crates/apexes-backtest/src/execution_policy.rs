@@ -78,6 +78,11 @@ impl SimulatedExecution {
     /// Validate scope for all orders, including those passed directly to
     /// the shared matching engine by the EMS adapter.
     pub(crate) fn validate_intent(&self, intent: &OrderIntent) -> Result<(), ApexesError> {
+        if intent.reduce_only {
+            return Err(ApexesError::OrderRejected {
+                reason: "reduce-only simulation is not qualified".into(),
+            });
+        }
         if let Self::BoundedSpotIoc { rules, .. } = self
             && (intent.venue != Venue::Binance
                 || intent.asset_class != AssetClass::Spot
