@@ -803,7 +803,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(count, 4);
+        assert_eq!(count, 5);
         let order_type_check: String = sqlx::query_scalar(
             "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='oms_pre_trade_risk_refusals_order_type_check'",
         )
@@ -997,10 +997,15 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query("ALTER TABLE orders ALTER COLUMN quantity TYPE TEXT USING quantity::text")
-            .execute(&pool)
-            .await
-            .unwrap();
+        // The reduce-only constraint deliberately depends on quantity.
+        // Change another required numeric column to exercise the type
+        // verifier without first defeating that protective constraint.
+        sqlx::query(
+            "ALTER TABLE orders ALTER COLUMN filled_quantity TYPE TEXT USING filled_quantity::text",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         assert!(apply_schema_migrations(&pool).await.is_err());
         drop_schema(&admin, pool, &schema).await;
     }
