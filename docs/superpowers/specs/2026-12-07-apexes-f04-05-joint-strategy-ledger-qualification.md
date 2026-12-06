@@ -16,6 +16,13 @@ a bounded chain of adjacent retained run segments.
   capture as its predecessor; gaps, reordered segments, and forks fail closed.
 - Bound the chain to 64 segments and 32,768 total retained observations/fills
   with checked aggregate sizing before replay.
+- For repeated offline restart qualification, require N+1 independently selected
+  strategy checkpoints for N ledger segments. Every checkpoint has a fresh active
+  and candidate strategy pair, a stable strategy identity/source pin, exact
+  increasing cursor, and cursor equality with the corresponding capture boundary.
+  Verify and restore each checkpoint separately, requiring exact re-encoding,
+  then replay its matching ledger segment before moving to the next checkpoint.
+  Return only the final strategy and ledger, with the complete receipt sequence.
 - If the strategy is source-pinned, require the same independently selected
   source digest on both active and candidate strategy instances; reject missing
   or inconsistent source pins.
@@ -44,10 +51,15 @@ ledger segment fails; no partially prepared chain is returned.
 
 ## Trust boundary
 
-This is joint offline candidate preparation, not an atomic live commit or a
-repeatable process restart. It returns both validated in-memory components as
-one owned value only after every segment succeeds; it does not coordinate a
-durable transaction or install either component into a live runner. Opening positions are locally retained state and
+This is joint offline candidate preparation, not an atomic live commit or proof
+of a repeatable process restart. The repeated-checkpoint API demonstrates that
+independently selected strategy snapshots can each be restored exactly in fresh
+instances while matching ledger handoff segments replay, but it does not replay
+strategy callbacks between checkpoints or establish why each later strategy
+snapshot is the correct consequence of the preceding run. It returns both final
+validated in-memory components together only after every segment succeeds; it
+does not coordinate a durable transaction or install either component into a
+live runner. Opening positions are locally retained state and
 require adjacent-run ledger handoff qualification before they can be treated as
 continuous across runs. It does not restore OMS/EMS callback watermarks,
 prove external account/funding/deposit/withdrawal completeness, or authorize

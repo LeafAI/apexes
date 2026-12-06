@@ -1058,6 +1058,610 @@ mod tests {
             *successor_two.ledger.as_ref().unwrap(),
         );
 
+        // Three independently selected checkpoints and two exact ledger
+        // segments prove repeated offline restoration across two restarts.
+        let checkpoint_one_bytes = apexes_strategy::checkpoint::capture(
+            &CheckpointProbe {
+                value: 42,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            identity.clone(),
+            predecessor.receipt.through,
+        )
+        .unwrap();
+        let checkpoint_two_bytes = apexes_strategy::checkpoint::capture(
+            &CheckpointProbe {
+                value: 43,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            identity.clone(),
+            successor.receipt.through,
+        )
+        .unwrap();
+        let checkpoint_three_bytes = apexes_strategy::checkpoint::capture(
+            &CheckpointProbe {
+                value: 44,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            identity.clone(),
+            successor_two.receipt.through,
+        )
+        .unwrap();
+        let checkpoint_one_receipt = apexes_strategy::checkpoint::verify_checkpoint(
+            &checkpoint_one_bytes,
+            &identity,
+            predecessor.receipt.through,
+        )
+        .unwrap();
+        let checkpoint_two_receipt = apexes_strategy::checkpoint::verify_checkpoint(
+            &checkpoint_two_bytes,
+            &identity,
+            successor.receipt.through,
+        )
+        .unwrap();
+        let checkpoint_three_receipt = apexes_strategy::checkpoint::verify_checkpoint(
+            &checkpoint_three_bytes,
+            &identity,
+            successor_two.receipt.through,
+        )
+        .unwrap();
+        let repeatable_input = crate::RepeatableAtomicStrategyLedgerInput::new(
+            vec![
+                crate::AtomicStrategyCheckpoint::new(
+                    CheckpointProbe {
+                        value: 0,
+                        restore_enabled: true,
+                        fail_restore: false,
+                        source_sha256: None,
+                    },
+                    CheckpointProbe {
+                        value: 0,
+                        restore_enabled: true,
+                        fail_restore: false,
+                        source_sha256: None,
+                    },
+                    &checkpoint_one_bytes,
+                    &checkpoint_one_receipt,
+                    None,
+                ),
+                crate::AtomicStrategyCheckpoint::new(
+                    CheckpointProbe {
+                        value: 0,
+                        restore_enabled: true,
+                        fail_restore: false,
+                        source_sha256: None,
+                    },
+                    CheckpointProbe {
+                        value: 0,
+                        restore_enabled: true,
+                        fail_restore: false,
+                        source_sha256: None,
+                    },
+                    &checkpoint_two_bytes,
+                    &checkpoint_two_receipt,
+                    None,
+                ),
+                crate::AtomicStrategyCheckpoint::new(
+                    CheckpointProbe {
+                        value: 0,
+                        restore_enabled: true,
+                        fail_restore: false,
+                        source_sha256: None,
+                    },
+                    CheckpointProbe {
+                        value: 0,
+                        restore_enabled: true,
+                        fail_restore: false,
+                        source_sha256: None,
+                    },
+                    &checkpoint_three_bytes,
+                    &checkpoint_three_receipt,
+                    None,
+                ),
+            ],
+            vec![
+                crate::AtomicStrategyLedgerSegment::new(
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice,
+                ),
+                crate::AtomicStrategyLedgerSegment::new(
+                    &successor,
+                    &successor_two,
+                    &instruments,
+                    &[],
+                ),
+            ],
+        );
+        let repeatable =
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(repeatable_input).unwrap();
+        assert_eq!(repeatable.strategy().value, 44);
+        assert_eq!(repeatable.receipts().len(), 3);
+        assert_eq!(repeatable.receipts()[0], checkpoint_one_receipt);
+        assert_eq!(repeatable.receipts()[1], checkpoint_two_receipt);
+        assert_eq!(repeatable.receipts()[2], checkpoint_three_receipt);
+        assert_eq!(
+            repeatable.ledger().inspect_evidence().unwrap(),
+            *successor_two.ledger.as_ref().unwrap(),
+        );
+        let (repeatable_strategy, repeatable_ledger, repeatable_receipts) = repeatable.into_parts();
+        assert_eq!(repeatable_strategy.value, 44);
+        assert_eq!(repeatable_receipts.len(), 3);
+        assert_eq!(
+            repeatable_ledger.inspect_evidence().unwrap(),
+            *successor_two.ledger.as_ref().unwrap(),
+        );
+
+        let mut wrong_intermediate_cursor = checkpoint_two_receipt.clone();
+        wrong_intermediate_cursor.cursor.ordinal += 1;
+        assert!(matches!(
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(
+                crate::RepeatableAtomicStrategyLedgerInput::new(
+                    vec![
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_one_bytes,
+                            &checkpoint_one_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_two_bytes,
+                            &wrong_intermediate_cursor,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_three_bytes,
+                            &checkpoint_three_receipt,
+                            None,
+                        ),
+                    ],
+                    vec![
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &predecessor,
+                            &successor,
+                            &instruments,
+                            fill_slice
+                        ),
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &successor,
+                            &successor_two,
+                            &instruments,
+                            &[]
+                        ),
+                    ],
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::RestartChain)
+        ));
+
+        let mut corrupt_intermediate = checkpoint_two_bytes.clone();
+        let corrupt_last = corrupt_intermediate.len() - 1;
+        corrupt_intermediate[corrupt_last] = if corrupt_intermediate[corrupt_last] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        assert!(matches!(
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(
+                crate::RepeatableAtomicStrategyLedgerInput::new(
+                    vec![
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_one_bytes,
+                            &checkpoint_one_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &corrupt_intermediate,
+                            &checkpoint_two_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_three_bytes,
+                            &checkpoint_three_receipt,
+                            None,
+                        ),
+                    ],
+                    vec![
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &predecessor,
+                            &successor,
+                            &instruments,
+                            fill_slice
+                        ),
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &successor,
+                            &successor_two,
+                            &instruments,
+                            &[]
+                        ),
+                    ],
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::Strategy(_))
+        ));
+
+        let source_pin = "c".repeat(64);
+        let other_source = "d".repeat(64);
+        let probe = |source_sha256: String, fail_restore: bool| CheckpointProbe {
+            value: 0,
+            restore_enabled: true,
+            fail_restore,
+            source_sha256: Some(source_sha256),
+        };
+        assert!(matches!(
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(
+                crate::RepeatableAtomicStrategyLedgerInput::new(
+                    vec![
+                        crate::AtomicStrategyCheckpoint::new(
+                            probe(source_pin.clone(), false),
+                            probe(source_pin.clone(), false),
+                            &checkpoint_one_bytes,
+                            &checkpoint_one_receipt,
+                            Some(&source_pin),
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            probe(other_source.clone(), false),
+                            probe(other_source.clone(), false),
+                            &checkpoint_two_bytes,
+                            &checkpoint_two_receipt,
+                            Some(&source_pin),
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            probe(source_pin.clone(), false),
+                            probe(source_pin.clone(), false),
+                            &checkpoint_three_bytes,
+                            &checkpoint_three_receipt,
+                            Some(&source_pin),
+                        ),
+                    ],
+                    vec![
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &predecessor,
+                            &successor,
+                            &instruments,
+                            fill_slice
+                        ),
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &successor,
+                            &successor_two,
+                            &instruments,
+                            &[]
+                        ),
+                    ],
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::SourceMismatch)
+        ));
+
+        assert!(matches!(
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(
+                crate::RepeatableAtomicStrategyLedgerInput::new(
+                    vec![
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_one_bytes,
+                            &checkpoint_one_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: true,
+                                source_sha256: None
+                            },
+                            &checkpoint_two_bytes,
+                            &checkpoint_two_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_three_bytes,
+                            &checkpoint_three_receipt,
+                            None,
+                        ),
+                    ],
+                    vec![
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &predecessor,
+                            &successor,
+                            &instruments,
+                            fill_slice
+                        ),
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &successor,
+                            &successor_two,
+                            &instruments,
+                            &[]
+                        ),
+                    ],
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::Strategy(_))
+        ));
+
+        assert!(matches!(
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(
+                crate::RepeatableAtomicStrategyLedgerInput::new(
+                    vec![crate::AtomicStrategyCheckpoint::new(
+                        CheckpointProbe {
+                            value: 0,
+                            restore_enabled: true,
+                            fail_restore: false,
+                            source_sha256: None
+                        },
+                        CheckpointProbe {
+                            value: 0,
+                            restore_enabled: true,
+                            fail_restore: false,
+                            source_sha256: None
+                        },
+                        &checkpoint_one_bytes,
+                        &checkpoint_one_receipt,
+                        None,
+                    )],
+                    Vec::new(),
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::RestartChain)
+        ));
+
+        assert!(matches!(
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(
+                crate::RepeatableAtomicStrategyLedgerInput::new(
+                    vec![
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_one_bytes,
+                            &checkpoint_one_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_two_bytes,
+                            &checkpoint_two_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_three_bytes,
+                            &checkpoint_three_receipt,
+                            None,
+                        ),
+                    ],
+                    vec![
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &predecessor,
+                            &successor,
+                            &instruments,
+                            fill_slice
+                        ),
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &changed,
+                            &successor_two,
+                            &instruments,
+                            &[]
+                        ),
+                    ],
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::SegmentChain)
+        ));
+
+        assert!(matches!(
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(
+                crate::RepeatableAtomicStrategyLedgerInput::new(
+                    vec![
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_one_bytes,
+                            &checkpoint_one_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: false,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_two_bytes,
+                            &checkpoint_two_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_three_bytes,
+                            &checkpoint_three_receipt,
+                            None,
+                        ),
+                    ],
+                    vec![
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &predecessor,
+                            &successor,
+                            &instruments,
+                            fill_slice
+                        ),
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &successor,
+                            &successor_two,
+                            &instruments,
+                            &[]
+                        ),
+                    ],
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::StrategyRoundTrip)
+        ));
+
         let empty_chain = crate::AtomicStrategyLedgerInput::from_segments(
             &checkpoint_bytes,
             &receipt,
