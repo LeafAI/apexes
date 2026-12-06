@@ -1356,6 +1356,20 @@ impl OrderManager {
     ) -> Result<OrderId, OmsError> {
         apexes_telemetry::trace::observe(apexes_telemetry::trace::Operation::OmsSubmit, async {
             let (link, child) = correlation;
+            if let Some(kill_switch) = &self.kill_switch
+                && kill_switch.blocks_submissions()
+            {
+                apexes_telemetry::metrics()
+                    .orders_submitted
+                    .with_label_values(&[apexes_telemetry::order_result::HALTED])
+                    .inc();
+                return Err(OmsError::TradingHalted {
+                    reason: kill_switch
+                        .reason()
+                        .or_else(|| kill_switch.health_reason())
+                        .unwrap_or_default(),
+                });
+            }
             if intent.reduce_only
                 && (!self.gateway.supports_reduce_only()
                     || self.store.inventory_bound()
@@ -1374,20 +1388,6 @@ impl OrderManager {
                     reason:
                         "reduce-only intent lacks qualified direct closing scope or owned quantity"
                             .into(),
-                });
-            }
-            if let Some(kill_switch) = &self.kill_switch
-                && kill_switch.blocks_submissions()
-            {
-                apexes_telemetry::metrics()
-                    .orders_submitted
-                    .with_label_values(&[apexes_telemetry::order_result::HALTED])
-                    .inc();
-                return Err(OmsError::TradingHalted {
-                    reason: kill_switch
-                        .reason()
-                        .or_else(|| kill_switch.health_reason())
-                        .unwrap_or_default(),
                 });
             }
             if let Some(delivery) = &self.fill_delivery {

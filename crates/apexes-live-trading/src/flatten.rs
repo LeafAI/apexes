@@ -224,6 +224,7 @@ mod tests {
     struct Fixture {
         manager: Arc<tokio::sync::Mutex<OrderManager>>,
         store: OrderStore,
+        gateway: Arc<MockExecutionGateway>,
         _guard: tokio::sync::MutexGuard<'static, ()>,
     }
 
@@ -236,10 +237,11 @@ mod tests {
             .await
             .unwrap();
         let registry = Registry::new();
+        let gateway = Arc::new(MockExecutionGateway::new());
         registry
             .register::<Arc<dyn ExecutionGateway>, ()>(
                 (),
-                Arc::new(MockExecutionGateway::new()) as Arc<dyn ExecutionGateway>,
+                Arc::clone(&gateway) as Arc<dyn ExecutionGateway>,
             )
             .unwrap();
         let kill_switch = Arc::new(KillSwitch::new());
@@ -251,6 +253,7 @@ mod tests {
         Fixture {
             manager: Arc::new(tokio::sync::Mutex::new(manager)),
             store,
+            gateway,
             _guard: guard,
         }
     }
@@ -342,6 +345,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         // First closing order got cancelled by the exchange; position remains.
         let first = open_orders(&f).await.remove(0).id;
+        // A push alone cannot establish the reduce-only exchange identity/status.
+        f.gateway.set_exchange_state(first, OrderStatus::Cancelled);
         f.manager
             .lock()
             .await
@@ -378,10 +383,11 @@ mod tests {
             .await
             .unwrap();
         let registry = Registry::new();
+        let gateway = Arc::new(MockExecutionGateway::new());
         registry
             .register::<Arc<dyn ExecutionGateway>, ()>(
                 (),
-                Arc::new(MockExecutionGateway::new()) as Arc<dyn ExecutionGateway>,
+                Arc::clone(&gateway) as Arc<dyn ExecutionGateway>,
             )
             .unwrap();
         let kill_switch = Arc::new(KillSwitch::new());
@@ -424,6 +430,7 @@ mod tests {
             Fixture {
                 manager,
                 store,
+                gateway,
                 _guard: guard,
             },
             source,
