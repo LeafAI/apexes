@@ -102,6 +102,10 @@ impl OrderExecutor for MatchingEngineOrderExecutor {
             OrderType::Limit => self
                 .lock_engine()
                 .submit_executable_limit_order(intent, now),
+            OrderType::LimitMaker => Err(ApexesError::OrderRejected {
+                reason: "post-only LimitMaker orders are not modeled by backtest/paper execution"
+                    .into(),
+            }),
             OrderType::Stop | OrderType::StopLimit => self
                 .lock_engine()
                 .submit_stop_order(intent, now)
@@ -392,6 +396,19 @@ mod tests {
             leverage: None,
             margin_mode: None,
         }
+    }
+
+    #[tokio::test]
+    async fn post_only_limit_maker_is_refused_in_backtest_and_paper() {
+        let executor = MatchingEngineOrderExecutor::new(engine_with_book());
+        let intent = market_intent(OrderType::LimitMaker, Some(dec!(65000)));
+        let error = executor
+            .submit(&intent, &HashMap::new(), &HashMap::new(), Utc::now())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApexesError::OrderRejected { reason }
+            if reason.contains("post-only LimitMaker orders are not modeled")));
+        assert!(executor.open_orders().await.is_empty());
     }
 
     #[tokio::test]

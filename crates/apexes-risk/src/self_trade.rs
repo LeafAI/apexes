@@ -1,6 +1,6 @@
 //! [`SelfTradePreventer`]: rejects an `OrderIntent` that would risk
 //! trading against the caller's own resting opposite-side orders.
-//! Limit/StopLimit orders are checked for actual price-range overlap;
+//! Limit/LimitMaker/StopLimit orders are checked for actual price-range overlap;
 //! Market orders are rejected outright against any opposite-side open
 //! order for the same symbol, since a Market order's execution price
 //! isn't known in advance and this check errs conservative.
@@ -167,6 +167,27 @@ mod tests {
         let preventer = SelfTradePreventer;
         let open_orders = open_orders_with(resting_limit_order("BTCUSDT", Side::Sell, dec!(100)));
         let intent = limit_intent("BTCUSDT", Side::Buy, dec!(100));
+        let result = preventer.check(
+            &intent,
+            &empty_positions(),
+            &empty_balances(),
+            &open_orders,
+            now(),
+        );
+        assert_eq!(
+            result,
+            Err(vec![RiskViolation::SelfTradeRisk {
+                symbol: "BTCUSDT".to_string(),
+            }])
+        );
+    }
+
+    #[test]
+    fn limit_maker_sell_cap_crossing_resting_buy_is_rejected() {
+        let preventer = SelfTradePreventer;
+        let open_orders = open_orders_with(resting_limit_order("BTCUSDT", Side::Buy, dec!(100)));
+        let mut intent = limit_intent("BTCUSDT", Side::Sell, dec!(100));
+        intent.order_type = OrderType::LimitMaker;
         let result = preventer.check(
             &intent,
             &empty_positions(),

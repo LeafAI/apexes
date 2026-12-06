@@ -157,3 +157,8 @@ quote reservation through partial fill and cancellation, and durable
 position/notional checks with no supplied position snapshot. Run all
 workspace tests and the isolated PostgreSQL group. Do not use live
 orders or a live database.
+
+
+## Third-asset sell price-bound amendment (2026-12-06)
+
+See [the LimitMaker cap decision](2026-12-06-apexes-third-asset-sell-maker-cap.md). A third-asset fee sell is now eligible only as a post-only `LIMIT_MAKER` whose maker price is the maximum execution price. Ordinary market and limit sells remain fail-closed; backtest/paper do not claim to model post-only queue behavior.

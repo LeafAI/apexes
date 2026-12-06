@@ -175,6 +175,8 @@ impl OrderStore {
                    THEN f.fee ELSE 0 END),0) FROM fills f WHERE f.order_id=o.id))
              OR (o.reserved_market_buy_cap IS NOT NULL AND EXISTS
                 (SELECT 1 FROM fills f WHERE f.order_id=o.id AND f.price>o.reserved_market_buy_cap))
+             OR (o.order_type='LimitMaker' AND o.side='Sell' AND o.price IS NOT NULL AND EXISTS
+                (SELECT 1 FROM fills f WHERE f.order_id=o.id AND f.price>o.price))
              OR (o.reserved_discount_asset IS NOT NULL
                 AND o.reserved_discount_asset <> o.reserved_spend_asset
                 AND o.reserved_discount_asset <> o.reserved_receipt_asset

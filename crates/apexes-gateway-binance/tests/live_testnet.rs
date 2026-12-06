@@ -267,11 +267,129 @@ async fn spot_user_data_stream_delivers_updates_for_our_order_through_the_gatewa
     .expect("a CANCELED update keyed by OUR order id within 15s");
 }
 
-/// Qualifies the managed Spot fee preflight against the real Testnet account
-/// and the exchange's order-test endpoint. POST /api/v3/order/test validates
-/// the exact LIMIT/IOC parameters and returns per-order commission evidence,
-/// but Binance does not send the order to its matching engine. This test never
-/// calls POST /api/v3/order, so it cannot create or fill an order.
+/// Qualifies managed Spot fee/order-type preflight against the real Testnet
+/// account and the exchange's order-test endpoint. POST /api/v3/order/test
+/// validates exact order parameters and returns per-order commission evidence,
+/// but Binance does not send the order to its matching engine. These tests
+/// never call POST /api/v3/order, so they cannot create or fill an order.
+async fn safe_maker_sell_price(spot_base_url: &str, qty: Decimal) -> Decimal {
+    let url = format!("{spot_base_url}/api/v3/ticker/bookTicker?symbol=BTCUSDT");
+    let body = reqwest::get(&url)
+        .await
+        .expect("read Testnet best bid")
+        .error_for_status()
+        .expect("successful Testnet best-bid response")
+        .text()
+        .await
+        .expect("read Testnet best-bid body");
+    let ticker: serde_json::Value = serde_json::from_str(&body).expect("valid book ticker JSON");
+    let bid: Decimal = ticker["bidPrice"]
+        .as_str()
+        .expect("best bid price")
+        .parse()
+        .expect("decimal best bid");
+    // Place the post-only sell just above the observed bid. Ceiling to a
+    // whole USDT is aligned with BTCUSDT's finer price tick and avoids a
+    // rounded-down price that could cross the bid during the test.
+    let cap = (bid * dec!(1.001)).ceil();
+    assert!(cap > bid, "maker sell cap must rest above the observed bid");
+    assert!(
+        cap * qty >= dec!(5),
+        "maker sell notional below Testnet minimum"
+    );
+    cap
+}
+
+#[tokio::test]
+#[ignore]
+async fn spot_limit_maker_sell_testnet_order_test_accepts_post_only_cap_without_order() {
+    let config = testnet_config();
+    let gateway = BinanceExecutionGateway::for_network(
+        BinanceNetwork::Testnet,
+        config.api_key.clone(),
+        config.api_secret.clone(),
+    );
+    let rest = BinanceRestClient::new(config);
+    let quantity = dec!(0.001);
+    let price = safe_maker_sell_price("https://testnet.binance.vision", quantity).await;
+    let intent = OrderIntent {
+        symbol: "BTCUSDT".into(),
+        venue: Venue::Binance,
+        asset_class: AssetClass::Spot,
+        side: Side::Sell,
+        order_type: OrderType::LimitMaker,
+        quantity,
+        price: Some(price),
+        stop_price: None,
+        execution_algo: None,
+        routing: OrderRouting::Fixed,
+        leverage: None,
+        margin_mode: None,
+    };
+    let warmup = gateway.last_prices(&["BTCUSDT".to_string()]).await;
+    assert!(warmup.contains_key("BTCUSDT"));
+    let open_before = gateway
+        .account_open_order_count()
+        .await
+        .expect("read open orders before");
+    let (maker_quantity, maker_price) = match gateway.spot_preflight(&intent).await {
+        Ok(evidence) => {
+            assert_eq!(evidence.price, Some(price));
+            assert_eq!(evidence.reference_price, price);
+            assert_eq!(evidence.market_buy_cap, None);
+            (evidence.quantity, evidence.price.expect("maker price"))
+        }
+        Err(reason)
+            if reason.contains("invalid discount asset for enabled discount")
+                && reason.contains("account=true, symbol=true") =>
+        {
+            // Some Testnet accounts advertise an unusable discount asset.
+            // Keep the exchange's post-only order-test independent of that
+            // known account-commission fixture limitation.
+            (quantity, price)
+        }
+        Err(reason) => panic!("unexpected maker sell preflight refusal: {reason}"),
+    };
+
+    let params = format!(
+        "symbol=BTCUSDT&side=SELL&type=LIMIT_MAKER&quantity={}&price={}&newClientOrderId={}&computeCommissionRates=true",
+        maker_quantity.normalize(),
+        maker_price.normalize(),
+        Uuid::new_v4()
+    );
+    let (status, body) = rest
+        .signed_request("POST", ApiFamily::Spot, "/api/v3/order/test", &params)
+        .await
+        .expect("validate LIMIT_MAKER through Testnet order-test");
+    assert!(
+        status.is_success(),
+        "LIMIT_MAKER order-test returned {status}: {body}"
+    );
+    let response: serde_json::Value = serde_json::from_str(&body).expect("order-test JSON");
+    for key in [
+        "standardCommissionForOrder",
+        "specialCommissionForOrder",
+        "taxCommissionForOrder",
+    ] {
+        assert!(
+            response[key]["maker"].as_str().is_some(),
+            "missing maker {key}"
+        );
+        assert!(
+            response[key]["taker"].as_str().is_some(),
+            "missing taker {key}"
+        );
+    }
+    let open_after = gateway
+        .account_open_order_count()
+        .await
+        .expect("read open orders after");
+    assert_eq!(
+        open_before, open_after,
+        "order-test must not create or cancel an order"
+    );
+}
+
 #[tokio::test]
 #[ignore]
 async fn spot_fee_preflight_matches_testnet_order_test_without_creating_an_order() {

@@ -336,8 +336,8 @@ impl OperatorState {
         Requested::Send(action.command())
     }
 
-    /// Request a manual live order. Only a positive Market order without a
-    /// price or a positive Limit order with a positive price is accepted.
+    /// Request a manual live order. Market requires no price; Limit and
+    /// post-only LimitMaker require a positive price.
     pub fn request_manual_order(
         &mut self,
         symbol: &str,
@@ -359,11 +359,13 @@ impl OperatorState {
             && quantity > Decimal::ZERO
             && match order_type {
                 OrderType::Market => price.is_none(),
-                OrderType::Limit => price.is_some_and(|value| value > Decimal::ZERO),
+                OrderType::Limit | OrderType::LimitMaker => {
+                    price.is_some_and(|value| value > Decimal::ZERO)
+                }
                 _ => false,
             };
         if !valid {
-            return self.refuse("invalid manual order: enter a symbol, positive quantity and a valid Market/Limit price");
+            return self.refuse("invalid manual order: enter a symbol, positive quantity and a valid Market/Limit/LimitMaker price");
         }
         self.request(OperatorAction::ManualOrder {
             symbol: symbol.trim().to_ascii_uppercase(),
@@ -584,6 +586,19 @@ mod tests {
         assert!(
             matches!(state.confirm(), Some(SessionCommand::ManualOrder { symbol, .. }) if symbol == "BTCUSDT")
         );
+        assert!(matches!(
+            state.request_manual_order(
+                "BTCUSDT",
+                Side::Sell,
+                OrderType::LimitMaker,
+                dec!(0.01),
+                Some(dec!(51000))
+            ),
+            Requested::NeedsConfirmation
+        ));
+        assert!(matches!(
+            state.confirm(), Some(SessionCommand::ManualOrder { order_type: OrderType::LimitMaker, price: Some(price), .. }) if price == dec!(51000)
+        ));
         assert!(matches!(
             state.request_manual_order("BTCUSDT", Side::Buy, OrderType::Market, dec!(0), None),
             Requested::Refused(_)

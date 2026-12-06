@@ -1342,15 +1342,13 @@ impl OrderManager {
         }
         if evidence.quantity <= Decimal::ZERO
             || evidence.quantity > intent.quantity
-            || !match (intent.price, evidence.price) {
-                (None, None) => true,
-                (Some(old), Some(new)) => {
-                    new > Decimal::ZERO
-                        && match intent.side {
-                            Side::Buy => new <= old,
-                            Side::Sell => new >= old,
-                        }
+            || !match (intent.order_type, intent.side, intent.price, evidence.price) {
+                (apexes_core::OrderType::Market, _, None, None) => true,
+                (apexes_core::OrderType::LimitMaker, _, Some(old), Some(new)) => {
+                    new > Decimal::ZERO && new <= old
                 }
+                (_, Side::Buy, Some(old), Some(new)) => new > Decimal::ZERO && new <= old,
+                (_, Side::Sell, Some(old), Some(new)) => new > Decimal::ZERO && new >= old,
                 _ => false,
             }
         {
@@ -1392,9 +1390,12 @@ impl OrderManager {
         }
         let discount_fee = match commission.discount_asset.as_deref() {
             Some(asset) if asset != evidence.base && asset != evidence.quote => {
-                if intent.side != Side::Buy {
+                if intent.side == Side::Sell
+                    && (intent.order_type != apexes_core::OrderType::LimitMaker
+                        || evidence.price != Some(evidence.reference_price))
+                {
                     return Err(reject(
-                        "third-asset fee on Spot sells requires an explicit maximum execution-price bound",
+                        "third-asset fee on Spot sells requires a post-only LimitMaker maximum execution-price bound",
                     ));
                 }
                 let balance = evidence.discount_balance.ok_or_else(|| {

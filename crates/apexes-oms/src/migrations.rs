@@ -71,6 +71,11 @@ const RISK_REFUSAL_STATEMENTS: &[&str] = &[
     "CREATE INDEX idx_oms_pre_trade_risk_refusals_time ON oms_pre_trade_risk_refusals(occurred_at,id)",
 ];
 
+const LIMIT_MAKER_REFUSAL_STATEMENTS: &[&str] = &[
+    "ALTER TABLE oms_pre_trade_risk_refusals DROP CONSTRAINT IF EXISTS oms_pre_trade_risk_refusals_order_type_check",
+    "ALTER TABLE oms_pre_trade_risk_refusals ADD CONSTRAINT oms_pre_trade_risk_refusals_order_type_check CHECK (order_type IN ('Market','Limit','LimitMaker','Stop','StopLimit'))",
+];
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -81,6 +86,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "oms-pre-trade-risk-refusal-evidence",
         statements: RISK_REFUSAL_STATEMENTS,
+    },
+    Migration {
+        version: 3,
+        name: "oms-limit-maker-risk-refusal-order-type",
+        statements: LIMIT_MAKER_REFUSAL_STATEMENTS,
     },
 ];
 
@@ -736,7 +746,14 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(count, 3);
+        let order_type_check: String = sqlx::query_scalar(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='oms_pre_trade_risk_refusals_order_type_check'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(order_type_check.contains("LimitMaker"));
         verify_schema_in_pool(&pool).await.unwrap();
         second_pool.close().await;
 
@@ -891,7 +908,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1, 2]);
+        assert_eq!(versions, vec![1, 2, 3]);
         verify_schema_in_pool(&pool).await.unwrap();
         drop_schema(&admin, pool, &schema).await;
     }

@@ -249,6 +249,7 @@ fn parse_order_type(value: &str) -> Result<OrderType, OmsError> {
     match value {
         "Market" => Ok(OrderType::Market),
         "Limit" => Ok(OrderType::Limit),
+        "LimitMaker" => Ok(OrderType::LimitMaker),
         "Stop" => Ok(OrderType::Stop),
         "StopLimit" => Ok(OrderType::StopLimit),
         other => Err(OmsError::InvalidRow {
@@ -310,6 +311,18 @@ mod tests {
     fn order_round_trips_through_order_row() {
         let order = sample_order();
         let row = OrderRow::from(&order);
+        let back = Order::try_from(row).unwrap();
+        assert_eq!(back, order);
+    }
+
+    #[test]
+    fn limit_maker_order_type_round_trips_through_order_row() {
+        let mut order = sample_order();
+        order.side = Side::Sell;
+        order.order_type = OrderType::LimitMaker;
+        order.price = Some(dec!(110));
+        let row = OrderRow::from(&order);
+        assert_eq!(row.order_type, "LimitMaker");
         let back = Order::try_from(row).unwrap();
         assert_eq!(back, order);
     }

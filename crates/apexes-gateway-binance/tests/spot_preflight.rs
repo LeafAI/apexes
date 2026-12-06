@@ -419,3 +419,68 @@ async fn spot_preflight_rejects_stale_percent_price_reference() {
     };
     assert!(gateway.spot_preflight(&intent).await.is_err());
 }
+
+#[tokio::test]
+async fn limit_maker_sell_preflight_never_rounds_above_its_execution_price_cap() {
+    use apexes_core::{AssetClass, OrderType, Side, Venue};
+    use apexes_oms::ExecutionGateway;
+    use apexes_strategy::{OrderIntent, OrderRouting};
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    mount_commission(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/exchangeInfo"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "symbols": [{
+                "symbol": "BTCUSDT", "baseAsset": "BTC", "quoteAsset": "USDT",
+                "status": "TRADING", "isSpotTradingAllowed": true,
+                "orderTypes": ["LIMIT_MAKER"],
+                "filters": [
+                    {"filterType": "LOT_SIZE", "minQty": "0.01", "maxQty": "100", "stepSize": "0.01"},
+                    {"filterType": "PRICE_FILTER", "minPrice": "0.1", "maxPrice": "1000", "tickSize": "0.1"},
+                    {"filterType": "NOTIONAL", "minNotional": "5", "maxNotional": "10000",
+                     "applyMinToMarket": true, "applyMaxToMarket": true, "avgPriceMins": 0}
+                ]
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/account"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "balances": [
+                {"asset": "BTC", "free": "5", "locked": "0"},
+                {"asset": "USDT", "free": "0", "locked": "0"},
+                {"asset": "BNB", "free": "1", "locked": "0"}
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let gateway = gateway_against(&server).await;
+    let intent = OrderIntent {
+        symbol: "BTCUSDT".into(),
+        venue: Venue::Binance,
+        asset_class: AssetClass::Spot,
+        side: Side::Sell,
+        order_type: OrderType::LimitMaker,
+        quantity: dec!(1.23),
+        price: Some(dec!(100.09)),
+        stop_price: None,
+        execution_algo: None,
+        routing: OrderRouting::Fixed,
+        leverage: None,
+        margin_mode: None,
+    };
+    let evidence = gateway.spot_preflight(&intent).await.unwrap();
+    assert_eq!(evidence.quantity, dec!(1.23));
+    assert_eq!(evidence.price, Some(dec!(100.0)));
+    assert_eq!(evidence.reference_price, dec!(100.0));
+    assert_eq!(evidence.market_buy_cap, None);
+    assert_eq!(evidence.discount_balance.unwrap().free, dec!(1));
+}

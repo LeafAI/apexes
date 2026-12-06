@@ -53,8 +53,13 @@ side-specific bid/ask bounds, before any order can be dispatched.
 - [Binance commission rates](https://developers.binance.me/en/docs/products/spot/faqs/commission_faq)
 
 This qualification does not authorize live trading or mark F02.05 complete.
-Full live-service behavior and the third-asset sell maximum-execution-price
-bound remain separate acceptance constraints.
+Third-asset Spot sells use only `LIMIT_MAKER` post-only orders with an
+explicit price cap; ordinary `MARKET` and `LIMIT` sells remain fail-closed
+when the discount fee is paid in a third asset. The ignored
+`spot_limit_maker_sell_testnet_order_test_accepts_post_only_cap_without_order`
+qualification validates the maker-only order type through `/api/v3/order/test`
+and checks that the account-wide open-order count is unchanged. Full
+live-service behavior remains a separate acceptance constraint.
 
 ## Latest qualification attempt
 

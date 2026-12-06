@@ -155,7 +155,8 @@ fn parse_account_open_order(entry: super::OpenOrderEntry) -> Result<SpotOpenOrde
     };
     let order_type = match entry.order_type.as_deref() {
         Some("MARKET") => apexes_core::OrderType::Market,
-        Some("LIMIT" | "LIMIT_MAKER") => apexes_core::OrderType::Limit,
+        Some("LIMIT") => apexes_core::OrderType::Limit,
+        Some("LIMIT_MAKER") => apexes_core::OrderType::LimitMaker,
         Some("STOP_LOSS" | "TAKE_PROFIT") => apexes_core::OrderType::Stop,
         Some("STOP_LOSS_LIMIT" | "TAKE_PROFIT_LIMIT") => apexes_core::OrderType::StopLimit,
         _ => return Err("open-order type unsupported".into()),
@@ -191,7 +192,9 @@ fn parse_account_open_order(entry: super::OpenOrderEntry) -> Result<SpotOpenOrde
     }
     let price_shape_valid = match order_type {
         apexes_core::OrderType::Market => price.is_none() && stop_price.is_none(),
-        apexes_core::OrderType::Limit => price.is_some() && stop_price.is_none(),
+        apexes_core::OrderType::Limit | apexes_core::OrderType::LimitMaker => {
+            price.is_some() && stop_price.is_none()
+        }
         apexes_core::OrderType::Stop => price.is_none() && stop_price.is_some(),
         apexes_core::OrderType::StopLimit => price.is_some() && stop_price.is_some(),
     };

@@ -118,6 +118,64 @@ async fn bounded_market_buy_uses_limit_ioc_and_original_client_id() {
 }
 
 #[tokio::test]
+async fn limit_maker_sell_uses_post_only_wire_type_without_time_in_force() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    let mut order = sample_order(Uuid::new_v4());
+    order.side = Side::Sell;
+    order.order_type = OrderType::LimitMaker;
+    order.price = Some(dec!(110));
+    let client_order_id = order.id.0.to_string();
+    Mock::given(method("POST"))
+        .and(path("/api/v3/order"))
+        .and(query_param("newClientOrderId", client_order_id.clone()))
+        .and(query_param("type", "LIMIT_MAKER"))
+        .and(query_param("quantity", "1"))
+        .and(query_param("price", "110"))
+        .respond_with(move |request: &wiremock::Request| {
+            assert!(
+                !request
+                    .url
+                    .query()
+                    .unwrap_or_default()
+                    .contains("timeInForce")
+            );
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "orderId": 54321, "symbol": "BTCUSDT", "clientOrderId": client_order_id
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    assert_eq!(
+        gateway.submit_order(&order).await,
+        GatewayOutcome::Accepted {
+            exchange_order_id: "54321".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn futures_gateway_refuses_spot_only_limit_maker_before_network_io() {
+    let server = MockServer::start().await;
+    let gateway = gateway_against(&server).await;
+    let mut order = sample_order(Uuid::new_v4());
+    order.asset_class = AssetClass::Perpetual;
+    order.side = Side::Sell;
+    order.order_type = OrderType::LimitMaker;
+    order.price = Some(dec!(110));
+    let outcome = gateway.submit_order(&order).await;
+    assert_eq!(
+        outcome,
+        GatewayOutcome::Rejected {
+            reason: "LIMIT_MAKER is Spot-only".into(),
+        }
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
 async fn submit_order_sends_signed_request_with_client_order_id() {
     let mock_server = MockServer::start().await;
     mount_clock(&mock_server).await;
@@ -1009,8 +1067,8 @@ async fn account_wide_open_order_evidence_preserves_foreign_orders_and_full_iden
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
             {
                 "orderId": 123, "clientOrderId": local_id.to_string(),
-                "symbol": "BTCUSDT", "side": "BUY", "type": "LIMIT",
-                "origQty": "2", "executedQty": "0.5", "price": "100",
+                "symbol": "BTCUSDT", "side": "SELL", "type": "LIMIT_MAKER",
+                "origQty": "2", "executedQty": "0.5", "price": "110",
                 "stopPrice": "0", "status": "PARTIALLY_FILLED"
             },
             {
@@ -1030,7 +1088,8 @@ async fn account_wide_open_order_evidence_preserves_foreign_orders_and_full_iden
     assert_eq!(evidence[0].exchange_order_id, "123");
     assert_eq!(evidence[0].original_quantity, dec!(2));
     assert_eq!(evidence[0].executed_quantity, dec!(0.5));
-    assert_eq!(evidence[0].price, Some(dec!(100)));
+    assert_eq!(evidence[0].price, Some(dec!(110)));
+    assert_eq!(evidence[0].order_type, OrderType::LimitMaker);
     assert_eq!(evidence[1].client_order_id, "manual-order");
     assert_eq!(evidence[1].order_type, OrderType::Market);
     assert_eq!(evidence[1].price, None);
