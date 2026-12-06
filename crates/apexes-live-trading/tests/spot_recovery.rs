@@ -63,6 +63,7 @@ fn instrument() -> Instrument {
 fn execution(side: Side, qty: Decimal, price: Decimal, fee: Decimal, offset: i64) -> (Order, Fill) {
     let at = Utc::now() + chrono::Duration::seconds(offset);
     let order = Order {
+        reduce_only: false,
         id: OrderId(Uuid::new_v4()),
         exchange_order_id: Some(Uuid::new_v4().to_string()),
         symbol: "BTCUSDT".into(),

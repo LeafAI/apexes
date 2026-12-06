@@ -468,6 +468,7 @@ mod tests {
             receipt: pending_receipt,
         };
         let order = Order {
+            reduce_only: false,
             id: OrderId(Uuid::from_u128(1)),
             exchange_order_id: Some("fixture".into()),
             symbol: "BTCUSDT".into(),

@@ -176,6 +176,7 @@ mod tests {
 
     fn intent(side: Side, price: Decimal, quantity: Decimal) -> OrderIntent {
         OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,

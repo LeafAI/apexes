@@ -99,6 +99,7 @@ impl Strategy for BuyOnceStrategy {
         }
         self.has_bought = true;
         vec![OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,

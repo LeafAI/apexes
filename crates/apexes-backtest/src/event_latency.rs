@@ -775,6 +775,7 @@ mod tests {
 
     fn intent(symbol: &str) -> OrderIntent {
         OrderIntent {
+            reduce_only: false,
             symbol: symbol.into(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,

@@ -101,6 +101,9 @@ pub enum MarginMode {
 /// An order to buy or sell a quantity of an instrument at a venue.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Order {
+    /// Exchange-enforced reduction only; legacy serialized orders omit false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reduce_only: bool,
     pub id: OrderId,
     pub exchange_order_id: Option<String>,
     pub symbol: String,
@@ -128,6 +131,54 @@ pub struct Order {
     pub status: OrderStatus,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Initial supported reduce-only wire scope. No conditional orders,
+/// hedge-side flags or implicit rounding.
+pub fn reduce_only_scope(
+    asset_class: AssetClass,
+    venue: Venue,
+    symbol: &str,
+    order_type: OrderType,
+    quantity: Decimal,
+    price: Option<Decimal>,
+    stop_price: Option<Decimal>,
+) -> bool {
+    asset_class == AssetClass::Perpetual
+        && venue == Venue::Binance
+        && symbol.strip_suffix("USDT").is_some_and(|base| {
+            (1..=14).contains(&base.len())
+                && base
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        })
+        && quantity > Decimal::ZERO
+        && stop_price.is_none()
+        && match order_type {
+            OrderType::Market => price.is_none(),
+            OrderType::Limit => price.is_some_and(|p| p > Decimal::ZERO),
+            _ => false,
+        }
+}
+
+impl Order {
+    pub fn valid_reduce_only_scope(&self) -> bool {
+        self.reduce_only
+            && !self.id.0.is_nil()
+            && reduce_only_scope(
+                self.asset_class,
+                self.venue,
+                &self.symbol,
+                self.order_type,
+                self.quantity,
+                self.price,
+                self.stop_price,
+            )
+    }
 }
 
 #[cfg(test)]
@@ -249,6 +300,7 @@ mod tests {
     fn order_serde_round_trip() {
         let now = Utc::now();
         let order = Order {
+            reduce_only: false,
             id: OrderId(Uuid::new_v4()),
             exchange_order_id: None,
             symbol: "BTCUSDT".to_string(),
@@ -275,6 +327,7 @@ mod tests {
     fn market_order_has_no_price() {
         let now = Utc::now();
         let order = Order {
+            reduce_only: false,
             id: OrderId(Uuid::new_v4()),
             exchange_order_id: None,
             symbol: "AAPL".to_string(),
@@ -300,6 +353,7 @@ mod tests {
     fn stop_order_serde_round_trip() {
         let now = Utc::now();
         let order = Order {
+            reduce_only: false,
             id: OrderId(Uuid::new_v4()),
             exchange_order_id: None,
             symbol: "BTCUSDT".to_string(),
@@ -328,6 +382,7 @@ mod tests {
     fn stop_limit_order_serde_round_trip() {
         let now = Utc::now();
         let order = Order {
+            reduce_only: false,
             id: OrderId(Uuid::new_v4()),
             exchange_order_id: None,
             symbol: "BTCUSDT".to_string(),

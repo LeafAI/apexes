@@ -75,6 +75,7 @@ impl Harness {
 fn order(age: Duration, exchange_order_id: Option<&str>, status: OrderStatus) -> Order {
     let created: DateTime<Utc> = Utc::now() - chrono::Duration::from_std(age).unwrap();
     Order {
+        reduce_only: false,
         id: OrderId(Uuid::new_v4()),
         exchange_order_id: exchange_order_id.map(str::to_string),
         symbol: "BTCUSDT".to_string(),
@@ -312,6 +313,7 @@ async fn partial_fills_on_a_cancelled_order_are_recorded() {
 
 fn intent(symbol: &str) -> OrderIntent {
     OrderIntent {
+        reduce_only: false,
         symbol: symbol.into(),
         venue: Venue::Binance,
         asset_class: AssetClass::Spot,

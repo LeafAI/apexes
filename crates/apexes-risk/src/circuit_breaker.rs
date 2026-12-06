@@ -305,6 +305,7 @@ mod tests {
 
     fn sample_intent(symbol: &str) -> OrderIntent {
         OrderIntent {
+            reduce_only: false,
             symbol: symbol.to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,

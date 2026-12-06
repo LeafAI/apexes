@@ -165,6 +165,7 @@ impl Account {
         self.orders.insert(
             id,
             Order {
+                reduce_only: false,
                 id,
                 exchange_order_id: None,
                 symbol: instrument.symbol.clone(),

@@ -115,6 +115,7 @@ mod tests {
 
     fn fixture() -> (CoherentRecoverySnapshot, RecoveryEvidenceWindow) {
         let order = Order {
+            reduce_only: false,
             id: OrderId(uuid::Uuid::new_v4()),
             exchange_order_id: Some("remote".into()),
             symbol: "BTCUSDT".into(),

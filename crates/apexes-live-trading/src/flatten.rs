@@ -144,6 +144,7 @@ pub async fn flatten_positions(
 
 fn closing_intent(position: &Position, instrument: &Instrument) -> OrderIntent {
     OrderIntent {
+        reduce_only: true,
         symbol: position.symbol.clone(),
         venue: instrument.venue,
         asset_class: instrument.asset_class,
@@ -390,6 +391,7 @@ mod tests {
             .with_kill_switch(Arc::clone(&kill_switch));
         // A resting limit order placed while trading is still allowed.
         let resting = OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Perpetual,

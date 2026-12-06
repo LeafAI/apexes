@@ -383,6 +383,7 @@ mod tests {
 
     fn market_intent(order_type: OrderType, price: Option<Decimal>) -> OrderIntent {
         OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,

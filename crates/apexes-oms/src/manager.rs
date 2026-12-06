@@ -1356,6 +1356,26 @@ impl OrderManager {
     ) -> Result<OrderId, OmsError> {
         apexes_telemetry::trace::observe(apexes_telemetry::trace::Operation::OmsSubmit, async {
             let (link, child) = correlation;
+            if intent.reduce_only
+                && (!self.gateway.supports_reduce_only()
+                    || self.store.inventory_bound()
+                    || parent.is_some()
+                    || child.is_some()
+                    || !positions
+                        .get(&intent.symbol)
+                        .is_some_and(|p| intent.reduces_position(p))
+                    || self.open_orders.values().any(|o| {
+                        o.symbol == intent.symbol
+                            && o.venue == intent.venue
+                            && o.asset_class == intent.asset_class
+                    }))
+            {
+                return Err(OmsError::OrderRejected {
+                    reason:
+                        "reduce-only intent lacks qualified direct closing scope or owned quantity"
+                            .into(),
+                });
+            }
             if let Some(kill_switch) = &self.kill_switch
                 && kill_switch.blocks_submissions()
             {
@@ -1753,6 +1773,23 @@ impl OrderManager {
         link: Option<crate::IntentLink>,
         child: Option<crate::ChildLink>,
     ) -> Result<OrderId, OmsError> {
+        if (intent.reduce_only
+            && (!intent.valid_reduce_only_scope()
+                || !self.gateway.supports_reduce_only()
+                || self.store.inventory_bound()
+                || parent.is_some()
+                || child.is_some()
+                || self.open_orders.values().any(|o| {
+                    o.symbol == intent.symbol
+                        && o.venue == intent.venue
+                        && o.asset_class == intent.asset_class
+                })))
+            || (flatten && intent.asset_class == AssetClass::Perpetual && !intent.reduce_only)
+        {
+            return Err(OmsError::OrderRejected {
+                reason: "unqualified reduce-only or perpetual flatten order".into(),
+            });
+        }
         // Do not rely on strategies checking has_open_order: the OMS is
         // the final guard, including when a caller attempts a flatten.
         if let Some(pending) = self.open_orders.values().find(|o| {
@@ -1776,6 +1813,7 @@ impl OrderManager {
         }
         let now = Utc::now();
         let mut order = Order {
+            reduce_only: intent.reduce_only,
             id: OrderId(Uuid::new_v4()),
             exchange_order_id: None,
             symbol: intent.symbol,
@@ -1982,6 +2020,36 @@ impl OrderManager {
         } else {
             self.report_health_fault("OMS untracked exchange update");
             return Ok(Vec::new());
+        };
+        // Bulk open-order reports and push messages lack the protective
+        // flag. Resolve a reducing order by the durable client identity
+        // before accepting any update, even in the unmanaged path.
+        let (exchange_order_id, status) = if candidate.reduce_only {
+            let (verified_id, verified_status) = self
+                .gateway
+                .query_order_by_client_id(&candidate)
+                .await
+                .map_err(|_| OmsError::QueryFailed {
+                    reason: "reduce-only identity lookup failed".into(),
+                })?
+                .ok_or_else(|| OmsError::QueryFailed {
+                    reason: "reduce-only identity not confirmed".into(),
+                })?;
+            if candidate
+                .exchange_order_id
+                .as_ref()
+                .is_some_and(|id| id != &verified_id)
+                || exchange_order_id
+                    .as_ref()
+                    .is_some_and(|id| id != &verified_id)
+            {
+                return Err(OmsError::InvalidRow {
+                    reason: "reduce-only exchange identity mismatch".into(),
+                });
+            }
+            (Some(verified_id), verified_status)
+        } else {
+            (exchange_order_id, status)
         };
         let previous_status = candidate.status;
         let previous_filled_quantity = candidate.filled_quantity;
@@ -2449,6 +2517,7 @@ mod tests {
 
     fn sample_intent() -> OrderIntent {
         OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -2489,6 +2558,99 @@ mod tests {
         clean_db(&store).await;
         let registry = registry_with_gateway(gateway);
         OrderManager::new(store, &registry).await.unwrap()
+    }
+
+    fn closing_fixture() -> (OrderIntent, Position) {
+        let mut intent = sample_intent();
+        intent.reduce_only = true;
+        intent.asset_class = AssetClass::Perpetual;
+        intent.side = Side::Sell;
+        intent.leverage = Some(dec!(2));
+        intent.margin_mode = Some(apexes_core::MarginMode::Isolated);
+        let position = Position {
+            symbol: intent.symbol.clone(),
+            quantity: dec!(2),
+            average_entry_price: dec!(100),
+            leverage: intent.leverage,
+            margin_mode: intent.margin_mode,
+            allocated_margin: dec!(100),
+        };
+        (intent, position)
+    }
+
+    #[test]
+    fn reduce_only_owned_scope_requires_opposite_side_exact_terms_and_quantity() {
+        let (mut intent, mut position) = closing_fixture();
+        assert!(intent.reduces_position(&position));
+        intent.quantity = dec!(3);
+        assert!(!intent.reduces_position(&position));
+        intent.quantity = dec!(1);
+        position.quantity = dec!(-2);
+        assert!(!intent.reduces_position(&position));
+        intent.side = Side::Buy;
+        assert!(intent.reduces_position(&position));
+        intent.margin_mode = Some(apexes_core::MarginMode::Cross);
+        assert!(!intent.reduces_position(&position));
+        intent.margin_mode = position.margin_mode;
+        intent.routing = apexes_strategy::OrderRouting::RouteToBest;
+        assert!(!intent.reduces_position(&position));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn reduce_only_submission_persists_flag_and_refuses_competing_close() {
+        let gateway = Arc::new(MockExecutionGateway::new());
+        let mut manager = fresh_manager(gateway).await;
+        let (intent, position) = closing_fixture();
+        let positions = HashMap::from([(position.symbol.clone(), position)]);
+        assert!(
+            manager
+                .submit_order(intent.clone(), &HashMap::new(), &HashMap::new())
+                .await
+                .is_err()
+        );
+        let id = manager
+            .submit_order(intent.clone(), &positions, &HashMap::new())
+            .await
+            .unwrap();
+        assert!(manager.open_orders()[&id].reduce_only);
+        assert!(
+            manager
+                .store
+                .get_order(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .reduce_only
+        );
+        assert!(
+            manager
+                .submit_order(intent, &positions, &HashMap::new())
+                .await
+                .is_err()
+        );
+        let mut changed = manager.store.get_order(id).await.unwrap().unwrap();
+        changed.reduce_only = false;
+        assert!(manager.store.upsert_order(&changed).await.is_err());
+        assert!(
+            manager
+                .store
+                .get_order(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .reduce_only
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn ordinary_perpetual_flatten_cannot_bypass_protection() {
+        let mut manager = fresh_manager(Arc::new(MockExecutionGateway::new())).await;
+        let (mut intent, _) = closing_fixture();
+        intent.reduce_only = false;
+        assert!(manager.submit_flatten_order(intent).await.is_err());
+        assert!(manager.open_orders().is_empty());
     }
 
     #[tokio::test]

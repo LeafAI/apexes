@@ -18,6 +18,10 @@ use uuid::Uuid;
 
 use crate::{OmsError, store::OrderStore};
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Hard bounds for a complete schema-wide OMS journal snapshot.
 pub const MAX_EXECUTION_REPORT_ORDERS: i64 = 10_000;
 pub const MAX_EXECUTION_REPORT_FILLS: i64 = 50_000;
@@ -62,6 +66,8 @@ pub struct PreTradeRiskRefusalEvidence {
     pub stop_price: Option<Decimal>,
     pub leverage: Option<Decimal>,
     pub margin_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reduce_only: bool,
     pub violations: Vec<PreTradeRiskViolationEvidence>,
 }
 
@@ -124,6 +130,8 @@ struct OrderJournalRow {
     price: Option<Decimal>,
     leverage: Option<Decimal>,
     margin_mode: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    reduce_only: bool,
     filled_quantity: Decimal,
     status: String,
     created_at: DateTime<Utc>,
@@ -161,6 +169,8 @@ struct RiskRefusalJournalRow {
     stop_price: Option<Decimal>,
     leverage: Option<Decimal>,
     margin_mode: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    reduce_only: bool,
     violations: Json<Vec<PreTradeRiskViolationEvidence>>,
 }
 
@@ -293,6 +303,7 @@ fn build_report(
                 stop_price: refusal.stop_price,
                 leverage: refusal.leverage,
                 margin_mode: refusal.margin_mode.clone(),
+                reduce_only: refusal.reduce_only,
                 violations: refusal.violations.0.clone(),
             });
     }
@@ -694,8 +705,8 @@ impl OrderStore {
         }
         sqlx::query(
             "INSERT INTO oms_pre_trade_risk_refusals
-                (id,occurred_at,symbol,venue,asset_class,side,order_type,quantity,price,stop_price,leverage,margin_mode,violations)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+                (id,occurred_at,symbol,venue,asset_class,side,order_type,quantity,price,stop_price,leverage,margin_mode,violations,reduce_only)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
         )
         .bind(Uuid::new_v4())
         .bind(occurred_at)
@@ -710,6 +721,7 @@ impl OrderStore {
         .bind(intent.leverage)
         .bind(intent.margin_mode.map(|mode| format!("{:?}", mode)))
         .bind(Json(evidence))
+        .bind(intent.reduce_only)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -757,7 +769,7 @@ impl OrderStore {
         check_report_bounds(order_count, fill_count, text_bytes)?;
         let orders: Vec<OrderJournalRow> = sqlx::query_as(
             "SELECT id, exchange_order_id, symbol, venue, asset_class, side, order_type,
-                    quantity, price, leverage, margin_mode, filled_quantity, status,
+                    quantity, price, leverage, margin_mode, reduce_only, filled_quantity, status,
                     created_at, updated_at, submission_state, reservation_breached,
                     reserved_spend_asset, reserved_receipt_asset, reserved_amount,
                     reserved_owned_quantity, reserved_reference_price, reserved_market_buy_cap,
@@ -777,7 +789,7 @@ impl OrderStore {
         .await?;
         let risk_refusals: Vec<RiskRefusalJournalRow> = sqlx::query_as(
             "SELECT id, occurred_at, symbol, venue, asset_class, side, order_type,
-                    quantity, price, stop_price, leverage, margin_mode, violations
+                    quantity, price, stop_price, leverage, margin_mode, violations, reduce_only
              FROM oms_pre_trade_risk_refusals ORDER BY occurred_at,id",
         )
         .fetch_all(&mut *tx)
@@ -807,6 +819,7 @@ mod tests {
             price: Some(Decimal::from(100)),
             leverage: None,
             margin_mode: None,
+            reduce_only: false,
             filled_quantity: Decimal::from(2),
             status: "Filled".into(),
             created_at: now - chrono::Duration::seconds(2),
@@ -935,6 +948,7 @@ mod tests {
             stop_price: None,
             leverage: None,
             margin_mode: None,
+            reduce_only: false,
             violations: Json(vec![PreTradeRiskViolationEvidence {
                 code: "symbol_blacklisted".into(),
                 detail: "symbol BTCUSDT is blacklisted".into(),

@@ -653,6 +653,7 @@ mod tests {
 
     fn local_order() -> Order {
         Order {
+            reduce_only: false,
             id: OrderId(Uuid::from_u128(7)),
             exchange_order_id: Some("91".into()),
             symbol: "BTCUSDT".into(),

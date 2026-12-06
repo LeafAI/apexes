@@ -12,6 +12,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn selected() -> Order {
     Order {
+        reduce_only: false,
         id: OrderId(Uuid::new_v4()),
         exchange_order_id: Some("123".into()),
         symbol: "BTCUSDT".into(),

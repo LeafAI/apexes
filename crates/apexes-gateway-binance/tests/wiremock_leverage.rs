@@ -14,6 +14,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn leveraged_order(id: Uuid) -> Order {
     Order {
+        reduce_only: false,
         id: OrderId(id),
         exchange_order_id: None,
         symbol: "BTCUSDT".to_string(),

@@ -172,7 +172,8 @@ pub fn is_protective_spot_exit(
     positions: &HashMap<String, Position>,
     open_orders: &HashMap<OrderId, Order>,
 ) -> bool {
-    intent.venue == apexes_core::Venue::Binance
+    !intent.reduce_only
+        && intent.venue == apexes_core::Venue::Binance
         && intent.asset_class == AssetClass::Spot
         && intent.side == Side::Sell
         && intent.order_type == OrderType::Market
@@ -381,6 +382,7 @@ mod tests {
         price: Option<Decimal>,
     ) -> OrderIntent {
         OrderIntent {
+            reduce_only: false,
             symbol: symbol.to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,

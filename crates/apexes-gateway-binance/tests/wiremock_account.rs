@@ -137,6 +137,7 @@ async fn spot_preflight_conforms_to_fresh_rules_and_uses_only_free_balance() {
     let server = MockServer::start().await;
     let gateway = gateway_against(&server).await;
     let mut intent = OrderIntent {
+        reduce_only: false,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         asset_class: AssetClass::Spot,
@@ -231,6 +232,7 @@ async fn market_preflight_requires_both_lot_filters_and_matching_average_window(
         .await;
     let gateway = gateway_against(&server).await;
     let mut intent = OrderIntent {
+        reduce_only: false,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         asset_class: AssetClass::Spot,

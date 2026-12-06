@@ -174,6 +174,7 @@ impl Strategy for BuyBtc {
             return Vec::new();
         }
         vec![OrderIntent {
+            reduce_only: false,
             symbol: BTC.into(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,

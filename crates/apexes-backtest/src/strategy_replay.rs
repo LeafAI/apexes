@@ -446,6 +446,7 @@ mod tests {
             }
             self.submitted = true;
             vec![OrderIntent {
+                reduce_only: false,
                 symbol: SYMBOL.into(),
                 venue: Venue::Binance,
                 asset_class: AssetClass::Spot,

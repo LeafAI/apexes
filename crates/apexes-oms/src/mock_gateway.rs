@@ -154,6 +154,10 @@ impl MockExecutionGateway {
 
 #[async_trait]
 impl ExecutionGateway for MockExecutionGateway {
+    fn supports_reduce_only(&self) -> bool {
+        true
+    }
+
     async fn spot_fee_schedule(
         &self,
         instrument: &apexes_core::Instrument,
@@ -370,6 +374,7 @@ mod tests {
 
     fn sample_order() -> Order {
         Order {
+            reduce_only: false,
             id: OrderId(Uuid::new_v4()),
             exchange_order_id: None,
             symbol: "BTCUSDT".to_string(),

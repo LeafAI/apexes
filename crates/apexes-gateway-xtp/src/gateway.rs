@@ -121,6 +121,7 @@ mod tests {
 
     fn sample_order(venue: Venue, order_type: OrderType, side: Side) -> Order {
         Order {
+            reduce_only: false,
             id: OrderId(Uuid::new_v4()),
             exchange_order_id: None,
             symbol: "600000".to_string(),

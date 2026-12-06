@@ -101,6 +101,7 @@ mod tests {
 
     fn limit_intent(symbol: &str, side: Side, price: Decimal) -> OrderIntent {
         OrderIntent {
+            reduce_only: false,
             symbol: symbol.to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -118,6 +119,7 @@ mod tests {
 
     fn market_intent(symbol: &str, side: Side) -> OrderIntent {
         OrderIntent {
+            reduce_only: false,
             symbol: symbol.to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,
@@ -136,6 +138,7 @@ mod tests {
     fn resting_limit_order(symbol: &str, side: Side, price: Decimal) -> (OrderId, Order) {
         let id = OrderId(Uuid::new_v4());
         let order = Order {
+            reduce_only: false,
             id,
             exchange_order_id: None,
             symbol: symbol.to_string(),

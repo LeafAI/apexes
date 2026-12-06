@@ -123,6 +123,7 @@ mod tests {
     fn live_terminal_payload_keeps_exact_child_ids_and_actual_quantity() {
         let now = Utc::now();
         let order = Order {
+            reduce_only: false,
             id: OrderId(Uuid::new_v4()),
             exchange_order_id: Some("exchange-id".into()),
             symbol: "BTCUSDT".into(),

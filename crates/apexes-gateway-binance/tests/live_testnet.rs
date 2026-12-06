@@ -92,6 +92,7 @@ async fn submit_and_cancel_a_limit_order_far_from_market_price_on_spot_testnet()
     let quantity = dec!(0.001);
     let price = safe_resting_limit_price("https://testnet.binance.vision", quantity).await;
     let order = Order {
+        reduce_only: false,
         id: OrderId(Uuid::new_v4()),
         exchange_order_id: None,
         symbol: "BTCUSDT".to_string(),
@@ -147,6 +148,7 @@ async fn query_all_open_orders_returns_the_order_just_placed() {
     let quantity = dec!(0.001);
     let price = safe_resting_limit_price("https://testnet.binance.vision", quantity).await;
     let order = Order {
+        reduce_only: false,
         id: OrderId(Uuid::new_v4()),
         exchange_order_id: None,
         symbol: "BTCUSDT".to_string(),
@@ -213,6 +215,7 @@ async fn spot_user_data_stream_delivers_updates_for_our_order_through_the_gatewa
     let price =
         safe_resting_limit_price(BinanceNetwork::Testnet.endpoints().spot_rest, quantity).await;
     let order = Order {
+        reduce_only: false,
         id: OrderId(Uuid::new_v4()),
         exchange_order_id: None,
         symbol: "BTCUSDT".to_string(),
@@ -313,6 +316,7 @@ async fn spot_limit_maker_sell_testnet_order_test_accepts_post_only_cap_without_
     let quantity = dec!(0.001);
     let price = safe_maker_sell_price("https://testnet.binance.vision", quantity).await;
     let intent = OrderIntent {
+        reduce_only: false,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         asset_class: AssetClass::Spot,
@@ -403,6 +407,7 @@ async fn spot_fee_preflight_matches_testnet_order_test_without_creating_an_order
     let quantity = dec!(0.001);
     let price = safe_resting_limit_price("https://testnet.binance.vision", quantity).await;
     let intent = OrderIntent {
+        reduce_only: false,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         asset_class: AssetClass::Spot,

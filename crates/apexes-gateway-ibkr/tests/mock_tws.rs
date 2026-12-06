@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 fn sample_order() -> Order {
     Order {
+        reduce_only: false,
         id: OrderId(Uuid::new_v4()),
         exchange_order_id: None,
         symbol: "AAPL".to_string(),

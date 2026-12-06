@@ -167,6 +167,7 @@ mod tests {
 
     fn sample_order(order_type: OrderType, side: Side) -> Order {
         Order {
+            reduce_only: false,
             id: OrderId(Uuid::new_v4()),
             exchange_order_id: None,
             symbol: "AAPL".to_string(),

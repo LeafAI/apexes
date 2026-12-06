@@ -143,6 +143,7 @@ impl Strategy for BuyOnceStrategy {
         if !self.bought && matches!(event, MarketEvent::Trade(_)) {
             self.bought = true;
             return vec![OrderIntent {
+                reduce_only: false,
                 symbol: "BTCUSDT".to_string(),
                 venue: Venue::Binance,
                 asset_class: AssetClass::Spot,
@@ -303,6 +304,7 @@ async fn exchange_update_push_produces_a_fill_applied_to_the_ledger() {
     let order_id = order_manager
         .submit_order(
             OrderIntent {
+                reduce_only: false,
                 symbol: "BTCUSDT".to_string(),
                 venue: Venue::Binance,
                 asset_class: AssetClass::Spot,
@@ -523,6 +525,7 @@ async fn liquidation_breach_is_logged_but_never_submits_an_order() {
     let order_id = order_manager
         .submit_order(
             OrderIntent {
+                reduce_only: false,
                 symbol: "BTCUSDT".to_string(),
                 venue: Venue::Binance,
                 asset_class: AssetClass::Perpetual,
@@ -724,6 +727,7 @@ async fn seed_leveraged_long(
     let order_id = order_manager
         .submit_order(
             OrderIntent {
+                reduce_only: false,
                 symbol: "BTCUSDT".to_string(),
                 venue: Venue::Binance,
                 asset_class: AssetClass::Perpetual,
@@ -1013,6 +1017,7 @@ async fn a_slow_exchange_query_must_not_stall_market_events_or_trip_the_stale_da
     order_manager
         .submit_order(
             OrderIntent {
+                reduce_only: false,
                 symbol: "BTCUSDT".to_string(),
                 venue: Venue::Binance,
                 asset_class: AssetClass::Spot,
@@ -1225,6 +1230,7 @@ async fn managed_live_callbacks_use_persisted_scope_and_dispatch() {
 
 fn callback_probe_intent(algo: bool) -> OrderIntent {
     OrderIntent {
+        reduce_only: false,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         asset_class: AssetClass::Spot,

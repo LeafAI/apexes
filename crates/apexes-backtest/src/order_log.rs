@@ -244,6 +244,7 @@ mod tests {
 
     fn order(side: Side, quantity: Decimal, secs: i64) -> Order {
         Order {
+            reduce_only: false,
             id: OrderId(Uuid::new_v4()),
             exchange_order_id: None,
             symbol: "BTCUSDT".to_string(),

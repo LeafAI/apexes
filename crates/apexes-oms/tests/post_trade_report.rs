@@ -382,6 +382,7 @@ async fn report_refuses_truncated_or_oversized_head() {
 fn execution_order(id: Uuid, symbol: &str, status: OrderStatus, filled: Decimal) -> Order {
     let now = chrono::Utc::now();
     Order {
+        reduce_only: false,
         id: OrderId(id),
         exchange_order_id: (status != OrderStatus::New).then(|| format!("report-{id}")),
         symbol: symbol.into(),

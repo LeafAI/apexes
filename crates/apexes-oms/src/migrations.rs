@@ -80,6 +80,12 @@ const COHERENT_STARTUP_CLAIM_STATEMENTS: &[&str] = &[
     "CREATE TABLE strategy_coherent_startup_claim (singleton BOOLEAN PRIMARY KEY CHECK(singleton), owner TEXT NOT NULL, predecessor TEXT NOT NULL CHECK(octet_length(predecessor) BETWEEN 1 AND 8192), receipt TEXT NOT NULL CHECK(octet_length(receipt) BETWEEN 1 AND 32768), boundary_sha256 TEXT NOT NULL CHECK(boundary_sha256 ~ '^[0-9a-f]{64}$'))",
 ];
 
+const REDUCE_ONLY_STATEMENTS: &[&str] = &[
+    "ALTER TABLE orders ADD COLUMN reduce_only BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE orders ADD CONSTRAINT orders_reduce_only_scope_check CHECK (NOT reduce_only OR (asset_class = 'Perpetual' AND venue = 'Binance' AND order_type IN ('Market','Limit') AND quantity > 0 AND stop_price IS NULL AND ((order_type = 'Market' AND price IS NULL) OR (order_type = 'Limit' AND price > 0 AND price IS NOT NULL))))",
+    "ALTER TABLE oms_pre_trade_risk_refusals ADD COLUMN reduce_only BOOLEAN NOT NULL DEFAULT FALSE",
+];
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -100,6 +106,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 4,
         name: "oms-coherent-recovery-startup-claim",
         statements: COHERENT_STARTUP_CLAIM_STATEMENTS,
+    },
+    Migration {
+        version: 5,
+        name: "oms-reduce-only-order-contract",
+        statements: REDUCE_ONLY_STATEMENTS,
     },
 ];
 
@@ -137,6 +148,7 @@ const REQUIRED_INDEXES: &[&str] = &[
 const REQUIRED_SEQUENCES: &[&str] = &["oms_terminal_delivery_seq", "fills_delivery_seq_seq"];
 
 const REQUIRED_CONSTRAINTS: &[&str] = &[
+    "orders_reduce_only_scope_check",
     "orders_reserved_discount_fields_check",
     "spot_parent_allocations_discount_budget_check",
     "spot_parent_allocations_discount_evidence_check",
@@ -162,6 +174,8 @@ const REQUIRED_CONSTRAINTS: &[&str] = &[
 const REQUIRED_COLUMN_TYPES: &[(&str, &str, &str)] = &[
     ("orders", "id", "uuid"),
     ("orders", "quantity", "numeric"),
+    ("orders", "reduce_only", "bool"),
+    ("oms_pre_trade_risk_refusals", "reduce_only", "bool"),
     ("orders", "filled_quantity", "numeric"),
     ("orders", "submission_state", "text"),
     ("orders", "terminal_delivery_seq", "int8"),
@@ -199,6 +213,8 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("orders", "stop_price"),
     ("orders", "leverage"),
     ("orders", "margin_mode"),
+    ("orders", "reduce_only"),
+    ("oms_pre_trade_risk_refusals", "reduce_only"),
     ("orders", "filled_quantity"),
     ("orders", "status"),
     ("orders", "created_at"),
@@ -745,7 +761,7 @@ mod tests {
 
     #[test]
     fn coherent_startup_claim_migration_is_an_additive_pinned_contract() {
-        let migration = MIGRATIONS.last().expect("coherent claim migration");
+        let migration = &MIGRATIONS[3];
         assert_eq!(migration.version, 4);
         assert_eq!(migration.name, "oms-coherent-recovery-startup-claim");
         assert_eq!(migration.statements.len(), 1);
@@ -949,7 +965,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1, 2, 3, 4]);
+        assert_eq!(versions, vec![1, 2, 3, 4, 5]);
         verify_schema_in_pool(&pool).await.unwrap();
         drop_schema(&admin, pool, &schema).await;
     }
@@ -998,7 +1014,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO oms_schema_migrations(version,name,checksum) VALUES(5,'future',decode(repeat('00',32),'hex'))",
+            "INSERT INTO oms_schema_migrations(version,name,checksum) VALUES(6,'future',decode(repeat('00',32),'hex'))",
         )
         .execute(&pool)
         .await
