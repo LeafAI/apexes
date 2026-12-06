@@ -82,4 +82,13 @@ bash "$WRAPPER" inspect-recovery 'config files/plan.json' "${setup_flags[@]}"
 mapfile -t args < "$APEXES_TEST_ARGV"
 [[ "${args[7]}" == inspect-recovery && "${args[8]}" == "$TMP/config files/plan.json" ]]
 [[ "${args[*]:9}" == "${setup_flags[*]}" ]]
+refuse audit-recovery 'config files/plan.json' "${setup_flags[@]}"
+refuse audit-recovery 'config files/plan.json' "${setup_flags[@]}" --confirm-epoch 1
+refuse inspect-recovery 'config files/plan.json' "${setup_flags[@]}" --confirm-epoch 1
+audit_flags=(--confirm-epoch 1 --confirm-session-id 1c5e0000-0000-4000-8000-000000000001)
+refuse audit-recovery 'config files/plan.json' "${setup_flags[@]}" "${audit_flags[@]}" --confirm-session-id duplicate
+bash "$WRAPPER" audit-recovery 'config files/plan.json' "${setup_flags[@]}" "${audit_flags[@]}"
+mapfile -t args < "$APEXES_TEST_ARGV"
+[[ "${args[7]}" == audit-recovery && "${args[8]}" == "$TMP/config files/plan.json" ]]
+[[ "${args[*]:9}" == "${setup_flags[*]} ${audit_flags[*]}" ]]
 echo 'Futures demo wrapper argument boundary passed (fake cargo)'

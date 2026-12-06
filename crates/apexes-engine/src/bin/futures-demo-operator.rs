@@ -19,6 +19,9 @@ mod execute;
 #[path = "futures_demo_operator/recovery.rs"]
 mod recovery;
 
+#[path = "futures_demo_operator/audit.rs"]
+mod audit;
+
 const PRODUCT: &str = "binance-usdm-demo";
 const RUNTIME_URL: &str = "APEXES_FUTURES_DEMO_DATABASE_URL";
 const MIGRATION_URL: &str = "APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL";
@@ -50,6 +53,8 @@ enum Action {
     Observe(PlanConfirmation),
     /// Inspect the original durable owner and journal without exchange access or mutation.
     InspectRecovery(PlanConfirmation),
+    /// Explicit authenticated read-only audit of the selected unresolved owner.
+    AuditRecovery(audit::AuditArgs),
     /// Validate exact plan and execution selection offline, without credentials or ownership.
     PrepareExecute(execute::ExecuteArgs),
     /// Inspect the selected runtime claim prerequisites without a durable claim or venue access.
@@ -293,6 +298,7 @@ async fn run(action: Action) -> Result<u8, String> {
             print(report)
         }
         Action::InspectRecovery(args) => return recovery::inspect(args).await,
+        Action::AuditRecovery(args) => return audit::run(args).await,
         Action::PrepareExecute(args) => return execute::prepare(args).await,
         Action::CheckRuntime(args) => return execute::check_runtime(args).await,
         Action::Execute(args) => return execute::run(args).await,

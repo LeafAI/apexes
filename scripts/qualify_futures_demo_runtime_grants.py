@@ -236,12 +236,35 @@ class Fixture:
                 "staged recovery changed journal or privileges")
         return report
 
+    def refuse_audit(self, epoch, session, expected):
+        binary, directory, selected, env = self.real
+        runtime_env = {"APEXES_FUTURES_DEMO_DATABASE_URL":
+                       env["APEXES_FUTURES_DEMO_DATABASE_URL"]}
+        before = self.recovery_snapshot()
+        acl = self.acl()
+        args = ["audit-recovery", *selected[:9], "--confirm-epoch", str(epoch),
+                "--confirm-session-id", session]
+        out, err, _ = q.run(binary, directory, args, 1, runtime_env)
+        require(not out and expected.encode() in err, "audit admission refusal")
+        require(self.recovery_snapshot() == before and self.acl() == acl,
+                "refused audit mutated journal or privileges")
+        run = subprocess.run(
+            [sys.executable, "-B", str(directory / "native-recovery" / native_stage.LAUNCHER),
+             "--binary-sha256", self.native_recovery_pin, *args],
+            cwd=directory, env={"HOME": str(directory), "PATH": "/nonexistent", **runtime_env},
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+        require(run.returncode == 1 and not run.stdout and expected.encode() in run.stderr,
+                "staged audit admission refusal")
+        require(self.recovery_snapshot() == before and self.acl() == acl,
+                "refused staged audit mutated journal or privileges")
+
     def exercise_recovery(self):
         report = self.inspect_recovery()
         require(report["phase"] == "idle" and report["epoch"] == 0
                 and report["session_id"] is None and report["startup_baseline"] is None
                 and report["pending_order"] is None and not report["orders"],
                 "fresh idle recovery evidence")
+        self.refuse_audit(1, str(uuid.uuid4()), "original unresolved epoch/session confirmation differs")
         self.grant_sql(f"GRANT UPDATE ON TABLE {SCHEMA}.orders TO {ident(self.runtime)}")
         self.inspect_recovery(False)
         self.grant_sql(f"REVOKE UPDATE ON TABLE {SCHEMA}.orders FROM {ident(self.runtime)}")
@@ -255,6 +278,7 @@ class Fixture:
         require(report["phase"] == "observing" and report["epoch"] == 1
                 and report["session_id"] == session and report["startup_baseline"] is None
                 and not report["orders"], "observing marker evidence")
+        self.refuse_audit(1, session, "original unresolved epoch/session confirmation differs")
         self.check_runtime(False)
         first, fill, pending = (str(uuid.uuid4()) for _ in range(3))
         self.grant_sql(f"""UPDATE {SCHEMA}.futures_demo_owner SET phase='execution_unresolved';
@@ -277,6 +301,10 @@ class Fixture:
         require(report["phase"] == "execution_unresolved" and report["epoch"] == 1
                 and report["session_id"] == session and report["pending_order"] == pending,
                 "unresolved owner evidence")
+        self.refuse_audit(2, session, "original unresolved epoch/session confirmation differs")
+        self.refuse_audit(1, str(uuid.uuid4()), "original unresolved epoch/session confirmation differs")
+        self.refuse_audit(1, session, "missing APEXES_FUTURES_DEMO_API_KEY")
+
         require(Decimal(report["signed_quantity"]) == Decimal("0.01")
                 and Decimal(report["realized_pnl_usdt"]) == 0
                 and Decimal(report["fees_usdt"]) == Decimal("0.05"),
