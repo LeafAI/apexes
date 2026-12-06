@@ -166,6 +166,13 @@ pub struct CoherentRecoveryPreview {
     pub wallet_balances: HashMap<String, SpotWalletBalance>,
     pub historical_fill_count: usize,
     pub historical_order_count: usize,
+    /// Verified EMS lifecycle evidence from a v2 boundary. This is an
+    /// inspection projection only; live startup still requires a separate
+    /// exchange reconciliation and does not replay historical callbacks.
+    pub ems_lifecycle: Option<apexes_oms::EmsLifecycleSnapshot>,
+    /// Child execution facts joined to the verified OMS journal, in parent
+    /// sequence order. Empty for direct-only v1 checkpoints.
+    pub ems_children: Vec<apexes_oms::EmsChildExecutionSnapshot>,
 }
 
 impl CoherentRecoverySelection {
@@ -2016,6 +2023,16 @@ impl CoherentRecoverySelection {
             return Err(CoherentInspectionError::InstrumentScope);
         }
         let count = snapshot.orders.len();
+        let ems_lifecycle = snapshot
+            .ems
+            .as_ref()
+            .map(apexes_oms::EmsRecoverySnapshot::lifecycle)
+            .transpose()?;
+        let ems_children = ems_lifecycle
+            .as_ref()
+            .map(|ems| ems.child_execution_views(&snapshot.orders, &snapshot.fills))
+            .transpose()?
+            .unwrap_or_default();
         let fills = snapshot
             .fills
             .into_iter()
@@ -2047,6 +2064,8 @@ impl CoherentRecoverySelection {
             wallet_balances: wallet.clone(),
             historical_fill_count: fills.len(),
             historical_order_count: count,
+            ems_lifecycle,
+            ems_children,
         })
     }
 }

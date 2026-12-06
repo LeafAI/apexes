@@ -38,11 +38,13 @@ pub use store::verify_runtime_role_for_objects as verify_postgres_runtime_role;
 pub use store::{
     BatchCommitState, BatchPublicationError, CheckpointStoreError, CoherentCheckpointReceipt,
     CoherentRecoverySnapshot, ConnectedDatabaseIdentity, EmsCheckpointReceipt,
-    EmsParentCallbackReceipt, EmsRecoverySnapshot, ExecutionJournalException, ExecutionQuantityKey,
-    MAX_EXECUTION_REPORT_FILLS, MAX_EXECUTION_REPORT_ORDERS, MAX_EXECUTION_REPORT_RISK_REFUSALS,
-    MAX_EXECUTION_REPORT_TEXT_BYTES, OrderStore, PostTradeExecutionReport,
-    PreTradeRiskRefusalEvidence, PreTradeRiskViolationEvidence, RecoveryTurnoverReceipt,
-    ReservationBreachEvidence, RollbackBatchMember, SubmissionState, TerminalEvidence,
+    EmsChildExecutionSnapshot, EmsChildFillSnapshot, EmsChildLifecycleLink, EmsLifecycleSnapshot,
+    EmsParentCallbackReceipt, EmsParentLifecycle, EmsRecoverySnapshot, ExecutionJournalException,
+    ExecutionQuantityKey, MAX_EXECUTION_REPORT_FILLS, MAX_EXECUTION_REPORT_ORDERS,
+    MAX_EXECUTION_REPORT_RISK_REFUSALS, MAX_EXECUTION_REPORT_TEXT_BYTES, OrderStore,
+    PostTradeExecutionReport, PreTradeRiskRefusalEvidence, PreTradeRiskViolationEvidence,
+    RecoveryTurnoverReceipt, ReservationBreachEvidence, RollbackBatchMember, SubmissionState,
+    TerminalEvidence,
 };
 pub use store::{parse_runtime_role_setting, postgres_runtime_role_required};
 
