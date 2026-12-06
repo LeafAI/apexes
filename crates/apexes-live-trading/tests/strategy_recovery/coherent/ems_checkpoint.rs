@@ -862,14 +862,31 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     second_config.reconcile_interval = Duration::from_millis(25);
     second_config.ems_postgres_url = fixture.url.clone();
     second_config.kill_switch = Some(second_health.clone());
+    second_config.initial_balances =
+        HashMap::from([("USDT".into(), dec!(99900)), ("BTC".into(), dec!(1))]);
+    second_config.initial_positions = HashMap::from([(
+        "BTCUSDT".into(),
+        apexes_strategy::Position {
+            symbol: "BTCUSDT".into(),
+            quantity: dec!(1),
+            average_entry_price: dec!(100),
+            leverage: None,
+            margin_mode: None,
+            allocated_margin: rust_decimal::Decimal::ZERO,
+        },
+    )]);
     let mut second_manager = OrderManager::new(fixture.store().await, &manager_registry)
         .await
         .unwrap()
         .with_kill_switch(second_health.clone())
         .with_spot_scope(&second_config.instruments);
     second_health.begin_reconciliation();
+    let exchange_snapshot = ExchangeSnapshot {
+        balances: second_config.initial_balances.clone(),
+        positions: second_config.initial_positions.clone(),
+    };
     recover_live_state(&mut second_manager, &[AssetClass::Spot], async {
-        Ok(ExchangeSnapshot::default())
+        Ok(exchange_snapshot)
     })
     .await
     .unwrap();

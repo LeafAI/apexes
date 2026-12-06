@@ -54,6 +54,18 @@ pub enum LedgerContinuityError {
 /// Independently restore and replay one adjacent retained Spot-ledger handoff.
 /// The reconstructed state is returned as an isolated candidate; this does not
 /// grant startup, risk progression, or order-admission authority.
+/// Restore one retained capture's opening ledger, replay its exact market/fill
+/// prefix, and return the closing Spot ledger only after evidence equality.
+/// Unlike an adjacent-run handoff this does not claim predecessor continuity;
+/// the caller must bind the capture to its independently selected checkpoint.
+pub fn restore_captured_ledger_candidate(
+    capture: &apexes_backtest::observation_receipt::CapturedObservations,
+    instruments: &[Instrument],
+    fills: &[Fill],
+) -> Result<apexes_backtest::ledger::PortfolioLedger, LedgerContinuityError> {
+    crate::recovery_ledger_application::restore_capture(capture, instruments, fills)
+}
+
 pub fn restore_ledger_handoff_candidate(
     predecessor: &apexes_backtest::observation_receipt::CapturedObservations,
     successor: &apexes_backtest::observation_receipt::CapturedObservations,
@@ -845,6 +857,73 @@ mod tests {
             std::slice::from_ref(&next_fill),
         )
         .unwrap();
+        let restored_capture = restore_captured_ledger_candidate(
+            &successor,
+            &instruments,
+            std::slice::from_ref(&next_fill),
+        )
+        .unwrap();
+        assert_eq!(
+            restored_capture.inspect_evidence().unwrap(),
+            *successor.ledger.as_ref().unwrap(),
+        );
+
+        let mut missing_opening = successor.clone();
+        missing_opening.opening_ledger = None;
+        assert!(matches!(
+            restore_captured_ledger_candidate(
+                &missing_opening,
+                &instruments,
+                std::slice::from_ref(&next_fill)
+            ),
+            Err(LedgerContinuityError::CapturedLedgerMismatch)
+        ));
+
+        let mut invalid_receipt = successor.clone();
+        invalid_receipt.receipt.through.ordinal += 1;
+        assert!(matches!(
+            restore_captured_ledger_candidate(
+                &invalid_receipt,
+                &instruments,
+                std::slice::from_ref(&next_fill)
+            ),
+            Err(LedgerContinuityError::CapturedLedgerMismatch)
+        ));
+
+        let mut missing_fill_prefix = successor.clone();
+        missing_fill_prefix.fill_observation_prefixes = None;
+        assert!(matches!(
+            restore_captured_ledger_candidate(
+                &missing_fill_prefix,
+                &instruments,
+                std::slice::from_ref(&next_fill)
+            ),
+            Err(LedgerContinuityError::FeeMismatch)
+        ));
+
+        let mut changed_closing = successor.clone();
+        changed_closing.ledger.as_mut().unwrap().balances[0].1 += dec!(1);
+        assert!(matches!(
+            restore_captured_ledger_candidate(
+                &changed_closing,
+                &instruments,
+                std::slice::from_ref(&next_fill)
+            ),
+            Err(LedgerContinuityError::ApplicationMismatch)
+        ));
+
+        let wrong_instrument = Instrument {
+            symbol: "ETHUSDT".into(),
+            ..instruments[0].clone()
+        };
+        assert!(matches!(
+            restore_captured_ledger_candidate(
+                &successor,
+                &[wrong_instrument],
+                std::slice::from_ref(&next_fill)
+            ),
+            Err(LedgerContinuityError::Execution)
+        ));
 
         let mut changed = successor.clone();
         changed.ledger.as_mut().unwrap().balances[0].1 += dec!(1);

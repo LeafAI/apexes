@@ -373,6 +373,7 @@ pub async fn run_backtest(
         instruments: config.instruments,
         initial_balances: config.initial_balances,
         initial_positions: HashMap::new(),
+        initial_ledger: None,
         funding_rate_bps,
         risk_free_return: config.risk_free_return,
         risk_checker,

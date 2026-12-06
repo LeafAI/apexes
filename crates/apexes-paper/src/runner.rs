@@ -255,6 +255,7 @@ async fn run_paper_source<S: futures::Stream<Item = MarketEvent> + Unpin>(
         instruments: config.instruments,
         initial_balances: config.initial_balances,
         initial_positions: HashMap::new(),
+        initial_ledger: None,
         funding_rate_bps,
         risk_free_return: config.risk_free_return,
         risk_checker,

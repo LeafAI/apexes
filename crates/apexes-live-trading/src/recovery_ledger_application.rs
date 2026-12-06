@@ -1,6 +1,6 @@
 //! F04.05 — reconstruct an isolated cold-start Spot ledger from exact,
 //! independently qualified opening allocation and retained application order.
-//! Never expose the ledger or advance a live recovery claim.
+//! Return only isolated candidates; live claims are handled by startup orchestration.
 use crate::{LedgerContinuityError as E, OpeningTrackedAssetEvidence, OpeningWalletEvidence};
 use apexes_backtest::{
     ledger::PortfolioLedger,
@@ -115,11 +115,22 @@ pub(crate) fn restore_handoff(
     predecessor
         .qualify_ledger_handoff(successor)
         .map_err(|_| E::CapturedLedgerMismatch)?;
-    let opening = successor
+    restore_capture(successor, instruments, fills)
+}
+
+pub(crate) fn restore_capture(
+    capture: &CapturedObservations,
+    instruments: &[Instrument],
+    fills: &[Fill],
+) -> Result<PortfolioLedger, E> {
+    capture
+        .validate_for_recovery()
+        .map_err(|_| E::CapturedLedgerMismatch)?;
+    let opening = capture
         .opening_ledger
         .as_ref()
         .ok_or(E::CapturedLedgerMismatch)?;
-    let prefixes = successor
+    let prefixes = capture
         .fill_observation_prefixes
         .as_deref()
         .unwrap_or_default();
@@ -128,7 +139,7 @@ pub(crate) fn restore_handoff(
         || instruments.iter().any(|instrument| {
             instrument.venue != Venue::Binance || instrument.asset_class != AssetClass::Spot
         })
-        || successor.records.len() > 8192
+        || capture.records.len() > 8192
         || fills.len() > 8192
     {
         return Err(E::Execution);
@@ -145,7 +156,7 @@ pub(crate) fn restore_handoff(
         .map(|instrument| (instrument.venue, instrument.symbol.clone()))
         .collect::<Vec<_>>();
     selected_scope.sort_by(|a, b| a.1.cmp(&b.1));
-    if by_symbol.len() != instruments.len() || successor.scope != selected_scope {
+    if by_symbol.len() != instruments.len() || capture.scope != selected_scope {
         return Err(E::Execution);
     }
     let snapshot =
@@ -175,12 +186,12 @@ pub(crate) fn restore_handoff(
     let mut marks = HashMap::new();
     let mut consumed = 0usize;
     for prefix in prefixes {
-        if prefix.observations < consumed || prefix.observations > successor.records.len() {
+        if prefix.observations < consumed || prefix.observations > capture.records.len() {
             return Err(E::FeeMismatch);
         }
         observe(
             &mut ledger,
-            &successor.records[consumed..prefix.observations],
+            &capture.records[consumed..prefix.observations],
             &by_symbol,
             &mut marks,
             None,
@@ -193,7 +204,7 @@ pub(crate) fn restore_handoff(
     }
     observe(
         &mut ledger,
-        &successor.records[consumed..],
+        &capture.records[consumed..],
         &by_symbol,
         &mut marks,
         None,
@@ -202,7 +213,7 @@ pub(crate) fn restore_handoff(
         || ledger
             .inspect_evidence()
             .map_err(|_| E::ApplicationMismatch)?
-            != *successor.ledger.as_ref().ok_or(E::CapturedLedgerMismatch)?
+            != *capture.ledger.as_ref().ok_or(E::CapturedLedgerMismatch)?
     {
         return Err(E::ApplicationMismatch);
     }

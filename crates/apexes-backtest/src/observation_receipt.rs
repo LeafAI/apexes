@@ -587,6 +587,12 @@ impl CapturedObservations {
         Ok(())
     }
 
+    /// Public fail-closed validation for consumers preparing an isolated
+    /// runtime recovery candidate from a retained capture.
+    pub fn validate_for_recovery(&self) -> Result<(), ObservationError> {
+        self.validate()
+    }
+
     fn validate(&self) -> Result<(), ObservationError> {
         self.receipt.verify(&self.scope, &self.records)?;
         if let Some(opening) = &self.opening_risk {
