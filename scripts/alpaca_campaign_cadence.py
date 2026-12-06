@@ -7,6 +7,7 @@ symbols or across observation boundaries. No latency or loss inference.
 from collections import Counter
 import review_alpaca_observation as obs
 import review_alpaca_epochs as epochs
+import alpaca_source_gap_support as source_gaps
 
 require = obs.require
 SCOPE = ("AAPL", "IBM")
@@ -289,6 +290,8 @@ class Epoch:
         self.symbols = {symbol: Window(admitted, duration, source_order=True) for symbol in SCOPE}
         self.pairs = Counter()
         self.adjacency = Adjacency()
+        self.source_gaps = source_gaps.Epoch()
+        self.source_scopes = summary['scopes']
         previous = None
         for index, row in enumerate(report["trades"], 1):
             obs.integer(row["ordinal"], index, index)
@@ -299,6 +302,7 @@ class Epoch:
             source = obs.timestamp(trade["timestamp"], positive=True)
             self.symbols[symbol].add(elapsed, source)
             self.adjacency.add(symbol, elapsed, source)
+            self.source_gaps.add(symbol, elapsed, source)
             if previous is not None:
                 self.pairs[previous, symbol] += 1
             previous = symbol
@@ -324,12 +328,15 @@ class Epoch:
         all_rows = self.all.report()
         all_symbols = {symbol: window.report() for symbol,window in self.symbols.items()}
         pairs = {a:{b:self.pairs[a,b] for b in SCOPE} for a in SCOPE}
+        adjacency = self.adjacency.report(all_rows,all_symbols,pairs)
+        source = self.source_gaps.report(all_rows,all_symbols,adjacency,self.source_scopes)
         return {"collection": self.collection, "epoch": self.ordinal, "mode": self.mode,
                 "recorded_admitted": self.all.admitted,
                 "observation_elapsed_ns": self.all.duration,
                 "all_rows": all_rows, "per_symbol": all_symbols,
                 "adjacent_recorded_symbol_pairs": pairs,
-                "adjacency_timing": self.adjacency.report(all_rows,all_symbols,pairs)}
+                "adjacency_timing": adjacency,
+                "source_timestamp_displacements":source_gaps.report(source)}
 
 
 
@@ -399,10 +406,14 @@ class Coverage:
                 and sum(pairs.values()) == overall["adjacent_elapsed_gaps"]["count"],
                 "cadence campaign inventory mismatch")
         pair_counts = {a:{b:pairs[a,b] for b in SCOPE} for a in SCOPE}
+        adjacency_report = adjacency.report(overall,symbols,pair_counts)
+        source = source_gaps.aggregate([(e.source_gaps,e.source_scopes) for e in self.epochs],
+                                       overall,symbols,adjacency_report)
         return {"epochs_by_selection": [epoch.report() for epoch in self.epochs],
                 "all_rows": overall, "per_symbol": symbols,
                 "adjacent_recorded_symbol_pairs": pair_counts,
-                "adjacency_timing": adjacency.report(overall,symbols,pair_counts),
+                "adjacency_timing": adjacency_report,
+                "source_timestamp_displacements":source_gaps.report(source),
                 "gap_bucket_lower_bounds_ns": list(GAP_BOUNDS),
                 "adjacency_is_within_epoch_only": True,
                 "elapsed_values_are_not_source_timestamps": True,
