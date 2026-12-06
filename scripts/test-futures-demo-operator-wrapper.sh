@@ -27,6 +27,8 @@ refuse() {
 refuse
 refuse trade 'config files/plan.json'
 refuse execute 'config files/plan.json'
+refuse prepare-execute 'config files/plan.json'
+refuse prepare-execute missing.json --confirm-product binance-usdm-demo
 refuse execute missing.json --confirm-product binance-usdm-demo
 refuse observe 'config files/plan.json' --mainnet
 refuse inspect-db runtime extra
@@ -36,10 +38,15 @@ bash "$WRAPPER" plan 'config files/plan.json'
 mapfile -t args < "$APEXES_TEST_ARGV"
 [[ "${args[0]}" == run && "${args[1]}" == --locked ]]
 [[ "${args[7]}" == plan && "${args[8]}" == "$TMP/config files/plan.json" ]]
-bash "$WRAPPER" execute 'config files/plan.json' --confirm-product binance-usdm-demo --confirm-owner-sha256 fixture --max-orders 1
+bash "$WRAPPER" execute 'config files/plan.json' --confirm-product binance-usdm-demo --confirm-owner-sha256 fixture --confirm-plan-sha256 exact-bytes --max-orders 1
 mapfile -t args < "$APEXES_TEST_ARGV"
 [[ "${args[7]}" == execute && "${args[8]}" == "$TMP/config files/plan.json" ]]
 [[ "${args[9]}" == --confirm-product && "${args[10]}" == binance-usdm-demo ]]
 [[ "${args[11]}" == --confirm-owner-sha256 && "${args[12]}" == fixture ]]
-[[ "${args[13]}" == --max-orders && "${args[14]}" == 1 ]]
+[[ "${args[13]}" == --confirm-plan-sha256 && "${args[14]}" == exact-bytes ]]
+[[ "${args[15]}" == --max-orders && "${args[16]}" == 1 ]]
+bash "$WRAPPER" prepare-execute 'config files/plan.json' --confirm-plan-sha256 exact-bytes
+mapfile -t args < "$APEXES_TEST_ARGV"
+[[ "${args[7]}" == prepare-execute && "${args[8]}" == "$TMP/config files/plan.json" ]]
+[[ "${args[9]}" == --confirm-plan-sha256 && "${args[10]}" == exact-bytes ]]
 echo 'Futures demo wrapper argument boundary passed (fake cargo)'

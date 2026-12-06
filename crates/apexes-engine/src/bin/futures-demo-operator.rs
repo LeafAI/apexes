@@ -1,5 +1,5 @@
 //! Explicit source-pinned Binance USD-M demo operator.
-//! Execution requires independent product/owner/runtime confirmation and bounds.
+//! Execution requires independent product/owner/runtime/exact-plan confirmation and bounds.
 use apexes_engine::futures_demo_plan::FuturesDemoPlan;
 use apexes_gateway_binance::futures_demo_account::{
     BinanceFuturesDemoAccount, dispatch::DemoDispatchSession,
@@ -43,6 +43,8 @@ enum Action {
     Provision { config: PathBuf },
     /// Claim and verify flat startup, then finish a never-armed read-only session.
     Observe { config: PathBuf },
+    /// Validate exact plan and execution selection offline, without credentials or ownership.
+    PrepareExecute(execute::ExecuteArgs),
     /// Explicit bounded strategy execution on the isolated demo product.
     Execute(execute::ExecuteArgs),
 }
@@ -143,6 +145,7 @@ async fn run(action: Action) -> Result<u8, String> {
                 "flat_start_verified":true,"read_only_lease_released":true,"strategy_execution_enabled":false}),
             )
         }
+        Action::PrepareExecute(args) => return execute::prepare(args).await,
         Action::Execute(args) => return execute::run(args).await,
     }?;
     Ok(0)

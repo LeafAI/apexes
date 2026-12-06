@@ -12,9 +12,12 @@ USD-M demo endpoints; Spot and mainnet remain unavailable.
 
 First review `scripts/run-futures-demo-operator.sh plan CONFIG.json` and
 independently verify the demo owner and runtime database identity. The
-operator must supply both exact canonical SHA-256 pins and the exact
+operator must supply all three canonical SHA-256 pins (owner, runtime DB,
+and exact retained plan stdout) and the exact
 product `binance-usdm-demo`, all execution bounds, an explicit market
-source, and one explicit drain policy. These flags have no defaults. The
+source, and one explicit drain policy. These flags have no defaults. The offline
+`prepare-execute` action accepts the same selection without credentials or
+network access. The
 selected plan is reloaded and verified before acquiring ownership. Source,
 parameters, risk policy and credential mismatches fail closed. A changed
 runtime database also requires independent confirmation. Credentials and
@@ -32,6 +35,7 @@ run-futures-demo-operator.sh execute CONFIG.json \
   --confirm-product binance-usdm-demo \
   --confirm-owner-sha256 REVIEWED_OWNER_SHA256 \
   --confirm-runtime-db-sha256 REVIEWED_RUNTIME_DB_SHA256 \
+  --confirm-plan-sha256 REVIEWED_PLAN_STDOUT_SHA256 \
   --duration-seconds N --drain-seconds N \
   --max-orders N --max-market-events N \
   --market-source direct --drain-policy observe-only
