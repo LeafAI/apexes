@@ -5795,10 +5795,12 @@ mod tests {
         }
     }
 
+    type PublishedCheckpoint = std::sync::Arc<Mutex<Option<(Vec<u8>, Vec<u8>)>>>;
+
     struct CheckpointCaptureExecutor {
         predecessor: apexes_strategy::checkpoint::CheckpointReceipt,
         event_price: Decimal,
-        published: Arc<Mutex<Option<(Vec<u8>, Vec<u8>)>>>,
+        published: PublishedCheckpoint,
     }
 
     #[async_trait::async_trait]
