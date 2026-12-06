@@ -670,6 +670,41 @@ impl BinanceFuturesDemoAccount {
     }
 }
 
+/// Exact authenticated recovery lookup of a known durable order, no
+/// private event fabricated and no mutation/commit. Full page and two
+/// matching order reads are required, including explicit PnL prefix.
+pub(super) async fn audit_known_order(
+    account: &BinanceFuturesDemoAccount,
+    policy: &DemoStartupPolicy,
+    local: &FuturesDemoOrderEvidence,
+) -> Result<DemoReconciledOrder, Error> {
+    if local.order.symbol != policy.symbol
+        || local.order.id.0.is_nil()
+        || local.fills.iter().any(|f| f.realized_pnl_usdt.is_none())
+    {
+        return Err(Error::Durable);
+    }
+    let id = local.order.id.0;
+    tokio::time::timeout(DEADLINE,async{
+        let query=|timestamp|format!("symbol={}&origClientOrderId={id}&timestamp={timestamp}&recvWindow=5000",policy.symbol);
+        let first:OrderWire=account.read_signed_query("/fapi/v1/order",query).await.map_err(Error::Remote)?;
+        let first=remote_order(first,&local.order,Utc::now().timestamp_millis())?;
+        let rows:Vec<TradeWire>=account.read_signed_query("/fapi/v1/userTrades",|timestamp|
+            format!("symbol={}&orderId={}&limit={MAX_FUTURES_DEMO_TRADES}&timestamp={timestamp}&recvWindow=5000",policy.symbol,first.exchange_id))
+            .await.map_err(Error::Remote)?;
+        let trades=remote_trades(rows,&local.order,&first)?;
+        let second:OrderWire=account.read_signed_query("/fapi/v1/order",query).await.map_err(Error::Remote)?;
+        let second=remote_order(second,&local.order,Utc::now().timestamp_millis())?;
+        if first!=second{return Err(Error::Changed);}
+        let prefix=compare_prefix(local,&trades)?;
+        Ok(DemoReconciledOrder{
+            order_id:local.order.id,exchange_id:second.exchange_id,status:second.status,
+            executed_quantity:second.executed,new_trades:trades.into_iter().skip(prefix).collect(),
+            update_time_ms:second.updated_ms,
+        })
+    }).await.map_err(|_|Error::Timeout)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

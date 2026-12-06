@@ -654,6 +654,7 @@ impl BinanceFuturesDemoAccount {
 }
 
 pub mod dispatch;
+pub mod recovery_audit;
 pub mod settled;
 
 #[cfg(test)]
