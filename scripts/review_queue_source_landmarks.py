@@ -21,6 +21,7 @@ import review_queue_source_timing as timing
 import queue_landmark_error_support as errors
 import queue_adjacent_timing_support as transition_timing
 import queue_censored_transition_support as censored
+import queue_attrition_window_support as attrition
 from review_queue_fit_diagnostics import rational
 
 require = numeric.require
@@ -137,6 +138,9 @@ class AdjacentSupport:
                        for name in crossing.THRESHOLDS}
         self.censored = {name: censored.CensoredTransition(earlier, later)
                          for name in crossing.THRESHOLDS}
+        self.attrition_windows = {name: attrition.Support(earlier, later)
+                                  for name in crossing.THRESHOLDS}
+        self.attrition_extension = errors.Magnitudes()
         self.retained = self.lost = self.ineligible = 0
 
     def add(self, observed, predicted, duration):
@@ -146,6 +150,8 @@ class AdjacentSupport:
         retained = duration >= self.later
         self.retained += int(retained)
         self.lost += int(not retained)
+        if not retained:
+            self.attrition_extension.add(duration-self.earlier)
         for threshold in crossing.THRESHOLDS:
             before = at_horizon(observed, predicted, threshold, self.earlier)
             if retained:
@@ -162,6 +168,8 @@ class AdjacentSupport:
                 self.attrition[threshold][before] += 1
                 self.timing[threshold].add(observed[threshold], predicted[threshold],
                                            False, before)
+                self.attrition_windows[threshold].add(observed[threshold], predicted[threshold],
+                                                      duration, before)
 
     def report(self, earlier, later):
         require(earlier["horizon_ns"] == self.earlier and later["horizon_ns"] == self.later,
@@ -172,6 +180,7 @@ class AdjacentSupport:
                 and self.ineligible + self.lost == later["excluded_short_windows"],
                 "adjacent support denominator mismatch")
         thresholds = {}
+        extension = self.attrition_extension.report(self.lost,self.later-self.earlier-1)
         for threshold in crossing.THRESHOLDS:
             values = self.transitions[threshold]
             removed = self.attrition[threshold]
@@ -205,6 +214,8 @@ class AdjacentSupport:
                     matrix, timing_support["earlier_retained_timing_support"],
                     later["thresholds"][threshold]["timing_error_support"],
                     timing_support["later_newly_matched_by_earlier_outcome"]),
+                "attrition_observed_window_support": self.attrition_windows[threshold].report(
+                    lost, timing_support["earlier_excluded_timing_support"], extension),
             }
         return {
             "earlier_horizon_ns": self.earlier, "later_horizon_ns": self.later,
@@ -242,6 +253,8 @@ def reconcile_support(total, groups):
                                         [p["timing_transition_support"] for p in subs])
             censored.reconcile(target["censored_transition_support"],
                                [p["censored_transition_support"] for p in subs])
+            attrition.reconcile(target["attrition_observed_window_support"],
+                                [p["attrition_observed_window_support"] for p in subs])
 
 
 class Cohort:
