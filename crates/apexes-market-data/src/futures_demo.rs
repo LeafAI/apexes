@@ -124,6 +124,15 @@ fn subscriptions(instruments: &[Instrument]) -> Result<Vec<Subscription>, Apexes
     Ok(result)
 }
 
+/// Canonical symbol scope shared with the isolated cross-process relay.
+pub(crate) fn canonical_scope(instruments: &[Instrument]) -> Result<Vec<String>, ApexesError> {
+    let specs = subscriptions(instruments)?;
+    let mut symbols: Vec<_> = specs.into_iter().map(|spec| spec.symbol).collect();
+    symbols.sort_unstable();
+    symbols.dedup();
+    Ok(symbols)
+}
+
 // Typed deserialization rejects duplicate recognized keys, numeric strings
 // in integer fields, and missing required fields. Unknown exchange additions
 // are allowed. Optional st identifies the merged UM/CM stream product.
