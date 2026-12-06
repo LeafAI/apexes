@@ -317,6 +317,7 @@ fn parse_mark(
         venue: Venue::Binance,
         mark_price: price,
         timestamp: time,
+        funding: None,
     })
 }
 
@@ -1168,6 +1169,7 @@ mod tests {
             venue: Venue::Binance,
             mark_price: dec!(1000),
             timestamp: now(),
+            funding: None,
         }
     }
     fn limits() -> DemoDispatchLimits {
