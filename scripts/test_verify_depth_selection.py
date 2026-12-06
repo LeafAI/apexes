@@ -60,7 +60,7 @@ class ReviewTests(unittest.TestCase):
         return self.select()
 
     def test_success_after_relocation_and_no_store_access(self):
-        with patch.object(acquisition.subprocess, 'run') as execute, patch.object(acquisition, 'read_bytes') as read:
+        with patch.object(acquisition.depth_capture_process.subprocess, 'Popen') as execute, patch.object(acquisition, 'read_bytes') as read:
             first = review.verify(self.root, self.original_digest)
             self.assertEqual(first, review.verify(self.root, self.original_digest))
             execute.assert_not_called()

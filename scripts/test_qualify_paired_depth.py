@@ -231,7 +231,7 @@ class ReviewTests(unittest.TestCase):
         return self.reselect()
 
     def test_relocated_offline_review_never_executes(self):
-        with patch.object(acquisition.subprocess, "run") as execute:
+        with patch.object(acquisition.depth_capture_process.subprocess, "Popen") as execute:
             result = paired.verify_pair(self.root, self.expected)
             execute.assert_not_called()
         self.assertEqual(self.report, result)

@@ -9,11 +9,11 @@ import os
 from pathlib import Path
 import re
 import stat
-import subprocess
 import sys
 import uuid
 
 from production_release_gate import identity, read_regular
+import depth_capture_process
 
 MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
 MAX_JOURNAL_BYTES = 64 * 1024 * 1024
@@ -126,23 +126,14 @@ def publish_selection(root, selection):
     return root / "selection.json"
 
 
-def run_stage(command, output, timeout, env):
-    # Preserve stdout and stderr even on failure. Never echo credentials or
-    # an underlying database diagnostic to the operator's terminal.
-    with output.open("xb") as stdout, output.with_suffix(".stderr").open("xb") as stderr:
-        try:
-            result = subprocess.run(
-                command, stdout=stdout, stderr=stderr, timeout=timeout,
-                env=env, check=False,
-            )
-        except subprocess.TimeoutExpired:
-            raise AcquisitionError(f"{output.stem} timed out; do not reuse the run") from None
-        finally:
-            for stream in (stdout, stderr):
-                stream.flush()
-                os.fsync(stream.fileno())
-    if result.returncode != 0:
-        raise AcquisitionError(f"{output.stem} exited with status {result.returncode}")
+def run_stage(command, output, timeout, env, *, stdout_limit):
+    # Bound both streams while the child is running, not just when the
+    # selected artifact is read. Never echo subprocess diagnostics.
+    try:
+        depth_capture_process.run(command, output, timeout, env,
+                                  stdout_limit=stdout_limit)
+    except depth_capture_process.StageError as error:
+        raise AcquisitionError(f"{output.stem} {error}; do not reuse the run") from None
 
 
 def child_env():
@@ -238,12 +229,13 @@ def acquire(args):
     run_stage([str(collector), "--symbol", args.symbol, "--market", args.market,
                "--duration-seconds", str(args.duration_seconds),
                "--receipt-dir", str(receipts)], completion_path,
-              args.duration_seconds + 180, env)
+              args.duration_seconds + 180, env, stdout_limit=MAX_INSTRUMENT_BYTES)
     completion_bytes = read_bytes(completion_path, MAX_INSTRUMENT_BYTES, observed=observed)
     run_id, journal, raw = validate_completion(
         parse_json(completion_bytes), receipts, args.symbol, args.market, observed=observed)
     qualified = root / "qualified.json"
-    run_stage([str(manifest), "qualify-collector", str(journal)], qualified, 120, env)
+    run_stage([str(manifest), "qualify-collector", str(journal)], qualified, 120, env,
+              stdout_limit=MAX_ARTIFACT_BYTES)
     # Preserve the exact bytes that the offline replay is about to consume.
     qualified_bytes = read_bytes(qualified, MAX_ARTIFACT_BYTES, observed=observed)
     dataset = validate_bundle(parse_json(qualified_bytes), raw, run_id,
@@ -253,7 +245,8 @@ def acquire(args):
     offline_env = {key: value for key, value in env.items()
                    if key != "APEXES_CAPTURE_CLICKHOUSE_URL"}
     run_stage([str(manifest), "verify-collector-replay", str(qualified),
-               str(instrument_path)], replay_path, 120, offline_env)
+               str(instrument_path)], replay_path, 120, offline_env,
+              stdout_limit=MAX_ARTIFACT_BYTES)
     replay_bytes = read_bytes(replay_path, MAX_ARTIFACT_BYTES, observed=observed)
     validate_replay(parse_json(replay_bytes), dataset)
     if read_bytes(journal, MAX_JOURNAL_BYTES, observed=observed) != raw:

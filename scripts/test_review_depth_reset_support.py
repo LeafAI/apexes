@@ -208,7 +208,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_pair_selected_and_claim_ceiling(self):
         self.builder.build(seal)
-        with patch.object(acquisition.subprocess, "run") as run:
+        with patch.object(acquisition.depth_capture_process.subprocess, "Popen") as run:
             result = reset.verify(self.builder.root, self.builder.selected)
             run.assert_not_called()
         self.assertEqual(result, reset.verify(self.builder.root, self.builder.selected))
