@@ -721,16 +721,16 @@ mod tests {
         let buy = make_fill(Side::Buy, dec!(100), dec!(1), dec!(0.1), at(-2));
         opening_ledger.observe_spot_price("BTCUSDT", at(-2), dec!(100));
         opening_ledger.apply_fill(&buy).unwrap();
-        let sell = make_fill(Side::Sell, dec!(110), dec!(1), dec!(0.1), at(-1));
+        let sell = make_fill(Side::Sell, dec!(110), dec!(0.5), dec!(0.1), at(-1));
         opening_ledger.observe_spot_price("BTCUSDT", at(-1), dec!(110));
         opening_ledger.apply_fill(&sell).unwrap();
         opening_ledger.observe_spot_price("BTCUSDT", at(2), dec!(115));
         let opening_evidence = opening_ledger.inspect_evidence().unwrap();
         assert_eq!(
             opening_evidence.realized_pnl,
-            vec![("BTCUSDT".into(), dec!(10))]
+            vec![("BTCUSDT".into(), dec!(5))]
         );
-        assert_eq!(opening_evidence.positions[0].quantity, Decimal::ZERO);
+        assert_eq!(opening_evidence.positions[0].quantity, dec!(0.5));
 
         let predecessor_record = CompletedObservation {
             cursor: StateCursor {
@@ -804,6 +804,7 @@ mod tests {
         .unwrap();
         expected.observe_spot_price("BTCUSDT", at(5), dec!(120));
         expected.apply_fill(&next_fill).unwrap();
+        assert_eq!(expected.positions()["BTCUSDT"].quantity, dec!(1.0));
         let successor = CapturedObservations {
             receipt: ObservationReceipt::build(
                 predecessor.receipt.through,
@@ -897,6 +898,58 @@ mod tests {
                 &[],
             ),
             Err(LedgerContinuityError::RestoreMismatch),
+        );
+
+        let mut mismatched_opening = successor.clone();
+        mismatched_opening
+            .opening_ledger
+            .as_mut()
+            .unwrap()
+            .ledger
+            .balances[0]
+            .1 += dec!(1);
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &predecessor,
+                &mismatched_opening,
+                &instruments,
+                std::slice::from_ref(&next_fill),
+            ),
+            Err(LedgerContinuityError::CapturedLedgerMismatch),
+        );
+
+        let mut wrong_fill = next_fill.clone();
+        wrong_fill.price += dec!(1);
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &predecessor,
+                &successor,
+                &instruments,
+                std::slice::from_ref(&wrong_fill),
+            ),
+            Err(LedgerContinuityError::ApplicationMismatch),
+        );
+
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &predecessor,
+                &successor,
+                &instruments,
+                &[next_fill.clone(), next_fill.clone()],
+            ),
+            Err(LedgerContinuityError::FeeMismatch),
+        );
+
+        let mut wrong_scope = instruments.clone();
+        wrong_scope[0].venue = Venue::Coinbase;
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &predecessor,
+                &successor,
+                &wrong_scope,
+                std::slice::from_ref(&next_fill),
+            ),
+            Err(LedgerContinuityError::Execution),
         );
 
         let successor_two_record = CompletedObservation {

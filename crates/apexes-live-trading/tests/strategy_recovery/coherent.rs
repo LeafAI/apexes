@@ -17378,7 +17378,49 @@ async fn independently_preserved_flat_successor_boundaries_requalify_without_cla
         )
         .await
         .unwrap();
+    // The restored-ledger successor path consumes the same exact durable
+    // capture and ordered OMS fills, not caller-supplied replay material.
+    let (prior_capture, prior_fills) = a
+        .selection
+        .inspect_durable_capture_with_fills(&mut first_store, &first.url)
+        .await
+        .unwrap();
+    let (next_capture, next_fills) = b
+        .selection
+        .inspect_durable_capture_with_fills(&mut second_store, &second.url)
+        .await
+        .unwrap();
+    assert_eq!(
+        prior_capture.receipt.through,
+        a.selection.receipt().checkpoint.cursor
+    );
+    assert_eq!(
+        next_capture.receipt.through,
+        b.selection.receipt().checkpoint.cursor
+    );
+    assert!(prior_fills.is_empty());
+    assert!(next_fills.is_empty());
     live::inspect_offline_successor(
+        live::SuccessorRun {
+            selection: &a.selection,
+            store: &mut first_store,
+            ems_postgres_url: &first.url,
+            strategies: (Probe::new(0), Probe::new(0)),
+            evidence: &ae,
+            witness: &aw,
+        },
+        live::SuccessorRun {
+            selection: &b.selection,
+            store: &mut second_store,
+            ems_postgres_url: &second.url,
+            strategies: (Probe::new(0), Probe::new(0)),
+            evidence: &be,
+            witness: &bw,
+        },
+    )
+    .await
+    .unwrap();
+    live::inspect_offline_successor_with_restored_ledger(
         live::SuccessorRun {
             selection: &a.selection,
             store: &mut first_store,
