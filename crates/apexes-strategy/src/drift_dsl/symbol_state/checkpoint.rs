@@ -150,7 +150,77 @@ fn capture_entry(key: &(Venue, String), state: &InstrumentState) -> Result<Entry
     })
 }
 
+impl ScriptCheckpoint {
+    pub(in crate::drift_dsl) fn empty() -> Self {
+        Self { entries: vec![] }
+    }
+}
+
 impl ScriptState {
+    pub(super) fn entry_size(
+        key: &(Venue, String),
+        state: &InstrumentState,
+        limit: usize,
+    ) -> Result<usize> {
+        super::super::checkpoint_budget::encoded_len(&capture_entry(key, state)?, limit)
+    }
+
+    /// Account for exact array separators and entry replacement without
+    /// serializing unchanged native rolling windows again.
+    pub(in crate::drift_dsl) fn checkpoint_size_after(
+        &self,
+        replacement: Option<(&(Venue, String), usize)>,
+        limit: usize,
+    ) -> Result<usize> {
+        let mut size =
+            super::super::checkpoint_budget::encoded_len(&ScriptCheckpoint::empty(), limit)?;
+        let mut count = 0usize;
+        let mut add = |bytes: usize| -> Result<()> {
+            size = size
+                .checked_add(bytes)
+                .and_then(|n| n.checked_add(usize::from(count != 0)))
+                .filter(|n| *n <= limit)
+                .ok_or(CheckpointError::TooLarge)?;
+            count += 1;
+            Ok(())
+        };
+        for (key, state) in self.0.entries() {
+            if replacement.is_some_and(|(candidate, _)| candidate == key) {
+                continue;
+            }
+            let bytes = match state.checkpoint_entry_bytes {
+                Some(bytes) => bytes,
+                None => Self::entry_size(key, state, limit)?,
+            };
+            add(bytes)?;
+        }
+        if let Some((_, bytes)) = replacement {
+            add(bytes)?;
+        }
+        Ok(size)
+    }
+
+    /// Rebuild derived runtime sizes after a verified schema-v2 restore.
+    pub(in crate::drift_dsl) fn cache_checkpoint_sizes(&mut self) -> Result<()> {
+        let sizes = self
+            .0
+            .entries()
+            .map(|(key, state)| {
+                Ok((
+                    key.clone(),
+                    Self::entry_size(key, state, crate::checkpoint::MAX_PAYLOAD_BYTES)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (key, size) in sizes {
+            self.0
+                .get_checkpoint_mut(&key)
+                .ok_or(CheckpointError::Payload)?
+                .checkpoint_entry_bytes = Some(size);
+        }
+        Ok(())
+    }
+
     pub(in crate::drift_dsl) fn checkpoint(&self) -> Result<ScriptCheckpoint> {
         let mut entries = self
             .0
@@ -222,6 +292,7 @@ impl ScriptCheckpoint {
                     InstanceCheckpoint::restore,
                 )?,
                 time: entry.time.restore(through)?,
+                checkpoint_entry_bytes: None,
             };
             // A clean callback never creates an entry. An empty entry would
             // otherwise consume capacity without any committed observation.

@@ -121,20 +121,40 @@ impl ParamStore {
     }
 
     pub(super) fn checkpoint(&self) -> Result<ParamCheckpoint, crate::checkpoint::CheckpointError> {
+        self.checkpoint_candidate(false, None)
+    }
+
+    /// The exact parameter image that would be visible after admission.
+    /// Ordinary capture still refuses an active transaction.
+    pub(super) fn checkpoint_candidate(
+        &self,
+        include_pending: bool,
+        override_value: Option<(&str, Decimal)>,
+    ) -> Result<ParamCheckpoint, crate::checkpoint::CheckpointError> {
         use crate::checkpoint::CheckpointError::Payload;
         let declared = self.declared.lock().map_err(|_| Payload)?;
-        if declared.pending.is_some() {
+        if declared.pending.is_some() && !include_pending {
             return Err(Payload);
         }
         let values = self.values.lock().map_err(|_| Payload)?;
-        let sorted = |map: &HashMap<String, Decimal>| {
-            let mut entries: Vec<_> = map.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let mut declarations = declared.committed.clone();
+        if let Some(pending) = &declared.pending {
+            for (name, default) in pending {
+                declarations.entry(name.clone()).or_insert(*default);
+            }
+        }
+        let mut values = values.clone();
+        if let Some((name, value)) = override_value {
+            values.insert(name.to_owned(), value);
+        }
+        let sorted = |map: HashMap<String, Decimal>| {
+            let mut entries: Vec<_> = map.into_iter().collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             entries
         };
         Ok(ParamCheckpoint {
-            values: sorted(&values),
-            declared: sorted(&declared.committed),
+            values: sorted(values),
+            declared: sorted(declarations),
         })
     }
 

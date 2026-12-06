@@ -24,6 +24,8 @@ struct InstrumentState {
     values: Values,
     indicators: HashMap<String, Instance>,
     time: TimeState,
+    // Runtime-only exact compact JSON size of the last committed entry.
+    checkpoint_entry_bytes: Option<usize>,
 }
 
 pub(super) struct ScriptState(SymbolState<InstrumentState>);
@@ -100,14 +102,44 @@ impl ScriptState {
         stage: CallbackState,
         valid_return: bool,
     ) -> bool {
+        self.finish_with_budget(event, stage, valid_return, None)
+    }
+
+    pub(super) fn finish_with_budget(
+        &mut self,
+        event: &MarketEvent,
+        stage: CallbackState,
+        valid_return: bool,
+        max_state_bytes: Option<usize>,
+    ) -> bool {
         let matches = stage.1.0 == event.venue() && stage.1.1 == event.symbol();
         let Ok(mut stage) = stage.0.lock() else {
             return false;
         };
         stage.closed = true;
-        let values = std::mem::take(&mut stage.state);
+        let mut values = std::mem::take(&mut stage.state);
         if !matches || !valid_return || stage.invalid {
             return false;
+        }
+        if let Some(limit) = max_state_bytes {
+            if stage.dirty {
+                let key = (event.venue(), event.symbol().to_owned());
+                let Ok(size) = Self::entry_size(&key, &values, limit) else {
+                    return false;
+                };
+                values.checkpoint_entry_bytes = Some(size);
+                if self
+                    .checkpoint_size_after(Some((&key, size)), limit)
+                    .is_err()
+                {
+                    return false;
+                }
+            } else if self.checkpoint_size_after(None, limit).is_err() {
+                return false;
+            }
+        } else if stage.dirty {
+            // A legacy write must not inherit a previously cached size.
+            values.checkpoint_entry_bytes = None;
         }
         if stage.dirty && self.0.insert(event, values).is_err() {
             return false;

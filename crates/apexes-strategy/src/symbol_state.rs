@@ -21,6 +21,10 @@ impl<T> SymbolState<T> {
         self.values.iter()
     }
 
+    pub(crate) fn get_checkpoint_mut(&mut self, key: &(Venue, String)) -> Option<&mut T> {
+        self.values.get_mut(key)
+    }
+
     pub(crate) fn insert_checkpoint(&mut self, key: (Venue, String), value: T) -> Result<(), T> {
         if self.values.len() >= self.max_symbols || self.values.contains_key(&key) {
             return Err(value);
