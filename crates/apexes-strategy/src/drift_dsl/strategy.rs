@@ -6,7 +6,7 @@
 use super::global_state::GlobalCheckpoint;
 use super::params::ParamCheckpoint;
 use super::symbol_state::{InstrumentKey, ScriptCheckpoint};
-use crate::checkpoint::{CheckpointError, ValidatedState};
+use crate::checkpoint::{CheckpointError, MAX_PAYLOAD_BYTES, ValidatedState};
 use drift_script::{DriftValue, Interpreter, ScriptParser, Stmt};
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
@@ -378,7 +378,7 @@ impl DriftScriptStrategy {
                 }
                 _ => (None, None),
             };
-        Ok(Self {
+        let result = Self {
             interpreter,
             on_parent_outcome_fn,
             on_order_terminal_fn,
@@ -392,7 +392,17 @@ impl DriftScriptStrategy {
             checkpoint_config_sha256,
             checkpoint_global_config,
             global_state_invalid: false,
-        })
+        };
+        // Preserve the existing constructor contract for an unsupported
+        // initial global image: it is inspectable but all callbacks/capture
+        // refuse it. A valid image exceeding the byte limit is rejected.
+        if matches!(
+            result.checkpoint_budget_fits(false, None),
+            Err(CheckpointError::TooLarge)
+        ) {
+            return Err(CheckpointError::TooLarge.into());
+        }
+        Ok(result)
     }
 }
 
@@ -462,8 +472,62 @@ impl DriftScriptStrategy {
             || matches!(callback, DriftValue::Function(function) if !function.async_)
     }
 
-    fn globals_checkpointable(&self) -> bool {
-        self.begin_global_callback().is_ok()
+    /// Compute the remaining exact byte allowance for the state field.
+    /// A separate empty-state serialization preserves the canonical struct
+    /// framing and accounts for the immutable config, prospective parameter
+    /// image and exported globals, including JSON escaping.
+    fn checkpoint_state_budget(
+        &self,
+        include_pending: bool,
+        override_value: Option<(&str, Decimal)>,
+    ) -> Result<Option<usize>, CheckpointError> {
+        let Some(config) = &self.checkpoint_global_config else {
+            return Ok(None);
+        };
+        let globals = self
+            .begin_global_callback()?
+            .ok_or(CheckpointError::Payload)?;
+        let base = ScopedGlobalPayload {
+            config: config.clone(),
+            params: self
+                .params
+                .checkpoint_candidate(include_pending, override_value)?,
+            state: ScriptCheckpoint::empty(),
+            globals,
+        };
+        let bytes = super::checkpoint_budget::encoded_len(&base, MAX_PAYLOAD_BYTES)?;
+        let empty = super::checkpoint_budget::encoded_len(&base.state, MAX_PAYLOAD_BYTES)?;
+        Ok(Some(MAX_PAYLOAD_BYTES - bytes + empty))
+    }
+
+    fn checkpoint_budget_fits(
+        &self,
+        include_pending: bool,
+        override_value: Option<(&str, Decimal)>,
+    ) -> Result<(), CheckpointError> {
+        if let Some(limit) = self.checkpoint_state_budget(include_pending, override_value)? {
+            self.symbol_state.checkpoint_size_after(None, limit)?;
+        }
+        Ok(())
+    }
+
+    fn finish_callback(
+        &mut self,
+        event: &apexes_core::MarketEvent,
+        state: super::symbol_state::CallbackState,
+        valid: bool,
+    ) -> bool {
+        if !valid {
+            return self.symbol_state.finish(event, state, false);
+        }
+        match self.checkpoint_state_budget(true, None) {
+            Ok(Some(limit)) => {
+                self.symbol_state
+                    .finish_with_budget(event, state, valid, Some(limit))
+            }
+            Ok(None) => self.symbol_state.finish(event, state, valid),
+            Err(_) => self.symbol_state.finish(event, state, false),
+        }
     }
 
     fn rollback_global_callback(&mut self, before: Option<GlobalCheckpoint>) {
@@ -499,7 +563,7 @@ impl DriftScriptStrategy {
         let success = handle
             .block_on(self.interpreter.call(callback, vec![value]))
             .is_ok();
-        if !success || !self.globals_checkpointable() {
+        if !success || self.checkpoint_budget_fits(true, None).is_err() {
             self.rollback_global_callback(before);
             tracing::error!(
                 callback = name,
@@ -571,14 +635,7 @@ impl DriftScriptStrategy {
             Ok(_) => Err(WarmupError::NonemptyReturn),
             Err(_) => Err(WarmupError::Callback),
         };
-        let valid = valid.and_then(|()| {
-            if self.globals_checkpointable() {
-                Ok(())
-            } else {
-                Err(WarmupError::State)
-            }
-        });
-        let committed = self.symbol_state.finish(event, state, valid.is_ok());
+        let committed = self.finish_callback(event, state, valid.is_ok());
         if !committed {
             self.rollback_global_callback(before);
         }
@@ -687,8 +744,7 @@ impl Strategy for DriftScriptStrategy {
                 None
             }
         };
-        let admissible = result.is_some() && self.globals_checkpointable();
-        if self.symbol_state.finish(event, state, admissible) {
+        if self.finish_callback(event, state, result.is_some()) {
             if let Some(params) = params {
                 params.commit();
             }
@@ -765,6 +821,7 @@ impl Strategy for DriftScriptStrategy {
                 state: self.symbol_state.checkpoint()?,
                 globals: GlobalCheckpoint::capture(&self.interpreter, &config.global_names)?,
             };
+            super::checkpoint_budget::encoded_len(&payload, MAX_PAYLOAD_BYTES)?;
             return serde_json::to_string(&payload).map_err(|_| CheckpointError::Payload);
         }
         let config = self
@@ -798,9 +855,10 @@ impl Strategy for DriftScriptStrategy {
             if &payload.config != config {
                 return Err(CheckpointError::Identity);
             }
-            let restored = payload
+            let mut restored = payload
                 .state
                 .restore(&config.scoped.instruments, state.cursor().observed_at)?;
+            restored.cache_checkpoint_sizes()?;
             // All global bytes and target binding mutability are checked before
             // any strategy-owned state is applied to this isolated candidate.
             self.params
@@ -809,6 +867,7 @@ impl Strategy for DriftScriptStrategy {
                 .globals
                 .restore(&self.interpreter, &config.global_names)?;
             self.symbol_state = restored;
+            self.checkpoint_budget_fits(false, None)?;
             return Ok(());
         }
 
@@ -850,6 +909,7 @@ impl Strategy for DriftScriptStrategy {
         // Returning UnknownParam here would require tracking "names
         // this script has ever declared", which `ParamStore`
         // intentionally does not do.
+        self.checkpoint_budget_fits(false, Some((name, value)))?;
         self.params.set(name.to_string(), value);
         Ok(())
     }

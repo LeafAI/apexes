@@ -1,0 +1,41 @@
+// Each write is individually valid. The combined checkpoint can exceed its
+// envelope payload budget. A rejected candidate must not leak any writes.
+export let counter = 0;
+export let marker = "";
+
+function mutate(event, ctx) {
+    counter = counter + 1;
+    ctx.state_set("count", ctx.state_get("count", 0) + 1);
+    let ready = ctx.time.try_cooldown("entry", 1);
+    ctx.indicators.sma("mean", 2, event.price);
+    if (event.price == 2) {
+        ctx.state_set("blob", [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]);
+        marker = "larger global image";
+        param("growth_only", 7);
+    } else if (event.price == 3) {
+        ctx.state_set("blob", 0);
+        marker = "";
+    } else {
+        ctx.state_set("blob", [1]);
+    }
+    return ready;
+}
+
+function on_market_event(event, ctx) {
+    if (!mutate(event, ctx)) { return []; }
+    return [{
+        symbol: event.symbol, venue: event.venue, asset_class: "spot",
+        side: "buy", order_type: "market", quantity: counter,
+    }];
+}
+
+function on_warmup_event(event, ctx) {
+    mutate(event, ctx);
+    return [];
+}
+
+function on_order_outcome(outcome) {
+    counter = counter + 1;
+    marker = "outcome callback growth";
+    param("outcome_only", 8);
+}

@@ -676,3 +676,277 @@ fn legacy_unscoped_native_indicator_behavior_is_unchanged() {
         assert!(s.checkpoint_schema_version().is_none());
     }
 }
+
+fn capacity_fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/scoped_checkpoint_capacity.drift")
+}
+
+fn capacity_strategy(mode: Mode, instruments: &[Instrument]) -> DriftScriptStrategy {
+    strategy_from(mode, instruments, &capacity_fixture(), HashMap::new())
+}
+
+fn capacity_step(
+    s: &mut DriftScriptStrategy,
+    instrument: &Instrument,
+    n: i64,
+    price: i64,
+) -> Vec<OrderIntent> {
+    step(
+        s,
+        &Kind::Trade.event(instrument, n, Decimal::from(price)),
+        Some(instrument),
+        n,
+    )
+}
+
+fn payload_size(s: &DriftScriptStrategy) -> usize {
+    s.checkpoint_payload().unwrap().len()
+}
+
+const LIMIT: usize = checkpoint::MAX_PAYLOAD_BYTES;
+
+// The single ASCII parameter name is not read by the script. Replacing
+// that name with a longer one increases the exact compact JSON byte count
+// by its length delta, with no change to the checkpoint identity.
+fn padded_capacity(
+    instruments: &[Instrument],
+    first: bool,
+    target_size_with_one_byte_padding: usize,
+    extra: usize,
+) -> DriftScriptStrategy {
+    let mut s = capacity_strategy(Mode::Global, instruments);
+    if first {
+        assert_intent(
+            &capacity_step(&mut s, &instruments[0], 1, 1),
+            &instruments[0],
+            dec!(1),
+        );
+    }
+    let size = LIMIT - target_size_with_one_byte_padding + 1 + extra;
+    s.set_param(&"p".repeat(size), Decimal::ONE).unwrap();
+    s
+}
+
+#[test]
+fn v2_admits_exact_payload_limit_and_rejects_one_byte_more() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let instruments = universe();
+    let mut reference = capacity_strategy(Mode::Global, &instruments);
+    reference.set_param("p", Decimal::ONE).unwrap();
+    capacity_step(&mut reference, &instruments[0], 1, 1);
+    let before_size = payload_size(&reference);
+    assert_intent(
+        &capacity_step(&mut reference, &instruments[0], 2, 2),
+        &instruments[0],
+        dec!(2),
+    );
+    let size = payload_size(&reference);
+    assert!(size > before_size + 1);
+    for extra in [0, 1] {
+        let mut actual = padded_capacity(&instruments, true, size, extra);
+        let before = snapshot(&actual, 1);
+        let result = capacity_step(&mut actual, &instruments[0], 2, 2);
+        if extra == 0 {
+            assert_intent(&result, &instruments[0], dec!(2));
+            assert_eq!(payload_size(&actual), LIMIT);
+            assert!(checkpoint::capture(&actual, identity(&actual), cursor(2)).is_ok());
+        } else {
+            assert!(result.is_empty());
+            assert_eq!(snapshot(&actual, 1), before);
+            assert!(!actual.current_params().contains_key("growth_only"));
+            // Retry at the same decision clock with a smaller state image:
+            // the failed stage must not consume its cooldown or globals.
+            assert_intent(
+                &capacity_step(&mut actual, &instruments[0], 2, 3),
+                &instruments[0],
+                dec!(2),
+            );
+            assert!(payload_size(&actual) < LIMIT);
+        }
+    }
+}
+
+#[test]
+fn v2_budget_accounts_for_new_scope_and_replacement_without_double_counting() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let instruments = universe();
+    let mut reference = capacity_strategy(Mode::Global, &instruments);
+    reference.set_param("p", Decimal::ONE).unwrap();
+    capacity_step(&mut reference, &instruments[0], 1, 1);
+    capacity_step(&mut reference, &instruments[1], 2, 2);
+    let target = payload_size(&reference);
+    let mut actual = padded_capacity(&instruments, true, target, 0);
+    assert_intent(
+        &capacity_step(&mut actual, &instruments[1], 2, 2),
+        &instruments[1],
+        dec!(2),
+    );
+    assert_eq!(payload_size(&actual), LIMIT);
+    let full = snapshot(&actual, 2);
+    // A third scope cannot fit; existing entries must not be evicted.
+    assert!(capacity_step(&mut actual, &instruments[2], 3, 1).is_empty());
+    assert_eq!(snapshot(&actual, 2), full);
+    assert_intent(
+        &capacity_step(&mut actual, &instruments[1], 3, 3),
+        &instruments[1],
+        dec!(3),
+    );
+    assert!(payload_size(&actual) < LIMIT);
+    assert!(checkpoint::capture(&actual, identity(&actual), cursor(3)).is_ok());
+}
+
+#[test]
+fn v2_warmup_uses_exact_candidate_budget_and_rolls_back() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let instruments = universe();
+    let mut reference = capacity_strategy(Mode::Global, &instruments);
+    reference.set_param("p", Decimal::ONE).unwrap();
+    capacity_step(&mut reference, &instruments[0], 1, 1);
+    capacity_step(&mut reference, &instruments[0], 2, 2);
+    let size = payload_size(&reference);
+    for extra in [0, 1] {
+        let mut actual = padded_capacity(&instruments, true, size, extra);
+        let before = snapshot(&actual, 1);
+        let event = Kind::Trade.event(&instruments[0], 2, dec!(2));
+        let result = actual.warmup_observation(&event, at(2));
+        if extra == 0 {
+            assert_eq!(result, Ok(()));
+            assert_eq!(payload_size(&actual), LIMIT);
+        } else {
+            assert_eq!(result, Err(WarmupError::State));
+            assert_eq!(snapshot(&actual, 1), before);
+            assert!(!actual.current_params().contains_key("growth_only"));
+            assert_intent(
+                &capacity_step(&mut actual, &instruments[0], 2, 3),
+                &instruments[0],
+                dec!(2),
+            );
+        }
+    }
+}
+
+fn capacity_outcome(s: &mut DriftScriptStrategy, intent: &OrderIntent) {
+    use apexes_strategy::{AttemptStage, OrderOutcome, OrderOutcomeKind};
+    s.on_order_outcome(&OrderOutcome {
+        intent_id: None,
+        at: at(2),
+        stage: AttemptStage::Decision,
+        intent,
+        kind: OrderOutcomeKind::Scheduled,
+    });
+}
+
+#[test]
+fn v2_outcome_budget_accounts_for_globals_and_pending_declarations() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let instruments = universe();
+    let mut reference = capacity_strategy(Mode::Global, &instruments);
+    reference.set_param("p", Decimal::ONE).unwrap();
+    let intent = capacity_step(&mut reference, &instruments[0], 1, 1).remove(0);
+    let before_size = payload_size(&reference);
+    capacity_outcome(&mut reference, &intent);
+    let target = payload_size(&reference);
+    assert!(target > before_size);
+    for extra in [0, 1] {
+        let mut actual = padded_capacity(&instruments, true, target, extra);
+        let before = snapshot(&actual, 1);
+        capacity_outcome(&mut actual, &intent);
+        if extra == 0 {
+            assert_eq!(payload_size(&actual), LIMIT);
+            assert_eq!(actual.current_params()["outcome_only"], dec!(8));
+        } else {
+            assert_eq!(snapshot(&actual, 1), before);
+            assert!(!actual.current_params().contains_key("outcome_only"));
+        }
+    }
+}
+
+#[test]
+fn v2_restore_rebuilds_derived_budget_and_matches_continuation() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let instruments = universe();
+    let mut reference = capacity_strategy(Mode::Global, &instruments);
+    reference.set_param("p", Decimal::ONE).unwrap();
+    capacity_step(&mut reference, &instruments[0], 1, 1);
+    capacity_step(&mut reference, &instruments[1], 2, 2);
+    let target = payload_size(&reference);
+    let mut original = padded_capacity(&instruments, true, target, 0);
+    capacity_step(&mut original, &instruments[1], 2, 2);
+    let saved = snapshot(&original, 2);
+    let mut restored = capacity_strategy(Mode::Global, &instruments);
+    checkpoint::restore(
+        &mut restored,
+        capacity_strategy(Mode::Global, &instruments),
+        &saved,
+        &identity(&original),
+        cursor(2),
+    )
+    .unwrap();
+    assert_eq!(payload_size(&restored), LIMIT);
+    assert_eq!(snapshot(&restored, 2), saved);
+    for (n, instrument, price) in [(3, 2, 1), (4, 1, 3), (5, 0, 2), (6, 1, 2)] {
+        let a = capacity_step(&mut original, &instruments[instrument], n, price);
+        let b = capacity_step(&mut restored, &instruments[instrument], n, price);
+        compare(&a, &b);
+        assert_eq!(snapshot(&original, n), snapshot(&restored, n));
+    }
+}
+
+#[test]
+fn v2_operator_overrides_use_the_same_exact_budget_and_refuse_without_mutation() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let instruments = universe();
+    let mut reference = capacity_strategy(Mode::Global, &instruments);
+    reference.set_param("p", Decimal::ONE).unwrap();
+    let target = payload_size(&reference);
+    let mut actual = padded_capacity(&instruments, false, target, 0);
+    assert_eq!(payload_size(&actual), LIMIT);
+    let before = snapshot(&actual, 1);
+    assert!(actual.set_param("additional", Decimal::ONE).is_err());
+    assert_eq!(snapshot(&actual, 1), before);
+    assert!(!actual.current_params().contains_key("additional"));
+    let key = "p".repeat(LIMIT - target + 1);
+    actual.set_param(&key, dec!(2)).unwrap();
+    assert_eq!(payload_size(&actual), LIMIT);
+    assert_eq!(actual.current_params()[&key], dec!(2));
+    let before = snapshot(&actual, 1);
+    assert!(actual.set_param(&key, dec!(22)).is_err());
+    assert_eq!(snapshot(&actual, 1), before);
+}
+
+#[test]
+fn oversized_initial_v2_image_refused_but_v1_remains_unchanged() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let instruments = universe();
+    let params = HashMap::from([("p".repeat(LIMIT), Decimal::ONE)]);
+    assert!(matches!(
+        DriftScriptStrategy::from_file_with_scoped_global_checkpoints(
+            &capacity_fixture(),
+            params.clone(),
+            &instruments
+        ),
+        Err(apexes_strategy::StrategyError::Checkpoint(
+            checkpoint::CheckpointError::TooLarge
+        ))
+    ));
+    let mut v1 = strategy_from(Mode::Scoped, &instruments, &capacity_fixture(), params);
+    assert_eq!(v1.checkpoint_schema_version(), Some(1));
+    assert!(payload_size(&v1) > LIMIT);
+    assert_intent(
+        &capacity_step(&mut v1, &instruments[0], 1, 1),
+        &instruments[0],
+        dec!(1),
+    );
+    assert_eq!(
+        checkpoint::capture(&v1, identity(&v1), cursor(1)),
+        Err(checkpoint::CheckpointError::TooLarge)
+    );
+}

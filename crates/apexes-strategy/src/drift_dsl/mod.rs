@@ -3,6 +3,7 @@
 //! can author and iterate on strategy logic without a Rust compile cycle.
 
 mod bindings;
+mod checkpoint_budget;
 mod convert;
 mod global_state;
 mod indicators;
