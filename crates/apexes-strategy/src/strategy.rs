@@ -372,7 +372,8 @@ pub struct OrderIntent {
     pub side: Side,
     pub order_type: OrderType,
     pub quantity: Decimal,
-    /// Limit price (`Limit`, `StopLimit` only).
+    /// Limit price (`Limit`, `LimitMaker`, `StopLimit`). For Binance Spot
+    /// `LimitMaker`, this is post-only; on a sell it is the maximum fill price.
     pub price: Option<Decimal>,
     /// Trigger price (`Stop`, `StopLimit` only).
     pub stop_price: Option<Decimal>,

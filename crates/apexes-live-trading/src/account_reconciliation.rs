@@ -127,7 +127,7 @@ fn valid_instrument_scope(instruments: &[Instrument]) -> bool {
 fn valid_exchange_order(order: &SpotOpenOrderEvidence) -> bool {
     let price_shape_valid = match order.order_type {
         OrderType::Market => order.price.is_none() && order.stop_price.is_none(),
-        OrderType::Limit => {
+        OrderType::Limit | OrderType::LimitMaker => {
             order.price.is_some_and(|value| value > Decimal::ZERO) && order.stop_price.is_none()
         }
         OrderType::Stop => {

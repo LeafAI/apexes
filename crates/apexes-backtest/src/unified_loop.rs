@@ -1951,11 +1951,11 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                                 let valid_shape = request.quantity > Decimal::ZERO
                                     && match request.order_type {
                                         OrderType::Market => request.price.is_none(),
-                                        OrderType::Limit => request.price.is_some_and(|price| price > Decimal::ZERO),
+                                        OrderType::Limit | OrderType::LimitMaker => request.price.is_some_and(|price| price > Decimal::ZERO),
                                         _ => false,
                                     };
                                 if !valid_shape {
-                                    handle.set_operator_notice(Some("Manual order refused: use a positive quantity and a valid Market/Limit price combination.".into()));
+                                    handle.set_operator_notice(Some("Manual order refused: use a positive quantity and a valid Market/Limit/LimitMaker price combination.".into()));
                                     tracing::warn!(symbol = %request.symbol, "manual order refused: quantity or order type/price combination is invalid");
                                     continue;
                                 }

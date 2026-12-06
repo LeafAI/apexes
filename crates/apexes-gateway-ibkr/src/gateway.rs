@@ -59,6 +59,9 @@ impl IbkrExecutionGateway {
     pub(crate) fn order_to_ibkr_order_type(order: &Order) -> Result<&'static str, String> {
         match order.order_type {
             apexes_core::OrderType::Limit => Ok("LMT"),
+            apexes_core::OrderType::LimitMaker => {
+                Err("IBKR gateway does not support post-only LimitMaker orders".into())
+            }
             apexes_core::OrderType::Market => Ok("MKT"),
             apexes_core::OrderType::Stop => Ok("STP"),
             apexes_core::OrderType::StopLimit => Ok("STP LMT"),
@@ -195,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn order_to_ibkr_order_type_maps_all_four_types() {
+    fn order_to_ibkr_order_type_maps_supported_types_and_refuses_limit_maker() {
         assert_eq!(
             IbkrExecutionGateway::order_to_ibkr_order_type(&sample_order(
                 OrderType::Limit,
@@ -227,6 +230,13 @@ mod tests {
             ))
             .unwrap(),
             "STP LMT"
+        );
+        assert_eq!(
+            IbkrExecutionGateway::order_to_ibkr_order_type(&sample_order(
+                OrderType::LimitMaker,
+                Side::Sell
+            )),
+            Err("IBKR gateway does not support post-only LimitMaker orders".into())
         );
     }
 

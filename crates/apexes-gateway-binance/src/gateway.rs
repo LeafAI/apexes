@@ -1031,6 +1031,12 @@ impl BinanceExecutionGateway {
         let order_type = match (family, order.order_type) {
             (_, apexes_core::OrderType::Market) => "MARKET",
             (_, apexes_core::OrderType::Limit) => "LIMIT",
+            (ApiFamily::Spot, apexes_core::OrderType::LimitMaker) => "LIMIT_MAKER",
+            (ApiFamily::Futures, apexes_core::OrderType::LimitMaker) => {
+                return GatewayOutcome::Rejected {
+                    reason: "LIMIT_MAKER is Spot-only".into(),
+                };
+            }
             (ApiFamily::Spot, apexes_core::OrderType::Stop) => "STOP_LOSS",
             (ApiFamily::Futures, apexes_core::OrderType::Stop) => "STOP_MARKET",
             (ApiFamily::Spot, apexes_core::OrderType::StopLimit) => "STOP_LOSS_LIMIT",

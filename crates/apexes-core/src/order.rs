@@ -73,6 +73,9 @@ pub enum Side {
 pub enum OrderType {
     Market,
     Limit,
+    /// Post-only limit order. The exchange rejects it if it would take liquidity.
+    /// On Binance Spot, a sell's price is therefore an enforceable maximum fill price.
+    LimitMaker,
     /// Triggers a Market order once `Order.stop_price` is touched.
     Stop,
     /// Triggers a Limit order (at `Order.price`) once `Order.stop_price` is touched.

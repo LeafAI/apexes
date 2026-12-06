@@ -469,6 +469,10 @@ impl MatchingEngine {
                 };
                 self.execute_prepared_limit_checked(order, now, &mut Some(&mut guard))
             }
+            OrderType::LimitMaker => Err(ApexesError::OrderRejected {
+                reason: "post-only LimitMaker orders are not modeled by backtest/paper execution"
+                    .into(),
+            }),
             OrderType::Stop | OrderType::StopLimit => {
                 check(&[], intent.quantity)
                     .map_err(|reason| ApexesError::OrderRejected { reason })?;

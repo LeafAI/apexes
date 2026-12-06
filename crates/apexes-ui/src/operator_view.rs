@@ -241,10 +241,10 @@ fn manual_order_entry(ui: &mut egui::Ui, state: &mut OperatorState, out: &mut Ve
                 ui.end_row();
                 ui.label("Type");
                 egui::ComboBox::from_id_salt("manual_order_type")
-                    .selected_text(if state.manual_order_type == "Limit" {
-                        "Limit"
-                    } else {
-                        "Market"
+                    .selected_text(match state.manual_order_type.as_str() {
+                        "Limit" => "Limit",
+                        "LimitMaker" => "Limit Maker (post-only)",
+                        _ => "Market",
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
@@ -253,13 +253,22 @@ fn manual_order_entry(ui: &mut egui::Ui, state: &mut OperatorState, out: &mut Ve
                             "Market",
                         );
                         ui.selectable_value(&mut state.manual_order_type, "Limit".into(), "Limit");
+                        ui.selectable_value(
+                            &mut state.manual_order_type,
+                            "LimitMaker".into(),
+                            "Limit Maker (post-only)",
+                        );
                     });
                 ui.end_row();
                 ui.label("Quantity");
                 ui.text_edit_singleline(&mut state.manual_order_quantity);
                 ui.end_row();
-                if state.manual_order_type == "Limit" {
-                    ui.label("Limit price");
+                if matches!(state.manual_order_type.as_str(), "Limit" | "LimitMaker") {
+                    ui.label(if state.manual_order_type == "LimitMaker" {
+                        "Maximum execution price"
+                    } else {
+                        "Limit price"
+                    });
                     ui.text_edit_singleline(&mut state.manual_order_price);
                     ui.end_row();
                 }
@@ -269,7 +278,7 @@ fn manual_order_entry(ui: &mut egui::Ui, state: &mut OperatorState, out: &mut Ve
                 .manual_order_quantity
                 .trim()
                 .parse::<rust_decimal::Decimal>();
-            let price = if state.manual_order_type == "Limit" {
+            let price = if matches!(state.manual_order_type.as_str(), "Limit" | "LimitMaker") {
                 state
                     .manual_order_price
                     .trim()
@@ -285,10 +294,10 @@ fn manual_order_entry(ui: &mut egui::Ui, state: &mut OperatorState, out: &mut Ve
                     } else {
                         Side::Buy
                     };
-                    let order_type = if state.manual_order_type == "Limit" {
-                        OrderType::Limit
-                    } else {
-                        OrderType::Market
+                    let order_type = match state.manual_order_type.as_str() {
+                        "Limit" => OrderType::Limit,
+                        "LimitMaker" => OrderType::LimitMaker,
+                        _ => OrderType::Market,
                     };
                     let symbol = state.manual_order_symbol.clone();
                     match state.request_manual_order(&symbol, side, order_type, quantity, price) {

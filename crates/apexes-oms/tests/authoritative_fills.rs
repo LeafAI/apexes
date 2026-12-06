@@ -686,7 +686,7 @@ async fn third_asset_fee_reservation_is_fresh_conservative_and_persisted() {
 
 #[tokio::test]
 #[ignore]
-async fn third_asset_sell_fee_refuses_without_maximum_execution_price_bound() {
+async fn third_asset_sell_fee_requires_and_reserves_maker_execution_price_cap() {
     let fixture = Fixture::new().await;
     let mut manager = fixture.manager().await;
     fixture
@@ -700,13 +700,118 @@ async fn third_asset_sell_fee_refuses_without_maximum_execution_price_bound() {
     sell.side = Side::Sell;
     assert!(
         manager
-            .submit_child_order(sell)
+            .submit_child_order(sell.clone())
             .await
             .unwrap_err()
             .to_string()
-            .contains("maximum execution-price bound")
+            .contains("post-only LimitMaker maximum execution-price bound")
     );
+    // An ordinary LIMIT sell has a minimum execution price, not a maximum.
+    sell.order_type = OrderType::Limit;
+    sell.price = Some(dec!(110));
+    assert!(manager.submit_child_order(sell.clone()).await.is_err());
+
+    // Seed strategy-owned BTC from an authoritative buy fill, then require
+    // the post-only price itself to bound the possible third-asset fee.
+    fixture.gateway.set_spot_discounted_rate(dec!(0.0015));
+    let bought = submit(&mut manager).await;
+    fixture
+        .gateway
+        .set_exchange_state(bought, OrderStatus::Filled);
+    let mut seed = fill("maker-seed", dec!(3), 0);
+    seed.fee = dec!(0.001);
+    seed.fee_currency = Some("BNB".into());
+    fixture.gateway.set_fills_for_order(bought, vec![seed]);
+    manager.reconcile().await.unwrap();
+    acknowledge(&mut manager, 1).await;
+
+    sell.order_type = OrderType::LimitMaker;
+    sell.quantity = dec!(2);
+    let sold = manager.submit_child_order(sell).await.unwrap();
+    let pool = PgPool::connect(&fixture.url).await.unwrap();
+    let reservation: (String, Decimal, Decimal, Decimal) = sqlx::query_as(
+        "SELECT order_type,price,reserved_reference_price,reserved_discount_amount FROM orders WHERE id=$1",
+    )
+    .bind(sold.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        reservation,
+        ("LimitMaker".into(), dec!(110), dec!(110), dec!(0.0011))
+    );
+    let mut exact_cap_fill = fill("maker-exact-cap", dec!(2), 0);
+    exact_cap_fill.price = dec!(110);
+    exact_cap_fill.fee = dec!(0.001);
+    exact_cap_fill.fee_currency = Some("BNB".into());
+    fixture
+        .gateway
+        .set_exchange_state(sold, OrderStatus::Filled);
+    fixture
+        .gateway
+        .set_fills_for_order(sold, vec![exact_cap_fill]);
+    manager.reconcile().await.unwrap();
+    let exact_cap_breach: bool =
+        sqlx::query_scalar("SELECT reservation_breached FROM orders WHERE id=$1")
+            .bind(sold.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!exact_cap_breach);
     drop(manager);
+    pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn limit_maker_sell_fill_above_price_cap_latches_durable_reservation_breach() {
+    let fixture = Fixture::new().await;
+    let mut manager = fixture.manager().await;
+    fixture
+        .gateway
+        .set_spot_commission(dec!(0.002), Some("BNB"));
+    fixture.gateway.set_spot_discounted_rate(dec!(0.0015));
+    fixture
+        .gateway
+        .set_spot_discount_balance(dec!(1), dec!(300), Utc::now());
+    fixture.gateway.set_spot_sell_inventory("BTC", dec!(10));
+
+    let bought = submit(&mut manager).await;
+    fixture
+        .gateway
+        .set_exchange_state(bought, OrderStatus::Filled);
+    let mut seed = fill("cap-seed", dec!(3), 0);
+    seed.fee = dec!(0.001);
+    seed.fee_currency = Some("BNB".into());
+    fixture.gateway.set_fills_for_order(bought, vec![seed]);
+    manager.reconcile().await.unwrap();
+    acknowledge(&mut manager, 1).await;
+
+    let mut sell = intent();
+    sell.side = Side::Sell;
+    sell.order_type = OrderType::LimitMaker;
+    sell.quantity = dec!(2);
+    sell.price = Some(dec!(110));
+    let id = manager.submit_child_order(sell).await.unwrap();
+    let mut execution = fill("cap-overrun", dec!(2), 0);
+    execution.price = dec!(110.01);
+    execution.fee = dec!(0.001);
+    execution.fee_currency = Some("BNB".into());
+    fixture.gateway.set_exchange_state(id, OrderStatus::Filled);
+    fixture.gateway.set_fills_for_order(id, vec![execution]);
+    manager.reconcile().await.unwrap();
+
+    let pool = PgPool::connect(&fixture.url).await.unwrap();
+    let breached: bool = sqlx::query_scalar("SELECT reservation_breached FROM orders WHERE id=$1")
+        .bind(id.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(breached);
+    assert!(fixture.health.is_engaged());
+    drop(manager);
+    pool.close().await;
     fixture.cleanup().await;
 }
 

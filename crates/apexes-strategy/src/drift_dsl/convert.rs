@@ -301,10 +301,11 @@ fn parse_order_type(s: &str, fn_name: &str) -> Result<OrderType, String> {
     match s.to_ascii_lowercase().as_str() {
         "market" => Ok(OrderType::Market),
         "limit" => Ok(OrderType::Limit),
+        "limit_maker" => Ok(OrderType::LimitMaker),
         "stop" => Ok(OrderType::Stop),
         "stop_limit" => Ok(OrderType::StopLimit),
         other => Err(format!(
-            "{fn_name}: unknown order_type {other:?} (expected \"market\", \"limit\", \"stop\", or \"stop_limit\")"
+            "{fn_name}: unknown order_type {other:?} (expected \"market\", \"limit\", \"limit_maker\", \"stop\", or \"stop_limit\")"
         )),
     }
 }
@@ -381,7 +382,9 @@ pub fn order_intents_from_drift_value(value: DriftValue) -> Result<Vec<OrderInte
                 .transpose()?;
 
             match order_type {
-                OrderType::Limit | OrderType::StopLimit if price.is_none() => {
+                OrderType::Limit | OrderType::LimitMaker | OrderType::StopLimit
+                    if price.is_none() =>
+                {
                     return Err(format!(
                         "{FN}[{i}]: order_type {order_type:?} requires a \"price\" field"
                     ));
@@ -599,6 +602,22 @@ mod tests {
         ])]);
         let intents = order_intents_from_drift_value(value).unwrap();
         assert_eq!(intents[0].order_type, OrderType::Limit);
+        assert_eq!(intents[0].price, Some(dec!(65000)));
+    }
+
+    #[test]
+    fn valid_limit_maker_order_intent_with_price_parses() {
+        let value = DriftValue::Array(vec![drift_object(&[
+            ("symbol", string_value("BTCUSDT")),
+            ("venue", string_value("binance")),
+            ("asset_class", string_value("spot")),
+            ("side", string_value("sell")),
+            ("order_type", string_value("limit_maker")),
+            ("quantity", DriftValue::Number(1.0)),
+            ("price", DriftValue::Number(65000.0)),
+        ])]);
+        let intents = order_intents_from_drift_value(value).unwrap();
+        assert_eq!(intents[0].order_type, OrderType::LimitMaker);
         assert_eq!(intents[0].price, Some(dec!(65000)));
     }
 

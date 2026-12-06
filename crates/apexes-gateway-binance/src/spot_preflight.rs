@@ -68,7 +68,11 @@ fn conform_shape(intent: &mut OrderIntent, row: &Value) -> Result<(), String> {
     let kind = match (intent.order_type, intent.price) {
         (OrderType::Market, None) => "MARKET",
         (OrderType::Limit, Some(_)) => "LIMIT",
-        _ => return Err("managed spot preflight supports market and limit orders only".into()),
+        (OrderType::LimitMaker, Some(_)) => "LIMIT_MAKER",
+        _ => return Err(
+            "managed spot preflight supports market, limit and post-only LimitMaker orders only"
+                .into(),
+        ),
     };
     if row["status"] != "TRADING"
         || row["isSpotTradingAllowed"] != true
@@ -107,7 +111,8 @@ fn conform_shape(intent: &mut OrderIntent, row: &Value) -> Result<(), String> {
     }
     if let Some(price) = intent.price {
         let p = filter(row, "PRICE_FILTER")?;
-        let price = round_step(price, number(p, "tickSize")?, intent.side == Side::Sell)?;
+        let round_up = intent.side == Side::Sell && intent.order_type != OrderType::LimitMaker;
+        let price = round_step(price, number(p, "tickSize")?, round_up)?;
         intent.price = Some(price);
         bounds(
             price,
