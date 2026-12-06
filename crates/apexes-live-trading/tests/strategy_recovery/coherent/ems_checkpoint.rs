@@ -20,6 +20,7 @@ struct EmsBoundaryProbe {
     terminal_seen: bool,
     stop: Option<oneshot::Sender<()>>,
     callback_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    market_trade_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl EmsBoundaryProbe {
@@ -33,11 +34,17 @@ impl EmsBoundaryProbe {
             terminal_seen: false,
             stop,
             callback_count: None,
+            market_trade_count: None,
         }
     }
 
     fn with_callback_counter(mut self, counter: Arc<std::sync::atomic::AtomicUsize>) -> Self {
         self.callback_count = Some(counter);
+        self
+    }
+
+    fn with_market_trade_counter(mut self, counter: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        self.market_trade_count = Some(counter);
         self
     }
 
@@ -59,6 +66,11 @@ impl EmsBoundaryProbe {
 
 impl Strategy for EmsBoundaryProbe {
     fn on_market_event(&mut self, event: &MarketEvent, _: &StrategyContext) -> Vec<OrderIntent> {
+        if matches!(event, MarketEvent::Trade(_))
+            && let Some(counter) = &self.market_trade_count
+        {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if self.submitted || !matches!(event, MarketEvent::Trade(_)) {
             return Vec::new();
         }
@@ -740,9 +752,17 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     )
     .expect("coherent receipt is independently selected");
     let restored_callback_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let restored_market_trade_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop_market_trade_count = restored_market_trade_count.clone();
     let (stop, receiver) = oneshot::channel();
     let stop_driver = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while stop_market_trade_count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the restored market feed must deliver a trade before checkpoint stop");
         let _ = stop.send(());
     });
     let (restored_report, next_receipt, next_capture) = tokio::time::timeout(
@@ -753,7 +773,8 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
             StrategyStartup::RestoreCoherent {
                 active: EmsBoundaryProbe::new(None),
                 candidate: EmsBoundaryProbe::new(None)
-                    .with_callback_counter(restored_callback_count.clone()),
+                    .with_callback_counter(restored_callback_count.clone())
+                    .with_market_trade_counter(restored_market_trade_count.clone()),
                 selection: Box::new(coherent_selection.clone()),
             },
             manager,
