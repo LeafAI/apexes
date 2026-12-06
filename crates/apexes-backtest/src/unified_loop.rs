@@ -5744,6 +5744,407 @@ mod tests {
         ));
     }
 
+    #[derive(Default)]
+    struct RestartCounterStrategy {
+        callbacks: u64,
+    }
+
+    impl Strategy for RestartCounterStrategy {
+        fn on_market_event(
+            &mut self,
+            event: &MarketEvent,
+            _: &StrategyContext,
+        ) -> Vec<OrderIntent> {
+            self.callbacks += 1;
+            if !matches!(event, MarketEvent::Trade(_)) {
+                return Vec::new();
+            }
+            vec![OrderIntent {
+                reduce_only: false,
+                symbol: "BTCUSDT".into(),
+                venue: apexes_core::Venue::Binance,
+                asset_class: AssetClass::Spot,
+                side: Side::Buy,
+                order_type: apexes_core::OrderType::Market,
+                quantity: dec!(0.01),
+                price: None,
+                stop_price: None,
+                execution_algo: None,
+                routing: OrderRouting::Fixed,
+                leverage: None,
+                margin_mode: None,
+            }]
+        }
+        fn checkpoint_schema_version(&self) -> Option<u32> {
+            Some(1)
+        }
+        fn checkpoint_payload(
+            &self,
+        ) -> Result<String, apexes_strategy::checkpoint::CheckpointError> {
+            Ok(self.callbacks.to_string())
+        }
+        fn restore_checkpoint(
+            &mut self,
+            state: &apexes_strategy::checkpoint::ValidatedState<'_>,
+        ) -> Result<(), apexes_strategy::checkpoint::CheckpointError> {
+            self.callbacks = state
+                .payload()
+                .parse()
+                .map_err(|_| apexes_strategy::checkpoint::CheckpointError::Payload)?;
+            Ok(())
+        }
+    }
+
+    struct CheckpointCaptureExecutor {
+        predecessor: apexes_strategy::checkpoint::CheckpointReceipt,
+        event_price: Decimal,
+        published: Arc<Mutex<Option<(Vec<u8>, Vec<u8>)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl OrderExecutor for CheckpointCaptureExecutor {
+        async fn submit(
+            &self,
+            intent: &OrderIntent,
+            _: &HashMap<String, Position>,
+            _: &HashMap<String, Decimal>,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<(apexes_core::Order, Vec<Fill>), ApexesError> {
+            let order_id = OrderId(uuid::Uuid::new_v4());
+            let fill = Fill {
+                id: apexes_core::FillId(uuid::Uuid::new_v4()),
+                order_id,
+                symbol: intent.symbol.clone(),
+                venue: intent.venue,
+                side: intent.side,
+                price: self.event_price,
+                quantity: intent.quantity,
+                fee: dec!(0.01),
+                fee_currency: Some("USDT".into()),
+                filled_at: now,
+                leverage: intent.leverage,
+                margin_mode: intent.margin_mode,
+            };
+            let order = apexes_core::Order {
+                reduce_only: intent.reduce_only,
+                id: order_id,
+                exchange_order_id: Some("restart-qualification".into()),
+                symbol: intent.symbol.clone(),
+                venue: intent.venue,
+                asset_class: intent.asset_class,
+                side: intent.side,
+                order_type: intent.order_type,
+                quantity: intent.quantity,
+                price: intent.price,
+                stop_price: intent.stop_price,
+                leverage: intent.leverage,
+                margin_mode: intent.margin_mode,
+                filled_quantity: intent.quantity,
+                status: apexes_core::OrderStatus::Filled,
+                created_at: now,
+                updated_at: now,
+            };
+            Ok((order, vec![fill]))
+        }
+        fn on_market_event(&self, _: &MarketEvent) -> Vec<(OrderId, Vec<Fill>)> {
+            Vec::new()
+        }
+        async fn open_orders(&self) -> HashMap<OrderId, apexes_core::Order> {
+            HashMap::new()
+        }
+        fn checkpoint_predecessor(&self) -> Option<apexes_strategy::checkpoint::CheckpointReceipt> {
+            Some(self.predecessor.clone())
+        }
+        async fn publish_completed_checkpoint_with_capture(
+            &self,
+            _: &apexes_strategy::checkpoint::CheckpointReceipt,
+            _: apexes_strategy::checkpoint::StateCursor,
+            _: u64,
+            envelope: &[u8],
+            capture: &[u8],
+        ) -> Result<(), ApexesError> {
+            *self.published.lock().unwrap() = Some((envelope.to_vec(), capture.to_vec()));
+            Ok(())
+        }
+    }
+
+    fn restart_identity() -> apexes_strategy::checkpoint::StateIdentity {
+        apexes_strategy::checkpoint::StateIdentity {
+            strategy: "restart-counter".into(),
+            revision: "test-v1".into(),
+            config_sha256: "a".repeat(64),
+            scope: "paper:restart-qualification:BTCUSDT".into(),
+            payload_version: 1,
+        }
+    }
+
+    async fn run_checkpointed_restart_loop(
+        strategy: RestartCounterStrategy,
+        snapshot: &crate::ledger_restore::LedgerRestoreSnapshot,
+        predecessor: apexes_strategy::checkpoint::CheckpointReceipt,
+        initial_price: Decimal,
+        event_price: Decimal,
+        timestamp: chrono::DateTime<Utc>,
+    ) -> (
+        crate::observation_receipt::CapturedObservations,
+        Vec<u8>,
+        apexes_strategy::checkpoint::CheckpointReceipt,
+        BacktestReport,
+    ) {
+        use crate::continued_timer_capture::NoExecution;
+        use crate::order_executor_adapter::NeverFillSupplementalFillSource;
+
+        let config = UnifiedLoopConfig {
+            instruments: vec![btcusdt_spot_instrument()],
+            initial_balances: HashMap::new(),
+            initial_positions: HashMap::new(),
+            initial_prices: HashMap::from([("BTCUSDT".to_string(), initial_price)]),
+            funding_rate_bps: None,
+            risk_free_return: Decimal::ZERO,
+            risk_checker: None,
+            margin_tiers: HashMap::new(),
+            market_condition_config: None,
+            control: None,
+            symbol_rules: HashMap::new(),
+        };
+        let published = Arc::new(Mutex::new(None));
+        let executor = Arc::new(CheckpointCaptureExecutor {
+            predecessor: predecessor.clone(),
+            event_price,
+            published: Arc::clone(&published),
+        });
+        let mut observations = None;
+        let report = run_unified_event_loop_with_ledger_restore_snapshot(
+            config,
+            futures::stream::iter(vec![trade_event(event_price, timestamp)]),
+            BacktestClock::new(ReplaySpeed::AsFastAsPossible),
+            executor,
+            Arc::new(NoExecution),
+            NeverFillSupplementalFillSource,
+            Arc::new(NoExecution),
+            strategy,
+            None,
+            None,
+            snapshot,
+            Some(&mut observations),
+        )
+        .await
+        .expect("completed event must publish checkpoint and observation capture");
+        let observations = observations.expect("captured observation output");
+        let (envelope, capture_bytes) = published
+            .lock()
+            .unwrap()
+            .take()
+            .expect("checkpoint publication acknowledged");
+        assert_eq!(capture_bytes, observations.encode_durable().unwrap());
+        let decoded = crate::observation_receipt::CapturedObservations::decode_durable(
+            &capture_bytes,
+            predecessor.cursor,
+            observations.receipt.through,
+        )
+        .expect("durable capture verifies against its cursor pair");
+        assert_eq!(decoded, observations);
+        let receipt = apexes_strategy::checkpoint::verify_checkpoint(
+            &envelope,
+            &predecessor.identity,
+            observations.receipt.through,
+        )
+        .expect("strategy checkpoint verifies against the published observation boundary");
+        (observations, envelope, receipt, report)
+    }
+
+    #[tokio::test]
+    async fn three_fresh_loop_invocations_restore_strategy_and_spot_ledger_in_sequence() {
+        let identity = restart_identity();
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 7, 1, 0, 0).unwrap();
+        let cursor0 = apexes_strategy::checkpoint::StateCursor {
+            ordinal: 1,
+            observed_at: t0 - Duration::seconds(1),
+        };
+        let seed_bytes = apexes_strategy::checkpoint::capture(
+            &RestartCounterStrategy::default(),
+            identity.clone(),
+            cursor0,
+        )
+        .unwrap();
+        let mut predecessor =
+            apexes_strategy::checkpoint::verify_checkpoint(&seed_bytes, &identity, cursor0)
+                .unwrap();
+
+        let instrument = btcusdt_spot_instrument();
+        let opening = PortfolioLedger::new(
+            HashMap::from([(instrument.symbol.clone(), instrument)]),
+            HashMap::from([
+                ("BTC".to_string(), dec!(1)),
+                ("USDT".to_string(), dec!(100000)),
+            ]),
+        );
+        let mut ledger_snapshot = crate::ledger_restore::LedgerRestoreSnapshot::from_evidence(
+            &opening.inspect_evidence().unwrap(),
+        )
+        .unwrap();
+        let mut strategy = Some(RestartCounterStrategy::default());
+        let mut strategy_checkpoint_bytes = seed_bytes;
+        let mut prior_capture: Option<crate::observation_receipt::CapturedObservations> = None;
+
+        for (index, price) in [dec!(41000), dec!(42000), dec!(43000)]
+            .into_iter()
+            .enumerate()
+        {
+            if index > 0 {
+                let mut corrupted_checkpoint = strategy_checkpoint_bytes.clone();
+                let last = corrupted_checkpoint.last_mut().unwrap();
+                *last ^= 1;
+                assert!(
+                    apexes_strategy::checkpoint::restore(
+                        &mut RestartCounterStrategy::default(),
+                        RestartCounterStrategy::default(),
+                        &corrupted_checkpoint,
+                        &identity,
+                        predecessor.cursor,
+                    )
+                    .is_err(),
+                    "a modified strategy checkpoint must refuse restart"
+                );
+                let mut restored = RestartCounterStrategy::default();
+                apexes_strategy::checkpoint::restore(
+                    &mut restored,
+                    RestartCounterStrategy::default(),
+                    &strategy_checkpoint_bytes,
+                    &identity,
+                    predecessor.cursor,
+                )
+                .unwrap();
+                assert_eq!(restored.callbacks, index as u64);
+                strategy = Some(restored);
+            }
+            let timestamp = t0 + Duration::seconds(index as i64);
+            let initial_price = dec!(40000) + Decimal::from(index) * dec!(1000);
+            let prior_fill_notional = [dec!(41000), dec!(42000), dec!(43000)]
+                .into_iter()
+                .take(index)
+                .map(|fill_price| dec!(0.01) * fill_price)
+                .sum::<Decimal>();
+            let opening_btc = dec!(1) + dec!(0.01) * Decimal::from(index);
+            let opening_usdt =
+                dec!(100000) - prior_fill_notional - dec!(0.01) * Decimal::from(index);
+            let expected_pnl = opening_btc * (price - initial_price) - dec!(0.01);
+            let expected_equity = opening_usdt + opening_btc * initial_price + expected_pnl;
+            let (capture, envelope, receipt, report) = run_checkpointed_restart_loop(
+                strategy
+                    .take()
+                    .expect("fresh strategy candidate per loop process"),
+                &ledger_snapshot,
+                predecessor.clone(),
+                initial_price,
+                price,
+                timestamp,
+            )
+            .await;
+            assert_eq!(capture.receipt.through.ordinal, index as u64 + 2);
+            assert_eq!(report.trades.len(), 1);
+            assert_eq!(report.trades[0].side, Side::Buy);
+            assert_eq!(report.trades[0].price, price);
+            assert_eq!(report.equity_curve.last().unwrap().1, expected_equity);
+            assert_eq!(report.overall.total_pnl, expected_pnl);
+            if let Some(previous) = &prior_capture {
+                previous
+                    .qualify_ledger_handoff(&capture)
+                    .expect("successive loop captures must prove exact causal ledger handoff");
+            }
+            let mut corrupted = capture.clone();
+            corrupted.records[0].cursor.ordinal += 1;
+            assert!(
+                crate::ledger_restore::LedgerRestoreSnapshot::from_captured_observations(
+                    &corrupted
+                )
+                .is_err(),
+                "a corrupted observation receipt cannot be promoted",
+            );
+            let closing = capture.ledger.as_ref().expect("closing ledger evidence");
+            ledger_snapshot =
+                crate::ledger_restore::LedgerRestoreSnapshot::from_captured_observations(&capture)
+                    .expect("only a fully validated capture can seed the next loop process");
+            let mut missing_closing_ledger = capture.clone();
+            missing_closing_ledger.ledger = None;
+            assert!(
+                crate::ledger_restore::LedgerRestoreSnapshot::from_captured_observations(
+                    &missing_closing_ledger
+                )
+                .is_err()
+            );
+            let mut incomplete_fee_capture = capture.clone();
+            incomplete_fee_capture
+                .ledger
+                .as_mut()
+                .unwrap()
+                .fee_valuation
+                .as_mut()
+                .unwrap()
+                .decisions = None;
+            assert!(
+                crate::ledger_restore::LedgerRestoreSnapshot::from_captured_observations(
+                    &incomplete_fee_capture
+                )
+                .is_err()
+            );
+            assert_eq!(
+                closing.positions[0].quantity,
+                dec!(0.01) * Decimal::from(index + 1)
+            );
+            let expected_btc_balance = dec!(1) + dec!(0.01) * Decimal::from(index + 1);
+            let executed_notional = [dec!(41000), dec!(42000), dec!(43000)]
+                .into_iter()
+                .take(index + 1)
+                .map(|fill_price| dec!(0.01) * fill_price)
+                .sum::<Decimal>();
+            let expected_usdt_balance =
+                dec!(100000) - executed_notional - dec!(0.01) * Decimal::from(index + 1);
+            assert_eq!(
+                closing
+                    .balances
+                    .iter()
+                    .find(|(asset, _)| asset == "BTC")
+                    .map(|(_, value)| *value),
+                Some(expected_btc_balance)
+            );
+            assert_eq!(
+                closing
+                    .balances
+                    .iter()
+                    .find(|(asset, _)| asset == "USDT")
+                    .map(|(_, value)| *value),
+                Some(expected_usdt_balance)
+            );
+            assert_eq!(
+                closing
+                    .fee_valuation
+                    .as_ref()
+                    .unwrap()
+                    .decisions
+                    .as_ref()
+                    .unwrap()
+                    .len(),
+                index + 1,
+                "fee attribution decisions must survive each restart",
+            );
+            predecessor = receipt;
+            strategy_checkpoint_bytes = envelope;
+            prior_capture = Some(capture);
+        }
+
+        let mut final_strategy = RestartCounterStrategy::default();
+        apexes_strategy::checkpoint::restore(
+            &mut final_strategy,
+            RestartCounterStrategy::default(),
+            &strategy_checkpoint_bytes,
+            &identity,
+            predecessor.cursor,
+        )
+        .unwrap();
+        assert_eq!(final_strategy.callbacks, 3);
+    }
+
     /// Buys 1 BTC spot on EVERY market event (not just once) -- used to
     /// distinguish "strategy dispatch happened" from "strategy dispatch
     /// was skipped because the session was paused".

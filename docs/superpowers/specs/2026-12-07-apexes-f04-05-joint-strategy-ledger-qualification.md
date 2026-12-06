@@ -100,3 +100,23 @@ runtime state before any startup authority can be expanded.
   and initializing the executor, OMS, EMS, risk state, callback watermarks and
   external account state. The API does not publish or consume a durable claim,
   and is not wired into live startup.
+
+
+## Repeated shared-loop restart qualification
+
+- A test executor may publish the loop's strategy checkpoint envelope and
+  complete durable observation capture at each acknowledged boundary. A fresh
+  strategy candidate must restore from the exact envelope/receipt pair, and a
+  new loop invocation must restore its Spot ledger from the prior capture's
+  validated closing ledger.
+- Each next invocation's actual opening ledger evidence must equal the prior
+  invocation's closing ledger evidence. The test sequence spans three fresh
+  strategy/executor/loop instances, executes one Spot fill per invocation,
+  preserves fee decisions and BTC/USDT balances, advances observation cursors,
+  and round-trips the exact retained capture bytes.
+- `LedgerRestoreSnapshot::from_captured_observations` validates the complete
+  retained capture before promoting its closing ledger, and refuses a modified
+  observation receipt, missing closing evidence or incomplete fee-decision
+  history. A modified strategy checkpoint also refuses restoration. This is
+  repeatable in-process isolation evidence, not an OS-process crash test or
+  proof of strategy callback progression between independently supplied snapshots.
