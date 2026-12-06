@@ -49,6 +49,18 @@ evidence, invalid instrument scope, fill-prefix mismatch, and any closing ledger
 difference. A strategy candidate that restores successfully is dropped if any
 ledger segment fails; no partially prepared chain is returned.
 
+## Funding settlement application prefixes
+
+- When a retained funding settlement is produced while observation capture is
+  active, it records the number of fills already applied and the zero-based
+  index of the market observation that triggered settlement. The count is
+  pre-event: fills applied by the same event are not included.
+- Capture validation binds the settlement timestamp to that exact observation
+  and verifies the count against retained fill-observation prefixes. Partial
+  metadata is rejected; legacy settlements with both fields absent remain
+  readable. This records local causal ordering, not authoritative funding
+  rates, venue attestation, or completeness of the external funding source.
+
 ## Trust boundary
 
 This is joint offline candidate preparation, not an atomic live commit or proof
@@ -66,23 +78,6 @@ prove external account/funding/deposit/withdrawal completeness, or authorize
 risk progression, startup claims, or live orders. A later milestone must define
 and test the durable atomic commit boundary across strategy, ledger, OMS/EMS and
 runtime state before any startup authority can be expanded.
-
-
-## Shared event-loop ledger application
-
-- The shared event loop may be invoked with a `LedgerRestoreSnapshot`. It must
-  restore the snapshot against the exact configured instrument set before
-  processing any market event, and reject a simultaneous `initial_balances` or
-  `initial_positions` seed rather than silently merging two state sources.
-- The restored balances become the loop's starting-balance baseline and the
-  restored ledger itself is used for all subsequent event accounting, equity,
-  and observation paths. Missing fee-decision history or a mismatched scope
-  fails before event processing.
-- This applies only the local portfolio accounting projection for one loop
-  invocation. The caller remains responsible for independently reconciling
-  and initializing the executor, OMS, EMS, risk state, callback watermarks and
-  external account state. The API does not publish or consume a durable claim,
-  and is not wired into live startup.
 
 
 ## Shared event-loop ledger application
