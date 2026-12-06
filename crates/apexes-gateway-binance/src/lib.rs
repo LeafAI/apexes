@@ -13,6 +13,7 @@ pub mod config;
 pub mod error;
 pub mod futures_demo_account;
 pub mod futures_demo_rules;
+pub mod futures_demo_user_stream;
 pub mod gateway;
 pub mod rest;
 pub mod signing;
