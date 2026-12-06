@@ -56,10 +56,29 @@ pub struct ObservedFundingSourceReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acquisition_method: Option<String>,
     pub raw_response: String,
+    /// Empty on older receipts; when present, exactly one reference per policy row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_responses: Vec<ObservedFundingReferenceReceipt>,
+}
+
+/// Independently retained mark-price candle response for one funding boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedFundingReferenceReceipt {
+    pub symbol: String,
+    pub boundary: DateTime<Utc>,
+    pub endpoint: String,
+    pub http_status: u16,
+    pub response_sha256: String,
+    pub response_bytes: u64,
+    pub retrieved_started_at: DateTime<Utc>,
+    pub retrieved_completed_at: DateTime<Utc>,
+    pub raw_response: String,
 }
 
 pub const MAX_FUNDING_SOURCE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_FUNDING_TLS_CERTIFICATE_BYTES: usize = 64 * 1024;
+pub const MAX_FUNDING_REFERENCE_RESPONSE_BYTES: usize = 1024 * 1024;
 const BINANCE_FUNDING_ENDPOINT: &str = "https://fapi.binance.com/fapi/v1/fundingRate?";
 
 #[derive(Deserialize)]
@@ -167,6 +186,159 @@ fn parse_binance_funding_response(bytes: &[u8]) -> Result<Vec<FundingObservation
     Ok(observations)
 }
 
+fn reference_endpoint_matches(endpoint: &str, symbol: &str, boundary: DateTime<Utc>) -> bool {
+    if endpoint.len() > 2048
+        || !endpoint.starts_with("https://fapi.binance.com/fapi/v1/markPriceKlines?")
+        || endpoint.chars().any(char::is_control)
+        || endpoint.contains('#')
+    {
+        return false;
+    }
+    let Some((_, query)) = endpoint.split_once('?') else {
+        return false;
+    };
+    let mut values = std::collections::BTreeMap::new();
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return false;
+        };
+        if values.insert(key, value).is_some() {
+            return false;
+        }
+    }
+    let start = boundary.timestamp_millis();
+    values.len() == 5
+        && values.get("symbol").copied() == Some(symbol)
+        && values.get("interval").copied() == Some("1m")
+        && values.get("startTime").and_then(|v| v.parse::<i64>().ok()) == Some(start)
+        && values.get("endTime").and_then(|v| v.parse::<i64>().ok()) == Some(start + 60_000)
+        && values.get("limit").and_then(|v| v.parse::<u8>().ok()) == Some(2)
+}
+
+fn mark_reference_range(
+    bytes: &[u8],
+    boundary: DateTime<Utc>,
+) -> Result<(Decimal, Decimal), ApexesError> {
+    if bytes.is_empty() || bytes.len() > MAX_FUNDING_REFERENCE_RESPONSE_BYTES {
+        return Err(invalid(
+            "mark-price reference response is empty or exceeds the byte limit",
+        ));
+    }
+    let rows: Vec<Vec<serde_json::Value>> = serde_json::from_slice(bytes)
+        .map_err(|_| invalid("invalid Binance mark-price kline JSON"))?;
+    if rows.len() != 2 {
+        return Err(invalid(
+            "mark-price reference must contain exactly two one-minute candles",
+        ));
+    }
+    let mut first_range = None;
+    for (index, row) in rows.iter().enumerate() {
+        let open = boundary.timestamp_millis() + index as i64 * 60_000;
+        if row.len() < 7 || row[0].as_i64() != Some(open) || row[6].as_i64() != Some(open + 59_999)
+        {
+            return Err(invalid(
+                "mark-price candle timestamps do not match the requested reference window",
+            ));
+        }
+        let high = Decimal::from_str(
+            row[2]
+                .as_str()
+                .ok_or_else(|| invalid("missing mark candle high"))?,
+        )
+        .map_err(|_| invalid("invalid mark candle high"))?;
+        let low = Decimal::from_str(
+            row[3]
+                .as_str()
+                .ok_or_else(|| invalid("missing mark candle low"))?,
+        )
+        .map_err(|_| invalid("invalid mark candle low"))?;
+        if low <= Decimal::ZERO || high < low {
+            return Err(invalid("invalid mark-price candle range"));
+        }
+        if index == 0 {
+            first_range = Some((low, high));
+        }
+    }
+    first_range.ok_or_else(|| invalid("missing first mark-price candle"))
+}
+
+impl ObservedFundingReferenceReceipt {
+    pub fn from_binance_mark_price_klines_response(
+        symbol: impl Into<String>,
+        boundary: DateTime<Utc>,
+        endpoint: impl Into<String>,
+        http_status: u16,
+        raw_response: &[u8],
+        retrieved_started_at: DateTime<Utc>,
+        retrieved_completed_at: DateTime<Utc>,
+    ) -> Result<Self, ApexesError> {
+        let symbol = symbol.into();
+        let endpoint = endpoint.into();
+        if symbol.is_empty()
+            || symbol.len() > 128
+            || !symbol
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            || boundary.timestamp().rem_euclid(28_800) != 0
+            || boundary.timestamp_subsec_nanos() != 0
+            || http_status != 200
+            || retrieved_started_at > retrieved_completed_at
+            || !reference_endpoint_matches(&endpoint, &symbol, boundary)
+        {
+            return Err(invalid(
+                "invalid mark-price reference identity, route, status or retrieval interval",
+            ));
+        }
+        mark_reference_range(raw_response, boundary)?;
+        let raw_response = std::str::from_utf8(raw_response)
+            .map_err(|_| invalid("mark-price response is not UTF-8 JSON"))?
+            .to_owned();
+        let receipt = Self {
+            symbol,
+            boundary,
+            endpoint,
+            http_status,
+            response_sha256: digest(raw_response.as_bytes()),
+            response_bytes: raw_response.len() as u64,
+            retrieved_started_at,
+            retrieved_completed_at,
+            raw_response,
+        };
+        Ok(receipt)
+    }
+
+    fn validate_for_observation(
+        &self,
+        observation: &FundingObservation,
+    ) -> Result<(), ApexesError> {
+        if self.symbol != observation.symbol
+            || self.boundary != observation.boundary
+            || self.http_status != 200
+            || self.retrieved_started_at > self.retrieved_completed_at
+            || self.raw_response.is_empty()
+            || self.raw_response.len() > MAX_FUNDING_REFERENCE_RESPONSE_BYTES
+            || self.response_bytes != self.raw_response.len() as u64
+            || self.response_sha256 != digest(self.raw_response.as_bytes())
+            || !self
+                .response_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !reference_endpoint_matches(&self.endpoint, &self.symbol, self.boundary)
+        {
+            return Err(invalid(
+                "mark-price reference receipt metadata or digest mismatch",
+            ));
+        }
+        let (low, high) = mark_reference_range(self.raw_response.as_bytes(), self.boundary)?;
+        if observation.settlement_price < low || observation.settlement_price > high {
+            return Err(invalid(
+                "funding settlement mark price is outside independent candle range",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl ObservedFundingPolicy {
     /// Parse exact Binance USDⓈ-M funding-rate response bytes into the policy
     /// used by the replay and a receipt that can later reparse those same bytes.
@@ -223,6 +395,7 @@ impl ObservedFundingPolicy {
             tls_peer_certificate_sha256: None,
             acquisition_method: None,
             raw_response: raw_text,
+            reference_responses: Vec::new(),
         };
         receipt.validate_for_policy(&policy)?;
         Ok((policy, receipt))
@@ -331,7 +504,19 @@ pub fn binance_funding_request_url(
 }
 
 impl ObservedFundingSourceReceipt {
-    /// Reparse and validate the exact retained response bytes. This verifies
+    /// Attach a complete set of independent one-minute mark-price references.
+    pub fn with_reference_responses(
+        mut self,
+        policy: &ObservedFundingPolicy,
+        mut references: Vec<ObservedFundingReferenceReceipt>,
+    ) -> Result<Self, ApexesError> {
+        references.sort_by(|a, b| (a.boundary, &a.symbol).cmp(&(b.boundary, &b.symbol)));
+        self.reference_responses = references;
+        self.validate_for_policy(policy)?;
+        Ok(self)
+    }
+
+    /// Reparse the exact retained response bytes. This verifies
     /// local derivation, not TLS identity, venue authorship or completeness.
     pub fn reconstruct_policy(&self) -> Result<ObservedFundingPolicy, ApexesError> {
         if !apexes_strategy::ObservedFundingContext::valid_source_id(&self.source_id)
@@ -400,6 +585,21 @@ impl ObservedFundingSourceReceipt {
                 "raw source bytes do not reproduce the committed policy digest",
             ));
         }
+        if !self.reference_responses.is_empty() {
+            if self.reference_responses.len() != policy.observations.len() {
+                return Err(invalid("mark-price reference coverage is incomplete"));
+            }
+            for observation in &policy.observations {
+                let reference = self
+                    .reference_responses
+                    .iter()
+                    .find(|r| r.symbol == observation.symbol && r.boundary == observation.boundary)
+                    .ok_or_else(|| {
+                        invalid("missing mark-price reference for funding observation")
+                    })?;
+                reference.validate_for_observation(observation)?;
+            }
+        }
         Ok(policy)
     }
 
@@ -407,6 +607,19 @@ impl ObservedFundingSourceReceipt {
         if self.reconstruct_policy()? != *policy {
             return Err(invalid(
                 "raw source bytes do not reproduce the selected funding policy",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_complete_references(
+        &self,
+        policy: &ObservedFundingPolicy,
+    ) -> Result<(), ApexesError> {
+        self.validate_for_policy(policy)?;
+        if self.reference_responses.len() != policy.observations.len() {
+            return Err(invalid(
+                "complete independent mark-price reference coverage is required",
             ));
         }
         Ok(())
@@ -836,6 +1049,157 @@ mod tests {
         let mut changed_window = receipt;
         changed_window.retrieved_started_at = completed + chrono::TimeDelta::seconds(1);
         assert!(changed_window.validate_for_policy(&policy).is_err());
+    }
+
+    #[test]
+    fn independent_mark_price_references_bind_every_policy_observation() {
+        let selection: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/binance-funding-2026-12-01/selection.json"
+        )))
+        .unwrap();
+        let funding_bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/binance-funding-2026-12-01/funding-rate.json"
+        ));
+        let started = DateTime::parse_from_rfc3339("2026-12-03T12:26:41Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let completed = DateTime::parse_from_rfc3339("2026-12-03T12:26:44Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let endpoint = selection["funding_rate_endpoint"].as_str().unwrap();
+        let (policy, receipt) = ObservedFundingPolicy::from_binance_funding_rate_response(
+            "binance-usdm-fapi-v1-fundingRate-2026-12-01",
+            endpoint,
+            200,
+            funding_bytes,
+            started,
+            completed,
+        )
+        .unwrap();
+
+        let files: [(&str, &[u8]); 3] = [
+            (
+                "mark-price-0000.json",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/binance-funding-2026-12-01/mark-price-0000.json"
+                )),
+            ),
+            (
+                "mark-price-0800.json",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/binance-funding-2026-12-01/mark-price-0800.json"
+                )),
+            ),
+            (
+                "mark-price-1600.json",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/binance-funding-2026-12-01/mark-price-1600.json"
+                )),
+            ),
+        ];
+        let mut references = Vec::new();
+        for (index, (name, bytes)) in files.iter().enumerate() {
+            let boundary = DateTime::parse_from_rfc3339(
+                selection["selected_funding_boundaries_utc"][index]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_timezone(&Utc);
+            let window = &selection["retrieval_window_by_file_utc"][*name];
+            let retrieved_start =
+                DateTime::parse_from_rfc3339(window["started_at_utc"].as_str().unwrap())
+                    .unwrap()
+                    .with_timezone(&Utc);
+            let retrieved_end =
+                DateTime::parse_from_rfc3339(window["completed_at_utc"].as_str().unwrap())
+                    .unwrap()
+                    .with_timezone(&Utc);
+            references.push(
+                ObservedFundingReferenceReceipt::from_binance_mark_price_klines_response(
+                    "BTCUSDT",
+                    boundary,
+                    selection["mark_price_kline_endpoints"][index]
+                        .as_str()
+                        .unwrap(),
+                    200,
+                    bytes,
+                    retrieved_start,
+                    retrieved_end,
+                )
+                .unwrap(),
+            );
+        }
+        assert!(receipt.validate_complete_references(&policy).is_err());
+        let qualified = receipt
+            .clone()
+            .with_reference_responses(&policy, references.clone())
+            .unwrap();
+        qualified.validate_complete_references(&policy).unwrap();
+        assert_eq!(
+            qualified.reference_responses.len(),
+            policy.observations.len()
+        );
+        let encoded = serde_json::to_vec(&qualified).unwrap();
+        let decoded: ObservedFundingSourceReceipt = serde_json::from_slice(&encoded).unwrap();
+        decoded.validate_complete_references(&policy).unwrap();
+        assert_eq!(decoded, qualified);
+
+        let mut missing = references.clone();
+        missing.pop();
+        assert!(
+            receipt
+                .clone()
+                .with_reference_responses(&policy, missing)
+                .is_err()
+        );
+        let mut duplicate = references.clone();
+        duplicate.push(duplicate[0].clone());
+        assert!(
+            receipt
+                .clone()
+                .with_reference_responses(&policy, duplicate)
+                .is_err()
+        );
+
+        let mut outside = references[0].clone();
+        let mut rows: Vec<Vec<serde_json::Value>> =
+            serde_json::from_str(&outside.raw_response).unwrap();
+        rows[0][2] = serde_json::Value::String("1.0".into());
+        rows[0][3] = serde_json::Value::String("0.5".into());
+        outside.raw_response = serde_json::to_string(&rows).unwrap();
+        outside.response_bytes = outside.raw_response.len() as u64;
+        outside.response_sha256 = digest(outside.raw_response.as_bytes());
+        let mut altered = references.clone();
+        altered[0] = outside;
+        assert!(
+            receipt
+                .clone()
+                .with_reference_responses(&policy, altered)
+                .is_err()
+        );
+
+        let mut bad_second_candle = references[1].clone();
+        let mut rows: Vec<Vec<serde_json::Value>> =
+            serde_json::from_str(&bad_second_candle.raw_response).unwrap();
+        rows[1][0] = serde_json::Value::Number(
+            (policy.observations[1].boundary.timestamp_millis() + 120_000).into(),
+        );
+        bad_second_candle.raw_response = serde_json::to_string(&rows).unwrap();
+        bad_second_candle.response_bytes = bad_second_candle.raw_response.len() as u64;
+        bad_second_candle.response_sha256 = digest(bad_second_candle.raw_response.as_bytes());
+        let mut broken_window = references;
+        broken_window[1] = bad_second_candle;
+        assert!(
+            receipt
+                .with_reference_responses(&policy, broken_window)
+                .is_err()
+        );
     }
 
     #[test]
