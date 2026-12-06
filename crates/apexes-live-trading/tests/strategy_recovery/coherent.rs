@@ -20714,3 +20714,94 @@ async fn closing_risk_handoff_collision_preserves_acknowledged_boundary() {
 }
 
 mod ems_checkpoint;
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn periodic_candidate_binds_exact_ems_parent_callback_prefix() {
+    let fixture = Fixture::new().await;
+    let selection = fixture.seed().await;
+    let reg = registry();
+    let (mut manager, config, health) = fixture.manager(&reg).await;
+    manager
+        .claim_strategy_startup(selection.receipt(), OWNER_SHA256, &config.ems_postgres_url)
+        .await
+        .unwrap();
+    health.startup_ready();
+
+    let scope = uuid::Uuid::new_v4();
+    let next = StateCursor {
+        ordinal: cursor().ordinal + 1,
+        observed_at: cursor().observed_at + chrono::TimeDelta::seconds(1),
+    };
+    let envelope = capture(&Probe::new(43), identity(), next).unwrap();
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    create_empty_ems_tables(&pool).await;
+    sqlx::query("ALTER TABLE parent_orders ADD COLUMN IF NOT EXISTS intent_scope UUID, ADD COLUMN IF NOT EXISTS intent_ordinal NUMERIC(20,0), ADD COLUMN IF NOT EXISTS pending_dispatch_id UUID, ADD COLUMN IF NOT EXISTS pending_dispatch_quantity NUMERIC")
+        .execute(&pool).await.unwrap();
+    sqlx::query("ALTER TABLE parent_order_children ADD COLUMN IF NOT EXISTS dispatch_id UUID")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS ems_parent_id UUID, ADD COLUMN IF NOT EXISTS ems_dispatch_id UUID")
+        .execute(&pool).await.unwrap();
+
+    let parent_id = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO parent_orders (id,symbol,venue,side,total_quantity,filled_quantity,algo_spec,routing,status,dispatch_pending,created_at,updated_at,intent_scope,intent_ordinal,pending_dispatch_id,pending_dispatch_quantity) VALUES ($1,'BTCUSDT','Binance','Buy',1,0,'{}','{}','Failed',FALSE,now(),now(),$2,1,NULL,NULL)")
+        .bind(parent_id).bind(scope).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO spot_parent_allocations (id,symbol,side,total_quantity,allocated_quantity,budget,allocated_amount,spend_asset,receipt_asset,discount_asset,commission_rate,commission_at,reference_price,discount_budget,allocated_discount_amount,release_requested) VALUES ($1,'BTCUSDT','Buy',1,0,100,0,'USDT','BTC',NULL,0,now(),100,0,0,TRUE)")
+        .bind(parent_id).execute(&pool).await.unwrap();
+
+    let callbacks = [apexes_strategy::ParentCallbackCheckpoint {
+        parent_id: apexes_strategy::ParentOrderId(parent_id),
+        intent_id: apexes_strategy::IntentId(1),
+        phase: apexes_strategy::ParentPhase::Failed,
+    }];
+    let prefix = manager
+        .inspect_periodic_candidate_prefix_with_parent_callbacks(
+            selection.receipt(),
+            next,
+            scope,
+            1,
+            &envelope,
+            &callbacks,
+        )
+        .await
+        .unwrap();
+    assert!(prefix.valid_rows());
+    let ems = prefix.ems.as_ref().unwrap();
+    assert_eq!(
+        (ems.parent_count, ems.child_count, ems.allocation_count),
+        (1, 0, 1)
+    );
+    assert_eq!(ems.parent_callbacks.len(), 1);
+    assert_eq!(ems.parent_callbacks[0].parent_id, parent_id);
+    assert_eq!(ems.parent_callbacks[0].intent_ordinal, 1);
+    assert_eq!(ems.parent_callbacks[0].phase, "failed");
+
+    let mut wrong_phase = callbacks;
+    wrong_phase[0].phase = apexes_strategy::ParentPhase::Completed;
+    assert!(
+        manager
+            .inspect_periodic_candidate_prefix_with_parent_callbacks(
+                selection.receipt(),
+                next,
+                scope,
+                1,
+                &envelope,
+                &wrong_phase,
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        manager
+            .inspect_periodic_candidate_prefix(selection.receipt(), next, scope, 1, &envelope)
+            .await
+            .is_err(),
+        "direct-only inspection must not erase an existing EMS parent"
+    );
+    assert!(!health.is_engaged());
+    drop(manager);
+    pool.close().await;
+    fixture.cleanup().await;
+}

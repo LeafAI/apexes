@@ -730,6 +730,7 @@ mod tests {
             fill_count: 2,
             journal_sha256: rows.journal_sha256(),
             rows,
+            ems: None,
         };
         let selected = TimerAttachmentSelection {
             predecessor: &f.previous,

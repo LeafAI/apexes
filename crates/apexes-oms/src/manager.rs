@@ -11,6 +11,30 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+fn periodic_parent_callbacks(
+    ems: Option<&apexes_strategy::PeriodicEmsPrefix>,
+) -> Result<Vec<apexes_strategy::ParentCallbackCheckpoint>, crate::CheckpointStoreError> {
+    let Some(ems) = ems else {
+        return Ok(Vec::new());
+    };
+    ems.parent_callbacks
+        .iter()
+        .map(|callback| {
+            let phase = match callback.phase.as_str() {
+                "completed" => apexes_strategy::ParentPhase::Completed,
+                "cancelled" => apexes_strategy::ParentPhase::Cancelled,
+                "failed" => apexes_strategy::ParentPhase::Failed,
+                _ => return Err(crate::CheckpointStoreError::Boundary),
+            };
+            Ok(apexes_strategy::ParentCallbackCheckpoint {
+                parent_id: apexes_strategy::ParentOrderId(callback.parent_id),
+                intent_id: apexes_strategy::IntentId(callback.intent_ordinal),
+                phase,
+            })
+        })
+        .collect()
+}
+
 use apexes_core::registry::Registry;
 use apexes_core::{
     AssetClass, Fill, FillId, Instrument, Order, OrderId, OrderStatus, Side, SpotFeeSchedule,
@@ -603,7 +627,27 @@ impl OrderManager {
         last_intent: u64,
         envelope: &[u8],
     ) -> Result<apexes_strategy::PeriodicExecutionPrefix, crate::CheckpointStoreError> {
-        let prefix = self.completed_periodic_prefix(previous, run_scope, last_intent)?;
+        self.inspect_periodic_candidate_prefix_with_parent_callbacks(
+            previous,
+            cursor,
+            run_scope,
+            last_intent,
+            envelope,
+            &[],
+        )
+        .await
+    }
+
+    pub async fn inspect_periodic_candidate_prefix_with_parent_callbacks(
+        &mut self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        run_scope: Uuid,
+        last_intent: u64,
+        envelope: &[u8],
+        parents: &[apexes_strategy::ParentCallbackCheckpoint],
+    ) -> Result<apexes_strategy::PeriodicExecutionPrefix, crate::CheckpointStoreError> {
+        let prefix = self.completed_periodic_prefix(previous, run_scope, last_intent, parents)?;
         self.store
             .inspect_periodic_prefix(previous, cursor, envelope, prefix)
             .await
@@ -614,6 +658,7 @@ impl OrderManager {
         previous: &apexes_strategy::checkpoint::CheckpointReceipt,
         run_scope: Uuid,
         last_intent: u64,
+        parents: &[apexes_strategy::ParentCallbackCheckpoint],
     ) -> Result<crate::store::CompletedPrefix, crate::CheckpointStoreError> {
         let healthy = self
             .kill_switch
@@ -649,7 +694,18 @@ impl OrderManager {
             last_intent,
             fill_sequence: d.notification_checkpoint,
             terminal_sequence: d.terminal_checkpoint,
-            parent_callbacks: Vec::new(),
+            parent_callbacks: {
+                let mut callbacks = parents
+                    .iter()
+                    .map(|parent| crate::EmsParentCallbackReceipt {
+                        parent_id: parent.parent_id.0,
+                        intent_ordinal: parent.intent_id.0,
+                        phase: parent.phase.as_str().to_owned(),
+                    })
+                    .collect::<Vec<_>>();
+                callbacks.sort_by_key(|parent| parent.parent_id);
+                callbacks
+            },
         })
     }
 
@@ -664,8 +720,13 @@ impl OrderManager {
         capture: &[u8],
         selected: &apexes_strategy::PeriodicExecutionPrefix,
     ) -> Result<(), crate::CheckpointStoreError> {
-        let prefix =
-            self.completed_periodic_prefix(previous, selected.run_scope, selected.last_intent)?;
+        let parents = periodic_parent_callbacks(selected.ems.as_ref())?;
+        let prefix = self.completed_periodic_prefix(
+            previous,
+            selected.run_scope,
+            selected.last_intent,
+            &parents,
+        )?;
         self.store
             .stage_coherent_boundary_rollback(previous, cursor, envelope, prefix, capture, selected)
             .await
@@ -679,8 +740,13 @@ impl OrderManager {
         envelope: &[u8],
         selected: &apexes_strategy::PeriodicExecutionPrefix,
     ) -> Result<crate::CoherentRecoverySnapshot, crate::CheckpointStoreError> {
-        let prefix =
-            self.completed_periodic_prefix(previous, selected.run_scope, selected.last_intent)?;
+        let parents = periodic_parent_callbacks(selected.ems.as_ref())?;
+        let prefix = self.completed_periodic_prefix(
+            previous,
+            selected.run_scope,
+            selected.last_intent,
+            &parents,
+        )?;
         self.store
             .inspect_selected_coherent_candidate(previous, cursor, envelope, prefix, selected)
             .await
@@ -698,8 +764,13 @@ impl OrderManager {
         capture: &[u8],
         selected: &apexes_strategy::PeriodicExecutionPrefix,
     ) -> Result<crate::CoherentCheckpointReceipt, crate::CheckpointStoreError> {
-        let prefix =
-            self.completed_periodic_prefix(previous, selected.run_scope, selected.last_intent);
+        let parents = periodic_parent_callbacks(selected.ems.as_ref())?;
+        let prefix = self.completed_periodic_prefix(
+            previous,
+            selected.run_scope,
+            selected.last_intent,
+            &parents,
+        );
         struct AttemptGuard {
             gate: Option<Arc<KillSwitch>>,
             acknowledged: bool,
@@ -740,10 +811,12 @@ impl OrderManager {
         let terminal = members
             .last()
             .ok_or(crate::CheckpointStoreError::Boundary)?;
+        let parents = periodic_parent_callbacks(terminal.execution.ems.as_ref())?;
         let prefix = self.completed_periodic_prefix(
             previous,
             terminal.execution.run_scope,
             terminal.execution.last_intent,
+            &parents,
         )?;
         self.store
             .stage_periodic_batch_rollback(previous, members, batch_sha256, prefix)
@@ -759,8 +832,14 @@ impl OrderManager {
         batch_sha256: &str,
     ) -> Result<crate::CoherentCheckpointReceipt, crate::BatchPublicationError> {
         let prefix = members.last().and_then(|m| {
-            self.completed_periodic_prefix(previous, m.execution.run_scope, m.execution.last_intent)
-                .ok()
+            let parents = periodic_parent_callbacks(m.execution.ems.as_ref()).ok()?;
+            self.completed_periodic_prefix(
+                previous,
+                m.execution.run_scope,
+                m.execution.last_intent,
+                &parents,
+            )
+            .ok()
         });
         // Dropping the future (including cancellation during COMMIT)
         // is not a successful acknowledgement. Fail the gate on drop.
