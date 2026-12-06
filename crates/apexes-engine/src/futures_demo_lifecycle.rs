@@ -8,7 +8,10 @@ use apexes_core::{
     AssetClass, Instrument, MarginMode, MarketEvent, Order, OrderId, OrderStatus, Side, Venue,
 };
 use apexes_gateway_binance::futures_demo_account::{
-    dispatch::{DemoDispatchOutcome, DemoDispatchSession, DemoSessionBinding, DemoTerminalReceipt},
+    dispatch::{
+        DemoDispatchOutcome, DemoDispatchSession, DemoOperatorSnapshot, DemoOperatorState,
+        DemoSessionBinding, DemoTerminalReceipt,
+    },
     settled::DemoSettledAccount,
 };
 use apexes_oms::store::futures_demo_order_evidence::{
@@ -16,14 +19,14 @@ use apexes_oms::store::futures_demo_order_evidence::{
 };
 use apexes_strategy::{
     AttemptStage, FillOutcome, FillSource, InstrumentContext, IntentId, LiveTerminalStatus,
-    OrderIntent, OrderOutcome, OrderOutcomeKind, OrderRouting, Strategy, StrategyContext,
+    OrderIntent, OrderOutcome, OrderOutcomeKind, OrderRouting, Position, Strategy, StrategyContext,
     TerminalKind, TerminalOutcome,
 };
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
-use crate::futures_demo_market::DemoMarketObservation;
+use crate::{futures_demo_market::DemoMarketObservation, futures_demo_position::PositionBasis};
 
 const MAX_ORDERS: usize = 100_000;
 
@@ -85,6 +88,7 @@ struct State {
     scope: Scope,
     wallet: Decimal,
     position: Decimal,
+    basis: PositionBasis,
     last_trade: Option<(i64, i64)>,
     next_intent: u64,
     delivered: HashSet<OrderId>,
@@ -101,6 +105,7 @@ struct TerminalView<'a> {
 struct Candidate {
     wallet: Decimal,
     position: Decimal,
+    basis: PositionBasis,
     last_trade: Option<(i64, i64)>,
     status: LiveTerminalStatus,
     exchange_id: i64,
@@ -121,6 +126,7 @@ impl State {
             scope,
             wallet,
             position: Decimal::ZERO,
+            basis: PositionBasis::default(),
             last_trade: None,
             next_intent: 1,
             delivered: HashSet::new(),
@@ -237,6 +243,10 @@ impl State {
         let mut quantity = Decimal::ZERO;
         let mut wallet = self.wallet;
         let mut position = self.position;
+        let mut basis = self.basis;
+        if basis.quantity() != position {
+            return Err(Account);
+        }
         let mut last = self.last_trade;
         let mut ids = HashSet::new();
         for item in view.fills {
@@ -280,6 +290,18 @@ impl State {
             }
             quantity = add(quantity, fill.quantity)?;
             position = add(position, signed)?;
+            basis = basis
+                .after_fill(
+                    fill,
+                    &self.scope.symbol,
+                    self.scope.leverage,
+                    self.scope.margin_mode,
+                    order.reduce_only,
+                )
+                .map_err(|_| Account)?;
+            if basis.quantity() != position {
+                return Err(Account);
+            }
             wallet = add(add(wallet, pnl)?, -fill.fee)?;
             if wallet < Decimal::ZERO {
                 return Err(Account);
@@ -301,15 +323,62 @@ impl State {
         Ok(Candidate {
             wallet,
             position,
+            basis,
             last_trade: last,
             status,
             exchange_id,
         })
     }
 
+    fn sdk_position(&self) -> Result<Option<Position>, DemoLifecycleError> {
+        if self.basis.quantity() != self.position {
+            return Err(DemoLifecycleError::Account);
+        }
+        Ok(self.basis.sdk(
+            &self.scope.symbol,
+            self.scope.leverage,
+            self.scope.margin_mode,
+        ))
+    }
+
+    /// Working orders may consume feed continuity but must not invoke any
+    /// decisions or expose an incomplete account as a quiescent position.
+    fn market_phase(
+        &self,
+        remote: &DemoOperatorSnapshot,
+    ) -> Result<MarketPhase, DemoLifecycleError> {
+        if remote.position_quantity != self.position {
+            return Err(DemoLifecycleError::Account);
+        }
+        match (self.pending.as_ref(), remote.state) {
+            (None, DemoOperatorState::Observing | DemoOperatorState::Ready)
+                if remote.pending_order.is_none()
+                    && remote.verified_exchange_id.is_none()
+                    && !remote.cancel_attempted
+                    && remote.durable_unresolved == (remote.state == DemoOperatorState::Ready) =>
+            {
+                Ok(MarketPhase::Quiescent)
+            }
+            (Some(attempt), DemoOperatorState::Working) => {
+                let (id, ack) = attempt.submitted.ok_or(DemoLifecycleError::Pending)?;
+                if remote.pending_order != Some(id)
+                    || ack.is_some_and(|a| remote.verified_exchange_id != Some(a))
+                    || remote.verified_exchange_id.is_some_and(|a| a <= 0)
+                    || remote.cancel_attempted
+                    || !remote.durable_unresolved
+                {
+                    return Err(DemoLifecycleError::Evidence);
+                }
+                Ok(MarketPhase::Working(id))
+            }
+            _ => Err(DemoLifecycleError::Pending),
+        }
+    }
+
     fn commit(&mut self, id: OrderId, candidate: Candidate) {
         self.wallet = candidate.wallet;
         self.position = candidate.position;
+        self.basis = candidate.basis;
         self.last_trade = candidate.last_trade;
         self.delivered.insert(id);
         self.delivered_exchange.insert(candidate.exchange_id);
@@ -400,11 +469,12 @@ impl DemoMarketDecision {
     }
 }
 
-fn flat_decision<S: Strategy>(
+fn settled_decision<S: Strategy>(
     strategy: &mut S,
     instrument: &Instrument,
     event: &MarketEvent,
     wallet: Decimal,
+    position: Option<Position>,
     at: DateTime<Utc>,
 ) -> Result<Vec<OrderIntent>, DemoLifecycleError> {
     if !matches!(
@@ -417,7 +487,21 @@ fn flat_decision<S: Strategy>(
     {
         return Err(DemoLifecycleError::Market);
     }
-    let positions = HashMap::new();
+    let mut positions = HashMap::new();
+    if let Some(position) = position {
+        if position.symbol != instrument.symbol
+            || position.quantity.is_zero()
+            || position.average_entry_price <= Decimal::ZERO
+            || position.allocated_margin <= Decimal::ZERO
+            || position
+                .leverage
+                .is_none_or(|l| !(Decimal::ONE..=Decimal::from(5)).contains(&l))
+            || position.margin_mode.is_none()
+        {
+            return Err(DemoLifecycleError::Account);
+        }
+        positions.insert(position.symbol.clone(), position);
+    }
     let balances = HashMap::from([("USDT".into(), wallet)]);
     let orders = HashMap::new();
     let parents = HashMap::new();
@@ -425,9 +509,10 @@ fn flat_decision<S: Strategy>(
     let rules = HashMap::new();
     let market = InstrumentContext::for_event(event, std::slice::from_ref(instrument), &rules)
         .ok_or(DemoLifecycleError::Market)?;
-    // Only known facts: exact instrument, locally reconciled wallet and
-    // flat position. No invented entry price, free collateral, margin
-    // tier, authenticated fees, executable quote, or order-gate health.
+    // The position is the local terminal-fill entry/margin model; the
+    // wallet is the last reconciled exchange wallet, not spendable capital.
+    // No exchange margin status, tiers, authenticated fees, executable
+    // quote or submission-gate health are inferred from those inputs.
     let context = StrategyContext {
         positions: &positions,
         balances: &balances,
@@ -442,6 +527,21 @@ fn flat_decision<S: Strategy>(
         health: None,
     };
     Ok(strategy.on_market_event(event, &context))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarketPhase {
+    Quiescent,
+    Working(OrderId),
+}
+
+/// An explicit suppressed market event is not a no-intent strategy result.
+/// A working order keeps public feed continuity without calling the script
+/// with partial state. No replay is attempted after terminal reconciliation.
+pub enum DemoMarketStep {
+    NoIntent,
+    Decision(Box<DemoMarketDecision>),
+    SuppressedWhileWorking { order_id: OrderId, sequence: u64 },
 }
 
 fn latch_market_decision(
@@ -468,7 +568,7 @@ fn latch_market_decision(
 
 /// Non-replayable in-memory callback adapter. It deliberately does not expose
 /// the strategy, callbacks on private push messages, order mutation or a resume
-/// path. The market callback boundary is initially flat-only.
+/// path. The market callback boundary requires settled state and a quiet private stream.
 pub struct DemoStrategyLifecycle<S> {
     binding: DemoSessionBinding,
     state: State,
@@ -498,20 +598,21 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
         })
     }
 
-    /// Invoke the retained strategy only for a fresh, contiguous, same-lease
-    /// market observation with no unresolved attempt and an exactly flat
-    /// position. Nonflat context and the live dispatch loop are deliberately
-    /// not inferred. An emitted intent is latched before returning it.
-    pub async fn observe_flat_market(
+    /// Consume one fresh observation from the pinned feed and actual
+    /// dispatch session. While a submitted order is unresolved, continue
+    /// validating sequence/clock continuity but do not call the strategy.
+    /// A quiescent decision sees only the last reconciled wallet and local
+    /// fill-derived position. The gateway is checked again after the worker.
+    pub async fn observe_market(
         &mut self,
         observation: DemoMarketObservation,
-    ) -> Result<Option<DemoMarketDecision>, DemoLifecycleError> {
+        session: &DemoDispatchSession,
+    ) -> Result<DemoMarketStep, DemoLifecycleError> {
         if self.strategy.is_none() {
             return Err(DemoLifecycleError::Stopped);
         }
         let at = Utc::now();
-        if self.state.pending.is_some()
-            || !self.state.position.is_zero()
+        if session.strategy_binding() != self.binding
             || observation.binding() != &self.binding
             || !observation.is_fresh()
             || observation.instrument().symbol != self.state.scope.symbol
@@ -522,26 +623,60 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
             self.stop();
             return Err(DemoLifecycleError::Market);
         }
+        let phase = match self.state.market_phase(&session.operator_snapshot()) {
+            Ok(phase) => phase,
+            Err(error) => {
+                self.stop();
+                return Err(error);
+            }
+        };
+        if let MarketPhase::Working(order_id) = phase {
+            self.market_cursor
+                .advance(observation.feed_id(), observation.sequence(), at);
+            return Ok(DemoMarketStep::SuppressedWhileWorking {
+                order_id,
+                sequence: observation.sequence(),
+            });
+        }
+        let projection = (self.state.wallet, self.state.position);
+        if session.strategy_quiescent_projection().ok() != Some(projection) {
+            self.stop();
+            return Err(DemoLifecycleError::Account);
+        }
+        let position = match self.state.sdk_position() {
+            Ok(position) => position,
+            Err(error) => {
+                self.stop();
+                return Err(error);
+            }
+        };
         let instrument = observation.instrument().clone();
         let event = observation.event().clone();
         let wallet = self.state.wallet;
         let mut strategy = self.strategy.take().ok_or(DemoLifecycleError::Stopped)?;
         let (strategy, intents) = tokio::task::spawn_blocking(move || {
-            let intents = flat_decision(&mut strategy, &instrument, &event, wallet, at);
+            let intents =
+                settled_decision(&mut strategy, &instrument, &event, wallet, position, at);
             (strategy, intents)
         })
         .await
         .map_err(|_| DemoLifecycleError::Callback)?;
         let intents = intents?;
-        if !observation.is_fresh() {
-            // The abandoned strategy already mutated; do not reuse it.
+        if !observation.is_fresh()
+            || session.strategy_quiescent_projection().ok() != Some(projection)
+        {
+            // Abandon the already-mutated strategy on a stale observation
+            // or private-stream activity during the callback.
             return Err(DemoLifecycleError::Market);
         }
         let decision = latch_market_decision(&mut self.state, intents, observation.sequence(), at)?;
         self.market_cursor
             .advance(observation.feed_id(), observation.sequence(), at);
         self.strategy = Some(strategy);
-        Ok(decision)
+        Ok(match decision {
+            Some(decision) => DemoMarketStep::Decision(Box::new(decision)),
+            None => DemoMarketStep::NoIntent,
+        })
     }
 
     pub fn begin_attempt(&mut self, intent: OrderIntent) -> Result<IntentId, DemoLifecycleError> {
@@ -1212,33 +1347,35 @@ mod tests {
     fn flat_callback_only_exposes_known_wallet_and_contract_metadata() {
         let (instrument, event) = market_fixture();
         let mut probe = MarketProbe::default();
-        let result = flat_decision(&mut probe, &instrument, &event, dec!(100), now()).unwrap();
+        let result =
+            settled_decision(&mut probe, &instrument, &event, dec!(100), None, now()).unwrap();
         assert_eq!(probe.seen, 1);
         assert_eq!(result.len(), 1);
         let mut wrong = instrument.clone();
         wrong.asset_class = AssetClass::Spot;
         assert!(matches!(
-            flat_decision(&mut probe, &wrong, &event, dec!(100), now()),
+            settled_decision(&mut probe, &wrong, &event, dec!(100), None, now()),
             Err(DemoLifecycleError::Market)
         ));
         let mut wrong = instrument.clone();
         wrong.symbol = "ETHUSDT".into();
         assert!(matches!(
-            flat_decision(&mut probe, &wrong, &event, dec!(100), now()),
+            settled_decision(&mut probe, &wrong, &event, dec!(100), None, now()),
             Err(DemoLifecycleError::Market)
         ));
         assert!(matches!(
-            flat_decision(
+            settled_decision(
                 &mut probe,
                 &instrument,
                 &event,
                 dec!(100),
+                None,
                 now() - Duration::milliseconds(1)
             ),
             Err(DemoLifecycleError::Market)
         ));
         assert!(matches!(
-            flat_decision(&mut probe, &instrument, &event, dec!(-1), now()),
+            settled_decision(&mut probe, &instrument, &event, dec!(-1), None, now()),
             Err(DemoLifecycleError::Market)
         ));
         assert_eq!(probe.seen, 1);
@@ -1259,7 +1396,7 @@ mod tests {
                     &digest,
                 )
                 .unwrap();
-            flat_decision(&mut strategy, &instrument, &event, dec!(100), now()).unwrap()
+            settled_decision(&mut strategy, &instrument, &event, dec!(100), None, now()).unwrap()
         })
         .await
         .unwrap();
@@ -1300,5 +1437,243 @@ mod tests {
             ),
             Err(DemoLifecycleError::Pending)
         ));
+    }
+
+    fn remote_snapshot(state: &State, phase: DemoOperatorState) -> DemoOperatorSnapshot {
+        let submitted = state.pending.as_ref().and_then(|p| p.submitted);
+        DemoOperatorSnapshot {
+            state: phase,
+            pending_order: submitted.map(|(id, _)| id),
+            verified_exchange_id: submitted.and_then(|(_, ack)| ack),
+            cancel_attempted: false,
+            position_quantity: state.position,
+            durable_unresolved: matches!(
+                phase,
+                DemoOperatorState::Ready | DemoOperatorState::Working
+            ),
+        }
+    }
+
+    #[test]
+    fn market_phase_requires_actual_matching_gateway_pending_identity() {
+        let mut state = state();
+        assert_eq!(
+            state.market_phase(&remote_snapshot(&state, DemoOperatorState::Observing)),
+            Ok(MarketPhase::Quiescent)
+        );
+        let i = intent(Side::Buy, dec!(1), false);
+        let o = order(&i, 1, dec!(1), OrderStatus::Filled);
+        state.begin(i.clone(), now()).unwrap();
+        assert_eq!(
+            state.market_phase(&remote_snapshot(&state, DemoOperatorState::Working)),
+            Err(DemoLifecycleError::Pending)
+        );
+        state
+            .submitted(DemoDispatchOutcome::Acknowledged {
+                order_id: o.id,
+                exchange_id: 1,
+            })
+            .unwrap();
+        let working = remote_snapshot(&state, DemoOperatorState::Working);
+        assert_eq!(state.market_phase(&working), Ok(MarketPhase::Working(o.id)));
+        let mut wrong = working.clone();
+        wrong.pending_order = Some(OrderId(Uuid::new_v4()));
+        assert_eq!(
+            state.market_phase(&wrong),
+            Err(DemoLifecycleError::Evidence)
+        );
+        let mut wrong = working.clone();
+        wrong.verified_exchange_id = Some(2);
+        assert_eq!(
+            state.market_phase(&wrong),
+            Err(DemoLifecycleError::Evidence)
+        );
+        let mut wrong = working.clone();
+        wrong.cancel_attempted = true;
+        assert_eq!(
+            state.market_phase(&wrong),
+            Err(DemoLifecycleError::Evidence)
+        );
+        let mut wrong = working.clone();
+        wrong.durable_unresolved = false;
+        assert_eq!(
+            state.market_phase(&wrong),
+            Err(DemoLifecycleError::Evidence)
+        );
+        let mut wrong = working.clone();
+        wrong.position_quantity = dec!(1);
+        assert_eq!(state.market_phase(&wrong), Err(DemoLifecycleError::Account));
+        for phase in [
+            DemoOperatorState::Ready,
+            DemoOperatorState::Draining,
+            DemoOperatorState::Stopped,
+        ] {
+            assert_eq!(
+                state.market_phase(&remote_snapshot(&state, phase)),
+                Err(DemoLifecycleError::Pending)
+            );
+        }
+    }
+
+    #[test]
+    fn uncertain_submission_can_only_suppress_until_positively_settled() {
+        let mut state = state();
+        let i = intent(Side::Buy, dec!(1), false);
+        let o = order(&i, 1, Decimal::ZERO, OrderStatus::Cancelled);
+        state.begin(i, now()).unwrap();
+        state
+            .submitted(DemoDispatchOutcome::Uncertain { order_id: o.id })
+            .unwrap();
+        let mut working = remote_snapshot(&state, DemoOperatorState::Working);
+        assert_eq!(state.market_phase(&working), Ok(MarketPhase::Working(o.id)));
+        working.verified_exchange_id = Some(1);
+        assert_eq!(state.market_phase(&working), Ok(MarketPhase::Working(o.id)));
+        working.verified_exchange_id = Some(0);
+        assert_eq!(
+            state.market_phase(&working),
+            Err(DemoLifecycleError::Evidence)
+        );
+        let candidate = validate(&state, &o, &[], &account(dec!(100), Decimal::ZERO)).unwrap();
+        state.commit(o.id, candidate);
+        assert_eq!(
+            state.market_phase(&remote_snapshot(&state, DemoOperatorState::Ready)),
+            Ok(MarketPhase::Quiescent)
+        );
+        assert!(state.sdk_position().unwrap().is_none());
+    }
+
+    #[test]
+    fn rejected_terminal_account_does_not_publish_local_entry_model() {
+        let mut state = state();
+        let i = intent(Side::Buy, dec!(2), false);
+        let o = order(&i, 1, dec!(2), OrderStatus::Filled);
+        ack(&mut state, i, &o);
+        let f = fill(&o, 1, dec!(1), dec!(0.1), Decimal::ZERO);
+        let mut g = fill(&o, 2, dec!(1), dec!(0.1), Decimal::ZERO);
+        g.fill.price = dec!(20);
+        let fills = [f, g];
+        assert!(matches!(
+            validate(&state, &o, &fills, &account(dec!(99), dec!(2))),
+            Err(DemoLifecycleError::Account)
+        ));
+        assert!(state.sdk_position().unwrap().is_none());
+        let candidate = validate(&state, &o, &fills, &account(dec!(99.8), dec!(2))).unwrap();
+        assert!(state.sdk_position().unwrap().is_none());
+        state.commit(o.id, candidate);
+        let p = state.sdk_position().unwrap().unwrap();
+        assert_eq!(p.quantity, dec!(2));
+        assert_eq!(p.average_entry_price, dec!(15));
+        assert_eq!(p.allocated_margin, dec!(15));
+        assert_eq!(state.wallet, dec!(99.8));
+    }
+
+    struct NonflatProbe {
+        expected: Position,
+        wallet: Decimal,
+        calls: usize,
+    }
+    impl Strategy for NonflatProbe {
+        fn on_market_event(
+            &mut self,
+            event: &MarketEvent,
+            ctx: &StrategyContext<'_>,
+        ) -> Vec<OrderIntent> {
+            self.calls += 1;
+            assert_eq!(ctx.positions.get(event.symbol()), Some(&self.expected));
+            assert_eq!(ctx.ledger_balance("USDT"), Some(self.wallet));
+            assert!(ctx.margin_status.is_empty());
+            assert!(ctx.event_margin(event).is_none());
+            assert!(ctx.capital.is_none() && ctx.costs.is_none() && ctx.health.is_none());
+            assert!(ctx.open_orders.is_empty());
+            vec![intent(
+                if self.expected.quantity > Decimal::ZERO {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                },
+                self.expected.quantity.abs(),
+                true,
+            )]
+        }
+    }
+
+    #[test]
+    fn settled_nonflat_context_exposes_local_position_not_invented_collateral() {
+        let (instrument, event) = market_fixture();
+        for (side, signed) in [(Side::Buy, dec!(2)), (Side::Sell, dec!(-2))] {
+            let mut state = state();
+            let i = intent(side, dec!(2), false);
+            let o = order(&i, 1, dec!(2), OrderStatus::Filled);
+            ack(&mut state, i, &o);
+            let f = fill(&o, 1, dec!(2), dec!(0.1), Decimal::ZERO);
+            let candidate = validate(&state, &o, &[f], &account(dec!(99.9), signed)).unwrap();
+            state.commit(o.id, candidate);
+            let p = state.sdk_position().unwrap().unwrap();
+            let mut probe = NonflatProbe {
+                expected: p.clone(),
+                wallet: state.wallet,
+                calls: 0,
+            };
+            let intents = settled_decision(
+                &mut probe,
+                &instrument,
+                &event,
+                state.wallet,
+                Some(p.clone()),
+                now(),
+            )
+            .unwrap();
+            assert_eq!(probe.calls, 1);
+            assert_eq!(intents.len(), 1);
+            assert!(intents[0].reduces_position(&p));
+            let decision = latch_market_decision(&mut state, intents, 1, now())
+                .unwrap()
+                .unwrap();
+            assert!(decision.intent().reduce_only);
+        }
+    }
+
+    #[test]
+    fn invalid_nonflat_metadata_cannot_reach_strategy() {
+        let (instrument, event) = market_fixture();
+        let position = Position {
+            symbol: "BTCUSDT".into(),
+            quantity: dec!(1),
+            average_entry_price: dec!(10),
+            allocated_margin: dec!(5),
+            leverage: Some(dec!(2)),
+            margin_mode: Some(MarginMode::Isolated),
+        };
+        let mut probe = NonflatProbe {
+            expected: position.clone(),
+            wallet: dec!(100),
+            calls: 0,
+        };
+        let mut variants = vec![];
+        let mut p = position.clone();
+        p.symbol = "ETHUSDT".into();
+        variants.push(p);
+        let mut p = position.clone();
+        p.quantity = Decimal::ZERO;
+        variants.push(p);
+        let mut p = position.clone();
+        p.average_entry_price = Decimal::ZERO;
+        variants.push(p);
+        let mut p = position.clone();
+        p.allocated_margin = Decimal::ZERO;
+        variants.push(p);
+        let mut p = position.clone();
+        p.leverage = None;
+        variants.push(p);
+        let mut p = position.clone();
+        p.margin_mode = None;
+        variants.push(p);
+        for p in variants {
+            assert!(matches!(
+                settled_decision(&mut probe, &instrument, &event, dec!(100), Some(p), now()),
+                Err(DemoLifecycleError::Account)
+            ));
+        }
+        assert_eq!(probe.calls, 0);
     }
 }
