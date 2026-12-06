@@ -251,6 +251,55 @@ mod tests {
     }
 
     #[test]
+    fn remote_suffix_is_preserved_as_uncommitted_evidence() {
+        use apexes_core::{OrderId, OrderStatus};
+        use apexes_gateway_binance::futures_demo_account::reconciliation::{
+            DemoReconciledOrder, DemoReconciledTrade,
+        };
+        let session = Uuid::new_v4();
+        let id = OrderId(Uuid::new_v4());
+        let mut remote = remote(session);
+        remote.pending_client_order = Some(id);
+        remote.projection.missing_fill_count = 1;
+        remote.orders.push(DemoReconciledOrder {
+            order_id: id,
+            exchange_id: 42,
+            status: OrderStatus::Filled,
+            executed_quantity: Decimal::new(12, 3),
+            update_time_ms: 1_800_000_000_001,
+            new_trades: vec![DemoReconciledTrade {
+                trade_id: 101,
+                quantity: Decimal::new(12, 3),
+                price: Decimal::new(500001, 1),
+                fee: Decimal::new(3, 5),
+                realized_pnl: Decimal::new(-123, 4),
+                time_ms: 1_800_000_000_000,
+            }],
+        });
+        let result = report(json!({"epoch":7,"session_id":session}), &remote).unwrap();
+        let order = &result["remote_known_orders"][0];
+        assert_eq!(order["client_order_id"], json!(id.0));
+        assert_eq!(order["exchange_order_id"], 42);
+        assert_eq!(order["status"], "Filled");
+        assert_eq!(order["executed_quantity"], "0.012");
+        assert_eq!(result["pending_client_order"], json!(id.0));
+        assert_eq!(result["remote_projection"]["uncommitted_fill_count"], 1);
+        assert_eq!(
+            order["uncommitted_suffix"],
+            json!([{
+                "exchange_trade_id": 101,
+                "quantity": "0.012",
+                "price": "50000.1",
+                "fee_usdt": "0.00003",
+                "realized_pnl_usdt": "-0.0123",
+                "filled_at_ms": 1_800_000_000_000i64,
+            }])
+        );
+        assert_eq!(result["uncommitted_suffix_written"], false);
+        assert_eq!(result["resume_authorized"], false);
+    }
+
+    #[test]
     fn report_refuses_foreign_epoch_session_or_resume_authority() {
         let session = Uuid::new_v4();
         let mut remote = remote(session);
