@@ -486,7 +486,10 @@ impl BinanceFuturesDemoAccount {
         lease: &mut FuturesDemoOwnershipLease,
         projection: &mut DemoSettledProjection,
         id: OrderId,
-    ) -> Result<(), SettledError> {
+    ) -> Result<
+        apexes_oms::store::futures_demo_order_evidence::FuturesDemoOrderEvidence,
+        SettledError,
+    > {
         self.check_owned_projection(policy, configuration_sha256, lease, projection)?;
         let before = lease
             .read_oms_order_evidence(id)
@@ -512,14 +515,26 @@ impl BinanceFuturesDemoAccount {
             .await
             .map_err(|_| SettledError::Durable)?
             .ok_or(SettledError::Durable)?;
-        if before != after {
+        // The middle trade read must correspond exactly to the two full
+        // durable snapshots, including realized PnL and original fill IDs.
+        if before != after
+            || before.fills.len() != trades.len()
+            || before.fills.iter().zip(&trades).any(|(f, t)| {
+                f.exchange_trade_id != t.trade_id
+                    || f.fill.quantity != t.quantity
+                    || f.fill.price != t.price
+                    || f.fill.fee != t.fee_usdt
+                    || f.realized_pnl_usdt != Some(t.realized_pnl_usdt)
+                    || f.fill.filled_at.timestamp_millis() != t.time_ms
+            })
+        {
             return Err(SettledError::Changed);
         }
         let mut candidate = projection.clone();
         candidate.apply_terminal_order(&before.order, &trades)?;
         lease.verify().await.map_err(|_| SettledError::Durable)?;
         *projection = candidate;
-        Ok(())
+        Ok(before)
     }
 
     /// Verify the same product owner around both REST samples. The

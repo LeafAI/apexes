@@ -9,6 +9,9 @@ use crate::futures_demo_user_stream::{
     DemoPrivateObservation, DemoUserScope,
 };
 use apexes_core::{MarkPriceUpdate, Order, OrderId, OrderStatus, OrderType, Side, Venue};
+use apexes_oms::store::futures_demo_order_evidence::{
+    FuturesDemoDurableFill, FuturesDemoOrderEvidence,
+};
 use apexes_strategy::OrderIntent;
 use chrono::{DateTime, TimeZone};
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -433,6 +436,56 @@ struct PendingOrder {
     latest_position: Option<(i64, crate::futures_demo_user_stream::DemoPositionDelta)>,
 }
 
+/// Exact identity of a single owned dispatch session. Only the actual
+/// lease can supply this binding; a configuration digest alone is not enough.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DemoSessionBinding {
+    owner_sha256: String,
+    epoch: i64,
+    session_id: Uuid,
+    symbol: String,
+    leverage: u8,
+    margin_mode: MarginMode,
+}
+
+impl DemoSessionBinding {
+    pub fn symbol(&self) -> &str {
+        &self.symbol
+    }
+    pub fn leverage(&self) -> u8 {
+        self.leverage
+    }
+    pub fn margin_mode(&self) -> MarginMode {
+        self.margin_mode
+    }
+}
+
+/// Full terminal history from the actual leased writer, returned only
+/// after the account reconciles. Contains original persisted fill IDs,
+/// including fills committed during earlier private updates or cancel lookup.
+/// No public constructor; cloning is not permission to deliver it twice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DemoTerminalReceipt {
+    binding: DemoSessionBinding,
+    evidence: FuturesDemoOrderEvidence,
+    account: DemoSettledAccount,
+}
+
+impl DemoTerminalReceipt {
+    pub fn binding(&self) -> &DemoSessionBinding {
+        &self.binding
+    }
+    pub fn order(&self) -> &Order {
+        &self.evidence.order
+    }
+    pub fn fills(&self) -> &[FuturesDemoDurableFill] {
+        &self.evidence.fills
+    }
+    pub fn account(&self) -> &DemoSettledAccount {
+        &self.account
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum DemoSessionUpdate {
     AccountObserved,
@@ -444,6 +497,7 @@ pub enum DemoSessionUpdate {
         order: Order,
         new_fill_count: usize,
         account: DemoSettledAccount,
+        terminal: Box<DemoTerminalReceipt>,
     },
 }
 
@@ -524,6 +578,24 @@ impl DemoDispatchSession {
             draining: false,
             ended: false,
         })
+    }
+
+    /// Only the original, never-armed flat startup can seed callback state.
+    /// This is wallet evidence, not free collateral or submission authority.
+    pub fn strategy_startup_wallet(&self) -> Option<Decimal> {
+        (self.operator_snapshot().state == DemoOperatorState::Observing)
+            .then_some(self.inventory.wallet_usdt)
+    }
+
+    pub fn strategy_binding(&self) -> DemoSessionBinding {
+        DemoSessionBinding {
+            owner_sha256: self.lease.owner().digest(),
+            epoch: self.lease.epoch(),
+            session_id: self.lease.session_id(),
+            symbol: self.policy.symbol.clone(),
+            leverage: self.policy.leverage,
+            margin_mode: self.policy.margin_mode,
+        }
     }
 
     pub fn position_quantity(&self) -> Decimal {
@@ -782,7 +854,8 @@ impl DemoDispatchSession {
         }
         // Reconcile terminal history and account before another order.
         // Any mismatch is a stop, never external position adoption.
-        self.account
+        let evidence = self
+            .account
             .apply_owned_terminal_order(
                 &self.policy,
                 &self.configuration_sha256,
@@ -792,6 +865,9 @@ impl DemoDispatchSession {
             )
             .await
             .map_err(DemoDispatchError::Settled)?;
+        if evidence.order != order {
+            return Err(DemoDispatchError::Foreign);
+        }
         if let Some(pending) = &self.pending {
             let at = order.updated_at.timestamp_millis();
             let balance = pending
@@ -827,12 +903,18 @@ impl DemoDispatchSession {
         if self.pump.task.is_finished() || self.pump.events.is_closed() {
             return Err(DemoDispatchError::Stream);
         }
+        let terminal = Box::new(DemoTerminalReceipt {
+            binding: self.strategy_binding(),
+            evidence,
+            account: account.clone(),
+        });
         self.pending = None;
         self.last_settled = Some((id, exchange_id));
         Ok(DemoSessionUpdate::Settled {
             order,
             new_fill_count,
             account,
+            terminal,
         })
     }
 
@@ -858,6 +940,37 @@ pub use control::{DemoCancelOutcome, DemoOperatorSnapshot, DemoOperatorState};
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn strategy_binding_pins_owner_epoch_session_and_contract() {
+        let binding = DemoSessionBinding {
+            owner_sha256: "a".repeat(64),
+            epoch: 1,
+            session_id: Uuid::new_v4(),
+            symbol: "BTCUSDT".into(),
+            leverage: 2,
+            margin_mode: MarginMode::Isolated,
+        };
+        assert_eq!(binding, binding.clone());
+        let mut different = binding.clone();
+        different.session_id = Uuid::new_v4();
+        assert_ne!(binding, different);
+        let mut different = binding.clone();
+        different.epoch += 1;
+        assert_ne!(binding, different);
+        let mut different = binding.clone();
+        different.owner_sha256 = "b".repeat(64);
+        assert_ne!(binding, different);
+        let mut different = binding.clone();
+        different.symbol = "ETHUSDT".into();
+        assert_ne!(binding, different);
+        let mut different = binding.clone();
+        different.leverage = 3;
+        assert_ne!(binding, different);
+        let mut different = binding.clone();
+        different.margin_mode = MarginMode::Cross;
+        assert_ne!(binding, different);
+    }
+
     use super::super::settled::SettledTrade;
     use super::*;
     use apexes_core::AssetClass;
