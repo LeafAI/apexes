@@ -122,6 +122,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_operator.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_setup.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_bundle_futures_demo_setup.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_demo_native.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_bundle_futures_demo_evidence.py -v
       - name: Test independent public observation clock qualification
         run: python3 -m unittest discover -s scripts -p test_qualify_public_observation_clock.py -v
@@ -469,6 +470,7 @@ jobs:
           set -euo pipefail
           cargo build --locked -p apexes-engine --bin futures-demo-operator
           python3 -B scripts/qualify_futures_demo_binary_evidence.py --binary target/debug/futures-demo-operator
+          python3 -B scripts/qualify_futures_demo_native.py --binary target/debug/futures-demo-operator
       - name: Qualify actual synthetic OTLP HTTP exporter
         shell: bash
         run: |

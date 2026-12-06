@@ -59,6 +59,16 @@ timeout per address so it moves on to a working one. If testnet requests are
 slow or failing with `-1021`, test `curl -w '%{time_connect}' https://testnet.binance.vision/api/v3/ping`
 a few times first.
 
+## Binance USD-M Futures demo (separate native operator)
+
+The dedicated Futures demo operator is distinct from the Spot GUI and
+the generic engine deployment. Build and stage the exact native binary
+for the local host, then run the explicit plan/prepare/observe/execute
+workflow with independently reviewed account, database and risk pins.
+See [native deployment](superpowers/specs/2026-12-06-apexes-futures-demo-native.md).
+The deployment path does not qualify authenticated trading or enable
+mainnet Futures.
+
 ## Deploy
 
 ```sh
