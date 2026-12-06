@@ -129,6 +129,72 @@ pub struct UnifiedLoopConfig {
     pub symbol_rules: HashMap<String, apexes_core::SymbolRules>,
 }
 
+/// Run the shared event loop from a complete, independently validated Spot
+/// ledger restore snapshot. The snapshot is restored against the exact configured
+/// instrument scope before the first event; conflicting balance/position seeds
+/// are refused. This applies state to this loop invocation only and does not
+/// authorize live startup, order admission, or durable recovery claims.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_unified_event_loop_with_ledger_restore_snapshot(
+    config: UnifiedLoopConfig,
+    market_events: impl Stream<Item = MarketEvent> + Unpin,
+    clock: BacktestClock,
+    executor: Arc<dyn OrderExecutor>,
+    liquidation_policy: Arc<dyn LiquidationPolicy>,
+    supplemental_fills: impl SupplementalFillSource,
+    ems: Arc<dyn Ems>,
+    strategy: impl Strategy,
+    stop_signal: Option<tokio::sync::oneshot::Receiver<()>>,
+    latency_model: Option<LatencyModel>,
+    snapshot: &crate::ledger_restore::LedgerRestoreSnapshot,
+    observations: Option<&mut Option<crate::observation_receipt::CapturedObservations>>,
+) -> Result<BacktestReport, ApexesError> {
+    if !config.initial_balances.is_empty() || !config.initial_positions.is_empty() {
+        return Err(ApexesError::InvalidBacktestConfig {
+            reason: "restored ledger cannot be combined with initial balance or position seeds"
+                .into(),
+        });
+    }
+    let instruments = config
+        .instruments
+        .iter()
+        .cloned()
+        .map(|instrument| (instrument.symbol.clone(), instrument))
+        .collect::<HashMap<_, _>>();
+    if instruments.len() != config.instruments.len() {
+        return Err(ApexesError::InvalidBacktestConfig {
+            reason: "restored ledger requires a unique configured instrument scope".into(),
+        });
+    }
+    let ledger = PortfolioLedger::restore_from_snapshot(instruments, snapshot).map_err(|_| {
+        ApexesError::InvalidBacktestConfig {
+            reason: "ledger restore snapshot does not match the configured instrument scope or evidence contract".into(),
+        }
+    })?;
+    run_unified_event_loop_with_attribution_and_initial_ledger(
+        config,
+        market_events,
+        clock,
+        executor,
+        liquidation_policy,
+        supplemental_fills,
+        ems,
+        strategy,
+        stop_signal,
+        latency_model,
+        None,
+        None,
+        None,
+        None,
+        observations,
+        None,
+        None,
+        None,
+        Some(ledger),
+    )
+    .await
+}
+
 /// Runs the unified event loop: consumes `market_events` in order
 /// through `strategy`, executing orders through `executor`, applying
 /// `apexes-risk` checks if configured, tracking portfolio state via a
@@ -642,6 +708,51 @@ fn completed_parent_callbacks(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_unified_event_loop_with_attribution(
     config: UnifiedLoopConfig,
+    market_events: impl Stream<Item = MarketEvent> + Unpin,
+    clock: BacktestClock,
+    executor: Arc<dyn OrderExecutor>,
+    liquidation_policy: Arc<dyn LiquidationPolicy>,
+    supplemental_fills: impl SupplementalFillSource,
+    ems: Arc<dyn Ems>,
+    strategy: impl Strategy,
+    stop_signal: Option<tokio::sync::oneshot::Receiver<()>>,
+    latency_model: Option<LatencyModel>,
+    funding_report: Option<crate::funding_attribution::FundingReport>,
+    fill_origins: Option<&mut Vec<FillAttribution>>,
+    lifecycle_evidence: Option<&mut crate::lifecycle_archive::Evidence>,
+    submission_journal: Option<&mut crate::submission_journal::Journal>,
+    observations: Option<&mut Option<crate::observation_receipt::CapturedObservations>>,
+    periodic: Option<&mut crate::periodic_capture::PeriodicCapture>,
+    diagnostic: Option<&mut dyn crate::periodic_capture::FinalStopDiagnostic>,
+    timer_output: Option<TimerOutput<'_>>,
+) -> Result<BacktestReport, ApexesError> {
+    run_unified_event_loop_with_attribution_and_initial_ledger(
+        config,
+        market_events,
+        clock,
+        executor,
+        liquidation_policy,
+        supplemental_fills,
+        ems,
+        strategy,
+        stop_signal,
+        latency_model,
+        funding_report,
+        fill_origins,
+        lifecycle_evidence,
+        submission_journal,
+        observations,
+        periodic,
+        diagnostic,
+        timer_output,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
+    config: UnifiedLoopConfig,
     mut market_events: impl Stream<Item = MarketEvent> + Unpin,
     mut clock: BacktestClock,
     executor: Arc<dyn OrderExecutor>,
@@ -659,6 +770,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     mut periodic: Option<&mut crate::periodic_capture::PeriodicCapture>,
     diagnostic: Option<&mut dyn crate::periodic_capture::FinalStopDiagnostic>,
     mut timer_output: Option<TimerOutput<'_>>,
+    initial_ledger: Option<PortfolioLedger>,
 ) -> Result<BacktestReport, ApexesError> {
     let instruments_by_symbol: HashMap<String, Instrument> = config
         .instruments
@@ -669,9 +781,16 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     // What the account held before the session traded: the baseline the
     // strategy's PnL is separated from. Taken here, before any fill moves a
     // balance (the start equity is fixed after the first event's fills).
-    let starting_balances = config.initial_balances.clone();
-    let mut ledger = PortfolioLedger::new(instruments_by_symbol.clone(), config.initial_balances)
-        .with_positions(config.initial_positions);
+    let (starting_balances, mut ledger) = match initial_ledger {
+        Some(ledger) => (ledger.balances().clone(), ledger),
+        None => {
+            let balances = config.initial_balances.clone();
+            let ledger =
+                PortfolioLedger::new(instruments_by_symbol.clone(), config.initial_balances)
+                    .with_positions(config.initial_positions);
+            (balances, ledger)
+        }
+    };
     // A minimal, zero-fee `CostModel` existing solely to carry
     // `funding_rate_bps` into `PortfolioLedger::apply_funding_payments`
     // -- see `UnifiedLoopConfig::funding_rate_bps` for why the real
@@ -3406,6 +3525,20 @@ mod tests {
         assert_eq!(ledger.balances()["USDT"], dec!(100000) - dec!(36000));
     }
 
+    fn btcusdt_spot_instrument() -> Instrument {
+        Instrument {
+            symbol: "BTCUSDT".to_string(),
+            market_type: MarketType::Crypto,
+            venue: apexes_core::Venue::Binance,
+            asset_class: AssetClass::Spot,
+            base_currency: Some("BTC".to_string()),
+            quote_currency: Some("USDT".to_string()),
+            tick_size: dec!(0.01),
+            lot_size: dec!(0.000001),
+            multiplier: dec!(1),
+        }
+    }
+
     fn btcusdt_perpetual_instrument() -> Instrument {
         Instrument {
             symbol: "BTCUSDT".to_string(),
@@ -5216,6 +5349,253 @@ mod tests {
         ) -> Vec<OrderIntent> {
             Vec::new()
         }
+    }
+
+    struct RestoredBalanceObserver(std::sync::Arc<Mutex<Option<HashMap<String, Decimal>>>>);
+
+    impl Strategy for RestoredBalanceObserver {
+        fn on_market_event(
+            &mut self,
+            _event: &MarketEvent,
+            context: &StrategyContext,
+        ) -> Vec<OrderIntent> {
+            let mut observed = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if observed.is_none() {
+                *observed = Some(context.balances.clone());
+            }
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn restored_spot_ledger_is_the_actual_unified_loop_starting_state() {
+        use crate::continued_timer_capture::NoExecution;
+        use crate::order_executor_adapter::NeverFillSupplementalFillSource;
+
+        let instrument = btcusdt_spot_instrument();
+        let instruments = HashMap::from([(instrument.symbol.clone(), instrument.clone())]);
+        let balances = HashMap::from([
+            ("BTC".to_string(), dec!(1)),
+            ("USDT".to_string(), dec!(100000)),
+        ]);
+        let source_ledger = PortfolioLedger::new(instruments, balances);
+        let evidence = source_ledger.inspect_evidence().unwrap();
+        let snapshot = crate::ledger_restore::LedgerRestoreSnapshot::from_evidence(&evidence)
+            .expect("complete Spot fee evidence is restorable");
+
+        let config = UnifiedLoopConfig {
+            instruments: vec![instrument],
+            initial_balances: HashMap::new(),
+            initial_positions: HashMap::new(),
+            initial_prices: HashMap::from([("BTCUSDT".to_string(), dec!(40000))]),
+            funding_rate_bps: None,
+            risk_free_return: Decimal::ZERO,
+            risk_checker: None,
+            margin_tiers: HashMap::new(),
+            market_condition_config: None,
+            control: None,
+            symbol_rules: HashMap::new(),
+        };
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 7, 0, 0, 0).unwrap();
+        let observed_balances = std::sync::Arc::new(Mutex::new(None));
+        let report = run_unified_event_loop_with_ledger_restore_snapshot(
+            config,
+            futures::stream::iter(vec![trade_event(dec!(45000), t0)]),
+            BacktestClock::new(ReplaySpeed::AsFastAsPossible),
+            Arc::new(NoExecution),
+            Arc::new(NoExecution),
+            NeverFillSupplementalFillSource,
+            Arc::new(NoExecution),
+            RestoredBalanceObserver(observed_balances.clone()),
+            None,
+            None,
+            &snapshot,
+            None,
+        )
+        .await
+        .expect("restored ledger is applied before event processing");
+
+        assert_eq!(report.equity_curve.last().unwrap().1, dec!(145000));
+        assert_eq!(report.overall.total_pnl, dec!(5000));
+        let observed = observed_balances.lock().unwrap();
+        let observed = observed.as_ref().expect("strategy sees restored balances");
+        assert_eq!(observed.get("BTC"), Some(&dec!(1)));
+        assert_eq!(observed.get("USDT"), Some(&dec!(100000)));
+    }
+
+    #[tokio::test]
+    async fn restored_ledger_refuses_conflicting_initial_balance_or_position_seeds() {
+        use crate::continued_timer_capture::NoExecution;
+        use crate::order_executor_adapter::NeverFillSupplementalFillSource;
+
+        let instrument = btcusdt_spot_instrument();
+        let source_ledger = PortfolioLedger::new(
+            HashMap::from([(instrument.symbol.clone(), instrument.clone())]),
+            HashMap::from([("USDT".to_string(), dec!(100000))]),
+        );
+        let snapshot = crate::ledger_restore::LedgerRestoreSnapshot::from_evidence(
+            &source_ledger.inspect_evidence().unwrap(),
+        )
+        .unwrap();
+        let config = || UnifiedLoopConfig {
+            instruments: vec![instrument.clone()],
+            initial_balances: HashMap::new(),
+            initial_positions: HashMap::new(),
+            initial_prices: HashMap::new(),
+            funding_rate_bps: None,
+            risk_free_return: Decimal::ZERO,
+            risk_checker: None,
+            margin_tiers: HashMap::new(),
+            market_condition_config: None,
+            control: None,
+            symbol_rules: HashMap::new(),
+        };
+        let mut conflicting_balances = config();
+        conflicting_balances
+            .initial_balances
+            .insert("USDT".to_string(), dec!(1));
+        let result = run_unified_event_loop_with_ledger_restore_snapshot(
+            conflicting_balances,
+            futures::stream::empty(),
+            BacktestClock::new(ReplaySpeed::AsFastAsPossible),
+            Arc::new(NoExecution),
+            Arc::new(NoExecution),
+            NeverFillSupplementalFillSource,
+            Arc::new(NoExecution),
+            NoopStrategy,
+            None,
+            None,
+            &snapshot,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ApexesError::InvalidBacktestConfig { .. })
+        ));
+
+        let mut conflicting_positions = config();
+        conflicting_positions.initial_positions.insert(
+            "BTCUSDT".to_string(),
+            apexes_strategy::Position {
+                symbol: "BTCUSDT".to_string(),
+                quantity: dec!(1),
+                average_entry_price: dec!(40000),
+                leverage: None,
+                margin_mode: None,
+                allocated_margin: Decimal::ZERO,
+            },
+        );
+        let result = run_unified_event_loop_with_ledger_restore_snapshot(
+            conflicting_positions,
+            futures::stream::empty(),
+            BacktestClock::new(ReplaySpeed::AsFastAsPossible),
+            Arc::new(NoExecution),
+            Arc::new(NoExecution),
+            NeverFillSupplementalFillSource,
+            Arc::new(NoExecution),
+            NoopStrategy,
+            None,
+            None,
+            &snapshot,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ApexesError::InvalidBacktestConfig { .. })
+        ));
+
+        let mut duplicate_scope = config();
+        duplicate_scope.instruments.push(instrument.clone());
+        let result = run_unified_event_loop_with_ledger_restore_snapshot(
+            duplicate_scope,
+            futures::stream::empty(),
+            BacktestClock::new(ReplaySpeed::AsFastAsPossible),
+            Arc::new(NoExecution),
+            Arc::new(NoExecution),
+            NeverFillSupplementalFillSource,
+            Arc::new(NoExecution),
+            NoopStrategy,
+            None,
+            None,
+            &snapshot,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ApexesError::InvalidBacktestConfig { .. })
+        ));
+
+        let mut incomplete_fee_history = snapshot.clone();
+        incomplete_fee_history.fee_valuation.decisions = None;
+        let result = run_unified_event_loop_with_ledger_restore_snapshot(
+            config(),
+            futures::stream::empty(),
+            BacktestClock::new(ReplaySpeed::AsFastAsPossible),
+            Arc::new(NoExecution),
+            Arc::new(NoExecution),
+            NeverFillSupplementalFillSource,
+            Arc::new(NoExecution),
+            NoopStrategy,
+            None,
+            None,
+            &incomplete_fee_history,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ApexesError::InvalidBacktestConfig { .. })
+        ));
+
+        let mut wrong_scope = snapshot.clone();
+        wrong_scope.scope[0].1 = "ETHUSDT".to_string();
+        let result = run_unified_event_loop_with_ledger_restore_snapshot(
+            config(),
+            futures::stream::empty(),
+            BacktestClock::new(ReplaySpeed::AsFastAsPossible),
+            Arc::new(NoExecution),
+            Arc::new(NoExecution),
+            NeverFillSupplementalFillSource,
+            Arc::new(NoExecution),
+            NoopStrategy,
+            None,
+            None,
+            &wrong_scope,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ApexesError::InvalidBacktestConfig { .. })
+        ));
+
+        let mut duplicate_instrument = config();
+        duplicate_instrument.instruments.push(instrument);
+        let result = run_unified_event_loop_with_ledger_restore_snapshot(
+            duplicate_instrument,
+            futures::stream::empty(),
+            BacktestClock::new(ReplaySpeed::AsFastAsPossible),
+            Arc::new(NoExecution),
+            Arc::new(NoExecution),
+            NeverFillSupplementalFillSource,
+            Arc::new(NoExecution),
+            NoopStrategy,
+            None,
+            None,
+            &snapshot,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ApexesError::InvalidBacktestConfig { .. })
+        ));
     }
 
     /// Buys 1 BTC spot on EVERY market event (not just once) -- used to

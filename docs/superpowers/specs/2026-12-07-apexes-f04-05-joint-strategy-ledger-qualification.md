@@ -66,3 +66,37 @@ prove external account/funding/deposit/withdrawal completeness, or authorize
 risk progression, startup claims, or live orders. A later milestone must define
 and test the durable atomic commit boundary across strategy, ledger, OMS/EMS and
 runtime state before any startup authority can be expanded.
+
+
+## Shared event-loop ledger application
+
+- The shared event loop may be invoked with a `LedgerRestoreSnapshot`. It must
+  restore the snapshot against the exact configured instrument set before
+  processing any market event, and reject a simultaneous `initial_balances` or
+  `initial_positions` seed rather than silently merging two state sources.
+- The restored balances become the loop's starting-balance baseline and the
+  restored ledger itself is used for all subsequent event accounting, equity,
+  and observation paths. Missing fee-decision history or a mismatched scope
+  fails before event processing.
+- This applies only the local portfolio accounting projection for one loop
+  invocation. The caller remains responsible for independently reconciling
+  and initializing the executor, OMS, EMS, risk state, callback watermarks and
+  external account state. The API does not publish or consume a durable claim,
+  and is not wired into live startup.
+
+
+## Shared event-loop ledger application
+
+- The shared event loop may be invoked with a `LedgerRestoreSnapshot`. It must
+  restore the snapshot against the exact configured instrument set before
+  processing any market event, and reject a simultaneous `initial_balances` or
+  `initial_positions` seed rather than silently merging two state sources.
+- The restored balances become the loop's starting-balance baseline and the
+  restored ledger itself is used for all subsequent event accounting, equity,
+  and observation paths. Missing fee-decision history or a mismatched scope
+  fails before event processing.
+- This applies only the local portfolio accounting projection for one loop
+  invocation. The caller remains responsible for independently reconciling
+  and initializing the executor, OMS, EMS, risk state, callback watermarks and
+  external account state. The API does not publish or consume a durable claim,
+  and is not wired into live startup.
