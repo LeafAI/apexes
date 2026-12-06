@@ -52,6 +52,11 @@ def qualify(binary):
         q.require(prepared == original and not err, "staged preparation output drift")
         out, err = invoke(install, checksum, root, ["execute", str(config)], 2)
         q.require(not out and err, "unconfirmed execution must refuse")
+        out, err = invoke(install, checksum, root, ["inspect-recovery", str(config)], 2)
+        q.require(not out and err, "unconfirmed recovery inspection must refuse")
+        out, err = invoke(install, checksum, root, ["inspect-recovery", *selected[:9]], 1)
+        q.require(not out and b"missing APEXES_FUTURES_DEMO_DATABASE_URL" in err,
+                  "staged inspection must require dedicated runtime URL")
         incorrect = "0" * 64 if checksum != "0" * 64 else "1" * 64
         out, err = invoke(install, incorrect, root, ["plan", str(config)], 1)
         q.require(not out and err, "wrong native binary pin must refuse")
@@ -59,6 +64,7 @@ def qualify(binary):
             "native_plan_and_preparation_match": True,
             "native_execution_requires_confirmation": True,
             "native_binary_pin_enforced": True,
+            "native_recovery_requires_selected_runtime": True,
             "authenticated_demo_qualification_claimed": False,
         }
 

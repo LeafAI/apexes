@@ -74,6 +74,9 @@ operator must explicitly choose execution, limits and feed/drain
 policy. The installed Python reviewer/bundler scripts can retain and
 recheck those outputs without the source tree.
 
+Use the [native read-only recovery inspection](2026-12-07-apexes-futures-demo-native-recovery.md)
+with the retained original plan after an ambiguous or armed exit.
+
 There is no automatic restart, promotion, credential fallback or
 ownership release. Runtime exit 3 retains armed ownership; exit 1 or
 an ambiguous/interrupted process requires original-owner inspection.

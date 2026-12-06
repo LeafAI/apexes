@@ -48,11 +48,16 @@ def run(binary, architecture, output, commit, run_id, attempt):
         q.require(prepared == original and not err, "reinstalled preparation output drift")
         out, err = native.invoke(install, pin, root, ["execute", str(config)], 2)
         q.require(not out and err, "reinstalled execution confirmation must refuse")
+        out, err = native.invoke(install, pin, root, ["inspect-recovery", *selected[:9]], 1)
+        q.require(not out and b"missing APEXES_FUTURES_DEMO_DATABASE_URL" in err,
+                  "reinstalled recovery must require selected runtime")
+
     result = {**receipt, **verified, "commit": commit, "run_id": run_id,
               "run_attempt": attempt, "macos_version": platform.mac_ver()[0],
               "build_profile": "dev-without-debug-info",
               "reinstalled_plan_and_preparation_match": True,
               "reinstalled_execution_requires_confirmation": True,
+              "reinstalled_recovery_requires_selected_runtime": True,
               "signed_release_claimed": False}
     stage.write_manifest(output / "receipt.json", result)
     return result
