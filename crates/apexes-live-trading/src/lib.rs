@@ -46,7 +46,9 @@ pub mod managed_timer_stop;
 mod recovery_atomic_state;
 pub mod recovery_ledger;
 pub use recovery_atomic_state::{
-    AtomicStrategyLedgerError, AtomicStrategyLedgerInput, inspect_atomic_strategy_ledger_handoff,
+    AtomicStrategyLedgerError, AtomicStrategyLedgerInput, AtomicStrategyLedgerSegment,
+    PreparedAtomicStrategyLedgerRecovery, inspect_atomic_strategy_ledger_handoff,
+    prepare_atomic_strategy_ledger_handoff,
 };
 pub mod recovery_lineage_account;
 pub mod recovery_lineage_account_retention;
