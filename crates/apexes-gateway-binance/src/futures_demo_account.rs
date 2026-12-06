@@ -652,6 +652,8 @@ impl BinanceFuturesDemoAccount {
     }
 }
 
+pub mod settled;
+
 #[cfg(test)]
 mod tests {
     use super::*;
