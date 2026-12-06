@@ -124,6 +124,66 @@ fn receipt(
     )
 }
 
+fn global_script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/no_order_global_warmup.drift")
+}
+
+fn global_receipt(
+    records: &[CompletedObservation],
+    instruments: &[Instrument],
+) -> (RecoverySelection, OpeningObservationEvidence) {
+    let params = HashMap::from([("factor".into(), dec!(3))]);
+    let mut strategy = DriftScriptStrategy::from_file_with_scoped_global_checkpoints(
+        &global_script(),
+        params.clone(),
+        instruments,
+    )
+    .unwrap();
+    for record in records {
+        let ctx = StrategyContext {
+            positions: &HashMap::new(),
+            balances: &HashMap::new(),
+            open_orders: &HashMap::new(),
+            open_parent_orders: &HashMap::new(),
+            margin_status: &HashMap::new(),
+            now: record.cursor.observed_at,
+            market: None,
+            book: None,
+            costs: None,
+            capital: None,
+            health: None,
+        };
+        assert!(strategy.on_market_event(&record.event, &ctx).is_empty());
+    }
+    let identity = StateIdentity {
+        strategy: "warmup-global-test".into(),
+        revision: "2".into(),
+        config_sha256: strategy.scoped_config_sha256().unwrap().into(),
+        scope: "test".into(),
+        payload_version: 2,
+    };
+    let through = records.last().unwrap().cursor;
+    let bytes = checkpoint::capture(&strategy, identity.clone(), through).unwrap();
+    let selected = checkpoint::verify_checkpoint(&bytes, &identity, through).unwrap();
+    let prepared = apexes_live_trading::PreparedSourcePinnedCapture::prepare(
+        &strategy,
+        identity,
+        through,
+        "b".repeat(64),
+        params.clone(),
+    )
+    .unwrap();
+    assert_eq!(prepared.envelope(), bytes);
+    assert_eq!(prepared.expected_receipt(), &selected);
+    let source_sha256 = strategy.scoped_source_sha256().unwrap().to_owned();
+    let opening = opening(&selected, records, instruments, "b");
+    (
+        RecoverySelection::new_source_pinned("b".repeat(64), selected, params, source_sha256)
+            .unwrap(),
+        opening,
+    )
+}
+
 fn opening(
     target: &CheckpointReceipt,
     records: &[CompletedObservation],
@@ -186,6 +246,266 @@ fn opening_observation_refuses_malformed_checkpoint_identity_metadata() {
         changed.identity = malformed;
         assert!(OpeningObservationEvidence::new("b".repeat(64), changed, history.clone()).is_err());
     }
+}
+
+#[test]
+fn exported_global_and_scoped_state_warmup_matches_v2_checkpoint() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = runtime.enter();
+    let instruments = instruments();
+    let records = vec![
+        record(2, dec!(100), "BTCUSDT"),
+        record(3, dec!(200), "ETHUSDT"),
+        record(4, dec!(105), "BTCUSDT"),
+    ];
+    let (selection, evidence) = global_receipt(&records, &instruments);
+    assert_eq!(selection.receipt().identity.payload_version, 2);
+
+    // The same exact source and selected history must reproduce both the
+    // exported global image and each instrument's scoped state/indicators.
+    for _ in 0..2 {
+        assert_eq!(
+            inspect_source_pinned_warmup(
+                &selection,
+                &global_script(),
+                &instruments,
+                &evidence,
+                &records,
+            )
+            .unwrap(),
+            records.len()
+        );
+    }
+
+    let mut changed = records.clone();
+    changed[1] = record(3, dec!(201), "ETHUSDT");
+    assert!(matches!(
+        inspect_no_order_warmup(
+            &selection,
+            &global_script(),
+            &instruments,
+            &evidence,
+            &changed,
+        ),
+        Err(WarmupInspectionError::Evidence(_))
+    ));
+
+    let wrong_owner = opening(selection.receipt(), &records, &instruments, "c");
+    assert!(matches!(
+        inspect_source_pinned_warmup(
+            &selection,
+            &global_script(),
+            &instruments,
+            &wrong_owner,
+            &records,
+        ),
+        Err(WarmupInspectionError::Evidence(_))
+    ));
+    assert!(matches!(
+        inspect_source_pinned_warmup(
+            &selection,
+            &global_script(),
+            &instruments[..1],
+            &evidence,
+            &records,
+        ),
+        Err(WarmupInspectionError::Evidence(_))
+    ));
+
+    let wrong_source = RecoverySelection::new_source_pinned(
+        "b".repeat(64),
+        selection.receipt().clone(),
+        selection.initial_params(),
+        "f".repeat(64),
+    )
+    .unwrap();
+    assert!(matches!(
+        inspect_source_pinned_warmup(
+            &wrong_source,
+            &global_script(),
+            &instruments,
+            &evidence,
+            &records,
+        ),
+        Err(WarmupInspectionError::Strategy(_))
+    ));
+
+    let wrong_params = RecoverySelection::new_source_pinned(
+        "b".repeat(64),
+        selection.receipt().clone(),
+        HashMap::from([("factor".into(), dec!(4))]),
+        selection.source_sha256().unwrap().into(),
+    )
+    .unwrap();
+    assert!(matches!(
+        inspect_source_pinned_warmup(
+            &wrong_params,
+            &global_script(),
+            &instruments,
+            &evidence,
+            &records,
+        ),
+        Err(WarmupInspectionError::Mismatch)
+    ));
+}
+
+#[test]
+fn v2_warmup_failures_discard_exported_global_and_scoped_mutations() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = runtime.enter();
+    let instruments = instruments();
+    for (price, expected) in [
+        (dec!(990), WarmupError::NonemptyReturn),
+        (dec!(991), WarmupError::Callback),
+        (dec!(992), WarmupError::State),
+    ] {
+        let record = record(2, price, "BTCUSDT");
+        let records = [record.clone()];
+        let (selection, evidence) = global_receipt(&records, &instruments);
+        let mut candidate = DriftScriptStrategy::from_file_with_verified_scoped_global_checkpoints(
+            &global_script(),
+            selection.initial_params(),
+            &instruments,
+            selection.source_sha256().unwrap(),
+        )
+        .unwrap();
+        let before = candidate.checkpoint_payload().unwrap();
+        assert!(matches!(
+            candidate.warmup_observation(&record.event, record.cursor.observed_at),
+            Err(error) if error == expected
+        ));
+        assert_eq!(candidate.checkpoint_payload().unwrap(), before);
+        assert!(matches!(
+            inspect_source_pinned_warmup(
+                &selection,
+                &global_script(),
+                &instruments,
+                &evidence,
+                &records,
+            ),
+            Err(WarmupInspectionError::Callback { ordinal: 2, error }) if error == expected
+        ));
+    }
+}
+
+#[test]
+fn global_warmup_supports_legacy_selection_but_refuses_unknown_payload_versions() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = runtime.enter();
+    let instruments = instruments();
+    let records = vec![record(2, dec!(100), "BTCUSDT")];
+    let (pinned, evidence) = global_receipt(&records, &instruments);
+    let unpinned = RecoverySelection::new(
+        "b".repeat(64),
+        pinned.receipt().clone(),
+        pinned.initial_params(),
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_no_order_warmup(
+            &unpinned,
+            &global_script(),
+            &instruments,
+            &evidence,
+            &records,
+        )
+        .unwrap(),
+        records.len()
+    );
+
+    let mut unsupported_identity = pinned.receipt().identity.clone();
+    unsupported_identity.payload_version = 3;
+    let unsupported_receipt = CheckpointReceipt {
+        identity: unsupported_identity,
+        ..pinned.receipt().clone()
+    };
+    let unsupported_evidence = opening(&unsupported_receipt, &records, &instruments, "b");
+    let unsupported = RecoverySelection::new_source_pinned(
+        "b".repeat(64),
+        unsupported_receipt,
+        pinned.initial_params(),
+        pinned.source_sha256().unwrap().into(),
+    )
+    .unwrap();
+    assert!(matches!(
+        inspect_no_order_warmup(
+            &unsupported,
+            Path::new("absent-script"),
+            &instruments,
+            &unsupported_evidence,
+            &records,
+        ),
+        Err(WarmupInspectionError::Mismatch)
+    ));
+}
+
+#[test]
+fn retained_export_warmup_reconstructs_exported_global_checkpoint() {
+    use sha2::{Digest, Sha256};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = runtime.enter();
+    let instruments = instruments();
+    let records = vec![
+        record(2, dec!(100), "BTCUSDT"),
+        record(3, dec!(200), "ETHUSDT"),
+        record(4, dec!(105), "BTCUSDT"),
+    ];
+    let (selection, evidence) = global_receipt(&records, &instruments);
+    let owner = "b".repeat(64);
+    let scope = instruments
+        .iter()
+        .map(|instrument| (instrument.venue, instrument.symbol.clone()))
+        .collect::<Vec<_>>();
+    let directory = std::env::temp_dir().join(format!(
+        "apexes-global-warmup-export-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("global-observations.json");
+    let digest = evidence
+        .retain_selected_timing_export(&path, &owner, selection.receipt(), &scope, &records)
+        .unwrap();
+    assert_eq!(
+        digest,
+        format!("{:x}", Sha256::digest(std::fs::read(&path).unwrap()))
+    );
+    assert_eq!(
+        inspect_retained_source_pinned_warmup(
+            &selection,
+            &global_script(),
+            &instruments,
+            &evidence,
+            &path,
+            &digest,
+        )
+        .unwrap(),
+        records.len()
+    );
+    assert!(
+        inspect_retained_source_pinned_warmup(
+            &selection,
+            &global_script(),
+            &instruments,
+            &evidence,
+            &path,
+            &"0".repeat(64),
+        )
+        .is_err()
+    );
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
