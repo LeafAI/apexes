@@ -20,6 +20,8 @@ pub enum AtomicStrategyLedgerError {
     StrategyRoundTrip,
     #[error("recovery segments are empty, oversized, or not exactly adjacent")]
     SegmentChain,
+    #[error("repeated checkpoints do not bind one exact ordered ledger restart chain")]
+    RestartChain,
     #[error("isolated Spot-ledger restoration or replay failed: {0}")]
     Ledger(#[from] LedgerContinuityError),
 }
@@ -135,6 +137,207 @@ impl<'a> AtomicStrategyLedgerInput<'a> {
             segments,
         ))
     }
+}
+
+/// One independently constructed strategy candidate pair and its exact
+/// selected checkpoint bytes at a retained observation boundary. Both strategy
+/// instances must be fresh and isolated from every other checkpoint pair.
+pub struct AtomicStrategyCheckpoint<'a, S> {
+    active: S,
+    candidate: S,
+    checkpoint_bytes: &'a [u8],
+    receipt: &'a checkpoint::CheckpointReceipt,
+    source_sha256: Option<&'a str>,
+}
+
+impl<'a, S> AtomicStrategyCheckpoint<'a, S> {
+    pub fn new(
+        active: S,
+        candidate: S,
+        checkpoint_bytes: &'a [u8],
+        receipt: &'a checkpoint::CheckpointReceipt,
+        source_sha256: Option<&'a str>,
+    ) -> Self {
+        Self {
+            active,
+            candidate,
+            checkpoint_bytes,
+            receipt,
+            source_sha256,
+        }
+    }
+}
+
+/// A bounded sequence of independently restored strategy checkpoints joined
+/// by exact retained ledger handoff segments. There must be one more checkpoint
+/// than segment: every segment's successor cursor is the next checkpoint's
+/// cursor. This proves repeated offline restoration, not strategy progression
+/// or live startup authority.
+pub struct RepeatableAtomicStrategyLedgerInput<'a, S> {
+    checkpoints: Vec<AtomicStrategyCheckpoint<'a, S>>,
+    segments: Vec<AtomicStrategyLedgerSegment<'a>>,
+}
+
+impl<'a, S> RepeatableAtomicStrategyLedgerInput<'a, S> {
+    pub fn new(
+        checkpoints: Vec<AtomicStrategyCheckpoint<'a, S>>,
+        segments: Vec<AtomicStrategyLedgerSegment<'a>>,
+    ) -> Self {
+        Self {
+            checkpoints,
+            segments,
+        }
+    }
+}
+
+/// Final in-memory state after every selected strategy checkpoint has been
+/// restored and every adjacent Spot ledger segment has replayed exactly.
+pub struct PreparedRepeatableAtomicStrategyLedgerRecovery<S> {
+    strategy: S,
+    ledger: PortfolioLedger,
+    receipts: Vec<checkpoint::CheckpointReceipt>,
+}
+
+impl<S> PreparedRepeatableAtomicStrategyLedgerRecovery<S> {
+    pub fn strategy(&self) -> &S {
+        &self.strategy
+    }
+
+    pub fn ledger(&self) -> &PortfolioLedger {
+        &self.ledger
+    }
+
+    pub fn receipts(&self) -> &[checkpoint::CheckpointReceipt] {
+        &self.receipts
+    }
+
+    pub fn into_parts(self) -> (S, PortfolioLedger, Vec<checkpoint::CheckpointReceipt>) {
+        (self.strategy, self.ledger, self.receipts)
+    }
+}
+
+/// Reconstruct each selected strategy checkpoint using its own fresh candidate
+/// pair, then replay the matching retained Spot ledger segment. Checkpoint
+/// identity/source pins must remain stable and every cursor must line up exactly
+/// with its predecessor/successor capture. Only the final strategy and ledger
+/// are returned, together, after all restarts pass. This remains an offline
+/// qualification API: it neither proves strategy event progression nor
+/// consumes a durable startup claim.
+pub fn prepare_repeatable_atomic_strategy_ledger_recovery<S: Strategy>(
+    input: RepeatableAtomicStrategyLedgerInput<'_, S>,
+) -> Result<PreparedRepeatableAtomicStrategyLedgerRecovery<S>, AtomicStrategyLedgerError> {
+    let RepeatableAtomicStrategyLedgerInput {
+        checkpoints,
+        segments,
+    } = input;
+    if checkpoints.len() < 2
+        || checkpoints.len() > 65
+        || segments.len() + 1 != checkpoints.len()
+        || segments.is_empty()
+    {
+        return Err(AtomicStrategyLedgerError::RestartChain);
+    }
+    let total_records = segments.iter().try_fold(0usize, |total, segment| {
+        total.checked_add(segment.successor.records.len())
+    });
+    let total_fills = segments.iter().try_fold(0usize, |total, segment| {
+        total.checked_add(segment.fills.len())
+    });
+    if total_records.is_none_or(|total| total > 32_768)
+        || total_fills.is_none_or(|total| total > 32_768)
+    {
+        return Err(AtomicStrategyLedgerError::SegmentChain);
+    }
+    if segments
+        .windows(2)
+        .any(|pair| pair[0].successor != pair[1].predecessor)
+    {
+        return Err(AtomicStrategyLedgerError::SegmentChain);
+    }
+
+    let first_identity = checkpoints[0].receipt.identity.clone();
+    let first_source = checkpoints[0].source_sha256.map(str::to_owned);
+    if checkpoints
+        .iter()
+        .any(|checkpoint| checkpoint.receipt.identity != first_identity)
+        || checkpoints.windows(2).any(|pair| {
+            pair[1].receipt.cursor.ordinal <= pair[0].receipt.cursor.ordinal
+                || pair[1].receipt.cursor.observed_at < pair[0].receipt.cursor.observed_at
+        })
+        || segments.iter().enumerate().any(|(index, segment)| {
+            segment.predecessor.receipt.through != checkpoints[index].receipt.cursor
+                || segment.successor.receipt.through != checkpoints[index + 1].receipt.cursor
+        })
+    {
+        return Err(AtomicStrategyLedgerError::RestartChain);
+    }
+    if checkpoints
+        .iter()
+        .any(|checkpoint| checkpoint.source_sha256.map(str::to_owned) != first_source)
+    {
+        return Err(AtomicStrategyLedgerError::SourceMismatch);
+    }
+    let mut receipts = Vec::with_capacity(checkpoints.len());
+    let mut final_strategy = None;
+    let mut final_ledger = None;
+    for (index, checkpoint_input) in checkpoints.into_iter().enumerate() {
+        let AtomicStrategyCheckpoint {
+            mut active,
+            candidate,
+            checkpoint_bytes,
+            receipt,
+            source_sha256,
+        } = checkpoint_input;
+        receipt.validate_metadata()?;
+        if receipt.identity != first_identity {
+            return Err(AtomicStrategyLedgerError::RestartChain);
+        }
+        match (
+            source_sha256,
+            active.checkpoint_source_sha256(),
+            candidate.checkpoint_source_sha256(),
+        ) {
+            (None, None, None) => {}
+            (Some(expected), Some(active), Some(candidate))
+                if active == expected && candidate == expected => {}
+            _ => return Err(AtomicStrategyLedgerError::SourceMismatch),
+        }
+        let verified =
+            checkpoint::verify_checkpoint(checkpoint_bytes, &receipt.identity, receipt.cursor)?;
+        if &verified != receipt {
+            return Err(AtomicStrategyLedgerError::Receipt);
+        }
+        checkpoint::restore(
+            &mut active,
+            candidate,
+            checkpoint_bytes,
+            &receipt.identity,
+            receipt.cursor,
+        )?;
+        let restored = checkpoint::capture(&active, receipt.identity.clone(), receipt.cursor)?;
+        if restored != checkpoint_bytes {
+            return Err(AtomicStrategyLedgerError::StrategyRoundTrip);
+        }
+
+        if index < segments.len() {
+            let segment = &segments[index];
+            final_ledger = Some(crate::recovery_ledger::restore_ledger_handoff_candidate(
+                segment.predecessor,
+                segment.successor,
+                segment.instruments,
+                segment.fills,
+            )?);
+        }
+        receipts.push(receipt.clone());
+        final_strategy = Some(active);
+    }
+    let strategy = final_strategy.ok_or(AtomicStrategyLedgerError::RestartChain)?;
+    let ledger = final_ledger.ok_or(AtomicStrategyLedgerError::RestartChain)?;
+    Ok(PreparedRepeatableAtomicStrategyLedgerRecovery {
+        strategy,
+        ledger,
+        receipts,
+    })
 }
 
 /// A single owned, fully verified strategy/ledger recovery candidate. The
