@@ -210,6 +210,13 @@ impl DemoSettledProjection {
         let DemoPrivateEvent::Account(delta) = &observation.event else {
             return Err(SettledError::Pending);
         };
+        self.compare_account_fields(delta)
+    }
+
+    pub(super) fn compare_account_fields(
+        &self,
+        delta: &crate::futures_demo_user_stream::DemoAccountDelta,
+    ) -> Result<(), SettledError> {
         if delta.reason != DemoAccountReason::Order
             || (delta.balance.is_none() && delta.position.is_none())
         {
