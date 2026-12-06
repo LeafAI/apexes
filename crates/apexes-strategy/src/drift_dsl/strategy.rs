@@ -558,7 +558,7 @@ impl DriftScriptStrategy {
             ),
             ("configured_market".into(), configured_market),
         ]));
-        let state = self.symbol_state.begin(event);
+        let state = self.symbol_state.begin(event, true);
         state.attach(&mut ctx);
         state.attach_time(&mut ctx, event, observed_at);
         let handle = tokio::runtime::Handle::try_current().map_err(|_| WarmupError::Callback)?;
@@ -661,7 +661,9 @@ impl Strategy for DriftScriptStrategy {
             ctx.now,
         );
         super::context_market::attach(&mut ctx_value, event, ctx);
-        let state = self.symbol_state.begin(event);
+        let state = self
+            .symbol_state
+            .begin(event, self.checkpoint_config.is_some());
         state.attach(&mut ctx_value);
         state.attach_time(&mut ctx_value, event, ctx.now);
         let event_value = market_event_to_drift_value(event);

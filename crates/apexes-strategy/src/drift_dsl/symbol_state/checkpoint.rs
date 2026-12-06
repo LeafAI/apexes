@@ -271,7 +271,7 @@ mod tests {
 
     fn advance(state: &mut ScriptState, key: &InstrumentKey, ms: i64, price: f64) {
         let event = event(key, ms);
-        let stage = state.begin(&event);
+        let stage = state.begin(&event, false);
         let mut lock = stage.0.lock().unwrap();
         lock.state
             .values
@@ -385,7 +385,7 @@ mod tests {
             close_time: time(1000),
         });
         let mut original = ScriptState::default();
-        let stage = original.begin(&bar);
+        let stage = original.begin(&bar, true);
         let obs = TimeObservation::new(&bar, time(1000));
         {
             let mut stage = stage.0.lock().unwrap();
@@ -409,7 +409,7 @@ mod tests {
         let mut restored = checkpoint
             .restore(std::slice::from_ref(&key), time(1000))
             .unwrap();
-        let stage = restored.begin(&bar);
+        let stage = restored.begin(&bar, true);
         {
             let mut stage = stage.0.lock().unwrap();
             assert!(!stage.apply_time(obs, TimeOperation::Bar, &[]).unwrap());
@@ -533,7 +533,7 @@ mod tests {
         let mut original = ScriptState::default();
         for (index, instrument) in scope.iter().enumerate() {
             let event = event(instrument, 1000);
-            let stage = original.begin(&event);
+            let stage = original.begin(&event, true);
             {
                 let mut guard = stage.0.lock().unwrap();
                 guard
@@ -550,7 +550,7 @@ mod tests {
         let mut restored = checkpoint.restore(&scope, time(1000)).unwrap();
         assert_eq!(payload(&restored), payload(&original));
         let extra = event(&key(Venue::Binance, "overflow"), 1000);
-        let stage = restored.begin(&extra);
+        let stage = restored.begin(&extra, true);
         assert!(!stage.0.lock().unwrap().writable);
         assert!(restored.finish(&extra, stage, true));
         assert_eq!(payload(&restored), payload(&original));
@@ -561,7 +561,7 @@ mod tests {
         let key = key(Venue::Binance, "BTCUSDT");
         let mut original = ScriptState::default();
         let event = event(&key, 1000);
-        let stage = original.begin(&event);
+        let stage = original.begin(&event, true);
         {
             let mut guard = stage.0.lock().unwrap();
             guard.state.values.insert("null".into(), DriftValue::Null);
@@ -581,7 +581,7 @@ mod tests {
         let scope = key(Venue::Binance, "BTCUSDT");
         let event = event(&scope, 1000);
         let mut state = ScriptState::default();
-        let stage = state.begin(&event);
+        let stage = state.begin(&event, false);
         {
             let mut guard = stage.0.lock().unwrap();
             guard.state.values = HashMap::from([
@@ -607,7 +607,7 @@ mod tests {
             .restore(&[scope], time(1000))
             .unwrap();
         assert_eq!(payload(&restored), encoded);
-        let stage = restored.begin(&event);
+        let stage = restored.begin(&event, true);
         let guard = stage.0.lock().unwrap();
         for (name, expected) in [
             ("negative_zero", (-0.0f64).to_bits()),

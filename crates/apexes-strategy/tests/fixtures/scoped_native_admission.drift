@@ -1,0 +1,42 @@
+// Deliberately ignore indicator error values. The host must refuse
+// invalid accumulator transitions even when the script returns valid intents.
+export let calls = 0;
+let mode = param("mode", 0);
+
+function mutate(event, ctx) {
+    calls = calls + 1;
+    let count = ctx.state_get("count", 0) + 1;
+    ctx.state_set("count", count);
+    let ready = ctx.time.try_cooldown("entry", 1);
+    let sma = ctx.indicators.sma("sma", 2, event.price);
+    let result = null;
+    if (mode == 0) {
+        result = ctx.indicators.stddev("risk", 2, event.price);
+    } else {
+        result = ctx.indicators.bollinger("risk", 2, 2, event.price);
+    }
+    if (event.price < 1) {
+        param("low_price_seen", 7);
+    }
+    if (event.price == 0.002) {
+        param("candidate_only", 8);
+    }
+    if (ready && sma != null) {
+        return count + calls;
+    }
+    return 0;
+}
+
+function on_market_event(event, ctx) {
+    let quantity = mutate(event, ctx);
+    if (quantity == 0) { return []; }
+    return [{
+        symbol: event.symbol, venue: event.venue, asset_class: "spot",
+        side: "buy", order_type: "market", quantity: quantity,
+    }];
+}
+
+function on_warmup_event(event, ctx) {
+    mutate(event, ctx);
+    return [];
+}

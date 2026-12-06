@@ -41,6 +41,7 @@ struct Stage {
     invalid: bool,
     closed: bool,
     writable: bool,
+    require_checkpointable_indicators: bool,
 }
 
 pub(super) struct CallbackState(Arc<Mutex<Stage>>, (Venue, String));
@@ -75,10 +76,15 @@ fn name(value: Option<&DriftValue>) -> Option<&str> {
 }
 
 impl ScriptState {
-    pub(super) fn begin(&self, event: &MarketEvent) -> CallbackState {
+    pub(super) fn begin(
+        &self,
+        event: &MarketEvent,
+        require_checkpointable_indicators: bool,
+    ) -> CallbackState {
         CallbackState(
             Arc::new(Mutex::new(Stage {
                 state: self.0.get(event).cloned().unwrap_or_default(),
+                require_checkpointable_indicators,
                 writable: event.symbol().len() <= MAX_NAME_BYTES
                     && !event.symbol().is_empty()
                     && self.0.can_insert(event),
@@ -170,7 +176,16 @@ impl Stage {
         let instance = indicators
             .get_mut(key)
             .ok_or_else(|| error_object("missing indicator".into()))?;
-        instance.update(spec, input)
+        let value = instance.update(spec, input)?;
+        // Native arithmetic can accumulate cancellation drift outside the
+        // validated restore contract even when each input is admissible.
+        // Reject the entire stage before its result can commit an intent.
+        if self.require_checkpointable_indicators && instance.checkpoint().is_err() {
+            return Err(error_object(
+                "scoped indicator state is not checkpointable".into(),
+            ));
+        }
+        Ok(value)
     }
 }
 
@@ -386,14 +401,14 @@ mod tests {
             trade.venue = Venue::Okx;
         }
         for target in [event("ETHUSDT"), other_venue] {
-            let stage = state.begin(&target);
+            let stage = state.begin(&target, false);
             assert!(matches!(
                 set(&stage, "count", DriftValue::Number(10.0)),
                 DriftValue::Bool(true)
             ));
             assert!(state.finish(&target, stage, true));
             let before = serde_json::to_string(&state.checkpoint().unwrap()).unwrap();
-            let stage = state.begin(&source);
+            let stage = state.begin(&source, false);
             let retained = stage.set_fn();
             assert!(matches!(
                 set(&stage, "count", DriftValue::Number(99.0)),
@@ -411,10 +426,10 @@ mod tests {
                 serde_json::to_string(&state.checkpoint().unwrap()).unwrap(),
                 before
             );
-            let stage = state.begin(&source);
+            let stage = state.begin(&source, false);
             assert!(matches!(get(&stage, "count"), DriftValue::Number(0.0)));
             assert!(state.finish(&source, stage, true));
-            let stage = state.begin(&target);
+            let stage = state.begin(&target, false);
             assert!(matches!(get(&stage, "count"), DriftValue::Number(10.0)));
             assert!(state.finish(&target, stage, true));
         }
@@ -429,7 +444,7 @@ mod tests {
             trade.venue = Venue::Okx;
         }
         for target in [event("ETHUSDT"), other_venue] {
-            let stage = state.begin(&source);
+            let stage = state.begin(&source, false);
             assert!(matches!(
                 set(&stage, "count", DriftValue::Number(1.0)),
                 DriftValue::Bool(true)
@@ -437,7 +452,7 @@ mod tests {
             let mut ctx = DriftValue::Object(HashMap::new());
             stage.attach_time(&mut ctx, &target, Utc::now());
             assert!(!state.finish(&source, stage, true));
-            let stage = state.begin(&source);
+            let stage = state.begin(&source, false);
             assert!(matches!(get(&stage, "count"), DriftValue::Number(0.0)));
             assert!(state.finish(&source, stage, true));
         }
@@ -447,7 +462,7 @@ mod tests {
     fn stale_callbacks_are_closed_and_invalid_operations_roll_back() {
         let mut state = ScriptState::default();
         let btc = event("BTCUSDT");
-        let stage = state.begin(&btc);
+        let stage = state.begin(&btc, false);
         let stale = stage.set_fn();
         assert!(matches!(
             set(&stage, "count", DriftValue::Number(1.0)),
@@ -458,7 +473,7 @@ mod tests {
             futures::executor::block_on(stale(vec![string("count"), DriftValue::Number(99.0)])),
             DriftValue::Bool(false)
         ));
-        let stage = state.begin(&btc);
+        let stage = state.begin(&btc, false);
         assert!(matches!(get(&stage, "count"), DriftValue::Number(1.0)));
         assert!(matches!(
             set(&stage, "count", DriftValue::Number(2.0)),
@@ -469,7 +484,7 @@ mod tests {
             DriftValue::Bool(false)
         ));
         assert!(!state.finish(&btc, stage, true));
-        let stage = state.begin(&btc);
+        let stage = state.begin(&btc, false);
         assert!(matches!(get(&stage, "count"), DriftValue::Number(1.0)));
         assert!(state.finish(&btc, stage, true));
     }
@@ -479,7 +494,7 @@ mod tests {
         let mut state = ScriptState::default();
         for i in 0..MAX_SYMBOLS {
             let event = event(&format!("S{i}"));
-            let stage = state.begin(&event);
+            let stage = state.begin(&event, false);
             assert!(matches!(
                 set(&stage, "count", DriftValue::Number(i as f64)),
                 DriftValue::Bool(true)
@@ -487,14 +502,14 @@ mod tests {
             assert!(state.finish(&event, stage, true));
         }
         let extra = event("extra");
-        let stage = state.begin(&extra);
+        let stage = state.begin(&extra, false);
         assert!(matches!(
             set(&stage, "count", DriftValue::Number(1.0)),
             DriftValue::Bool(false)
         ));
         assert!(!state.finish(&extra, stage, true));
         let existing = event("S1");
-        let stage = state.begin(&existing);
+        let stage = state.begin(&existing, false);
         assert!(matches!(get(&stage, "count"), DriftValue::Number(1.0)));
         for i in 1..MAX_KEYS {
             assert!(matches!(
@@ -503,13 +518,13 @@ mod tests {
             ));
         }
         assert!(state.finish(&existing, stage, true));
-        let stage = state.begin(&existing);
+        let stage = state.begin(&existing, false);
         assert!(matches!(
             set(&stage, "extra", DriftValue::Number(1.0)),
             DriftValue::Bool(false)
         ));
         assert!(!state.finish(&existing, stage, true));
-        let stage = state.begin(&existing);
+        let stage = state.begin(&existing, false);
         assert!(matches!(
             set(
                 &stage,
@@ -554,29 +569,106 @@ mod tests {
             }
             args
         }
-        for kind in Kind::ALL {
-            let mut state = ScriptState::default();
-            let a = event("BTCUSDT");
-            let b = event("ETHUSDT");
-            let (spec, _) = kind.parse(&args(kind, 10.0)).unwrap();
-            let mut expected_a = Instance::new(spec).unwrap();
-            let mut expected_b = Instance::new(spec).unwrap();
-            let mut warmed = false;
-            for p in [10.0, 12.0, 11.0, 14.0, 13.0, 16.0] {
-                for (event, price, expected) in
-                    [(&a, p, &mut expected_a), (&b, 100.0 - p, &mut expected_b)]
-                {
-                    let args = args(kind, price);
-                    let (spec, input) = kind.parse(&args).unwrap();
-                    let reference = expected.update(spec, input).unwrap();
-                    warmed |= !matches!(reference, DriftValue::Null);
-                    let stage = state.begin(event);
-                    let actual = futures::executor::block_on(stage.indicator_fn(kind)(args));
-                    equal(&actual, &reference);
-                    assert!(state.finish(event, stage, true));
+        for checked in [false, true] {
+            for kind in Kind::ALL {
+                let mut state = ScriptState::default();
+                let a = event("BTCUSDT");
+                let b = event("ETHUSDT");
+                let (spec, _) = kind.parse(&args(kind, 10.0)).unwrap();
+                let mut expected_a = Instance::new(spec).unwrap();
+                let mut expected_b = Instance::new(spec).unwrap();
+                let mut warmed = false;
+                for p in [10.0, 12.0, 11.0, 14.0, 13.0, 16.0] {
+                    for (event, price, expected) in
+                        [(&a, p, &mut expected_a), (&b, 100.0 - p, &mut expected_b)]
+                    {
+                        let args = args(kind, price);
+                        let (spec, input) = kind.parse(&args).unwrap();
+                        let reference = expected.update(spec, input).unwrap();
+                        warmed |= !matches!(reference, DriftValue::Null);
+                        let stage = state.begin(event, checked);
+                        let actual = futures::executor::block_on(stage.indicator_fn(kind)(args));
+                        equal(&actual, &reference);
+                        assert!(state.finish(event, stage, true));
+                    }
                 }
+                assert!(warmed, "{}", kind.name());
             }
-            assert!(warmed, "{}", kind.name());
+        }
+    }
+
+    fn risk_args(kind: Kind, price: f64) -> Vec<DriftValue> {
+        let mut args = vec![string("risk"), DriftValue::Number(2.0)];
+        if kind == Kind::Bollinger {
+            args.push(DriftValue::Number(2.0));
+        }
+        args.push(DriftValue::Number(price));
+        args
+    }
+
+    fn risk_update(stage: &CallbackState, kind: Kind, price: f64) -> DriftValue {
+        futures::executor::block_on(stage.indicator_fn(kind)(risk_args(kind, price)))
+    }
+
+    #[test]
+    fn native_restore_admission_catches_invalid_intermediate_even_if_later_repaired() {
+        for kind in [Kind::Stddev, Kind::Bollinger] {
+            let mut state = ScriptState::default();
+            let source = event("BTCUSDT");
+            for price in [1e12, 0.001] {
+                let stage = state.begin(&source, true);
+                risk_update(&stage, kind, price);
+                assert!(state.finish(&source, stage, true));
+            }
+            let before = serde_json::to_string(&state.checkpoint().unwrap()).unwrap();
+            let stage = state.begin(&source, true);
+            let retained = stage.indicator_fn(kind);
+            let result = risk_update(&stage, kind, 0.002);
+            let DriftValue::Object(error) = result else {
+                panic!("expected refused accumulator");
+            };
+            assert!(
+                matches!(error.get("error"), Some(DriftValue::String(message))
+                if message.as_str() == "scoped indicator state is not checkpointable")
+            );
+            // Reintroducing a high price restores a plausible accumulator,
+            // but cannot unpoison the transaction or legitimize an earlier
+            // uncheckpointable result within the same callback.
+            risk_update(&stage, kind, 1e12);
+            assert!(matches!(
+                set(&stage, "count", DriftValue::Number(100.0)),
+                DriftValue::Bool(true)
+            ));
+            assert!(!state.finish(&source, stage, true));
+            assert_eq!(
+                serde_json::to_string(&state.checkpoint().unwrap()).unwrap(),
+                before
+            );
+            assert!(matches!(
+                futures::executor::block_on(retained(risk_args(kind, 1e12))),
+                DriftValue::Object(_)
+            ));
+            let next = state.begin(&source, true);
+            assert!(matches!(get(&next, "count"), DriftValue::Number(0.0)));
+            risk_update(&next, kind, 1e12);
+            assert!(state.finish(&source, next, true));
+            assert!(state.checkpoint().is_ok());
+        }
+    }
+
+    #[test]
+    fn unchecked_legacy_stage_preserves_previous_native_arithmetic_behavior() {
+        for kind in [Kind::Stddev, Kind::Bollinger] {
+            let mut state = ScriptState::default();
+            let source = event("BTCUSDT");
+            for price in [1e12, 0.001, 0.002] {
+                let stage = state.begin(&source, false);
+                risk_update(&stage, kind, price);
+                assert!(state.finish(&source, stage, true));
+            }
+            // This explicitly demonstrates the distinction from checkpoint
+            // mode: the old unchecked path can produce an invalid snapshot.
+            assert!(state.checkpoint().is_err());
         }
     }
 
@@ -584,7 +676,7 @@ mod tests {
     fn indicator_capacity_configuration_and_expired_callback_refuse() {
         let mut state = ScriptState::default();
         let event = event("BTCUSDT");
-        let stage = state.begin(&event);
+        let stage = state.begin(&event, false);
         let update = stage.indicator_fn(Kind::Sma);
         let call = |key: &str, period: f64, price: f64| {
             futures::executor::block_on(update(vec![
@@ -601,7 +693,7 @@ mod tests {
         }
         assert!(state.finish(&event, stage, true));
         assert!(matches!(call("s0", 2.0, 999.0), DriftValue::Object(_)));
-        let stage = state.begin(&event);
+        let stage = state.begin(&event, false);
         let update = stage.indicator_fn(Kind::Sma);
         let call = |key: &str, period: f64, price: f64| {
             futures::executor::block_on(update(vec![
@@ -613,7 +705,7 @@ mod tests {
         assert!(matches!(call("s0", 2.0, 20.0), DriftValue::Number(15.0)));
         assert!(matches!(call("overflow", 2.0, 10.0), DriftValue::Object(_)));
         assert!(!state.finish(&event, stage, true));
-        let stage = state.begin(&event);
+        let stage = state.begin(&event, false);
         let update = stage.indicator_fn(Kind::Sma);
         assert!(matches!(
             futures::executor::block_on(update(vec![
@@ -641,7 +733,7 @@ mod tests {
             panic!("trade fixture")
         };
         let obs = TimeObservation::new(&event, t.timestamp);
-        let stage = state.begin(&event);
+        let stage = state.begin(&event, false);
         let gate = stage.time_fn(obs, TimeOperation::Cooldown);
         let args = || vec![string("entry"), DriftValue::Number(1000.0)];
         assert!(matches!(
@@ -653,7 +745,7 @@ mod tests {
             futures::executor::block_on(gate(args())),
             DriftValue::Bool(false)
         ));
-        let stage = state.begin(&event);
+        let stage = state.begin(&event, false);
         let gate = stage.time_fn(obs, TimeOperation::Cooldown);
         assert!(matches!(
             futures::executor::block_on(gate(args())),
