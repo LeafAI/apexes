@@ -11,6 +11,7 @@ import qualify_alpaca_collection as collection
 import alpaca_campaign_admission as admission
 import alpaca_campaign_cadence as cadence
 import alpaca_campaign_budget as budget
+import alpaca_symbol_window_support as symbol_windows
 import review_alpaca_epochs as epochs
 import review_alpaca_observation as obs
 
@@ -75,6 +76,7 @@ class Accounting:
         self.admission = admission.Coverage()
         self.cadence = cadence.Coverage()
         self.budget = budget.Coverage()
+        self.symbol_windows = symbol_windows.Coverage()
         self.ids = {symbol: epochs.CrossEpochIDs() for symbol in collection.SCOPE}
         self.stops = Counter()
         self.failures = Counter()
@@ -92,6 +94,7 @@ class Accounting:
         self.admission.add_collection(ordinal, marker["mode"], reports)
         self.cadence.add_collection(ordinal, marker["mode"], reports)
         self.budget.add_collection(ordinal, marker, reports)
+        self.symbol_windows.add_collection(ordinal, marker["mode"], reports)
         self.mode_counts[marker["mode"]] += 1
         self.binary_digests.add(marker["binary_sha256"])
         maximum = marker["max_epochs"] or 1
@@ -202,12 +205,13 @@ class Accounting:
                          for symbol, state in cadence_coverage["per_symbol"].items()}
                         == {symbol: state["recorded_rows"] for symbol, state in ids.items()},
                     "campaign cadence coverage mismatch")
+        budget_coverage = self.budget.report(admission_coverage, cadence_coverage, self.rows,
+                                             self.requested_seconds, self.requested_rows, dict(self.stops))
         return {
+            "symbol_window_support": self.symbol_windows.report(cadence_coverage, budget_coverage),
             "admission_coverage": admission_coverage,
             "observation_cadence": cadence_coverage,
-            "observation_budget_support": self.budget.report(
-                admission_coverage, cadence_coverage, self.rows,
-                self.requested_seconds, self.requested_rows, dict(self.stops)),
+            "observation_budget_support": budget_coverage,
             "selected_scope": collection.SCOPE.copy(),
             "selected_collection_count": len(self.rows),
             "selected_mode_counts": dict(sorted(self.mode_counts.items())),
