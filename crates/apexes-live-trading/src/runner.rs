@@ -921,13 +921,14 @@ async fn run_live_trading_inner<S: Strategy>(
     // costs nothing in the common case.
     let exchange_updates = exchange_updates.chain(futures::stream::pending());
 
-    let (recovered_parent_callbacks, recovered_last_intent, recovered_run_scope) =
+    let (recovered_parent_callbacks, recovered_last_intent, recovered_run_scope, initial_ledger) =
         recovered_lifecycle
             .map(|state| {
                 (
                     state.parent_callbacks,
                     state.last_intent,
                     Some(state.run_scope),
+                    state.initial_ledger,
                 )
             })
             .unwrap_or_default();
@@ -991,6 +992,7 @@ async fn run_live_trading_inner<S: Strategy>(
         instruments: config.instruments,
         initial_balances: config.initial_balances,
         initial_positions: config.initial_positions,
+        initial_ledger,
         funding_rate_bps,
         risk_free_return: config.risk_free_return,
         risk_checker,

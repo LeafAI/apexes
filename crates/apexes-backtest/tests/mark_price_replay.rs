@@ -50,6 +50,7 @@ async fn backtest_replays_a_mark_price_event_without_error() {
         venue: Venue::Binance,
         mark_price: dec!(65012.34),
         timestamp: Utc::now(),
+        funding: None,
     })];
     let market_data = InMemoryMarketDataSource::new(events);
 

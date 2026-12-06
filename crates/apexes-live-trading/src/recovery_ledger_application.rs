@@ -1,6 +1,6 @@
 //! F04.05 — reconstruct an isolated cold-start Spot ledger from exact,
 //! independently qualified opening allocation and retained application order.
-//! Never expose the ledger or advance a live recovery claim.
+//! Return only isolated candidates; live claims are handled by startup orchestration.
 use crate::{LedgerContinuityError as E, OpeningTrackedAssetEvidence, OpeningWalletEvidence};
 use apexes_backtest::{
     ledger::PortfolioLedger,
@@ -11,7 +11,16 @@ use apexes_backtest::{
 use apexes_core::{AssetClass, Fill, Instrument, MarketEvent, Venue};
 use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+fn balances_match(actual: &HashMap<String, Decimal>, expected: &BTreeMap<String, Decimal>) -> bool {
+    actual
+        .iter()
+        .all(|(asset, amount)| expected.get(asset).copied().unwrap_or(Decimal::ZERO) == *amount)
+        && expected
+            .iter()
+            .all(|(asset, amount)| actual.get(asset).copied().unwrap_or(Decimal::ZERO) == *amount)
+}
 
 fn observe(
     ledger: &mut PortfolioLedger,
@@ -91,6 +100,133 @@ fn qualify_opening_marks(
         }
     }
     Ok(())
+}
+
+/// Restore the successor's retained opening ledger into an isolated Spot
+/// projection, replay its exact observation/fill order, and compare the full
+/// closing state. The candidate is returned only after exact equality; it does
+/// not grant startup authority or install state into a live runtime.
+pub(crate) fn restore_handoff(
+    predecessor: &CapturedObservations,
+    successor: &CapturedObservations,
+    instruments: &[Instrument],
+    fills: &[Fill],
+) -> Result<PortfolioLedger, E> {
+    predecessor
+        .qualify_ledger_handoff(successor)
+        .map_err(|_| E::CapturedLedgerMismatch)?;
+    restore_capture(successor, instruments, fills)
+}
+
+pub(crate) fn restore_capture(
+    capture: &CapturedObservations,
+    instruments: &[Instrument],
+    fills: &[Fill],
+) -> Result<PortfolioLedger, E> {
+    capture
+        .validate_for_recovery()
+        .map_err(|_| E::CapturedLedgerMismatch)?;
+    let opening = capture
+        .opening_ledger
+        .as_ref()
+        .ok_or(E::CapturedLedgerMismatch)?;
+    let prefixes = capture
+        .fill_observation_prefixes
+        .as_deref()
+        .unwrap_or_default();
+    if instruments.is_empty()
+        || instruments.len() > 128
+        || instruments.iter().any(|instrument| {
+            instrument.venue != Venue::Binance || instrument.asset_class != AssetClass::Spot
+        })
+        || capture.records.len() > 8192
+        || fills.len() > 8192
+    {
+        return Err(E::Execution);
+    }
+    if prefixes.len() != fills.len() {
+        return Err(E::FeeMismatch);
+    }
+    let by_symbol: HashMap<_, _> = instruments
+        .iter()
+        .map(|instrument| (instrument.symbol.clone(), instrument.clone()))
+        .collect();
+    let mut selected_scope = instruments
+        .iter()
+        .map(|instrument| (instrument.venue, instrument.symbol.clone()))
+        .collect::<Vec<_>>();
+    selected_scope.sort_by(|a, b| a.1.cmp(&b.1));
+    if by_symbol.len() != instruments.len() || capture.scope != selected_scope {
+        return Err(E::Execution);
+    }
+    let snapshot =
+        apexes_backtest::ledger_restore::LedgerRestoreSnapshot::from_evidence(&opening.ledger)
+            .map_err(|_| E::RestoreMismatch)?;
+    let mut ledger = PortfolioLedger::restore_from_snapshot(by_symbol.clone(), &snapshot)
+        .map_err(|_| E::RestoreMismatch)?;
+    let mut journal: HashMap<_, _> = fills.iter().map(|fill| (fill.id, fill)).collect();
+    if journal.len() != fills.len()
+        || fills.iter().any(|fill| {
+            !bounded(fill.price)
+                || !bounded(fill.quantity)
+                || !bounded(fill.fee)
+                || fill.price <= Decimal::ZERO
+                || fill.quantity <= Decimal::ZERO
+                || fill.fee < Decimal::ZERO
+                || fill.venue != Venue::Binance
+                || fill.leverage.is_some()
+                || fill.margin_mode.is_some()
+                || !by_symbol.get(&fill.symbol).is_some_and(|instrument| {
+                    instrument.venue == fill.venue && instrument.asset_class == AssetClass::Spot
+                })
+        })
+    {
+        return Err(E::Execution);
+    }
+    let mut marks = HashMap::new();
+    let mut consumed = 0usize;
+    for prefix in prefixes {
+        if prefix.observations < consumed || prefix.observations > capture.records.len() {
+            return Err(E::FeeMismatch);
+        }
+        observe(
+            &mut ledger,
+            &capture.records[consumed..prefix.observations],
+            &by_symbol,
+            &mut marks,
+            None,
+        )?;
+        consumed = prefix.observations;
+        let fill = journal.remove(&prefix.fill_id).ok_or(E::FeeMismatch)?;
+        ledger
+            .apply_fill(fill)
+            .map_err(|_| E::ApplicationMismatch)?;
+    }
+    observe(
+        &mut ledger,
+        &capture.records[consumed..],
+        &by_symbol,
+        &mut marks,
+        None,
+    )?;
+    if !journal.is_empty()
+        || ledger
+            .inspect_evidence()
+            .map_err(|_| E::ApplicationMismatch)?
+            != *capture.ledger.as_ref().ok_or(E::CapturedLedgerMismatch)?
+    {
+        return Err(E::ApplicationMismatch);
+    }
+    Ok(ledger)
+}
+
+pub(crate) fn compare_restored_handoff(
+    predecessor: &CapturedObservations,
+    successor: &CapturedObservations,
+    instruments: &[Instrument],
+    fills: &[Fill],
+) -> Result<(), E> {
+    restore_handoff(predecessor, successor, instruments, fills).map(drop)
 }
 
 pub(crate) fn compare_applied_ledger(
@@ -302,7 +438,19 @@ fn compare(
         .cloned()
         .collect();
     let mut callback_index = 0;
-    let mut ledger = PortfolioLedger::new(by_symbol.clone(), initial.into_iter().collect());
+    let mut ledger = if let Some(opening) = &capture.opening_ledger {
+        let snapshot =
+            apexes_backtest::ledger_restore::LedgerRestoreSnapshot::from_evidence(&opening.ledger)
+                .map_err(|_| E::RestoreMismatch)?;
+        let restored = PortfolioLedger::restore_from_snapshot(by_symbol.clone(), &snapshot)
+            .map_err(|_| E::RestoreMismatch)?;
+        if !balances_match(restored.balances(), &initial) {
+            return Err(E::Balance);
+        }
+        restored
+    } else {
+        PortfolioLedger::new(by_symbol.clone(), initial.clone().into_iter().collect())
+    };
     if qualify_equity {
         qualify_opening_marks(
             capture.records.first().ok_or(E::EquityMismatch)?,

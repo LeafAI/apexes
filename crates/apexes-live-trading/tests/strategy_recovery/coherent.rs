@@ -2905,6 +2905,7 @@ async fn exercise_periodic_candidates(
                     venue: Venue::Binance,
                     mark_price: dec!(110),
                     timestamp: Utc::now(),
+                    funding: None,
                 });
                 market_tx.unbounded_send(mark.clone()).unwrap();
                 sent.push(mark);
@@ -5272,6 +5273,7 @@ async fn committed_timer_continued_runtime_retention_and_history() {
             .cloned()
             .collect(),
         initial_positions: HashMap::new(),
+        initial_ledger: None,
         funding_rate_bps: None,
         risk_free_return: rust_decimal::Decimal::ZERO,
         risk_checker: None,
@@ -6583,6 +6585,7 @@ async fn exercise_combined_timer_attachment(exercise: AttachmentExercise) {
         margin_tiers: None,
         funding_settlements: None,
         ledger: Some(ledger.inspect_evidence().unwrap()),
+        opening_ledger: None,
         fill_observation_prefixes: Some(vec![FillObservationPrefix {
             fill_id: fill.id,
             observations: 1,
@@ -7061,6 +7064,7 @@ async fn exercise_periodic_extension(
             margin_tiers: None,
             funding_settlements: None,
             ledger: Some(ledger.inspect_evidence().unwrap()),
+            opening_ledger: None,
             fill_observation_prefixes: Some(prefixes),
             opening_risk: Some(apexes_backtest::observation_receipt::OpeningRiskSnapshot {
                 captured_at: cursor().observed_at,
@@ -8156,6 +8160,7 @@ async fn flat_boundary_with_quote(
             venue: Venue::Binance,
             mark_price,
             timestamp,
+            funding: None,
         })
     };
     let mut expected_marks = vec![];
@@ -8946,6 +8951,7 @@ async fn managed_multi_asset_opening_preview_qualifies_but_cold_progression_refu
                 symbol: symbol.into(),
                 mark_price: price,
                 timestamp,
+                funding: None,
             }),
         }
     };
@@ -9650,6 +9656,7 @@ async fn exercise_seeded_mark_history(history: MarkHistory) {
             symbol: symbol.into(),
             mark_price: price,
             timestamp,
+            funding: None,
         }),
     };
     let records = vec![
@@ -12115,6 +12122,7 @@ async fn verify_reference_history_sequence(
         venue: Venue::Binance,
         mark_price: dec!(110),
         timestamp: extra.cursor.observed_at,
+        funding: None,
     });
     records.push(extra);
     let depth_start = records.last().unwrap().cursor;
@@ -13782,6 +13790,7 @@ async fn run_execution_progression_inner(
                 venue: Venue::Binance,
                 mark_price: price,
                 timestamp: observed_at,
+                funding: None,
             }),
         };
         let mut records = vec![
@@ -14308,6 +14317,7 @@ async fn run_execution_progression_inner(
                     venue: Venue::Binance,
                     mark_price: next_price,
                     timestamp: Utc::now(),
+                    funding: None,
                 });
                 market_tx.unbounded_send(mark.clone()).unwrap();
                 sent.push(mark);
@@ -17316,7 +17326,8 @@ async fn qualify_executed_successor(
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn independently_preserved_flat_successor_boundaries_requalify_without_claim_mutation() {
+async fn independently_preserved_flat_successor_boundaries_refuse_unrestored_ledger_qualification()
+{
     use apexes_live_trading as live;
     let first = Fixture::new().await;
     let second = Fixture::new().await;
@@ -17369,6 +17380,29 @@ async fn independently_preserved_flat_successor_boundaries_requalify_without_cla
         )
         .await
         .unwrap();
+    // The cold-start fixture retains no opening-ledger snapshot. The restored
+    // ledger successor path must refuse it rather than treating a closing
+    // capture as proof that this run actually opened from the prior ledger.
+    let (prior_capture, prior_fills) = a
+        .selection
+        .inspect_durable_capture_with_fills(&mut first_store, &first.url)
+        .await
+        .unwrap();
+    let (next_capture, next_fills) = b
+        .selection
+        .inspect_durable_capture_with_fills(&mut second_store, &second.url)
+        .await
+        .unwrap();
+    assert_eq!(
+        prior_capture.receipt.through,
+        a.selection.receipt().checkpoint.cursor
+    );
+    assert_eq!(
+        next_capture.receipt.through,
+        b.selection.receipt().checkpoint.cursor
+    );
+    assert!(prior_fills.is_empty());
+    assert!(next_fills.is_empty());
     live::inspect_offline_successor(
         live::SuccessorRun {
             selection: &a.selection,
@@ -17389,6 +17423,29 @@ async fn independently_preserved_flat_successor_boundaries_requalify_without_cla
     )
     .await
     .unwrap();
+    assert!(
+        live::inspect_offline_successor_with_restored_ledger(
+            live::SuccessorRun {
+                selection: &a.selection,
+                store: &mut first_store,
+                ems_postgres_url: &first.url,
+                strategies: (Probe::new(0), Probe::new(0)),
+                evidence: &ae,
+                witness: &aw,
+            },
+            live::SuccessorRun {
+                selection: &b.selection,
+                store: &mut second_store,
+                ems_postgres_url: &second.url,
+                strategies: (Probe::new(0), Probe::new(0)),
+                evidence: &be,
+                witness: &bw,
+            },
+        )
+        .await
+        .is_err(),
+        "a cold-start successor without retained opening-ledger evidence must refuse",
+    );
     // Even an otherwise valid witness from the other run cannot substitute.
     assert!(
         live::inspect_offline_successor(
@@ -18106,6 +18163,7 @@ async fn managed_startup_feed_faults_and_mark_only_coverage() {
                         venue: Venue::Binance,
                         mark_price: dec!(100),
                         timestamp: Utc::now(),
+                        funding: None,
                     })
                 } else if case.contains("wrong-") {
                     let mut event = sample_events().pop().unwrap();
