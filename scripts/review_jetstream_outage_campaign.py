@@ -12,6 +12,7 @@ import jetstream_outage_post_replay as post_replay
 import jetstream_outage_replay_admission as replay_admission
 import jetstream_outage_replay_paths as replay_paths
 import jetstream_outage_replay_cohorts as replay_cohorts
+import jetstream_outage_role_projections as role_projections
 from pathlib import Path
 import sys
 
@@ -109,6 +110,8 @@ def summarize(rows):
         "replay_path_coverage": replay,
         "replay_outage_cohorts": replay_cohorts.summarize(local, replay["observations_by_selection"],
                                                        replay["receipt_versions_by_selection"]),
+        "role_boundary_projections": role_projections.summarize(local, replay["observations_by_selection"],
+                                                              replay["receipt_versions_by_selection"]),
         "redelivery_attempts": [r["after"]["redelivered"]["deliveries"] for r in rows],
         "minimum_quiescent_ns": min(r["quiescent_ns"] for r in rows),
         "maximum_signal_dispatch_ns": max(r["outage"]["signal_dispatch_ns"] for r in rows),
