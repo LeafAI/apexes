@@ -213,17 +213,30 @@ def validate_startup(report):
     reason = enum(report["stop_reason"], {
         "requested_before_claim", "requested_after_claim",
         "requested_after_startup", "market_startup_failed",
+        "ownership_claim_refused", "session_startup_refused",
+        "execution_startup_refused",
     }, "startup stop reason")
-    check_detail(report["stop_detail"], reason == "market_startup_failed", "startup detail")
-    claimed = boolean(report["ownership_claimed"], "ownership claimed")
+    failures = {"market_startup_failed", "ownership_claim_refused",
+                "session_startup_refused", "execution_startup_refused"}
+    check_detail(report["stop_detail"], reason in failures, "startup detail")
+    claimed = report["ownership_claimed"]
     released = report["read_only_lease_released"]
-    require(claimed == (reason != "requested_before_claim"), "startup claim mismatch")
-    require(not released or claimed, "startup release without claim")
-    require(report["operator_recovery_required"] == (claimed and not released),
+    if reason == "ownership_claim_refused":
+        require(claimed is None, "unknown ownership claim required")
+        require(not released, "release with unknown ownership")
+    else:
+        boolean(claimed, "ownership claimed")
+        require(claimed == (reason != "requested_before_claim"), "startup claim mismatch")
+        require(not released or claimed, "startup release without claim")
+    if reason in {"session_startup_refused", "execution_startup_refused"}:
+        require(not released, "release without confirmed shutdown")
+    require(report["operator_recovery_required"] == (claimed is not False and not released),
             "startup recovery flag")
     if reason == "requested_before_claim":
         return 0, "local_not_started"
-    if reason == "market_startup_failed":
+    if reason == "ownership_claim_refused":
+        return 1, "local_ownership_unknown"
+    if reason in failures:
         return 1, "local_startup_failure"
     return (0, "local_read_only_release") if released else (1, "local_startup_failure")
 
@@ -353,6 +366,11 @@ def review(args):
         "local_report_consistent": True,
         "local_outcome": category,
         "operator_recovery_required_as_reported": report["operator_recovery_required"],
+        "startup_ownership_claim_as_reported": (
+            "not_applicable" if report["strategy_execution_enabled"]
+            else {True: "claimed", False: "not_claimed", None: "unknown"}[
+                report["ownership_claimed"]]
+        ),
         "authenticated_demo_qualification_claimed": False,
         "ownership_release_authorized": False,
         "automatic_restart_allowed": False,
