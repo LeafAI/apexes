@@ -18,6 +18,8 @@ pub const MAX_FUTURES_DEMO_TRADES: usize = 1000;
 pub struct FuturesDemoDurableFill {
     pub exchange_trade_id: i64,
     pub fill: Fill,
+    /// Absent only in legacy (not writer-qualified) history.
+    pub realized_pnl_usdt: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -122,6 +124,7 @@ fn validate(
         fills.push(FuturesDemoDurableFill {
             exchange_trade_id,
             fill,
+            realized_pnl_usdt: None,
         });
     }
     if total != order.filled_quantity {
@@ -171,6 +174,19 @@ pub(crate) async fn read_order_evidence_on(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
         .await?;
+    let evidence = read_order_evidence_in(&mut tx, id, symbol, leverage, mode).await?;
+    tx.commit().await?;
+    Ok(evidence)
+}
+
+/// The caller owns transaction isolation and commit/rollback.
+pub(crate) async fn read_order_evidence_in(
+    conn: &mut PgConnection,
+    id: OrderId,
+    symbol: &str,
+    leverage: u8,
+    mode: MarginMode,
+) -> Result<Option<FuturesDemoOrderEvidence>, OmsError> {
     #[derive(sqlx::FromRow)]
     struct Row {
         #[sqlx(flatten)]
@@ -179,10 +195,9 @@ pub(crate) async fn read_order_evidence_on(
     }
     let row: Option<Row> = sqlx::query_as("SELECT * FROM orders WHERE id=$1")
         .bind(id.0)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await?;
     let Some(row) = row else {
-        tx.commit().await?;
         return Ok(None);
     };
     let duplicate: bool = sqlx::query_scalar(
@@ -191,26 +206,46 @@ pub(crate) async fn read_order_evidence_on(
              AND a.order_id<>b.order_id WHERE a.order_id=$1)",
     )
     .bind(id.0)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await?;
     if duplicate {
         return Err(invalid());
     }
-    let rows: Vec<FillRow> = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct WithPnl {
+        #[sqlx(flatten)]
+        fill: FillRow,
+        futures_realized_pnl_usdt: Option<Decimal>,
+    }
+    let rows: Vec<WithPnl> = sqlx::query_as(
         "SELECT * FROM fills WHERE order_id=$1 ORDER BY exchange_trade_id,id LIMIT 1000",
     )
     .bind(id.0)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
-    let evidence = validate(
+    let pnl: std::collections::HashMap<_, _> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.fill.exchange_trade_id.clone(),
+                r.futures_realized_pnl_usdt,
+            )
+        })
+        .collect();
+    let mut evidence = validate(
         Order::try_from(row.order)?,
         SubmissionState::parse(&row.submission_state)?,
-        rows,
+        rows.into_iter().map(|r| r.fill).collect(),
         symbol,
         leverage,
         mode,
     )?;
-    tx.commit().await?;
+    for fill in &mut evidence.fills {
+        fill.realized_pnl_usdt = pnl
+            .get(&fill.exchange_trade_id.to_string())
+            .copied()
+            .flatten();
+    }
     Ok(Some(evidence))
 }
 

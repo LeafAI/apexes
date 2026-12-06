@@ -86,6 +86,11 @@ const REDUCE_ONLY_STATEMENTS: &[&str] = &[
     "ALTER TABLE oms_pre_trade_risk_refusals ADD COLUMN reduce_only BOOLEAN NOT NULL DEFAULT FALSE",
 ];
 
+const FUTURES_REALIZED_PNL_STATEMENTS: &[&str] = &[
+    "ALTER TABLE fills ADD COLUMN futures_realized_pnl_usdt NUMERIC",
+    "ALTER TABLE fills ADD CONSTRAINT fills_futures_realized_pnl_scope_check CHECK (futures_realized_pnl_usdt IS NULL OR (venue='Binance' AND fee_currency IS NOT DISTINCT FROM 'USDT'))",
+];
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -111,6 +116,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 5,
         name: "oms-reduce-only-order-contract",
         statements: REDUCE_ONLY_STATEMENTS,
+    },
+    Migration {
+        version: 6,
+        name: "oms-futures-realized-pnl-evidence",
+        statements: FUTURES_REALIZED_PNL_STATEMENTS,
     },
 ];
 
@@ -149,6 +159,7 @@ pub(crate) const REQUIRED_SEQUENCES: &[&str] =
     &["oms_terminal_delivery_seq", "fills_delivery_seq_seq"];
 
 const REQUIRED_CONSTRAINTS: &[&str] = &[
+    "fills_futures_realized_pnl_scope_check",
     "orders_reduce_only_scope_check",
     "orders_reserved_discount_fields_check",
     "spot_parent_allocations_discount_budget_check",
@@ -182,6 +193,7 @@ const REQUIRED_COLUMN_TYPES: &[(&str, &str, &str)] = &[
     ("orders", "terminal_delivery_seq", "int8"),
     ("orders", "reservation_breached", "bool"),
     ("orders", "parent_allocation_id", "uuid"),
+    ("fills", "futures_realized_pnl_usdt", "numeric"),
     ("fills", "id", "uuid"),
     ("fills", "order_id", "uuid"),
     ("fills", "delivery_seq", "int8"),
@@ -244,6 +256,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("orders", "parent_consumed_quantity"),
     ("orders", "parent_consumed_amount"),
     ("orders", "parent_consumed_discount_amount"),
+    ("fills", "futures_realized_pnl_usdt"),
     ("fills", "id"),
     ("fills", "order_id"),
     ("fills", "exchange_trade_id"),
@@ -820,7 +833,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(count, 5);
+        assert_eq!(count, 6);
         let order_type_check: String = sqlx::query_scalar(
             "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='oms_pre_trade_risk_refusals_order_type_check'",
         )
@@ -982,7 +995,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1, 2, 3, 4, 5]);
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6]);
         verify_schema_in_pool(&pool).await.unwrap();
         drop_schema(&admin, pool, &schema).await;
     }
@@ -1036,7 +1049,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO oms_schema_migrations(version,name,checksum) VALUES(6,'future',decode(repeat('00',32),'hex'))",
+            "INSERT INTO oms_schema_migrations(version,name,checksum) VALUES(7,'future',decode(repeat('00',32),'hex'))",
         )
         .execute(&pool)
         .await
