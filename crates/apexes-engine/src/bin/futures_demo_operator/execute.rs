@@ -1,6 +1,6 @@
 //! The execute command is distinct from plan/provision/observe. It is
 //! deliberately not selected implicitly by a configuration or env var.
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 use apexes_engine::{
     futures_demo_market::DemoMarketFeed,
@@ -20,12 +20,10 @@ use apexes_oms::futures_demo_ownership::{
 };
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::{sync::watch, task::JoinHandle};
 
-use super::{KEY, RUNTIME_URL, SECRET, plan, print, report_text, required};
+use super::{KEY, PRODUCT, PlanConfirmation, RUNTIME_URL, SECRET, print, required};
 
-const PRODUCT: &str = "binance-usdm-demo";
 const RELAY_TOKEN: &str = "APEXES_FUTURES_DEMO_RELAY_TOKEN";
 const RECOVERY_REQUIRED: u8 = 3;
 const REPORT_VERSION: &str = "apexes-futures-demo-operator-v1";
@@ -44,19 +42,8 @@ enum DrainPolicy {
 
 #[derive(Args)]
 pub(super) struct ExecuteArgs {
-    config: PathBuf,
-    /// Must be the exact product from the independently reviewed plan.
-    #[arg(long)]
-    confirm_product: String,
-    /// Copy the owner digest from the independently reviewed offline plan.
-    #[arg(long)]
-    confirm_owner_sha256: String,
-    /// Copy the independently verified runtime database identity.
-    #[arg(long)]
-    confirm_runtime_db_sha256: String,
-    /// SHA-256 of the exact independently retained plan stdout, including newline.
-    #[arg(long)]
-    confirm_plan_sha256: String,
+    #[command(flatten)]
+    selected: PlanConfirmation,
     /// Explicit active run deadline, in seconds (1..=3600).
     #[arg(long)]
     duration_seconds: u64,
@@ -80,25 +67,11 @@ pub(super) struct ExecuteArgs {
     drain_policy: DrainPolicy,
 }
 
-fn digest(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 impl ExecuteArgs {
     /// Validate every execution-only option before reading credentials or
     /// acquiring ownership. No defaults and no source fallback.
     fn limits(&self) -> Result<DemoRunLimits, String> {
-        if self.confirm_product != PRODUCT
-            || !digest(&self.confirm_owner_sha256)
-            || !digest(&self.confirm_runtime_db_sha256)
-            || !digest(&self.confirm_plan_sha256)
-        {
-            return Err(
-                "explicit product and canonical owner/runtime/plan digests required".into(),
-            );
-        }
+        self.selected.validate()?;
         match (self.market_source, self.relay_port) {
             (MarketSource::Direct, None) => {}
             (MarketSource::LoopbackRelay, Some(port)) if port != 0 => {}
@@ -118,35 +91,12 @@ impl ExecuteArgs {
         .map_err(|e| e.to_string())
     }
 
-    fn verify(&self, selected: &FuturesDemoPlan) -> Result<String, String> {
-        let plan_sha256 = plan_digest(selected)?;
-        if self.confirm_plan_sha256 != plan_sha256
-            || self.confirm_product != selected.summary.product
-            || self.confirm_owner_sha256 != selected.summary.owner_sha256
-            || self.confirm_owner_sha256 != selected.owner.digest()
-            || self.confirm_runtime_db_sha256 != selected.runtime_database.sha256()
-            || self.confirm_runtime_db_sha256 != selected.summary.runtime_database_sha256
-        {
-            return Err("execution confirmation differs from the validated offline plan".into());
-        }
-        Ok(plan_sha256)
-    }
-
     fn market_label(&self) -> &'static str {
         match self.market_source {
             MarketSource::Direct => "direct",
             MarketSource::LoopbackRelay => "loopback-relay",
         }
     }
-}
-
-/// One serialization path for the exact plan stdout, including its newline.
-fn plan_digest(plan: &FuturesDemoPlan) -> Result<String, String> {
-    let value = serde_json::to_value(&plan.summary).map_err(|_| "report encoding failed")?;
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(report_text(&value)?.as_bytes())
-    ))
 }
 
 enum FeedChoice {
@@ -493,8 +443,7 @@ async fn admission(
     args: &ExecuteArgs,
 ) -> Result<(DemoRunLimits, FuturesDemoPlan, Identity), String> {
     let limits = args.limits()?;
-    let selected = plan(&args.config).await?;
-    let verified_plan_sha256 = args.verify(&selected)?;
+    let (selected, verified_plan_sha256) = args.selected.admit().await?;
     let identity = Identity::from_plan(&selected, args, verified_plan_sha256);
     Ok((limits, selected, identity))
 }
@@ -619,7 +568,7 @@ pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Action, Cli};
+    use crate::{Action, Cli, plan, plan_digest, report_text};
     use apexes_engine::futures_demo_run::DemoRunCounts;
     use apexes_gateway_binance::futures_demo_account::dispatch::{
         DemoDispatchError, DemoOperatorSnapshot,
@@ -986,13 +935,13 @@ mod tests {
         std::fs::write(&config, serde_json::to_vec(&raw).unwrap()).unwrap();
         let selected = plan(&config).await.unwrap();
         let mut args = parse(arguments());
-        assert!(args.verify(&selected).is_err());
-        args.confirm_owner_sha256 = selected.summary.owner_sha256.clone();
-        assert!(args.verify(&selected).is_err());
-        args.confirm_runtime_db_sha256 = selected.summary.runtime_database_sha256.clone();
-        assert!(args.verify(&selected).is_err());
-        args.confirm_plan_sha256 = plan_digest(&selected).unwrap();
-        let digest = args.verify(&selected).unwrap();
+        assert!(args.selected.verify(&selected).is_err());
+        args.selected.confirm_owner_sha256 = selected.summary.owner_sha256.clone();
+        assert!(args.selected.verify(&selected).is_err());
+        args.selected.confirm_runtime_db_sha256 = selected.summary.runtime_database_sha256.clone();
+        assert!(args.selected.verify(&selected).is_err());
+        args.selected.confirm_plan_sha256 = plan_digest(&selected).unwrap();
+        let digest = args.selected.verify(&selected).unwrap();
         let report_identity = Identity::from_plan(&selected, &args, digest);
         let value = serde_json::to_value(&selected.summary).unwrap();
         let output = report_text(&value).unwrap();
@@ -1017,7 +966,7 @@ mod tests {
         std::fs::write(&config, serde_json::to_vec(&changed).unwrap()).unwrap();
         let changed = plan(&config).await.unwrap();
         assert_eq!(selected.summary.schema, changed.summary.schema);
-        assert!(args.verify(&changed).is_err());
+        assert!(args.selected.verify(&changed).is_err());
         assert_ne!(report_identity.plan_sha256, plan_digest(&changed).unwrap());
     }
 }

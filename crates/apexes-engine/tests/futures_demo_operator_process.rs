@@ -166,8 +166,8 @@ impl Fixture {
         value
     }
 
-    fn execute(&self, plan: &Value) -> Vec<String> {
-        let mut args = self.action("execute");
+    fn confirmed(&self, action: &str, plan: &Value) -> Vec<String> {
+        let mut args = self.action(action);
         let bytes = format!("{}\n", serde_json::to_string_pretty(plan).unwrap());
         let plan_digest = sha(bytes.as_bytes());
         args.extend(
@@ -180,6 +180,23 @@ impl Fixture {
                 plan["runtime_database_sha256"].as_str().unwrap(),
                 "--confirm-plan-sha256",
                 &plan_digest,
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        if action == "provision" {
+            args.extend([
+                "--confirm-migration-db-sha256".into(),
+                plan["migration_database_sha256"].as_str().unwrap().into(),
+            ]);
+        }
+        args
+    }
+
+    fn execute(&self, plan: &Value) -> Vec<String> {
+        let mut args = self.confirmed("execute", plan);
+        args.extend(
+            [
                 "--duration-seconds",
                 "10",
                 "--drain-seconds",
@@ -662,7 +679,8 @@ fn exact_execute_arguments_are_required_and_bounded_in_the_binary() {
 #[test]
 fn nontrading_commands_and_credential_roles_have_no_legacy_fallback() {
     let f = Fixture::new();
-    let args = f.execute(&f.plan());
+    let plan = f.plan();
+    let args = f.execute(&plan);
     let url = f.database();
     let legacy = [
         ("DATABASE_URL", url.as_str()),
@@ -676,12 +694,12 @@ fn nontrading_commands_and_credential_roles_have_no_legacy_fallback() {
     ];
     f.refuse(&args, &legacy, "missing APEXES_FUTURES_DEMO_DATABASE_URL");
     f.refuse(
-        &f.action("observe"),
+        &f.confirmed("observe", &plan),
         &legacy,
         "missing APEXES_FUTURES_DEMO_DATABASE_URL",
     );
     f.refuse(
-        &f.action("provision"),
+        &f.confirmed("provision", &plan),
         &legacy,
         "missing APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL",
     );
@@ -691,7 +709,7 @@ fn nontrading_commands_and_credential_roles_have_no_legacy_fallback() {
         "missing APEXES_FUTURES_DEMO_DATABASE_URL",
     );
     f.refuse(
-        &f.action("provision"),
+        &f.confirmed("provision", &plan),
         &[(RUNTIME, &url)],
         "missing APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL",
     );
@@ -708,7 +726,7 @@ fn nontrading_commands_and_credential_roles_have_no_legacy_fallback() {
     let mut runtime_only = legacy.to_vec();
     runtime_only.push((RUNTIME, &url));
     f.refuse(&args, &runtime_only, "missing APEXES_FUTURES_DEMO_API_KEY");
-    for command in [args, f.action("observe")] {
+    for command in [args, f.confirmed("observe", &plan)] {
         f.refuse(
             &command,
             &[(RUNTIME, &url), (KEY, FAKE_KEY)],
@@ -738,9 +756,151 @@ fn nontrading_commands_and_credential_roles_have_no_legacy_fallback() {
     for action in ["trade", "run", "launch"] {
         f.parser_refuses(&f.action(action));
     }
-    let mut observe = f.action("observe");
+    let mut observe = f.confirmed("observe", &plan);
     observe.extend(["--confirm-product".into(), PRODUCT.into()]);
     f.parser_refuses(&observe);
+}
+
+#[test]
+fn setup_actions_require_all_independent_confirmations_before_environment() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    let url = f.database();
+    let env = [
+        (RUNTIME, url.as_str()),
+        (MIGRATION, url.as_str()),
+        (KEY, FAKE_KEY),
+        (SECRET, FAKE_SECRET),
+    ];
+    for action in ["observe", "provision"] {
+        f.parser_refuses(&f.action(action));
+        let args = f.confirmed(action, &plan);
+        for flag in [
+            "--confirm-product",
+            "--confirm-owner-sha256",
+            "--confirm-runtime-db-sha256",
+            "--confirm-plan-sha256",
+        ] {
+            let mut missing = args.clone();
+            remove(&mut missing, flag);
+            f.parser_refuses(&missing);
+            let mut duplicate = args.clone();
+            duplicate.extend([flag.into(), "invalid".into()]);
+            f.parser_refuses(&duplicate);
+        }
+        for (flag, value) in [
+            ("--confirm-product", "binance-spot-testnet"),
+            ("--confirm-product", "binance-usdm-mainnet"),
+            ("--confirm-owner-sha256", "short"),
+            ("--confirm-runtime-db-sha256", &"A".repeat(64)),
+            ("--confirm-plan-sha256", &"g".repeat(64)),
+        ] {
+            let mut invalid = args.clone();
+            change(&mut invalid, flag, value);
+            f.refuse(
+                &invalid,
+                &env,
+                "explicit product and canonical owner/runtime/plan digests",
+            );
+        }
+        for flag in [
+            "--confirm-owner-sha256",
+            "--confirm-runtime-db-sha256",
+            "--confirm-plan-sha256",
+        ] {
+            let mut stale = args.clone();
+            change(&mut stale, flag, &"e".repeat(64));
+            f.refuse(&stale, &env, "execution confirmation differs");
+        }
+        let mut extra = args.clone();
+        extra.extend(["--max-orders".into(), "1".into()]);
+        f.parser_refuses(&extra);
+    }
+    let args = f.confirmed("provision", &plan);
+    let mut missing = args.clone();
+    remove(&mut missing, "--confirm-migration-db-sha256");
+    f.parser_refuses(&missing);
+    let mut malformed = args.clone();
+    change(&mut malformed, "--confirm-migration-db-sha256", "invalid");
+    f.refuse(
+        &malformed,
+        &env,
+        "explicit canonical migration database digest",
+    );
+    let mut mismatched = args;
+    change(
+        &mut mismatched,
+        "--confirm-migration-db-sha256",
+        &"e".repeat(64),
+    );
+    f.refuse(&mismatched, &env, "provision confirmation differs");
+    let mut observe = f.confirmed("observe", &plan);
+    observe.extend(["--confirm-migration-db-sha256".into(), "invalid".into()]);
+    f.parser_refuses(&observe);
+}
+
+#[test]
+fn setup_actions_refuse_migration_only_plan_drift_with_same_owner_and_runtime() {
+    let f = Fixture::new();
+    let original = f.plan();
+    let mut changed = f.raw.clone();
+    changed["migration_database_sha256"] = json!("e".repeat(64));
+    f.write(&changed);
+    let updated = f.plan();
+    assert_eq!(updated["owner_sha256"], original["owner_sha256"]);
+    assert_eq!(
+        updated["runtime_database_sha256"],
+        original["runtime_database_sha256"]
+    );
+    assert_ne!(updated, original);
+    for action in ["provision", "observe"] {
+        let old = f.confirmed(action, &original);
+        f.refuse(&old, &[], "execution confirmation differs");
+        let new = f.confirmed(action, &updated);
+        let required = if action == "provision" {
+            "missing APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL"
+        } else {
+            "missing APEXES_FUTURES_DEMO_DATABASE_URL"
+        };
+        f.refuse(&new, &[], required);
+    }
+    // The plan digest alone cannot replace the independently selected
+    // migration-principal confirmation.
+    let mut provision = f.confirmed("provision", &updated);
+    change(
+        &mut provision,
+        "--confirm-migration-db-sha256",
+        original["migration_database_sha256"].as_str().unwrap(),
+    );
+    f.refuse(&provision, &[], "provision confirmation differs");
+}
+
+#[test]
+fn setup_actions_reject_changed_risk_and_source_and_reformatted_plan_bytes() {
+    let f = Fixture::new();
+    let original = f.plan();
+    let observe = f.confirmed("observe", &original);
+    let provision = f.confirmed("provision", &original);
+    let mut changed = f.raw.clone();
+    changed["max_order_notional_usdt"] = json!("51");
+    f.write(&changed);
+    for args in [&observe, &provision] {
+        f.refuse(args, &[], "execution confirmation differs");
+    }
+    f.write(&f.raw);
+    let compact = sha(&serde_json::to_vec(&original).unwrap());
+    for mut args in [observe.clone(), provision.clone()] {
+        change(&mut args, "--confirm-plan-sha256", &compact);
+        f.refuse(&args, &[], "execution confirmation differs");
+    }
+    fs::write(
+        &f.source,
+        "function on_market_event(event, ctx) { return []; } // changed",
+    )
+    .unwrap();
+    for args in [&observe, &provision] {
+        f.refuse(args, &[], "strategy path or source digest is invalid");
+    }
 }
 
 #[test]
