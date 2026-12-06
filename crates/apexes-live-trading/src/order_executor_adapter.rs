@@ -11,19 +11,39 @@
 //! has zero behavioral impact on any existing code path today.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use apexes_core::{ApexesError, Fill, MarketEvent, Order, OrderId};
+use apexes_core::{ApexesError, AssetClass, Fill, Instrument, MarketEvent, Order, OrderId, Venue};
 use apexes_oms::{ExchangeUpdate, OrderManager};
 use apexes_strategy::{
-    BookObservation, LiquidationPolicy, LiquidationReason, OrderExecutor, OrderIntent, Position,
-    SupplementalFillSource,
+    BookObservation, CostObservation, LiquidationPolicy, LiquidationReason, OrderExecutor,
+    OrderIntent, Position, SupplementalFillSource,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt};
 use rust_decimal::Decimal;
+
+type SpotFeeScheduleRequest =
+    Pin<Box<dyn Future<Output = Result<apexes_core::SpotFeeSchedule, String>> + Send + 'static>>;
+
+async fn resolve_spot_fee_schedule(
+    instrument: Instrument,
+    request: SpotFeeScheduleRequest,
+) -> (String, Result<CostObservation, String>) {
+    let result = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .map_err(|_| "Spot fee schedule request timed out".to_owned())
+        .and_then(|result| result);
+    let observation = result.and_then(|schedule| {
+        CostObservation::from_live_spot_fee_schedule(&instrument, &schedule)
+            .ok_or_else(|| "invalid live Spot fee schedule evidence".to_owned())
+    });
+    (instrument.symbol, observation)
+}
 
 /// Internal, single-run opt-in and acknowledged stop receipt.
 pub(crate) struct StopCheckpoint {
@@ -48,6 +68,7 @@ pub struct OrderManagerExecutor {
     /// Served when the lock is busy, so the trading loop never stalls behind a
     /// slow exchange query (see [`OrderManagerExecutor::open_orders`]).
     last_open_orders: std::sync::Mutex<HashMap<OrderId, Order>>,
+    live_costs: Arc<std::sync::RwLock<HashMap<String, CostObservation>>>,
     stop_checkpoint: Option<Arc<StopCheckpoint>>,
 }
 
@@ -104,8 +125,85 @@ impl OrderManagerExecutor {
             submission_gate,
             intent_scope: uuid::Uuid::new_v4(),
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
+            live_costs: Arc::new(std::sync::RwLock::new(HashMap::new())),
             stop_checkpoint: None,
         }
+    }
+
+    /// Refresh the bounded live Spot fee cache from authenticated gateway
+    /// observations. Network calls run outside the OMS lock and are bounded
+    /// so a slow exchange cannot stall order submission or the market loop.
+    pub async fn refresh_live_cost_observations(&self, instruments: &[Instrument]) -> usize {
+        const MAX_SYMBOLS: usize = 32;
+        const MAX_PARALLEL: usize = 4;
+        let selected: Vec<Instrument> = instruments
+            .iter()
+            .filter(|instrument| {
+                instrument.venue == Venue::Binance && instrument.asset_class == AssetClass::Spot
+            })
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            return 0;
+        }
+        if selected.len() > MAX_SYMBOLS {
+            tracing::warn!(
+                count = selected.len(),
+                max = MAX_SYMBOLS,
+                "live Spot fee context exceeds bounded symbol scope; keeping prior observations"
+            );
+            return 0;
+        }
+        let requests = match tokio::time::timeout(Duration::from_secs(2), async {
+            let manager = self.order_manager.lock().await;
+            selected
+                .into_iter()
+                .map(|instrument| {
+                    let request = manager.spot_fee_schedule_request(instrument.clone());
+                    (instrument, request)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        {
+            Ok(requests) => requests,
+            Err(_) => {
+                tracing::warn!("live Spot fee context could not obtain OMS request handles");
+                return 0;
+            }
+        };
+        let mut pending = requests.into_iter();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..MAX_PARALLEL {
+            if let Some((instrument, request)) = pending.next() {
+                tasks.spawn(resolve_spot_fee_schedule(instrument, request));
+            }
+        }
+        let mut results = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(result) => results.push(result),
+                Err(error) => tracing::warn!(%error, "live Spot fee context task failed"),
+            }
+            if let Some((instrument, request)) = pending.next() {
+                tasks.spawn(resolve_spot_fee_schedule(instrument, request));
+            }
+        }
+        let mut refreshed = 0;
+        if let Ok(mut cache) = self.live_costs.write() {
+            for (symbol, result) in results {
+                match result {
+                    Ok(observation) => {
+                        cache.insert(symbol, observation);
+                        refreshed += 1;
+                    }
+                    Err(reason) => {
+                        tracing::warn!(%symbol, %reason, "live Spot fee context unavailable");
+                    }
+                }
+            }
+        }
+        refreshed
     }
 
     pub(crate) fn with_stop_checkpoint(mut self, checkpoint: Option<Arc<StopCheckpoint>>) -> Self {
@@ -129,6 +227,7 @@ impl OrderManagerExecutor {
             submission_gate,
             intent_scope: uuid::Uuid::new_v4(),
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
+            live_costs: Arc::new(std::sync::RwLock::new(HashMap::new())),
             stop_checkpoint: None,
         }
     }
@@ -318,6 +417,17 @@ impl OrderExecutor for OrderManagerExecutor {
     fn intent_run_scope(&self) -> Option<uuid::Uuid> {
         Some(self.intent_scope)
     }
+    fn cost_observation(&self, instrument: &Instrument) -> Option<CostObservation> {
+        if instrument.venue != Venue::Binance || instrument.asset_class != AssetClass::Spot {
+            return None;
+        }
+        self.live_costs
+            .read()
+            .ok()?
+            .get(&instrument.symbol)
+            .cloned()
+    }
+
     fn health_observation(&self) -> Option<apexes_strategy::HealthObservation> {
         if let Some(gate) = &self.submission_gate {
             return Some(gate.health_observation());
@@ -796,7 +906,10 @@ where
 mod tests {
     use super::*;
     use apexes_core::registry::Registry;
-    use apexes_core::{AssetClass, OrderStatus, OrderType, PriceLevel, Side, TradeEvent, Venue};
+    use apexes_core::{
+        AssetClass, Instrument, MarketType, OrderStatus, OrderType, PriceLevel, Side,
+        SpotFeeSchedule, TradeEvent, Venue,
+    };
     use apexes_oms::{ExchangeFill, ExecutionGateway, MockExecutionGateway, OrderStore};
     use apexes_strategy::{BookIntegrity, BookSource, OrderRouting};
     use rust_decimal_macros::dec;
@@ -1084,6 +1197,82 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn live_fee_context_refresh_uses_authenticated_gateway_schedule_only() {
+        let gateway = Arc::new(MockExecutionGateway::new());
+        let observed_at = Utc::now();
+        gateway.set_spot_fee_schedule(SpotFeeSchedule {
+            symbol: "BTCUSDT".into(),
+            maker_rate: dec!(0.001),
+            taker_rate: dec!(0.0012),
+            discounted_maker_rate: dec!(0.00075),
+            discounted_taker_rate: dec!(0.0009),
+            observed_at,
+            discount_asset: Some("BNB".into()),
+        });
+        let manager = fresh_order_manager(gateway).await;
+        let executor = OrderManagerExecutor::new(Arc::new(tokio::sync::Mutex::new(manager)));
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        assert_eq!(
+            executor
+                .refresh_live_cost_observations(std::slice::from_ref(&instrument))
+                .await,
+            1
+        );
+        let costs = executor
+            .cost_observation(&instrument)
+            .expect("observed live fee schedule");
+        assert_eq!(
+            costs.source(),
+            apexes_strategy::CostSource::LiveBinanceAccountCommission
+        );
+        assert_eq!(costs.maker_fee_bps(), dec!(10));
+        assert_eq!(costs.taker_fee_bps(), dec!(12));
+        assert_eq!(costs.discount_asset(), Some("BNB"));
+        assert!(costs.is_fresh_at(Utc::now()));
+
+        let mut perpetual = instrument;
+        perpetual.asset_class = AssetClass::Perpetual;
+        assert!(executor.cost_observation(&perpetual).is_none());
+    }
+
+    #[tokio::test]
+    async fn unavailable_live_fee_schedule_remains_unavailable_not_zero() {
+        let gateway = Arc::new(MockExecutionGateway::new());
+        let manager = fresh_order_manager(gateway).await;
+        let executor = OrderManagerExecutor::new(Arc::new(tokio::sync::Mutex::new(manager)));
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        assert_eq!(
+            executor
+                .refresh_live_cost_observations(std::slice::from_ref(&instrument))
+                .await,
+            0
+        );
+        assert!(executor.cost_observation(&instrument).is_none());
     }
 
     #[tokio::test]

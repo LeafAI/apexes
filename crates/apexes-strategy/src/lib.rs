@@ -44,7 +44,7 @@ pub mod funding_context;
 pub use funding_context::ObservedFundingContext;
 
 pub mod cost_context;
-pub use cost_context::{CostObservation, FeeRole};
+pub use cost_context::{CostObservation, CostSource, FeeRole};
 
 pub mod crossing_context;
 pub use crossing_context::{ModeledCrossingContext, ModeledCrossingEstimate};

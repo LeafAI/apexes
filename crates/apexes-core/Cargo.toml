@@ -9,7 +9,6 @@ rust_decimal = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
-tokio = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
 uuid = { workspace = true }

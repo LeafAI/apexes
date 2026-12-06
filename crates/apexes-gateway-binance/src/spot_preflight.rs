@@ -3,7 +3,7 @@
 use super::ApiFamily;
 use super::{BinanceExecutionGateway, wire_decimal};
 use apexes_core::{AssetClass, OrderType, Side, Venue};
-use apexes_oms::{SpotCommission, SpotDiscountBalance, SpotPreflight};
+use apexes_oms::{SpotCommission, SpotDiscountBalance, SpotFeeSchedule, SpotPreflight};
 use apexes_strategy::OrderIntent;
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -213,7 +213,20 @@ fn percent_price_limits(row: &Value, side: Side) -> Result<Vec<(Decimal, Decimal
     Ok(limits)
 }
 
-fn commission_evidence(body: &Value, symbol: &str, side: Side) -> Result<SpotCommission, String> {
+#[derive(Debug)]
+struct SideCommissionRates {
+    maker: Decimal,
+    taker: Decimal,
+    discounted_maker: Decimal,
+    discounted_taker: Decimal,
+    discount_asset: Option<String>,
+}
+
+fn commission_side_rates(
+    body: &Value,
+    symbol: &str,
+    side: Side,
+) -> Result<SideCommissionRates, String> {
     if body["symbol"].as_str() != Some(symbol) {
         return Err("commission symbol mismatch".into());
     }
@@ -226,10 +239,18 @@ fn commission_evidence(body: &Value, symbol: &str, side: Side) -> Result<SpotCom
     for category in ["standardCommission", "specialCommission", "taxCommission"] {
         let row = &body[category];
         let side_rate = number(row, side_key)?;
-        let maker_rate = number(row, "maker")?
+        let category_maker = number(row, "maker")?;
+        let category_taker = number(row, "taker")?;
+        if [side_rate, category_maker, category_taker]
+            .into_iter()
+            .any(|rate| rate < Decimal::ZERO || rate >= Decimal::ONE)
+        {
+            return Err("invalid negative or excessive commission component".into());
+        }
+        let maker_rate = category_maker
             .checked_add(side_rate)
             .ok_or("commission overflow")?;
-        let taker_rate = number(row, "taker")?
+        let taker_rate = category_taker
             .checked_add(side_rate)
             .ok_or("commission overflow")?;
         maker = maker.checked_add(maker_rate).ok_or("commission overflow")?;
@@ -242,8 +263,7 @@ fn commission_evidence(body: &Value, symbol: &str, side: Side) -> Result<SpotCom
         rates.0 = maker_rate;
         rates.1 = taker_rate;
     }
-    let rate = maker.max(taker);
-    if rate >= Decimal::ONE {
+    if maker >= Decimal::ONE || taker >= Decimal::ONE {
         return Err("invalid combined commission rate".into());
     }
     let discount = &body["discount"];
@@ -280,35 +300,69 @@ fn commission_evidence(body: &Value, symbol: &str, side: Side) -> Result<SpotCom
     };
     let discount_rate = if discount_enabled {
         let rate = number(discount, "discount")?;
-        if rate > Decimal::ONE {
+        if rate < Decimal::ZERO || rate > Decimal::ONE {
             return Err("invalid discount rate".into());
         }
         rate
     } else {
         Decimal::ZERO
     };
-    let discounted_rate = if discount_enabled {
-        let maker_discounted = standard
+    let discounted_maker = if discount_enabled {
+        standard
             .0
             .checked_mul(discount_rate)
             .and_then(|v| v.checked_add(special.0))
             .and_then(|v| v.checked_add(tax.0))
-            .ok_or("discounted commission overflow")?;
-        let taker_discounted = standard
+            .ok_or("discounted commission overflow")?
+    } else {
+        maker
+    };
+    let discounted_taker = if discount_enabled {
+        standard
             .1
             .checked_mul(discount_rate)
             .and_then(|v| v.checked_add(special.1))
             .and_then(|v| v.checked_add(tax.1))
-            .ok_or("discounted commission overflow")?;
-        maker_discounted.max(taker_discounted)
+            .ok_or("discounted commission overflow")?
     } else {
-        rate
+        taker
     };
-    Ok(SpotCommission {
-        rate,
-        discounted_rate,
-        observed_at: chrono::Utc::now(),
+    Ok(SideCommissionRates {
+        maker,
+        taker,
+        discounted_maker,
+        discounted_taker,
         discount_asset: asset,
+    })
+}
+
+fn commission_evidence(body: &Value, symbol: &str, side: Side) -> Result<SpotCommission, String> {
+    let rates = commission_side_rates(body, symbol, side)?;
+    Ok(SpotCommission {
+        rate: rates.maker.max(rates.taker),
+        discounted_rate: rates.discounted_maker.max(rates.discounted_taker),
+        observed_at: chrono::Utc::now(),
+        discount_asset: rates.discount_asset,
+    })
+}
+
+pub(super) fn commission_schedule_evidence(
+    body: &Value,
+    symbol: &str,
+) -> Result<SpotFeeSchedule, String> {
+    let buy = commission_side_rates(body, symbol, Side::Buy)?;
+    let sell = commission_side_rates(body, symbol, Side::Sell)?;
+    if buy.discount_asset != sell.discount_asset {
+        return Err("inconsistent Spot fee discount asset across sides".into());
+    }
+    Ok(SpotFeeSchedule {
+        symbol: symbol.to_owned(),
+        maker_rate: buy.maker.max(sell.maker),
+        taker_rate: buy.taker.max(sell.taker),
+        discounted_maker_rate: buy.discounted_maker.max(sell.discounted_maker),
+        discounted_taker_rate: buy.discounted_taker.max(sell.discounted_taker),
+        observed_at: chrono::Utc::now(),
+        discount_asset: buy.discount_asset,
     })
 }
 

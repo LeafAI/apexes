@@ -3,9 +3,10 @@
 
 use apexes_core::SymbolRules;
 use apexes_core::{
-    AssetClass, FundMovement, FundMovementStatus, MarginMode, Order, OrderId, OrderStatus, WalletId,
+    AssetClass, FundMovement, FundMovementStatus, Instrument, MarginMode, Order, OrderId,
+    OrderStatus, Venue, WalletId,
 };
-use apexes_oms::{ExchangeFill, ExecutionGateway, GatewayOutcome};
+use apexes_oms::{ExchangeFill, ExecutionGateway, GatewayOutcome, SpotFeeSchedule};
 use apexes_strategy::{OrderIntent, Position};
 
 #[path = "spot_evidence.rs"]
@@ -1114,6 +1115,40 @@ impl BinanceExecutionGateway {
 
 #[async_trait]
 impl ExecutionGateway for BinanceExecutionGateway {
+    async fn spot_fee_schedule(&self, instrument: &Instrument) -> Result<SpotFeeSchedule, String> {
+        if instrument.venue != Venue::Binance || instrument.asset_class != AssetClass::Spot {
+            return Err("live Spot fee schedule requires Binance Spot".into());
+        }
+        let symbol = &instrument.symbol;
+        if symbol.is_empty()
+            || !symbol
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return Err("invalid Spot fee schedule symbol".into());
+        }
+        let (status, body) = self
+            .rest
+            .signed_request(
+                "GET",
+                ApiFamily::Spot,
+                "/api/v3/account/commission",
+                &format!("symbol={symbol}"),
+            )
+            .await
+            .map_err(|_| "Spot account commission request failed")?;
+        if !status.is_success() {
+            return Err("Spot account commission unavailable".into());
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&body).map_err(|_| "invalid Spot commission response")?;
+        let schedule = spot_preflight::commission_schedule_evidence(&value, symbol)?;
+        if !schedule.valid() {
+            return Err("invalid authenticated Spot fee schedule".into());
+        }
+        Ok(schedule)
+    }
+
     async fn spot_preflight(
         &self,
         intent: &OrderIntent,

@@ -1,12 +1,21 @@
-//! F04.03 — Read-only frozen simulated fee and funding assumptions.
-//! This is not an exchange fee quote or a total execution cost estimate.
+//! F04.03 — Read-only simulated costs and authenticated live Spot fee evidence.
+//! These are not total execution cost or market-impact estimates.
+use apexes_core::SpotFeeSchedule;
 use apexes_core::{AssetClass, Instrument, MarketEvent, Venue};
+use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeeRole {
     Maker,
     Taker,
+}
+
+/// Explicit provenance of fee assumptions exposed to a strategy callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CostSource {
+    FrozenSimulated,
+    LiveBinanceAccountCommission,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,9 +28,18 @@ pub struct CostObservation {
     maker_fee_bps: Decimal,
     taker_fee_bps: Decimal,
     funding_rate_bps: Option<Decimal>,
+    source: CostSource,
+    observed_at: Option<DateTime<Utc>>,
+    discounted_maker_fee_bps: Option<Decimal>,
+    discounted_taker_fee_bps: Option<Decimal>,
+    discount_asset: Option<String>,
 }
 
 impl CostObservation {
+    /// Maximum age for an authenticated live commission observation exposed
+    /// to a live strategy callback. A stale source becomes unavailable.
+    pub const LIVE_FEE_MAX_AGE: TimeDelta = TimeDelta::minutes(5);
+
     /// Restrict to the known quote-notional convention of unit-multiplier
     /// Spot and perpetual instruments. Rates must be frozen session rates.
     pub fn from_frozen_rates(
@@ -56,6 +74,64 @@ impl CostObservation {
             maker_fee_bps,
             taker_fee_bps,
             funding_rate_bps: None,
+            source: CostSource::FrozenSimulated,
+            observed_at: None,
+            discounted_maker_fee_bps: None,
+            discounted_taker_fee_bps: None,
+            discount_asset: None,
+        })
+    }
+
+    /// Construct a conservative live Spot schedule only from authenticated
+    /// Binance account commission evidence. The undiscounted role rates are
+    /// worst-case across buy/sell and are used for estimates; discount fields
+    /// remain informational and never assume a spendable discount balance.
+    pub fn from_live_spot_fee_schedule(
+        instrument: &Instrument,
+        schedule: &SpotFeeSchedule,
+    ) -> Option<Self> {
+        let quote = instrument
+            .quote_currency
+            .as_ref()
+            .filter(|q| !q.is_empty())?;
+        let base = instrument
+            .base_currency
+            .as_ref()
+            .filter(|b| !b.is_empty() && *b != quote)?;
+        if instrument.venue != Venue::Binance
+            || instrument.asset_class != AssetClass::Spot
+            || instrument.multiplier != Decimal::ONE
+            || schedule.symbol != instrument.symbol
+            || !schedule.valid()
+        {
+            return None;
+        }
+        let to_bps = |rate: Decimal| rate.checked_mul(Decimal::from(10000));
+        let maker_fee_bps = to_bps(schedule.maker_rate)?;
+        let taker_fee_bps = to_bps(schedule.taker_rate)?;
+        let (discounted_maker_fee_bps, discounted_taker_fee_bps) =
+            if schedule.discount_asset.is_some() {
+                (
+                    Some(to_bps(schedule.discounted_maker_rate)?),
+                    Some(to_bps(schedule.discounted_taker_rate)?),
+                )
+            } else {
+                (None, None)
+            };
+        Some(Self {
+            symbol: instrument.symbol.clone(),
+            venue: instrument.venue,
+            asset_class: instrument.asset_class,
+            base_currency: base.clone(),
+            quote_currency: quote.clone(),
+            maker_fee_bps,
+            taker_fee_bps,
+            funding_rate_bps: None,
+            source: CostSource::LiveBinanceAccountCommission,
+            observed_at: Some(schedule.observed_at),
+            discounted_maker_fee_bps,
+            discounted_taker_fee_bps,
+            discount_asset: schedule.discount_asset.clone(),
         })
     }
 
@@ -85,12 +161,52 @@ impl CostObservation {
     pub fn taker_fee_bps(&self) -> Decimal {
         self.taker_fee_bps
     }
+    pub fn source(&self) -> CostSource {
+        self.source
+    }
+    pub fn observed_at(&self) -> Option<DateTime<Utc>> {
+        self.observed_at
+    }
+    pub fn discounted_maker_fee_bps(&self) -> Option<Decimal> {
+        self.discounted_maker_fee_bps
+    }
+    pub fn discounted_taker_fee_bps(&self) -> Option<Decimal> {
+        self.discounted_taker_fee_bps
+    }
+    pub fn discount_asset(&self) -> Option<&str> {
+        self.discount_asset.as_deref()
+    }
+
+    /// Require live fee evidence to precede the callback and remain within
+    /// its fixed freshness budget. Frozen simulation assumptions are timeless.
+    pub fn is_fresh_at(&self, now: DateTime<Utc>) -> bool {
+        match self.source {
+            CostSource::FrozenSimulated => true,
+            CostSource::LiveBinanceAccountCommission => {
+                self.observed_at.as_ref().is_some_and(|observed| {
+                    observed <= &now
+                        && now.signed_duration_since(*observed) <= Self::LIVE_FEE_MAX_AGE
+                })
+            }
+        }
+    }
+
+    pub fn matches_at(
+        &self,
+        event: &MarketEvent,
+        instrument: &Instrument,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.matches(event, instrument) && self.is_fresh_at(now)
+    }
 
     /// Attach the session's fixed funding assumption, not an exchange rate.
     /// Only unit-multiplier perpetual instruments supported by this cost
     /// observation qualify. Disabled funding remains unavailable, not zero.
     pub fn with_frozen_funding_rate(mut self, rate_bps: Option<Decimal>) -> Self {
-        self.funding_rate_bps = if self.asset_class == AssetClass::Perpetual {
+        self.funding_rate_bps = if self.source == CostSource::FrozenSimulated
+            && self.asset_class == AssetClass::Perpetual
+        {
             rate_bps.filter(|rate| *rate > -Decimal::from(10000) && *rate < Decimal::from(10000))
         } else {
             None
@@ -232,6 +348,68 @@ mod tests {
         i.quote_currency = None;
         assert!(CostObservation::from_frozen_rates(&i, dec!(5), dec!(10)).is_none());
     }
+    fn live_schedule(observed_at: DateTime<Utc>) -> SpotFeeSchedule {
+        SpotFeeSchedule {
+            symbol: "BTCUSDT".into(),
+            maker_rate: dec!(0.001),
+            taker_rate: dec!(0.0012),
+            discounted_maker_rate: dec!(0.00075),
+            discounted_taker_rate: dec!(0.0009),
+            observed_at,
+            discount_asset: Some("BNB".into()),
+        }
+    }
+
+    #[test]
+    fn live_fee_context_is_authenticated_spot_scoped_and_freshness_bounded() {
+        let instrument = instrument();
+        let observed = Utc::now();
+        let costs =
+            CostObservation::from_live_spot_fee_schedule(&instrument, &live_schedule(observed))
+                .unwrap();
+        assert_eq!(costs.source(), CostSource::LiveBinanceAccountCommission);
+        assert_eq!(costs.observed_at(), Some(observed));
+        assert_eq!(costs.maker_fee_bps(), dec!(10));
+        assert_eq!(costs.taker_fee_bps(), dec!(12));
+        assert_eq!(costs.discounted_maker_fee_bps(), Some(dec!(7.5)));
+        assert_eq!(costs.discounted_taker_fee_bps(), Some(dec!(9)));
+        assert_eq!(costs.discount_asset(), Some("BNB"));
+        assert!(costs.is_fresh_at(observed + TimeDelta::minutes(5)));
+        assert!(!costs.is_fresh_at(observed + TimeDelta::minutes(5) + TimeDelta::nanoseconds(1)));
+        assert!(!costs.is_fresh_at(observed - TimeDelta::nanoseconds(1)));
+        assert_eq!(
+            costs
+                .clone()
+                .with_frozen_funding_rate(Some(dec!(8)))
+                .funding_rate_bps(),
+            None
+        );
+    }
+
+    #[test]
+    fn live_fee_context_preserves_discount_unavailable_and_rejects_wrong_scope() {
+        let instrument = instrument();
+        let mut schedule = live_schedule(Utc::now());
+        schedule.discount_asset = None;
+        schedule.discounted_maker_rate = schedule.maker_rate;
+        schedule.discounted_taker_rate = schedule.taker_rate;
+        let costs = CostObservation::from_live_spot_fee_schedule(&instrument, &schedule).unwrap();
+        assert_eq!(costs.discount_asset(), None);
+        assert_eq!(costs.discounted_maker_fee_bps(), None);
+        assert_eq!(costs.discounted_taker_fee_bps(), None);
+
+        let mut perpetual = instrument.clone();
+        perpetual.asset_class = AssetClass::Perpetual;
+        assert!(CostObservation::from_live_spot_fee_schedule(&perpetual, &schedule).is_none());
+        let mut other_venue = instrument.clone();
+        other_venue.venue = Venue::Coinbase;
+        assert!(CostObservation::from_live_spot_fee_schedule(&other_venue, &schedule).is_none());
+        let mut bad_rate = schedule;
+        bad_rate.maker_rate = Decimal::ONE;
+        assert!(!bad_rate.valid());
+        assert!(CostObservation::from_live_spot_fee_schedule(&instrument, &bad_rate).is_none());
+    }
+
     #[test]
     fn fee_estimate_refuses_underflow_but_preserves_explicit_zero() {
         let instrument = instrument();

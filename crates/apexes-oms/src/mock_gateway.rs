@@ -35,6 +35,7 @@ pub struct MockExecutionGateway {
     spot_commission: Mutex<(rust_decimal::Decimal, Option<String>)>,
     spot_discounted_rate: Mutex<Option<rust_decimal::Decimal>>,
     spot_discount_balance: Mutex<Option<crate::SpotDiscountBalance>>,
+    spot_fee_schedule: Mutex<Option<crate::SpotFeeSchedule>>,
 }
 
 impl Default for MockExecutionGateway {
@@ -56,6 +57,7 @@ impl MockExecutionGateway {
             spot_commission: Mutex::new((rust_decimal::Decimal::new(1, 2), None)),
             spot_discounted_rate: Mutex::new(None),
             spot_discount_balance: Mutex::new(None),
+            spot_fee_schedule: Mutex::new(None),
         }
     }
 
@@ -75,6 +77,10 @@ impl MockExecutionGateway {
 
     pub fn set_spot_discounted_rate(&self, rate: rust_decimal::Decimal) {
         *self.spot_discounted_rate.lock().unwrap() = Some(rate);
+    }
+
+    pub fn set_spot_fee_schedule(&self, schedule: crate::SpotFeeSchedule) {
+        *self.spot_fee_schedule.lock().unwrap() = Some(schedule);
     }
 
     pub fn set_spot_discount_balance(
@@ -148,6 +154,18 @@ impl MockExecutionGateway {
 
 #[async_trait]
 impl ExecutionGateway for MockExecutionGateway {
+    async fn spot_fee_schedule(
+        &self,
+        instrument: &apexes_core::Instrument,
+    ) -> Result<crate::SpotFeeSchedule, String> {
+        self.spot_fee_schedule
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|schedule| schedule.symbol == instrument.symbol && schedule.valid())
+            .ok_or_else(|| "mock Spot fee schedule unavailable".into())
+    }
+
     async fn spot_preflight(
         &self,
         intent: &apexes_strategy::OrderIntent,

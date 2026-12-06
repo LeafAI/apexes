@@ -158,8 +158,8 @@ pub trait OrderExecutor: Send + Sync {
         None
     }
 
-    /// Read-only modeled fee assumptions. Unfrozen schedules, unknown
-    /// routes and live execution do not imply any known fee rate.
+    /// Read-only simulated or authenticated live fee observations. Unknown
+    /// routes and unavailable live fee sources do not imply a zero rate.
     fn cost_observation(
         &self,
         _instrument: &apexes_core::Instrument,
