@@ -587,6 +587,15 @@ impl DemoDispatchSession {
             .then_some(self.inventory.wallet_usdt)
     }
 
+    /// The selected perpetual instrument from startup-verified symbol rules.
+    /// It is not a live quote or an authorization to submit an order.
+    pub fn strategy_instrument(&self) -> Result<apexes_core::Instrument, DemoDispatchError> {
+        self.inventory
+            .symbol_rules
+            .instrument()
+            .map_err(DemoDispatchError::Rules)
+    }
+
     pub fn strategy_binding(&self) -> DemoSessionBinding {
         DemoSessionBinding {
             owner_sha256: self.lease.owner().digest(),

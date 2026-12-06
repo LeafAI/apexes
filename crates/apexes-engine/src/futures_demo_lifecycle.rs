@@ -2,9 +2,11 @@
 //! No network access, strategy order submission, recovery or resume authority.
 //! Partial observations are never callbacks: wait for full terminal evidence
 //! and the independently reconciled account before notifying the strategy.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use apexes_core::{AssetClass, MarginMode, Order, OrderId, OrderStatus, Side, Venue};
+use apexes_core::{
+    AssetClass, Instrument, MarginMode, MarketEvent, Order, OrderId, OrderStatus, Side, Venue,
+};
 use apexes_gateway_binance::futures_demo_account::{
     dispatch::{DemoDispatchOutcome, DemoDispatchSession, DemoSessionBinding, DemoTerminalReceipt},
     settled::DemoSettledAccount,
@@ -13,11 +15,15 @@ use apexes_oms::store::futures_demo_order_evidence::{
     FuturesDemoDurableFill, MAX_FUTURES_DEMO_TRADES,
 };
 use apexes_strategy::{
-    AttemptStage, FillOutcome, FillSource, IntentId, LiveTerminalStatus, OrderIntent, OrderOutcome,
-    OrderOutcomeKind, OrderRouting, Strategy, TerminalKind, TerminalOutcome,
+    AttemptStage, FillOutcome, FillSource, InstrumentContext, IntentId, LiveTerminalStatus,
+    OrderIntent, OrderOutcome, OrderOutcomeKind, OrderRouting, Strategy, StrategyContext,
+    TerminalKind, TerminalOutcome,
 };
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
+use uuid::Uuid;
+
+use crate::futures_demo_market::DemoMarketObservation;
 
 const MAX_ORDERS: usize = 100_000;
 
@@ -33,6 +39,10 @@ pub enum DemoLifecycleError {
     Evidence,
     #[error("demo strategy terminal wallet or position does not reconcile")]
     Account,
+    #[error("demo strategy market observation was stale, foreign, skipped or replaced")]
+    Market,
+    #[error("demo strategy decision is outside the single direct-intent boundary")]
+    Decision,
     #[error("demo strategy callback worker failed; never replay this session")]
     Callback,
 }
@@ -345,13 +355,125 @@ fn notify<S: Strategy>(
     });
 }
 
+#[derive(Default)]
+struct MarketCursor {
+    feed_id: Option<Uuid>,
+    sequence: u64,
+    last_decision: Option<DateTime<Utc>>,
+}
+
+impl MarketCursor {
+    fn accepts(&self, feed_id: Uuid, sequence: u64, at: DateTime<Utc>) -> bool {
+        !feed_id.is_nil()
+            && self.feed_id.is_none_or(|id| id == feed_id)
+            && self.sequence.checked_add(1) == Some(sequence)
+            && self.last_decision.is_none_or(|last| at >= last)
+    }
+    fn advance(&mut self, feed_id: Uuid, sequence: u64, at: DateTime<Utc>) {
+        self.feed_id = Some(feed_id);
+        self.sequence = sequence;
+        self.last_decision = Some(at);
+    }
+}
+
+/// A single accepted strategy decision, not exchange submission authority.
+/// The lifecycle has already recorded its exact intent and ordinal.
+pub struct DemoMarketDecision {
+    intent_id: IntentId,
+    intent: OrderIntent,
+    sequence: u64,
+    at: DateTime<Utc>,
+}
+
+impl DemoMarketDecision {
+    pub fn intent_id(&self) -> IntentId {
+        self.intent_id
+    }
+    pub fn intent(&self) -> &OrderIntent {
+        &self.intent
+    }
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    pub fn at(&self) -> DateTime<Utc> {
+        self.at
+    }
+}
+
+fn flat_decision<S: Strategy>(
+    strategy: &mut S,
+    instrument: &Instrument,
+    event: &MarketEvent,
+    wallet: Decimal,
+    at: DateTime<Utc>,
+) -> Result<Vec<OrderIntent>, DemoLifecycleError> {
+    if !matches!(
+        event,
+        MarketEvent::Trade(_) | MarketEvent::Tick(_) | MarketEvent::MarkPrice(_)
+    ) || instrument.asset_class != AssetClass::Perpetual
+        || instrument.venue != Venue::Binance
+        || wallet < Decimal::ZERO
+        || apexes_strategy::event_time::TimeObservation::new(event, at).is_err()
+    {
+        return Err(DemoLifecycleError::Market);
+    }
+    let positions = HashMap::new();
+    let balances = HashMap::from([("USDT".into(), wallet)]);
+    let orders = HashMap::new();
+    let parents = HashMap::new();
+    let margin = HashMap::new();
+    let rules = HashMap::new();
+    let market = InstrumentContext::for_event(event, std::slice::from_ref(instrument), &rules)
+        .ok_or(DemoLifecycleError::Market)?;
+    // Only known facts: exact instrument, locally reconciled wallet and
+    // flat position. No invented entry price, free collateral, margin
+    // tier, authenticated fees, executable quote, or order-gate health.
+    let context = StrategyContext {
+        positions: &positions,
+        balances: &balances,
+        open_orders: &orders,
+        open_parent_orders: &parents,
+        margin_status: &margin,
+        now: at,
+        market: Some(market),
+        book: None,
+        costs: None,
+        capital: None,
+        health: None,
+    };
+    Ok(strategy.on_market_event(event, &context))
+}
+
+fn latch_market_decision(
+    state: &mut State,
+    mut intents: Vec<OrderIntent>,
+    sequence: u64,
+    at: DateTime<Utc>,
+) -> Result<Option<DemoMarketDecision>, DemoLifecycleError> {
+    if intents.len() > 1 {
+        return Err(DemoLifecycleError::Decision);
+    }
+    if let Some(intent) = intents.pop() {
+        let intent_id = state.begin(intent.clone(), at)?;
+        Ok(Some(DemoMarketDecision {
+            intent_id,
+            intent,
+            sequence,
+            at,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Non-replayable in-memory callback adapter. It deliberately does not expose
 /// the strategy, callbacks on private push messages, order mutation or a resume
-/// path. Only a subsequent event-loop integration may invoke market callbacks.
+/// path. The market callback boundary is initially flat-only.
 pub struct DemoStrategyLifecycle<S> {
     binding: DemoSessionBinding,
     state: State,
     strategy: Option<S>,
+    market_cursor: MarketCursor,
 }
 
 impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
@@ -372,7 +494,54 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
             binding,
             state: State::new(scope, wallet)?,
             strategy: Some(strategy),
+            market_cursor: MarketCursor::default(),
         })
+    }
+
+    /// Invoke the retained strategy only for a fresh, contiguous, same-lease
+    /// market observation with no unresolved attempt and an exactly flat
+    /// position. Nonflat context and the live dispatch loop are deliberately
+    /// not inferred. An emitted intent is latched before returning it.
+    pub async fn observe_flat_market(
+        &mut self,
+        observation: DemoMarketObservation,
+    ) -> Result<Option<DemoMarketDecision>, DemoLifecycleError> {
+        if self.strategy.is_none() {
+            return Err(DemoLifecycleError::Stopped);
+        }
+        let at = Utc::now();
+        if self.state.pending.is_some()
+            || !self.state.position.is_zero()
+            || observation.binding() != &self.binding
+            || !observation.is_fresh()
+            || observation.instrument().symbol != self.state.scope.symbol
+            || !self
+                .market_cursor
+                .accepts(observation.feed_id(), observation.sequence(), at)
+        {
+            self.stop();
+            return Err(DemoLifecycleError::Market);
+        }
+        let instrument = observation.instrument().clone();
+        let event = observation.event().clone();
+        let wallet = self.state.wallet;
+        let mut strategy = self.strategy.take().ok_or(DemoLifecycleError::Stopped)?;
+        let (strategy, intents) = tokio::task::spawn_blocking(move || {
+            let intents = flat_decision(&mut strategy, &instrument, &event, wallet, at);
+            (strategy, intents)
+        })
+        .await
+        .map_err(|_| DemoLifecycleError::Callback)?;
+        let intents = intents?;
+        if !observation.is_fresh() {
+            // The abandoned strategy already mutated; do not reuse it.
+            return Err(DemoLifecycleError::Market);
+        }
+        let decision = latch_market_decision(&mut self.state, intents, observation.sequence(), at)?;
+        self.market_cursor
+            .advance(observation.feed_id(), observation.sequence(), at);
+        self.strategy = Some(strategy);
+        Ok(decision)
     }
 
     pub fn begin_attempt(&mut self, intent: OrderIntent) -> Result<IntentId, DemoLifecycleError> {
@@ -482,12 +651,10 @@ async fn deliver<S: Strategy + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use apexes_core::{Fill, FillId, MarketEvent, OrderType};
-    use apexes_strategy::{ExecutionAlgoSpec, StrategyContext};
+    use apexes_core::{Fill, FillId, OrderType};
+    use apexes_strategy::ExecutionAlgoSpec;
     use chrono::{Duration, TimeZone};
     use rust_decimal_macros::dec;
-    use uuid::Uuid;
-
     fn now() -> DateTime<Utc> {
         Utc.timestamp_millis_opt(1_800_000_000_000).unwrap()
     }
@@ -966,5 +1133,172 @@ mod tests {
         drop(work);
         release_tx.send(()).unwrap();
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn market_cursor_refuses_replay_skips_reconnect_and_clock_regression() {
+        let mut cursor = MarketCursor::default();
+        let id = Uuid::new_v4();
+        assert!(!cursor.accepts(id, 0, now()));
+        assert!(!cursor.accepts(id, 2, now()));
+        assert!(!cursor.accepts(Uuid::nil(), 1, now()));
+        assert!(cursor.accepts(id, 1, now()));
+        cursor.advance(id, 1, now());
+        assert!(!cursor.accepts(id, 1, now()));
+        assert!(!cursor.accepts(id, 3, now()));
+        assert!(!cursor.accepts(Uuid::new_v4(), 2, now()));
+        assert!(!cursor.accepts(id, 2, now() - Duration::milliseconds(1)));
+        assert!(cursor.accepts(id, 2, now()));
+    }
+
+    fn market_fixture() -> (Instrument, MarketEvent) {
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            apexes_core::MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Perpetual,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.1),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let event = MarketEvent::Trade(apexes_core::TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            timestamp: now(),
+            price: dec!(100),
+            quantity: dec!(1),
+            side: Some(Side::Buy),
+            trade_id: Some("agg:1".into()),
+        });
+        (instrument, event)
+    }
+
+    #[derive(Default)]
+    struct MarketProbe {
+        seen: usize,
+    }
+    impl Strategy for MarketProbe {
+        fn on_market_event(
+            &mut self,
+            event: &MarketEvent,
+            ctx: &StrategyContext<'_>,
+        ) -> Vec<OrderIntent> {
+            self.seen += 1;
+            assert_eq!(event.symbol(), "BTCUSDT");
+            assert_eq!(ctx.ledger_balance("USDT"), Some(dec!(100)));
+            assert_eq!(ctx.ledger_balance("BTC"), None);
+            assert!(ctx.positions.is_empty());
+            assert!(ctx.open_orders.is_empty());
+            assert!(ctx.open_parent_orders.is_empty());
+            assert!(ctx.margin_status.is_empty());
+            assert!(
+                ctx.book.is_none()
+                    && ctx.costs.is_none()
+                    && ctx.health.is_none()
+                    && ctx.capital.is_none()
+            );
+            let market = ctx.market.unwrap();
+            assert_eq!(market.instrument().asset_class, AssetClass::Perpetual);
+            assert_eq!(market.instrument().symbol, "BTCUSDT");
+            assert!(market.rules().is_none());
+            vec![intent(Side::Buy, dec!(1), false)]
+        }
+    }
+
+    #[test]
+    fn flat_callback_only_exposes_known_wallet_and_contract_metadata() {
+        let (instrument, event) = market_fixture();
+        let mut probe = MarketProbe::default();
+        let result = flat_decision(&mut probe, &instrument, &event, dec!(100), now()).unwrap();
+        assert_eq!(probe.seen, 1);
+        assert_eq!(result.len(), 1);
+        let mut wrong = instrument.clone();
+        wrong.asset_class = AssetClass::Spot;
+        assert!(matches!(
+            flat_decision(&mut probe, &wrong, &event, dec!(100), now()),
+            Err(DemoLifecycleError::Market)
+        ));
+        let mut wrong = instrument.clone();
+        wrong.symbol = "ETHUSDT".into();
+        assert!(matches!(
+            flat_decision(&mut probe, &wrong, &event, dec!(100), now()),
+            Err(DemoLifecycleError::Market)
+        ));
+        assert!(matches!(
+            flat_decision(
+                &mut probe,
+                &instrument,
+                &event,
+                dec!(100),
+                now() - Duration::milliseconds(1)
+            ),
+            Err(DemoLifecycleError::Market)
+        ));
+        assert!(matches!(
+            flat_decision(&mut probe, &instrument, &event, dec!(-1), now()),
+            Err(DemoLifecycleError::Market)
+        ));
+        assert_eq!(probe.seen, 1);
+    }
+
+    #[tokio::test]
+    async fn exact_drift_fixture_produces_single_explicit_perpetual_intent_offline() {
+        use sha2::{Digest, Sha256};
+        let (instrument, event) = market_fixture();
+        let intents = tokio::task::spawn_blocking(move || {
+            let source =
+                include_str!("../../apexes-strategy/tests/fixtures/futures_explicit_terms.drift");
+            let digest = format!("{:x}", Sha256::digest(source.as_bytes()));
+            let mut strategy =
+                apexes_strategy::drift_dsl::DriftScriptStrategy::from_verified_source_with_params(
+                    source,
+                    HashMap::new(),
+                    &digest,
+                )
+                .unwrap();
+            flat_decision(&mut strategy, &instrument, &event, dec!(100), now()).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(intents.len(), 1);
+        assert!(state().scope.admits(&intents[0]));
+        assert_eq!(intents[0].leverage, Some(dec!(2)));
+        assert_eq!(intents[0].margin_mode, Some(MarginMode::Isolated));
+    }
+
+    #[test]
+    fn market_latch_preserves_one_intent_and_never_selects_from_multiple() {
+        let mut state = state();
+        assert!(
+            latch_market_decision(&mut state, vec![], 1, now())
+                .unwrap()
+                .is_none()
+        );
+        let i = intent(Side::Buy, dec!(1), false);
+        assert!(matches!(
+            latch_market_decision(&mut state, vec![i.clone(), i.clone()], 2, now()),
+            Err(DemoLifecycleError::Decision)
+        ));
+        assert!(state.pending.is_none());
+        let decision = latch_market_decision(&mut state, vec![i], 3, now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision.intent_id(), IntentId(1));
+        assert_eq!(decision.sequence(), 3);
+        assert_eq!(decision.at(), now());
+        assert_eq!(decision.intent().symbol, "BTCUSDT");
+        assert_eq!(state.pending.as_ref().unwrap().id, decision.intent_id());
+        assert!(matches!(
+            latch_market_decision(
+                &mut state,
+                vec![intent(Side::Buy, dec!(1), false)],
+                4,
+                now()
+            ),
+            Err(DemoLifecycleError::Pending)
+        ));
     }
 }
