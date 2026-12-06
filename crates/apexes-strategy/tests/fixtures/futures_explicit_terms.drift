@@ -1,0 +1,29 @@
+// Offline qualification fixture only. Not a live trading strategy.
+function on_market_event(event, ctx) {
+    let leverage = param("leverage", 2);
+    let cross = param("cross", 0);
+    let short = param("short", 0);
+    let limit_order = param("limit_order", 0);
+    let reduce_only = param("reduce_only", 0);
+    let omit_margin = param("omit_margin", 0);
+    let omit_leverage = param("omit_leverage", 0);
+    if (event.type != "trade" || ctx.get_position(event.symbol).quantity != 0 ||
+        ctx.has_open_order(event.symbol)) { return []; }
+    let order = {
+        symbol: event.symbol,
+        venue: event.venue,
+        asset_class: "perpetual",
+        side: "buy",
+        order_type: "market",
+        quantity: 1,
+        leverage: leverage,
+        margin_mode: "isolated"
+    };
+    if (cross == 1) { order.margin_mode = "cross"; }
+    if (short == 1) { order.side = "sell"; }
+    if (limit_order == 1) { order.order_type = "limit"; order.price = event.price; }
+    if (reduce_only == 1) { order.reduce_only = true; }
+    if (omit_margin == 1) { order.margin_mode = null; }
+    if (omit_leverage == 1) { order.leverage = null; }
+    return [order];
+}
