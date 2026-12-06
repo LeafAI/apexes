@@ -1223,7 +1223,7 @@ mod tests {
             ledger::PortfolioLedger,
             observation_receipt::{
                 CapturedObservations, CompletedObservation, FillObservationPrefix,
-                ObservationClock, ObservationReceipt, RiskFillObservation,
+                ObservationClock, ObservationReceipt, OpeningLedgerSnapshot, RiskFillObservation,
             },
         };
         use apexes_core::{MarketEvent, TradeEvent};
@@ -1242,8 +1242,27 @@ mod tests {
                 .iter()
                 .map(|i| (i.symbol.clone(), i.clone()))
                 .collect(),
-            allocation.balances.iter().cloned().collect(),
+            HashMap::from([("USDT".into(), dec!(1360))]),
         );
+        let opening_fill = Fill {
+            id: FillId(Uuid::new_v4()),
+            order_id: OrderId(Uuid::new_v4()),
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            side: Side::Buy,
+            price: dec!(90),
+            quantity: dec!(4),
+            fee: Decimal::ZERO,
+            fee_currency: Some("USDT".into()),
+            filled_at: at(0),
+            leverage: None,
+            margin_mode: None,
+        };
+        ledger.observe_spot_price("BTCUSDT", at(0), dec!(90));
+        ledger.apply_fill(&opening_fill).unwrap();
+        let opening_ledger = ledger.inspect_evidence().unwrap();
+        assert_eq!(opening_ledger.balances, allocation.balances);
+        assert_eq!(opening_ledger.positions[0].quantity, dec!(4));
         let mut prefixes = Vec::new();
         let mut callbacks = Vec::new();
         for (i, fill) in fills.iter().enumerate() {
@@ -1309,10 +1328,13 @@ mod tests {
             margin_tiers: None,
             funding_settlements: None,
             ledger: Some(ledger.inspect_evidence().unwrap()),
-            opening_ledger: None,
+            opening_ledger: Some(OpeningLedgerSnapshot {
+                captured_at: at(1),
+                ledger: opening_ledger.clone(),
+            }),
             fill_observation_prefixes: Some(prefixes),
             opening_risk: None,
-            closing_risk_captured_at: None,
+            closing_risk_captured_at: Some(at(5)),
             order_acceptances: None,
             risk_fill_observations: None,
             margin_ticks: None,
@@ -1417,6 +1439,30 @@ mod tests {
             replay(&changed),
             Err(LedgerContinuityError::RiskFillMismatch)
         );
+        let mut altered_opening = capture.clone();
+        altered_opening
+            .opening_ledger
+            .as_mut()
+            .unwrap()
+            .ledger
+            .balances[0]
+            .1 += dec!(1);
+        assert_eq!(
+            compare(&altered_opening),
+            Err(LedgerContinuityError::Balance)
+        );
+        let mut incomplete_opening = capture.clone();
+        incomplete_opening
+            .opening_ledger
+            .as_mut()
+            .unwrap()
+            .ledger
+            .fee_valuation = None;
+        assert_eq!(
+            compare(&incomplete_opening),
+            Err(LedgerContinuityError::RestoreMismatch),
+        );
+
         let mut altered = capture.clone();
         altered.ledger.as_mut().unwrap().balances[0].1 += dec!(1);
         assert_eq!(
