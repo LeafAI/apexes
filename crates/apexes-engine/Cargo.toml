@@ -16,6 +16,7 @@ apexes-ems = { path = "../apexes-ems" }
 apexes-core = { path = "../apexes-core" }
 apexes-gateway-binance = { path = "../apexes-gateway-binance" }
 apexes-live-trading = { path = "../apexes-live-trading" }
+apexes-market-data = { path = "../apexes-market-data" }
 apexes-market-data-chain = { path = "../apexes-market-data-chain" }
 apexes-message-bus = { path = "../apexes-message-bus" }
 apexes-oms = { path = "../apexes-oms" }
@@ -59,7 +60,6 @@ tracing-subscriber = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 zeroize = "1"
 tempfile = "3"
-apexes-market-data = { path = "../apexes-market-data" }
 apexes-market-data-gateway = { path = "../apexes-market-data-gateway" }
 tokio = { workspace = true, features = ["test-util"] }
 rust_decimal_macros = "1.40"
