@@ -52,6 +52,15 @@ struct ScopedGlobalPayload {
     globals: GlobalCheckpoint,
 }
 
+/// V2 can intentionally contain an empty exported-global inventory.
+/// Keep the original explicit exported-global constructors strict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlobalMode {
+    Disabled,
+    Required,
+    Optional,
+}
+
 /// Runs a `.drift` script's top-level `on_market_event(event, ctx)`
 /// function as a [`Strategy`] implementation. The script is parsed and its
 /// top-level statements executed exactly once, at construction
@@ -88,7 +97,13 @@ impl DriftScriptStrategy {
     /// level -- construction fails closed, never producing a
     /// partially-usable instance.
     pub fn from_file(path: &Path) -> Result<Self, StrategyError> {
-        Self::from_file_inner(path, std::collections::HashMap::new(), None, None, false)
+        Self::from_file_inner(
+            path,
+            std::collections::HashMap::new(),
+            None,
+            None,
+            GlobalMode::Disabled,
+        )
     }
 
     /// Like `from_file`, but registers a `param(name, default)` native
@@ -101,7 +116,7 @@ impl DriftScriptStrategy {
         path: &Path,
         overrides: std::collections::HashMap<String, rust_decimal::Decimal>,
     ) -> Result<Self, StrategyError> {
-        Self::from_file_inner(path, overrides, None, None, false)
+        Self::from_file_inner(path, overrides, None, None, GlobalMode::Disabled)
     }
 
     /// Explicitly opt in for a script whose complete risk-relevant mutable
@@ -115,7 +130,13 @@ impl DriftScriptStrategy {
         overrides: HashMap<String, Decimal>,
         instruments: &[apexes_core::Instrument],
     ) -> Result<Self, StrategyError> {
-        Self::from_file_inner(path, overrides, Some(instruments), None, false)
+        Self::from_file_inner(
+            path,
+            overrides,
+            Some(instruments),
+            None,
+            GlobalMode::Disabled,
+        )
     }
 
     /// Opt in to checkpointing bounded, explicitly exported mutable globals
@@ -130,7 +151,13 @@ impl DriftScriptStrategy {
         overrides: HashMap<String, Decimal>,
         instruments: &[apexes_core::Instrument],
     ) -> Result<Self, StrategyError> {
-        Self::from_file_inner(path, overrides, Some(instruments), None, true)
+        Self::from_file_inner(
+            path,
+            overrides,
+            Some(instruments),
+            None,
+            GlobalMode::Required,
+        )
     }
 
     /// Verified-source variant of the explicit exported-global checkpoint
@@ -147,7 +174,7 @@ impl DriftScriptStrategy {
             overrides,
             Some(instruments),
             Some(expected_source_sha256),
-            true,
+            GlobalMode::Required,
         )
     }
 
@@ -164,7 +191,7 @@ impl DriftScriptStrategy {
             overrides,
             Some(instruments),
             Some(expected_source_sha256),
-            false,
+            GlobalMode::Disabled,
         )
     }
 
@@ -188,7 +215,7 @@ impl DriftScriptStrategy {
         overrides: std::collections::HashMap<String, rust_decimal::Decimal>,
         checkpoint_instruments: Option<&[apexes_core::Instrument]>,
         expected_source_sha256: Option<&str>,
-        checkpoint_globals: bool,
+        checkpoint_globals: GlobalMode,
     ) -> Result<Self, StrategyError> {
         let source = std::fs::read_to_string(path).map_err(|source| StrategyError::Io {
             path: PathBuf::from(path),
@@ -214,7 +241,7 @@ impl DriftScriptStrategy {
             HashMap::new(),
             None,
             Some(expected_source_sha256),
-            false,
+            GlobalMode::Disabled,
         )
     }
 
@@ -224,7 +251,13 @@ impl DriftScriptStrategy {
         overrides: HashMap<String, Decimal>,
         expected_source_sha256: &str,
     ) -> Result<Self, StrategyError> {
-        Self::from_source_inner(source, overrides, None, Some(expected_source_sha256), false)
+        Self::from_source_inner(
+            source,
+            overrides,
+            None,
+            Some(expected_source_sha256),
+            GlobalMode::Disabled,
+        )
     }
 
     /// Parse exact promoted source bytes with immutable parameters and the
@@ -240,7 +273,44 @@ impl DriftScriptStrategy {
             overrides,
             Some(instruments),
             Some(expected_source_sha256),
-            false,
+            GlobalMode::Disabled,
+        )
+    }
+
+    /// Explicit schema-V2 offline constructor for scripts with zero or more
+    /// exported mutable globals. Even with an empty global inventory, the
+    /// V2 transactional and exact payload admission rules apply. The caller
+    /// must qualify that all other risk-relevant state is in the supported
+    /// scoped domains. This does not authorize live restore or migrate V1 bytes.
+    pub fn from_file_with_scoped_v2_checkpoints(
+        path: &Path,
+        overrides: HashMap<String, Decimal>,
+        instruments: &[apexes_core::Instrument],
+    ) -> Result<Self, StrategyError> {
+        Self::from_file_inner(
+            path,
+            overrides,
+            Some(instruments),
+            None,
+            GlobalMode::Optional,
+        )
+    }
+
+    /// Construct V2 from retained source bytes and an independently selected
+    /// SHA-256 digest. No file is reread; no source executes before its digest
+    /// matches. Supports an intentionally empty exported-global inventory.
+    pub fn from_verified_source_with_scoped_v2_checkpoints(
+        source: &str,
+        overrides: HashMap<String, Decimal>,
+        instruments: &[apexes_core::Instrument],
+        expected_source_sha256: &str,
+    ) -> Result<Self, StrategyError> {
+        Self::from_source_inner(
+            source,
+            overrides,
+            Some(instruments),
+            Some(expected_source_sha256),
+            GlobalMode::Optional,
         )
     }
 
@@ -249,7 +319,7 @@ impl DriftScriptStrategy {
         overrides: HashMap<String, Decimal>,
         checkpoint_instruments: Option<&[apexes_core::Instrument]>,
         expected_source_sha256: Option<&str>,
-        checkpoint_globals: bool,
+        checkpoint_globals: GlobalMode,
     ) -> Result<Self, StrategyError> {
         let checkpoint_scope = checkpoint_instruments
             .map(InstrumentKey::from_instruments)
@@ -262,8 +332,12 @@ impl DriftScriptStrategy {
             .parse(source)
             .map_err(|e| StrategyError::Parse(e.to_string()))?;
 
-        let global_names = if checkpoint_globals {
-            Some(exported_mutable_globals(&stmts)?)
+        let global_names = if checkpoint_globals != GlobalMode::Disabled {
+            let names = exported_mutable_globals(&stmts)?;
+            if checkpoint_globals == GlobalMode::Required && names.is_empty() {
+                return Err(CheckpointError::Identity.into());
+            }
+            Some(names)
         } else {
             None
         };
@@ -321,7 +395,7 @@ impl DriftScriptStrategy {
             return Err(StrategyError::ParentCallbackNotCallable);
         }
 
-        if checkpoint_globals
+        if checkpoint_globals != GlobalMode::Disabled
             && [
                 "on_market_event",
                 "on_warmup_event",

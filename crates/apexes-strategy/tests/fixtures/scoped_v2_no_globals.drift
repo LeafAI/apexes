@@ -1,0 +1,34 @@
+// Explicit V2, entirely scoped; no exported mutable globals required.
+function observe(event, ctx) {
+    let count = ctx.state_get("count", 0) + 1;
+    ctx.state_set("count", count);
+    let ready = ctx.time.try_cooldown("entry", 1);
+    ctx.indicators.sma("mean", 2, event.price);
+    return {count: count, ready: ready};
+}
+
+function on_market_event(event, ctx) {
+    let observed = observe(event, ctx);
+    if (event.price == 2) {
+        param("rejected_only", 7);
+        return "invalid callback result";
+    }
+    if (!observed.ready) { return []; }
+    return [{
+        symbol: event.symbol, venue: event.venue, asset_class: "spot",
+        side: "buy", order_type: "market", quantity: observed.count,
+    }];
+}
+
+function on_warmup_event(event, ctx) {
+    observe(event, ctx);
+    if (event.price == 2) {
+        param("rejected_warmup", 9);
+        return "invalid warmup result";
+    }
+    return [];
+}
+
+function on_order_outcome(outcome) {
+    param("outcome_only", 8);
+}
