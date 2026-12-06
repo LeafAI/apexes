@@ -90,7 +90,7 @@ fn cancel_query(
 }
 
 impl PrivatePump {
-    fn healthy(&self) -> Result<(), DemoDispatchError> {
+    pub(super) fn healthy(&self) -> Result<(), DemoDispatchError> {
         if self.task.is_finished() || self.events.is_closed() {
             return Err(DemoDispatchError::Stream);
         }
@@ -181,6 +181,9 @@ impl DemoDispatchSession {
             return Err(DemoDispatchError::Ended);
         }
         self.pump.healthy()?;
+        if self.pump.staged.is_some() {
+            return Err(DemoDispatchError::Pending);
+        }
         if self.pending.is_none() {
             return Err(DemoDispatchError::Pending);
         }
@@ -228,6 +231,9 @@ impl DemoDispatchSession {
             return Err(DemoDispatchError::Ended);
         }
         self.pump.healthy()?;
+        if self.pump.staged.is_some() {
+            return Err(DemoDispatchError::Pending);
+        }
         let pending = self.pending.as_ref().ok_or(DemoDispatchError::Pending)?;
         if pending.cancel_attempted {
             return Err(DemoDispatchError::CancelAttempted);
@@ -405,6 +411,7 @@ mod tests {
             )
             .unwrap(),
             events,
+            staged: None,
             task: tokio::spawn(std::future::pending::<()>()),
         };
         sender
