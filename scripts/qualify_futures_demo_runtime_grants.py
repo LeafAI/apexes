@@ -184,8 +184,8 @@ class Fixture:
             'baseline', (SELECT jsonb_agg(to_jsonb(r)) FROM {SCHEMA}.futures_demo_startup_baseline r),
             'orders', (SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM {SCHEMA}.orders r),
             'fills', (SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM {SCHEMA}.fills r),
-            'terminal_sequence', (SELECT to_jsonb(r) FROM {SCHEMA}.oms_terminal_delivery_seq r),
-            'fill_sequence', (SELECT to_jsonb(r) FROM {SCHEMA}.fills_delivery_seq_seq r))""")
+            'terminal_sequence', (SELECT jsonb_build_object('last_value',last_value,'is_called',is_called,'log_cnt',log_cnt) FROM {SCHEMA}.oms_terminal_delivery_seq),
+            'fill_sequence', (SELECT jsonb_build_object('last_value',last_value,'is_called',is_called,'log_cnt',log_cnt) FROM {SCHEMA}.fills_delivery_seq_seq))""")
 
     def inspect_recovery(self, success=True):
         binary, directory, selected, env = self.real
