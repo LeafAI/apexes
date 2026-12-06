@@ -661,13 +661,14 @@ impl<S: Strategy> StrategyStartup<S> {
                         }
                         _ => StrategyRecoveryError::CaptureDecode,
                     })?;
-                let fills = inspected
+                let all_fills = inspected
                     .fills
                     .iter()
                     .cloned()
                     .map(apexes_core::Fill::try_from)
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .map_err(|_| StrategyRecoveryError::FillRows)?;
+                let fills = crate::recovery_ledger::select_capture_fills(&capture, &all_fills)?;
                 let initial_ledger = crate::recovery_ledger::restore_captured_ledger_candidate(
                     &capture,
                     &config.instruments,
@@ -754,13 +755,15 @@ impl<S: Strategy> StrategyStartup<S> {
                         &config.ems_postgres_url,
                     )
                     .await?;
-                let claimed_fills = snapshot
+                let claimed_all_fills = snapshot
                     .fills
                     .iter()
                     .cloned()
                     .map(apexes_core::Fill::try_from)
                     .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+                    .map_err(|_| StrategyRecoveryError::FillRows)?;
+                let claimed_fills =
+                    crate::recovery_ledger::select_capture_fills(&capture, &claimed_all_fills)?;
                 if snapshot.envelope != inspected.envelope
                     || snapshot.capture != inspected.capture
                     || snapshot.orders != inspected.orders
