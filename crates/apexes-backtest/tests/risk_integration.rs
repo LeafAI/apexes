@@ -1472,6 +1472,7 @@ fn emergency_competition_fixture(
             venue: Venue::Binance,
             mark_price: dec!(89),
             timestamp: start + chrono::Duration::milliseconds(1600),
+            funding: None,
         }));
     }
     events.push(MarketEvent::Trade(TradeEvent {

@@ -116,12 +116,14 @@ async fn run_backtest_auto_liquidates_leveraged_position_when_margin_tiers_suppl
             venue: Venue::Binance,
             mark_price: dec!(100),
             timestamp: t0 + chrono::Duration::seconds(2),
+            funding: None,
         }),
         MarketEvent::MarkPrice(MarkPriceUpdate {
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             mark_price: dec!(89),
             timestamp: t0 + chrono::Duration::seconds(3),
+            funding: None,
         }),
         // One more event so the loop processes a tick AFTER the
         // liquidation (the position must stay closed -- no second
@@ -131,6 +133,7 @@ async fn run_backtest_auto_liquidates_leveraged_position_when_margin_tiers_suppl
             venue: Venue::Binance,
             mark_price: dec!(88),
             timestamp: t0 + chrono::Duration::seconds(4),
+            funding: None,
         }),
     ];
 
@@ -266,6 +269,7 @@ async fn run_backtest_with_empty_margin_tiers_never_liquidates() {
             venue: Venue::Binance,
             mark_price: dec!(89),
             timestamp: t0 + chrono::Duration::seconds(2),
+            funding: None,
         }),
     ];
 
@@ -384,12 +388,14 @@ async fn simultaneous_cross_liquidations_reproduce_execution_and_report() {
             venue: Venue::Binance,
             mark_price: dec!(100),
             timestamp: at + chrono::Duration::seconds(2),
+            funding: None,
         }),
         MarketEvent::MarkPrice(MarkPriceUpdate {
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             mark_price: dec!(100),
             timestamp: at + chrono::Duration::seconds(3),
+            funding: None,
         }),
     ];
     let start = at.date_naive();

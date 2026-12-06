@@ -827,6 +827,7 @@ mod tests {
                         venue: Venue::Binance,
                         mark_price: price,
                         timestamp,
+                        funding: None,
                     }),
                 }
             })
@@ -1009,6 +1010,7 @@ mod tests {
                 venue: Venue::Binance,
                 mark_price,
                 timestamp,
+                funding: None,
             })
         };
         for (event, available, price, expected) in [
@@ -1161,6 +1163,7 @@ mod tests {
                 venue: Venue::Binance,
                 mark_price: price,
                 timestamp: at(time),
+                funding: None,
             }),
         };
         let history = |records: &[CompletedObservation]| {

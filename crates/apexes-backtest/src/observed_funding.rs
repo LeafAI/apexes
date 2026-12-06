@@ -73,12 +73,22 @@ pub struct ObservedFundingReferenceReceipt {
     pub response_bytes: u64,
     pub retrieved_started_at: DateTime<Utc>,
     pub retrieved_completed_at: DateTime<Utc>,
+    /// DER-encoded leaf certificate observed on the verified HTTPS connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_peer_certificate_der: Option<Vec<u8>>,
+    /// SHA-256 commitment to the retained TLS leaf certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_peer_certificate_sha256: Option<String>,
+    /// Acquisition path version; absent for caller-supplied legacy receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acquisition_method: Option<String>,
     pub raw_response: String,
 }
 
 pub const MAX_FUNDING_SOURCE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_FUNDING_TLS_CERTIFICATE_BYTES: usize = 64 * 1024;
 pub const MAX_FUNDING_REFERENCE_RESPONSE_BYTES: usize = 1024 * 1024;
+pub const MAX_FUNDING_REFERENCE_BATCH: usize = 64;
 const BINANCE_FUNDING_ENDPOINT: &str = "https://fapi.binance.com/fapi/v1/fundingRate?";
 
 #[derive(Deserialize)]
@@ -215,6 +225,32 @@ fn reference_endpoint_matches(endpoint: &str, symbol: &str, boundary: DateTime<U
         && values.get("limit").and_then(|v| v.parse::<u8>().ok()) == Some(2)
 }
 
+/// Build the exact two-candle Binance mark-price reference query for a
+/// funding boundary. This intentionally fetches the boundary candle and its
+/// successor so the retained response proves the complete requested window.
+pub fn binance_mark_price_reference_url(
+    symbol: &str,
+    boundary: DateTime<Utc>,
+) -> Result<String, ApexesError> {
+    if symbol.is_empty()
+        || symbol.len() > 128
+        || !symbol
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        || boundary.timestamp().rem_euclid(28_800) != 0
+        || boundary.timestamp_subsec_nanos() != 0
+    {
+        return Err(invalid("invalid Binance mark-price reference identity"));
+    }
+    let start = boundary.timestamp_millis();
+    let end = start
+        .checked_add(60_000)
+        .ok_or_else(|| invalid("mark-price reference window overflow"))?;
+    Ok(format!(
+        "https://fapi.binance.com/fapi/v1/markPriceKlines?symbol={symbol}&interval=1m&startTime={start}&endTime={end}&limit=2"
+    ))
+}
+
 fn mark_reference_range(
     bytes: &[u8],
     boundary: DateTime<Utc>,
@@ -262,7 +298,132 @@ fn mark_reference_range(
     first_range.ok_or_else(|| invalid("missing first mark-price candle"))
 }
 
+fn verified_binance_http_client() -> Result<reqwest::Client, ApexesError> {
+    reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(20))
+        .tls_info(true)
+        .build()
+        .map_err(|_| invalid("cannot construct verified Binance mark-price HTTP client"))
+}
+
 impl ObservedFundingReferenceReceipt {
+    /// Fetch the exact two-candle mark-price reference over verified HTTPS.
+    /// Rustls performs normal chain and hostname verification; redirects and
+    /// environment proxies are disabled. The retained leaf certificate is
+    /// auditable metadata, not a signed attestation of the original handshake.
+    pub async fn fetch_binance_mark_price_reference(
+        symbol: impl Into<String>,
+        boundary: DateTime<Utc>,
+    ) -> Result<Self, ApexesError> {
+        let client = verified_binance_http_client()?;
+        Self::fetch_binance_mark_price_reference_with_client(&client, symbol.into(), boundary).await
+    }
+
+    /// Fetch every policy reference sequentially through one verified client.
+    /// The batch is deliberately bounded to avoid an unbounded request burst;
+    /// callers with larger datasets should split the policy into explicit
+    /// batches and retain each returned receipt set independently.
+    pub async fn fetch_binance_mark_price_references(
+        policy: &ObservedFundingPolicy,
+    ) -> Result<Vec<Self>, ApexesError> {
+        if policy.observations.is_empty() || policy.observations.len() > MAX_FUNDING_REFERENCE_BATCH
+        {
+            return Err(invalid(
+                "mark-price reference batch is outside the supported bound",
+            ));
+        }
+        let mut ordered = policy.observations.iter().collect::<Vec<_>>();
+        ordered.sort_by(|a, b| (&a.symbol, a.boundary).cmp(&(&b.symbol, b.boundary)));
+        if ordered
+            .windows(2)
+            .any(|w| w[0].symbol == w[1].symbol && w[0].boundary == w[1].boundary)
+            || ordered.iter().any(|observation| {
+                observation.venue != Venue::Binance
+                    || observation.boundary.timestamp().rem_euclid(28_800) != 0
+                    || observation.boundary.timestamp_subsec_nanos() != 0
+            })
+        {
+            return Err(invalid(
+                "mark-price reference batch contains duplicate or unsupported observations",
+            ));
+        }
+        let client = verified_binance_http_client()?;
+        let mut receipts = Vec::with_capacity(ordered.len());
+        for observation in ordered {
+            receipts.push(
+                Self::fetch_binance_mark_price_reference_with_client(
+                    &client,
+                    observation.symbol.clone(),
+                    observation.boundary,
+                )
+                .await?,
+            );
+        }
+        Ok(receipts)
+    }
+
+    async fn fetch_binance_mark_price_reference_with_client(
+        client: &reqwest::Client,
+        symbol: String,
+        boundary: DateTime<Utc>,
+    ) -> Result<Self, ApexesError> {
+        let endpoint = binance_mark_price_reference_url(&symbol, boundary)?;
+        let started = Utc::now();
+        let mut response = client
+            .get(&endpoint)
+            .send()
+            .await
+            .map_err(|_| invalid("Binance mark-price reference HTTPS request failed"))?;
+        let completed_headers = Utc::now();
+        if response.url().as_str() != endpoint || response.status() != reqwest::StatusCode::OK {
+            return Err(invalid(
+                "Binance mark-price reference URL or HTTP status is invalid",
+            ));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length as usize > MAX_FUNDING_REFERENCE_RESPONSE_BYTES)
+        {
+            return Err(invalid(
+                "mark-price reference response exceeds the byte limit",
+            ));
+        }
+        let peer_certificate = response
+            .extensions()
+            .get::<reqwest::tls::TlsInfo>()
+            .and_then(reqwest::tls::TlsInfo::peer_certificate)
+            .map(ToOwned::to_owned)
+            .filter(|certificate| {
+                !certificate.is_empty() && certificate.len() <= MAX_FUNDING_TLS_CERTIFICATE_BYTES
+            })
+            .ok_or_else(|| invalid("verified TLS peer certificate is unavailable or oversized"))?;
+        let mut raw = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| invalid("failed while reading Binance mark-price reference"))?
+        {
+            if raw.len().saturating_add(chunk.len()) > MAX_FUNDING_REFERENCE_RESPONSE_BYTES {
+                return Err(invalid(
+                    "mark-price reference response exceeds the byte limit",
+                ));
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        let completed = Utc::now().max(completed_headers);
+        let mut receipt = Self::from_binance_mark_price_klines_response(
+            symbol, boundary, endpoint, 200, &raw, started, completed,
+        )?;
+        receipt.tls_peer_certificate_sha256 = Some(digest(&peer_certificate));
+        receipt.tls_peer_certificate_der = Some(peer_certificate);
+        receipt.acquisition_method = Some("reqwest-rustls-verified-https-v1".into());
+        receipt.validate_transport_metadata()?;
+        Ok(receipt)
+    }
+
     pub fn from_binance_mark_price_klines_response(
         symbol: impl Into<String>,
         boundary: DateTime<Utc>,
@@ -302,15 +463,49 @@ impl ObservedFundingReferenceReceipt {
             response_bytes: raw_response.len() as u64,
             retrieved_started_at,
             retrieved_completed_at,
+            tls_peer_certificate_der: None,
+            tls_peer_certificate_sha256: None,
+            acquisition_method: None,
             raw_response,
         };
         Ok(receipt)
+    }
+
+    fn validate_transport_metadata(&self) -> Result<(), ApexesError> {
+        if self.tls_peer_certificate_der.is_some() != self.tls_peer_certificate_sha256.is_some()
+            || self
+                .tls_peer_certificate_der
+                .as_ref()
+                .is_some_and(|der| der.is_empty() || der.len() > MAX_FUNDING_TLS_CERTIFICATE_BYTES)
+            || self
+                .tls_peer_certificate_sha256
+                .as_ref()
+                .is_some_and(|hash| {
+                    hash.len() != 64
+                        || !hash
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+            || self
+                .tls_peer_certificate_der
+                .as_ref()
+                .zip(self.tls_peer_certificate_sha256.as_ref())
+                .is_some_and(|(der, hash)| digest(der) != *hash)
+            || self.acquisition_method.as_ref().is_some_and(|method| {
+                method != "reqwest-rustls-verified-https-v1"
+                    || self.tls_peer_certificate_der.is_none()
+            })
+        {
+            return Err(invalid("mark-price TLS transport metadata is invalid"));
+        }
+        Ok(())
     }
 
     fn validate_for_observation(
         &self,
         observation: &FundingObservation,
     ) -> Result<(), ApexesError> {
+        self.validate_transport_metadata()?;
         if self.symbol != observation.symbol
             || self.boundary != observation.boundary
             || self.http_status != 200
@@ -476,6 +671,30 @@ impl ObservedFundingPolicy {
         receipt.validate_for_policy(&policy)?;
         Ok((policy, receipt))
     }
+
+    /// Acquire a funding-rate page and all of its independent mark-price
+    /// references using verified HTTPS. The reference batch is capped at 64.
+    pub async fn fetch_binance_funding_page_with_verified_references(
+        source_id: impl Into<String>,
+        symbol: &str,
+        start_time_ms: i64,
+        end_time_ms: i64,
+        limit: u16,
+    ) -> Result<(Self, ObservedFundingSourceReceipt), ApexesError> {
+        let (policy, receipt) = Self::fetch_binance_funding_rate_page(
+            source_id,
+            symbol,
+            start_time_ms,
+            end_time_ms,
+            limit,
+        )
+        .await?;
+        let references =
+            ObservedFundingReferenceReceipt::fetch_binance_mark_price_references(&policy).await?;
+        let receipt = receipt.with_reference_responses(&policy, references)?;
+        receipt.validate_verified_acquisition(&policy)?;
+        Ok((policy, receipt))
+    }
 }
 
 /// Build a canonical, bounded funding-rate query. A page is deliberately
@@ -621,6 +840,43 @@ impl ObservedFundingSourceReceipt {
             return Err(invalid(
                 "complete independent mark-price reference coverage is required",
             ));
+        }
+        Ok(())
+    }
+
+    /// Require verified-HTTPS acquisition metadata for both the funding-rate
+    /// response and every independent mark-price reference. This checks the
+    /// retained metadata and byte commitments; it cannot re-prove a historical
+    /// TLS handshake or authenticate a venue signature.
+    pub fn validate_verified_acquisition(
+        &self,
+        policy: &ObservedFundingPolicy,
+    ) -> Result<(), ApexesError> {
+        self.validate_complete_references(policy)?;
+        let source_has_verified_transport = self.acquisition_method.as_deref()
+            == Some("reqwest-rustls-verified-https-v1")
+            && self.tls_peer_certificate_der.is_some()
+            && self.tls_peer_certificate_sha256.is_some();
+        if !source_has_verified_transport {
+            return Err(invalid(
+                "funding-rate response lacks verified-HTTPS acquisition metadata",
+            ));
+        }
+        for observation in &policy.observations {
+            let reference = self
+                .reference_responses
+                .iter()
+                .find(|r| r.symbol == observation.symbol && r.boundary == observation.boundary)
+                .ok_or_else(|| invalid("missing verified mark-price reference"))?;
+            reference.validate_transport_metadata()?;
+            if reference.acquisition_method.as_deref() != Some("reqwest-rustls-verified-https-v1")
+                || reference.tls_peer_certificate_der.is_none()
+                || reference.tls_peer_certificate_sha256.is_none()
+            {
+                return Err(invalid(
+                    "mark-price reference lacks verified-HTTPS acquisition metadata",
+                ));
+            }
         }
         Ok(())
     }
@@ -1052,6 +1308,143 @@ mod tests {
     }
 
     #[test]
+    fn mark_price_reference_url_is_canonical_and_rejects_injection() {
+        let boundary = Utc.timestamp_opt(1_798_761_600, 0).unwrap();
+        assert_eq!(
+            binance_mark_price_reference_url("BTCUSDT", boundary).unwrap(),
+            format!(
+                "https://fapi.binance.com/fapi/v1/markPriceKlines?symbol=BTCUSDT&interval=1m&startTime={}&endTime={}&limit=2",
+                boundary.timestamp_millis(),
+                boundary.timestamp_millis() + 60_000
+            )
+        );
+        assert!(binance_mark_price_reference_url("btcUsdt", boundary).is_err());
+        assert!(binance_mark_price_reference_url("BTCUSDT&limit=100", boundary).is_err());
+        assert!(
+            binance_mark_price_reference_url("BTCUSDT", boundary + chrono::TimeDelta::seconds(1))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn verified_reference_batch_rejects_unbounded_duplicate_and_non_binance_inputs() {
+        let bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/binance-funding-2026-12-01/funding-rate.json"
+        ));
+        let endpoint = "https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&startTime=1796083200000&endTime=1796169599999&limit=10";
+        let started = Utc.with_ymd_and_hms(2026, 12, 3, 12, 26, 41).unwrap();
+        let completed = Utc.with_ymd_and_hms(2026, 12, 3, 12, 26, 42).unwrap();
+        let (policy, _) = ObservedFundingPolicy::from_binance_funding_rate_response(
+            "batch-source",
+            endpoint,
+            200,
+            bytes,
+            started,
+            completed,
+        )
+        .unwrap();
+        assert!(
+            ObservedFundingReferenceReceipt::fetch_binance_mark_price_references(
+                &ObservedFundingPolicy {
+                    source_id: policy.source_id.clone(),
+                    observations: Vec::new(),
+                }
+            )
+            .await
+            .is_err()
+        );
+
+        let mut oversized = policy.clone();
+        oversized.observations = (0..=MAX_FUNDING_REFERENCE_BATCH)
+            .map(|index| {
+                let mut observation = policy.observations[0].clone();
+                observation.symbol = format!("BTC{index}USDT");
+                observation
+            })
+            .collect();
+        assert!(
+            ObservedFundingReferenceReceipt::fetch_binance_mark_price_references(&oversized)
+                .await
+                .is_err()
+        );
+
+        let mut duplicate = policy.clone();
+        duplicate
+            .observations
+            .push(duplicate.observations[0].clone());
+        assert!(
+            ObservedFundingReferenceReceipt::fetch_binance_mark_price_references(&duplicate)
+                .await
+                .is_err()
+        );
+
+        let mut unsupported = policy;
+        unsupported.observations[0].venue = Venue::Okx;
+        assert!(
+            ObservedFundingReferenceReceipt::fetch_binance_mark_price_references(&unsupported)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn mark_price_reference_tls_metadata_is_digest_bound_and_legacy_compatible() {
+        let selection: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/binance-funding-2026-12-01/selection.json"
+        )))
+        .unwrap();
+        let bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/binance-funding-2026-12-01/mark-price-0000.json"
+        ));
+        let boundary = DateTime::parse_from_rfc3339(
+            selection["selected_funding_boundaries_utc"][0]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+        .with_timezone(&Utc);
+        let endpoint = selection["mark_price_kline_endpoints"][0].as_str().unwrap();
+        let start = Utc.with_ymd_and_hms(2026, 12, 3, 12, 26, 41).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 12, 3, 12, 26, 42).unwrap();
+        let mut receipt = ObservedFundingReferenceReceipt::from_binance_mark_price_klines_response(
+            "BTCUSDT", boundary, endpoint, 200, bytes, start, end,
+        )
+        .unwrap();
+        // Legacy caller-supplied references remain valid with no transport metadata.
+        let legacy_json = serde_json::to_value(&receipt).unwrap();
+        let mut legacy_json = legacy_json;
+        let object = legacy_json.as_object_mut().unwrap();
+        object.remove("tls_peer_certificate_der");
+        object.remove("tls_peer_certificate_sha256");
+        object.remove("acquisition_method");
+        let legacy: ObservedFundingReferenceReceipt = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy.validate_transport_metadata().is_ok());
+
+        let certificate = vec![0x30, 0x82, 0x01, 0x00, 0x01, 0x02, 0x03];
+        receipt.tls_peer_certificate_sha256 = Some(digest(&certificate));
+        receipt.tls_peer_certificate_der = Some(certificate);
+        receipt.acquisition_method = Some("reqwest-rustls-verified-https-v1".into());
+        receipt.validate_transport_metadata().unwrap();
+        let mut changed = receipt.clone();
+        changed.tls_peer_certificate_der.as_mut().unwrap()[0] ^= 1;
+        assert!(changed.validate_transport_metadata().is_err());
+        let mut missing = receipt.clone();
+        missing.tls_peer_certificate_sha256 = None;
+        assert!(missing.validate_transport_metadata().is_err());
+        let mut unknown = receipt.clone();
+        unknown.acquisition_method = Some("caller-asserted-tls".into());
+        assert!(unknown.validate_transport_metadata().is_err());
+        let mut oversized = receipt;
+        oversized.tls_peer_certificate_der = Some(vec![0; MAX_FUNDING_TLS_CERTIFICATE_BYTES + 1]);
+        oversized.tls_peer_certificate_sha256 =
+            Some(digest(oversized.tls_peer_certificate_der.as_ref().unwrap()));
+        assert!(oversized.validate_transport_metadata().is_err());
+    }
+
+    #[test]
     fn independent_mark_price_references_bind_every_policy_observation() {
         let selection: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1141,6 +1534,25 @@ mod tests {
             .with_reference_responses(&policy, references.clone())
             .unwrap();
         qualified.validate_complete_references(&policy).unwrap();
+        assert!(qualified.validate_verified_acquisition(&policy).is_err());
+        let certificate = vec![0x30, 0x82, 0x01, 0x00, 0x01, 0x02, 0x03];
+        let mut verified = qualified.clone();
+        verified.tls_peer_certificate_sha256 = Some(digest(&certificate));
+        verified.tls_peer_certificate_der = Some(certificate.clone());
+        verified.acquisition_method = Some("reqwest-rustls-verified-https-v1".into());
+        for reference in &mut verified.reference_responses {
+            reference.tls_peer_certificate_sha256 = Some(digest(&certificate));
+            reference.tls_peer_certificate_der = Some(certificate.clone());
+            reference.acquisition_method = Some("reqwest-rustls-verified-https-v1".into());
+        }
+        verified.validate_verified_acquisition(&policy).unwrap();
+        let mut missing_transport = verified.clone();
+        missing_transport.reference_responses[0].tls_peer_certificate_der = None;
+        assert!(
+            missing_transport
+                .validate_verified_acquisition(&policy)
+                .is_err()
+        );
         assert_eq!(
             qualified.reference_responses.len(),
             policy.observations.len()

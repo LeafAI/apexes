@@ -373,6 +373,8 @@ mod tests {
                 venue: Venue::Binance,
                 timestamp,
                 mark_price: dec!(10),
+
+                funding: None,
             }),
         ]
     }
