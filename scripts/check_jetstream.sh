@@ -71,6 +71,7 @@ if [[ "${1:-}" == --rust ]]; then
     command -v openssl >/dev/null
     APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-message-bus --locked --test jetstream_connection -- --ignored --test-threads=1
     APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-message-bus --locked --test jetstream_publisher -- --ignored --test-threads=1
+    APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-message-bus --locked --test jetstream_stream_policy -- --ignored --test-threads=1
     APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-engine --locked --bin apexes-engine inbox_backtest::tests::real_broker_gateway_to_engine_recovery -- --ignored --exact --test-threads=1
     if [[ "${2:-}" == --partition ]]; then
         # Compile unprivileged; only the resulting dedicated test executable

@@ -1,0 +1,377 @@
+//! Exercise bind-time retention admission against a real isolated NATS broker.
+use apexes_core::{MarketEvent, TradeEvent, Venue};
+use apexes_message_bus::{
+    durable::DurableScope, jetstream::JetStreamPublisher, jetstream_consumer::JetStreamConsumer,
+};
+use async_nats::jetstream::{
+    consumer::pull,
+    stream::{Config, DiscardPolicy, StorageType},
+};
+use rust_decimal_macros::dec;
+use std::{
+    net::TcpListener,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+struct Broker {
+    child: Child,
+    _root: tempfile::TempDir,
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Broker {
+    async fn start() -> (Self, async_nats::Client) {
+        let binary = std::env::var_os("APEXES_TEST_NATS_SERVER")
+            .expect("explicit isolated NATS executable required");
+        let root = tempfile::tempdir().unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let token = root.path().file_name().unwrap().to_str().unwrap();
+        let config = root.path().join("nats.conf");
+        std::fs::write(
+            &config,
+            format!(
+                "host: 127.0.0.1\nport: {port}\nauthorization {{ token: \"{token}\" }}\njetstream {{ store_dir: \"{}\"; max_mem_store: 16MB; max_file_store: 64MB }}\n",
+                root.path().join("store").display()
+            ),
+        )
+        .unwrap();
+        let mut broker = Self {
+            child: Command::new(binary)
+                .arg("-c")
+                .arg(config)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+            _root: root,
+        };
+        let token = broker._root.path().file_name().unwrap().to_str().unwrap();
+        let client = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                assert!(broker.child.try_wait().unwrap().is_none());
+                match async_nats::ConnectOptions::with_token(token.to_owned())
+                    .connection_timeout(Duration::from_millis(300))
+                    .max_reconnects(1)
+                    .ignore_discovered_servers()
+                    .connect(format!("nats://127.0.0.1:{port}"))
+                    .await
+                {
+                    Ok(client) => break client,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        })
+        .await
+        .expect("isolated broker ready");
+        (broker, client)
+    }
+}
+
+fn scope(stream: &str, producer: &str) -> DurableScope {
+    DurableScope::new(
+        stream.into(),
+        producer.into(),
+        Venue::Binance,
+        "BTCUSDT".into(),
+    )
+    .unwrap()
+}
+
+fn trade(id: &str) -> MarketEvent {
+    MarketEvent::Trade(TradeEvent {
+        symbol: "BTCUSDT".into(),
+        venue: Venue::Binance,
+        price: dec!(123.45),
+        quantity: dec!(0.001),
+        side: None,
+        trade_id: Some(id.into()),
+        timestamp: chrono::DateTime::from_timestamp(1700000000, 0).unwrap(),
+    })
+}
+
+fn stream_config(name: &str, subjects: Vec<String>) -> Config {
+    Config {
+        name: name.into(),
+        subjects,
+        storage: StorageType::File,
+        discard: DiscardPolicy::New,
+        max_messages: 16,
+        max_bytes: 1024 * 1024,
+        max_message_size: 256 * 1024,
+        max_age: Duration::from_secs(3600),
+        duplicate_window: Duration::from_secs(60),
+        num_replicas: 1,
+        ..Default::default()
+    }
+}
+
+fn consumer_config(scope: &DurableScope, name: &str) -> pull::Config {
+    pull::Config {
+        durable_name: Some(name.into()),
+        filter_subject: scope.subject(),
+        ack_wait: Duration::from_secs(1),
+        max_ack_pending: 1,
+        max_deliver: -1,
+        ..Default::default()
+    }
+}
+
+async fn refused(
+    client: &async_nats::Client,
+    scope: &DurableScope,
+    durable: &str,
+    timeout: Duration,
+    message: &str,
+) {
+    let result =
+        JetStreamConsumer::bind(client.clone(), scope.clone(), durable.into(), timeout).await;
+    match result {
+        Ok(_) => panic!("admitted incompatible consumer"),
+        Err(error) => assert!(error.to_string().contains(message), "{error}"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn subject_limit_can_evict_despite_stream_discard_new() {
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let a = scope("UNSAFE", "policy-a");
+        let b = scope("UNSAFE", "policy-b");
+        let mut stream = async_nats::jetstream::new(client.clone())
+            .create_stream(Config {
+                max_messages_per_subject: 1,
+                discard_new_per_subject: false,
+                ..stream_config(a.stream(), vec![a.subject(), b.subject()])
+            })
+            .await
+            .unwrap();
+        let mut worker = stream
+            .create_consumer(consumer_config(&a, "worker-a"))
+            .await
+            .unwrap();
+        let publisher = JetStreamPublisher::new(client.clone(), Duration::from_secs(3)).unwrap();
+        for (scope, seq, id, expected) in [(&a, 1, "a1", 1), (&b, 1, "b1", 2), (&a, 2, "a2", 3)] {
+            let receipt = scope
+                .prepare(seq, trade(id))
+                .unwrap()
+                .publish(&publisher)
+                .await
+                .unwrap();
+            assert_eq!(receipt.stream_sequence, expected);
+            assert!(!receipt.duplicate);
+        }
+        // This is the failure mode: all three publishes succeeded, but the
+        // first event is already gone while the global limit is not reached.
+        assert_eq!(stream.info().await.unwrap().state.messages, 2);
+        assert!(stream.get_raw_message(1).await.is_err());
+        assert_eq!(
+            stream.get_raw_message(2).await.unwrap().subject.as_str(),
+            b.subject()
+        );
+        assert_eq!(
+            stream.get_raw_message(3).await.unwrap().subject.as_str(),
+            a.subject()
+        );
+        refused(
+            &client,
+            &a,
+            "worker-a",
+            Duration::from_secs(3),
+            "per-subject eviction",
+        )
+        .await;
+        let info = worker.info().await.unwrap();
+        assert_eq!(info.num_ack_pending, 0);
+        assert_eq!(info.delivered.consumer_sequence, 0);
+    })
+    .await
+    .expect("bounded retention test");
+}
+
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn safe_shared_stream_refuses_new_subject_event_and_preserves_replay() {
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let a = scope("SAFE", "policy-a");
+        let b = scope("SAFE", "policy-b");
+        let mut stream = async_nats::jetstream::new(client.clone())
+            .create_stream(Config {
+                max_messages_per_subject: 1,
+                discard_new_per_subject: true,
+                ..stream_config(a.stream(), vec!["apexes.market.v1.*".into()])
+            })
+            .await
+            .unwrap();
+        stream
+            .create_consumer(consumer_config(&a, "worker-a"))
+            .await
+            .unwrap();
+        stream
+            .create_consumer(consumer_config(&b, "worker-b"))
+            .await
+            .unwrap();
+        let publisher = JetStreamPublisher::new(client.clone(), Duration::from_secs(3)).unwrap();
+        let first = a.prepare(1, trade("a1")).unwrap();
+        let other = b.prepare(1, trade("b1")).unwrap();
+        assert_eq!(first.publish(&publisher).await.unwrap().stream_sequence, 1);
+        assert_eq!(other.publish(&publisher).await.unwrap().stream_sequence, 2);
+        assert!(
+            a.prepare(2, trade("a2"))
+                .unwrap()
+                .publish(&publisher)
+                .await
+                .is_err()
+        );
+        let duplicate = first.publish(&publisher).await.unwrap();
+        assert!(duplicate.duplicate);
+        assert_eq!(duplicate.stream_sequence, 1);
+        assert_eq!(stream.info().await.unwrap().state.messages, 2);
+        for (scope, worker, expected, sequence) in [
+            (&a, "worker-a", trade("a1"), 1),
+            (&b, "worker-b", trade("b1"), 2),
+        ] {
+            let mut consumer = JetStreamConsumer::bind(
+                client.clone(),
+                scope.clone(),
+                worker.into(),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            let delivered = consumer.next().await.unwrap().unwrap();
+            assert_eq!(delivered.event(), &expected);
+            assert_eq!(delivered.sequence(), 1);
+            assert_eq!(delivered.stream_sequence(), sequence);
+            delivered.ack().await.unwrap();
+        }
+        assert_eq!(
+            stream.get_raw_message(1).await.unwrap().payload.as_ref(),
+            first.payload()
+        );
+        assert_eq!(
+            stream.get_raw_message(2).await.unwrap().payload.as_ref(),
+            other.payload()
+        );
+        stream
+            .create_consumer(consumer_config(&a, "replay-a"))
+            .await
+            .unwrap();
+        let mut replay = JetStreamConsumer::bind(
+            client.clone(),
+            a.clone(),
+            "replay-a".into(),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let event = replay.next().await.unwrap().unwrap();
+        assert_eq!(event.event(), &trade("a1"));
+        assert_eq!(event.stream_sequence(), 1);
+        event.ack().await.unwrap();
+    })
+    .await
+    .expect("bounded shared stream test");
+}
+
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn bind_rejects_rollup_and_missing_subject_before_delivery() {
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let a = scope("ROLLUP", "policy-a");
+        let b = scope("DIRECT", "policy-b");
+        let context = async_nats::jetstream::new(client.clone());
+        let rollup = context
+            .create_stream(Config {
+                allow_rollup: true,
+                ..stream_config(a.stream(), vec![a.subject()])
+            })
+            .await
+            .unwrap();
+        let mut worker = rollup
+            .create_consumer(consumer_config(&a, "worker"))
+            .await
+            .unwrap();
+        refused(
+            &client,
+            &a,
+            "worker",
+            Duration::from_secs(3),
+            "ingestion policy",
+        )
+        .await;
+        assert_eq!(worker.info().await.unwrap().delivered.consumer_sequence, 0);
+        context
+            .create_stream(stream_config(b.stream(), vec![b.subject()]))
+            .await
+            .unwrap();
+        let absent = scope("DIRECT", "absent");
+        refused(
+            &client,
+            &absent,
+            "missing",
+            Duration::from_secs(3),
+            "does not cover producer subject",
+        )
+        .await;
+    })
+    .await
+    .expect("bounded admission test");
+}
+
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn finite_pull_expiry_must_cover_configured_request() {
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let a = scope("EXPIRY", "policy-a");
+        let stream = async_nats::jetstream::new(client.clone())
+            .create_stream(stream_config(a.stream(), vec![a.subject()]))
+            .await
+            .unwrap();
+        let mut worker = stream
+            .create_consumer(pull::Config {
+                max_expires: Duration::from_secs(1),
+                ..consumer_config(&a, "worker")
+            })
+            .await
+            .unwrap();
+        refused(
+            &client,
+            &a,
+            "worker",
+            Duration::from_secs(3),
+            "consumer configuration",
+        )
+        .await;
+        assert_eq!(worker.info().await.unwrap().delivered.consumer_sequence, 0);
+        let publisher = JetStreamPublisher::new(client.clone(), Duration::from_secs(3)).unwrap();
+        a.prepare(1, trade("expiry"))
+            .unwrap()
+            .publish(&publisher)
+            .await
+            .unwrap();
+        let mut consumer =
+            JetStreamConsumer::bind(client.clone(), a, "worker".into(), Duration::from_secs(2))
+                .await
+                .unwrap();
+        let delivery = consumer.next().await.unwrap().unwrap();
+        assert_eq!(delivery.event(), &trade("expiry"));
+        delivery.ack().await.unwrap();
+    })
+    .await
+    .expect("bounded expiry test");
+}
