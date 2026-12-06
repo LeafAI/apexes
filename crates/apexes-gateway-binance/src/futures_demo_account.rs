@@ -669,6 +669,7 @@ impl BinanceFuturesDemoAccount {
 
 pub mod dispatch;
 pub mod recovery_audit;
+pub mod recovery_history;
 pub mod recovery_income;
 pub mod settled;
 

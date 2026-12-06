@@ -96,7 +96,7 @@ struct WireIncome {
 }
 
 type TradeKey = (i64, IncomeKind);
-type Expected = BTreeMap<TradeKey, Decimal>;
+pub(super) type Expected = BTreeMap<TradeKey, Decimal>;
 
 fn window(start: i64, end: i64) -> Result<(), RecoveryIncomeError> {
     if start <= 0 || end < start || end.saturating_sub(start) >= WINDOW_MS {
@@ -111,7 +111,7 @@ fn query(start: i64, end: i64, timestamp: i64) -> String {
     format!("startTime={start}&endTime={end}&limit={LIMIT}&timestamp={timestamp}&recvWindow=5000")
 }
 
-fn baseline_start(local: &RecoveryEvidence) -> Result<i64, RecoveryIncomeError> {
+pub(super) fn baseline_start(local: &RecoveryEvidence) -> Result<i64, RecoveryIncomeError> {
     let baseline = local
         .startup_baseline
         .as_ref()
@@ -151,7 +151,7 @@ fn insert_trade(
     Ok(())
 }
 
-fn expected_trades(
+pub(super) fn expected_trades(
     local: &RecoveryEvidence,
     known: &AuthenticatedRecoveryReport,
     start: i64,
@@ -283,7 +283,7 @@ fn totals(rows: &[RecoveryIncomeRow]) -> Result<(Decimal, Decimal), RecoveryInco
 }
 
 impl BinanceFuturesDemoAccount {
-    async fn income_clock(&self) -> Result<i64, RecoveryIncomeError> {
+    pub(super) async fn income_clock(&self) -> Result<i64, RecoveryIncomeError> {
         let start = Instant::now();
         let before = Utc::now().timestamp_millis();
         let clock: Clock = self
@@ -300,7 +300,7 @@ impl BinanceFuturesDemoAccount {
         Ok(clock.server_time)
     }
 
-    async fn income_rows(
+    pub(super) async fn income_rows(
         &self,
         start: i64,
         end: i64,

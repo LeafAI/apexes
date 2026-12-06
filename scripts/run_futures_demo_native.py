@@ -21,7 +21,7 @@ SUPPORT = {"run_futures_demo_native.py", "review_futures_demo_operator.py",
            "bundle_futures_demo_setup.py", "review_futures_demo_recovery.py",
            "bundle_futures_demo_recovery.py", "prepare_futures_demo_workspace.py"}
 MAX_BYTES = 512 * 1024 * 1024
-ACTIONS = {"plan", "inspect-db", "provision", "observe", "inspect-recovery", "audit-recovery", "audit-recovery-income", "prepare-execute",
+ACTIONS = {"plan", "inspect-db", "provision", "observe", "inspect-recovery", "audit-recovery", "audit-recovery-income", "audit-recovery-history", "prepare-execute",
            "check-runtime", "execute"}
 HEX = frozenset("0123456789abcdef")
 

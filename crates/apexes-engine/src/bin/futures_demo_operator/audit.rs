@@ -3,7 +3,7 @@
 use super::{KEY, PlanConfirmation, RUNTIME_URL, SECRET, print, recovery, required};
 use apexes_gateway_binance::futures_demo_account::{
     BinanceFuturesDemoAccount, recovery_audit::AuthenticatedRecoveryReport,
-    recovery_income::AuthenticatedIncomeReport,
+    recovery_history::RecoveryHistoryReport, recovery_income::AuthenticatedIncomeReport,
 };
 use apexes_oms::futures_demo_ownership::recovery::{
     RecoveryAuditLock, RecoveryEvidence, RecoveryPhase,
@@ -155,7 +155,64 @@ fn income_report(local: Value, remote: &AuthenticatedIncomeReport) -> Result<Val
     }))
 }
 
-pub(super) async fn run(args: AuditArgs, with_income: bool) -> Result<u8, String> {
+fn history_report(local: Value, remote: &RecoveryHistoryReport) -> Result<Value, String> {
+    let income = income_report(local, &remote.income)?;
+    if remote.start_ms != remote.income.income.start_ms
+        || remote.first_end_ms < remote.income.income.second_end_ms
+        || remote.second_end_ms < remote.first_end_ms
+        || remote.orders.len() != remote.income.known.orders.len()
+    {
+        return Err("history receipt identity mismatch".into());
+    }
+    let orders = remote
+        .orders
+        .iter()
+        .map(|order| {
+            json!({
+                "client_order_id": order.order_id.0,
+                "exchange_order_id": order.exchange_order_id,
+                "status": format!("{:?}", order.status),
+                "executed_quantity": order.executed_quantity.to_string(),
+                "created_at_ms": order.created_ms,
+                "updated_at_ms": order.updated_ms,
+                "exchange_trade_ids": order.trade_ids,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "history_audit_report_version": "apexes-futures-demo-history-audit-v1",
+        "action": "audit-recovery-history",
+        "income_audit": income,
+        "order_history_observation": {
+            "start_ms": remote.start_ms,
+            "first_end_ms": remote.first_end_ms,
+            "second_end_ms": remote.second_end_ms,
+            "orders": orders,
+            "regular_orders_account_wide_requested": true,
+            "trade_and_conditional_history_selected_symbol_only": true,
+            "income_rechecked_at_both_history_bounds": true,
+        },
+        "bounded_order_history_observations_agree": true,
+        "complete_exchange_history_verified": false,
+        "atomic_exchange_snapshot_verified": false,
+        "uncommitted_suffix_written": false,
+        "owner_marker_changed": false,
+        "ownership_reserved": false,
+        "strategy_execution_enabled": false,
+        "authenticated_demo_qualification_claimed": false,
+        "ownership_release_authorized": false,
+        "resume_authorized": false,
+        "automatic_restart_allowed": false,
+    }))
+}
+
+pub(super) enum Scope {
+    Known,
+    Income,
+    History,
+}
+
+pub(super) async fn run(args: AuditArgs, scope: Scope) -> Result<u8, String> {
     if args.confirm_epoch <= 0 || args.confirm_session_id.is_nil() {
         return Err("explicit positive original epoch and nonnil session required".into());
     }
@@ -177,26 +234,40 @@ pub(super) async fn run(args: AuditArgs, with_income: bool) -> Result<u8, String
         .verify_account(&account)
         .map_err(|e| e.to_string())?;
     let local = recovery::selected_report(&selected, &confirmed, guard.evidence());
-    let output = if with_income {
-        let remote = account
-            .audit_unresolved_income(
-                &selected.policy,
-                &selected.summary.configuration_sha256,
-                &mut guard,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        income_report(local, &remote)?
-    } else {
-        let remote = account
-            .audit_unresolved_recovery(
-                &selected.policy,
-                &selected.summary.configuration_sha256,
-                &mut guard,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        report(local, &remote)?
+    let output = match scope {
+        Scope::History => {
+            let remote = account
+                .audit_unresolved_history(
+                    &selected.policy,
+                    &selected.summary.configuration_sha256,
+                    &mut guard,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            history_report(local, &remote)?
+        }
+        Scope::Income => {
+            let remote = account
+                .audit_unresolved_income(
+                    &selected.policy,
+                    &selected.summary.configuration_sha256,
+                    &mut guard,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            income_report(local, &remote)?
+        }
+        Scope::Known => {
+            let remote = account
+                .audit_unresolved_recovery(
+                    &selected.policy,
+                    &selected.summary.configuration_sha256,
+                    &mut guard,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            report(local, &remote)?
+        }
     };
     verify_marker(
         guard.evidence(),
@@ -370,6 +441,67 @@ mod tests {
         audit.known.wallet_baseline_verified = true;
         audit.income.commission_usdt = Decimal::ZERO;
         assert!(income_report(local, &audit).is_err());
+    }
+
+    #[test]
+    fn history_receipt_retains_window_and_never_grants_recovery_authority() {
+        use apexes_gateway_binance::futures_demo_account::recovery_income::RecoveryIncomeEvidence;
+        let session = Uuid::new_v4();
+        let mut audit = RecoveryHistoryReport {
+            income: AuthenticatedIncomeReport {
+                known: remote(session),
+                income: RecoveryIncomeEvidence {
+                    start_ms: 1_800_000_000_000,
+                    first_end_ms: 1_800_000_000_100,
+                    second_end_ms: 1_800_000_000_200,
+                    rows: vec![],
+                    commission_usdt: Decimal::new(4, 2),
+                    realized_pnl_usdt: Decimal::new(-25, 3),
+                },
+            },
+            start_ms: 1_800_000_000_000,
+            first_end_ms: 1_800_000_000_300,
+            second_end_ms: 1_800_000_000_400,
+            orders: vec![],
+        };
+        let local = json!({"epoch":7,"session_id":session});
+        let result = history_report(local.clone(), &audit).unwrap();
+        assert_eq!(
+            result["order_history_observation"]["second_end_ms"],
+            audit.second_end_ms
+        );
+        assert_eq!(
+            result["order_history_observation"]["regular_orders_account_wide_requested"],
+            true
+        );
+        assert_eq!(
+            result["order_history_observation"]["trade_and_conditional_history_selected_symbol_only"],
+            true
+        );
+        assert_eq!(
+            result["order_history_observation"]["income_rechecked_at_both_history_bounds"],
+            true
+        );
+        assert_eq!(
+            result["income_audit"]["known_order_audit"]["local_snapshot"],
+            local
+        );
+        for field in [
+            "complete_exchange_history_verified",
+            "atomic_exchange_snapshot_verified",
+            "uncommitted_suffix_written",
+            "owner_marker_changed",
+            "ownership_reserved",
+            "strategy_execution_enabled",
+            "authenticated_demo_qualification_claimed",
+            "ownership_release_authorized",
+            "resume_authorized",
+            "automatic_restart_allowed",
+        ] {
+            assert_eq!(result[field], false, "{field}");
+        }
+        audit.second_end_ms = audit.first_end_ms - 1;
+        assert!(history_report(local, &audit).is_err());
     }
 
     #[test]

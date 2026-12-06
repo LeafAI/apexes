@@ -309,6 +309,11 @@ class Fixture:
         self.refuse_audit(1, session, "missing APEXES_FUTURES_DEMO_API_KEY",
                           "audit-recovery-income")
 
+        self.refuse_audit(2, session, "original unresolved epoch/session confirmation differs",
+                          "audit-recovery-history")
+        self.refuse_audit(1, session, "missing APEXES_FUTURES_DEMO_API_KEY",
+                          "audit-recovery-history")
+
         require(Decimal(report["signed_quantity"]) == Decimal("0.01")
                 and Decimal(report["realized_pnl_usdt"]) == 0
                 and Decimal(report["fees_usdt"]) == Decimal("0.05"),
