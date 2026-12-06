@@ -531,6 +531,73 @@ async fn provision_with_mode(
     }).await.map_err(|_|Error::Storage)?
 }
 
+/// Validate the same idle-owner admission used by a new lease. The caller
+/// holds the canonical cooperating lock. This function performs no writes.
+async fn validate_idle_claim(
+    conn: &mut PgConnection,
+    owner: &FuturesDemoOwner,
+    mode: SchemaMode,
+    require_baseline: bool,
+) -> Result<OwnerRow, Error> {
+    verify_schema_mode(conn, mode).await?;
+    if require_baseline && !baseline::present(conn).await? {
+        return Err(Error::Schema);
+    }
+    verify_runtime_role(conn).await?;
+    if mode != SchemaMode::OwnerOnly {
+        verify_oms_role(conn, mode).await?;
+        verify_oms_scope(conn, owner, true).await?;
+    }
+    let row = owner_row(conn, owner).await?;
+    if row.phase != "idle" || row.epoch.checked_add(1).is_none() {
+        return Err(Error::Recovery);
+    }
+    if mode != SchemaMode::OwnerOnly && baseline::read(conn, owner, &row).await?.is_some() {
+        return Err(Error::Recovery);
+    }
+    Ok(row)
+}
+
+/// A point-in-time, cooperating-lock-protected inspection of a provisioned
+/// runtime writer. It does not reserve the owner, increment the epoch,
+/// validate exchange credentials or establish that the venue is flat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuturesDemoRuntimePreflight {
+    pub observed_idle_epoch: i64,
+}
+
+/// Check the exact runtime claim prerequisites without acquiring a durable
+/// lease. Use a read-only transaction and release the session lock before
+/// returning. A later claim must independently validate everything again.
+pub async fn preflight_futures_demo_runtime(
+    url: &str,
+    expected: &ConnectedDatabaseIdentity,
+    owner: &FuturesDemoOwner,
+) -> Result<FuturesDemoRuntimePreflight, Error> {
+    tokio::time::timeout(TIMEOUT, async {
+        let mut conn = connected(url, expected, owner).await?;
+        try_lock(&mut conn, false).await?;
+        let mut tx = conn.begin().await.map_err(|_| Error::Storage)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| Error::Storage)?;
+        verify_database(&mut tx, expected, owner).await?;
+        verify_lock(&mut tx).await?;
+        let row = validate_idle_claim(&mut tx, owner, SchemaMode::OwnedOmsWriter, true).await?;
+        verify_lock(&mut tx).await?;
+        tx.rollback().await.map_err(|_| Error::Storage)?;
+        // Closing releases the cooperating session lock. Do not report
+        // successful inspection if the close itself fails.
+        conn.close().await.map_err(|_| Error::Storage)?;
+        Ok(FuturesDemoRuntimePreflight {
+            observed_idle_epoch: row.epoch,
+        })
+    })
+    .await
+    .map_err(|_| Error::Storage)?
+}
+
 /// Non-cloneable, single dedicated connection. Never returns to a pool.
 /// Dropping after a crash leaves the durable marker intact.
 pub struct FuturesDemoOwnershipLease {
@@ -597,18 +664,7 @@ impl FuturesDemoOwnershipLease {
         tokio::time::timeout(TIMEOUT,async {
             let mut conn=connected(url,expected,owner).await?;
             try_lock(&mut conn,false).await?;
-            verify_schema_mode(&mut conn,mode).await?;
-            if require_baseline && !baseline::present(&mut conn).await?{return Err(Error::Schema);}
-            verify_runtime_role(&mut conn).await?;
-            if mode!=SchemaMode::OwnerOnly {
-                verify_oms_role(&mut conn,mode).await?;
-                verify_oms_scope(&mut conn,owner,true).await?;
-            }
-            let row=owner_row(&mut conn,owner).await?;
-            if row.phase!="idle"{return Err(Error::Recovery);}
-            if mode!=SchemaMode::OwnerOnly && baseline::read(&mut conn,owner,&row).await?.is_some(){
-                return Err(Error::Recovery);
-            }
+            let row=validate_idle_claim(&mut conn,owner,mode,require_baseline).await?;
             let epoch=row.epoch.checked_add(1).ok_or(Error::Recovery)?;
             let session_id=Uuid::new_v4();
             let updated=sqlx::query(
@@ -1013,6 +1069,264 @@ mod tests {
             self.exec(format!("DROP ROLE {}", self.role)).await;
             self.admin.close().await.unwrap();
         }
+    }
+
+    async fn preflight(f: &Fixture) -> Result<FuturesDemoRuntimePreflight, Error> {
+        preflight_futures_demo_runtime(&f.runtime_url, &f.runtime_identity, &f.owner).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn runtime_preflight_does_not_claim_or_advance_epoch_and_releases_lock() {
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let original = f.row().await;
+        assert_eq!(original.epoch, 0);
+        for _ in 0..2 {
+            assert_eq!(
+                preflight(&f).await,
+                Ok(FuturesDemoRuntimePreflight {
+                    observed_idle_epoch: 0
+                })
+            );
+            assert_eq!(f.row().await, original);
+        }
+        let lease = FuturesDemoOwnershipLease::claim_with_oms_baseline_writer(
+            &f.runtime_url,
+            &f.runtime_identity,
+            &f.owner,
+        )
+        .await
+        .unwrap();
+        assert_eq!(lease.epoch(), 1);
+        let observing = f.row().await;
+        assert_eq!(preflight(&f).await, Err(Error::Busy));
+        assert_eq!(f.row().await, observing);
+        lease.finish_read_only().await.unwrap();
+        let idle = f.row().await;
+        assert_eq!(idle.epoch, 1);
+        assert_eq!(idle.phase, "idle");
+        assert_eq!(
+            preflight(&f).await,
+            Ok(FuturesDemoRuntimePreflight {
+                observed_idle_epoch: 1
+            })
+        );
+        assert_eq!(f.row().await, idle);
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn runtime_preflight_refuses_unprovisioned_wrong_role_and_wrong_owner() {
+        let mut f = Fixture::new().await;
+        assert_eq!(preflight(&f).await, Err(Error::Schema));
+        f.provision_oms().await;
+        let original = f.row().await;
+        assert_eq!(preflight(&f).await, Err(Error::Role));
+        f.grant_writer().await;
+        let other = ConnectedDatabaseIdentity::from_sha256("f".repeat(64)).unwrap();
+        assert_eq!(
+            preflight_futures_demo_runtime(&f.runtime_url, &other, &f.owner).await,
+            Err(Error::Database)
+        );
+        assert_eq!(
+            preflight_futures_demo_runtime(&f.migration_url, &f.migration_identity, &f.owner).await,
+            Err(Error::Role)
+        );
+        let mut changed = f.owner.clone();
+        changed.configuration_sha256 = "e".repeat(64);
+        assert_eq!(
+            preflight_futures_demo_runtime(&f.runtime_url, &f.runtime_identity, &changed).await,
+            Err(Error::Owner)
+        );
+        assert_eq!(f.row().await, original);
+        assert!(preflight(&f).await.is_ok());
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn runtime_preflight_refuses_grant_drift_and_incomplete_baseline_schema() {
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let original = f.row().await;
+        f.exec(format!(
+            "GRANT UPDATE(wallet_usdt) ON {}.{} TO {}",
+            f.schema,
+            baseline::BASELINE_TABLE,
+            f.role
+        ))
+        .await;
+        assert_eq!(preflight(&f).await, Err(Error::Role));
+        f.exec(format!(
+            "REVOKE UPDATE(wallet_usdt) ON {}.{} FROM {}",
+            f.schema,
+            baseline::BASELINE_TABLE,
+            f.role
+        ))
+        .await;
+        assert!(preflight(&f).await.is_ok());
+        f.exec(format!(
+            "DROP TABLE {}.{}",
+            f.schema,
+            baseline::BASELINE_TABLE
+        ))
+        .await;
+        assert_eq!(preflight(&f).await, Err(Error::Schema));
+        assert_eq!(f.row().await, original);
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn runtime_preflight_preserves_unresolved_owner_and_baseline() {
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease
+            .arm_with_startup_baseline(
+                Decimal::from(200),
+                Decimal::from(200),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        drop(lease);
+        let before =
+            recovery::inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await
+                .unwrap();
+        assert_eq!(before.phase, recovery::RecoveryPhase::ExecutionUnresolved);
+        assert!(before.startup_baseline.is_some());
+        let original = f.row().await;
+        assert_eq!(preflight(&f).await, Err(Error::Recovery));
+        assert_eq!(f.row().await, original);
+        let after =
+            recovery::inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await
+                .unwrap();
+        assert_eq!(before, after);
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn runtime_preflight_refuses_stale_observing_marker_and_exhausted_idle_epoch() {
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let lease = f.claim_writer().await.unwrap();
+        drop(lease);
+        let observing = f.row().await;
+        assert_eq!(observing.phase, "observing");
+        assert_eq!(preflight(&f).await, Err(Error::Recovery));
+        assert_eq!(f.row().await, observing);
+        // Fixture-only administrator mutation; never an operator recovery path.
+        f.exec(format!(
+            "UPDATE {}.{TABLE} SET phase='idle',session_id=NULL,epoch={}",
+            f.schema,
+            i64::MAX
+        ))
+        .await;
+        let exhausted = f.row().await;
+        assert_eq!(preflight(&f).await, Err(Error::Recovery));
+        assert_eq!(f.row().await, exhausted);
+        assert!(matches!(f.claim_writer().await, Err(Error::Recovery)));
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn runtime_preflight_refuses_nonempty_history_and_schema_drift() {
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let before = f.row().await;
+        f.exec(format!(
+            "CREATE TABLE {}.unexpected_relation (id bigint)",
+            f.schema
+        ))
+        .await;
+        assert_eq!(preflight(&f).await, Err(Error::Schema));
+        f.exec(format!("DROP TABLE {}.unexpected_relation", f.schema))
+            .await;
+        f.seed_order(OrderId(Uuid::new_v4()), "Perpetual").await;
+        assert_eq!(preflight(&f).await, Err(Error::Recovery));
+        assert_eq!(f.row().await, before);
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {}.orders",
+            f.schema
+        )))
+        .fetch_one(&mut f.admin)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn runtime_preflight_refuses_missing_and_excess_sequence_permissions() {
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let original = f.row().await;
+        let schema = f.schema.clone();
+        let role = f.role.clone();
+        f.exec(format!(
+            "REVOKE USAGE ON SEQUENCE {schema}.oms_terminal_delivery_seq FROM {role}"
+        ))
+        .await;
+        assert_eq!(preflight(&f).await, Err(Error::Role));
+        f.exec(format!(
+            "GRANT USAGE ON SEQUENCE {schema}.oms_terminal_delivery_seq TO {role}"
+        ))
+        .await;
+        assert!(preflight(&f).await.is_ok());
+        f.exec(format!(
+            "GRANT SELECT ON SEQUENCE {schema}.oms_terminal_delivery_seq TO {role}"
+        ))
+        .await;
+        assert_eq!(preflight(&f).await, Err(Error::Role));
+        f.exec(format!(
+            "REVOKE SELECT ON SEQUENCE {schema}.oms_terminal_delivery_seq FROM {role}"
+        ))
+        .await;
+        assert!(preflight(&f).await.is_ok());
+        assert_eq!(f.row().await, original);
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn runtime_preflight_refuses_migration_ledger_drift_without_repairing() {
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let original = f.row().await;
+        assert!(preflight(&f).await.is_ok());
+        let schema = f.schema.clone();
+        // The isolated fixture administrator simulates corrupted migration
+        // evidence. A preflight must neither adopt nor repair that schema.
+        f.exec(format!(
+            "UPDATE {schema}.oms_schema_migrations SET checksum=decode(repeat('00',32),'hex')"
+        ))
+        .await;
+        assert_eq!(preflight(&f).await, Err(Error::Schema));
+        assert!(matches!(f.claim_writer().await, Err(Error::Schema)));
+        let changed: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT bool_and(checksum=decode(repeat('00',32),'hex')) FROM {schema}.oms_schema_migrations"
+        )))
+        .fetch_one(&mut f.admin)
+        .await
+        .unwrap();
+        assert!(changed);
+        assert_eq!(f.row().await, original);
+        f.cleanup().await;
     }
 
     fn pending_order(

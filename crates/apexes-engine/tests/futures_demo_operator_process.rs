@@ -456,6 +456,45 @@ fn changed_migration_identity_requires_reselection_even_with_unchanged_owner_and
 }
 
 #[test]
+fn runtime_preflight_requires_exact_plan_before_database_or_other_environment() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    let mut args = f.execute(&plan);
+    args[0] = "check-runtime".into();
+    f.refuse(&args, &[], "missing APEXES_FUTURES_DEMO_DATABASE_URL");
+    let sentinel = f.database();
+    let mut invalid = args.clone();
+    change(&mut invalid, "--confirm-plan-sha256", &"e".repeat(64));
+    f.refuse(
+        &invalid,
+        &[(RUNTIME, &sentinel)],
+        "execution confirmation differs",
+    );
+    let mut missing = args.clone();
+    remove(&mut missing, "--confirm-plan-sha256");
+    f.parser_refuses(&missing);
+    let malformed = "postgresql://fixture:synthetic_password@127.0.0.1:99999/invalid";
+    // Only the selected runtime URL is read; no credential or migration
+    // fallback is allowed. The invalid port cannot connect to a real DB.
+    f.refuse(
+        &args,
+        &[(RUNTIME, malformed), (MIGRATION, &sentinel)],
+        "Futures demo ownership database operation failed",
+    );
+    let mut relay = args;
+    change(&mut relay, "--market-source", "loopback-relay");
+    relay.extend([
+        "--relay-port".into(),
+        f.listener.local_addr().unwrap().port().to_string(),
+    ]);
+    f.refuse(
+        &relay,
+        &[(RUNTIME, malformed)],
+        "Futures demo ownership database operation failed",
+    );
+}
+
+#[test]
 fn product_and_configuration_fail_closed_before_any_environment_or_ownership() {
     let f = Fixture::new();
     let original = f.plan();

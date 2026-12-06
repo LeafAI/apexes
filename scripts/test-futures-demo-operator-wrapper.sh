@@ -28,6 +28,8 @@ refuse
 refuse trade 'config files/plan.json'
 refuse execute 'config files/plan.json'
 refuse prepare-execute 'config files/plan.json'
+refuse check-runtime 'config files/plan.json'
+refuse check-runtime missing.json --confirm-plan-sha256 fixture
 refuse prepare-execute missing.json --confirm-product binance-usdm-demo
 refuse execute missing.json --confirm-product binance-usdm-demo
 refuse observe 'config files/plan.json' --mainnet
@@ -48,5 +50,9 @@ mapfile -t args < "$APEXES_TEST_ARGV"
 bash "$WRAPPER" prepare-execute 'config files/plan.json' --confirm-plan-sha256 exact-bytes
 mapfile -t args < "$APEXES_TEST_ARGV"
 [[ "${args[7]}" == prepare-execute && "${args[8]}" == "$TMP/config files/plan.json" ]]
+[[ "${args[9]}" == --confirm-plan-sha256 && "${args[10]}" == exact-bytes ]]
+bash "$WRAPPER" check-runtime 'config files/plan.json' --confirm-plan-sha256 exact-bytes
+mapfile -t args < "$APEXES_TEST_ARGV"
+[[ "${args[7]}" == check-runtime && "${args[8]}" == "$TMP/config files/plan.json" ]]
 [[ "${args[9]}" == --confirm-plan-sha256 && "${args[10]}" == exact-bytes ]]
 echo 'Futures demo wrapper argument boundary passed (fake cargo)'

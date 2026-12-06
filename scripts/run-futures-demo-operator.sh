@@ -4,7 +4,7 @@ set +x
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ $# -eq 1 && "$1" == "--help" ]]; then
-    printf '%s\n' 'Usage: run-futures-demo-operator.sh plan|provision|observe CONFIG.json' '       run-futures-demo-operator.sh inspect-db migration|runtime' '       run-futures-demo-operator.sh prepare-execute|execute CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --duration-seconds N --drain-seconds N --max-orders N --max-market-events N --market-source direct|loopback-relay --drain-policy observe-only|cancel-owned-order [--relay-port PORT]' 'prepare-execute validates the selected plan and bounds offline; execute can submit demo orders; never mainnet. Read the plan and independently verify identity before executing. Exit 3 means armed ownership retained.'
+    printf '%s\n' 'Usage: run-futures-demo-operator.sh plan|provision|observe CONFIG.json' '       run-futures-demo-operator.sh inspect-db migration|runtime' '       run-futures-demo-operator.sh prepare-execute|check-runtime|execute CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --duration-seconds N --drain-seconds N --max-orders N --max-market-events N --market-source direct|loopback-relay --drain-policy observe-only|cancel-owned-order [--relay-port PORT]' 'prepare-execute validates the selected plan and bounds offline; check-runtime inspects the dedicated runtime database without claiming ownership; execute can submit demo orders; never mainnet. Read the plan and independently verify identity before executing. Exit 3 means armed ownership retained.'
     exit 0
 fi
 if [[ $# -lt 2 ]]; then
@@ -17,7 +17,7 @@ case "$1" in
         [[ "$2" == /* ]] || set -- "$1" "$PWD/$2"
         [[ -f "$2" ]] || { echo 'ERROR: configuration file required' >&2; exit 2; }
         ;;
-    prepare-execute|execute)
+    prepare-execute|check-runtime|execute)
         action="$1"
         [[ $# -gt 2 ]] || { echo 'ERROR: execution requires explicit confirmations and limits; see --help' >&2; exit 2; }
         config="$2"
