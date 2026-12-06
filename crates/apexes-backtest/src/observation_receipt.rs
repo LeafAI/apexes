@@ -496,6 +496,28 @@ impl CapturedObservations {
         Ok(())
     }
 
+    /// Bind retained movements to an independently selected observed policy
+    /// and independently selected settlement facts. Both byte provenance and
+    /// movement arithmetic are checked; source authenticity remains external.
+    pub fn qualify_funding_policy(
+        &self,
+        policy: &crate::observed_funding::ObservedFundingPolicy,
+        independently_selected: &crate::funding_evidence::FundingSettlementEvidence,
+    ) -> Result<(), ObservationError> {
+        self.validate()?;
+        let through = self.receipt.through.observed_at;
+        let retained = self
+            .funding_settlements
+            .as_ref()
+            .ok_or(ObservationError::Mismatch)?;
+        retained.qualify_observed_policy(policy, through, &self.scope)?;
+        independently_selected.qualify_observed_policy(policy, through, &self.scope)?;
+        if retained != independently_selected {
+            return Err(ObservationError::Mismatch);
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), ObservationError> {
         self.receipt.verify(&self.scope, &self.records)?;
         if let Some(opening) = &self.opening_risk {
@@ -1187,6 +1209,7 @@ mod tests {
     use apexes_core::{Bar, BarInterval, TradeEvent};
     use chrono::{DateTime, Utc};
     use rust_decimal_macros::dec;
+    use sha2::Digest;
 
     fn at(s: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000 + s, 0).unwrap()
@@ -1326,8 +1349,24 @@ mod tests {
                 },
             }],
         });
-        let selected = captured.funding_settlements.clone().unwrap();
+        let mut selected = captured.funding_settlements.clone().unwrap();
+        let policy = crate::observed_funding::ObservedFundingPolicy {
+            source_id: "observed-rates-fixture".into(),
+            observations: vec![crate::observed_funding::FundingObservation {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                boundary: at(0),
+                published_at: at(0),
+                rate_bps: dec!(1),
+                settlement_price: dec!(100),
+            }],
+        };
+        let policy_bytes = serde_json::to_vec(&policy).unwrap();
+        selected.source_id = Some(policy.source_id.clone());
+        selected.source_sha256 = Some(format!("{:x}", sha2::Sha256::digest(policy_bytes)));
+        captured.funding_settlements = Some(selected.clone());
         captured.qualify_funding_settlements(&selected).unwrap();
+        captured.qualify_funding_policy(&policy, &selected).unwrap();
         let mut changed_selection = selected.clone();
         changed_selection.settlements[0].movement.balance_delta = dec!(-0.03);
         assert!(
