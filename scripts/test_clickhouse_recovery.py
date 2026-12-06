@@ -27,6 +27,11 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(sum(fixture.COUNTS.values()), 11)
         self.assertIn("Nullable(UInt64)", fixture.schema()["depth_updates"])
         self.assertIn("Decimal(38, 10)", fixture.schema()["trades"])
+        for column in ("funding_rate", "funding_next_funding_time_ms", "funding_source_id",
+                       "funding_source_payload_sha256", "funding_source_payload", "funding_received_at_ms"):
+            self.assertIn(column, fixture.schema()["mark_prices"])
+        self.assertIn("synthetic-funding-source-v1", fixture.SEED["mark_prices"])
+        self.assertIn("0.0001", fixture.SEED["mark_prices"])
 
     def test_missing_duplicate_or_wrong_ddl_refused(self):
         good = 'const DDL: &str = "CREATE TABLE IF NOT EXISTS trades\n(x UInt64)";'
