@@ -19543,10 +19543,25 @@ async fn receipt_bound_transition_requires_both_selected_collections_and_full_qu
     fixture.cleanup().await;
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn receipt_bound_successor_requalifies_two_preserved_runs_and_rejects_late_closing() {
-    exercise_receipt_bound_successor(RiskPairMode::Absent).await;
+fn receipt_bound_successor_requalifies_two_preserved_runs_and_rejects_late_closing() {
+    // This recovery graph holds several large strategy and evidence values
+    // across awaits. Keep its test-only stack budget explicit, as in the
+    // paired retained/reset handoff qualification below.
+    std::thread::Builder::new()
+        .name("receipt-bound-successor".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build recovery test runtime")
+                .block_on(exercise_receipt_bound_successor(RiskPairMode::Absent));
+        })
+        .expect("spawn large-stack recovery test thread")
+        .join()
+        .expect("receipt-bound successor recovery fixture thread");
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
