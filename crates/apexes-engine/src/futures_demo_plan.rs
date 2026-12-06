@@ -92,7 +92,17 @@ fn unique_parameters<'de, D: serde::Deserializer<'de>>(
 }
 
 fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, DemoPlanError> {
-    let file = File::open(path).map_err(|_| DemoPlanError::File)?;
+    let mut options = File::options();
+    options.read(true);
+    // A FIFO can block inside open() before we can check the opened
+    // descriptor's type. O_NONBLOCK is harmless for regular files, and
+    // ensures the descriptor check remains reachable for a named pipe.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| DemoPlanError::File)?;
     if !file.metadata().map_err(|_| DemoPlanError::File)?.is_file() {
         return Err(DemoPlanError::File);
     }
