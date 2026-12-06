@@ -949,6 +949,19 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
         None
     };
 
+    let opening_ledger = if observation_capture.is_some() {
+        Some(crate::observation_receipt::OpeningLedgerSnapshot {
+            captured_at: chrono::Utc::now(),
+            ledger: ledger.inspect_evidence().map_err(|error| {
+                ApexesError::InvalidBacktestConfig {
+                    reason: format!("opening ledger evidence capture refused: {error}"),
+                }
+            })?,
+        })
+    } else {
+        None
+    };
+
     if let Some(snapshot) = &opening_risk {
         let bytes =
             serde_json::to_vec(snapshot).map_err(|_| ApexesError::InvalidBacktestConfig {
@@ -1088,6 +1101,11 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                             && let Some(base) = &instrument.base_currency
                         {
                             mark_prices.insert(base.clone(), update.mark_price);
+                        }
+                        if let Some(report) = funding_report.as_mut()
+                            && let Some(observation) = crate::funding_attribution::FundingRateObservationEvidence::from_mark_price(update)?
+                        {
+                            report.record_rate_observation(observation)?;
                         }
                     }
                     _ => {}
@@ -1938,6 +1956,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                         if checkpoint_invalid || periodic_invalid {return Err(R::InvalidBoundary);}
                         let mut captured=capture.clone().finish(cursor).map_err(|_|R::CaptureFailed)?;
                         captured.opening_risk=opening_risk.clone();
+                        captured.opening_ledger=opening_ledger.clone();
                         captured.ledger=Some(ledger.inspect_evidence().map_err(|_|R::CaptureFailed)?);
                         captured.funding_settlements = funding_report.as_ref().map(|report|
                             crate::funding_evidence::FundingSettlementEvidence::from_report(report, cursor.observed_at)
@@ -2300,6 +2319,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
             })?;
         if let Some(capture) = &mut captured {
             capture.opening_risk = opening_risk;
+            capture.opening_ledger = opening_ledger;
             capture.ledger = Some(ledger.inspect_evidence().map_err(|error| {
                 ApexesError::InvalidBacktestConfig {
                     reason: format!("ledger evidence capture refused: {error}"),
@@ -3447,6 +3467,7 @@ mod tests {
             venue: apexes_core::Venue::Binance,
             mark_price: price,
             timestamp,
+            funding: None,
         })
     }
 

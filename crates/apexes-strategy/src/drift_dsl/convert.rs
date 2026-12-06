@@ -191,6 +191,7 @@ pub fn market_event_to_drift_value(event: &MarketEvent) -> DriftValue {
             venue,
             mark_price,
             timestamp,
+            ..
         }) => {
             obj.insert("type".to_string(), string_value("mark_price"));
             obj.insert("symbol".to_string(), string_value(symbol.clone()));

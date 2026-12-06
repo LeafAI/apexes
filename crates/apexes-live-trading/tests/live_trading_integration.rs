@@ -467,6 +467,7 @@ async fn liquidation_breach_is_logged_but_never_submits_an_order() {
                 venue: Venue::Binance,
                 mark_price: dec!(50),
                 timestamp: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+                funding: None,
             });
             Ok(Box::pin(
                 futures::stream::once(async move {

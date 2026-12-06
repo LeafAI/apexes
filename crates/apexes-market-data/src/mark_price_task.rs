@@ -14,6 +14,7 @@ use futures::StreamExt;
 use futures::stream::LocalBoxStream;
 use rust_decimal::Decimal;
 use serde_json::Value;
+use sha2::Digest;
 use std::str::FromStr;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_tungstenite::tungstenite::Message;
@@ -69,7 +70,9 @@ async fn connect(url: String) -> Option<LocalBoxStream<'static, MarketEvent>> {
                 read.take_while(|message| std::future::ready(message.is_ok()))
                     .filter_map(|message| {
                         std::future::ready(match message {
-                            Ok(Message::Text(text)) => parse_mark_price_message(&text),
+                            Ok(Message::Text(text)) => {
+                                parse_mark_price_message_at(&text, Utc::now())
+                            }
                             _ => None,
                         })
                     })
@@ -89,7 +92,12 @@ async fn connect(url: String) -> Option<LocalBoxStream<'static, MarketEvent>> {
 /// `MarketEvent::MarkPrice`, or `None` if the message isn't a
 /// `markPriceUpdate` event or is malformed. Errors are logged, not
 /// panicked on -- a single malformed message must not crash ingestion.
+#[cfg(test)]
 fn parse_mark_price_message(raw: &str) -> Option<MarketEvent> {
+    parse_mark_price_message_at(raw, Utc::now())
+}
+
+fn parse_mark_price_message_at(raw: &str, received_at: DateTime<Utc>) -> Option<MarketEvent> {
     let outer: Value = serde_json::from_str(raw).ok()?;
     let data = outer.get("data")?;
 
@@ -102,13 +110,47 @@ fn parse_mark_price_message(raw: &str) -> Option<MarketEvent> {
     let mark_price = Decimal::from_str(mark_price_str).ok()?;
     let event_time_ms = data.get("E")?.as_i64()?;
     let timestamp = DateTime::<Utc>::from_timestamp_millis(event_time_ms)?;
+    let funding = parse_funding_rate_observation(data, raw, timestamp, received_at);
 
     Some(MarketEvent::MarkPrice(MarkPriceUpdate {
         symbol,
         venue: Venue::Binance,
         mark_price,
         timestamp,
+        funding,
     }))
+}
+
+const MAX_FUNDING_SOURCE_PAYLOAD_BYTES: usize = 4096;
+
+fn parse_funding_rate_observation(
+    data: &Value,
+    raw: &str,
+    event_time: DateTime<Utc>,
+    received_at: DateTime<Utc>,
+) -> Option<apexes_core::FundingRateObservation> {
+    if raw.len() > MAX_FUNDING_SOURCE_PAYLOAD_BYTES {
+        tracing::warn!("mark_price_task: funding payload exceeds retention bound");
+        return None;
+    }
+    let rate = data
+        .get("r")?
+        .as_str()
+        .and_then(|s| Decimal::from_str(s).ok())?;
+    let next_funding_ms = data.get("T")?.as_i64()?;
+    let next_funding_time = DateTime::<Utc>::from_timestamp_millis(next_funding_ms)?;
+    if next_funding_time <= event_time {
+        tracing::warn!("mark_price_task: funding boundary is not after its source event");
+        return None;
+    }
+    Some(apexes_core::FundingRateObservation {
+        rate,
+        next_funding_time,
+        source_id: "binance-usdm-mark-price-1s".into(),
+        source_payload_sha256: format!("{:x}", sha2::Sha256::digest(raw.as_bytes())),
+        source_payload: raw.to_string(),
+        received_at,
+    })
 }
 
 #[cfg(test)]
@@ -135,6 +177,48 @@ mod tests {
             update.timestamp,
             DateTime::<Utc>::from_timestamp_millis(1234567890000).unwrap()
         );
+        let funding = update.funding.expect("funding observation retained");
+        assert_eq!(funding.rate, Decimal::from_str("0.00010000").unwrap());
+        assert_eq!(
+            funding.next_funding_time,
+            DateTime::<Utc>::from_timestamp_millis(1234598400000).unwrap()
+        );
+        assert_eq!(funding.source_id, "binance-usdm-mark-price-1s");
+        assert_eq!(funding.source_payload, sample_message());
+        assert_eq!(
+            funding.source_payload_sha256,
+            format!("{:x}", sha2::Sha256::digest(sample_message().as_bytes()))
+        );
+    }
+
+    #[test]
+    fn funding_observation_retains_local_receive_time_separately_from_exchange_event_time() {
+        let received_at = DateTime::<Utc>::from_timestamp_millis(1_234_567_900_123).unwrap();
+        let MarketEvent::MarkPrice(update) =
+            parse_mark_price_message_at(&sample_message(), received_at).unwrap()
+        else {
+            panic!("expected mark price");
+        };
+        let funding = update.funding.unwrap();
+        assert_eq!(funding.received_at, received_at);
+        assert!(funding.received_at > update.timestamp);
+    }
+
+    #[test]
+    fn malformed_or_noncausal_funding_fields_do_not_create_evidence() {
+        let received_at = Utc::now();
+        for raw in [
+            sample_message().replace("0.00010000", "not-a-rate"),
+            sample_message().replace("1234598400000", "1234567889999"),
+            sample_message().replace(",\"T\":1234598400000", ""),
+        ] {
+            let MarketEvent::MarkPrice(update) =
+                parse_mark_price_message_at(&raw, received_at).unwrap()
+            else {
+                panic!("valid mark price should survive invalid optional funding data");
+            };
+            assert!(update.funding.is_none());
+        }
     }
 
     #[test]
