@@ -665,7 +665,23 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
         }),
         funding_rate_bps: config.funding_rate_bps,
     };
-    let mut open_parent_orders: HashMap<ParentOrderId, ParentOrderStatus> = HashMap::new();
+    let recovered_parent_callbacks = executor.recovered_parent_callbacks();
+    let recovered_last_intent = executor.recovered_last_intent();
+    let mut open_parent_orders: HashMap<ParentOrderId, ParentOrderStatus> =
+        recovered_parent_callbacks
+            .iter()
+            .map(|callback| {
+                let status = match callback.phase {
+                    apexes_strategy::ParentPhase::Scheduling => ParentOrderStatus::Scheduling,
+                    apexes_strategy::ParentPhase::Completed => ParentOrderStatus::Completed,
+                    apexes_strategy::ParentPhase::Cancelled => ParentOrderStatus::Cancelled,
+                    apexes_strategy::ParentPhase::Failed => ParentOrderStatus::Failed {
+                        reason: "restored from coherent strategy checkpoint".into(),
+                    },
+                };
+                (callback.parent_id, status)
+            })
+            .collect();
     let mut overall_tracker = PerformanceTracker::new(config.risk_free_return);
     let mut per_symbol_trackers: HashMap<String, PerformanceTracker> = HashMap::new();
     let mut per_venue_trackers: HashMap<String, PerformanceTracker> = HashMap::new();
@@ -678,6 +694,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     let mut supplemental_seen = HashSet::new();
     let mut notifications = crate::fill_notifications::FillNotifications::default();
     let mut correlation = crate::lifecycle_correlation::LifecycleCorrelation::default();
+    correlation.restore_parent_callbacks(recovered_last_intent, &recovered_parent_callbacks);
     use apexes_strategy::{
         FillSource, ParentOutcome, ParentOutcomeKind, TerminalKind, TerminalOutcome,
     };

@@ -118,3 +118,37 @@ independent selection. A missing row is only a point-in-time observation;
 it does not promise that a subsequent claim will succeed. A mismatched or
 corrupt row is refused. The result is diagnostic evidence only and cannot be
 used to retry the claim or bypass the one-use rule.
+
+## Coherent strategy startup and callback-prefix continuation
+
+The live startup path now has an explicit coherent-restore variant. It is
+separate from the execution-free opening restore and requires a v2 EMS
+boundary. Before claiming, the manager must be in reconciliation, have no
+open orders or active reservations, and have reconstructed fill and terminal
+delivery watermarks that exactly match the selected boundary. A stale
+watermark refuses startup without consuming the claim.
+
+After the atomic claim succeeds, the strategy candidate is restored from the
+coherent checkpoint envelope. The verified EMS lifecycle projection is
+validated against the OMS order and fill snapshot. Its terminal parent
+callback receipts seed the unified event loop's parent-status map and intent
+correlation map; the checkpoint's `last_intent` and `run_scope` are also
+restored. This prevents old callback effects from being delivered again and
+prevents new intents from reusing old ordinals or run-scope identities.
+
+A coherent restore may publish a subsequent coherent boundary on stop. The
+publication compares the exact previously selected coherent receipt against
+the current boundary row, verifies that it is still the checkpoint head,
+revalidates the current OMS/EMS journal and callback prefix, then atomically
+replaces the boundary row and checkpoint head. The startup claim's predecessor
+receipt advances to the restored checkpoint in the same claim transaction.
+The singleton coherent-claim record tracks the most recent generation; a
+subsequent generation may replace it only when the previous coherent receipt
+is the exact checkpoint predecessor. This supports sequential restart cycles
+without allowing the same boundary to be claimed twice.
+
+The PostgreSQL integration qualification exercises an initial EMS lifecycle,
+coherent restore, zero replayed callbacks, continuation checkpoint with the
+same terminal callback prefix, and a second coherent restore generation.
+It also verifies that a stale manager delivery watermark cannot consume the
+claim and that a later journal mutation invalidates the current boundary.

@@ -2,7 +2,9 @@
 //! PostgreSQL, PostgresEms and the managed live runner are real; the
 //! exchange and market transport are deterministic mocks.
 use super::*;
-use apexes_live_trading::run_live_trading_with_checkpoint_on_stop;
+use apexes_live_trading::{
+    run_live_trading_with_checkpoint_on_stop, run_live_trading_with_startup,
+};
 use apexes_strategy::{
     ExecutionAlgoSpec, FillOutcome, OrderRouting, ParentOutcome, ParentOutcomeKind, ParentPhase,
     TerminalKind, TerminalOutcome,
@@ -17,6 +19,7 @@ struct EmsBoundaryProbe {
     fill_seen: bool,
     terminal_seen: bool,
     stop: Option<oneshot::Sender<()>>,
+    callback_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl EmsBoundaryProbe {
@@ -29,6 +32,18 @@ impl EmsBoundaryProbe {
             fill_seen: false,
             terminal_seen: false,
             stop,
+            callback_count: None,
+        }
+    }
+
+    fn with_callback_counter(mut self, counter: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        self.callback_count = Some(counter);
+        self
+    }
+
+    fn record_callback(&self) {
+        if let Some(counter) = &self.callback_count {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -68,6 +83,7 @@ impl Strategy for EmsBoundaryProbe {
     }
 
     fn on_parent_outcome(&mut self, outcome: &ParentOutcome<'_>) {
+        self.record_callback();
         match outcome.kind {
             ParentOutcomeKind::Submitted { id, .. } => {
                 assert!(self.parent.replace(id).is_none());
@@ -94,6 +110,7 @@ impl Strategy for EmsBoundaryProbe {
     }
 
     fn on_fill(&mut self, outcome: &FillOutcome<'_>) {
+        self.record_callback();
         assert_eq!(outcome.intent_id, Some(apexes_strategy::IntentId(1)));
         assert_eq!(outcome.parent_id, self.parent);
         assert_eq!(outcome.fill.quantity, dec!(1));
@@ -106,6 +123,7 @@ impl Strategy for EmsBoundaryProbe {
     }
 
     fn on_order_terminal(&mut self, outcome: &TerminalOutcome<'_>) {
+        self.record_callback();
         let TerminalKind::Live {
             order,
             status,
@@ -146,6 +164,9 @@ impl Strategy for EmsBoundaryProbe {
             .payload()
             .parse()
             .map_err(|_| CheckpointError::Payload)?;
+        // The opening seed is 42; a coherent checkpoint after all callback
+        // effects has a larger value and must not resubmit that parent.
+        self.submitted = self.value > 42;
         Ok(())
     }
 }
@@ -190,8 +211,8 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     let selection = fixture.seed().await;
     let previous = selection.receipt().clone();
     let gateway = Arc::new(MockExecutionGateway::new());
-    let registry = registry_with(gateway.clone(), Arc::new(SteadyFeed));
-    let (manager, mut config, health) = fixture.manager(&registry).await;
+    let runner_registry = registry_with(gateway.clone(), Arc::new(SteadyFeed));
+    let (manager, mut config, health) = fixture.manager(&runner_registry).await;
     config.reconcile_interval = Duration::from_millis(25);
     config.kill_switch = Some(health.clone());
 
@@ -224,15 +245,17 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         child
     });
 
+    let initial_callback_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (stop, receiver) = oneshot::channel();
     let run_result = tokio::time::timeout(
         Duration::from_secs(30),
         run_live_trading_with_checkpoint_on_stop(
             config,
-            &registry,
+            &runner_registry,
             StrategyStartup::Restore {
                 active: EmsBoundaryProbe::new(None),
-                candidate: EmsBoundaryProbe::new(Some(stop)),
+                candidate: EmsBoundaryProbe::new(Some(stop))
+                    .with_callback_counter(initial_callback_count.clone()),
                 selection: Box::new(selection),
             },
             manager,
@@ -272,6 +295,10 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         }
     };
     let child = driver.await.unwrap();
+    assert_eq!(
+        initial_callback_count.load(std::sync::atomic::Ordering::Relaxed),
+        4
+    );
 
     assert_eq!(report.trades.len(), 1);
     assert_eq!(report.trades[0].order_id, child);
@@ -492,11 +519,120 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
             .await,
         Err(apexes_oms::CheckpointStoreError::Boundary)
     ));
-    let claimed = verifier
-        .claim_coherent_recovery_startup(&previous, &receipt, OWNER_SHA256, &fixture.url)
+    drop(verifier);
+    let manager_registry = registry();
+    let bad_health = Arc::new(apexes_oms::KillSwitch::managed());
+    let mut bad_config = base_config();
+    bad_config.ems_postgres_url = fixture.url.clone();
+    bad_config.kill_switch = Some(bad_health.clone());
+    let mut bad_manager = OrderManager::new(fixture.store().await, &manager_registry)
         .await
-        .expect("the exact coherent OMS/EMS boundary must be claimable once");
-    assert_eq!(claimed.envelope, snapshot.envelope);
+        .unwrap()
+        .with_kill_switch(bad_health.clone())
+        .with_spot_scope(&bad_config.instruments);
+    bad_health.begin_reconciliation();
+    recover_live_state(&mut bad_manager, &[AssetClass::Spot], async {
+        Ok(ExchangeSnapshot::default())
+    })
+    .await
+    .unwrap();
+    assert_eq!(bad_manager.spot_inventory_fills().await.unwrap().len(), 1);
+    let mut stale_watermark = receipt.clone();
+    stale_watermark.fill_sequence += 1;
+    assert!(matches!(
+        bad_manager
+            .claim_coherent_strategy_startup(
+                &previous,
+                &stale_watermark,
+                OWNER_SHA256,
+                &fixture.url
+            )
+            .await,
+        Err(apexes_oms::CheckpointStoreError::StartupPhase)
+    ));
+    drop(bad_manager);
+    let unclaimed: i64 = sqlx::query_scalar("SELECT count(*) FROM strategy_coherent_startup_claim")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        unclaimed, 0,
+        "a stale manager watermark must not consume the claim"
+    );
+    let health = Arc::new(apexes_oms::KillSwitch::managed());
+    let mut manager_config = base_config();
+    manager_config.reconcile_interval = Duration::from_millis(25);
+    manager_config.ems_postgres_url = fixture.url.clone();
+    manager_config.kill_switch = Some(health.clone());
+    let mut manager = OrderManager::new(fixture.store().await, &manager_registry)
+        .await
+        .unwrap()
+        .with_kill_switch(health.clone())
+        .with_spot_scope(&manager_config.instruments);
+    health.begin_reconciliation();
+    recover_live_state(&mut manager, &[AssetClass::Spot], async {
+        Ok(ExchangeSnapshot::default())
+    })
+    .await
+    .unwrap();
+    assert_eq!(manager.spot_inventory_fills().await.unwrap().len(), 1);
+    let coherent_selection = apexes_live_trading::CoherentRecoverySelection::new(
+        RecoverySelection::new(OWNER_SHA256.into(), previous.clone(), HashMap::new()).unwrap(),
+        receipt.clone(),
+    )
+    .expect("coherent receipt is independently selected");
+    let restored_callback_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (stop, receiver) = oneshot::channel();
+    let stop_driver = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = stop.send(());
+    });
+    let (restored_report, next_receipt) = tokio::time::timeout(
+        Duration::from_secs(20),
+        run_live_trading_with_checkpoint_on_stop(
+            manager_config,
+            &manager_registry,
+            StrategyStartup::RestoreCoherent {
+                active: EmsBoundaryProbe::new(None),
+                candidate: EmsBoundaryProbe::new(None)
+                    .with_callback_counter(restored_callback_count.clone()),
+                selection: Box::new(coherent_selection.clone()),
+            },
+            manager,
+            futures::stream::empty(),
+            receiver,
+        ),
+    )
+    .await
+    .expect("coherent restored runner must start and publish its next checkpoint")
+    .expect("coherent startup and callback-prefix checkpoint must succeed");
+    stop_driver.await.unwrap();
+    assert!(
+        restored_report.trades.is_empty(),
+        "restored callback effects must not be replayed as a new order"
+    );
+    assert_eq!(
+        restored_callback_count.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "completed EMS callbacks must be restored from the checkpoint, not replayed"
+    );
+    assert_eq!(next_receipt.version, 2);
+    let next_ems = next_receipt
+        .ems
+        .as_ref()
+        .expect("restored callback prefix persists");
+    assert_eq!(next_ems.parent_count, 1);
+    assert_eq!(next_ems.parent_callbacks, ems_receipt.parent_callbacks);
+    let mut verifier = fixture.store().await;
+    let claimed = verifier
+        .inspect_coherent_recovery(
+            &receipt.checkpoint,
+            &next_receipt,
+            OWNER_SHA256,
+            &fixture.url,
+        )
+        .await
+        .expect("the next boundary retains the restored EMS callback prefix");
     assert_eq!(claimed.orders, snapshot.orders);
     assert_eq!(claimed.fills.len(), snapshot.fills.len());
     assert_eq!(claimed.accepted_intents, snapshot.accepted_intents);
@@ -521,6 +657,17 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     assert_eq!(
         claim_digest,
         format!("{:x}", sha2::Sha256::digest(claim_receipt.as_bytes()))
+    );
+    let (head_owner, head_receipt): (String, String) = sqlx::query_as(
+        "SELECT owner,receipt FROM strategy_checkpoint_startup_claim WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(head_owner, OWNER);
+    assert_eq!(
+        head_receipt,
+        serde_json::to_string(&receipt.checkpoint).unwrap()
     );
     let inspected_claim = verifier
         .inspect_coherent_startup_claim(&previous, &receipt, OWNER_SHA256)
@@ -638,6 +785,16 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     mismatched_orders[0].side = Side::Sell;
     assert!(lifecycle.validate_orders(&mismatched_orders).is_err());
 
+    let next_coherent_selection = apexes_live_trading::CoherentRecoverySelection::new(
+        RecoverySelection::new(
+            OWNER_SHA256.into(),
+            receipt.checkpoint.clone(),
+            HashMap::new(),
+        )
+        .unwrap(),
+        next_receipt.clone(),
+    )
+    .expect("next coherent checkpoint is independently selectable");
     let wallet = HashMap::from([
         (
             "BTC".into(),
@@ -655,7 +812,7 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         ),
     ]);
     let instruments = base_config().instruments;
-    let preview = coherent_selection
+    let preview = next_coherent_selection
         .inspect(
             &mut verifier,
             &fixture.url,
@@ -698,19 +855,106 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     let child_link: serde_json::Value = serde_json::from_str(&ems_snapshot.child_links[0]).unwrap();
     assert_eq!(parent_json["id"], parent.to_string());
     assert_eq!(child_link["child_order_id"], child.0.to_string());
-    verifier.verify_coherent_boundary(&receipt).await.unwrap();
+    drop(verifier);
+    let second_health = Arc::new(apexes_oms::KillSwitch::managed());
+    let mut second_config = base_config();
+    second_config.reconcile_interval = Duration::from_millis(25);
+    second_config.ems_postgres_url = fixture.url.clone();
+    second_config.kill_switch = Some(second_health.clone());
+    let mut second_manager = OrderManager::new(fixture.store().await, &manager_registry)
+        .await
+        .unwrap()
+        .with_kill_switch(second_health.clone())
+        .with_spot_scope(&second_config.instruments);
+    second_health.begin_reconciliation();
+    recover_live_state(&mut second_manager, &[AssetClass::Spot], async {
+        Ok(ExchangeSnapshot::default())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        second_manager.spot_inventory_fills().await.unwrap().len(),
+        1
+    );
+    let second_selection = apexes_live_trading::CoherentRecoverySelection::new(
+        RecoverySelection::new(
+            OWNER_SHA256.into(),
+            receipt.checkpoint.clone(),
+            HashMap::new(),
+        )
+        .unwrap(),
+        next_receipt.clone(),
+    )
+    .expect("the next boundary must be claimable as a new recovery generation");
+    let second_callback_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (second_stop, second_receiver) = oneshot::channel();
+    let second_stop_driver = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = second_stop.send(());
+    });
+    let second_report = tokio::time::timeout(
+        Duration::from_secs(20),
+        run_live_trading_with_startup(
+            second_config,
+            &manager_registry,
+            StrategyStartup::RestoreCoherent {
+                active: EmsBoundaryProbe::new(None),
+                candidate: EmsBoundaryProbe::new(None)
+                    .with_callback_counter(second_callback_count.clone()),
+                selection: Box::new(second_selection),
+            },
+            second_manager,
+            futures::stream::empty(),
+            second_receiver,
+        ),
+    )
+    .await
+    .expect("second coherent recovery generation must start")
+    .expect("the latest boundary claim must advance exactly once");
+    second_stop_driver.await.unwrap();
+    assert!(second_report.trades.is_empty());
+    assert_eq!(
+        second_callback_count.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    let mut verifier = fixture.store().await;
+    let latest_claim = verifier
+        .inspect_coherent_startup_claim(&receipt.checkpoint, &next_receipt, OWNER_SHA256)
+        .await
+        .unwrap()
+        .expect("the latest coherent claim must be inspectable after restart");
+    assert_eq!(latest_claim.predecessor, receipt.checkpoint);
+    assert_eq!(latest_claim.receipt, next_receipt);
+    let latest_head: String =
+        sqlx::query_scalar("SELECT receipt FROM strategy_checkpoint_startup_claim WHERE singleton")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        latest_head,
+        serde_json::to_string(&next_receipt.checkpoint).unwrap()
+    );
+    verifier
+        .verify_coherent_boundary(&next_receipt)
+        .await
+        .unwrap();
     sqlx::query("UPDATE parent_orders SET failure_reason='post-publication mutation' WHERE id=$1")
         .bind(parent)
         .execute(&pool)
         .await
         .unwrap();
     assert!(matches!(
-        verifier.verify_coherent_boundary(&receipt).await,
+        verifier.verify_coherent_boundary(&next_receipt).await,
         Err(apexes_oms::CheckpointStoreError::JournalChanged)
     ));
     assert!(matches!(
         verifier
-            .inspect_coherent_recovery(&previous, &receipt, OWNER_SHA256, &fixture.url)
+            .inspect_coherent_recovery(
+                &receipt.checkpoint,
+                &next_receipt,
+                OWNER_SHA256,
+                &fixture.url
+            )
             .await,
         Err(apexes_oms::CheckpointStoreError::JournalChanged)
     ));

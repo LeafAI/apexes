@@ -98,6 +98,19 @@ pub trait OrderExecutor: Send + Sync {
         None
     }
 
+    /// Callback receipts already incorporated into a coherently restored
+    /// strategy checkpoint. They seed lifecycle correlation and must not be
+    /// delivered to the strategy again.
+    fn recovered_parent_callbacks(&self) -> Vec<ParentCallbackCheckpoint> {
+        Vec::new()
+    }
+
+    /// Highest strategy intent ordinal represented by the restored checkpoint.
+    /// New intents continue after this value rather than reusing old IDs.
+    fn recovered_last_intent(&self) -> u64 {
+        0
+    }
+
     /// Optional pre-event handoff of canonical opening risk evidence.
     /// Executors without an explicit handoff retain their existing behavior.
     fn retain_opening_risk_snapshot(&self, _snapshot: &[u8]) -> Result<(), ApexesError> {

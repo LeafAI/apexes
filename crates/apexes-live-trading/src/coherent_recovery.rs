@@ -124,6 +124,10 @@ impl CoherentRecoverySelection {
         &self.boundary
     }
 
+    pub(crate) fn predecessor(&self) -> &RecoverySelection {
+        &self.predecessor
+    }
+
     pub fn initial_params(&self) -> HashMap<String, Decimal> {
         self.predecessor.initial_params()
     }

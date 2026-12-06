@@ -519,17 +519,36 @@ async fn run_checkpoint_on_stop<S: Strategy>(
             reason: "periodic capture requires fresh output and stop observation capture".into(),
         });
     }
-    let StrategyStartup::Restore { selection, .. } = &startup else {
-        return Err(ApexesError::InvalidBacktestConfig {
-            reason: "coherent checkpoint requires explicit restored startup".into(),
-        });
+    let (previous, previous_boundary, opening_risk_handoff) = match &startup {
+        StrategyStartup::Restore { selection, .. } => (
+            selection.receipt().clone(),
+            None,
+            handoff.map(|handoff| (selection.as_ref().clone(), handoff)),
+        ),
+        StrategyStartup::RestoreCoherent { selection, .. } => {
+            if handoff.is_some() {
+                return Err(ApexesError::InvalidBacktestConfig {
+                    reason: "opening risk handoff is not supported on coherent recovery startup"
+                        .into(),
+                });
+            }
+            (
+                selection.receipt().checkpoint.clone(),
+                Some(selection.receipt().clone()),
+                None,
+            )
+        }
+        StrategyStartup::Legacy(_) => {
+            return Err(ApexesError::InvalidBacktestConfig {
+                reason: "coherent checkpoint requires explicit restored startup".into(),
+            });
+        }
     };
     let request = Arc::new(StopCheckpoint {
-        previous: selection.receipt().clone(),
+        previous,
+        previous_boundary,
         published: Default::default(),
-        opening_risk_handoff: std::sync::Mutex::new(
-            handoff.map(|h| (selection.as_ref().clone(), h)),
-        ),
+        opening_risk_handoff: std::sync::Mutex::new(opening_risk_handoff),
     });
     let gate = config.kill_switch.clone();
     // Keep the large runner future out of the nested checkpoint wrapper.
@@ -620,6 +639,7 @@ pub(crate) async fn run_fresh_timer_inner<S: Strategy>(
 ) -> Result<LiveTradingReport, ApexesError> {
     let request = Arc::new(StopCheckpoint {
         previous: handler.selection().receipt().clone(),
+        previous_boundary: None,
         published: Default::default(),
         opening_risk_handoff: Default::default(),
     });
@@ -683,7 +703,7 @@ async fn run_live_trading_inner<S: Strategy>(
     let startup_error = |error: crate::StrategyRecoveryError| ApexesError::InvalidBacktestConfig {
         reason: format!("strategy checkpoint startup: {error}"),
     };
-    let (strategy, restored_through, expected_database) =
+    let (strategy, restored_through, expected_database, recovered_lifecycle) =
         if let Some(handler) = timer_handler.as_ref() {
             let StrategyStartup::Legacy(active) = startup else {
                 return Err(ApexesError::InvalidBacktestConfig {
@@ -712,14 +732,20 @@ async fn run_live_trading_inner<S: Strategy>(
                 active,
                 Some(selection.receipt().cursor.observed_at),
                 database,
+                None,
             )
         } else {
             let expected_database = startup.expected_database().map_err(startup_error)?;
-            let (strategy, restored_through) = startup
+            let (strategy, restored_through, recovered_lifecycle) = startup
                 .prepare(&mut order_manager, &config, registry)
                 .await
                 .map_err(startup_error)?;
-            (strategy, restored_through, expected_database)
+            (
+                strategy,
+                restored_through,
+                expected_database,
+                recovered_lifecycle,
+            )
         };
 
     // `tokio::sync::Mutex` (matching `OrderManagerChildOrderSink`'s
@@ -895,9 +921,24 @@ async fn run_live_trading_inner<S: Strategy>(
     // costs nothing in the common case.
     let exchange_updates = exchange_updates.chain(futures::stream::pending());
 
+    let (recovered_parent_callbacks, recovered_last_intent, recovered_run_scope) =
+        recovered_lifecycle
+            .map(|state| {
+                (
+                    state.parent_callbacks,
+                    state.last_intent,
+                    Some(state.run_scope),
+                )
+            })
+            .unwrap_or_default();
     let live_executor = Arc::new(
         OrderManagerExecutor::with_submission_gate(Arc::clone(&order_manager), submission_gate)
-            .with_stop_checkpoint(stop_checkpoint.clone()),
+            .with_stop_checkpoint(stop_checkpoint.clone())
+            .with_recovered_lifecycle(
+                recovered_parent_callbacks,
+                recovered_last_intent,
+                recovered_run_scope,
+            ),
     );
     tracing::info!(intent_scope = %live_executor.intent_scope(), "live strategy intent correlation scope");
     if config.instruments.iter().any(|instrument| {

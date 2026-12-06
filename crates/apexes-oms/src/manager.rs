@@ -122,6 +122,7 @@ pub struct OrderManager {
     // durable history before establishing a new watermark.
     fill_delivery: Option<FillDelivery>,
     claimed_checkpoint: Option<apexes_strategy::checkpoint::CheckpointReceipt>,
+    claimed_delivery_baseline: Option<(i64, i64)>,
     terminal_wakeup: Arc<tokio::sync::Notify>,
     spot_scope: Option<HashMap<String, (String, String)>>,
     // Retain the full spend reservation until authoritative terminal state.
@@ -180,6 +181,7 @@ impl OrderManager {
             kill_switch: None,
             fill_delivery: None,
             claimed_checkpoint: None,
+            claimed_delivery_baseline: None,
             terminal_wakeup: Arc::new(tokio::sync::Notify::new()),
             spot_scope: None,
             spot_reservations,
@@ -327,8 +329,60 @@ impl OrderManager {
         };
         if result.is_ok() {
             self.claimed_checkpoint = Some(expected.clone());
+            self.claimed_delivery_baseline = Some((0, 0));
         } else {
             self.report_health_fault("live strategy checkpoint startup refused");
+        }
+        result
+    }
+
+    /// Claim an independently selected coherent checkpoint after exchange
+    /// reconciliation and inventory-baseline reconstruction. Unlike opening
+    /// startup, this admits historical execution only when the manager's
+    /// recovered fill and terminal watermarks exactly equal the selected
+    /// boundary. It does not replay callbacks or authorize submissions.
+    pub async fn claim_coherent_strategy_startup(
+        &mut self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        expected: &crate::CoherentCheckpointReceipt,
+        owner_sha256: &str,
+        ems_postgres_url: &str,
+    ) -> Result<crate::CoherentRecoverySnapshot, crate::CheckpointStoreError> {
+        use crate::CheckpointStoreError;
+        let delivery_matches_boundary = self.fill_delivery.as_ref().is_some_and(|delivery| {
+            delivery.recovered_checkpoint == expected.fill_sequence
+                && delivery.checkpoint == expected.fill_sequence
+                && delivery.notification_checkpoint == expected.fill_sequence
+                && delivery.recovered_terminal_checkpoint == expected.terminal_sequence
+                && delivery.terminal_checkpoint == expected.terminal_sequence
+                && !delivery.failed
+                && !delivery.notification_failed
+                && !delivery.terminal_failed
+                && delivery.pending.is_none()
+                && delivery.notification_pending.is_none()
+                && delivery.terminal_pending.is_none()
+                && !delivery.dirty
+        });
+        let ready = self.kill_switch.as_ref().is_some_and(|gate| {
+            gate.phase() == Some(crate::SessionPhase::Reconciling) && !gate.is_engaged()
+        }) && delivery_matches_boundary
+            && self.open_orders.is_empty()
+            && self.spot_reservations.is_empty()
+            && !self.reservation_breached
+            && self.spot_scope.is_some();
+        let result = if ready {
+            self.store
+                .claim_coherent_recovery_startup(previous, expected, owner_sha256, ems_postgres_url)
+                .await
+        } else {
+            Err(CheckpointStoreError::StartupPhase)
+        };
+        if result.is_ok() {
+            self.claimed_checkpoint = Some(expected.checkpoint.clone());
+            self.claimed_delivery_baseline =
+                Some((expected.fill_sequence, expected.terminal_sequence));
+        } else {
+            self.report_health_fault("live coherent strategy checkpoint startup refused");
         }
         result
     }
@@ -414,6 +468,59 @@ impl OrderManager {
         capture: Option<&[u8]>,
         parents: &[apexes_strategy::ParentCallbackCheckpoint],
     ) -> Result<crate::CoherentCheckpointReceipt, crate::CheckpointStoreError> {
+        self.publish_coherent_strategy_checkpoint_inner(
+            previous,
+            None,
+            cursor,
+            run_scope,
+            last_intent,
+            envelope,
+            capture,
+            parents,
+        )
+        .await
+    }
+
+    /// Continue a previously claimed coherent recovery chain. The current
+    /// boundary receipt is compared exactly before its singleton row is
+    /// replaced by the new checkpoint boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_coherent_strategy_checkpoint_after_restore(
+        &mut self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        previous_boundary: &crate::CoherentCheckpointReceipt,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        run_scope: Uuid,
+        last_intent: u64,
+        envelope: &[u8],
+        capture: Option<&[u8]>,
+        parents: &[apexes_strategy::ParentCallbackCheckpoint],
+    ) -> Result<crate::CoherentCheckpointReceipt, crate::CheckpointStoreError> {
+        self.publish_coherent_strategy_checkpoint_inner(
+            previous,
+            Some(previous_boundary),
+            cursor,
+            run_scope,
+            last_intent,
+            envelope,
+            capture,
+            parents,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_coherent_strategy_checkpoint_inner(
+        &mut self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        previous_boundary: Option<&crate::CoherentCheckpointReceipt>,
+        cursor: apexes_strategy::checkpoint::StateCursor,
+        run_scope: Uuid,
+        last_intent: u64,
+        envelope: &[u8],
+        capture: Option<&[u8]>,
+        parents: &[apexes_strategy::ParentCallbackCheckpoint],
+    ) -> Result<crate::CoherentCheckpointReceipt, crate::CheckpointStoreError> {
         use crate::{CheckpointStoreError, store::CompletedPrefix};
         let healthy = self.kill_switch.as_ref().is_some_and(|gate| {
             gate.phase() == Some(crate::SessionPhase::Running) && !gate.is_engaged()
@@ -439,8 +546,8 @@ impl OrderManager {
                     && self.spot_reservations.is_empty()
                     && !self.reservation_breached
                     && self.spot_scope.is_some()
-                    && d.recovered_checkpoint == 0
-                    && d.recovered_terminal_checkpoint == 0
+                    && self.claimed_delivery_baseline
+                        == Some((d.recovered_checkpoint, d.recovered_terminal_checkpoint))
                     && d.checkpoint == d.notification_checkpoint
                     && !d.failed
                     && !d.notification_failed
@@ -459,13 +566,27 @@ impl OrderManager {
             });
         let result = match prefix {
             Some(prefix) => {
-                self.store
-                    .publish_coherent_boundary(previous, cursor, envelope, prefix, capture)
-                    .await
+                if let Some(previous_boundary) = previous_boundary {
+                    self.store
+                        .publish_coherent_boundary_after_restore(
+                            previous,
+                            previous_boundary,
+                            cursor,
+                            envelope,
+                            prefix,
+                            capture,
+                        )
+                        .await
+                } else {
+                    self.store
+                        .publish_coherent_boundary(previous, cursor, envelope, prefix, capture)
+                        .await
+                }
             }
             None => Err(CheckpointStoreError::Boundary),
         };
         self.claimed_checkpoint = None;
+        self.claimed_delivery_baseline = None;
         if result.is_err() {
             self.report_health_fault("coherent strategy checkpoint publication refused");
         }
@@ -511,8 +632,8 @@ impl OrderManager {
                         .all(|id| !self.open_orders.contains_key(id))
                     && !self.reservation_breached
                     && self.spot_scope.is_some()
-                    && d.recovered_checkpoint == 0
-                    && d.recovered_terminal_checkpoint == 0
+                    && self.claimed_delivery_baseline
+                        == Some((d.recovered_checkpoint, d.recovered_terminal_checkpoint))
                     && d.checkpoint == d.notification_checkpoint
                     && !d.failed
                     && !d.notification_failed
@@ -597,6 +718,7 @@ impl OrderManager {
             acknowledged: false,
         };
         self.claimed_checkpoint = None;
+        self.claimed_delivery_baseline = None;
         let result = self
             .store
             .publish_selected_coherent_attachment(
@@ -660,6 +782,7 @@ impl OrderManager {
             acknowledged: false,
         };
         self.claimed_checkpoint = None;
+        self.claimed_delivery_baseline = None;
         let result = match prefix {
             Some(prefix) => {
                 self.store
