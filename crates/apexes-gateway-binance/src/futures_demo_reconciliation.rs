@@ -211,6 +211,16 @@ fn remote_order(wire: OrderWire, local: &Order, now_ms: i64) -> Result<RemoteOrd
     })
 }
 
+/// Mutation ACK is not authoritative trade history, even when it
+/// reports a terminal status. Only return the verified identity.
+pub(super) fn cancellation_ack(body: &[u8], order: &Order, exchange_id: i64, now_ms: i64) -> bool {
+    let Ok(wire) = serde_json::from_slice::<OrderWire>(body) else {
+        return false;
+    };
+    remote_order(wire, order, now_ms)
+        .is_ok_and(|r| r.exchange_id == exchange_id && r.status == OrderStatus::Cancelled)
+}
+
 fn remote_trades(
     rows: Vec<TradeWire>,
     local: &Order,
@@ -401,6 +411,14 @@ fn reconcile(
         }
         DemoPrivateEvent::Account(_) => return Err(Error::Account),
     }
+    propose(local, remote, trades)
+}
+
+fn propose(
+    local: &FuturesDemoOrderEvidence,
+    remote: RemoteOrder,
+    trades: Vec<DemoReconciledTrade>,
+) -> Result<DemoReconciledOrder, Error> {
     let prefix = compare_prefix(local, &trades)?;
     Ok(DemoReconciledOrder {
         order_id: local.order.id,
@@ -523,6 +541,51 @@ impl BinanceFuturesDemoAccount {
                 observation,
             )
             .await?;
+        Self::commit_proposal(lease, &local, proposal).await
+    }
+
+    /// Authenticated explicit lookup of a *known local* order. No
+    /// fabricated stream event, no inference from not-found/HTTP errors.
+    /// Requires the actual writer, bound stream scope, and optional
+    /// previously verified exchange ID. Never queries another UUID.
+    pub(super) async fn lookup_and_commit_owned_order(
+        &self,
+        scope: &DemoUserScope,
+        policy: &DemoStartupPolicy,
+        configuration_sha256: &str,
+        lease: &mut FuturesDemoOwnershipLease,
+        id: OrderId,
+        exchange_id: Option<i64>,
+    ) -> Result<FuturesDemoCommitReceipt, Error> {
+        let owner = self
+            .ownership_identity(policy, configuration_sha256)
+            .map_err(|_| Error::Scope)?;
+        if lease.owner() != &owner
+            || !lease.is_oms_writer()
+            || lease.phase() != FuturesDemoOwnershipPhase::ExecutionUnresolved
+            || !scope.matches_identity(&policy.symbol, policy.margin_mode, &self.fingerprint)
+            || id.0.is_nil()
+            || exchange_id.is_some_and(|n| n <= 0)
+        {
+            return Err(Error::Scope);
+        }
+        let (local, proposal) = self
+            .reconcile_order_with_source(
+                policy,
+                EvidenceSource::Owned(&mut *lease),
+                id,
+                None,
+                exchange_id,
+            )
+            .await?;
+        Self::commit_proposal(lease, &local, proposal).await
+    }
+
+    async fn commit_proposal(
+        lease: &mut FuturesDemoOwnershipLease,
+        local: &FuturesDemoOrderEvidence,
+        proposal: DemoReconciledOrder,
+    ) -> Result<FuturesDemoCommitReceipt, Error> {
         let batch = FuturesDemoExecution {
             order_id: proposal.order_id,
             exchange_id: proposal.exchange_id,
@@ -543,7 +606,7 @@ impl BinanceFuturesDemoAccount {
                 .collect(),
         };
         lease
-            .commit_oms_execution(&local, &batch)
+            .commit_oms_execution(local, &batch)
             .await
             .map_err(|_| Error::Durable)
     }
@@ -552,7 +615,7 @@ impl BinanceFuturesDemoAccount {
         &self,
         scope: &DemoUserScope,
         policy: &DemoStartupPolicy,
-        mut source: EvidenceSource<'_>,
+        source: EvidenceSource<'_>,
         observation: &DemoPrivateObservation,
     ) -> Result<(FuturesDemoOrderEvidence, DemoReconciledOrder), Error> {
         if !scope.matches_identity(&policy.symbol, policy.margin_mode, &self.fingerprint) {
@@ -568,12 +631,26 @@ impl BinanceFuturesDemoAccount {
         {
             return Err(Error::Observation);
         }
+        self.reconcile_order_with_source(policy, source, OrderId(id), Some(observation), None)
+            .await
+    }
+
+    async fn reconcile_order_with_source(
+        &self,
+        policy: &DemoStartupPolicy,
+        mut source: EvidenceSource<'_>,
+        order_id: OrderId,
+        observation: Option<&DemoPrivateObservation>,
+        expected_exchange_id: Option<i64>,
+    ) -> Result<(FuturesDemoOrderEvidence, DemoReconciledOrder), Error> {
+        let id = order_id.0;
         tokio::time::timeout(DEADLINE,async{
             let local=source.read(OrderId(id),policy).await?.ok_or(Error::Unknown)?;
             let query=|timestamp|format!("symbol={}&origClientOrderId={id}&timestamp={timestamp}&recvWindow=5000",policy.symbol);
             let first:OrderWire=self.read_signed_query("/fapi/v1/order",query)
                 .await.map_err(Error::Remote)?;
             let first=remote_order(first,&local.order,Utc::now().timestamp_millis())?;
+            if expected_exchange_id.is_some_and(|n|n!=first.exchange_id){return Err(Error::Identity);}
             let rows:Vec<TradeWire>=self.read_signed_query("/fapi/v1/userTrades",|timestamp|
                 format!("symbol={}&orderId={}&limit={MAX_FUTURES_DEMO_TRADES}&timestamp={timestamp}&recvWindow=5000",policy.symbol,first.exchange_id))
                 .await.map_err(Error::Remote)?;
@@ -584,7 +661,10 @@ impl BinanceFuturesDemoAccount {
             if first!=second{return Err(Error::Changed);}
             let after=source.read(OrderId(id),policy).await?.ok_or(Error::Changed)?;
             if local!=after{return Err(Error::Changed);}
-            let proposal=reconcile(&local,second,trades,observation)?;
+            let proposal=match observation {
+                Some(observation)=>reconcile(&local,second,trades,observation)?,
+                None=>propose(&local,second,trades)?,
+            };
             Ok((local,proposal))
         }).await.map_err(|_|Error::Timeout)?
     }
@@ -743,6 +823,84 @@ mod tests {
                 }),
             }),
         }
+    }
+
+    #[test]
+    fn explicit_lookup_uses_exact_prefix_without_synthetic_private_event() {
+        let l = local();
+        let r = remote(&l);
+        let t = trades(&l, &r);
+        assert_eq!(
+            propose(&l, r.clone(), t.clone()),
+            reconcile(&l, r, t, &observation(&l))
+        );
+    }
+
+    #[test]
+    fn cancellation_ack_requires_full_identity_and_terminal_status() {
+        let l = local();
+        let mut wire = order_wire(&l.order);
+        assert!(!cancellation_ack(
+            wire.to_string().as_bytes(),
+            &l.order,
+            42,
+            NOW
+        ));
+        wire["status"] = json!("CANCELED");
+        assert!(cancellation_ack(
+            wire.to_string().as_bytes(),
+            &l.order,
+            42,
+            NOW
+        ));
+        assert!(!cancellation_ack(
+            wire.to_string().as_bytes(),
+            &l.order,
+            43,
+            NOW
+        ));
+        for (field, value) in [
+            ("symbol", json!("ETHUSDT")),
+            ("clientOrderId", json!("manual")),
+            ("orderId", json!(0)),
+            ("reduceOnly", json!(false)),
+            ("closePosition", json!(true)),
+            ("positionSide", json!("SHORT")),
+            ("origQty", json!("4")),
+            ("executedQty", json!("0")),
+            ("price", json!("101")),
+            ("updateTime", json!(NOW + 2001)),
+            ("status", json!("FILLED")),
+        ] {
+            let mut bad = wire.clone();
+            bad[field] = value;
+            assert!(
+                !cancellation_ack(bad.to_string().as_bytes(), &l.order, 42, NOW),
+                "{field}"
+            );
+        }
+        wire.as_object_mut().unwrap().remove("reduceOnly");
+        assert!(!cancellation_ack(
+            wire.to_string().as_bytes(),
+            &l.order,
+            42,
+            NOW
+        ));
+    }
+
+    #[test]
+    fn cancel_lookup_cannot_rewrite_committed_trade_prefix() {
+        let mut l = local();
+        let mut wire = order_wire(&l.order);
+        wire["status"] = json!("CANCELED");
+        let r = remote_order(serde_json::from_value(wire).unwrap(), &l.order, NOW).unwrap();
+        let t = trades(&l, &r);
+        let p = propose(&l, r.clone(), t.clone()).unwrap();
+        assert_eq!(p.status, OrderStatus::Cancelled);
+        assert_eq!(p.executed_quantity, dec!(2));
+        assert_eq!(p.new_trades.len(), 1);
+        l.fills[0].realized_pnl_usdt = Some(dec!(7));
+        assert_eq!(propose(&l, r, t), Err(Error::Trades));
     }
 
     #[test]

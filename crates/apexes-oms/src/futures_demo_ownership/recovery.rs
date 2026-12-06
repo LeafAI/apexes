@@ -69,10 +69,12 @@ fn project(
             return Err(Error::Recovery);
         }
         last_order = Some(order.updated_at.timestamp_millis());
-        if let Some(id) = &order.exchange_order_id {
-            if !exchanges.insert(id.clone()) {
-                return Err(Error::Recovery);
-            }
+        if order
+            .exchange_order_id
+            .as_ref()
+            .is_some_and(|id| !exchanges.insert(id.clone()))
+        {
+            return Err(Error::Recovery);
         }
         let terminal = matches!(order.status, OrderStatus::Filled | OrderStatus::Cancelled);
         if terminal && evidence.submission != SubmissionState::Accepted {

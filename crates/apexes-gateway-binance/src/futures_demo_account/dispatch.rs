@@ -16,6 +16,12 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DemoDispatchError {
+    #[error("operator drain prohibits new orders")]
+    Draining,
+    #[error("working order deadline expired; operator reconciliation or cancellation required")]
+    OrderDeadline,
+    #[error("cancellation has already been attempted; reconcile without retrying")]
+    CancelAttempted,
     #[error("demo dispatch session ended or has uncertain state")]
     Ended,
     #[error("demo dispatch configuration invalid")]
@@ -419,6 +425,7 @@ impl Drop for PrivatePump {
 
 #[derive(Debug)]
 struct PendingOrder {
+    cancel_attempted: bool,
     id: OrderId,
     ack: Option<i64>,
     started_at: Instant,
@@ -454,6 +461,7 @@ pub struct DemoDispatchSession {
     projection: DemoSettledProjection,
     pending: Option<PendingOrder>,
     last_settled: Option<(OrderId, i64)>,
+    draining: bool,
     ended: bool,
 }
 
@@ -508,6 +516,7 @@ impl DemoDispatchSession {
             projection,
             pending: None,
             last_settled: None,
+            draining: false,
             ended: false,
         })
     }
@@ -528,6 +537,9 @@ impl DemoDispatchSession {
     ) -> Result<DemoDispatchOutcome, DemoDispatchError> {
         if self.ended {
             return Err(DemoDispatchError::Ended);
+        }
+        if self.draining {
+            return Err(DemoDispatchError::Draining);
         }
         if self.pending.is_some() {
             return Err(DemoDispatchError::Pending);
@@ -582,6 +594,7 @@ impl DemoDispatchSession {
             .map_err(|_| DemoDispatchError::Durable)?;
         self.pending = Some(PendingOrder {
             id: order.id,
+            cancel_attempted: false,
             ack: None,
             started_at: Instant::now(),
             latest_balance: None,
@@ -626,25 +639,30 @@ impl DemoDispatchSession {
         if self.ended {
             return Err(DemoDispatchError::Ended);
         }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.started_at.elapsed() >= Duration::from_secs(120))
+        if !self.draining
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.started_at.elapsed() >= Duration::from_secs(120))
         {
-            self.ended = true;
-            return Err(DemoDispatchError::Ended);
+            self.draining = true;
+            return Err(DemoDispatchError::OrderDeadline);
         }
         if self.pump.task.is_finished() || self.pump.events.is_closed() {
             self.ended = true;
             return Err(DemoDispatchError::Stream);
         }
         let event = if let Some(pending) = &self.pending {
-            let remaining = Duration::from_secs(120).saturating_sub(pending.started_at.elapsed());
+            let remaining = if self.draining {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(120).saturating_sub(pending.started_at.elapsed())
+            };
             match tokio::time::timeout(remaining, self.pump.events.recv()).await {
                 Ok(event) => event,
                 Err(_) => {
-                    self.ended = true;
-                    return Err(DemoDispatchError::Ended);
+                    self.draining = true;
+                    return Err(DemoDispatchError::OrderDeadline);
                 }
             }
         } else {
@@ -713,8 +731,23 @@ impl DemoDispatchSession {
             )
             .await
             .map_err(|_| DemoDispatchError::Durable)?;
+        self.apply_receipt(receipt, id, exchange_id, replay).await
+    }
+
+    async fn apply_receipt(
+        &mut self,
+        receipt: apexes_oms::futures_demo_ownership::execution::FuturesDemoCommitReceipt,
+        id: OrderId,
+        exchange_id: i64,
+        replay: bool,
+    ) -> Result<DemoSessionUpdate, DemoDispatchError> {
         let order = receipt.order;
         let new_fill_count = receipt.new_fills.len();
+        if order.id != id
+            || order.exchange_order_id.as_deref() != Some(exchange_id.to_string().as_str())
+        {
+            return Err(DemoDispatchError::Foreign);
+        }
         if replay {
             if new_fill_count != 0
                 || !matches!(order.status, OrderStatus::Filled | OrderStatus::Cancelled)
@@ -725,6 +758,12 @@ impl DemoDispatchSession {
                 order,
                 new_fill_count,
             });
+        }
+        if let Some(pending) = &mut self.pending {
+            if pending.id != id || pending.ack.is_some_and(|n| n != exchange_id) {
+                return Err(DemoDispatchError::Foreign);
+            }
+            pending.ack = Some(exchange_id);
         }
         if !matches!(order.status, OrderStatus::Filled | OrderStatus::Cancelled) {
             return Ok(DemoSessionUpdate::OrderCommitted {
@@ -758,14 +797,10 @@ impl DemoDispatchSession {
                 .map(|(_, v)| v.clone());
             if balance.is_some() || position.is_some() {
                 self.projection
-                    .compare_account_delta(&DemoPrivateObservation {
-                        event_ms: observation.event_ms,
-                        transaction_ms: observation.transaction_ms,
-                        event: DemoPrivateEvent::Account(DemoAccountDelta {
-                            reason: DemoAccountReason::Order,
-                            balance,
-                            position,
-                        }),
+                    .compare_account_fields(&DemoAccountDelta {
+                        reason: DemoAccountReason::Order,
+                        balance,
+                        position,
                     })
                     .map_err(DemoDispatchError::Settled)?;
             }
@@ -808,6 +843,9 @@ impl DemoDispatchSession {
             .map_err(|_| DemoDispatchError::Durable)
     }
 }
+
+mod control;
+pub use control::{DemoCancelOutcome, DemoOperatorSnapshot, DemoOperatorState};
 
 #[cfg(test)]
 mod tests {
