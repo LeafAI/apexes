@@ -314,6 +314,10 @@ impl DemoMarketFeed {
         })
     }
 
+    pub(crate) fn matches_session(&self, session: &DemoDispatchSession) -> bool {
+        self.stream.is_some() && self.binding == session.strategy_binding()
+    }
+
     pub fn stop(&mut self) {
         self.stream = None;
     }

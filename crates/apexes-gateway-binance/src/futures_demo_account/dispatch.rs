@@ -14,7 +14,10 @@ use apexes_oms::store::futures_demo_order_evidence::{
 };
 use apexes_strategy::OrderIntent;
 use chrono::{DateTime, TimeZone};
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -25,6 +28,8 @@ pub enum DemoDispatchError {
     OrderDeadline,
     #[error("cancellation has already been attempted; reconcile without retrying")]
     CancelAttempted,
+    #[error("demo strategy decision expired before submission")]
+    DecisionDeadline,
     #[error("demo dispatch session ended or has uncertain state")]
     Ended,
     #[error("demo dispatch configuration invalid")]
@@ -333,6 +338,7 @@ impl BinanceFuturesDemoAccount {
         pump: &PrivatePump,
         mark: &MarkPriceUpdate,
         snapshot_at: Instant,
+        guard: Option<SubmissionGuard<'_>>,
     ) -> Option<i64> {
         let start = Instant::now();
         let before = Utc::now().timestamp_millis();
@@ -342,7 +348,8 @@ impl BinanceFuturesDemoAccount {
         // Check the last available local stream/clock boundary immediately
         // before I/O. Neither this nor REST implies exchange atomicity.
         pump.quiet().ok()?;
-        if snapshot_at.elapsed() > Duration::from_secs(5)
+        if check_submission(guard).is_err()
+            || snapshot_at.elapsed() > Duration::from_secs(5)
             || !(-2000..=5000).contains(
                 &Utc::now()
                     .signed_duration_since(mark.timestamp)
@@ -385,10 +392,29 @@ impl BinanceFuturesDemoAccount {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SubmissionGuard<'a> {
+    deadline: Instant,
+    stop: &'a watch::Receiver<bool>,
+}
+
+fn check_submission(guard: Option<SubmissionGuard<'_>>) -> Result<(), DemoDispatchError> {
+    if let Some(guard) = guard {
+        if *guard.stop.borrow() || guard.stop.has_changed().is_err() {
+            return Err(DemoDispatchError::Draining);
+        }
+        if Instant::now() >= guard.deadline {
+            return Err(DemoDispatchError::DecisionDeadline);
+        }
+    }
+    Ok(())
+}
+
 const STREAM_CAPACITY: usize = 64;
 struct PrivatePump {
     scope: DemoUserScope,
     events: mpsc::Receiver<DemoPrivateObservation>,
+    staged: Option<DemoPrivateObservation>,
     task: JoinHandle<()>,
 }
 impl PrivatePump {
@@ -407,14 +433,24 @@ impl PrivatePump {
         Self {
             scope,
             events,
+            staged: None,
             task,
         }
     }
+    /// Only receive and retain the next event; cancellation before receipt
+    /// is safe. Once received there is no further await before staging it.
+    async fn stage(&mut self) -> bool {
+        if self.staged.is_none() {
+            self.staged = self.events.recv().await;
+        }
+        self.staged.is_some()
+    }
+
     fn quiet(&self) -> Result<(), DemoDispatchError> {
         if self.task.is_finished() || self.events.is_closed() {
             return Err(DemoDispatchError::Stream);
         }
-        if !self.events.is_empty() {
+        if self.staged.is_some() || !self.events.is_empty() {
             return Err(DemoDispatchError::Pending);
         }
         Ok(())
@@ -638,6 +674,28 @@ impl DemoDispatchSession {
         &mut self,
         intent: &OrderIntent,
     ) -> Result<DemoDispatchOutcome, DemoDispatchError> {
+        self.dispatch_bounded(intent, None).await
+    }
+
+    /// Strategy-specific dispatch: the local decision deadline must still
+    /// hold at the actual one-shot POST boundary, not just before preflight.
+    /// An expiry after preparation retains the durable unresolved marker.
+    pub async fn dispatch_before(
+        &mut self,
+        intent: &OrderIntent,
+        deadline: Instant,
+        stop: &watch::Receiver<bool>,
+    ) -> Result<DemoDispatchOutcome, DemoDispatchError> {
+        self.dispatch_bounded(intent, Some(SubmissionGuard { deadline, stop }))
+            .await
+    }
+
+    async fn dispatch_bounded(
+        &mut self,
+        intent: &OrderIntent,
+        guard: Option<SubmissionGuard<'_>>,
+    ) -> Result<DemoDispatchOutcome, DemoDispatchError> {
+        check_submission(guard)?;
         if self.ended {
             return Err(DemoDispatchError::Ended);
         }
@@ -650,7 +708,7 @@ impl DemoDispatchSession {
         self.pump.quiet()?;
         // A cancellation at any await after this point must prevent reuse.
         self.ended = true;
-        let result = self.dispatch_inner(intent).await;
+        let result = self.dispatch_inner(intent, guard).await;
         if result.is_ok() {
             self.ended = false;
         }
@@ -660,6 +718,7 @@ impl DemoDispatchSession {
     async fn dispatch_inner(
         &mut self,
         intent: &OrderIntent,
+        guard: Option<SubmissionGuard<'_>>,
     ) -> Result<DemoDispatchOutcome, DemoDispatchError> {
         if self.lease.phase() == FuturesDemoOwnershipPhase::Observing {
             self.lease
@@ -682,6 +741,7 @@ impl DemoDispatchSession {
             .await
             .map_err(DemoDispatchError::Settled)?;
         let snapshot_at = Instant::now();
+        check_submission(guard)?;
         self.pump.quiet()?;
         let mark = self.account.dispatch_mark(&self.policy.symbol).await?;
         let now = Utc::now();
@@ -694,6 +754,7 @@ impl DemoDispatchSession {
             &mark,
             now,
         )?;
+        check_submission(guard)?;
         let order = make_order(intent, now);
         self.lease
             .prepare_oms_order(&order)
@@ -712,6 +773,7 @@ impl DemoDispatchSession {
             .await
             .map_err(|_| DemoDispatchError::Durable)?;
         self.pump.quiet()?;
+        check_submission(guard)?;
         // The REST preflight/DB transaction took time. Never send an
         // already expired mark or silently round the prepared order.
         admit(
@@ -725,7 +787,7 @@ impl DemoDispatchSession {
         )?;
         let ack = self
             .account
-            .dispatch_once(&order, &self.pump, &mark, snapshot_at)
+            .dispatch_once(&order, &self.pump, &mark, snapshot_at, guard)
             .await;
         if let Some(pending) = &mut self.pending {
             pending.ack = ack;
@@ -739,12 +801,15 @@ impl DemoDispatchSession {
         })
     }
 
-    /// Wait on a cancellation-safe channel, then process the observation
-    /// through the owned REST/transaction path. Account deltas may precede
-    /// the order event; their latest fields are checked at settlement.
-    pub async fn next_update(&mut self) -> Result<DemoSessionUpdate, DemoDispatchError> {
+    /// Cancellation-safe readiness only. Do not select against the
+    /// subsequent reconciliation future: receiving an event and performing
+    /// owned REST/OMS work are deliberately separate operations.
+    pub async fn stage_next_update(&mut self) -> Result<(), DemoDispatchError> {
         if self.ended {
             return Err(DemoDispatchError::Ended);
+        }
+        if self.pump.staged.is_some() {
+            return Ok(());
         }
         if !self.draining
             && self
@@ -755,36 +820,52 @@ impl DemoDispatchSession {
             self.draining = true;
             return Err(DemoDispatchError::OrderDeadline);
         }
-        if self.pump.task.is_finished() || self.pump.events.is_closed() {
+        if self.pump.healthy().is_err() {
             self.ended = true;
             return Err(DemoDispatchError::Stream);
         }
-        let event = if let Some(pending) = &self.pending {
+        let received = if let Some(pending) = &self.pending {
             let remaining = if self.draining {
                 Duration::from_secs(30)
             } else {
                 Duration::from_secs(120).saturating_sub(pending.started_at.elapsed())
             };
-            match tokio::time::timeout(remaining, self.pump.events.recv()).await {
-                Ok(event) => event,
+            match tokio::time::timeout(remaining, self.pump.stage()).await {
+                Ok(received) => received,
                 Err(_) => {
                     self.draining = true;
                     return Err(DemoDispatchError::OrderDeadline);
                 }
             }
         } else {
-            self.pump.events.recv().await
+            self.pump.stage().await
         };
-        let Some(event) = event else {
+        if !received {
             self.ended = true;
             return Err(DemoDispatchError::Stream);
-        };
+        }
+        Ok(())
+    }
+
+    /// Consume exactly the staged private event. Cancellation during this
+    /// operation poisons the session, just as in the original next_update.
+    pub async fn process_staged_update(&mut self) -> Result<DemoSessionUpdate, DemoDispatchError> {
+        if self.ended {
+            return Err(DemoDispatchError::Ended);
+        }
+        let event = self.pump.staged.take().ok_or(DemoDispatchError::Pending)?;
         self.ended = true;
+        self.pump.healthy()?;
         let result = self.process(event).await;
         if result.is_ok() {
             self.ended = false;
         }
         result
+    }
+
+    pub async fn next_update(&mut self) -> Result<DemoSessionUpdate, DemoDispatchError> {
+        self.stage_next_update().await?;
+        self.process_staged_update().await
     }
 
     async fn process(
@@ -942,6 +1023,16 @@ impl DemoDispatchSession {
             account,
             terminal,
         })
+    }
+
+    /// Local drain completion only. An armed lease must still be retained
+    /// for authenticated recovery even if no pending order remains.
+    pub fn drain_quiet(&self) -> Result<bool, DemoDispatchError> {
+        if !self.draining || self.ended {
+            return Err(DemoDispatchError::Ended);
+        }
+        self.pump.healthy()?;
+        Ok(self.pending.is_none() && self.pump.staged.is_none() && self.pump.events.is_empty())
     }
 
     /// Only a never-armed observation session may release its marker.
@@ -1272,6 +1363,7 @@ mod tests {
             )
             .unwrap(),
             events,
+            staged: None,
             task: tokio::spawn(std::future::pending::<()>()),
         };
         assert_eq!(pump.quiet(), Ok(()));
@@ -1289,5 +1381,81 @@ mod tests {
         assert_eq!(pump.quiet(), Err(DemoDispatchError::Pending));
         drop(sender);
         assert_eq!(pump.quiet(), Err(DemoDispatchError::Stream));
+    }
+
+    #[test]
+    fn submission_guard_refuses_expiry_stop_and_closed_controller() {
+        let (tx, rx) = watch::channel(false);
+        let guard = SubmissionGuard {
+            deadline: Instant::now() + Duration::from_secs(30),
+            stop: &rx,
+        };
+        assert_eq!(check_submission(Some(guard)), Ok(()));
+        assert_eq!(
+            check_submission(Some(SubmissionGuard {
+                deadline: Instant::now(),
+                ..guard
+            })),
+            Err(DemoDispatchError::DecisionDeadline)
+        );
+        tx.send(true).unwrap();
+        assert_eq!(
+            check_submission(Some(guard)),
+            Err(DemoDispatchError::Draining)
+        );
+        tx.send(false).unwrap();
+        drop(tx);
+        assert_eq!(
+            check_submission(Some(guard)),
+            Err(DemoDispatchError::Draining)
+        );
+        assert_eq!(check_submission(None), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn canceled_readiness_and_repeated_staging_do_not_lose_or_reorder_events() {
+        let (sender, events) = mpsc::channel(2);
+        let mut pump = PrivatePump {
+            scope: DemoUserScope::new(
+                "DemoApiKeyFixture123456789",
+                "BTCUSDT",
+                MarginMode::Isolated,
+            )
+            .unwrap(),
+            events,
+            staged: None,
+            task: tokio::spawn(std::future::pending::<()>()),
+        };
+        tokio::select! {
+            biased;
+            _ = pump.stage() => panic!("empty channel staged an event"),
+            _ = tokio::task::yield_now() => {},
+        }
+        assert!(pump.staged.is_none());
+        assert_eq!(pump.quiet(), Ok(()));
+        for ms in [NOW, NOW + 1] {
+            sender
+                .try_send(DemoPrivateObservation {
+                    event_ms: ms,
+                    transaction_ms: ms,
+                    event: DemoPrivateEvent::Account(DemoAccountDelta {
+                        reason: DemoAccountReason::Order,
+                        balance: None,
+                        position: None,
+                    }),
+                })
+                .unwrap();
+        }
+        assert!(pump.stage().await);
+        assert!(pump.stage().await);
+        assert_eq!(pump.staged.as_ref().unwrap().event_ms, NOW);
+        assert_eq!(pump.events.len(), 1);
+        assert_eq!(pump.quiet(), Err(DemoDispatchError::Pending));
+        assert_eq!(pump.staged.take().unwrap().event_ms, NOW);
+        assert!(pump.stage().await);
+        assert!(pump.events.is_empty());
+        assert_eq!(pump.quiet(), Err(DemoDispatchError::Pending));
+        assert_eq!(pump.staged.take().unwrap().event_ms, NOW + 1);
+        assert_eq!(pump.quiet(), Ok(()));
     }
 }
