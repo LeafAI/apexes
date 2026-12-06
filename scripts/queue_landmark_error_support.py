@@ -128,13 +128,29 @@ def reconcile_distribution(total, parts):
         require(total[key] == expected, "landmark timing partition extrema mismatch")
 
 
-def reconcile(total, parts):
-    for key in ("matched_crossings","matched_observed_crossing_sum_ns",
-                "matched_predicted_crossing_sum_ns","matched_predicted_minus_observed_sum_ns",
-                "matched_absolute_error_sum_ns","matched_squared_error_sum_ns2","neither_crossed"):
+MATCHED_FIELDS = ("matched_crossings", "matched_observed_crossing_sum_ns",
+                  "matched_predicted_crossing_sum_ns", "matched_predicted_minus_observed_sum_ns",
+                  "matched_absolute_error_sum_ns", "matched_squared_error_sum_ns2")
+
+
+def reconcile_matched(total, parts):
+    """Reconcile the matched cohort independently of censored support."""
+    for key in MATCHED_FIELDS:
         require(total[key] == sum(p[key] for p in parts),
                 "landmark timing partition sum mismatch")
-    for field,keys in (("matched_error_magnitude_by_direction",DIRECTIONS),
-                       ("one_sided_censored_lower_bound_magnitude",ONE_SIDED)):
-        for key in keys:
-            reconcile_distribution(total[field][key],[p[field][key] for p in parts])
+    for key in DIRECTIONS:
+        reconcile_distribution(total["matched_error_magnitude_by_direction"][key],
+                               [p["matched_error_magnitude_by_direction"][key] for p in parts])
+
+
+def reconcile(total, parts):
+    reconcile_matched(total, parts)
+    require(total["neither_crossed"] == sum(p["neither_crossed"] for p in parts),
+            "landmark timing partition sum mismatch")
+    for key in ONE_SIDED:
+        reconcile_distribution(total["one_sided_censored_lower_bound_magnitude"][key],
+                               [p["one_sided_censored_lower_bound_magnitude"][key] for p in parts])
+
+
+def matched_projection(value):
+    return {key: value[key] for key in (*MATCHED_FIELDS, "matched_error_magnitude_by_direction")}
