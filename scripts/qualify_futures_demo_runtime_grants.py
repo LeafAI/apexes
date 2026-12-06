@@ -6,6 +6,7 @@ developer. Hosted mode uses only the disposable CI service at 127.0.0.1:5432
 and the real compiled operator. Never connects to an authenticated venue.
 """
 import argparse
+from decimal import Decimal
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ import uuid
 
 import qualify_futures_demo_binary_evidence as q
 import review_futures_demo_operator as reviewer
+import stage_futures_demo_native as native_stage
 
 SCRIPT = Path(__file__).resolve().with_name("grant_futures_demo_runtime.sql")
 TABLES = (
@@ -174,6 +176,140 @@ class Fixture:
         else:
             require(not out and err, "unsafe runtime must refuse")
 
+    def recovery_snapshot(self):
+        # Record all inspected rows and the two journal sequence values from
+        # the disposable administrator connection before and after the child.
+        return self.psql(f"""SELECT jsonb_build_object(
+            'owner', (SELECT jsonb_agg(to_jsonb(r)) FROM {SCHEMA}.futures_demo_owner r),
+            'baseline', (SELECT jsonb_agg(to_jsonb(r)) FROM {SCHEMA}.futures_demo_startup_baseline r),
+            'orders', (SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM {SCHEMA}.orders r),
+            'fills', (SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM {SCHEMA}.fills r),
+            'terminal_sequence', (SELECT to_jsonb(r) FROM {SCHEMA}.oms_terminal_delivery_seq r),
+            'fill_sequence', (SELECT to_jsonb(r) FROM {SCHEMA}.fills_delivery_seq_seq r))""")
+
+    def inspect_recovery(self, success=True):
+        binary, directory, selected, env = self.real
+        runtime_env = {"APEXES_FUTURES_DEMO_DATABASE_URL":
+                       env["APEXES_FUTURES_DEMO_DATABASE_URL"]}
+        before = self.recovery_snapshot()
+        acl = self.acl()
+        out, err, _ = q.run(binary, directory, ["inspect-recovery", *selected[:9]],
+                           0 if success else 1, runtime_env)
+        require(self.recovery_snapshot() == before and self.acl() == acl,
+                "inspection changed the original journal, sequence or ACL")
+        if not success:
+            require(not out and err, "unsafe inspection must refuse")
+            return None
+        require(not err, "inspect-recovery stderr")
+        report = reviewer.decode_artifact(out)
+        identity = report["identity"]
+        require(report["recovery_report_version"] == "apexes-futures-demo-native-recovery-v1"
+                and report["action"] == "inspect-recovery"
+                and identity["owner_sha256"] == self.owner
+                and identity["product"] == q.PRODUCT and identity["schema"] == SCHEMA
+                and identity["plan_sha256"] == selected[8]
+                and identity["runtime_database_sha256"] == selected[6]
+                and report["database_snapshot_only"] is True, "recovery identity")
+        for key in ("owner_marker_changed", "ownership_reserved", "exchange_verified",
+                    "strategy_execution_enabled", "authenticated_demo_qualification_claimed",
+                    "ownership_release_authorized", "resume_authorized", "automatic_restart_allowed"):
+            require(report[key] is False, "unexpected recovery authority")
+        # Re-run the actual staged native binary with only the runtime role.
+        # No Cargo, credential, exchange, or migration environment.
+        install = directory / "native-recovery"
+        if not install.exists():
+            digest = hashlib.sha256()
+            with binary.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            self.native_recovery_pin = digest.hexdigest()
+            native_stage.stage(binary, self.native_recovery_pin, install,
+                               Path(__file__).resolve().parent)
+        run = subprocess.run(
+            [sys.executable, "-B", str(install / native_stage.LAUNCHER),
+             "--binary-sha256", self.native_recovery_pin, "inspect-recovery", *selected[:9]],
+            cwd=directory, env={"HOME": str(directory), "PATH": "/nonexistent", **runtime_env},
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+        require(run.returncode == 0 and run.stdout == out and not run.stderr,
+                "staged recovery output changed")
+        require(self.recovery_snapshot() == before and self.acl() == acl,
+                "staged recovery changed journal or privileges")
+        return report
+
+    def exercise_recovery(self):
+        report = self.inspect_recovery()
+        require(report["phase"] == "idle" and report["epoch"] == 0
+                and report["session_id"] is None and report["startup_baseline"] is None
+                and report["pending_order"] is None and not report["orders"],
+                "fresh idle recovery evidence")
+        self.grant_sql(f"GRANT UPDATE ON TABLE {SCHEMA}.orders TO {ident(self.runtime)}")
+        self.inspect_recovery(False)
+        self.grant_sql(f"REVOKE UPDATE ON TABLE {SCHEMA}.orders FROM {ident(self.runtime)}")
+        self.apply()
+        # All mutations below are synthetic fixture setup on the isolated CI
+        # database, not operator transitions or venue actions.
+        session = str(uuid.uuid4())
+        self.grant_sql(f"UPDATE {SCHEMA}.futures_demo_owner SET epoch=1,phase='observing',"
+                       f"session_id='{session}'")
+        report = self.inspect_recovery()
+        require(report["phase"] == "observing" and report["epoch"] == 1
+                and report["session_id"] == session and report["startup_baseline"] is None
+                and not report["orders"], "observing marker evidence")
+        self.check_runtime(False)
+        first, fill, pending = (str(uuid.uuid4()) for _ in range(3))
+        self.grant_sql(f"""UPDATE {SCHEMA}.futures_demo_owner SET phase='execution_unresolved';
+            INSERT INTO {SCHEMA}.futures_demo_startup_baseline
+            VALUES(true,'{self.owner}',1,'{session}',250.25,200.125,
+                (extract(epoch from now())*1000)::bigint);
+            INSERT INTO {SCHEMA}.orders(id,exchange_order_id,symbol,venue,asset_class,side,
+                order_type,quantity,leverage,margin_mode,filled_quantity,status,created_at,
+                updated_at,submission_state,reduce_only,terminal_delivery_seq)
+            VALUES('{first}','42','BTCUSDT','Binance','Perpetual','Buy','Market',0.01,2,
+                'Isolated',0.01,'Filled',now()-interval '2 seconds',now()-interval '1 second',
+                'Accepted',false,nextval('{SCHEMA}.oms_terminal_delivery_seq')),
+                ('{pending}','43','BTCUSDT','Binance','Perpetual','Sell','Market',0.01,2,
+                'Isolated',0,'New',now(),now(),'Accepted',true,NULL);
+            INSERT INTO {SCHEMA}.fills(id,order_id,exchange_trade_id,symbol,venue,side,
+                price,quantity,fee,fee_currency,filled_at,futures_realized_pnl_usdt)
+            VALUES('{fill}','{first}','100','BTCUSDT','Binance','Buy',
+                50000,0.01,0.05,'USDT',now()-interval '1 second',0);""")
+        report = self.inspect_recovery()
+        require(report["phase"] == "execution_unresolved" and report["epoch"] == 1
+                and report["session_id"] == session and report["pending_order"] == pending,
+                "unresolved owner evidence")
+        require(Decimal(report["signed_quantity"]) == Decimal("0.01")
+                and Decimal(report["realized_pnl_usdt"]) == 0
+                and Decimal(report["fees_usdt"]) == Decimal("0.05"),
+                "durable accounting projection")
+        baseline = report["startup_baseline"]
+        require(baseline["owner_sha256"] == self.owner and baseline["epoch"] == 1
+                and baseline["session_id"] == session
+                and Decimal(baseline["wallet_usdt"]) == Decimal("250.25")
+                and Decimal(baseline["available_usdt"]) == Decimal("200.125"),
+                "original startup baseline evidence")
+        one, two = report["orders"]
+        require(one["client_order_id"] == first and one["status"] == "Filled"
+                and one["exchange_order_id"] == "42" and one["reduce_only"] is False
+                and Decimal(one["filled_quantity"]) == Decimal("0.01")
+                and two["client_order_id"] == pending and two["status"] == "New"
+                and two["exchange_order_id"] == "43" and two["reduce_only"] is True
+                and two["fills"] == [], "durable order evidence")
+        trade, = one["fills"]
+        require(trade["fill_id"] == fill and trade["exchange_trade_id"] == 100
+                and Decimal(trade["quantity"]) == Decimal("0.01")
+                and Decimal(trade["price"]) == Decimal("50000")
+                and Decimal(trade["fee_usdt"]) == Decimal("0.05")
+                and Decimal(trade["realized_pnl_usdt"]) == 0,
+                "durable fill evidence")
+        # An incompatible original marker must refuse; restore only in this
+        # disposable test fixture so cleanup cannot affect any other schema.
+        self.grant_sql(f"UPDATE {SCHEMA}.futures_demo_owner SET owner_sha256='{'b'*64}'")
+        self.inspect_recovery(False)
+        self.grant_sql(f"UPDATE {SCHEMA}.futures_demo_owner SET owner_sha256='{self.owner}'")
+        self.check_runtime(False)
+        require(self.state() == "1:execution_unresolved:false",
+                "inspection released armed marker")
+
     def apply(self, success=True, **overrides):
         args = {"database_name": self.db, "database_oid": self.oid,
                 "schema_name": SCHEMA, "migration_role": self.migration,
@@ -328,10 +464,13 @@ def exercise(fixture, real=False):
         f.apply()
         f.check_runtime(True)
         require(f.state() == "0:idle:true", "runtime preflight changed owner")
+        f.exercise_recovery()
     return {"real_postgres_acl_matrix_verified": True,
             "compiled_operator_provision_and_preflight_verified": real,
+            "compiled_native_recovery_inspection_verified": real,
             "wrong_selection_and_unsafe_grants_refused": True,
             "owner_epoch_unchanged": True,
+            "recovery_inspection_nonmutating": real,
             "authenticated_demo_qualification_claimed": False}
 
 
