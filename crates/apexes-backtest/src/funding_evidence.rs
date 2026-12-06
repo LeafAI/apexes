@@ -11,6 +11,28 @@ use sha2::Digest;
 
 pub const MAX_FUNDING_SETTLEMENTS: usize = 65_536;
 
+/// Reconstruct the exact cash flow from the retained position, price and
+/// rate. This applies to fixed-rate simulation as well as observed funding;
+/// source qualification is a separate concern. Checked arithmetic makes a
+/// malformed or precision-losing receipt fail closed.
+fn validate_movement_arithmetic(movement: &FundingSettlement) -> Result<(), ObservationError> {
+    let facts = &movement.movement;
+    let notional = facts
+        .position_quantity
+        .abs()
+        .checked_mul(facts.valuation_price);
+    let balance_delta = facts
+        .position_quantity
+        .checked_mul(facts.valuation_price)
+        .and_then(|value| value.checked_mul(facts.rate_bps))
+        .and_then(|value| value.checked_div(rust_decimal::Decimal::from(10_000)))
+        .and_then(|value| rust_decimal::Decimal::ZERO.checked_sub(value));
+    if notional != Some(facts.notional) || balance_delta != Some(facts.balance_delta) {
+        return Err(ObservationError::Mismatch);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FundingSettlementEvidence {
@@ -205,12 +227,14 @@ impl FundingSettlementEvidence {
             }
         }
         let mut previous_rate: Option<(DateTime<Utc>, String)> = None;
+        let mut rate_keys = std::collections::HashSet::new();
         for observation in &self.rate_observations {
             let key = (observation.event_time, observation.symbol.clone());
             observation
                 .validate(scope)
                 .map_err(|_| ObservationError::Time)?;
             if observation.event_time > through
+                || !rate_keys.insert(key.clone())
                 || previous_rate
                     .as_ref()
                     .is_some_and(|previous| previous > &key)
@@ -220,6 +244,7 @@ impl FundingSettlementEvidence {
             previous_rate = Some(key);
         }
         let mut previous: Option<(DateTime<Utc>, DateTime<Utc>, String)> = None;
+        let mut settlement_keys = std::collections::HashSet::new();
         for settlement in &self.settlements {
             let m = &settlement.movement;
             let key = (
@@ -249,10 +274,12 @@ impl FundingSettlementEvidence {
                 || m.rate_bps.abs() > rust_decimal::Decimal::from(10_000)
                 || (self.source_id.is_some()
                     != (m.price_source == FundingPriceSource::ObservedSettlement))
+                || !settlement_keys.insert((settlement.boundary, m.symbol.as_str()))
                 || previous.as_ref().is_some_and(|p| p >= &key)
             {
                 return Err(ObservationError::Time);
             }
+            validate_movement_arithmetic(settlement)?;
             previous = Some(key);
         }
         Ok(())
@@ -342,10 +369,126 @@ mod tests {
     }
 
     #[test]
+    fn retained_fixed_rate_evidence_reconstructs_exact_notional_and_cash_flow() {
+        let mut settlement = sample();
+        settlement.movement.price_source = FundingPriceSource::Mark;
+        let evidence = |settlement| FundingSettlementEvidence {
+            source_id: None,
+            source_sha256: None,
+            source_receipt: None,
+            rate_observations: vec![],
+            settlements: vec![settlement],
+        };
+        evidence(settlement.clone())
+            .validate(settlement.observed_at)
+            .unwrap();
+
+        let mut wrong_notional = settlement.clone();
+        wrong_notional.movement.notional += Decimal::ONE;
+        assert!(
+            evidence(wrong_notional)
+                .validate(settlement.observed_at)
+                .is_err()
+        );
+
+        let mut wrong_delta = settlement.clone();
+        wrong_delta.movement.balance_delta += Decimal::ONE;
+        assert!(
+            evidence(wrong_delta)
+                .validate(settlement.observed_at)
+                .is_err()
+        );
+
+        let mut wrong_quantity = settlement.clone();
+        wrong_quantity.movement.position_quantity = -wrong_quantity.movement.position_quantity;
+        assert!(
+            evidence(wrong_quantity)
+                .validate(settlement.observed_at)
+                .is_err()
+        );
+
+        let mut wrong_rate = settlement.clone();
+        wrong_rate.movement.rate_bps = Decimal::ZERO;
+        assert!(
+            evidence(wrong_rate)
+                .validate(settlement.observed_at)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn retained_fixed_rate_evidence_rejects_checked_arithmetic_overflow() {
+        let mut settlement = sample();
+        settlement.movement.position_quantity = Decimal::MAX;
+        settlement.movement.valuation_price = Decimal::MAX;
+        settlement.movement.notional = Decimal::MAX;
+        settlement.movement.balance_delta = Decimal::ZERO;
+        let evidence = FundingSettlementEvidence {
+            source_id: None,
+            source_sha256: None,
+            source_receipt: None,
+            rate_observations: vec![],
+            settlements: vec![settlement.clone()],
+        };
+        assert!(evidence.validate(settlement.observed_at).is_err());
+    }
+
+    #[test]
+    fn retained_evidence_rejects_duplicate_settlement_and_rate_identities() {
+        let mut first = sample();
+        first.movement.price_source = FundingPriceSource::Mark;
+        let mut duplicate = first.clone();
+        duplicate.observed_at += chrono::TimeDelta::seconds(1);
+        let settlements = FundingSettlementEvidence {
+            source_id: None,
+            source_sha256: None,
+            source_receipt: None,
+            rate_observations: vec![],
+            settlements: vec![first.clone(), duplicate],
+        };
+        assert!(
+            settlements
+                .validate(first.observed_at + chrono::TimeDelta::seconds(1))
+                .is_err()
+        );
+
+        let mut observation = crate::funding_attribution::FundingRateObservationEvidence {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            event_time: first.boundary - chrono::TimeDelta::seconds(1),
+            received_at: first.boundary,
+            next_funding_time: first.boundary,
+            mark_price: dec!(50000),
+            rate: dec!(0.0001),
+            source_id: "binance-usdm-mark-price-1s".into(),
+            source_payload_sha256: String::new(),
+            source_payload: String::new(),
+        };
+        let payload = format!(
+            r#"{{"stream":"btcusdt@markPrice@1s","data":{{"e":"markPriceUpdate","s":"BTCUSDT","E":{},"p":"50000","r":"0.0001","T":{}}}}}"#,
+            observation.event_time.timestamp_millis(),
+            observation.next_funding_time.timestamp_millis()
+        );
+        observation.source_payload_sha256 =
+            format!("{:x}", sha2::Sha256::digest(payload.as_bytes()));
+        observation.source_payload = payload;
+        let evidence = FundingSettlementEvidence {
+            source_id: None,
+            source_sha256: None,
+            source_receipt: None,
+            rate_observations: vec![observation.clone(), observation],
+            settlements: vec![],
+        };
+        assert!(evidence.validate(first.observed_at).is_err());
+    }
+
+    #[test]
     fn fixed_rate_evidence_allows_mark_and_entry_fallback_sources() {
         let mut mark = sample();
         mark.movement.price_source = FundingPriceSource::Mark;
         let mut fallback = sample();
+        fallback.boundary += chrono::TimeDelta::hours(8);
+        fallback.observed_at += chrono::TimeDelta::hours(8);
         fallback.movement.price_source = FundingPriceSource::EntryFallback;
         let evidence = FundingSettlementEvidence {
             source_id: None,
@@ -355,8 +498,7 @@ mod tests {
             settlements: vec![mark.clone(), fallback.clone()],
         };
         // Both facts are retained without asserting external source provenance.
-        let mut ordered = evidence;
-        ordered.settlements[1].observed_at += chrono::TimeDelta::seconds(1);
+        let ordered = evidence;
         ordered
             .validate(ordered.settlements[1].observed_at)
             .unwrap();
