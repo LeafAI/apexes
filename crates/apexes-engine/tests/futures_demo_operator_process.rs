@@ -772,7 +772,7 @@ fn setup_actions_require_all_independent_confirmations_before_environment() {
         (KEY, FAKE_KEY),
         (SECRET, FAKE_SECRET),
     ];
-    for action in ["observe", "provision"] {
+    for action in ["observe", "provision", "inspect-recovery"] {
         f.parser_refuses(&f.action(action));
         let args = f.confirmed(action, &plan);
         for flag in [
@@ -853,7 +853,7 @@ fn setup_actions_refuse_migration_only_plan_drift_with_same_owner_and_runtime() 
         original["runtime_database_sha256"]
     );
     assert_ne!(updated, original);
-    for action in ["provision", "observe"] {
+    for action in ["provision", "observe", "inspect-recovery"] {
         let old = f.confirmed(action, &original);
         f.refuse(&old, &[], "execution confirmation differs");
         let new = f.confirmed(action, &updated);
@@ -881,15 +881,16 @@ fn setup_actions_reject_changed_risk_and_source_and_reformatted_plan_bytes() {
     let original = f.plan();
     let observe = f.confirmed("observe", &original);
     let provision = f.confirmed("provision", &original);
+    let recovery = f.confirmed("inspect-recovery", &original);
     let mut changed = f.raw.clone();
     changed["max_order_notional_usdt"] = json!("51");
     f.write(&changed);
-    for args in [&observe, &provision] {
+    for args in [&observe, &provision, &recovery] {
         f.refuse(args, &[], "execution confirmation differs");
     }
     f.write(&f.raw);
     let compact = sha(&serde_json::to_vec(&original).unwrap());
-    for mut args in [observe.clone(), provision.clone()] {
+    for mut args in [observe.clone(), provision.clone(), recovery.clone()] {
         change(&mut args, "--confirm-plan-sha256", &compact);
         f.refuse(&args, &[], "execution confirmation differs");
     }
@@ -898,9 +899,40 @@ fn setup_actions_reject_changed_risk_and_source_and_reformatted_plan_bytes() {
         "function on_market_event(event, ctx) { return []; } // changed",
     )
     .unwrap();
-    for args in [&observe, &provision] {
+    for args in [&observe, &provision, &recovery] {
         f.refuse(args, &[], "strategy path or source digest is invalid");
     }
+}
+
+#[test]
+fn recovery_reads_only_original_runtime_url_and_never_falls_back_to_venue_or_migration() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    let args = f.confirmed("inspect-recovery", &plan);
+    let url = f.database();
+    let foreign_env = [
+        (MIGRATION, url.as_str()),
+        ("DATABASE_URL", url.as_str()),
+        (KEY, FAKE_KEY),
+        (SECRET, FAKE_SECRET),
+        (RELAY, FAKE_RELAY),
+    ];
+    f.refuse(
+        &args,
+        &foreign_env,
+        "missing APEXES_FUTURES_DEMO_DATABASE_URL",
+    );
+    let mut extra = args.clone();
+    extra.extend(["--confirm-migration-db-sha256".into(), "invalid".into()]);
+    f.parser_refuses(&extra);
+    let mut extra = args.clone();
+    extra.extend(["--resume".into(), "true".into()]);
+    f.parser_refuses(&extra);
+    let malformed = "postgresql://fixture:synthetic_password@127.0.0.1:99999/unreachable_fixture";
+    let result = f.invoke(&args, &[(RUNTIME, malformed)]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    assert!(result.stderr.contains("Futures demo operator refused"));
 }
 
 #[test]

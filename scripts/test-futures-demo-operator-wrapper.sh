@@ -74,4 +74,12 @@ bash "$WRAPPER" provision 'config files/plan.json' "${setup_flags[@]}" --confirm
 mapfile -t args < "$APEXES_TEST_ARGV"
 [[ "${args[7]}" == provision && "${args[8]}" == "$TMP/config files/plan.json" ]]
 [[ "${args[*]:9}" == "${setup_flags[*]} --confirm-migration-db-sha256 migration" ]]
+refuse inspect-recovery 'config files/plan.json'
+refuse inspect-recovery 'config files/plan.json' "${setup_flags[@]}" --confirm-migration-db-sha256 migration
+refuse inspect-recovery 'config files/plan.json' "${setup_flags[@]}" --max-orders 1
+refuse inspect-recovery 'config files/plan.json' "${setup_flags[@]}" --confirm-plan-sha256 duplicate
+bash "$WRAPPER" inspect-recovery 'config files/plan.json' "${setup_flags[@]}"
+mapfile -t args < "$APEXES_TEST_ARGV"
+[[ "${args[7]}" == inspect-recovery && "${args[8]}" == "$TMP/config files/plan.json" ]]
+[[ "${args[*]:9}" == "${setup_flags[*]}" ]]
 echo 'Futures demo wrapper argument boundary passed (fake cargo)'

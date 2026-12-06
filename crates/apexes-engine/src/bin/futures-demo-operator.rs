@@ -16,6 +16,9 @@ use std::{path::PathBuf, process::ExitCode};
 #[path = "futures_demo_operator/execute.rs"]
 mod execute;
 
+#[path = "futures_demo_operator/recovery.rs"]
+mod recovery;
+
 const PRODUCT: &str = "binance-usdm-demo";
 const RUNTIME_URL: &str = "APEXES_FUTURES_DEMO_DATABASE_URL";
 const MIGRATION_URL: &str = "APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL";
@@ -45,6 +48,8 @@ enum Action {
     Provision(ProvisionArgs),
     /// Claim and verify flat startup, then finish a never-armed read-only session.
     Observe(PlanConfirmation),
+    /// Inspect the original durable owner and journal without exchange access or mutation.
+    InspectRecovery(PlanConfirmation),
     /// Validate exact plan and execution selection offline, without credentials or ownership.
     PrepareExecute(execute::ExecuteArgs),
     /// Inspect the selected runtime claim prerequisites without a durable claim or venue access.
@@ -53,8 +58,8 @@ enum Action {
     Execute(execute::ExecuteArgs),
 }
 
-/// Common explicit admission for every action that can change durable
-/// ownership or provision a schema. No implicit confirmation from config.
+/// Common explicit admission for owner-scoped actions.
+/// No implicit confirmation from config.
 #[derive(Args)]
 struct PlanConfirmation {
     config: PathBuf,
@@ -287,6 +292,7 @@ async fn run(action: Action) -> Result<u8, String> {
             })?;
             print(report)
         }
+        Action::InspectRecovery(args) => return recovery::inspect(args).await,
         Action::PrepareExecute(args) => return execute::prepare(args).await,
         Action::CheckRuntime(args) => return execute::check_runtime(args).await,
         Action::Execute(args) => return execute::run(args).await,
@@ -314,6 +320,10 @@ mod tests {
         assert!(Cli::try_parse_from(["futures-demo-operator", "inspect-db", "runtime"]).is_ok());
         assert!(Cli::try_parse_from(["futures-demo-operator", "observe", "plan.json"]).is_err());
         assert!(Cli::try_parse_from(["futures-demo-operator", "provision", "plan.json"]).is_err());
+        assert!(
+            Cli::try_parse_from(["futures-demo-operator", "inspect-recovery", "plan.json"])
+                .is_err()
+        );
         for args in [
             vec!["futures-demo-operator"],
             vec!["futures-demo-operator", "trade", "plan.json"],
