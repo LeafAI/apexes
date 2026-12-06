@@ -31,6 +31,8 @@ CLAIMS = crossing.CLAIMS + (
     "noninformative_censoring_verified",
     "unobserved_horizon_outcomes_inferred",
     "landmarks_optimized_on_holdout",
+    "attrition_is_noninformative",
+    "retained_cohort_is_representative",
 )
 
 
@@ -100,10 +102,121 @@ class Landmark:
         }
 
 
+# A threshold cannot become unreached in a longer fully observed window.
+# Both flags are monotone, but an entire sample can leave the eligible set.
+BITS = {"both": (True, True), "observed_only": (True, False),
+        "predicted_only": (False, True), "neither": (False, False)}
+TRANSITIONS = tuple((before, after) for before in OUTCOMES for after in OUTCOMES
+                    if all(a <= b for a, b in zip(BITS[before], BITS[after])))
+
+
+def at_horizon(observed, predicted, threshold, horizon):
+    a, b = observed[threshold], predicted[threshold]
+    return outcome(a is not None and a <= horizon,
+                   b is not None and b <= horizon)
+
+
+class AdjacentSupport:
+    """Same-cohort transitions and attrition between fixed adjacent horizons."""
+
+    def __init__(self, earlier, later):
+        require(earlier < later, "invalid adjacent horizon order")
+        self.earlier, self.later = earlier, later
+        self.transitions = {name: Counter() for name in crossing.THRESHOLDS}
+        self.attrition = {name: Counter() for name in crossing.THRESHOLDS}
+        self.retained = self.lost = self.ineligible = 0
+
+    def add(self, observed, predicted, duration):
+        if duration < self.earlier:
+            self.ineligible += 1
+            return
+        retained = duration >= self.later
+        self.retained += int(retained)
+        self.lost += int(not retained)
+        for threshold in crossing.THRESHOLDS:
+            before = at_horizon(observed, predicted, threshold, self.earlier)
+            if retained:
+                after = at_horizon(observed, predicted, threshold, self.later)
+                require((before, after) in TRANSITIONS, "nonmonotone retained crossing")
+                self.transitions[threshold][before, after] += 1
+            else:
+                # No classification at the later horizon is made, even
+                # when the threshold was reached before the earlier one.
+                self.attrition[threshold][before] += 1
+
+    def report(self, earlier, later):
+        require(earlier["horizon_ns"] == self.earlier and later["horizon_ns"] == self.later,
+                "adjacent support horizon mismatch")
+        require(self.retained == later["eligible_samples"]
+                and self.retained + self.lost == earlier["eligible_samples"]
+                and self.ineligible == earlier["excluded_short_windows"]
+                and self.ineligible + self.lost == later["excluded_short_windows"],
+                "adjacent support denominator mismatch")
+        thresholds = {}
+        for threshold in crossing.THRESHOLDS:
+            values = self.transitions[threshold]
+            removed = self.attrition[threshold]
+            require(set(values) <= set(TRANSITIONS) and set(removed) <= set(OUTCOMES)
+                    and all(type(n) is int and n >= 0 for n in (*values.values(), *removed.values())),
+                    "invalid adjacent support counts")
+            matrix = {before: {after: values[before, after]
+                               for after in OUTCOMES if (before, after) in TRANSITIONS}
+                      for before in OUTCOMES}
+            lost = {key: removed[key] for key in OUTCOMES}
+            prior = {key: sum(matrix[key].values()) for key in OUTCOMES}
+            current = {key: sum(row.get(key, 0) for row in matrix.values()) for key in OUTCOMES}
+            require(sum(prior.values()) == sum(current.values()) == self.retained
+                    and sum(lost.values()) == self.lost,
+                    "adjacent support outcome count mismatch")
+            require({key: prior[key]+lost[key] for key in OUTCOMES}
+                    == earlier["thresholds"][threshold]["paired_outcomes"]
+                    and current == later["thresholds"][threshold]["paired_outcomes"],
+                    "adjacent support landmark marginal mismatch")
+            thresholds[threshold] = {
+                "retained_transitions": matrix,
+                "retained_earlier_outcomes": prior,
+                "retained_later_outcomes": current,
+                "excluded_at_later_horizon_by_earlier_outcome": lost,
+            }
+        return {
+            "earlier_horizon_ns": self.earlier, "later_horizon_ns": self.later,
+            "retained_samples": self.retained, "excluded_between_horizons": self.lost,
+            "already_ineligible_samples": self.ineligible, "thresholds": thresholds,
+        }
+
+
+def reconcile_support(total, groups):
+    """Exact partition reconciliation of all cells, not merely marginals."""
+    require(len(total) == len(LANDMARKS)-1
+            and all(len(group) == len(total) for group in groups),
+            "adjacent support inventory mismatch")
+    for i, row in enumerate(total):
+        parts = [group[i] for group in groups]
+        for key in ("earlier_horizon_ns", "later_horizon_ns"):
+            require(all(part[key] == row[key] for part in parts),
+                    "adjacent support partition horizon mismatch")
+        for key in ("retained_samples", "excluded_between_horizons", "already_ineligible_samples"):
+            require(row[key] == sum(part[key] for part in parts),
+                    "adjacent support partition denominator mismatch")
+        for threshold in crossing.THRESHOLDS:
+            target = row["thresholds"][threshold]
+            subs = [part["thresholds"][threshold] for part in parts]
+            for before, after in TRANSITIONS:
+                require(target["retained_transitions"][before][after]
+                        == sum(part["retained_transitions"][before][after] for part in subs),
+                        "adjacent support partition transition mismatch")
+            for field in ("retained_earlier_outcomes", "retained_later_outcomes",
+                          "excluded_at_later_horizon_by_earlier_outcome"):
+                for key in OUTCOMES:
+                    require(target[field][key] == sum(part[field][key] for part in subs),
+                            "adjacent support partition marginal mismatch")
+
+
 class Cohort:
     def __init__(self):
         self.samples = 0
         self.landmarks = [Landmark(horizon) for horizon in LANDMARKS]
+        self.adjacent = [AdjacentSupport(a, b) for a, b in zip(LANDMARKS, LANDMARKS[1:])]
 
     def add(self, observed, predicted, duration):
         require(type(duration) is int and duration > 0, "invalid window")
@@ -112,6 +225,8 @@ class Cohort:
         self.samples += 1
         for point in self.landmarks:
             point.add(observed, predicted, duration)
+        for pair in self.adjacent:
+            pair.add(observed, predicted, duration)
 
     def report(self):
         rows = [point.report(self.samples) for point in self.landmarks]
@@ -121,7 +236,9 @@ class Cohort:
             previous = row["eligible_samples"]
         # Outcomes need not be monotone across horizons: the eligible set
         # changes with duration. Only threshold nesting within a row holds.
-        return {"samples": self.samples, "landmarks": rows}
+        support = [pair.report(a, b) for pair, a, b in zip(self.adjacent, rows, rows[1:])]
+        return {"samples": self.samples, "landmarks": rows,
+                "adjacent_horizon_support": support}
 
 
 def reconcile(total, groups):
@@ -147,6 +264,8 @@ def reconcile(total, groups):
             for key in ("observed_reached", "predicted_reached"):
                 require(a[key] == sum(p[key] for p in b),
                         "landmark side threshold count mismatch")
+    reconcile_support(total["adjacent_horizon_support"],
+                      [group["adjacent_horizon_support"] for group in groups])
 
 
 def diagnostics(inputs, report, market, orders):
@@ -186,6 +305,8 @@ def diagnostics(inputs, report, market, orders):
         "fixed_landmarks_ns": list(LANDMARKS),
         "short_windows_excluded_even_if_threshold_reached": True,
         "landmark_boundary_inclusive": True,
+        "adjacent_transitions_use_same_retained_samples": True,
+        "attrition_classified_only_at_earlier_horizon": True,
         "alternative_holdout_factors_evaluated": False,
         "equal_timestamp_cross_source_order_assumed": False,
         "partitions": partitions,
