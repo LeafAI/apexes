@@ -46,6 +46,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_paired_depth.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_journal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_book.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_depth_quote_transitions.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_grid.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_availability.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_payload.py -v

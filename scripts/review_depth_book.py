@@ -14,6 +14,7 @@ import sys
 
 import acquire_depth_evidence as acquisition
 import review_depth_journal as journal
+import depth_quote_transitions as quotes
 from review_queue_calibration_numeric import exact
 
 require = journal.require
@@ -112,11 +113,13 @@ class Segment:
         self.maximum_levels = {side: 0 for side in SIDES}
         self.minimum_levels = {side: MAX_BOOK_LEVELS for side in SIDES}
         self.last_top = None
+        self.quote_transitions = quotes.Segment()
         self.largest_observation_gap_ns = 0
 
     def add(self, index, stamp, seq, sides):
         top = {side: sides[side].best() for side in SIDES}
         spread = top["asks"][0]-top["bids"][0]
+        self.quote_transitions.add(top)
         require(spread > 0, "retained book is locked or crossed")
         for side in SIDES:
             count = len(sides[side].values)
@@ -159,12 +162,16 @@ def reconstruct(events, selection):
     sides = {side: Side(side) for side in SIDES}
     chain = journal.Segments(selection["market"])
     segments = []
+    quote_totals = quotes.Totals()
     active = None
     total_rows = invalidations = snapshots = increments = 0
 
     def close():
         if active is not None:
-            segments.append(active.report())
+            summary = active.report()
+            quote_totals.merge(active.quote_transitions.finish(
+                summary["events"], summary["best_price_changes"], summary["best_level_changes"]))
+            segments.append(summary)
 
     for index, event in enumerate(events):
         d, stamp, invalidation = journal.depth(event, selection["symbol"])
@@ -202,7 +209,11 @@ def reconstruct(events, selection):
                for name, side in sides.items()}
     require(sum(sum(counts.values()) for counts in changes.values()) == total_rows,
             "level operation accounting mismatch")
+    price_changes = {s:sum(segment["best_price_changes"][s] for segment in segments) for s in SIDES}
+    level_changes = {s:sum(segment["best_level_changes"][s] for segment in segments) for s in SIDES}
+    quote_report = quote_totals.report(snapshots,increments,price_changes,level_changes)
     return {
+        "quote_transitions": quote_report,
         "snapshots": snapshots, "increments": increments, "invalidations": invalidations,
         "normalized_level_rows": total_rows, "level_operations": changes, "segments": segments,
     }
