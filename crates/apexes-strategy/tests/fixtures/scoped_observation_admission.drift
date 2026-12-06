@@ -1,0 +1,33 @@
+// Intentionally does not call a time gate. The host must reject premature
+// observations before they reach any state, param or intent domain.
+export let total = 0;
+let initial = param("initial", 1);
+
+function mutate(event, ctx) {
+    total = total + 1;
+    let count = ctx.state_get("count", 0) + 1;
+    ctx.state_set("count", count);
+    let price = 10;
+    if (event.type == "trade") { price = event.price; }
+    if (event.type == "bar") { price = event.close; }
+    if (event.type == "tick") { price = event.bid_price; }
+    if (event.type == "mark_price") { price = event.mark_price; }
+    let average = ctx.indicators.sma("mean", 2, price);
+    let factor = param(event.type, 2);
+    if (average == null) { return 0; }
+    return average + count + factor + initial;
+}
+
+function on_market_event(event, ctx) {
+    let quantity = mutate(event, ctx);
+    if (quantity == 0) { return []; }
+    return [{
+        symbol: event.symbol, venue: event.venue, asset_class: "spot",
+        side: "buy", order_type: "market", quantity: quantity,
+    }];
+}
+
+function on_warmup_event(event, ctx) {
+    mutate(event, ctx);
+    return [];
+}
