@@ -111,6 +111,19 @@ impl KeyVenue {
     }
 }
 
+// Tungstenite's callback contract fixes ErrorResponse to an unboxed HTTP response.
+// This test-only callback always returns Ok after checking the handshake.
+#[allow(clippy::result_large_err)]
+fn verify_private_handshake(
+    request: &WsRequest,
+    response: WsResponse,
+) -> Result<WsResponse, ErrorResponse> {
+    assert_eq!(request.uri().path(), format!("/private/ws/{LISTEN}"));
+    assert!(request.uri().query().is_none());
+    assert!(!request.headers().contains_key("x-mbx-apikey"));
+    Ok(response)
+}
+
 /// Real server-side websocket peer and isolated listen-key REST fixture.
 /// Available only to other in-crate test modules. No production session
 /// can be constructed from this interface.
@@ -131,17 +144,9 @@ impl PrivatePeer {
         let accept = tokio::spawn(async move {
             let (tcp, peer) = listener.accept().await.unwrap();
             assert!(peer.ip().is_loopback());
-            accept_hdr_async(
-                tcp,
-                |request: &WsRequest, response: WsResponse| -> Result<WsResponse, ErrorResponse> {
-                    assert_eq!(request.uri().path(), format!("/private/ws/{LISTEN}"));
-                    assert!(request.uri().query().is_none());
-                    assert!(!request.headers().contains_key("x-mbx-apikey"));
-                    Ok(response)
-                },
-            )
-            .await
-            .unwrap()
+            accept_hdr_async(tcp, verify_private_handshake)
+                .await
+                .unwrap()
         });
         let stream = BinanceFuturesDemoUserStream::connect_inner(
             DemoUserScope::new(api, symbol, margin).unwrap(),
