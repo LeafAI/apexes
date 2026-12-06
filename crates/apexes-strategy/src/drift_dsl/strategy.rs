@@ -610,6 +610,20 @@ impl Strategy for DriftScriptStrategy {
             );
             return Vec::new();
         }
+        // Scoped recovery only admits observations available at the decision
+        // clock, independently of whether the script calls a time gate. A
+        // premature event must not reach any mutable interpreter domain.
+        // The ordinary (non-checkpoint) constructor retains legacy behavior.
+        if self.checkpoint_config.is_some()
+            && crate::event_time::TimeObservation::new(event, ctx.now).is_err()
+        {
+            tracing::error!(
+                symbol = event.symbol(),
+                venue = ?event.venue(),
+                "market observation unavailable at scoped decision clock"
+            );
+            return Vec::new();
+        }
         // The checkpoint identity includes full configured instrument metadata.
         // Never let an explicitly supplied conflicting market context warm or
         // mutate that instrument's state. Missing optional metadata remains
