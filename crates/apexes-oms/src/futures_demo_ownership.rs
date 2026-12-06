@@ -1037,7 +1037,7 @@ mod tests {
         let id = OrderId(Uuid::new_v4());
         f.seed_order(id, "Perpetual").await;
         assert!(matches!(f.claim_oms().await, Err(Error::Recovery)));
-        assert_eq!(f.row().phase, "idle");
+        assert_eq!(f.row().await.phase, "idle");
         f.cleanup().await;
     }
 
@@ -1062,7 +1062,7 @@ mod tests {
         );
         assert_eq!(lease.verify().await, Err(Error::Lease));
         drop(lease);
-        assert_eq!(f.row().phase, "execution_unresolved");
+        assert_eq!(f.row().await.phase, "execution_unresolved");
         f.cleanup().await;
     }
 
