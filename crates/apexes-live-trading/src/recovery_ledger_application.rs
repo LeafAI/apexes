@@ -11,7 +11,16 @@ use apexes_backtest::{
 use apexes_core::{AssetClass, Fill, Instrument, MarketEvent, Venue};
 use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+fn balances_match(actual: &HashMap<String, Decimal>, expected: &BTreeMap<String, Decimal>) -> bool {
+    actual
+        .iter()
+        .all(|(asset, amount)| expected.get(asset).copied().unwrap_or(Decimal::ZERO) == *amount)
+        && expected
+            .iter()
+            .all(|(asset, amount)| actual.get(asset).copied().unwrap_or(Decimal::ZERO) == *amount)
+}
 
 fn observe(
     ledger: &mut PortfolioLedger,
@@ -409,7 +418,19 @@ fn compare(
         .cloned()
         .collect();
     let mut callback_index = 0;
-    let mut ledger = PortfolioLedger::new(by_symbol.clone(), initial.into_iter().collect());
+    let mut ledger = if let Some(opening) = &capture.opening_ledger {
+        let snapshot =
+            apexes_backtest::ledger_restore::LedgerRestoreSnapshot::from_evidence(&opening.ledger)
+                .map_err(|_| E::RestoreMismatch)?;
+        let restored = PortfolioLedger::restore_from_snapshot(by_symbol.clone(), &snapshot)
+            .map_err(|_| E::RestoreMismatch)?;
+        if !balances_match(restored.balances(), &initial) {
+            return Err(E::Balance);
+        }
+        restored
+    } else {
+        PortfolioLedger::new(by_symbol.clone(), initial.clone().into_iter().collect())
+    };
     if qualify_equity {
         qualify_opening_marks(
             capture.records.first().ok_or(E::EquityMismatch)?,

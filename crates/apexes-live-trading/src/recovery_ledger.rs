@@ -449,11 +449,80 @@ pub(crate) fn compare_account_cash_flows(
 mod tests {
     use super::*;
     use crate::{EvidenceWindow, OpenOrderCoverage};
+    use apexes_backtest::observation_receipt::CapturedObservations;
     use apexes_core::{FillId, MarketType, OrderId};
-    use apexes_strategy::checkpoint::{StateCursor, StateIdentity};
+    use apexes_strategy::checkpoint::{CheckpointReceipt, StateCursor, StateIdentity};
+    use apexes_strategy::{OrderIntent, Strategy, StrategyContext};
     use chrono::{DateTime, Utc};
     use rust_decimal_macros::dec;
     use uuid::Uuid;
+
+    struct CheckpointProbe {
+        value: u64,
+        restore_enabled: bool,
+        fail_restore: bool,
+        source_sha256: Option<String>,
+    }
+
+    impl Strategy for CheckpointProbe {
+        fn on_market_event(
+            &mut self,
+            _: &apexes_core::MarketEvent,
+            _: &StrategyContext,
+        ) -> Vec<OrderIntent> {
+            Vec::new()
+        }
+
+        fn checkpoint_schema_version(&self) -> Option<u32> {
+            Some(1)
+        }
+
+        fn checkpoint_source_sha256(&self) -> Option<&str> {
+            self.source_sha256.as_deref()
+        }
+
+        fn checkpoint_payload(
+            &self,
+        ) -> Result<String, apexes_strategy::checkpoint::CheckpointError> {
+            Ok(self.value.to_string())
+        }
+
+        fn restore_checkpoint(
+            &mut self,
+            state: &apexes_strategy::checkpoint::ValidatedState<'_>,
+        ) -> Result<(), apexes_strategy::checkpoint::CheckpointError> {
+            if self.fail_restore {
+                return Err(apexes_strategy::checkpoint::CheckpointError::Payload);
+            }
+            if self.restore_enabled {
+                self.value = state
+                    .payload()
+                    .parse()
+                    .map_err(|_| apexes_strategy::checkpoint::CheckpointError::Payload)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn atomic_input<'a>(
+        bytes: &'a [u8],
+        receipt: &'a CheckpointReceipt,
+        source_sha256: Option<&'a str>,
+        predecessor: &'a CapturedObservations,
+        successor: &'a CapturedObservations,
+        instruments: &'a [Instrument],
+        fills: &'a [Fill],
+    ) -> crate::AtomicStrategyLedgerInput<'a> {
+        crate::AtomicStrategyLedgerInput::new(
+            bytes,
+            receipt,
+            source_sha256,
+            predecessor,
+            successor,
+            instruments,
+            fills,
+        )
+    }
 
     fn at(s: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000 + s, 0).unwrap()
@@ -820,6 +889,332 @@ mod tests {
             ),
             Err(LedgerContinuityError::RestoreMismatch),
         );
+
+        let identity = StateIdentity {
+            strategy: "checkpoint-probe".into(),
+            revision: "v1".into(),
+            config_sha256: "a".repeat(64),
+            scope: "spot:account-a:BTCUSDT".into(),
+            payload_version: 1,
+        };
+        let cursor = predecessor.receipt.through;
+        let checkpoint_bytes = apexes_strategy::checkpoint::capture(
+            &CheckpointProbe {
+                value: 42,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            identity.clone(),
+            cursor,
+        )
+        .unwrap();
+        let receipt =
+            apexes_strategy::checkpoint::verify_checkpoint(&checkpoint_bytes, &identity, cursor)
+                .unwrap();
+        let fill_slice = std::slice::from_ref(&next_fill);
+        crate::inspect_atomic_strategy_ledger_handoff(
+            CheckpointProbe {
+                value: 0,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            CheckpointProbe {
+                value: 0,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            atomic_input(
+                &checkpoint_bytes,
+                &receipt,
+                None,
+                &predecessor,
+                &successor,
+                &instruments,
+                fill_slice,
+            ),
+        )
+        .unwrap();
+
+        let mut changed_receipt = receipt.clone();
+        changed_receipt.envelope_sha256 = "c".repeat(64);
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                atomic_input(
+                    &checkpoint_bytes,
+                    &changed_receipt,
+                    None,
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice,
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::Receipt)
+        ));
+
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: false,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                atomic_input(
+                    &checkpoint_bytes,
+                    &receipt,
+                    None,
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::StrategyRoundTrip)
+        ));
+
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: true,
+                    source_sha256: None
+                },
+                atomic_input(
+                    &checkpoint_bytes,
+                    &receipt,
+                    None,
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::Strategy(
+                apexes_strategy::checkpoint::CheckpointError::Payload
+            ))
+        ));
+
+        let mut wrong_cursor = receipt.clone();
+        wrong_cursor.cursor.ordinal += 1;
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                atomic_input(
+                    &checkpoint_bytes,
+                    &wrong_cursor,
+                    None,
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice,
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::Receipt)
+        ));
+
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                atomic_input(
+                    &checkpoint_bytes,
+                    &receipt,
+                    Some(&"b".repeat(64)),
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice,
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::SourceMismatch)
+        ));
+
+        let mut corrupt_checkpoint = checkpoint_bytes.clone();
+        let last = corrupt_checkpoint.len() - 1;
+        corrupt_checkpoint[last] = if corrupt_checkpoint[last] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                atomic_input(
+                    &corrupt_checkpoint,
+                    &receipt,
+                    None,
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::Strategy(_))
+        ));
+
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                atomic_input(
+                    &checkpoint_bytes,
+                    &receipt,
+                    None,
+                    &predecessor,
+                    &changed,
+                    &instruments,
+                    fill_slice
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::Ledger(
+                LedgerContinuityError::ApplicationMismatch
+            ))
+        ));
+
+        let source_sha256 = "d".repeat(64);
+        let source_strategy = CheckpointProbe {
+            value: 42,
+            restore_enabled: true,
+            fail_restore: false,
+            source_sha256: Some(source_sha256.clone()),
+        };
+        let source_bytes =
+            apexes_strategy::checkpoint::capture(&source_strategy, identity.clone(), cursor)
+                .unwrap();
+        let source_receipt =
+            apexes_strategy::checkpoint::verify_checkpoint(&source_bytes, &identity, cursor)
+                .unwrap();
+        let selection = crate::RecoverySelection::new_source_pinned(
+            "a".repeat(64),
+            source_receipt,
+            HashMap::new(),
+            source_sha256.clone(),
+        )
+        .unwrap();
+        let selected_input = crate::AtomicStrategyLedgerInput::from_selection(
+            &source_bytes,
+            &selection,
+            &predecessor,
+            &successor,
+            &instruments,
+            fill_slice,
+        )
+        .unwrap();
+        crate::inspect_atomic_strategy_ledger_handoff(
+            CheckpointProbe {
+                value: 0,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: Some(source_sha256.clone()),
+            },
+            CheckpointProbe {
+                value: 0,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: Some(source_sha256.clone()),
+            },
+            selected_input,
+        )
+        .unwrap();
+
+        let mismatched_source_input = crate::AtomicStrategyLedgerInput::from_selection(
+            &source_bytes,
+            &selection,
+            &predecessor,
+            &successor,
+            &instruments,
+            fill_slice,
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: Some(source_sha256.clone())
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: Some("e".repeat(64))
+                },
+                mismatched_source_input,
+            ),
+            Err(crate::AtomicStrategyLedgerError::SourceMismatch)
+        ));
     }
 
     #[test]
@@ -828,7 +1223,7 @@ mod tests {
             ledger::PortfolioLedger,
             observation_receipt::{
                 CapturedObservations, CompletedObservation, FillObservationPrefix,
-                ObservationClock, ObservationReceipt, RiskFillObservation,
+                ObservationClock, ObservationReceipt, OpeningLedgerSnapshot, RiskFillObservation,
             },
         };
         use apexes_core::{MarketEvent, TradeEvent};
@@ -847,8 +1242,27 @@ mod tests {
                 .iter()
                 .map(|i| (i.symbol.clone(), i.clone()))
                 .collect(),
-            allocation.balances.iter().cloned().collect(),
+            HashMap::from([("USDT".into(), dec!(1360))]),
         );
+        let opening_fill = Fill {
+            id: FillId(Uuid::new_v4()),
+            order_id: OrderId(Uuid::new_v4()),
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            side: Side::Buy,
+            price: dec!(90),
+            quantity: dec!(4),
+            fee: Decimal::ZERO,
+            fee_currency: Some("USDT".into()),
+            filled_at: at(0),
+            leverage: None,
+            margin_mode: None,
+        };
+        ledger.observe_spot_price("BTCUSDT", at(0), dec!(90));
+        ledger.apply_fill(&opening_fill).unwrap();
+        let opening_ledger = ledger.inspect_evidence().unwrap();
+        assert_eq!(opening_ledger.balances, allocation.balances);
+        assert_eq!(opening_ledger.positions[0].quantity, dec!(4));
         let mut prefixes = Vec::new();
         let mut callbacks = Vec::new();
         for (i, fill) in fills.iter().enumerate() {
@@ -914,10 +1328,13 @@ mod tests {
             margin_tiers: None,
             funding_settlements: None,
             ledger: Some(ledger.inspect_evidence().unwrap()),
-            opening_ledger: None,
+            opening_ledger: Some(OpeningLedgerSnapshot {
+                captured_at: at(1),
+                ledger: opening_ledger.clone(),
+            }),
             fill_observation_prefixes: Some(prefixes),
             opening_risk: None,
-            closing_risk_captured_at: None,
+            closing_risk_captured_at: Some(at(5)),
             order_acceptances: None,
             risk_fill_observations: None,
             margin_ticks: None,
@@ -1022,6 +1439,30 @@ mod tests {
             replay(&changed),
             Err(LedgerContinuityError::RiskFillMismatch)
         );
+        let mut altered_opening = capture.clone();
+        altered_opening
+            .opening_ledger
+            .as_mut()
+            .unwrap()
+            .ledger
+            .balances[0]
+            .1 += dec!(1);
+        assert_eq!(
+            compare(&altered_opening),
+            Err(LedgerContinuityError::Balance)
+        );
+        let mut incomplete_opening = capture.clone();
+        incomplete_opening
+            .opening_ledger
+            .as_mut()
+            .unwrap()
+            .ledger
+            .fee_valuation = None;
+        assert_eq!(
+            compare(&incomplete_opening),
+            Err(LedgerContinuityError::RestoreMismatch),
+        );
+
         let mut altered = capture.clone();
         altered.ledger.as_mut().unwrap().balances[0].1 += dec!(1);
         assert_eq!(
