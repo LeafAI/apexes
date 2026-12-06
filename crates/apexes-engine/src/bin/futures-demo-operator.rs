@@ -261,6 +261,9 @@ async fn run(action: Action) -> Result<u8, String> {
             )
             .await
             .map_err(|e| e.to_string())?;
+            // Capture the reviewed receipt identity before transferring policy and limits.
+            // Emit it only after successful read-only lease release.
+            let report = observe_report(&selected, &confirmed);
             let session = DemoDispatchSession::start(
                 account,
                 selected.policy,
@@ -282,7 +285,7 @@ async fn run(action: Action) -> Result<u8, String> {
             session.finish_read_only().await.map_err(|e| {
                 format!("read-only release refused; inspect original owner marker: {e}")
             })?;
-            print(observe_report(&selected, &confirmed))
+            print(report)
         }
         Action::PrepareExecute(args) => return execute::prepare(args).await,
         Action::CheckRuntime(args) => return execute::check_runtime(args).await,
