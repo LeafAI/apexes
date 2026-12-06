@@ -1,5 +1,5 @@
-//! Explicit operator planning and read-only startup qualification.
-//! No strategy callbacks, order dispatch or automatic recovery.
+//! Explicit source-pinned Binance USD-M demo operator.
+//! Execution requires independent product/owner/runtime confirmation and bounds.
 use apexes_engine::futures_demo_plan::FuturesDemoPlan;
 use apexes_gateway_binance::futures_demo_account::{
     BinanceFuturesDemoAccount, dispatch::DemoDispatchSession,
@@ -10,7 +10,10 @@ use apexes_oms::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
-use std::path::PathBuf;
+use std::{path::PathBuf, process::ExitCode};
+
+#[path = "futures_demo_operator/execute.rs"]
+mod execute;
 
 const RUNTIME_URL: &str = "APEXES_FUTURES_DEMO_DATABASE_URL";
 const MIGRATION_URL: &str = "APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL";
@@ -19,7 +22,7 @@ const SECRET: &str = "APEXES_FUTURES_DEMO_API_SECRET";
 
 #[derive(Parser)]
 #[command(
-    about = "Explicit Binance USD-M demo operator planning and startup qualification; no strategy execution"
+    about = "Explicit Binance USD-M demo planning, startup qualification and bounded execution; no mainnet or automatic recovery"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -40,6 +43,8 @@ enum Action {
     Provision { config: PathBuf },
     /// Claim and verify flat startup, then finish a never-armed read-only session.
     Observe { config: PathBuf },
+    /// Explicit bounded strategy execution on the isolated demo product.
+    Execute(execute::ExecuteArgs),
 }
 
 fn required(name: &'static str) -> Result<String, String> {
@@ -61,7 +66,7 @@ fn print(value: serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
-async fn run(action: Action) -> Result<(), String> {
+async fn run(action: Action) -> Result<u8, String> {
     match action {
         Action::Plan { config } => {
             let selected = plan(&config).await?;
@@ -136,14 +141,19 @@ async fn run(action: Action) -> Result<(), String> {
                 "flat_start_verified":true,"read_only_lease_released":true,"strategy_execution_enabled":false}),
             )
         }
-    }
+        Action::Execute(args) => return execute::run(args).await,
+    }?;
+    Ok(0)
 }
 
 #[tokio::main]
-async fn main() {
-    if let Err(e) = run(Cli::parse().action).await {
-        eprintln!("Futures demo operator refused: {e}");
-        std::process::exit(1);
+async fn main() -> ExitCode {
+    match run(Cli::parse().action).await {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("Futures demo operator refused: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -151,13 +161,14 @@ async fn main() {
 mod tests {
     use super::*;
     #[test]
-    fn only_explicit_nontrading_actions_are_available() {
+    fn nontrading_actions_remain_explicit_and_trade_aliases_are_refused() {
         assert!(Cli::try_parse_from(["futures-demo-operator", "plan", "plan.json"]).is_ok());
         assert!(Cli::try_parse_from(["futures-demo-operator", "inspect-db", "runtime"]).is_ok());
         assert!(Cli::try_parse_from(["futures-demo-operator", "observe", "plan.json"]).is_ok());
         for args in [
             vec!["futures-demo-operator"],
             vec!["futures-demo-operator", "trade", "plan.json"],
+            vec!["futures-demo-operator", "execute", "plan.json"],
             vec!["futures-demo-operator", "observe", "plan.json", "--mainnet"],
             vec!["futures-demo-operator", "inspect-db", "spot"],
         ] {
