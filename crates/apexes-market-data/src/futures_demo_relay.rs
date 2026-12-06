@@ -313,6 +313,7 @@ impl MarketDataProvider for BinanceFuturesDemoRelayProvider {
                 }
             }
         })
+        .fuse()
         .boxed())
     }
 }
@@ -466,3 +467,7 @@ mod tests {
         assert!(BinanceFuturesDemoRelayProvider::new(9700, "a".repeat(32)).is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "futures_demo/relay_fixture.rs"]
+mod relay_fixture;
