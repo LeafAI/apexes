@@ -27,7 +27,11 @@ def docker(*args, timeout=60, check=True):
     result = capture((*DOCKER, *args), timeout=timeout,
                      env={"PATH": os.defpath, "LC_ALL": "C", "TZ": "UTC"})
     if check and result.returncode:
-        raise RuntimeError(f"isolated Docker {args[0]} failed")
+        # Retain a bounded, path-redacted diagnostic so CI can distinguish
+        # ClickHouse fixture/schema failures from Docker transport failures.
+        detail = result.stderr.decode("utf-8", "replace").strip().splitlines()
+        summary = re.sub(r"/[^\s]+", "<path>", detail[0])[:240] if detail else "no stderr"
+        raise RuntimeError(f"isolated Docker {args[0]} failed: {summary}")
     return result
 
 

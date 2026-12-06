@@ -51,7 +51,7 @@ SEED = {
         18446744073709551615,18446744073709551614,18446744073709551615,NULL,true,'2026-01-01 00:00:00.123'),
         ('BTCUSDT','Binance',[],[],NULL,NULL,NULL,NULL,false,'2026-01-02 00:00:00.456')""",
     "bars": "('BTCUSDT','Binance',1,3,0.5,2,4.0000000001,'1m','2026-01-01 00:00:00.000','2026-01-01 00:01:00.000')",
-    "mark_prices": "('BTCUSDT','Binance',1.0000000001,'2026-01-01 00:00:00.123')",
+    "mark_prices": "('BTCUSDT','Binance',1.0000000001,'2026-01-01 00:00:00.123',0.0001,1767225600000,'synthetic-funding-source-v1','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','{\"rate\":\"0.0001\"}',1767225600001)",
     "raw_depth_batches": """('synthetic-depth',0,'{"fixture":"raw","quantity":"0.0000000001"}'),
         ('synthetic-depth',1,'{"fixture":"raw","quantity":"0.0000000002"}')""",
     "finalized_dex_batches": """('synthetic-dex',0,'{"fixture":"finalized","ordinal":"0"}'),
