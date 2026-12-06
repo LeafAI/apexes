@@ -16,6 +16,7 @@ pub mod account_capital;
 pub mod error;
 pub mod exchange_update;
 pub mod fee_journal;
+pub mod futures_demo_ownership;
 pub mod gateway;
 pub use fee_journal::{FeeConversion, FeeJournal};
 pub mod kill_switch;

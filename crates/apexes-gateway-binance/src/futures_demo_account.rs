@@ -7,6 +7,9 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use apexes_core::MarginMode;
+use apexes_oms::futures_demo_ownership::{
+    FuturesDemoOwner, FuturesDemoOwnershipLease, FuturesDemoOwnershipPhase,
+};
 use chrono::Utc;
 use reqwest::header::{ACCEPT, HeaderValue};
 use rust_decimal::Decimal;
@@ -48,6 +51,8 @@ pub enum DemoAccountError {
     Collateral,
     #[error("demo inventory changed during startup observation")]
     Changed,
+    #[error("demo ownership or lease does not match selected startup")]
+    Ownership,
     #[error("demo startup observation timed out")]
     Timeout,
 }
@@ -560,6 +565,59 @@ impl BinanceFuturesDemoAccount {
         })
     }
 
+    /// Pin the same account credential fingerprint and selected contract
+    /// policy as the dedicated ownership journal. The caller must supply
+    /// the independently selected digest of its full strategy and risk
+    /// configuration, not a digest computed from a recovered destination.
+    pub fn ownership_identity(
+        &self,
+        policy: &DemoStartupPolicy,
+        configuration_sha256: &str,
+    ) -> Result<FuturesDemoOwner, DemoAccountError> {
+        FuturesDemoOwner::new(
+            &self.fingerprint,
+            configuration_sha256,
+            &policy.symbol,
+            policy.leverage,
+            policy.margin_mode,
+            policy.minimum_available_usdt,
+        )
+        .map_err(|_| DemoAccountError::Ownership)
+    }
+
+    /// Perform the existing double flat observation under a dedicated
+    /// durable read-only lease. No execution permission is conveyed.
+    /// A crash, canceled operation, or lease loss does not create a fresh
+    /// owner; the persisted observing marker remains for audited recovery.
+    pub async fn observe_flat_start_owned(
+        &self,
+        policy: &DemoStartupPolicy,
+        configuration_sha256: &str,
+        lease: &mut FuturesDemoOwnershipLease,
+    ) -> Result<DemoFlatInventory, DemoAccountError> {
+        let expected = self.ownership_identity(policy, configuration_sha256)?;
+        if lease.owner() != &expected || lease.phase() != FuturesDemoOwnershipPhase::Observing {
+            return Err(DemoAccountError::Ownership);
+        }
+        lease
+            .verify()
+            .await
+            .map_err(|_| DemoAccountError::Ownership)?;
+        let inventory = self.observe_flat_start(policy).await?;
+        lease
+            .verify()
+            .await
+            .map_err(|_| DemoAccountError::Ownership)?;
+        if inventory.credential_fingerprint != self.fingerprint
+            || inventory.symbol != policy.symbol
+            || inventory.leverage != policy.leverage
+            || inventory.margin_mode != policy.margin_mode
+        {
+            return Err(DemoAccountError::Ownership);
+        }
+        Ok(inventory)
+    }
+
     /// Check two complete, matching read-only observations. An account
     /// writer can still change state between or after reads: this is not
     /// atomic and does not establish durable ownership or authorize orders.
@@ -588,6 +646,45 @@ mod tests {
 
     fn policy() -> DemoStartupPolicy {
         DemoStartupPolicy::new("BTCUSDT", 2, MarginMode::Isolated, dec!(100)).unwrap()
+    }
+
+    #[test]
+    fn dedicated_owner_is_bound_to_credential_policy_and_configuration() {
+        let account = BinanceFuturesDemoAccount::new(
+            "demoKeyFixture0001".into(),
+            "demoSecretFixture0001".into(),
+        )
+        .unwrap();
+        let other = BinanceFuturesDemoAccount::new(
+            "demoKeyFixture0002".into(),
+            "demoSecretFixture0001".into(),
+        )
+        .unwrap();
+        let config = "a".repeat(64);
+        let owner = account.ownership_identity(&policy(), &config).unwrap();
+        assert_eq!(
+            owner.schema_name(),
+            format!("apexes_futures_demo_{}", &account.fingerprint[..40])
+        );
+        assert_ne!(owner, other.ownership_identity(&policy(), &config).unwrap());
+        let changed = account
+            .ownership_identity(&policy(), &"b".repeat(64))
+            .unwrap();
+        assert_ne!(owner, changed);
+        assert_eq!(owner.schema_name(), changed.schema_name());
+        let changed_policy =
+            DemoStartupPolicy::new("BTCUSDT", 3, MarginMode::Isolated, dec!(100)).unwrap();
+        assert_ne!(
+            owner,
+            account
+                .ownership_identity(&changed_policy, &config)
+                .unwrap()
+        );
+        assert!(
+            account
+                .ownership_identity(&policy(), "not-a-digest")
+                .is_err()
+        );
     }
 
     fn asset() -> Value {
