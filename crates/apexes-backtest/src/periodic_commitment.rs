@@ -168,6 +168,7 @@ pub fn compare_periodic_extension(
         || ac.margin_monitor_unqualified != bc.margin_monitor_unqualified
         || ac.scope != bc.scope
         || ac.opening_risk != bc.opening_risk
+        || ac.opening_ledger != bc.opening_ledger
         || !bc.records.starts_with(&ac.records)
         || !extends(&ac.fill_observation_prefixes, &bc.fill_observation_prefixes)
         || !extends(&ac.equity_observations, &bc.equity_observations)

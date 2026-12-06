@@ -6584,6 +6584,7 @@ async fn exercise_combined_timer_attachment(exercise: AttachmentExercise) {
         margin_tiers: None,
         funding_settlements: None,
         ledger: Some(ledger.inspect_evidence().unwrap()),
+        opening_ledger: None,
         fill_observation_prefixes: Some(vec![FillObservationPrefix {
             fill_id: fill.id,
             observations: 1,
@@ -7062,6 +7063,7 @@ async fn exercise_periodic_extension(
             margin_tiers: None,
             funding_settlements: None,
             ledger: Some(ledger.inspect_evidence().unwrap()),
+            opening_ledger: None,
             fill_observation_prefixes: Some(prefixes),
             opening_risk: Some(apexes_backtest::observation_receipt::OpeningRiskSnapshot {
                 captured_at: cursor().observed_at,
