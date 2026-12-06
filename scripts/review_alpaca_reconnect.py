@@ -186,6 +186,7 @@ def review(value, exit_status):
                        "preceding_epoch_end_to_start_ns": start-previous_end if index > 1 else None,
                        "next_delay_seconds": delay, "startup": trace,
                        "admitted": admitted, "stop": summary["stop"], "count": summary["count"],
+                       "observation_elapsed_ns": summary["observation_elapsed_ns"],
                        "normal_limit_and_all_symbols": summary["recorded_normal_limit_and_all_symbols"],
                        "scopes": summary["scopes"]})
         summaries.append({"epoch": index, "value": report, "review": summary})

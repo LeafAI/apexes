@@ -14,7 +14,7 @@ RUN_ID = "ba82015c-1a34-4ea7-a193-0eccbd29fa62"
 # These stand-ins exercise the orchestration contract only. The real Rust
 # collector/replay semantics have their own integration suites.
 FAKE = r'''
-import hashlib, json, os, pathlib, sys
+import hashlib, json, os, pathlib, shutil, sys
 mode = MODE
 run_id = "ba82015c-1a34-4ea7-a193-0eccbd29fa62"
 assert "APEXES_CRED_TEST_API_KEY" not in os.environ
@@ -31,6 +31,11 @@ if sys.argv[1] == "--symbol":
         os.write(1,b"x"*(1024*1024+1))
     if mode == "overflow_stderr":
         os.write(2,b"PRIVATE_LOG"*(1024*1024))
+    if mode == "replaced_receipt_directory":
+        folder = path.parent
+        old = folder.with_name("old-receipts")
+        folder.rename(old)
+        shutil.copytree(old, folder)
     if mode == "collector_error":
         sys.exit(9)
     print(json.dumps(dict(run_id=run_id, receipt_path=str(path),
@@ -43,6 +48,11 @@ elif sys.argv[1] == "qualify-collector":
         os.write(2,b"PRIVATE_LOG"*(1024*1024))
     if mode == "qualify_error":
         sys.exit(5)
+    if mode == "replaced_completion":
+        completion = pathlib.Path(sys.argv[2]).parent.parent / "completion.json"
+        raw = completion.read_bytes()
+        completion.rename(completion.with_name("old-completion.json"))
+        completion.write_bytes(raw)
     if mode == "changed_journal":
         journal += "\n"
     header = json.loads(journal.splitlines()[0])
@@ -78,6 +88,11 @@ elif sys.argv[1] == "verify-collector-replay":
         path.write_text(path.read_text() + "\n")
     if mode == "changed_instrument":
         pathlib.Path(sys.argv[3]).write_text("{}")
+    if mode == "replaced_receipt":
+        receipt = next((path.parent / "receipts").glob("*.jsonl"))
+        raw = receipt.read_bytes()
+        receipt.rename(receipt.with_suffix(".old"))
+        receipt.write_bytes(raw)
     if mode == "changed_original":
         receipt = next((path.parent / "receipts").glob("*.jsonl"))
         receipt.write_text(receipt.read_text() + "\n")
@@ -155,10 +170,10 @@ class AcquisitionTests(unittest.TestCase):
         self.assertFalse((self.root / "capture").exists())
 
     def test_failure_retains_diagnostics_but_never_selection(self):
-        for mode in ("collector_error", "interrupted", "wrong_symbol",
-                     "qualify_error", "changed_journal", "wrong_count",
+        for mode in ("collector_error", "interrupted", "wrong_symbol", "replaced_receipt_directory",
+                     "qualify_error", "changed_journal", "wrong_count", "replaced_completion",
                      "wrong_digest", "wrong_method", "changed_bundle",
-                     "changed_instrument", "changed_original", "replaced_bundle", "replaced_instrument", "replay_error",
+                     "changed_instrument", "changed_original", "replaced_receipt", "replaced_bundle", "replaced_instrument", "replay_error",
                      "fill", "wrong_policy", "wrong_report"):
             with self.subTest(mode=mode):
                 result = self.run_capture(mode, output=mode)
