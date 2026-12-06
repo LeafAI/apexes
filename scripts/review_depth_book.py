@@ -18,6 +18,7 @@ import depth_quote_transitions as quotes
 import depth_quote_gap_support as quote_gaps
 import depth_quote_quantity_gap_support as quantity_gaps
 import depth_quote_imbalance_gap_support as imbalance_gaps
+import depth_relative_spread_support as relative_spread
 from review_queue_calibration_numeric import exact
 
 require = journal.require
@@ -102,7 +103,7 @@ class Side:
 
 
 class Segment:
-    def __init__(self, index, stamp, sequence, timing=None, quantity_timing=None, imbalance_timing=None):
+    def __init__(self, index, stamp, sequence, timing=None, quantity_timing=None, imbalance_timing=None, relative_timing=None):
         self.start = index
         self.last = index
         self.first_stamp = stamp
@@ -121,6 +122,8 @@ class Segment:
         self.quantity_timing = quantity_timing
         self.imbalance_timing = imbalance_timing
         self.imbalance_inventory = imbalance_gaps.Inventory()
+        self.relative_timing = relative_timing
+        self.relative_inventory = relative_spread.Inventory()
         self.largest_observation_gap_ns = 0
 
     def add(self, index, stamp, seq, sides):
@@ -128,6 +131,7 @@ class Segment:
         spread = top["asks"][0]-top["bids"][0]
         self.quote_transitions.add(top)
         self.imbalance_inventory.add(top)
+        self.relative_inventory.add(top)
         if self.previous is not None:
             kind = quote_gaps.KINDS[0 if self.events == 1 else 1]
             if self.timing is not None:
@@ -136,6 +140,8 @@ class Segment:
                 self.quantity_timing.add(kind, stamp-self.last_stamp, self.previous, top)
             if self.imbalance_timing is not None:
                 self.imbalance_timing.add(kind, stamp-self.last_stamp, self.previous, top)
+            if self.relative_timing is not None:
+                self.relative_timing.add(kind, stamp-self.last_stamp, self.previous, top)
         require(spread > 0, "retained book is locked or crossed")
         for side in SIDES:
             count = len(sides[side].values)
@@ -183,6 +189,8 @@ def reconstruct(events, selection):
     quantity_timing = quantity_gaps.Support()
     imbalance_timing = imbalance_gaps.Support()
     imbalance_endpoints = imbalance_gaps.Endpoints()
+    relative_timing = relative_spread.Support()
+    relative_endpoints = relative_spread.Endpoints()
     active = None
     total_rows = invalidations = snapshots = increments = 0
 
@@ -192,6 +200,7 @@ def reconstruct(events, selection):
             quote_totals.merge(active.quote_transitions.finish(
                 summary["events"], summary["best_price_changes"], summary["best_level_changes"]))
             imbalance_endpoints.add(active.imbalance_inventory, summary["events"], active.last_top)
+            relative_endpoints.add(active.relative_inventory, summary["events"], active.last_top)
             segments.append(summary)
 
     for index, event in enumerate(events):
@@ -207,7 +216,7 @@ def reconstruct(events, selection):
         if d["is_snapshot"]:
             require(d.get("source_range") is None, "snapshot has native delta range")
             require(active is None, "snapshot without reset")
-            active = Segment(index, stamp, d["sequence"], quote_timing, quantity_timing, imbalance_timing)
+            active = Segment(index, stamp, d["sequence"], quote_timing, quantity_timing, imbalance_timing, relative_timing)
             snapshots += 1
         else:
             require(active is not None, "increment before snapshot")
@@ -239,12 +248,13 @@ def reconstruct(events, selection):
         max((segment["largest_within_segment_observation_gap_ns"] for segment in segments),
             default=0))
     quantity_report = quantity_timing.report(quote_report, gap_report)
+    imbalance_report = imbalance_timing.report(gap_report, quantity_report, imbalance_endpoints, snapshots, increments)
     return {
         "quote_transitions": quote_report,
         "quote_gap_support": gap_report,
         "quote_quantity_gap_support": quantity_report,
-        "quote_imbalance_gap_support": imbalance_timing.report(
-            gap_report, quantity_report, imbalance_endpoints, snapshots, increments),
+        "quote_imbalance_gap_support": imbalance_report,
+        "relative_spread_support": relative_timing.report(gap_report, imbalance_report, relative_endpoints, snapshots, increments),
         "snapshots": snapshots, "increments": increments, "invalidations": invalidations,
         "normalized_level_rows": total_rows, "level_operations": changes, "segments": segments,
     }
