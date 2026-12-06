@@ -94,9 +94,20 @@ impl DemoUserScope {
     }
 
     pub fn matches_inventory(&self, inventory: &DemoFlatInventory) -> bool {
-        self.symbol == inventory.symbol
-            && self.margin_mode == inventory.margin_mode
-            && self.fingerprint == inventory.credential_fingerprint
+        self.matches_identity(
+            &inventory.symbol,
+            inventory.margin_mode,
+            &inventory.credential_fingerprint,
+        )
+    }
+
+    pub(crate) fn matches_identity(
+        &self,
+        symbol: &str,
+        margin_mode: MarginMode,
+        fingerprint: &str,
+    ) -> bool {
+        self.symbol == symbol && self.margin_mode == margin_mode && self.fingerprint == fingerprint
     }
 }
 

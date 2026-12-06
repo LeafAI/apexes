@@ -19,6 +19,9 @@ use sha2::{Digest, Sha256};
 use crate::futures_demo_rules::{DemoRuleError, DemoSymbolRules, ExchangeInfo};
 use crate::signing::sign_query_string;
 
+#[path = "futures_demo_reconciliation.rs"]
+pub mod reconciliation;
+
 const HOST: &str = "https://demo-fapi.binance.com";
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -526,15 +529,26 @@ impl BinanceFuturesDemoAccount {
         endpoint: Read,
         policy: &DemoStartupPolicy,
     ) -> Result<T, DemoAccountError> {
+        self.read_signed_query(endpoint.path(), |timestamp| {
+            endpoint.query(policy, timestamp)
+        })
+        .await
+    }
+
+    async fn read_signed_query<T: DeserializeOwned>(
+        &self,
+        path: &'static str,
+        query: impl FnOnce(i64) -> String,
+    ) -> Result<T, DemoAccountError> {
         let start = Instant::now();
         let before = Utc::now().timestamp_millis();
         let clock: Clock = self.get("/fapi/v1/time", None).await?;
         let after = Utc::now().timestamp_millis();
         check_clock(clock.server_time, before, after, start.elapsed())?;
-        let query = endpoint.query(policy, after);
+        let query = query(after);
         let signature = sign_query_string(&self.secret, &query);
         let signed = format!("{query}&signature={signature}");
-        self.get(endpoint.path(), Some(&signed)).await
+        self.get(path, Some(&signed)).await
     }
 
     async fn sample(
