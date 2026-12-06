@@ -587,6 +587,23 @@ impl DemoDispatchSession {
             .then_some(self.inventory.wallet_usdt)
     }
 
+    /// Local settled wallet/quantity projection at a quiet private-stream
+    /// seam. Not a fresh REST sample, atomic remote snapshot, or authority
+    /// to submit. A queued private observation must be processed first.
+    pub fn strategy_quiescent_projection(&self) -> Result<(Decimal, Decimal), DemoDispatchError> {
+        if !matches!(
+            self.operator_snapshot().state,
+            DemoOperatorState::Observing | DemoOperatorState::Ready
+        ) {
+            return Err(DemoDispatchError::Ended);
+        }
+        self.pump.quiet()?;
+        Ok((
+            self.projection.wallet_usdt(),
+            self.projection.position_quantity(),
+        ))
+    }
+
     /// The selected perpetual instrument from startup-verified symbol rules.
     /// It is not a live quote or an authorization to submit an order.
     pub fn strategy_instrument(&self) -> Result<apexes_core::Instrument, DemoDispatchError> {
