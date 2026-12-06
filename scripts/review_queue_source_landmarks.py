@@ -22,6 +22,7 @@ import queue_landmark_error_support as errors
 import queue_adjacent_timing_support as transition_timing
 import queue_censored_transition_support as censored
 import queue_attrition_window_support as attrition
+import queue_threshold_progression_support as progression
 from review_queue_fit_diagnostics import rational
 
 require = numeric.require
@@ -71,12 +72,14 @@ class Landmark:
         self.short = 0
         self.counts = {threshold: Counter() for threshold in crossing.THRESHOLDS}
         self.error_support = {threshold: errors.Support(horizon) for threshold in crossing.THRESHOLDS}
+        self.progression = progression.Support(horizon)
 
     def add(self, observed, predicted, duration):
         if duration < self.horizon:
             self.short += 1
             return
         self.eligible += 1
+        self.progression.add(observed,predicted)
         for threshold, counts in self.counts.items():
             a, b = observed[threshold], predicted[threshold]
             self.error_support[threshold].add(a,b)
@@ -109,6 +112,7 @@ class Landmark:
             "eligible_samples": self.eligible,
             "excluded_short_windows": self.short,
             "thresholds": thresholds,
+            "threshold_progression_support": self.progression.report(self.eligible,thresholds),
         }
 
 
@@ -299,6 +303,8 @@ def reconcile(total, groups):
         for key in ("eligible_samples", "excluded_short_windows"):
             require(row[key] == sum(part[key] for part in parts),
                     "landmark side denominator mismatch")
+        progression.reconcile(row["threshold_progression_support"],
+                              [p["threshold_progression_support"] for p in parts])
         for name in crossing.THRESHOLDS:
             a = row["thresholds"][name]
             b = [part["thresholds"][name] for part in parts]
