@@ -204,6 +204,64 @@ pub async fn inspect_offline_successor<S: Strategy, T: Strategy>(
     Ok(())
 }
 
+/// Requalify two adjacent historical runs and require exact restored-ledger
+/// continuity between their captures. Unlike `inspect_offline_successor`, this
+/// path supports nonflat Spot positions when both captures retain complete
+/// opening ledger snapshots and fee-attribution history. No state or authority
+/// is returned.
+pub async fn inspect_offline_successor_with_restored_ledger<S: Strategy, T: Strategy>(
+    prior: SuccessorRun<'_, S>,
+    next: SuccessorRun<'_, T>,
+) -> Result<(), SuccessorInspectionError> {
+    use SuccessorContinuityError as E;
+    compare_selection(prior.selection, next.selection)?;
+    let a = prior.evidence;
+    let b = next.evidence;
+    let qualified_prior = prior
+        .selection
+        .inspect_offline_transition(prior.store, prior.ems_postgres_url, prior.strategies, a)
+        .await?;
+    prior.witness.compare(&qualified_prior)?;
+    let qualified_next = next
+        .selection
+        .inspect_offline_transition(next.store, next.ems_postgres_url, next.strategies, b)
+        .await?;
+    next.witness.compare(&qualified_next)?;
+    if a.instruments != b.instruments
+        || a.conversion.instruments != b.conversion.instruments
+        || a.registered_risk != b.registered_risk
+        || a.market_monitor != b.market_monitor
+        || a.margin_tiers != b.margin_tiers
+    {
+        return Err(E::Identity.into());
+    }
+    compare_wallets(a.closing, &b.opening.wallet, a.inspected_at)?;
+    compare_execution(&a.window.terminal_orders, &b.window.terminal_orders)?;
+    let prior_capture = prior
+        .selection
+        .inspect_durable_capture(prior.store, prior.ems_postgres_url)
+        .await?;
+    let (next_capture, next_fills) = next
+        .selection
+        .inspect_durable_capture_with_fills(next.store, next.ems_postgres_url)
+        .await?;
+    crate::recovery_ledger::compare_restored_ledger_handoff(
+        &prior_capture,
+        &next_capture,
+        a.instruments,
+        &next_fills,
+    )
+    .map_err(CoherentInspectionError::Ledger)?;
+    if next_capture
+        .records
+        .first()
+        .is_none_or(|record| record.cursor.observed_at <= b.opening.wallet.window.finished_at)
+    {
+        return Err(E::Interval.into());
+    }
+    Ok(())
+}
+
 /// One historical run with independently selected opening and closing
 /// collection receipts, and a separately retained receipt-bound witness.
 pub struct ReceiptBoundSuccessorRun<'a, S> {
