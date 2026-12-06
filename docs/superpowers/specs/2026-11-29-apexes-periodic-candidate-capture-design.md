@@ -101,3 +101,18 @@ working-order/lease refusal, earlier prefix extension and terminal
 failure isolation. Establish what can actually be proved about older
 journal snapshots when order rows evolve. Only then design atomic
 multi-boundary acknowledgement, preserving all authority gates.
+
+### Hosted recovery regression boundary
+
+A bounded execution-prefix inspection may legitimately refuse on a busy
+manager or database deadline, including at the final stop. A successful
+terminal inspection with no earlier qualifying candidate is a separate
+refusal. Deterministic classification tests check the exact precedence,
+strictly earlier ordinals, unsuccessful attempts and explicit-stop gate.
+The real database tests continue to require the exact capture failure
+when injected, validate every retained successful candidate, and permit
+only the documented execution-prefix refusal at the optional inspection.
+The atomic test still requires no fallback, unchanged predecessor, no
+boundary/batch/selection publication and an engaged health gate; the
+non-atomic test still requires its ordinary coherent terminal boundary.
+The production deadline and refusal semantics are unchanged.
