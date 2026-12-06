@@ -438,6 +438,9 @@ pub struct CapturedObservations {
     /// Ordered actual configured tables, not exchange provenance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub margin_tiers: Option<Vec<(String, apexes_strategy::MarginTierTable)>>,
+    /// Funding movements actually applied through this captured observation boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_settlements: Option<crate::funding_evidence::FundingSettlementEvidence>,
     /// Actual basic loop-local ledger maps; absent on legacy receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger: Option<crate::ledger_evidence::LedgerEvidence>,
@@ -474,6 +477,25 @@ struct CaptureEnvelope {
 }
 
 impl CapturedObservations {
+    /// Compare retained settlement facts with an independently selected source
+    /// before using them as recovery evidence. The comparison does not prove
+    /// that the selected source is authentic or complete.
+    pub fn qualify_funding_settlements(
+        &self,
+        independently_selected: &crate::funding_evidence::FundingSettlementEvidence,
+    ) -> Result<(), ObservationError> {
+        independently_selected
+            .validate_for_scope(self.receipt.through.observed_at, Some(&self.scope))?;
+        let retained = self
+            .funding_settlements
+            .as_ref()
+            .ok_or(ObservationError::Mismatch)?;
+        if retained != independently_selected {
+            return Err(ObservationError::Mismatch);
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), ObservationError> {
         self.receipt.verify(&self.scope, &self.records)?;
         if let Some(opening) = &self.opening_risk {
@@ -483,6 +505,9 @@ impl CapturedObservations {
             && closing < opening.captured_at
         {
             return Err(ObservationError::Time);
+        }
+        if let Some(funding) = &self.funding_settlements {
+            funding.validate_for_scope(self.receipt.through.observed_at, Some(&self.scope))?;
         }
         if let Some(ledger) = &self.ledger {
             ledger.validate(&self.scope)?;
@@ -1143,6 +1168,7 @@ impl ObservationCapture {
             margin_monitor_unqualified: false,
             market_monitor: None,
             margin_tiers: None,
+            funding_settlements: None,
             ledger: None,
             fill_observation_prefixes: self.fill_observation_prefixes,
             opening_risk: None,
@@ -1271,6 +1297,58 @@ mod tests {
             .tiers
             .push(tier);
         assert!(captured.encode_durable().is_err());
+    }
+
+    #[test]
+    fn durable_capture_retains_funding_settlements_through_its_cursor() {
+        use crate::funding_attribution::{FundingMovement, FundingPriceSource, FundingSettlement};
+        let mut capture =
+            ObservationCapture::new(cursor(10, 0), ObservationClock::SourceAvailability, scope());
+        let item = trade(11, 1, 1);
+        capture.record(item.cursor, &item.event).unwrap();
+        let mut captured = capture.finish(item.cursor).unwrap();
+        captured.funding_settlements = Some(crate::funding_evidence::FundingSettlementEvidence {
+            source_id: Some("observed-rates-fixture".into()),
+            source_sha256: Some("c".repeat(64)),
+            settlements: vec![FundingSettlement {
+                boundary: at(0),
+                observed_at: at(1),
+                movement: FundingMovement {
+                    symbol: "BTCUSDT".into(),
+                    venue: Venue::Binance,
+                    quote_currency: "USDT".into(),
+                    position_quantity: dec!(2),
+                    valuation_price: dec!(100),
+                    price_source: FundingPriceSource::ObservedSettlement,
+                    notional: dec!(200),
+                    rate_bps: dec!(1),
+                    balance_delta: dec!(-0.02),
+                },
+            }],
+        });
+        let selected = captured.funding_settlements.clone().unwrap();
+        captured.qualify_funding_settlements(&selected).unwrap();
+        let mut changed_selection = selected.clone();
+        changed_selection.settlements[0].movement.balance_delta = dec!(-0.03);
+        assert!(
+            captured
+                .qualify_funding_settlements(&changed_selection)
+                .is_err()
+        );
+        let mut wrong_scope = selected.clone();
+        wrong_scope.settlements[0].movement.symbol = "ETHUSDT".into();
+        assert!(captured.qualify_funding_settlements(&wrong_scope).is_err());
+        let bytes = captured.encode_durable().unwrap();
+        assert_eq!(
+            CapturedObservations::decode_durable(&bytes, cursor(10, 0), item.cursor).unwrap(),
+            captured
+        );
+        let mut future = captured.clone();
+        future.funding_settlements.as_mut().unwrap().settlements[0].observed_at = at(2);
+        assert!(future.encode_durable().is_err());
+        let mut unaligned = captured;
+        unaligned.funding_settlements.as_mut().unwrap().settlements[0].boundary = at(1);
+        assert!(unaligned.encode_durable().is_err());
     }
 
     #[test]

@@ -667,6 +667,7 @@ mod tests {
             margin_monitor_unqualified: false,
             market_monitor: None,
             margin_tiers: None,
+            funding_settlements: None,
             ledger: Some(ledger.inspect_evidence().unwrap()),
             fill_observation_prefixes: Some(prefixes),
             opening_risk: None,
@@ -880,6 +881,7 @@ mod tests {
             margin_monitor_unqualified: false,
             market_monitor: None,
             margin_tiers: None,
+            funding_settlements: None,
             ledger: Some(ledger.inspect_evidence().unwrap()),
             fill_observation_prefixes: Some(vec![FillObservationPrefix {
                 fill_id: fills[0].id,
@@ -1236,6 +1238,7 @@ mod tests {
             margin_monitor_unqualified: false,
             market_monitor: None,
             margin_tiers: None,
+            funding_settlements: None,
             ledger: Some(ledger.inspect_evidence().unwrap()),
             fill_observation_prefixes: Some(vec![]),
             opening_risk: None,
