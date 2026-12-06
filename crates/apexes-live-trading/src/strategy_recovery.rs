@@ -28,6 +28,8 @@ pub enum StrategyRecoveryError {
     FillRows,
     #[error("coherent claim returned a different snapshot than the prepared read-only snapshot")]
     SnapshotChanged,
+    #[error("retained risk evidence does not match the independently configured risk registration")]
+    RiskRegistration,
     #[error("acknowledged publication does not match the prepared capture")]
     PublicationMismatch,
     #[error("resolved inventory owner does not match the independently selected recovery receipt")]
@@ -52,6 +54,10 @@ pub enum StrategyRecoveryError {
     Restore(#[from] CheckpointError),
     #[error("retained Spot ledger restoration refused: {0}")]
     Ledger(#[from] crate::LedgerContinuityError),
+    #[error("retained observation evidence refused: {0}")]
+    Observation(#[from] apexes_backtest::observation_receipt::ObservationError),
+    #[error("retained risk state restoration refused: {0}")]
+    RiskState(#[from] apexes_risk::RiskStateError),
 }
 
 type Result<T> = std::result::Result<T, StrategyRecoveryError>;
@@ -463,6 +469,8 @@ pub(crate) struct RecoveredStrategyLifecycle {
     pub(crate) last_intent: u64,
     pub(crate) run_scope: uuid::Uuid,
     pub(crate) initial_ledger: Option<apexes_backtest::ledger::PortfolioLedger>,
+    pub(crate) risk_candidate: Option<apexes_risk::CompositeRiskChecker>,
+    pub(crate) market_condition_monitor: Option<apexes_risk::MarketConditionMonitor>,
 }
 
 pub enum StrategyStartup<S> {
@@ -661,6 +669,43 @@ impl<S: Strategy> StrategyStartup<S> {
                         }
                         _ => StrategyRecoveryError::CaptureDecode,
                     })?;
+                capture.validate_for_recovery()?;
+
+                // Reconstruct both stateful risk components in isolation. The
+                // selected capture must agree with independently configured
+                // pristine registrations before any live candidate is replaced.
+                let configured_risk = registry
+                    .try_one::<std::sync::Arc<apexes_risk::CompositeRiskChecker>>()
+                    .map_err(|_| StrategyRecoveryError::RiskRegistration)?;
+                let pristine_registered = configured_risk
+                    .as_ref()
+                    .map(|checker| checker.inspect_registered_state())
+                    .transpose()?;
+                let risk_candidate = match (
+                    capture.registered_risk.as_ref(),
+                    pristine_registered.as_ref(),
+                ) {
+                    (Some(retained), Some(pristine)) => Some(retained.restore_candidate(pristine)?),
+                    (None, None) => None,
+                    _ => return Err(StrategyRecoveryError::RiskRegistration),
+                };
+                let pristine_market = config
+                    .market_condition_config
+                    .as_ref()
+                    .map(|market_config| {
+                        apexes_risk::MarketConditionMonitor::new(market_config.clone())
+                            .inspect_checkpoint()
+                    })
+                    .transpose()?;
+                let market_condition_monitor =
+                    match (capture.market_monitor.as_ref(), pristine_market.as_ref()) {
+                        (Some(retained), Some(pristine)) => {
+                            Some(retained.restore_candidate(pristine)?)
+                        }
+                        (None, None) => None,
+                        _ => return Err(StrategyRecoveryError::RiskRegistration),
+                    };
+
                 let all_fills = inspected
                     .fills
                     .iter()
@@ -783,6 +828,8 @@ impl<S: Strategy> StrategyStartup<S> {
                         last_intent: receipt.last_intent,
                         run_scope: receipt.run_scope,
                         initial_ledger: Some(initial_ledger),
+                        risk_candidate,
+                        market_condition_monitor,
                     }),
                 ))
             }

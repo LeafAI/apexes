@@ -1,5 +1,5 @@
-//! F04.05 — isolated built-in risk reconstruction. Never expose the
-//! reconstructed checker or its handles, and never mutate a live candidate.
+//! F04.05 — reconstruct built-in risk candidates from retained snapshots.
+//! Candidates remain isolated until the enclosing durable recovery claim succeeds.
 use crate::{
     CircuitBreaker, CircuitBreakerInTradeAdapter, CircuitBreakerPreTradeAdapter,
     CompositeRiskChecker, LimitChecker, ListMode, ListState, MarginMonitor,
@@ -124,29 +124,41 @@ fn reconstruct(snapshot: &RegisteredRiskSnapshot) -> Result<CompositeRiskChecker
 }
 
 impl RegisteredRiskSnapshot {
-    /// Require independently configured pristine registration evidence,
-    /// then reconstruct private built-ins and compare their actual
-    /// re-inspected state and shared topology exactly. Never return a
-    /// runnable checker or imply that the retained state is authoritative.
-    pub fn qualify_isolated_restoration(&self, pristine: &Self) -> Result<(), E> {
+    /// Reconstruct a private runtime candidate from retained built-in state.
+    /// The independently configured pristine snapshot must match the exact
+    /// registration topology and configuration. Callers must keep the returned
+    /// checker isolated until the enclosing durable recovery claim succeeds.
+    pub fn restore_candidate(&self, pristine: &Self) -> Result<CompositeRiskChecker, E> {
         self.qualify_offline_candidate(pristine)?;
         let reconstructed = reconstruct(self)?;
         if reconstructed.inspect_registered_state()? != *self {
             return Err(E::Mismatch);
         }
-        Ok(())
+        Ok(reconstructed)
+    }
+
+    /// Validate isolated reconstruction without returning the runnable candidate.
+    pub fn qualify_isolated_restoration(&self, pristine: &Self) -> Result<(), E> {
+        self.restore_candidate(pristine).map(drop)
     }
 }
 
 impl crate::MarketConditionSnapshot {
-    /// The separately registered market monitor is reconstructed privately
-    /// and inspected; no runnable monitor or de-risking handle is returned.
-    pub fn qualify_isolated_restoration(&self, pristine: &Self) -> Result<(), E> {
+    /// Reconstruct the separate market monitor from retained state after
+    /// requiring an independently configured pristine monitor. Keep it
+    /// isolated until the enclosing durable recovery claim succeeds.
+    pub fn restore_candidate(&self, pristine: &Self) -> Result<MarketConditionMonitor, E> {
         self.qualify_offline_candidate(pristine)?;
-        if MarketConditionMonitor::reconstruct_offline(self)?.inspect_checkpoint()? != *self {
+        let reconstructed = MarketConditionMonitor::reconstruct_offline(self)?;
+        if reconstructed.inspect_checkpoint()? != *self {
             return Err(E::Mismatch);
         }
-        Ok(())
+        Ok(reconstructed)
+    }
+
+    /// Validate isolated reconstruction without returning the runnable candidate.
+    pub fn qualify_isolated_restoration(&self, pristine: &Self) -> Result<(), E> {
+        self.restore_candidate(pristine).map(drop)
     }
 }
 
@@ -635,7 +647,7 @@ mod tests {
         retained.market_condition.as_mut().unwrap()[0] = retained.pre_trade[3].clone();
         retained.qualify_isolated_restoration(&pristine).unwrap();
         assert_eq!(fresh.inspect_registered_state().unwrap(), pristine);
-        let restored = reconstruct(&retained).unwrap();
+        let restored = retained.restore_candidate(&pristine).unwrap();
         assert_eq!(restored.inspect_registered_state().unwrap(), retained);
         // A new event mutates the actual shared market state in both roles.
         let event = MarketEvent::Trade(TradeEvent {
@@ -662,6 +674,8 @@ mod tests {
             (&retained.pre_trade[3], &pristine.pre_trade[3])
         {
             s.qualify_isolated_restoration(p).unwrap();
+            let restored = s.restore_candidate(p).unwrap();
+            assert_eq!(restored.inspect_checkpoint().unwrap(), *s);
             assert!(s.qualify_isolated_restoration(s).is_err());
         } else {
             panic!("market role missing");
