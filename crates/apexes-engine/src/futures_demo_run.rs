@@ -8,7 +8,7 @@ use apexes_gateway_binance::futures_demo_account::dispatch::{
     DemoCancelOutcome, DemoDispatchError, DemoDispatchOutcome, DemoDispatchSession,
     DemoOperatorSnapshot, DemoSessionUpdate,
 };
-use apexes_strategy::Strategy;
+use apexes_strategy::{OrderIntent, Strategy};
 use tokio::{
     sync::watch,
     time::{Instant, sleep_until, timeout_at},
@@ -183,35 +183,20 @@ async fn wait_stop(stop: &mut watch::Receiver<bool>) {
     }
 }
 
-enum Wake {
+enum Wake<T> {
     Stop(DemoStopReason),
     Private(Result<(), DemoDispatchError>),
-    Market(Result<Box<DemoMarketObservation>, DemoMarketError>),
+    Market(Result<Box<T>, DemoMarketError>),
 }
 
 /// Only cancellation-safe readiness futures enter this select. No
 /// network mutation, callback, or owned database transaction is raced.
-async fn wake(
-    session: &mut DemoDispatchSession,
-    feed: &mut DemoMarketFeed,
-    stop: &mut watch::Receiver<bool>,
-    end: Instant,
-) -> Wake {
-    select_readiness(
-        session.stage_next_update(),
-        feed.next_observation(),
-        stop,
-        end,
-    )
-    .await
-}
-
-async fn select_readiness(
+async fn select_readiness<T>(
     private: impl Future<Output = Result<(), DemoDispatchError>>,
-    public: impl Future<Output = Result<DemoMarketObservation, DemoMarketError>>,
+    public: impl Future<Output = Result<T, DemoMarketError>>,
     stop: &mut watch::Receiver<bool>,
     end: Instant,
-) -> Wake {
+) -> Wake<T> {
     if requested(stop) {
         return Wake::Stop(DemoStopReason::Requested);
     }
@@ -234,54 +219,204 @@ fn dispatch_error(error: DemoDispatchError) -> DemoStopReason {
     DemoStopReason::Dispatch(error)
 }
 
-async fn handle_update<S: Strategy + 'static>(
-    update: DemoSessionUpdate,
-    lifecycle: &mut DemoStrategyLifecycle<S>,
+// Private, statically dispatched adapter. The only non-test implementation
+// owns the concrete sealed gateway, market feed and strategy lifecycle.
+// There is no public injection point or alternative transport in production.
+enum RunStep {
+    NoIntent,
+    Suppressed,
+    Decision(Box<OrderIntent>),
+}
+enum RunCancel<U> {
+    AlreadySettled(Box<U>),
+    Acknowledged,
+    Uncertain,
+}
+trait RunDriver: Sized {
+    type Observation;
+    type Update;
+
+    async fn wake(
+        &mut self,
+        stop: &mut watch::Receiver<bool>,
+        end: Instant,
+    ) -> Wake<Self::Observation>;
+    async fn stage(&mut self) -> Result<(), DemoDispatchError>;
+    async fn process(&mut self) -> Result<Self::Update, DemoDispatchError>;
+    async fn observe(
+        &mut self,
+        observation: Self::Observation,
+    ) -> Result<RunStep, DemoLifecycleError>;
+    async fn dispatch(
+        &mut self,
+        intent: &OrderIntent,
+        deadline: Instant,
+        stop: &watch::Receiver<bool>,
+    ) -> Result<DemoDispatchOutcome, DemoDispatchError>;
+    fn record_submission(&mut self, outcome: DemoDispatchOutcome)
+    -> Result<(), DemoLifecycleError>;
+    fn pending_attempt(&self) -> bool;
+    fn pending_order(&self) -> bool;
+    fn stopped(&self) -> bool;
+    fn abandon(&mut self);
+    fn begin_drain(&mut self);
+    fn quiet(&self) -> Result<bool, DemoDispatchError>;
+    fn snapshot(&self) -> DemoOperatorSnapshot;
+    async fn cancel(&mut self) -> Result<RunCancel<Self::Update>, DemoDispatchError>;
+    async fn reconcile(&mut self) -> Result<Self::Update, DemoDispatchError>;
+    fn terminal(update: &Self::Update) -> bool;
+    async fn settle(&mut self, update: Self::Update) -> Result<(), DemoLifecycleError>;
+    async fn finish_read_only(self) -> Result<(), DemoDispatchError>;
+}
+
+struct OwnedRun<S> {
+    session: DemoDispatchSession,
+    feed: DemoMarketFeed,
+    lifecycle: DemoStrategyLifecycle<S>,
+}
+impl<S: Strategy + 'static> RunDriver for OwnedRun<S> {
+    type Observation = DemoMarketObservation;
+    type Update = DemoSessionUpdate;
+
+    async fn wake(
+        &mut self,
+        stop: &mut watch::Receiver<bool>,
+        end: Instant,
+    ) -> Wake<Self::Observation> {
+        select_readiness(
+            self.session.stage_next_update(),
+            self.feed.next_observation(),
+            stop,
+            end,
+        )
+        .await
+    }
+    async fn stage(&mut self) -> Result<(), DemoDispatchError> {
+        self.session.stage_next_update().await
+    }
+    async fn process(&mut self) -> Result<Self::Update, DemoDispatchError> {
+        self.session.process_staged_update().await
+    }
+    async fn observe(
+        &mut self,
+        observation: Self::Observation,
+    ) -> Result<RunStep, DemoLifecycleError> {
+        Ok(
+            match self
+                .lifecycle
+                .observe_market(observation, &self.session)
+                .await?
+            {
+                DemoMarketStep::NoIntent => RunStep::NoIntent,
+                DemoMarketStep::SuppressedWhileWorking { .. } => RunStep::Suppressed,
+                DemoMarketStep::Decision(decision) => {
+                    RunStep::Decision(Box::new(decision.intent().clone()))
+                }
+            },
+        )
+    }
+    async fn dispatch(
+        &mut self,
+        intent: &OrderIntent,
+        deadline: Instant,
+        stop: &watch::Receiver<bool>,
+    ) -> Result<DemoDispatchOutcome, DemoDispatchError> {
+        self.session
+            .dispatch_before(intent, deadline.into_std(), stop)
+            .await
+    }
+    fn record_submission(
+        &mut self,
+        outcome: DemoDispatchOutcome,
+    ) -> Result<(), DemoLifecycleError> {
+        self.lifecycle.record_submission(outcome)
+    }
+    fn pending_attempt(&self) -> bool {
+        self.lifecycle.has_pending_attempt()
+    }
+    fn pending_order(&self) -> bool {
+        self.session.pending_order().is_some()
+    }
+    fn stopped(&self) -> bool {
+        self.lifecycle.stopped()
+    }
+    fn abandon(&mut self) {
+        self.lifecycle.stop();
+    }
+    fn begin_drain(&mut self) {
+        self.feed.stop();
+        self.session.begin_drain();
+    }
+    fn quiet(&self) -> Result<bool, DemoDispatchError> {
+        self.session.drain_quiet()
+    }
+    fn snapshot(&self) -> DemoOperatorSnapshot {
+        self.session.operator_snapshot()
+    }
+    async fn cancel(&mut self) -> Result<RunCancel<Self::Update>, DemoDispatchError> {
+        Ok(match self.session.cancel_pending().await? {
+            DemoCancelOutcome::AlreadySettled(update) => RunCancel::AlreadySettled(update),
+            DemoCancelOutcome::Acknowledged { .. } => RunCancel::Acknowledged,
+            DemoCancelOutcome::Uncertain { .. } => RunCancel::Uncertain,
+        })
+    }
+    async fn reconcile(&mut self) -> Result<Self::Update, DemoDispatchError> {
+        self.session.reconcile_pending().await
+    }
+    fn terminal(update: &Self::Update) -> bool {
+        matches!(update, DemoSessionUpdate::Settled { .. })
+    }
+    async fn settle(&mut self, update: Self::Update) -> Result<(), DemoLifecycleError> {
+        if let DemoSessionUpdate::Settled { terminal, .. } = update {
+            self.lifecycle.settle(&terminal).await
+        } else {
+            Err(DemoLifecycleError::Evidence)
+        }
+    }
+    async fn finish_read_only(self) -> Result<(), DemoDispatchError> {
+        self.session.finish_read_only().await
+    }
+}
+
+async fn handle_update<D: RunDriver>(
+    update: D::Update,
+    driver: &mut D,
     counts: &mut DemoRunCounts,
 ) -> Result<(), DemoStopReason> {
     counts.private_updates += 1;
-    if let DemoSessionUpdate::Settled { terminal, .. } = update {
+    if D::terminal(&update) {
         counts.terminal_receipts += 1;
-        // The durable/account receipt remains valid even when its in-memory
-        // strategy was abandoned. Never reconstruct or replay callbacks.
-        if !lifecycle.stopped() {
-            timeout_at(
-                Instant::now() + CALLBACK_DEADLINE,
-                lifecycle.settle(&terminal),
-            )
-            .await
-            .map_err(|_| DemoStopReason::CallbackDeadline)?
-            .map_err(lifecycle_error)?;
+        // Never reconstruct callbacks from a partial update or abandoned script.
+        if !driver.stopped() {
+            timeout_at(Instant::now() + CALLBACK_DEADLINE, driver.settle(update))
+                .await
+                .map_err(|_| DemoStopReason::CallbackDeadline)?
+                .map_err(lifecycle_error)?;
             counts.terminal_notifications += 1;
         }
     }
     Ok(())
 }
 
-async fn active<S: Strategy + 'static>(
-    session: &mut DemoDispatchSession,
-    feed: &mut DemoMarketFeed,
-    lifecycle: &mut DemoStrategyLifecycle<S>,
+async fn active<D: RunDriver>(
+    driver: &mut D,
     stop: &mut watch::Receiver<bool>,
     budget: &mut Budget,
 ) -> DemoStopReason {
     loop {
-        if let Some(reason) = budget.stop(
-            Instant::now(),
-            requested(stop),
-            lifecycle.has_pending_attempt(),
-        ) {
+        if let Some(reason) = budget.stop(Instant::now(), requested(stop), driver.pending_attempt())
+        {
             return reason;
         }
-        match wake(session, feed, stop, budget.end).await {
+        match driver.wake(stop, budget.end).await {
             Wake::Stop(reason) => return reason,
             Wake::Private(Err(error)) => return dispatch_error(error),
             Wake::Private(Ok(())) => {
-                let update = match session.process_staged_update().await {
+                let update = match driver.process().await {
                     Ok(update) => update,
                     Err(error) => return dispatch_error(error),
                 };
-                if let Err(reason) = handle_update(update, lifecycle, &mut budget.counts).await {
+                if let Err(reason) = handle_update(update, driver, &mut budget.counts).await {
                     return reason;
                 }
             }
@@ -291,22 +426,15 @@ async fn active<S: Strategy + 'static>(
                 let now = Instant::now();
                 let decision_deadline = budget.dispatch_deadline(now);
                 let callback_end = (now + CALLBACK_DEADLINE).min(budget.end);
-                let step = match timeout_at(
-                    callback_end,
-                    lifecycle.observe_market(*observation, session),
-                )
-                .await
-                {
+                let step = match timeout_at(callback_end, driver.observe(*observation)).await {
                     Ok(Ok(step)) => step,
                     Ok(Err(error)) => return lifecycle_error(error),
                     Err(_) => return DemoStopReason::CallbackDeadline,
                 };
                 match step {
-                    DemoMarketStep::SuppressedWhileWorking { .. } => {
-                        budget.counts.suppressed_market_observations += 1
-                    }
-                    DemoMarketStep::NoIntent => budget.counts.market_callbacks += 1,
-                    DemoMarketStep::Decision(decision) => {
+                    RunStep::Suppressed => budget.counts.suppressed_market_observations += 1,
+                    RunStep::NoIntent => budget.counts.market_callbacks += 1,
+                    RunStep::Decision(intent) => {
                         budget.counts.market_callbacks += 1;
                         // The intent is already latched in the lifecycle. A
                         // stop here abandons it; it must not be sent later.
@@ -323,9 +451,7 @@ async fn active<S: Strategy + 'static>(
                             return dispatch_error(DemoDispatchError::DecisionDeadline);
                         }
                         budget.counts.dispatch_attempts += 1;
-                        let outcome = match session
-                            .dispatch_before(decision.intent(), decision_deadline.into_std(), stop)
-                            .await
+                        let outcome = match driver.dispatch(&intent, decision_deadline, stop).await
                         {
                             Ok(outcome) => outcome,
                             Err(error) => return dispatch_error(error),
@@ -333,7 +459,7 @@ async fn active<S: Strategy + 'static>(
                         if matches!(outcome, DemoDispatchOutcome::Uncertain { .. }) {
                             budget.counts.uncertain_acknowledgments += 1;
                         }
-                        if let Err(error) = lifecycle.record_submission(outcome) {
+                        if let Err(error) = driver.record_submission(outcome) {
                             return lifecycle_error(error);
                         }
                     }
@@ -343,13 +469,13 @@ async fn active<S: Strategy + 'static>(
     }
 }
 
-fn remember_callback<S: Strategy + 'static>(
+fn remember_callback<D: RunDriver>(
     result: Result<(), DemoStopReason>,
-    lifecycle: &mut DemoStrategyLifecycle<S>,
+    driver: &mut D,
     callback_error: &mut Option<DemoStopReason>,
 ) {
     if let Err(reason) = result {
-        lifecycle.stop();
+        driver.abandon();
         if callback_error.is_none() {
             *callback_error = Some(reason);
         }
@@ -359,50 +485,45 @@ fn remember_callback<S: Strategy + 'static>(
 /// Drain at a safe boundary. Never select against an owned reconciliation
 /// or cancellation; the drain deadline bounds further waits/admissions,
 /// not the already-started gateway transaction. Preserve ambiguity.
-async fn drain<S: Strategy + 'static>(
-    session: &mut DemoDispatchSession,
-    lifecycle: &mut DemoStrategyLifecycle<S>,
+async fn drain<D: RunDriver>(
+    driver: &mut D,
     budget: &mut Budget,
     cancellation: &mut DemoCancelResult,
     callback_error: &mut Option<DemoStopReason>,
 ) -> DemoDrainResult {
     let end = Instant::now() + budget.limits.drain_duration;
-    if session.pending_order().is_some() {
+    if driver.pending_order() {
         if Instant::now() >= end {
             return DemoDrainResult::Unresolved;
         }
         if budget.limits.drain_policy == DemoDrainPolicy::CancelOwnedOrder {
-            match session.cancel_pending().await {
-                Ok(DemoCancelOutcome::AlreadySettled(update)) => {
+            match driver.cancel().await {
+                Ok(RunCancel::AlreadySettled(update)) => {
                     *cancellation = DemoCancelResult::AlreadySettled;
-                    let result = handle_update(*update, lifecycle, &mut budget.counts).await;
-                    remember_callback(result, lifecycle, callback_error);
+                    let result = handle_update(*update, driver, &mut budget.counts).await;
+                    remember_callback(result, driver, callback_error);
                 }
-                Ok(DemoCancelOutcome::Acknowledged { .. }) => {
-                    *cancellation = DemoCancelResult::Acknowledged
-                }
-                Ok(DemoCancelOutcome::Uncertain { .. }) => {
-                    *cancellation = DemoCancelResult::Uncertain
-                }
+                Ok(RunCancel::Acknowledged) => *cancellation = DemoCancelResult::Acknowledged,
+                Ok(RunCancel::Uncertain) => *cancellation = DemoCancelResult::Uncertain,
                 Err(error) => return DemoDrainResult::Failed(error),
             }
         }
         // One authenticated lookup, never a second submission/cancel. If
         // still working, only positive private observations may settle it.
-        if session.pending_order().is_some() && Instant::now() < end {
-            match session.reconcile_pending().await {
+        if driver.pending_order() && Instant::now() < end {
+            match driver.reconcile().await {
                 Ok(update) => {
-                    let result = handle_update(update, lifecycle, &mut budget.counts).await;
-                    remember_callback(result, lifecycle, callback_error);
+                    let result = handle_update(update, driver, &mut budget.counts).await;
+                    remember_callback(result, driver, callback_error);
                 }
                 Err(error) => return DemoDrainResult::Failed(error),
             }
         }
     }
     for _ in 0..MAX_DRAIN_UPDATES {
-        match session.drain_quiet() {
+        match driver.quiet() {
             Ok(true) => {
-                return if session.operator_snapshot().durable_unresolved {
+                return if driver.snapshot().durable_unresolved {
                     DemoDrainResult::ArmedRetained
                 } else {
                     DemoDrainResult::ReadOnlyReleased
@@ -414,17 +535,17 @@ async fn drain<S: Strategy + 'static>(
         if Instant::now() >= end {
             return DemoDrainResult::Unresolved;
         }
-        match timeout_at(end, session.stage_next_update()).await {
+        match timeout_at(end, driver.stage()).await {
             Ok(Ok(())) => {}
             Ok(Err(DemoDispatchError::OrderDeadline)) | Err(_) => {
                 return DemoDrainResult::Unresolved;
             }
             Ok(Err(error)) => return DemoDrainResult::Failed(error),
         }
-        match session.process_staged_update().await {
+        match driver.process().await {
             Ok(update) => {
-                let result = handle_update(update, lifecycle, &mut budget.counts).await;
-                remember_callback(result, lifecycle, callback_error);
+                let result = handle_update(update, driver, &mut budget.counts).await;
+                remember_callback(result, driver, callback_error);
             }
             Err(error) => return DemoDrainResult::Failed(error),
         }
@@ -437,61 +558,69 @@ async fn drain<S: Strategy + 'static>(
 /// of armed ownership. A caller cancellation drops the owned resources;
 /// it is not an orderly stop. Use the stop channel for graceful drain.
 pub async fn run_demo_strategy<S: Strategy + 'static>(
-    mut session: DemoDispatchSession,
-    mut feed: DemoMarketFeed,
+    session: DemoDispatchSession,
+    feed: DemoMarketFeed,
     strategy: S,
     limits: DemoRunLimits,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) -> Result<DemoRunReport, DemoRunStartError> {
     if !feed.matches_session(&session) || session.strategy_startup_wallet().is_none() {
         return Err(DemoRunStartError::Scope);
     }
-    let mut lifecycle =
+    let lifecycle =
         DemoStrategyLifecycle::new(strategy, &session).map_err(DemoRunStartError::Lifecycle)?;
-    let mut budget = Budget::new(limits, Instant::now());
-    let reason = active(
-        &mut session,
-        &mut feed,
-        &mut lifecycle,
-        &mut stop,
-        &mut budget,
+    Ok(run_owned(
+        OwnedRun {
+            session,
+            feed,
+            lifecycle,
+        },
+        limits,
+        stop,
     )
-    .await;
-    feed.stop();
-    session.begin_drain();
+    .await)
+}
+
+async fn run_owned<D: RunDriver>(
+    mut driver: D,
+    limits: DemoRunLimits,
+    mut stop: watch::Receiver<bool>,
+) -> DemoRunReport {
+    let mut budget = Budget::new(limits, Instant::now());
+    let reason = active(&mut driver, &mut stop, &mut budget).await;
+    driver.begin_drain();
     let mut callback_error = None;
     if matches!(
         reason,
         DemoStopReason::Lifecycle(_) | DemoStopReason::CallbackDeadline
     ) {
-        lifecycle.stop();
+        driver.abandon();
         callback_error = Some(reason);
     }
     let mut cancellation = DemoCancelResult::NotAttempted;
     let mut result = drain(
-        &mut session,
-        &mut lifecycle,
+        &mut driver,
         &mut budget,
         &mut cancellation,
         &mut callback_error,
     )
     .await;
-    let last_snapshot = session.operator_snapshot();
-    lifecycle.stop();
+    let last_snapshot = driver.snapshot();
+    driver.abandon();
     // Never advertise a release before it actually succeeds.
     if result == DemoDrainResult::ReadOnlyReleased
-        && let Err(error) = session.finish_read_only().await
+        && let Err(error) = driver.finish_read_only().await
     {
         result = DemoDrainResult::Failed(error);
     }
-    Ok(DemoRunReport {
+    DemoRunReport {
         reason,
         drain: result,
         cancellation,
         counts: budget.counts,
         last_snapshot,
         callback_error,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -613,7 +742,7 @@ mod tests {
     #[tokio::test]
     async fn private_readiness_takes_precedence_over_public_observation() {
         let (_tx, mut stop) = watch::channel(false);
-        let result = select_readiness(
+        let result = select_readiness::<DemoMarketObservation>(
             ready(Ok(())),
             ready(Err(DemoMarketError::Transport)),
             &mut stop,
@@ -626,7 +755,7 @@ mod tests {
     #[tokio::test]
     async fn requested_stop_precedes_both_ready_feeds() {
         let (_tx, mut stop) = watch::channel(true);
-        let result = select_readiness(
+        let result = select_readiness::<DemoMarketObservation>(
             ready(Ok(())),
             ready(Err(DemoMarketError::Transport)),
             &mut stop,
@@ -642,7 +771,7 @@ mod tests {
         assert!(!requested(&stop));
         drop(tx);
         assert!(requested(&stop));
-        let result = select_readiness(
+        let result = select_readiness::<DemoMarketObservation>(
             pending(),
             pending(),
             &mut stop,
@@ -655,7 +784,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn deadline_precedes_ready_mutating_boundary_and_wakes_idle_feeds() {
         let (_tx, mut stop) = watch::channel(false);
-        let result = select_readiness(
+        let result = select_readiness::<DemoMarketObservation>(
             ready(Ok(())),
             ready(Err(DemoMarketError::Transport)),
             &mut stop,
@@ -663,7 +792,7 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Wake::Stop(DemoStopReason::Duration)));
-        let result = select_readiness(
+        let result = select_readiness::<DemoMarketObservation>(
             pending(),
             pending(),
             &mut stop,
@@ -676,7 +805,7 @@ mod tests {
     #[tokio::test]
     async fn public_transport_failure_is_distinct_from_private_failure() {
         let (_tx, mut stop) = watch::channel(false);
-        let result = select_readiness(
+        let result = select_readiness::<DemoMarketObservation>(
             pending(),
             ready(Err(DemoMarketError::Transport)),
             &mut stop,
@@ -687,7 +816,7 @@ mod tests {
             result,
             Wake::Market(Err(DemoMarketError::Transport))
         ));
-        let result = select_readiness(
+        let result = select_readiness::<DemoMarketObservation>(
             ready(Err(DemoDispatchError::OrderDeadline)),
             pending(),
             &mut stop,
@@ -700,3 +829,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod offline;
