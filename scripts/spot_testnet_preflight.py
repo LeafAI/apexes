@@ -33,7 +33,7 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def parse_credentials(raw):
+def parse_credentials(raw, *, section_name="testnet"):
     import yaml
     # Refuse aliases and duplicate keys rather than silently taking the
     # last value or expanding an unbounded alias graph.
@@ -54,7 +54,7 @@ def parse_credentials(raw):
     try:
         config = yaml.load(raw.decode("utf-8"), Loader=StrictLoader)
         require(type(config) is dict, "invalid credential document")
-        section = config["testnet"]["hmac-sha256"]
+        section = config[section_name]["hmac-sha256"]
         require(type(section) is dict, "invalid Testnet HMAC section")
         values = (section["api-key"], section["secret-key"])
         require(all(type(value) is str and KEY.fullmatch(value) for value in values),
@@ -64,7 +64,7 @@ def parse_credentials(raw):
         raise ValueError("invalid credential document") from error
 
 
-def credentials(path):
+def credentials(path, *, section_name="testnet"):
     path = Path(path).absolute()
     parent = open_directory(path.parent)
     try:
@@ -77,7 +77,8 @@ def credentials(path):
             before = identity(meta)
             raw = bytearray()
             read_regular(fd, MAX_CONFIG, raw.extend)
-            values = parse_credentials(raw)
+            values = (parse_credentials(raw) if section_name == "testnet"
+                      else parse_credentials(raw, section_name=section_name))
             require(before == identity(os.fstat(fd)) ==
                     identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)),
                     "credential file changed")
