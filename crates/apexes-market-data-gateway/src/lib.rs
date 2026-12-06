@@ -30,6 +30,7 @@
 mod book_cache;
 pub mod dex_history;
 pub mod dex_live;
+pub mod futures_demo;
 pub mod gateway;
 #[cfg(unix)]
 pub mod jetstream_capture;
