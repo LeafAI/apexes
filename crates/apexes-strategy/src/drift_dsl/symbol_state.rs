@@ -3,7 +3,7 @@ use super::indicators::error_object;
 use super::scoped_indicators::{Instance, Kind, MAX_INDICATORS};
 use crate::event_time::{MAX_COOLDOWN_MS, TimeGateError, TimeObservation, TimeState};
 use crate::symbol_state::SymbolState;
-use apexes_core::MarketEvent;
+use apexes_core::{MarketEvent, Venue};
 use chrono::{DateTime, Utc};
 use drift_script::{DriftValue, NativeFn};
 use std::{
@@ -43,7 +43,7 @@ struct Stage {
     writable: bool,
 }
 
-pub(super) struct CallbackState(Arc<Mutex<Stage>>);
+pub(super) struct CallbackState(Arc<Mutex<Stage>>, (Venue, String));
 
 #[derive(Clone, Copy)]
 enum TimeOperation {
@@ -76,13 +76,16 @@ fn name(value: Option<&DriftValue>) -> Option<&str> {
 
 impl ScriptState {
     pub(super) fn begin(&self, event: &MarketEvent) -> CallbackState {
-        CallbackState(Arc::new(Mutex::new(Stage {
-            state: self.0.get(event).cloned().unwrap_or_default(),
-            writable: event.symbol().len() <= MAX_NAME_BYTES
-                && !event.symbol().is_empty()
-                && self.0.can_insert(event),
-            ..Default::default()
-        })))
+        CallbackState(
+            Arc::new(Mutex::new(Stage {
+                state: self.0.get(event).cloned().unwrap_or_default(),
+                writable: event.symbol().len() <= MAX_NAME_BYTES
+                    && !event.symbol().is_empty()
+                    && self.0.can_insert(event),
+                ..Default::default()
+            })),
+            (event.venue(), event.symbol().to_owned()),
+        )
     }
 
     pub(super) fn finish(
@@ -91,12 +94,13 @@ impl ScriptState {
         stage: CallbackState,
         valid_return: bool,
     ) -> bool {
+        let matches = stage.1.0 == event.venue() && stage.1.1 == event.symbol();
         let Ok(mut stage) = stage.0.lock() else {
             return false;
         };
         stage.closed = true;
         let values = std::mem::take(&mut stage.state);
-        if !valid_return || stage.invalid {
+        if !matches || !valid_return || stage.invalid {
             return false;
         }
         if stage.dirty && self.0.insert(event, values).is_err() {
@@ -204,7 +208,14 @@ impl CallbackState {
         event: &MarketEvent,
         now: DateTime<Utc>,
     ) {
-        let observation = TimeObservation::new(event, now);
+        let observation = if self.1.0 == event.venue() && self.1.1 == event.symbol() {
+            TimeObservation::new(event, now)
+        } else {
+            if let Ok(mut stage) = self.0.lock() {
+                stage.invalid = true;
+            }
+            Err(TimeGateError::InvalidObservation)
+        };
         if let DriftValue::Object(obj) = ctx {
             obj.insert(
                 "time".into(),
@@ -364,6 +375,72 @@ mod tests {
     }
     fn get(stage: &CallbackState, key: &str) -> DriftValue {
         futures::executor::block_on(stage.get_fn()(vec![string(key), DriftValue::Number(0.0)]))
+    }
+
+    #[test]
+    fn commit_refuses_a_different_symbol_or_venue_and_expires_the_callback() {
+        let mut state = ScriptState::default();
+        let source = event("BTCUSDT");
+        let mut other_venue = source.clone();
+        if let MarketEvent::Trade(trade) = &mut other_venue {
+            trade.venue = Venue::Okx;
+        }
+        for target in [event("ETHUSDT"), other_venue] {
+            let stage = state.begin(&target);
+            assert!(matches!(
+                set(&stage, "count", DriftValue::Number(10.0)),
+                DriftValue::Bool(true)
+            ));
+            assert!(state.finish(&target, stage, true));
+            let before = serde_json::to_string(&state.checkpoint().unwrap()).unwrap();
+            let stage = state.begin(&source);
+            let retained = stage.set_fn();
+            assert!(matches!(
+                set(&stage, "count", DriftValue::Number(99.0)),
+                DriftValue::Bool(true)
+            ));
+            assert!(!state.finish(&target, stage, true));
+            assert!(matches!(
+                futures::executor::block_on(retained(vec![
+                    string("count"),
+                    DriftValue::Number(100.0)
+                ])),
+                DriftValue::Bool(false)
+            ));
+            assert_eq!(
+                serde_json::to_string(&state.checkpoint().unwrap()).unwrap(),
+                before
+            );
+            let stage = state.begin(&source);
+            assert!(matches!(get(&stage, "count"), DriftValue::Number(0.0)));
+            assert!(state.finish(&source, stage, true));
+            let stage = state.begin(&target);
+            assert!(matches!(get(&stage, "count"), DriftValue::Number(10.0)));
+            assert!(state.finish(&target, stage, true));
+        }
+    }
+
+    #[test]
+    fn foreign_time_binding_invalidates_entire_callback_even_without_gate_use() {
+        let mut state = ScriptState::default();
+        let source = event("BTCUSDT");
+        let mut other_venue = source.clone();
+        if let MarketEvent::Trade(trade) = &mut other_venue {
+            trade.venue = Venue::Okx;
+        }
+        for target in [event("ETHUSDT"), other_venue] {
+            let stage = state.begin(&source);
+            assert!(matches!(
+                set(&stage, "count", DriftValue::Number(1.0)),
+                DriftValue::Bool(true)
+            ));
+            let mut ctx = DriftValue::Object(HashMap::new());
+            stage.attach_time(&mut ctx, &target, Utc::now());
+            assert!(!state.finish(&source, stage, true));
+            let stage = state.begin(&source);
+            assert!(matches!(get(&stage, "count"), DriftValue::Number(0.0)));
+            assert!(state.finish(&source, stage, true));
+        }
     }
 
     #[test]
