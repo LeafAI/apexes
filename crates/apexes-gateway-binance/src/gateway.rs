@@ -1286,7 +1286,7 @@ impl ExecutionGateway for BinanceExecutionGateway {
                 return Ok(None);
             }
             if !status.is_success() {
-                return Err(format!("Spot order lookup: HTTP {status}"));
+                return Err(format!("Spot order lookup: HTTP {status}: {body}"));
             }
             return Ok(Some(spot_order_response::execution(&body, order)?.status));
         }
@@ -1324,7 +1324,7 @@ impl ExecutionGateway for BinanceExecutionGateway {
             .signed_request("GET", family, Self::order_path(family), &params)
             .await?;
         if !status.is_success() {
-            return Err(format!("order execution snapshot: HTTP {status}"));
+            return Err(format!("order execution snapshot: HTTP {status}: {body}"));
         }
         if family == ApiFamily::Spot {
             return spot_order_response::execution(&body, order);
@@ -1436,7 +1436,7 @@ impl ExecutionGateway for BinanceExecutionGateway {
                 .signed_request("GET", family, Self::my_trades_path(family), &params)
                 .await?;
             if !status.is_success() {
-                return Err(format!("Spot trades lookup: HTTP {status}"));
+                return Err(format!("Spot trades lookup: HTTP {status}: {body}"));
             }
             return spot_evidence::parse_selected_trades(&body, order, selected)
                 .map(|(trades, _)| trades);
