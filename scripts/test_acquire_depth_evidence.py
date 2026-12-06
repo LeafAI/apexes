@@ -27,6 +27,10 @@ if sys.argv[1] == "--symbol":
     if mode == "wrong_symbol":
         header["symbol"] = "ETHUSDT"
     path.write_text(json.dumps(header) + "\n")
+    if mode == "overflow_completion":
+        os.write(1,b"x"*(1024*1024+1))
+    if mode == "overflow_stderr":
+        os.write(2,b"PRIVATE_LOG"*(1024*1024))
     if mode == "collector_error":
         sys.exit(9)
     print(json.dumps(dict(run_id=run_id, receipt_path=str(path),
@@ -35,6 +39,8 @@ if sys.argv[1] == "--symbol":
 elif sys.argv[1] == "qualify-collector":
     assert "APEXES_CAPTURE_CLICKHOUSE_URL" in os.environ
     journal = pathlib.Path(sys.argv[2]).read_text()
+    if mode == "overflow_qualify_stderr":
+        os.write(2,b"PRIVATE_LOG"*(1024*1024))
     if mode == "qualify_error":
         sys.exit(5)
     if mode == "changed_journal":
@@ -75,6 +81,10 @@ elif sys.argv[1] == "verify-collector-replay":
     if mode == "changed_original":
         receipt = next((path.parent / "receipts").glob("*.jsonl"))
         receipt.write_text(receipt.read_text() + "\n")
+    if mode == "overflow_replay_stderr":
+        os.write(2,b"PRIVATE_LOG"*(1024*1024))
+    if mode == "overflow_replay_stdout":
+        os.write(1,b"x"*65536)
     if mode == "replay_error":
         sys.exit(4)
     report = dict(dataset=dataset, declared_qualification_method="direct_click_house_read",

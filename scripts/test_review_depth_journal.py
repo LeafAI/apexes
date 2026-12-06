@@ -259,7 +259,7 @@ class PairedTests(unittest.TestCase):
         self.selected = digest(raw)
 
     def test_exact_selected_pair_and_deterministic_report(self):
-        with patch.object(acquisition.subprocess, "run") as run:
+        with patch.object(acquisition.depth_capture_process.subprocess, "Popen") as run:
             result = audit.verify(self.root, self.selected)
             run.assert_not_called()
         self.assertEqual(result, audit.verify(self.root, self.selected))

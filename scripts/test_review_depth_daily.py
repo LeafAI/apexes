@@ -190,7 +190,7 @@ class SelectedPairTests(unittest.TestCase):
 
     def test_pair_is_deterministic_without_live_calls(self):
         self.builder.build(seal)
-        with patch.object(acquisition.subprocess, "run") as run:
+        with patch.object(acquisition.depth_capture_process.subprocess, "Popen") as run:
             result = daily.verify(self.builder.root, self.builder.selected)
             run.assert_not_called()
         self.assertEqual(result, daily.verify(self.builder.root, self.builder.selected))

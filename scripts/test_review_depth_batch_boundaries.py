@@ -215,7 +215,7 @@ class SelectedTests(unittest.TestCase):
         self.builder.build(seal)
 
     def test_selected_pair_deterministic_offline(self):
-        with patch.object(acquisition.subprocess, "run") as run:
+        with patch.object(acquisition.depth_capture_process.subprocess, "Popen") as run:
             result = boundary.verify(self.builder.root, self.builder.selected)
             run.assert_not_called()
         self.assertEqual(result, boundary.verify(self.builder.root, self.builder.selected))
