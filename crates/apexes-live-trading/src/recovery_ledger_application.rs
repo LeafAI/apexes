@@ -93,6 +93,113 @@ fn qualify_opening_marks(
     Ok(())
 }
 
+/// Restore the successor's retained opening ledger into an isolated Spot
+/// projection, replay its exact observation/fill order, and compare the full
+/// closing state. This demonstrates state application without granting the
+/// result startup authority or exposing the reconstructed ledger to runtime.
+pub(crate) fn compare_restored_handoff(
+    predecessor: &CapturedObservations,
+    successor: &CapturedObservations,
+    instruments: &[Instrument],
+    fills: &[Fill],
+) -> Result<(), E> {
+    predecessor
+        .qualify_ledger_handoff(successor)
+        .map_err(|_| E::CapturedLedgerMismatch)?;
+    let opening = successor
+        .opening_ledger
+        .as_ref()
+        .ok_or(E::CapturedLedgerMismatch)?;
+    let prefixes = successor
+        .fill_observation_prefixes
+        .as_deref()
+        .unwrap_or_default();
+    if instruments.is_empty()
+        || instruments.len() > 128
+        || instruments.iter().any(|instrument| {
+            instrument.venue != Venue::Binance || instrument.asset_class != AssetClass::Spot
+        })
+        || successor.records.len() > 8192
+        || fills.len() > 8192
+    {
+        return Err(E::Execution);
+    }
+    if prefixes.len() != fills.len() {
+        return Err(E::FeeMismatch);
+    }
+    let by_symbol: HashMap<_, _> = instruments
+        .iter()
+        .map(|instrument| (instrument.symbol.clone(), instrument.clone()))
+        .collect();
+    let mut selected_scope = instruments
+        .iter()
+        .map(|instrument| (instrument.venue, instrument.symbol.clone()))
+        .collect::<Vec<_>>();
+    selected_scope.sort_by(|a, b| a.1.cmp(&b.1));
+    if by_symbol.len() != instruments.len() || successor.scope != selected_scope {
+        return Err(E::Execution);
+    }
+    let snapshot =
+        apexes_backtest::ledger_restore::LedgerRestoreSnapshot::from_evidence(&opening.ledger)
+            .map_err(|_| E::RestoreMismatch)?;
+    let mut ledger = PortfolioLedger::restore_from_snapshot(by_symbol.clone(), &snapshot)
+        .map_err(|_| E::RestoreMismatch)?;
+    let mut journal: HashMap<_, _> = fills.iter().map(|fill| (fill.id, fill)).collect();
+    if journal.len() != fills.len()
+        || fills.iter().any(|fill| {
+            !bounded(fill.price)
+                || !bounded(fill.quantity)
+                || !bounded(fill.fee)
+                || fill.price <= Decimal::ZERO
+                || fill.quantity <= Decimal::ZERO
+                || fill.fee < Decimal::ZERO
+                || fill.venue != Venue::Binance
+                || fill.leverage.is_some()
+                || fill.margin_mode.is_some()
+                || !by_symbol.get(&fill.symbol).is_some_and(|instrument| {
+                    instrument.venue == fill.venue && instrument.asset_class == AssetClass::Spot
+                })
+        })
+    {
+        return Err(E::Execution);
+    }
+    let mut marks = HashMap::new();
+    let mut consumed = 0usize;
+    for prefix in prefixes {
+        if prefix.observations < consumed || prefix.observations > successor.records.len() {
+            return Err(E::FeeMismatch);
+        }
+        observe(
+            &mut ledger,
+            &successor.records[consumed..prefix.observations],
+            &by_symbol,
+            &mut marks,
+            None,
+        )?;
+        consumed = prefix.observations;
+        let fill = journal.remove(&prefix.fill_id).ok_or(E::FeeMismatch)?;
+        ledger
+            .apply_fill(fill)
+            .map_err(|_| E::ApplicationMismatch)?;
+    }
+    observe(
+        &mut ledger,
+        &successor.records[consumed..],
+        &by_symbol,
+        &mut marks,
+        None,
+    )?;
+    if !journal.is_empty()
+        || ledger
+            .inspect_evidence()
+            .map_err(|_| E::ApplicationMismatch)?
+            != *successor.ledger.as_ref().ok_or(E::CapturedLedgerMismatch)?
+    {
+        return Err(E::ApplicationMismatch);
+    }
+    Ok(())
+}
+
 pub(crate) fn compare_applied_ledger(
     capture: &CapturedObservations,
     instruments: &[Instrument],
