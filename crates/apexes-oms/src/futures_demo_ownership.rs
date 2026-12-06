@@ -18,6 +18,7 @@ use crate::store::{
     verify_existing_schema_on,
 };
 
+pub mod baseline;
 pub mod execution;
 pub mod recovery;
 
@@ -295,7 +296,14 @@ fn expected_relations(mode: SchemaMode) -> Vec<String> {
 }
 
 async fn verify_relations(conn: &mut PgConnection, mode: SchemaMode) -> Result<(), Error> {
-    if relations(conn).await? != expected_relations(mode) {
+    let actual = relations(conn).await?;
+    let mut expected = expected_relations(mode);
+    if mode != SchemaMode::OwnerOnly && actual.iter().any(|name| name == baseline::BASELINE_TABLE) {
+        expected.push(baseline::BASELINE_TABLE.to_owned());
+        expected.sort_unstable();
+        baseline::verify_schema(conn).await?;
+    }
+    if actual != expected {
         return Err(Error::Schema);
     }
     verify_owner_table(conn).await
@@ -316,6 +324,9 @@ async fn verify_schema_mode(conn: &mut PgConnection, mode: SchemaMode) -> Result
 /// The combined schema is a reader boundary, not the general Spot
 /// runtime role. No execution writes or sequence mutations yet.
 async fn verify_oms_role(conn: &mut PgConnection, mode: SchemaMode) -> Result<(), Error> {
+    if baseline::present(conn).await? {
+        baseline::verify_role(conn, mode == SchemaMode::OwnedOmsWriter).await?;
+    }
     if mode == SchemaMode::OwnedOmsWriter {
         return execution::verify_writer_role(conn).await;
     }
@@ -513,6 +524,7 @@ async fn provision_with_mode(
             .bind(&owner.credential_sha256).bind(owner.digest()).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
         if mode!=SchemaMode::OwnerOnly {
             apply_schema_migrations_on(&mut tx).await.map_err(|_|Error::Schema)?;
+            sqlx::query(baseline::BASELINE_DDL).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
         }
         verify_relations(&mut tx,mode).await?;
         tx.commit().await.map_err(|_|Error::Storage)
@@ -529,6 +541,7 @@ pub struct FuturesDemoOwnershipLease {
     epoch: i64,
     phase: FuturesDemoOwnershipPhase,
     schema_mode: SchemaMode,
+    startup_baseline: Option<baseline::StartupBaseline>,
     poisoned: bool,
 }
 
@@ -541,7 +554,7 @@ impl FuturesDemoOwnershipLease {
         expected: &ConnectedDatabaseIdentity,
         owner: &FuturesDemoOwner,
     ) -> Result<Self, Error> {
-        Self::claim_mode(url, expected, owner, SchemaMode::OwnerOnly).await
+        Self::claim_mode(url, expected, owner, SchemaMode::OwnerOnly, false).await
     }
 
     /// Claim the independently provisioned owner + OMS reader schema.
@@ -551,7 +564,7 @@ impl FuturesDemoOwnershipLease {
         expected: &ConnectedDatabaseIdentity,
         owner: &FuturesDemoOwner,
     ) -> Result<Self, Error> {
-        Self::claim_mode(url, expected, owner, SchemaMode::OwnedOmsReader).await
+        Self::claim_mode(url, expected, owner, SchemaMode::OwnedOmsReader, false).await
     }
 
     /// Explicit writer claim. Requires the same fresh combined schema
@@ -561,7 +574,17 @@ impl FuturesDemoOwnershipLease {
         expected: &ConnectedDatabaseIdentity,
         owner: &FuturesDemoOwner,
     ) -> Result<Self, Error> {
-        Self::claim_mode(url, expected, owner, SchemaMode::OwnedOmsWriter).await
+        Self::claim_mode(url, expected, owner, SchemaMode::OwnedOmsWriter, false).await
+    }
+
+    /// Required by a new dispatch launcher. Refuse legacy schemas
+    /// before changing the owner marker, rather than claim and abandon.
+    pub async fn claim_with_oms_baseline_writer(
+        url: &str,
+        expected: &ConnectedDatabaseIdentity,
+        owner: &FuturesDemoOwner,
+    ) -> Result<Self, Error> {
+        Self::claim_mode(url, expected, owner, SchemaMode::OwnedOmsWriter, true).await
     }
 
     async fn claim_mode(
@@ -569,11 +592,13 @@ impl FuturesDemoOwnershipLease {
         expected: &ConnectedDatabaseIdentity,
         owner: &FuturesDemoOwner,
         mode: SchemaMode,
+        require_baseline: bool,
     ) -> Result<Self, Error> {
         tokio::time::timeout(TIMEOUT,async {
             let mut conn=connected(url,expected,owner).await?;
             try_lock(&mut conn,false).await?;
             verify_schema_mode(&mut conn,mode).await?;
+            if require_baseline && !baseline::present(&mut conn).await?{return Err(Error::Schema);}
             verify_runtime_role(&mut conn).await?;
             if mode!=SchemaMode::OwnerOnly {
                 verify_oms_role(&mut conn,mode).await?;
@@ -581,6 +606,9 @@ impl FuturesDemoOwnershipLease {
             }
             let row=owner_row(&mut conn,owner).await?;
             if row.phase!="idle"{return Err(Error::Recovery);}
+            if mode!=SchemaMode::OwnerOnly && baseline::read(&mut conn,owner,&row).await?.is_some(){
+                return Err(Error::Recovery);
+            }
             let epoch=row.epoch.checked_add(1).ok_or(Error::Recovery)?;
             let session_id=Uuid::new_v4();
             let updated=sqlx::query(
@@ -590,7 +618,7 @@ impl FuturesDemoOwnershipLease {
                 .execute(&mut conn).await.map_err(|_|Error::Storage)?;
             if updated.rows_affected()!=1 {return Err(Error::Lease);}
             Ok(Self{conn,expected:expected.clone(),owner:owner.clone(),session_id,epoch,
-                phase:FuturesDemoOwnershipPhase::Observing,schema_mode:mode,poisoned:false})
+                phase:FuturesDemoOwnershipPhase::Observing,schema_mode:mode,startup_baseline:None,poisoned:false})
         }).await.map_err(|_|Error::Storage)?
     }
 
@@ -633,6 +661,11 @@ impl FuturesDemoOwnershipLease {
             }
         }
         let row = owner_row(&mut self.conn, &self.owner).await?;
+        if self.schema_mode != SchemaMode::OwnerOnly
+            && baseline::read(&mut self.conn, &self.owner, &row).await? != self.startup_baseline
+        {
+            return Err(Error::Recovery);
+        }
         if row.epoch != self.epoch
             || row.session_id != Some(self.session_id)
             || row.phase != self.phase.wire()
@@ -914,6 +947,14 @@ mod tests {
                 .await;
             }
             self.exec(format!("GRANT USAGE ON SEQUENCE {}.oms_terminal_delivery_seq,{}.fills_delivery_seq_seq TO {}",self.schema,self.schema,self.role)).await;
+            self.exec(format!(
+                "GRANT INSERT({}) ON {}.{} TO {}",
+                baseline::INSERT_COLUMNS,
+                self.schema,
+                baseline::BASELINE_TABLE,
+                self.role
+            ))
+            .await;
         }
 
         async fn claim_writer(&self) -> Result<FuturesDemoOwnershipLease, Error> {
@@ -1031,6 +1072,183 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn baseline_is_atomic_with_armed_marker_and_survives_disconnect() {
+        use recovery::{RecoveryPhase, inspect_futures_demo_recovery};
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        assert!(lease.supports_startup_baseline().await.unwrap());
+        let observed = chrono::Utc::now().timestamp_millis();
+        let wallet = Decimal::new(20001, 2);
+        let available = Decimal::from(200);
+        lease
+            .arm_with_startup_baseline(wallet, available, observed)
+            .await
+            .unwrap();
+        assert_eq!(
+            lease.phase(),
+            FuturesDemoOwnershipPhase::ExecutionUnresolved
+        );
+        assert_eq!(
+            lease
+                .arm_with_startup_baseline(wallet, available, observed)
+                .await,
+            Err(Error::Transition)
+        );
+        lease.verify().await.unwrap();
+        let epoch = lease.epoch();
+        let session = lease.session_id();
+        drop(lease);
+        let evidence = inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+            .await
+            .unwrap();
+        assert_eq!(evidence.phase, RecoveryPhase::ExecutionUnresolved);
+        let b = evidence.startup_baseline.unwrap();
+        assert_eq!(b.wallet_usdt, wallet);
+        assert_eq!(b.available_usdt, available);
+        assert_eq!(b.epoch, epoch);
+        assert_eq!(b.session_id, session);
+        assert_eq!(b.observed_at_ms, observed);
+        assert_eq!(b.owner_sha256, f.owner.digest());
+        assert!(matches!(f.claim_writer().await, Err(Error::Recovery)));
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn invalid_baseline_does_not_arm_or_insert() {
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        for (wallet, available, time) in [
+            (200, 99, now),
+            (200, 201, now),
+            (0, 0, now),
+            (200, 200, 0),
+            (200, 200, now + 60_000),
+        ] {
+            assert_eq!(
+                lease
+                    .arm_with_startup_baseline(
+                        Decimal::from(wallet),
+                        Decimal::from(available),
+                        time
+                    )
+                    .await,
+                Err(Error::Transition)
+            );
+        }
+        lease.finish_read_only().await.unwrap();
+        let evidence =
+            recovery::inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await
+                .unwrap();
+        assert_eq!(evidence.phase, recovery::RecoveryPhase::Idle);
+        assert!(evidence.startup_baseline.is_none());
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn baseline_update_grant_and_owner_mismatch_are_refused() {
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        f.exec(format!(
+            "GRANT UPDATE(wallet_usdt) ON {}.{} TO {}",
+            f.schema,
+            baseline::BASELINE_TABLE,
+            f.role
+        ))
+        .await;
+        assert!(matches!(f.claim_writer().await, Err(Error::Role)));
+        f.exec(format!(
+            "REVOKE UPDATE(wallet_usdt) ON {}.{} FROM {}",
+            f.schema,
+            baseline::BASELINE_TABLE,
+            f.role
+        ))
+        .await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease
+            .arm_with_startup_baseline(
+                Decimal::from(200),
+                Decimal::from(200),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        f.exec(format!(
+            "UPDATE {}.{} SET wallet_usdt=201",
+            f.schema,
+            baseline::BASELINE_TABLE
+        ))
+        .await;
+        assert_eq!(lease.verify().await, Err(Error::Recovery));
+        drop(lease);
+        f.exec(format!(
+            "UPDATE {}.{} SET epoch=epoch+1",
+            f.schema,
+            baseline::BASELINE_TABLE
+        ))
+        .await;
+        assert_eq!(
+            recovery::inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await,
+            Err(Error::Recovery)
+        );
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn legacy_combined_schema_can_be_audited_but_cannot_arm_with_baseline() {
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        f.exec(format!(
+            "DROP TABLE {}.{}",
+            f.schema,
+            baseline::BASELINE_TABLE
+        ))
+        .await;
+        assert!(matches!(
+            FuturesDemoOwnershipLease::claim_with_oms_baseline_writer(
+                &f.runtime_url,
+                &f.runtime_identity,
+                &f.owner
+            )
+            .await,
+            Err(Error::Schema)
+        ));
+        assert_eq!(f.row().await.phase, "idle");
+        let mut lease = f.claim_writer().await.unwrap();
+        assert!(!lease.supports_startup_baseline().await.unwrap());
+        assert_eq!(
+            lease
+                .arm_with_startup_baseline(
+                    Decimal::from(200),
+                    Decimal::from(200),
+                    chrono::Utc::now().timestamp_millis()
+                )
+                .await,
+            Err(Error::Schema)
+        );
+        drop(lease);
+        let evidence =
+            recovery::inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await
+                .unwrap();
+        assert_eq!(evidence.phase, recovery::RecoveryPhase::Observing);
+        assert!(evidence.startup_baseline.is_none());
+        f.cleanup().await;
     }
 
     #[tokio::test]

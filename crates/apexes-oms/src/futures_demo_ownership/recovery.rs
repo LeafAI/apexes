@@ -18,6 +18,7 @@ pub enum RecoveryPhase {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecoveryEvidence {
     pub phase: RecoveryPhase,
+    pub startup_baseline: Option<baseline::StartupBaseline>,
     pub epoch: i64,
     pub session_id: Option<Uuid>,
     pub orders: Vec<FuturesDemoOrderEvidence>,
@@ -126,6 +127,7 @@ fn project(
     }
     Ok(RecoveryEvidence {
         phase,
+        startup_baseline: None,
         epoch: row.epoch,
         session_id: row.session_id,
         orders,
@@ -195,7 +197,8 @@ async fn sample(
     if fill_count as i64 != count {
         return Err(Error::Recovery);
     }
-    let evidence = project(&row, orders)?;
+    let mut evidence = project(&row, orders)?;
+    evidence.startup_baseline = baseline::read(&mut tx, owner, &row).await?;
     tx.commit().await.map_err(|_| Error::Storage)?;
     Ok(evidence)
 }
