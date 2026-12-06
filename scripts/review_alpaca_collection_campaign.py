@@ -10,6 +10,7 @@ from depth_evidence_pinning import pinned_directory
 import qualify_alpaca_collection as collection
 import alpaca_campaign_admission as admission
 import alpaca_campaign_cadence as cadence
+import alpaca_campaign_budget as budget
 import review_alpaca_epochs as epochs
 import review_alpaca_observation as obs
 
@@ -61,7 +62,11 @@ def normalized_rows(marker, raw, result):
         return [(value, result["observation_review"], result["startup_review"])]
     public = result["observation_review"]["epochs"]
     obs.require(len(value["epochs"]) == len(public), "nested epoch count mismatch")
-    return [(record["observation"], summary, summary["startup"])
+    return [(record["observation"], {
+                **summary,
+                "requested_seconds": result["observation_review"]["requested_seconds_per_epoch"],
+                "requested_max_trades": result["observation_review"]["requested_max_trades_per_epoch"],
+            }, summary["startup"])
             for record, summary in zip(value["epochs"], public)]
 
 
@@ -69,6 +74,7 @@ class Accounting:
     def __init__(self):
         self.admission = admission.Coverage()
         self.cadence = cadence.Coverage()
+        self.budget = budget.Coverage()
         self.ids = {symbol: epochs.CrossEpochIDs() for symbol in collection.SCOPE}
         self.stops = Counter()
         self.failures = Counter()
@@ -85,6 +91,7 @@ class Accounting:
     def add(self, ordinal, marker, result, reports):
         self.admission.add_collection(ordinal, marker["mode"], reports)
         self.cadence.add_collection(ordinal, marker["mode"], reports)
+        self.budget.add_collection(ordinal, marker, reports)
         self.mode_counts[marker["mode"]] += 1
         self.binary_digests.add(marker["binary_sha256"])
         maximum = marker["max_epochs"] or 1
@@ -198,6 +205,9 @@ class Accounting:
         return {
             "admission_coverage": admission_coverage,
             "observation_cadence": cadence_coverage,
+            "observation_budget_support": self.budget.report(
+                admission_coverage, cadence_coverage, self.rows,
+                self.requested_seconds, self.requested_rows, dict(self.stops)),
             "selected_scope": collection.SCOPE.copy(),
             "selected_collection_count": len(self.rows),
             "selected_mode_counts": dict(sorted(self.mode_counts.items())),
