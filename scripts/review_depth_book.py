@@ -15,6 +15,7 @@ import sys
 import acquire_depth_evidence as acquisition
 import review_depth_journal as journal
 import depth_quote_transitions as quotes
+import depth_quote_gap_support as quote_gaps
 from review_queue_calibration_numeric import exact
 
 require = journal.require
@@ -99,7 +100,7 @@ class Side:
 
 
 class Segment:
-    def __init__(self, index, stamp, sequence):
+    def __init__(self, index, stamp, sequence, timing=None):
         self.start = index
         self.last = index
         self.first_stamp = stamp
@@ -114,12 +115,16 @@ class Segment:
         self.minimum_levels = {side: MAX_BOOK_LEVELS for side in SIDES}
         self.last_top = None
         self.quote_transitions = quotes.Segment()
+        self.timing = timing
         self.largest_observation_gap_ns = 0
 
     def add(self, index, stamp, seq, sides):
         top = {side: sides[side].best() for side in SIDES}
         spread = top["asks"][0]-top["bids"][0]
         self.quote_transitions.add(top)
+        if self.previous is not None and self.timing is not None:
+            kind = quote_gaps.KINDS[0 if self.events == 1 else 1]
+            self.timing.add(kind, stamp-self.last_stamp, self.previous, top)
         require(spread > 0, "retained book is locked or crossed")
         for side in SIDES:
             count = len(sides[side].values)
@@ -163,6 +168,7 @@ def reconstruct(events, selection):
     chain = journal.Segments(selection["market"])
     segments = []
     quote_totals = quotes.Totals()
+    quote_timing = quote_gaps.Support()
     active = None
     total_rows = invalidations = snapshots = increments = 0
 
@@ -186,7 +192,7 @@ def reconstruct(events, selection):
         if d["is_snapshot"]:
             require(d.get("source_range") is None, "snapshot has native delta range")
             require(active is None, "snapshot without reset")
-            active = Segment(index, stamp, d["sequence"])
+            active = Segment(index, stamp, d["sequence"], quote_timing)
             snapshots += 1
         else:
             require(active is not None, "increment before snapshot")
@@ -214,6 +220,11 @@ def reconstruct(events, selection):
     quote_report = quote_totals.report(snapshots,increments,price_changes,level_changes)
     return {
         "quote_transitions": quote_report,
+        "quote_gap_support": quote_timing.report(
+            quote_report, snapshots, increments,
+            sum(segment["recorded_observation_span_ns"] for segment in segments),
+            max((segment["largest_within_segment_observation_gap_ns"] for segment in segments),
+                default=0)),
         "snapshots": snapshots, "increments": increments, "invalidations": invalidations,
         "normalized_level_rows": total_rows, "level_operations": changes, "segments": segments,
     }
