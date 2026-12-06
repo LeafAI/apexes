@@ -470,6 +470,7 @@ impl BinanceFuturesDemoAccount {
         let client = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .no_proxy()
             .connect_timeout(REQUEST_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
@@ -652,6 +653,7 @@ impl BinanceFuturesDemoAccount {
     }
 }
 
+pub mod dispatch;
 pub mod settled;
 
 #[cfg(test)]

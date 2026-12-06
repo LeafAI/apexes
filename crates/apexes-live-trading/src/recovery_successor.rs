@@ -489,6 +489,7 @@ pub async fn inspect_seeded_risk_successor<S: Strategy, T: Strategy>(
             next.evidence.seed,
             next.evidence.execution.sha256,
         )?;
+    compare_closing_capture(&prior_closing, &capture)?;
     compare_seeded_handoffs(&prior_closing, &next_opening)?;
     compare_opening_risk(
         &capture,
@@ -508,6 +509,28 @@ pub async fn inspect_seeded_risk_successor<S: Strategy, T: Strategy>(
         opening_history_overlap,
         opening_history_agreement,
     })
+}
+
+// The separately retained closing receipt is selected independently from
+// the durable capture. Bind every risk field and the capture timestamp before
+// using it as the predecessor state for a successor handoff.
+fn compare_closing_capture(
+    closing: &crate::ClosingRiskSnapshot,
+    capture: &apexes_backtest::observation_receipt::CapturedObservations,
+) -> Result<(), SuccessorContinuityError> {
+    use SuccessorContinuityError as E;
+    if capture.closing_risk_captured_at != Some(closing.captured_at)
+        || capture.registered_risk != closing.registered_risk
+        || capture.market_monitor != closing.market_monitor
+        || capture.margin_tiers != closing.margin_tiers
+        || capture.market_monitor_unqualified != closing.market_monitor_unqualified
+        || capture.margin_monitor_unqualified != closing.margin_monitor_unqualified
+        || closing.market_monitor_unqualified
+        || closing.margin_monitor_unqualified
+    {
+        return Err(E::RiskState);
+    }
+    Ok(())
 }
 
 fn compare_seeded_handoffs(
@@ -684,8 +707,32 @@ mod tests {
             compare_wallets(&a, &changed, at(4)),
             Err(SuccessorContinuityError::Wallet)
         );
-        let mut changed = b;
+        let mut changed = b.clone();
         changed.balances.get_mut("USDT").unwrap().free = dec!(99);
+        assert_eq!(
+            compare_wallets(&a, &changed, at(4)),
+            Err(SuccessorContinuityError::Wallet)
+        );
+        let mut changed = b.clone();
+        changed.owner_fingerprint = "b".repeat(64);
+        assert_eq!(
+            compare_wallets(&a, &changed, at(4)),
+            Err(SuccessorContinuityError::Wallet)
+        );
+        let mut changed = b.clone();
+        changed.venue = Venue::Coinbase;
+        assert_eq!(
+            compare_wallets(&a, &changed, at(4)),
+            Err(SuccessorContinuityError::Wallet)
+        );
+        let mut changed = b.clone();
+        changed.asset_class = AssetClass::Perpetual;
+        assert_eq!(
+            compare_wallets(&a, &changed, at(4)),
+            Err(SuccessorContinuityError::Wallet)
+        );
+        let mut changed = b;
+        changed.account_wide_complete = false;
         assert_eq!(
             compare_wallets(&a, &changed, at(4)),
             Err(SuccessorContinuityError::Wallet)
@@ -730,6 +777,25 @@ mod tests {
                 Err(SuccessorContinuityError::ExecutionOverlap)
             );
         }
+    }
+
+    #[test]
+    fn exchange_identity_reuse_is_scoped_by_venue_and_symbol() {
+        let a = terminal("shared-order", "shared-trade");
+        let mut another_symbol = terminal("shared-order", "shared-trade");
+        another_symbol.symbol = "ETHUSDT".into();
+        compare_execution_identities([&a, &another_symbol]).unwrap();
+
+        let mut another_venue = terminal("shared-order", "shared-trade");
+        another_venue.venue = Venue::Coinbase;
+        compare_execution_identities([&a, &another_venue]).unwrap();
+
+        let mut duplicate_client = another_symbol;
+        duplicate_client.client_order_id = a.client_order_id;
+        assert_eq!(
+            compare_execution_identities([&a, &duplicate_client]),
+            Err(SuccessorContinuityError::ExecutionOverlap)
+        );
     }
 
     #[test]
@@ -899,6 +965,282 @@ mod tests {
             margin_ticks: None,
             equity_observations: None,
         };
+        // The retained closing receipt must be the exact risk state and
+        // capture instant carried by the durable boundary, not merely a
+        // state that happens to agree with the next opening snapshot.
+        let market_monitor =
+            apexes_risk::MarketConditionMonitor::new(apexes_risk::MarketConditionConfig {
+                volatility_threshold: dec!(100),
+                jump_threshold_pct: dec!(0.05),
+                sensitivity: dec!(2),
+                volatility_window: 20,
+                price_source: apexes_risk::PriceSource::Trade,
+                account_equity_volatility_threshold: None,
+                include_spot: false,
+            })
+            .inspect_checkpoint()
+            .unwrap();
+        let margin_tiers = vec![(
+            "BTCUSDT".into(),
+            apexes_strategy::MarginTierTable {
+                tiers: vec![apexes_strategy::MarginTier {
+                    notional_floor: dec!(0),
+                    max_leverage: dec!(20),
+                    maintenance_margin_rate: dec!(0.005),
+                    maintenance_amount: dec!(0),
+                }],
+            },
+        )];
+        let capture = CapturedObservations {
+            closing_risk_captured_at: Some(at(3)),
+            market_monitor: Some(market_monitor),
+            margin_tiers: Some(margin_tiers),
+            ..prior.clone()
+        };
+        let closing = crate::ClosingRiskSnapshot {
+            captured_at: at(3),
+            registered_risk: capture.registered_risk.clone(),
+            market_monitor: capture.market_monitor.clone(),
+            margin_tiers: capture.margin_tiers.clone(),
+            market_monitor_unqualified: false,
+            margin_monitor_unqualified: false,
+        };
+        compare_closing_capture(&closing, &capture).unwrap();
+
+        // The independently retained closing snapshot must bind every
+        // persisted field, not just the risk checker state. Exercise each
+        // field independently so a future additive field cannot silently
+        // become an untested continuity gap.
+        let mut changed = closing.clone();
+        changed.captured_at = at(4);
+        assert_eq!(
+            compare_closing_capture(&changed, &capture),
+            Err(SuccessorContinuityError::RiskState)
+        );
+
+        let mut changed = closing.clone();
+        changed.registered_risk = None;
+        assert_eq!(
+            compare_closing_capture(&changed, &capture),
+            Err(SuccessorContinuityError::RiskState)
+        );
+
+        let mut changed = closing.clone();
+        changed.market_monitor = Some(
+            apexes_risk::MarketConditionMonitor::new(apexes_risk::MarketConditionConfig {
+                volatility_threshold: dec!(100),
+                jump_threshold_pct: dec!(0.05),
+                sensitivity: dec!(3),
+                volatility_window: 20,
+                price_source: apexes_risk::PriceSource::Trade,
+                account_equity_volatility_threshold: None,
+                include_spot: false,
+            })
+            .inspect_checkpoint()
+            .unwrap(),
+        );
+        assert_eq!(
+            compare_closing_capture(&changed, &capture),
+            Err(SuccessorContinuityError::RiskState)
+        );
+
+        let mut changed = closing.clone();
+        changed.margin_tiers = Some(vec![(
+            "BTCUSDT".into(),
+            apexes_strategy::MarginTierTable {
+                tiers: vec![apexes_strategy::MarginTier {
+                    notional_floor: dec!(0),
+                    max_leverage: dec!(25),
+                    maintenance_margin_rate: dec!(0.005),
+                    maintenance_amount: dec!(0),
+                }],
+            },
+        )]);
+        assert_eq!(
+            compare_closing_capture(&changed, &capture),
+            Err(SuccessorContinuityError::RiskState)
+        );
+
+        for (mut changed, field) in [
+            (
+                {
+                    let mut value = closing.clone();
+                    value.market_monitor_unqualified = true;
+                    value
+                },
+                "market",
+            ),
+            (
+                {
+                    let mut value = closing.clone();
+                    value.margin_monitor_unqualified = true;
+                    value
+                },
+                "margin",
+            ),
+        ] {
+            assert_eq!(
+                compare_closing_capture(&changed, &capture),
+                Err(SuccessorContinuityError::RiskState),
+                "{field}"
+            );
+            changed.market_monitor_unqualified = false;
+            changed.margin_monitor_unqualified = false;
+        }
+
+        let mut changed_capture = capture.clone();
+        changed_capture.registered_risk = None;
+        assert_eq!(
+            compare_closing_capture(&closing, &changed_capture),
+            Err(SuccessorContinuityError::RiskState)
+        );
+        let mut changed_capture = capture.clone();
+        changed_capture.market_monitor = None;
+        assert_eq!(
+            compare_closing_capture(&closing, &changed_capture),
+            Err(SuccessorContinuityError::RiskState)
+        );
+        let mut changed_capture = capture.clone();
+        changed_capture.margin_tiers = None;
+        assert_eq!(
+            compare_closing_capture(&closing, &changed_capture),
+            Err(SuccessorContinuityError::RiskState)
+        );
+        let mut unqualified_pair = closing.clone();
+        unqualified_pair.market_monitor_unqualified = true;
+        let mut unqualified_capture = capture.clone();
+        unqualified_capture.market_monitor_unqualified = true;
+        assert_eq!(
+            compare_closing_capture(&unqualified_pair, &unqualified_capture),
+            Err(SuccessorContinuityError::RiskState)
+        );
+        let mut unqualified_pair = closing.clone();
+        unqualified_pair.margin_monitor_unqualified = true;
+        let mut unqualified_capture = capture.clone();
+        unqualified_capture.margin_monitor_unqualified = true;
+        assert_eq!(
+            compare_closing_capture(&unqualified_pair, &unqualified_capture),
+            Err(SuccessorContinuityError::RiskState)
+        );
+
+        let mut changed_capture = capture.clone();
+        changed_capture.closing_risk_captured_at = None;
+        assert_eq!(
+            compare_closing_capture(&closing, &changed_capture),
+            Err(SuccessorContinuityError::RiskState)
+        );
+        let mut changed_capture = capture.clone();
+        changed_capture.closing_risk_captured_at = Some(at(4));
+        assert_eq!(
+            compare_closing_capture(&closing, &changed_capture),
+            Err(SuccessorContinuityError::RiskState)
+        );
+        let mut changed_capture = capture.clone();
+        changed_capture.market_monitor_unqualified = true;
+        assert_eq!(
+            compare_closing_capture(&closing, &changed_capture),
+            Err(SuccessorContinuityError::RiskState)
+        );
+        let mut changed_capture = capture.clone();
+        changed_capture.margin_monitor_unqualified = true;
+        assert_eq!(
+            compare_closing_capture(&closing, &changed_capture),
+            Err(SuccessorContinuityError::RiskState)
+        );
+
+        // The same exact retained state must hand off to the successor's
+        // independently selected opening snapshot; missing or reset state
+        // cannot be treated as a fresh, equivalent configuration.
+        let opening = OpeningRiskSnapshot {
+            captured_at: at(4),
+            registered_risk: closing.registered_risk.clone(),
+            market_monitor: closing.market_monitor.clone(),
+        };
+        compare_seeded_handoffs(&closing, &opening).unwrap();
+        let mut changed_opening = opening.clone();
+        changed_opening.registered_risk = None;
+        assert_eq!(
+            compare_seeded_handoffs(&closing, &changed_opening),
+            Err(SuccessorContinuityError::RiskState)
+        );
+        let mut changed_opening = opening.clone();
+        changed_opening.market_monitor = Some(
+            apexes_risk::MarketConditionMonitor::new(apexes_risk::MarketConditionConfig {
+                volatility_threshold: dec!(100),
+                jump_threshold_pct: dec!(0.05),
+                sensitivity: dec!(3),
+                volatility_window: 20,
+                price_source: apexes_risk::PriceSource::Trade,
+                account_equity_volatility_threshold: None,
+                include_spot: false,
+            })
+            .inspect_checkpoint()
+            .unwrap(),
+        );
+        assert_eq!(
+            compare_seeded_handoffs(&closing, &changed_opening),
+            Err(SuccessorContinuityError::RiskState)
+        );
+
+        // Opening capture and the independent opening receipt are both
+        // selected separately. Neither can be substituted or reset, and
+        // the captured instant must remain within the observed boundary.
+        let mut prior_with_risk = prior.clone();
+        prior_with_risk.registered_risk = closing.registered_risk.clone();
+        prior_with_risk.market_monitor = closing.market_monitor.clone();
+        prior_with_risk.margin_tiers = closing.margin_tiers.clone();
+        let mut next_with_risk = prior_with_risk.clone();
+        next_with_risk.opening_risk = Some(opening.clone());
+        compare_opening_risk(&prior_with_risk, &next_with_risk, &opening, at(3), at(5)).unwrap();
+        let mut changed_next = next_with_risk.clone();
+        changed_next.margin_tiers = None;
+        assert_eq!(
+            compare_opening_risk(&prior_with_risk, &changed_next, &opening, at(3), at(5)),
+            Err(SuccessorContinuityError::RiskState)
+        );
+        let mut changed_independent = opening.clone();
+        changed_independent.captured_at = at(5);
+        assert_eq!(
+            compare_opening_risk(
+                &prior_with_risk,
+                &next_with_risk,
+                &changed_independent,
+                at(3),
+                at(5)
+            ),
+            Err(SuccessorContinuityError::RiskState)
+        );
+        let mut changed_next = next_with_risk.clone();
+        changed_next.opening_risk.as_mut().unwrap().registered_risk = None;
+        assert_eq!(
+            compare_opening_risk(&prior_with_risk, &changed_next, &opening, at(3), at(5)),
+            Err(SuccessorContinuityError::RiskState)
+        );
+        let mut changed_next = next_with_risk.clone();
+        changed_next.opening_risk.as_mut().unwrap().market_monitor = None;
+        assert_eq!(
+            compare_opening_risk(&prior_with_risk, &changed_next, &opening, at(3), at(5)),
+            Err(SuccessorContinuityError::RiskState)
+        );
+        let mut changed_next = next_with_risk.clone();
+        changed_next.opening_risk.as_mut().unwrap().captured_at = at(2);
+        assert_eq!(
+            compare_opening_risk(&prior_with_risk, &changed_next, &opening, at(3), at(5)),
+            Err(SuccessorContinuityError::RiskState)
+        );
+        let mut changed_closing = closing.clone();
+        changed_closing.registered_risk = None;
+        assert_eq!(
+            compare_seeded_handoffs(&changed_closing, &opening),
+            Err(SuccessorContinuityError::RiskState)
+        );
+        let mut changed_closing = closing.clone();
+        changed_closing.margin_monitor_unqualified = true;
+        assert_eq!(
+            compare_seeded_handoffs(&changed_closing, &opening),
+            Err(SuccessorContinuityError::RiskState)
+        );
+
         // Unit-only DTOs: complete receipt/journal qualification is exercised
         // separately by the two-store PostgreSQL fixture.
         let mut next = prior.clone();

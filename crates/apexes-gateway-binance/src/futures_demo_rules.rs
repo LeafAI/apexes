@@ -299,8 +299,22 @@ impl DemoSymbolRules {
         now: DateTime<Utc>,
         cap: Decimal,
     ) -> Result<Decimal, DemoRuleError> {
-        if intent.reduce_only
-            || intent.symbol != self.symbol
+        if intent.reduce_only {
+            return Err(DemoRuleError::Scope);
+        }
+        self.check_direct(intent, mark, now, cap)
+    }
+
+    /// Exact shared wire rules for direct orders. The caller must
+    /// separately enforce signed ownership for a reducing intent.
+    pub(crate) fn check_direct(
+        &self,
+        intent: &OrderIntent,
+        mark: &MarkPriceUpdate,
+        now: DateTime<Utc>,
+        cap: Decimal,
+    ) -> Result<Decimal, DemoRuleError> {
+        if intent.symbol != self.symbol
             || intent.venue != Venue::Binance
             || intent.asset_class != AssetClass::Perpetual
             || intent.execution_algo.is_some()

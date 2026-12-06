@@ -1,0 +1,1145 @@
+//! Guarded, single-symbol USD-M demo dispatch. No Spot or mainnet route.
+//! The session owns the exclusive writer lease and continuous private
+//! stream; ambiguous outcomes retain the durable unresolved marker.
+
+use super::settled::{DemoSettledAccount, DemoSettledProjection, SettledError};
+use super::*;
+use crate::futures_demo_user_stream::{
+    BinanceFuturesDemoUserStream, DemoAccountDelta, DemoAccountReason, DemoPrivateEvent,
+    DemoPrivateObservation, DemoUserScope,
+};
+use apexes_core::{MarkPriceUpdate, Order, OrderId, OrderStatus, OrderType, Side, Venue};
+use apexes_strategy::OrderIntent;
+use chrono::{DateTime, TimeZone};
+use tokio::{sync::mpsc, task::JoinHandle};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DemoDispatchError {
+    #[error("operator drain prohibits new orders")]
+    Draining,
+    #[error("working order deadline expired; operator reconciliation or cancellation required")]
+    OrderDeadline,
+    #[error("cancellation has already been attempted; reconcile without retrying")]
+    CancelAttempted,
+    #[error("demo dispatch session ended or has uncertain state")]
+    Ended,
+    #[error("demo dispatch configuration invalid")]
+    Configuration,
+    #[error("demo dispatch account observation refused: {0}")]
+    Account(DemoAccountError),
+    #[error("demo dispatch settled reconciliation refused: {0}")]
+    Settled(SettledError),
+    #[error("demo dispatch symbol rules refused: {0}")]
+    Rules(DemoRuleError),
+    #[error("demo dispatch ownership or durable order evidence refused")]
+    Durable,
+    #[error("demo dispatch requires a continuous private stream")]
+    Stream,
+    #[error("demo dispatch requires processing queued private observations")]
+    Pending,
+    #[error("demo dispatch order would violate position or collateral limit")]
+    Risk,
+    #[error("demo dispatch private observation does not match owned order")]
+    Foreign,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DemoDispatchLimits {
+    max_order_notional: Decimal,
+    max_position_notional: Decimal,
+    fee_reserve_rate: Decimal,
+}
+
+impl DemoDispatchLimits {
+    pub fn new(
+        max_order_notional: Decimal,
+        max_position_notional: Decimal,
+        fee_reserve_rate: Decimal,
+    ) -> Result<Self, DemoDispatchError> {
+        if max_order_notional <= Decimal::ZERO
+            || max_position_notional < max_order_notional
+            || max_position_notional > Decimal::from(1000)
+            || fee_reserve_rate < Decimal::new(1, 2)
+            || fee_reserve_rate > Decimal::new(5, 2)
+        {
+            return Err(DemoDispatchError::Configuration);
+        }
+        Ok(Self {
+            max_order_notional,
+            max_position_notional,
+            fee_reserve_rate,
+        })
+    }
+    /// Pin the exact risk limits into the independently selected
+    /// configuration digest used when provisioning the owner.
+    pub fn configuration_digest(&self, strategy_sha256: &str) -> Result<String, DemoDispatchError> {
+        if strategy_sha256.len() != 64
+            || !strategy_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(DemoDispatchError::Configuration);
+        }
+        let identity = format!(
+            "apexes-futures-dispatch-v1:{strategy_sha256}:{}:{}:{}",
+            self.max_order_notional.normalize(),
+            self.max_position_notional.normalize(),
+            self.fee_reserve_rate.normalize()
+        );
+        Ok(hex::encode(Sha256::digest(identity.as_bytes())))
+    }
+}
+
+fn admit(
+    inventory: &DemoFlatInventory,
+    projection: &DemoSettledProjection,
+    settled: &DemoSettledAccount,
+    (limits, minimum): (DemoDispatchLimits, Decimal),
+    intent: &OrderIntent,
+    mark: &MarkPriceUpdate,
+    now: DateTime<Utc>,
+) -> Result<Decimal, DemoDispatchError> {
+    if intent.symbol != inventory.symbol
+        || intent.leverage != Some(Decimal::from(inventory.leverage))
+        || intent.margin_mode != Some(inventory.margin_mode)
+        || settled.position_quantity != projection.position_quantity()
+        || settled.wallet_usdt != projection.wallet_usdt()
+    {
+        return Err(DemoDispatchError::Risk);
+    }
+    let upper = inventory
+        .symbol_rules
+        .check_direct(
+            intent,
+            mark,
+            now,
+            limits
+                .max_order_notional
+                .min(inventory.exchange_max_notional),
+        )
+        .map_err(DemoDispatchError::Rules)?;
+    let quantity = projection.position_quantity();
+    let opposite = (quantity > Decimal::ZERO && intent.side == Side::Sell)
+        || (quantity < Decimal::ZERO && intent.side == Side::Buy);
+    if (intent.reduce_only && (!opposite || intent.quantity > quantity.abs()))
+        || (!intent.reduce_only && opposite)
+    {
+        return Err(DemoDispatchError::Risk);
+    }
+    let mul = |a: Decimal, b: Decimal| a.checked_mul(b).ok_or(DemoDispatchError::Risk);
+    let fees = mul(upper, limits.fee_reserve_rate)?;
+    let required = if intent.reduce_only {
+        fees
+    } else {
+        let prior = mul(quantity.abs(), mark.mark_price)?;
+        if prior.checked_add(upper).ok_or(DemoDispatchError::Risk)?
+            > limits
+                .max_position_notional
+                .min(inventory.exchange_max_notional)
+        {
+            return Err(DemoDispatchError::Risk);
+        }
+        upper
+            .checked_div(Decimal::from(inventory.leverage))
+            .and_then(|n| n.checked_add(fees))
+            .ok_or(DemoDispatchError::Risk)?
+    };
+    // Keep minimum available collateral as a reserve after admission.
+    // This is a conservative preflight, not a guarantee of fill price.
+    if settled
+        .available_usdt
+        .checked_sub(required)
+        .ok_or(DemoDispatchError::Risk)?
+        < minimum
+    {
+        return Err(DemoDispatchError::Risk);
+    }
+    Ok(upper)
+}
+
+fn make_order(intent: &OrderIntent, now: DateTime<Utc>) -> Order {
+    let now = Utc
+        .timestamp_millis_opt(now.timestamp_millis())
+        .single()
+        .expect("valid UTC millisecond");
+    Order {
+        id: OrderId(Uuid::new_v4()),
+        exchange_order_id: None,
+        symbol: intent.symbol.clone(),
+        venue: intent.venue,
+        asset_class: intent.asset_class,
+        side: intent.side,
+        order_type: intent.order_type,
+        quantity: intent.quantity,
+        price: intent.price,
+        stop_price: intent.stop_price,
+        leverage: intent.leverage,
+        margin_mode: intent.margin_mode,
+        reduce_only: intent.reduce_only,
+        filled_quantity: Decimal::ZERO,
+        status: OrderStatus::New,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn wire_query(order: &Order, timestamp: i64) -> Result<String, DemoDispatchError> {
+    if !apexes_core::order::reduce_only_scope(
+        order.asset_class,
+        order.venue,
+        &order.symbol,
+        order.order_type,
+        order.quantity,
+        order.price,
+        order.stop_price,
+    ) || order.id.0.is_nil()
+        || order.exchange_order_id.is_some()
+        || order.status != OrderStatus::New
+        || !order.filled_quantity.is_zero()
+        || timestamp <= 0
+    {
+        return Err(DemoDispatchError::Configuration);
+    }
+    let side = match order.side {
+        Side::Buy => "BUY",
+        Side::Sell => "SELL",
+    };
+    let (kind, price) = match order.order_type {
+        OrderType::Market => ("MARKET", String::new()),
+        OrderType::Limit => (
+            "LIMIT",
+            format!(
+                "&timeInForce=GTC&price={}",
+                order
+                    .price
+                    .ok_or(DemoDispatchError::Configuration)?
+                    .normalize()
+            ),
+        ),
+        _ => return Err(DemoDispatchError::Configuration),
+    };
+    Ok(format!(
+        "symbol={}&side={side}&positionSide=BOTH&type={kind}&quantity={}&reduceOnly={}&newClientOrderId={}&newOrderRespType=ACK{price}&timestamp={timestamp}&recvWindow=5000",
+        order.symbol,
+        order.quantity.normalize(),
+        order.reduce_only,
+        order.id.0
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Ack {
+    order_id: i64,
+    client_order_id: String,
+    symbol: String,
+    side: String,
+    #[serde(rename = "type")]
+    kind: String,
+    position_side: String,
+    reduce_only: bool,
+    orig_qty: String,
+    price: String,
+}
+
+fn ack_id(body: &[u8], order: &Order) -> Option<i64> {
+    let ack: Ack = decode(body).ok()?;
+    let side = match order.side {
+        Side::Buy => "BUY",
+        Side::Sell => "SELL",
+    };
+    let kind = match order.order_type {
+        OrderType::Market => "MARKET",
+        OrderType::Limit => "LIMIT",
+        _ => return None,
+    };
+    (ack.order_id > 0
+        && ack.client_order_id == order.id.0.to_string()
+        && ack.symbol == order.symbol
+        && ack.side == side
+        && ack.kind == kind
+        && ack.position_side == "BOTH"
+        && ack.reduce_only == order.reduce_only
+        && Decimal::from_str_exact(&ack.orig_qty).ok() == Some(order.quantity)
+        && Decimal::from_str_exact(&ack.price).ok() == Some(order.price.unwrap_or(Decimal::ZERO)))
+    .then_some(ack.order_id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DemoDispatchOutcome {
+    Acknowledged {
+        order_id: OrderId,
+        exchange_id: i64,
+    },
+    /// Never resubmit. Resolve via authenticated private-order evidence.
+    Uncertain {
+        order_id: OrderId,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MarkWire {
+    symbol: String,
+    mark_price: String,
+    time: i64,
+}
+
+fn parse_mark(
+    raw: MarkWire,
+    symbol: &str,
+    now: DateTime<Utc>,
+) -> Result<MarkPriceUpdate, DemoDispatchError> {
+    let time = Utc
+        .timestamp_millis_opt(raw.time)
+        .single()
+        .ok_or(DemoDispatchError::Risk)?;
+    let price = Decimal::from_str_exact(&raw.mark_price).map_err(|_| DemoDispatchError::Risk)?;
+    if raw.symbol != symbol
+        || !valid_symbol(symbol)
+        || price <= Decimal::ZERO
+        || raw.time <= 0
+        || !(-2000..=5000).contains(&now.signed_duration_since(time).num_milliseconds())
+    {
+        return Err(DemoDispatchError::Risk);
+    }
+    Ok(MarkPriceUpdate {
+        symbol: raw.symbol,
+        venue: Venue::Binance,
+        mark_price: price,
+        timestamp: time,
+    })
+}
+
+impl BinanceFuturesDemoAccount {
+    async fn dispatch_mark(&self, symbol: &str) -> Result<MarkPriceUpdate, DemoDispatchError> {
+        if !valid_symbol(symbol) {
+            return Err(DemoDispatchError::Configuration);
+        }
+        let raw = self
+            .get(&format!("/fapi/v1/premiumIndex?symbol={symbol}"), None)
+            .await
+            .map_err(DemoDispatchError::Account)?;
+        parse_mark(raw, symbol, Utc::now())
+    }
+
+    async fn dispatch_once(
+        &self,
+        order: &Order,
+        pump: &PrivatePump,
+        mark: &MarkPriceUpdate,
+        snapshot_at: Instant,
+    ) -> Option<i64> {
+        let start = Instant::now();
+        let before = Utc::now().timestamp_millis();
+        let clock: Clock = self.get("/fapi/v1/time", None).await.ok()?;
+        let after = Utc::now().timestamp_millis();
+        check_clock(clock.server_time, before, after, start.elapsed()).ok()?;
+        // Check the last available local stream/clock boundary immediately
+        // before I/O. Neither this nor REST implies exchange atomicity.
+        pump.quiet().ok()?;
+        if snapshot_at.elapsed() > Duration::from_secs(5)
+            || !(-2000..=5000).contains(
+                &Utc::now()
+                    .signed_duration_since(mark.timestamp)
+                    .num_milliseconds(),
+            )
+        {
+            return None;
+        }
+        let query = wire_query(order, after).ok()?;
+        let signature = sign_query_string(&self.secret, &query);
+        // The only order mutation in this boundary. No leverage, margin,
+        // cancel-all or transfer endpoints. No redirect or retry loop.
+        let mut response = self
+            .client
+            .post(format!("{HOST}/fapi/v1/order"))
+            .header("X-MBX-APIKEY", self.api_key.clone())
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(format!("{query}&signature={signature}"))
+            .send()
+            .await
+            .ok()?;
+        if response.status() != reqwest::StatusCode::OK
+            || response
+                .content_length()
+                .is_some_and(|n| n > MAX_BODY as u64)
+        {
+            return None;
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if chunk.len() > MAX_BODY - body.len() {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        ack_id(&body, order)
+    }
+}
+
+const STREAM_CAPACITY: usize = 64;
+struct PrivatePump {
+    scope: DemoUserScope,
+    events: mpsc::Receiver<DemoPrivateObservation>,
+    task: JoinHandle<()>,
+}
+impl PrivatePump {
+    fn start(mut stream: BinanceFuturesDemoUserStream) -> Self {
+        let scope = stream.scope().clone();
+        let (sender, events) = mpsc::channel(STREAM_CAPACITY);
+        let task = tokio::spawn(async move {
+            while let Ok(event) = stream.next_observation().await {
+                // Never block the socket on backpressure. A dropped
+                // observation ends the stream and requires recovery.
+                if sender.try_send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            scope,
+            events,
+            task,
+        }
+    }
+    fn quiet(&self) -> Result<(), DemoDispatchError> {
+        if self.task.is_finished() || self.events.is_closed() {
+            return Err(DemoDispatchError::Stream);
+        }
+        if !self.events.is_empty() {
+            return Err(DemoDispatchError::Pending);
+        }
+        Ok(())
+    }
+}
+impl Drop for PrivatePump {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Debug)]
+struct PendingOrder {
+    cancel_attempted: bool,
+    id: OrderId,
+    ack: Option<i64>,
+    started_at: Instant,
+    latest_balance: Option<(i64, crate::futures_demo_user_stream::DemoBalanceDelta)>,
+    latest_position: Option<(i64, crate::futures_demo_user_stream::DemoPositionDelta)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DemoSessionUpdate {
+    AccountObserved,
+    OrderCommitted {
+        order: Order,
+        new_fill_count: usize,
+    },
+    Settled {
+        order: Order,
+        new_fill_count: usize,
+        account: DemoSettledAccount,
+    },
+}
+
+/// Non-cloneable session owns the private pump and the actual leased
+/// connection. A canceled mutation/reconciliation invalidates it.
+/// This is an isolated demo API, not the general live strategy launcher.
+pub struct DemoDispatchSession {
+    account: BinanceFuturesDemoAccount,
+    policy: DemoStartupPolicy,
+    configuration_sha256: String,
+    limits: DemoDispatchLimits,
+    lease: FuturesDemoOwnershipLease,
+    pump: PrivatePump,
+    inventory: DemoFlatInventory,
+    projection: DemoSettledProjection,
+    pending: Option<PendingOrder>,
+    last_settled: Option<(OrderId, i64)>,
+    draining: bool,
+    ended: bool,
+}
+
+impl DemoDispatchSession {
+    pub async fn start(
+        account: BinanceFuturesDemoAccount,
+        policy: DemoStartupPolicy,
+        strategy_sha256: String,
+        limits: DemoDispatchLimits,
+        mut lease: FuturesDemoOwnershipLease,
+    ) -> Result<Self, DemoDispatchError> {
+        let configuration_sha256 = limits.configuration_digest(&strategy_sha256)?;
+        let expected = account
+            .ownership_identity(&policy, &configuration_sha256)
+            .map_err(DemoDispatchError::Account)?;
+        if !lease.is_oms_writer()
+            || lease.owner() != &expected
+            || lease.phase() != FuturesDemoOwnershipPhase::Observing
+        {
+            return Err(DemoDispatchError::Durable);
+        }
+        lease
+            .verify()
+            .await
+            .map_err(|_| DemoDispatchError::Durable)?;
+        let key = account
+            .api_key
+            .to_str()
+            .map_err(|_| DemoDispatchError::Configuration)?;
+        let stream = BinanceFuturesDemoUserStream::connect(key, &policy.symbol, policy.margin_mode)
+            .await
+            .map_err(|_| DemoDispatchError::Stream)?;
+        let pump = PrivatePump::start(stream);
+        let inventory = account
+            .observe_flat_start_owned(&policy, &configuration_sha256, &mut lease)
+            .await
+            .map_err(DemoDispatchError::Account)?;
+        if !pump.scope.matches_inventory(&inventory) {
+            return Err(DemoDispatchError::Foreign);
+        }
+        pump.quiet()?;
+        let projection = DemoSettledProjection::from_flat(inventory.clone())
+            .map_err(DemoDispatchError::Settled)?;
+        Ok(Self {
+            account,
+            policy,
+            configuration_sha256,
+            limits,
+            lease,
+            pump,
+            inventory,
+            projection,
+            pending: None,
+            last_settled: None,
+            draining: false,
+            ended: false,
+        })
+    }
+
+    pub fn position_quantity(&self) -> Decimal {
+        self.projection.position_quantity()
+    }
+    pub fn pending_order(&self) -> Option<OrderId> {
+        self.pending.as_ref().map(|p| p.id)
+    }
+
+    /// Observe a new authoritative settled account and prepare a single
+    /// order before making the fixed demo POST. No caller-provided
+    /// settled receipt, account or client UUID can bypass this seam.
+    pub async fn dispatch(
+        &mut self,
+        intent: &OrderIntent,
+    ) -> Result<DemoDispatchOutcome, DemoDispatchError> {
+        if self.ended {
+            return Err(DemoDispatchError::Ended);
+        }
+        if self.draining {
+            return Err(DemoDispatchError::Draining);
+        }
+        if self.pending.is_some() {
+            return Err(DemoDispatchError::Pending);
+        }
+        self.pump.quiet()?;
+        // A cancellation at any await after this point must prevent reuse.
+        self.ended = true;
+        let result = self.dispatch_inner(intent).await;
+        if result.is_ok() {
+            self.ended = false;
+        }
+        result
+    }
+
+    async fn dispatch_inner(
+        &mut self,
+        intent: &OrderIntent,
+    ) -> Result<DemoDispatchOutcome, DemoDispatchError> {
+        if self.lease.phase() == FuturesDemoOwnershipPhase::Observing {
+            self.lease
+                .mark_execution_unresolved()
+                .await
+                .map_err(|_| DemoDispatchError::Durable)?;
+        }
+        let settled = self
+            .account
+            .observe_settled_account_owned(
+                &self.policy,
+                &self.configuration_sha256,
+                &mut self.lease,
+                &self.projection,
+            )
+            .await
+            .map_err(DemoDispatchError::Settled)?;
+        let snapshot_at = Instant::now();
+        self.pump.quiet()?;
+        let mark = self.account.dispatch_mark(&self.policy.symbol).await?;
+        let now = Utc::now();
+        admit(
+            &self.inventory,
+            &self.projection,
+            &settled,
+            (self.limits, self.policy.minimum_available_usdt),
+            intent,
+            &mark,
+            now,
+        )?;
+        let order = make_order(intent, now);
+        self.lease
+            .prepare_oms_order(&order)
+            .await
+            .map_err(|_| DemoDispatchError::Durable)?;
+        self.pending = Some(PendingOrder {
+            id: order.id,
+            cancel_attempted: false,
+            ack: None,
+            started_at: Instant::now(),
+            latest_balance: None,
+            latest_position: None,
+        });
+        self.lease
+            .verify()
+            .await
+            .map_err(|_| DemoDispatchError::Durable)?;
+        self.pump.quiet()?;
+        // The REST preflight/DB transaction took time. Never send an
+        // already expired mark or silently round the prepared order.
+        admit(
+            &self.inventory,
+            &self.projection,
+            &settled,
+            (self.limits, self.policy.minimum_available_usdt),
+            intent,
+            &mark,
+            Utc::now(),
+        )?;
+        let ack = self
+            .account
+            .dispatch_once(&order, &self.pump, &mark, snapshot_at)
+            .await;
+        if let Some(pending) = &mut self.pending {
+            pending.ack = ack;
+        }
+        Ok(match ack {
+            Some(exchange_id) => DemoDispatchOutcome::Acknowledged {
+                order_id: order.id,
+                exchange_id,
+            },
+            None => DemoDispatchOutcome::Uncertain { order_id: order.id },
+        })
+    }
+
+    /// Wait on a cancellation-safe channel, then process the observation
+    /// through the owned REST/transaction path. Account deltas may precede
+    /// the order event; their latest fields are checked at settlement.
+    pub async fn next_update(&mut self) -> Result<DemoSessionUpdate, DemoDispatchError> {
+        if self.ended {
+            return Err(DemoDispatchError::Ended);
+        }
+        if !self.draining
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.started_at.elapsed() >= Duration::from_secs(120))
+        {
+            self.draining = true;
+            return Err(DemoDispatchError::OrderDeadline);
+        }
+        if self.pump.task.is_finished() || self.pump.events.is_closed() {
+            self.ended = true;
+            return Err(DemoDispatchError::Stream);
+        }
+        let event = if let Some(pending) = &self.pending {
+            let remaining = if self.draining {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(120).saturating_sub(pending.started_at.elapsed())
+            };
+            match tokio::time::timeout(remaining, self.pump.events.recv()).await {
+                Ok(event) => event,
+                Err(_) => {
+                    self.draining = true;
+                    return Err(DemoDispatchError::OrderDeadline);
+                }
+            }
+        } else {
+            self.pump.events.recv().await
+        };
+        let Some(event) = event else {
+            self.ended = true;
+            return Err(DemoDispatchError::Stream);
+        };
+        self.ended = true;
+        let result = self.process(event).await;
+        if result.is_ok() {
+            self.ended = false;
+        }
+        result
+    }
+
+    async fn process(
+        &mut self,
+        observation: DemoPrivateObservation,
+    ) -> Result<DemoSessionUpdate, DemoDispatchError> {
+        if let DemoPrivateEvent::Account(delta) = &observation.event {
+            if delta.reason != DemoAccountReason::Order {
+                return Err(DemoDispatchError::Foreign);
+            }
+            if let Some(pending) = &mut self.pending {
+                if let Some(balance) = &delta.balance {
+                    pending.latest_balance = Some((observation.transaction_ms, balance.clone()));
+                }
+                if let Some(position) = &delta.position {
+                    pending.latest_position = Some((observation.transaction_ms, position.clone()));
+                }
+            } else {
+                self.projection
+                    .compare_account_delta(&observation)
+                    .map_err(DemoDispatchError::Settled)?;
+            }
+            return Ok(DemoSessionUpdate::AccountObserved);
+        }
+        let (id, exchange_id) = match &observation.event {
+            DemoPrivateEvent::Order(o) => (OrderId(o.client_id), o.exchange_id),
+            DemoPrivateEvent::TradeHint {
+                client_id,
+                exchange_id,
+                ..
+            } => (OrderId(*client_id), *exchange_id),
+            DemoPrivateEvent::Account(_) => return Err(DemoDispatchError::Foreign),
+        };
+        let replay = match self.pending.as_ref() {
+            Some(pending)
+                if pending.id == id && pending.ack.is_none_or(|ack| ack == exchange_id) =>
+            {
+                false
+            }
+            None if self.last_settled == Some((id, exchange_id)) => true,
+            _ => return Err(DemoDispatchError::Foreign),
+        };
+        let receipt = self
+            .account
+            .reconcile_and_commit_private_order(
+                &self.pump.scope,
+                &self.policy,
+                &self.configuration_sha256,
+                &mut self.lease,
+                &observation,
+            )
+            .await
+            .map_err(|_| DemoDispatchError::Durable)?;
+        self.apply_receipt(receipt, id, exchange_id, replay).await
+    }
+
+    async fn apply_receipt(
+        &mut self,
+        receipt: apexes_oms::futures_demo_ownership::execution::FuturesDemoCommitReceipt,
+        id: OrderId,
+        exchange_id: i64,
+        replay: bool,
+    ) -> Result<DemoSessionUpdate, DemoDispatchError> {
+        let order = receipt.order;
+        let new_fill_count = receipt.new_fills.len();
+        if order.id != id
+            || order.exchange_order_id.as_deref() != Some(exchange_id.to_string().as_str())
+        {
+            return Err(DemoDispatchError::Foreign);
+        }
+        if replay {
+            if new_fill_count != 0
+                || !matches!(order.status, OrderStatus::Filled | OrderStatus::Cancelled)
+            {
+                return Err(DemoDispatchError::Foreign);
+            }
+            return Ok(DemoSessionUpdate::OrderCommitted {
+                order,
+                new_fill_count,
+            });
+        }
+        if let Some(pending) = &mut self.pending {
+            if pending.id != id || pending.ack.is_some_and(|n| n != exchange_id) {
+                return Err(DemoDispatchError::Foreign);
+            }
+            pending.ack = Some(exchange_id);
+        }
+        if !matches!(order.status, OrderStatus::Filled | OrderStatus::Cancelled) {
+            return Ok(DemoSessionUpdate::OrderCommitted {
+                order,
+                new_fill_count,
+            });
+        }
+        // Reconcile terminal history and account before another order.
+        // Any mismatch is a stop, never external position adoption.
+        self.account
+            .apply_owned_terminal_order(
+                &self.policy,
+                &self.configuration_sha256,
+                &mut self.lease,
+                &mut self.projection,
+                id,
+            )
+            .await
+            .map_err(DemoDispatchError::Settled)?;
+        if let Some(pending) = &self.pending {
+            let at = order.updated_at.timestamp_millis();
+            let balance = pending
+                .latest_balance
+                .as_ref()
+                .filter(|(t, _)| *t >= at)
+                .map(|(_, v)| v.clone());
+            let position = pending
+                .latest_position
+                .as_ref()
+                .filter(|(t, _)| *t >= at)
+                .map(|(_, v)| v.clone());
+            if balance.is_some() || position.is_some() {
+                self.projection
+                    .compare_account_fields(&DemoAccountDelta {
+                        reason: DemoAccountReason::Order,
+                        balance,
+                        position,
+                    })
+                    .map_err(DemoDispatchError::Settled)?;
+            }
+        }
+        let account = self
+            .account
+            .observe_settled_account_owned(
+                &self.policy,
+                &self.configuration_sha256,
+                &mut self.lease,
+                &self.projection,
+            )
+            .await
+            .map_err(DemoDispatchError::Settled)?;
+        if self.pump.task.is_finished() || self.pump.events.is_closed() {
+            return Err(DemoDispatchError::Stream);
+        }
+        self.pending = None;
+        self.last_settled = Some((id, exchange_id));
+        Ok(DemoSessionUpdate::Settled {
+            order,
+            new_fill_count,
+            account,
+        })
+    }
+
+    /// Only a never-armed observation session may release its marker.
+    /// An armed session remains unresolved even if currently flat.
+    pub async fn finish_read_only(self) -> Result<(), DemoDispatchError> {
+        if self.ended
+            || self.pending.is_some()
+            || self.lease.phase() != FuturesDemoOwnershipPhase::Observing
+        {
+            return Err(DemoDispatchError::Ended);
+        }
+        self.pump.quiet()?;
+        self.lease
+            .finish_read_only()
+            .await
+            .map_err(|_| DemoDispatchError::Durable)
+    }
+}
+
+mod control;
+pub use control::{DemoCancelOutcome, DemoOperatorSnapshot, DemoOperatorState};
+
+#[cfg(test)]
+mod tests {
+    use super::super::settled::SettledTrade;
+    use super::*;
+    use apexes_core::AssetClass;
+    use apexes_strategy::OrderRouting;
+    use rust_decimal_macros::dec;
+    use serde_json::json;
+
+    const NOW: i64 = 1_800_000_000_000;
+    fn now() -> DateTime<Utc> {
+        Utc.timestamp_millis_opt(NOW).single().unwrap()
+    }
+    fn inventory() -> DemoFlatInventory {
+        let info:ExchangeInfo=serde_json::from_value(json!({"symbols":[{
+            "symbol":"BTCUSDT","pair":"BTCUSDT","contractType":"PERPETUAL","status":"TRADING",
+            "baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT",
+            "orderTypes":["LIMIT","MARKET"],"timeInForce":["GTC"],"marketTakeBound":"0.30",
+            "filters":[
+                {"filterType":"PRICE_FILTER","minPrice":"0.1","maxPrice":"1000000","tickSize":"0.1"},
+                {"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100","stepSize":"0.001"},
+                {"filterType":"MARKET_LOT_SIZE","minQty":"0.001","maxQty":"10","stepSize":"0.001"},
+                {"filterType":"MIN_NOTIONAL","notional":"5"},
+                {"filterType":"PERCENT_PRICE","multiplierUp":"1.10","multiplierDown":"0.90"},
+                {"filterType":"MAX_NUM_ORDERS","limit":100}
+            ]
+        }]})).unwrap();
+        DemoFlatInventory {
+            symbol: "BTCUSDT".into(),
+            leverage: 2,
+            margin_mode: MarginMode::Isolated,
+            wallet_usdt: dec!(200),
+            available_usdt: dec!(200),
+            exchange_max_notional: dec!(1000),
+            credential_fingerprint: "fixture".into(),
+            symbol_rules: DemoSymbolRules::select(info, "BTCUSDT").unwrap(),
+        }
+    }
+    fn intent() -> OrderIntent {
+        OrderIntent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            asset_class: AssetClass::Perpetual,
+            side: Side::Buy,
+            order_type: OrderType::Market,
+            quantity: dec!(0.1),
+            price: None,
+            stop_price: None,
+            leverage: Some(dec!(2)),
+            margin_mode: Some(MarginMode::Isolated),
+            reduce_only: false,
+            execution_algo: None,
+            routing: OrderRouting::Fixed,
+        }
+    }
+    fn mark() -> MarkPriceUpdate {
+        MarkPriceUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            mark_price: dec!(1000),
+            timestamp: now(),
+        }
+    }
+    fn limits() -> DemoDispatchLimits {
+        DemoDispatchLimits::new(dec!(150), dec!(250), dec!(0.01)).unwrap()
+    }
+    fn settled(p: &DemoSettledProjection, available: Decimal) -> DemoSettledAccount {
+        DemoSettledAccount {
+            wallet_usdt: p.wallet_usdt(),
+            position_quantity: p.position_quantity(),
+            isolated_wallet: Decimal::ZERO,
+            available_usdt: available,
+        }
+    }
+    fn check(
+        p: &DemoSettledProjection,
+        available: Decimal,
+        i: &OrderIntent,
+    ) -> Result<Decimal, DemoDispatchError> {
+        admit(
+            &inventory(),
+            p,
+            &settled(p, available),
+            (limits(), dec!(10)),
+            i,
+            &mark(),
+            now(),
+        )
+    }
+    fn long() -> DemoSettledProjection {
+        let mut p = DemoSettledProjection::from_flat(inventory()).unwrap();
+        let mut order = make_order(&intent(), now());
+        order.exchange_order_id = Some("42".into());
+        order.status = OrderStatus::Filled;
+        order.filled_quantity = order.quantity;
+        p.apply_terminal_order(
+            &order,
+            &[SettledTrade {
+                trade_id: 1,
+                quantity: order.quantity,
+                price: dec!(1000),
+                fee_usdt: dec!(0.1),
+                realized_pnl_usdt: Decimal::ZERO,
+                time_ms: NOW,
+            }],
+        )
+        .unwrap();
+        p
+    }
+    #[test]
+    fn risk_configuration_digest_binds_limits_and_canonical_decimals() {
+        let sha = "a".repeat(64);
+        let a = limits().configuration_digest(&sha).unwrap();
+        let equivalent = DemoDispatchLimits::new(dec!(150.0), dec!(250.00), dec!(0.010)).unwrap();
+        assert_eq!(a, equivalent.configuration_digest(&sha).unwrap());
+        assert_ne!(
+            a,
+            DemoDispatchLimits::new(dec!(151), dec!(250), dec!(0.01))
+                .unwrap()
+                .configuration_digest(&sha)
+                .unwrap()
+        );
+        assert_ne!(a, limits().configuration_digest(&"b".repeat(64)).unwrap());
+        assert!(limits().configuration_digest("not-a-digest").is_err());
+    }
+
+    #[test]
+    fn caps_and_collateral_reserve_are_conservative() {
+        let p = DemoSettledProjection::from_flat(inventory()).unwrap();
+        assert_eq!(check(&p, dec!(200), &intent()), Ok(dec!(130)));
+        assert_eq!(check(&p, dec!(76), &intent()), Err(DemoDispatchError::Risk));
+        assert!(DemoDispatchLimits::new(dec!(150), dec!(100), dec!(0.01)).is_err());
+        assert!(DemoDispatchLimits::new(dec!(150), dec!(250), dec!(0.001)).is_err());
+        let mut i = intent();
+        i.quantity = dec!(0.2);
+        assert_eq!(
+            check(&p, dec!(200), &i),
+            Err(DemoDispatchError::Rules(DemoRuleError::MaximumNotional))
+        );
+    }
+    #[test]
+    fn reducing_requires_owned_opposing_position_and_no_flip() {
+        let p = long();
+        let mut i = intent();
+        i.side = Side::Sell;
+        assert_eq!(check(&p, dec!(200), &i), Err(DemoDispatchError::Risk));
+        i.reduce_only = true;
+        assert_eq!(check(&p, dec!(20), &i), Ok(dec!(130)));
+        i.quantity = dec!(0.101);
+        assert_eq!(check(&p, dec!(200), &i), Err(DemoDispatchError::Risk));
+        i.quantity = dec!(0.1);
+        i.side = Side::Buy;
+        assert_eq!(check(&p, dec!(200), &i), Err(DemoDispatchError::Risk));
+    }
+    #[test]
+    fn cumulative_position_cap_is_checked_not_only_order_cap() {
+        let p = long();
+        let mut i = intent();
+        i.quantity = dec!(0.115);
+        assert_eq!(check(&p, dec!(200), &i), Ok(dec!(149.5)));
+        i.quantity = dec!(0.116);
+        assert!(check(&p, dec!(200), &i).is_err());
+        let low = DemoDispatchLimits::new(dec!(150), dec!(200), dec!(0.01)).unwrap();
+        assert_eq!(
+            admit(
+                &inventory(),
+                &p,
+                &settled(&p, dec!(200)),
+                (low, dec!(10)),
+                &intent(),
+                &mark(),
+                now()
+            ),
+            Err(DemoDispatchError::Risk)
+        );
+    }
+    #[test]
+    fn only_exact_direct_scope_and_margin_terms_are_admitted() {
+        let p = DemoSettledProjection::from_flat(inventory()).unwrap();
+        let mut i = intent();
+        i.asset_class = AssetClass::Spot;
+        assert!(check(&p, dec!(200), &i).is_err());
+        i = intent();
+        i.leverage = Some(dec!(3));
+        assert_eq!(check(&p, dec!(200), &i), Err(DemoDispatchError::Risk));
+        i = intent();
+        i.quantity = dec!(0.1005);
+        assert_eq!(
+            check(&p, dec!(200), &i),
+            Err(DemoDispatchError::Rules(DemoRuleError::Quantity))
+        );
+    }
+    #[test]
+    fn wire_market_and_limit_bind_native_identity_and_protective_flag() {
+        let mut i = intent();
+        i.side = Side::Sell;
+        i.reduce_only = true;
+        let order = make_order(&i, now());
+        let q = wire_query(&order, NOW).unwrap();
+        assert!(q.contains("positionSide=BOTH&type=MARKET&quantity=0.1&reduceOnly=true"));
+        assert!(q.contains(&format!("newClientOrderId={}", order.id.0)));
+        assert!(!q.contains("price="));
+        assert!(!q.contains("leverage"));
+        i.order_type = OrderType::Limit;
+        i.price = Some(dec!(1000));
+        let q = wire_query(&make_order(&i, now()), NOW).unwrap();
+        assert!(q.contains("timeInForce=GTC&price=1000"));
+    }
+    #[test]
+    fn wire_rejects_invalid_scope_before_http() {
+        let mut order = make_order(&intent(), now());
+        order.symbol = "BTCUSDT&reduceOnly=true".into();
+        assert!(wire_query(&order, NOW).is_err());
+        order = make_order(&intent(), now());
+        order.asset_class = AssetClass::Spot;
+        assert!(wire_query(&order, NOW).is_err());
+        order = make_order(&intent(), now());
+        order.exchange_order_id = Some("42".into());
+        assert!(wire_query(&order, NOW).is_err());
+    }
+    #[test]
+    fn ack_requires_exact_identity_never_just_http_success() {
+        let order = make_order(&intent(), now());
+        let ack = json!({"orderId":42,"clientOrderId":order.id.0.to_string(),"symbol":"BTCUSDT","side":"BUY","type":"MARKET",
+            "positionSide":"BOTH","reduceOnly":false,"origQty":"0.100","price":"0"});
+        assert_eq!(ack_id(ack.to_string().as_bytes(), &order), Some(42));
+        for (field, value) in [
+            ("reduceOnly", json!(true)),
+            ("symbol", json!("ETHUSDT")),
+            ("positionSide", json!("LONG")),
+            ("origQty", json!("0.101")),
+            ("orderId", json!(0)),
+            ("clientOrderId", json!("manual")),
+            ("price", json!("1")),
+        ] {
+            let mut bad = ack.clone();
+            bad[field] = value;
+            assert_eq!(ack_id(bad.to_string().as_bytes(), &order), None);
+        }
+        let mut bad = ack;
+        bad.as_object_mut().unwrap().remove("reduceOnly");
+        assert_eq!(ack_id(bad.to_string().as_bytes(), &order), None);
+    }
+    #[test]
+    fn fixed_demo_mark_requires_fresh_exact_symbol() {
+        let m = |symbol: &str, price: &str, time: i64| MarkWire {
+            symbol: symbol.into(),
+            mark_price: price.into(),
+            time,
+        };
+        assert_eq!(
+            parse_mark(m("BTCUSDT", "1000", NOW), "BTCUSDT", now())
+                .unwrap()
+                .mark_price,
+            dec!(1000)
+        );
+        for invalid in [
+            m("ETHUSDT", "1000", NOW),
+            m("BTCUSDT", "0", NOW),
+            m("BTCUSDT", "1000", NOW - 5001),
+            m("BTCUSDT", "1000", NOW + 2001),
+            m("BTCUSDT", "1e3", NOW),
+        ] {
+            assert!(parse_mark(invalid, "BTCUSDT", now()).is_err());
+        }
+    }
+    #[tokio::test]
+    async fn private_pump_refuses_pending_or_closed_observation_boundary() {
+        let (sender, events) = mpsc::channel(1);
+        let pump = PrivatePump {
+            scope: DemoUserScope::new(
+                "DemoApiKeyFixture123456789",
+                "BTCUSDT",
+                MarginMode::Isolated,
+            )
+            .unwrap(),
+            events,
+            task: tokio::spawn(std::future::pending::<()>()),
+        };
+        assert_eq!(pump.quiet(), Ok(()));
+        sender
+            .try_send(DemoPrivateObservation {
+                event_ms: NOW,
+                transaction_ms: NOW,
+                event: DemoPrivateEvent::Account(DemoAccountDelta {
+                    reason: DemoAccountReason::Order,
+                    balance: None,
+                    position: None,
+                }),
+            })
+            .unwrap();
+        assert_eq!(pump.quiet(), Err(DemoDispatchError::Pending));
+        drop(sender);
+        assert_eq!(pump.quiet(), Err(DemoDispatchError::Stream));
+    }
+}

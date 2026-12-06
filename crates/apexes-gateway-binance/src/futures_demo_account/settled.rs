@@ -210,6 +210,13 @@ impl DemoSettledProjection {
         let DemoPrivateEvent::Account(delta) = &observation.event else {
             return Err(SettledError::Pending);
         };
+        self.compare_account_fields(delta)
+    }
+
+    pub(super) fn compare_account_fields(
+        &self,
+        delta: &crate::futures_demo_user_stream::DemoAccountDelta,
+    ) -> Result<(), SettledError> {
         if delta.reason != DemoAccountReason::Order
             || (delta.balance.is_none() && delta.position.is_none())
         {
@@ -239,6 +246,7 @@ pub struct DemoSettledAccount {
     pub wallet_usdt: Decimal,
     pub position_quantity: Decimal,
     pub isolated_wallet: Decimal,
+    pub available_usdt: Decimal,
 }
 
 fn amount(s: &str) -> Result<Decimal, SettledError> {
@@ -365,6 +373,7 @@ fn account_snapshot(
         wallet_usdt: wallet,
         position_quantity: position,
         isolated_wallet: isolated,
+        available_usdt: available,
     })
 }
 
@@ -576,10 +585,18 @@ impl BinanceFuturesDemoAccount {
         tokio::time::timeout(STARTUP_TIMEOUT, async {
             let first = self.settled_sample(policy, expected).await?;
             let second = self.settled_sample(policy, expected).await?;
-            if first != second {
+            if first.wallet_usdt != second.wallet_usdt
+                || first.position_quantity != second.position_quantity
+                || first.isolated_wallet != second.isolated_wallet
+            {
                 return Err(SettledError::Changed);
             }
-            Ok(second)
+            // Use the smaller observed available balance, never assume
+            // mark-dependent collateral is stable across REST endpoints.
+            Ok(DemoSettledAccount {
+                available_usdt: first.available_usdt.min(second.available_usdt),
+                ..second
+            })
         })
         .await
         .map_err(|_| SettledError::Timeout)?
