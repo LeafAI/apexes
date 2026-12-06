@@ -21,3 +21,15 @@ The endpoint, retrieval timestamps and raw bytes are caller supplied. A SHA-256 
 ## Verification
 
 Tests cover fixture-based policy reconstruction, exact byte and digest retention, durable serialization, and rejection of changed policy, changed raw bytes, changed endpoint, mismatched record count, non-200 response, invalid retrieval interval, malformed JSON, untrusted routes, wrong symbols, invalid source IDs and empty responses.
+
+## Independent mark-price reference extension
+
+A source receipt can optionally carry one `ObservedFundingReferenceReceipt` per
+policy observation. These are exact raw responses from the separate
+`markPriceKlines` endpoint. When references are present, receipt validation
+requires complete coverage and confirms each funding response mark price lies
+within the first one-minute candle's low/high range; both consecutive candles'
+open/close timestamps are checked. Consumers that require this stronger level
+must call `validate_complete_references` or
+`qualify_observed_policy_with_references`. Separate endpoints from the same
+venue provide a consistency check, not independent-provider authentication.

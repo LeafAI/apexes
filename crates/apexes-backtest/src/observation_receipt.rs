@@ -518,6 +518,28 @@ impl CapturedObservations {
         Ok(())
     }
 
+    /// Require complete independent mark-price candle references in addition
+    /// to exact raw funding-response and settlement evidence.
+    pub fn qualify_funding_policy_with_references(
+        &self,
+        policy: &crate::observed_funding::ObservedFundingPolicy,
+        independently_selected: &crate::funding_evidence::FundingSettlementEvidence,
+    ) -> Result<(), ObservationError> {
+        self.qualify_funding_policy(policy, independently_selected)?;
+        let through = self.receipt.through.observed_at;
+        let retained = self
+            .funding_settlements
+            .as_ref()
+            .ok_or(ObservationError::Mismatch)?;
+        retained.qualify_observed_policy_with_references(policy, through, &self.scope)?;
+        independently_selected.qualify_observed_policy_with_references(
+            policy,
+            through,
+            &self.scope,
+        )?;
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), ObservationError> {
         self.receipt.verify(&self.scope, &self.records)?;
         if let Some(opening) = &self.opening_risk {
@@ -1331,8 +1353,8 @@ mod tests {
         capture.record(item.cursor, &item.event).unwrap();
         let mut captured = capture.finish(item.cursor).unwrap();
         captured.funding_settlements = Some(crate::funding_evidence::FundingSettlementEvidence {
-            source_id: Some("observed-rates-fixture".into()),
-            source_sha256: Some("c".repeat(64)),
+            source_id: None,
+            source_sha256: None,
             source_receipt: None,
             settlements: vec![FundingSettlement {
                 boundary: at(0),
@@ -1350,7 +1372,6 @@ mod tests {
                 },
             }],
         });
-        let mut selected = captured.funding_settlements.clone().unwrap();
         let policy = crate::observed_funding::ObservedFundingPolicy {
             source_id: "observed-rates-fixture".into(),
             observations: vec![crate::observed_funding::FundingObservation {
@@ -1362,12 +1383,84 @@ mod tests {
                 settlement_price: dec!(100),
             }],
         };
+        let boundary_ms = at(0).timestamp_millis();
+        let funding_raw = format!(
+            "[{{\"symbol\":\"BTCUSDT\",\"fundingTime\":{boundary_ms},\"fundingRate\":\"0.0001\",\"markPrice\":\"100\",\"rateType\":\"Regular\"}}]"
+        );
+        let funding_endpoint = format!(
+            "https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&startTime={boundary_ms}&endTime={}&limit=10",
+            boundary_ms + 1_000
+        );
+        let (parsed_policy, mut source_receipt) =
+            crate::observed_funding::ObservedFundingPolicy::from_binance_funding_rate_response(
+                policy.source_id.clone(),
+                funding_endpoint,
+                200,
+                funding_raw.as_bytes(),
+                at(0) - chrono::TimeDelta::seconds(1),
+                at(1),
+            )
+            .unwrap();
+        assert_eq!(parsed_policy, policy);
+        let policy = parsed_policy;
+        let reference_endpoint = format!(
+            "https://fapi.binance.com/fapi/v1/markPriceKlines?symbol=BTCUSDT&interval=1m&startTime={boundary_ms}&endTime={}&limit=2",
+            boundary_ms + 60_000
+        );
+        let reference_raw = format!(
+            "[[{boundary_ms},\"100\",\"101\",\"99\",\"100\",\"0\",{},\"0\",60,\"0\",\"0\",\"0\"],[{},\"100\",\"101\",\"99\",\"100\",\"0\",{},\"0\",60,\"0\",\"0\",\"0\"]]",
+            boundary_ms + 59_999,
+            boundary_ms + 60_000,
+            boundary_ms + 119_999
+        );
+        let reference = crate::observed_funding::ObservedFundingReferenceReceipt::from_binance_mark_price_klines_response(
+            "BTCUSDT", at(0), reference_endpoint, 200, reference_raw.as_bytes(), at(0), at(1),
+        ).unwrap();
+        source_receipt = source_receipt
+            .with_reference_responses(&policy, vec![reference])
+            .unwrap();
         let policy_bytes = serde_json::to_vec(&policy).unwrap();
+        let mut selected = captured.funding_settlements.clone().unwrap();
         selected.source_id = Some(policy.source_id.clone());
         selected.source_sha256 = Some(format!("{:x}", sha2::Sha256::digest(policy_bytes)));
+        selected.source_receipt = Some(source_receipt);
         captured.funding_settlements = Some(selected.clone());
+        let reconstructed = selected
+            .source_receipt
+            .as_ref()
+            .unwrap()
+            .reconstruct_policy();
+        assert_eq!(reconstructed.unwrap(), policy);
+        assert_eq!(
+            selected.source_id.as_deref(),
+            Some(policy.source_id.as_str())
+        );
+        assert_eq!(
+            selected.source_sha256.as_deref(),
+            Some(
+                selected
+                    .source_receipt
+                    .as_ref()
+                    .unwrap()
+                    .policy_sha256
+                    .as_str()
+            )
+        );
+        let unscoped = selected.validate_for_scope(item.cursor.observed_at, None);
+        assert!(
+            unscoped.is_ok(),
+            "unscoped funding validation: {unscoped:?}"
+        );
+        let validation = selected.validate_for_scope(item.cursor.observed_at, Some(&scope()));
+        assert!(
+            validation.is_ok(),
+            "selected funding validation: {validation:?}"
+        );
         captured.qualify_funding_settlements(&selected).unwrap();
         captured.qualify_funding_policy(&policy, &selected).unwrap();
+        captured
+            .qualify_funding_policy_with_references(&policy, &selected)
+            .unwrap();
         let mut changed_selection = selected.clone();
         changed_selection.settlements[0].movement.balance_delta = dec!(-0.03);
         assert!(
