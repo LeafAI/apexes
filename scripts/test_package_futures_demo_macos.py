@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import stat
 import struct
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -73,6 +75,41 @@ class MacArtifactTests(unittest.TestCase):
         self.assertEqual(result["manifest_sha256"], sha(manifest))
         for name, info in json.loads(manifest)["files"].items():
             self.assertEqual(sha((self.output / name).read_bytes()), info["sha256"])
+
+    def test_reinstalled_recovery_tools_preserve_independently_pinned_evidence(self):
+        from test_review_futures_demo_recovery import fixture
+        from test_review_futures_demo_operator import encoded
+
+        self.pack()
+        self.install()
+        args, plan, local, audit = fixture()
+        files = {"plan": plan, "inspection": encoded(local), "audit": encoded(audit)}
+        selection = []
+        sources = []
+        for name, data in files.items():
+            path = self.root / (name + ".stdout")
+            path.write_bytes(data)
+            path.chmod(0o600)
+            sources += ["--" + name, str(path)]
+            selection += ["--" + name + "-sha256", sha(data)]
+        for key in ("product", "owner_sha256", "runtime_database_sha256", "epoch",
+                    "session_id", "inspection_exit_code", "audit_exit_code"):
+            selection += ["--" + key.replace("_", "-"), str(getattr(args, key))]
+        review = [sys.executable, "-B", str(self.output / "review_futures_demo_recovery.py")]
+        bundle = [sys.executable, "-B", str(self.output / "bundle_futures_demo_recovery.py")]
+        private = self.root / "retained recovery"
+        reviewed = json.loads(subprocess.check_output(review + sources + selection))
+        captured = json.loads(subprocess.check_output(
+            bundle + ["capture", "--output", str(private)] + sources + selection))
+        self.assertEqual(captured["local_review"], reviewed)
+        self.assertFalse(captured["resume_authorized"])
+        verify = bundle + ["verify", "--bundle", str(private),
+                           "--manifest-sha256", captured["manifest_sha256"]] + selection
+        self.assertEqual(json.loads(subprocess.check_output(verify)), captured)
+        (private / "audit.stdout").write_bytes(b"substituted")
+        refusal = subprocess.run(verify, capture_output=True, check=False)
+        self.assertNotEqual(refusal.returncode, 0)
+        self.assertFalse(refusal.stdout)
 
     def test_deterministic_archive_bytes(self):
         first = self.pack()
