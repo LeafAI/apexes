@@ -245,6 +245,8 @@ pub async fn inspect_offline_successor_with_restored_ledger<S: Strategy, T: Stra
         .selection
         .inspect_durable_capture_with_fills(next.store, next.ems_postgres_url)
         .await?;
+    let next_fills = crate::recovery_ledger::select_capture_fills(&next_capture, &next_fills)
+        .map_err(CoherentInspectionError::Ledger)?;
     crate::recovery_ledger::compare_restored_ledger_handoff(
         &prior_capture,
         &next_capture,
