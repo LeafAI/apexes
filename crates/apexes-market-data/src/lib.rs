@@ -5,6 +5,7 @@
 pub mod bar_aggregator;
 pub mod depth_converter;
 pub mod depth_task;
+pub mod futures_demo;
 pub mod ingestion;
 pub mod mark_price_task;
 pub mod provider;
@@ -20,4 +21,5 @@ pub mod testnet;
 pub mod ticker_task;
 pub mod trade_task;
 
+pub use futures_demo::BinanceFuturesDemoProvider;
 pub use provider::BinanceMarketDataProvider;
