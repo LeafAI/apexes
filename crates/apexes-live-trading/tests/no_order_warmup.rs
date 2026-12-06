@@ -897,3 +897,441 @@ fn no_order_hook_refuses_nonempty_malformed_state_and_account_context() {
         Err(WarmupError::Unsupported)
     );
 }
+
+#[test]
+fn successive_global_checkpoints_reconstruct_from_their_complete_prefixes() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = runtime.enter();
+    let instruments = instruments();
+    let first_history = vec![
+        record(2, dec!(100), "BTCUSDT"),
+        record(3, dec!(200), "ETHUSDT"),
+    ];
+    let second_history = vec![
+        first_history[0].clone(),
+        first_history[1].clone(),
+        record(4, dec!(105), "BTCUSDT"),
+        record(5, dec!(198), "ETHUSDT"),
+        record(6, dec!(107), "BTCUSDT"),
+    ];
+    let (first, first_opening) = global_receipt(&first_history, &instruments);
+    let (second, second_opening) = global_receipt(&second_history, &instruments);
+
+    assert_eq!(first.receipt().identity.payload_version, 2);
+    assert_eq!(second.receipt().identity.payload_version, 2);
+    assert_eq!(first.receipt().identity, second.receipt().identity);
+    assert!(first.receipt().cursor.ordinal < second.receipt().cursor.ordinal);
+    assert_ne!(
+        first.receipt().envelope_sha256,
+        second.receipt().envelope_sha256
+    );
+
+    // Both durable successors are independently reconstructed from the
+    // same deterministic baseline and their complete cumulative histories.
+    // Repeating either reconstruction must not inherit mutations from the
+    // prior candidate or from an earlier inspection.
+    for _ in 0..3 {
+        assert_eq!(
+            inspect_source_pinned_warmup(
+                &first,
+                &global_script(),
+                &instruments,
+                &first_opening,
+                &first_history,
+            )
+            .unwrap(),
+            first_history.len()
+        );
+        assert_eq!(
+            inspect_source_pinned_warmup(
+                &second,
+                &global_script(),
+                &instruments,
+                &second_opening,
+                &second_history,
+            )
+            .unwrap(),
+            second_history.len()
+        );
+    }
+
+    // A successor is not reconstructed from a suffix alone. The selected
+    // checkpoint digest and its opening history bind the complete prefix.
+    for suffix in [1, 2, 3, 4] {
+        assert!(
+            inspect_source_pinned_warmup(
+                &second,
+                &global_script(),
+                &instruments,
+                &second_opening,
+                &second_history[suffix..],
+            )
+            .is_err()
+        );
+    }
+
+    let mut cases = Vec::new();
+    let mut omitted_prefix = second_history.clone();
+    omitted_prefix.remove(0);
+    cases.push(omitted_prefix);
+    let mut omitted_middle = second_history.clone();
+    omitted_middle.remove(2);
+    cases.push(omitted_middle);
+    let mut omitted_suffix = second_history.clone();
+    omitted_suffix.pop();
+    cases.push(omitted_suffix);
+    let mut reordered = second_history.clone();
+    reordered.swap(1, 2);
+    cases.push(reordered);
+    let mut duplicated = second_history.clone();
+    duplicated[3] = duplicated[2].clone();
+    cases.push(duplicated);
+    let mut changed_price = second_history.clone();
+    changed_price[2] = record(4, dec!(105.0001), "BTCUSDT");
+    cases.push(changed_price);
+    let mut changed_symbol = second_history.clone();
+    changed_symbol[2] = record(4, dec!(105), "ETHUSDT");
+    cases.push(changed_symbol);
+    let mut changed_ordinal = second_history.clone();
+    changed_ordinal[2].cursor.ordinal = 44;
+    cases.push(changed_ordinal);
+    let mut changed_timestamp = second_history.clone();
+    if let MarketEvent::Trade(trade) = &mut changed_timestamp[2].event {
+        trade.timestamp = cursor(40).observed_at;
+    }
+    cases.push(changed_timestamp);
+    for malformed in cases {
+        assert!(
+            inspect_source_pinned_warmup(
+                &second,
+                &global_script(),
+                &instruments,
+                &second_opening,
+                &malformed,
+            )
+            .is_err()
+        );
+    }
+
+    let wrong_owner = opening(second.receipt(), &second_history, &instruments, "c");
+    assert!(
+        inspect_source_pinned_warmup(
+            &second,
+            &global_script(),
+            &instruments,
+            &wrong_owner,
+            &second_history,
+        )
+        .is_err()
+    );
+    assert!(
+        inspect_source_pinned_warmup(
+            &second,
+            &global_script(),
+            &instruments[..1],
+            &second_opening,
+            &second_history,
+        )
+        .is_err()
+    );
+
+    let wrong_source = RecoverySelection::new_source_pinned(
+        "b".repeat(64),
+        second.receipt().clone(),
+        second.initial_params(),
+        "f".repeat(64),
+    )
+    .unwrap();
+    assert!(
+        inspect_source_pinned_warmup(
+            &wrong_source,
+            &global_script(),
+            &instruments,
+            &second_opening,
+            &second_history,
+        )
+        .is_err()
+    );
+    let wrong_params = RecoverySelection::new_source_pinned(
+        "b".repeat(64),
+        second.receipt().clone(),
+        HashMap::from([("factor".into(), dec!(4))]),
+        second.source_sha256().unwrap().into(),
+    )
+    .unwrap();
+    assert!(
+        inspect_source_pinned_warmup(
+            &wrong_params,
+            &global_script(),
+            &instruments,
+            &second_opening,
+            &second_history,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn successive_global_checkpoint_exports_are_independently_bound_and_replayable() {
+    use sha2::{Digest, Sha256};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = runtime.enter();
+    let instruments = instruments();
+    let first_history = vec![
+        record(2, dec!(100), "BTCUSDT"),
+        record(3, dec!(200), "ETHUSDT"),
+    ];
+    let second_history = vec![
+        first_history[0].clone(),
+        first_history[1].clone(),
+        record(4, dec!(105), "BTCUSDT"),
+        record(5, dec!(198), "ETHUSDT"),
+    ];
+    let (first, first_opening) = global_receipt(&first_history, &instruments);
+    let (second, second_opening) = global_receipt(&second_history, &instruments);
+    let scope = instruments
+        .iter()
+        .map(|instrument| (instrument.venue, instrument.symbol.clone()))
+        .collect::<Vec<_>>();
+    let directory = std::env::temp_dir().join(format!(
+        "apexes-successive-global-warmup-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let first_path = directory.join("first.json");
+    let second_path = directory.join("second.json");
+    let owner = "b".repeat(64);
+    let first_digest = first_opening
+        .retain_selected_timing_export(&first_path, &owner, first.receipt(), &scope, &first_history)
+        .unwrap();
+    let second_digest = second_opening
+        .retain_selected_timing_export(
+            &second_path,
+            &owner,
+            second.receipt(),
+            &scope,
+            &second_history,
+        )
+        .unwrap();
+    assert_ne!(first_digest, second_digest);
+    assert_eq!(
+        first_digest,
+        format!("{:x}", Sha256::digest(std::fs::read(&first_path).unwrap()))
+    );
+    assert_eq!(
+        second_digest,
+        format!("{:x}", Sha256::digest(std::fs::read(&second_path).unwrap()))
+    );
+
+    for _ in 0..2 {
+        assert_eq!(
+            inspect_retained_source_pinned_warmup(
+                &first,
+                &global_script(),
+                &instruments,
+                &first_opening,
+                &first_path,
+                &first_digest,
+            )
+            .unwrap(),
+            first_history.len()
+        );
+        assert_eq!(
+            inspect_retained_source_pinned_warmup(
+                &second,
+                &global_script(),
+                &instruments,
+                &second_opening,
+                &second_path,
+                &second_digest,
+            )
+            .unwrap(),
+            second_history.len()
+        );
+    }
+
+    // Neither a correct digest for the other checkpoint nor a correct
+    // checkpoint with a modified retained file may be substituted.
+    assert!(
+        inspect_retained_source_pinned_warmup(
+            &second,
+            &global_script(),
+            &instruments,
+            &second_opening,
+            &first_path,
+            &first_digest,
+        )
+        .is_err()
+    );
+    assert!(
+        inspect_retained_source_pinned_warmup(
+            &first,
+            &global_script(),
+            &instruments,
+            &first_opening,
+            &second_path,
+            &second_digest,
+        )
+        .is_err()
+    );
+    assert!(
+        inspect_retained_source_pinned_warmup(
+            &second,
+            &global_script(),
+            &instruments,
+            &second_opening,
+            &second_path,
+            &first_digest,
+        )
+        .is_err()
+    );
+
+    let original = std::fs::read(&second_path).unwrap();
+    let mut malformed_exports = Vec::new();
+    let mut noncanonical = original.clone();
+    noncanonical.push(b' ');
+    malformed_exports.push(noncanonical);
+    let parsed: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let mut unknown_field = parsed.clone();
+    unknown_field["untrusted_completeness"] = serde_json::Value::Bool(true);
+    malformed_exports.push(serde_json::to_vec(&unknown_field).unwrap());
+    let mut wrong_version = parsed.clone();
+    wrong_version["version"] = serde_json::Value::from(99);
+    malformed_exports.push(serde_json::to_vec(&wrong_version).unwrap());
+    let mut changed_history = parsed.clone();
+    changed_history["records"][0]["cursor"]["ordinal"] = serde_json::Value::from(99);
+    malformed_exports.push(serde_json::to_vec(&changed_history).unwrap());
+    let mut changed_receipt = parsed;
+    changed_receipt["receipt"]["through"]["ordinal"] = serde_json::Value::from(99);
+    malformed_exports.push(serde_json::to_vec(&changed_receipt).unwrap());
+    for tampered in malformed_exports {
+        std::fs::write(&second_path, &tampered).unwrap();
+        // Even a caller who re-hashes altered bytes cannot make a malformed
+        // or semantically different export match the independent selection.
+        let tampered_digest = format!("{:x}", Sha256::digest(&tampered));
+        assert!(
+            inspect_retained_source_pinned_warmup(
+                &second,
+                &global_script(),
+                &instruments,
+                &second_opening,
+                &second_path,
+                &tampered_digest,
+            )
+            .is_err()
+        );
+    }
+    std::fs::write(&second_path, original).unwrap();
+    assert_eq!(
+        inspect_retained_source_pinned_warmup(
+            &second,
+            &global_script(),
+            &instruments,
+            &second_opening,
+            &second_path,
+            &second_digest,
+        )
+        .unwrap(),
+        second_history.len()
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn successive_warmup_contracts_do_not_cross_payload_schema_versions() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = runtime.enter();
+    let instruments = instruments();
+    let records = vec![
+        record(2, dec!(100), "BTCUSDT"),
+        record(3, dec!(200), "ETHUSDT"),
+        record(4, dec!(105), "BTCUSDT"),
+    ];
+    let (scoped_v1, scoped_opening) = receipt(&records, &instruments, &script());
+    let (global_v2, global_opening) = global_receipt(&records, &instruments);
+    assert_eq!(scoped_v1.receipt().identity.payload_version, 1);
+    assert_eq!(global_v2.receipt().identity.payload_version, 2);
+
+    assert_eq!(
+        inspect_source_pinned_warmup(
+            &scoped_v1,
+            &script(),
+            &instruments,
+            &scoped_opening,
+            &records,
+        )
+        .unwrap(),
+        records.len()
+    );
+    assert_eq!(
+        inspect_source_pinned_warmup(
+            &global_v2,
+            &global_script(),
+            &instruments,
+            &global_opening,
+            &records,
+        )
+        .unwrap(),
+        records.len()
+    );
+
+    // A source file implementing one payload contract must not be used to
+    // reconstruct a checkpoint written under the other contract, even when
+    // market history, instrument scope and initial parameters are identical.
+    assert!(
+        inspect_source_pinned_warmup(
+            &scoped_v1,
+            &global_script(),
+            &instruments,
+            &scoped_opening,
+            &records,
+        )
+        .is_err()
+    );
+    assert!(
+        inspect_source_pinned_warmup(
+            &global_v2,
+            &script(),
+            &instruments,
+            &global_opening,
+            &records,
+        )
+        .is_err()
+    );
+
+    let unknown_v3 = CheckpointReceipt {
+        identity: StateIdentity {
+            payload_version: 3,
+            ..global_v2.receipt().identity.clone()
+        },
+        ..global_v2.receipt().clone()
+    };
+    let unknown_opening = opening(&unknown_v3, &records, &instruments, "b");
+    let unknown = RecoverySelection::new_source_pinned(
+        "b".repeat(64),
+        unknown_v3,
+        global_v2.initial_params(),
+        global_v2.source_sha256().unwrap().into(),
+    )
+    .unwrap();
+    assert!(matches!(
+        inspect_source_pinned_warmup(
+            &unknown,
+            Path::new("missing-drift-source"),
+            &instruments,
+            &unknown_opening,
+            &records,
+        ),
+        Err(WarmupInspectionError::Mismatch)
+    ));
+}
