@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Build artifact receipts from the selected actual native executable on macOS."""
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+
+import package_futures_demo_macos as artifact
+import qualify_futures_demo_binary_evidence as q
+import qualify_futures_demo_native as native
+import review_futures_demo_operator as review
+import stage_futures_demo_native as stage
+
+
+def run(binary, architecture, output, commit, run_id, attempt):
+    q.require(platform.system() == "Darwin" and platform.machine() == architecture,
+              "native macOS architecture required")
+    q.require(re.fullmatch("[0-9a-f]{40}", commit) is not None and
+              run_id.isdecimal() and attempt.isdecimal(), "explicit CI identity required")
+    verified = native.qualify(binary)
+    with binary.open("rb") as stream:
+        pin = artifact.checksum(stream, binary.stat().st_size)
+    os.mkdir(output, 0o700)
+    archive = output / "futures-demo-operator.tar"
+    receipt = artifact.pack(binary, pin, architecture, archive)
+    with tempfile.TemporaryDirectory(prefix="futures-demo-macos-reinstall-") as temp:
+        root = Path(temp)
+        install = root / "install"
+        q.require(artifact.install(archive, receipt["archive_sha256"], pin,
+                                   architecture, install) == receipt,
+                  "native artifact installation receipt drift")
+        config, _ = q.fixture(root)
+        original, err, _ = q.run(binary, root, ["plan", str(config)], 0)
+        q.require(not err, "original plan stderr")
+        installed, err = native.invoke(install, pin, root, ["plan", str(config)], 0)
+        q.require(installed == original and not err, "reinstalled plan output drift")
+        plan = review.decode_artifact(installed)
+        review.validate_plan(plan)
+        selected = q.flags(config, plan, q.sha(installed), "direct", "observe-only", None)
+        original, err, _ = q.run(binary, root, ["prepare-execute", *selected], 0)
+        q.require(not err, "original preparation stderr")
+        prepared, err = native.invoke(install, pin, root, ["prepare-execute", *selected], 0)
+        q.require(prepared == original and not err, "reinstalled preparation output drift")
+        out, err = native.invoke(install, pin, root, ["execute", str(config)], 2)
+        q.require(not out and err, "reinstalled execution confirmation must refuse")
+    result = {**receipt, **verified, "commit": commit, "run_id": run_id,
+              "run_attempt": attempt, "macos_version": platform.mac_ver()[0],
+              "build_profile": "dev-without-debug-info",
+              "reinstalled_plan_and_preparation_match": True,
+              "reinstalled_execution_requires_confirmation": True,
+              "signed_release_claimed": False}
+    stage.write_manifest(output / "receipt.json", result)
+    return result
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--binary", type=Path, required=True)
+    p.add_argument("--architecture", choices=sorted(artifact.CPUS), required=True)
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--commit", required=True)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--attempt", required=True)
+    args = p.parse_args()
+    try:
+        result = run(args.binary.resolve(strict=True), args.architecture, args.output,
+                     args.commit, args.run_id, args.attempt)
+    except (q.Refusal, review.Refusal, stage.Refusal, OSError, ValueError,
+            subprocess.SubprocessError):
+        print("Native macOS CI qualification refused", file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

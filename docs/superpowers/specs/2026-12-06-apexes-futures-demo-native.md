@@ -1,5 +1,8 @@
 # Native deployment of the USD-M Futures demo operator (#825)
 
+For CI-built Apple Silicon and Intel test artifacts, see the
+[downloadable macOS workflow](2026-12-07-apexes-futures-demo-macos-artifact.md).
+
 The source-tree Cargo wrapper remains available. A native deployment
 instead stages the exact previously built operator binary together with
 the offline reviewer and retention scripts. Native launch uses the

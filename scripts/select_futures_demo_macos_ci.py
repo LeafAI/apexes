@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Select only native Futures demo relevant PRs for expensive macOS CI."""
+import argparse
+from pathlib import Path
+
+EXACT = {
+    b"Cargo.lock", b"Cargo.toml", b"rust-toolchain", b"rust-toolchain.toml",
+    b".cargo/config.toml", b".cargo/config",
+    b"crates/apexes-engine/Cargo.toml",
+    b"crates/apexes-engine/src/bin/futures-demo-operator.rs",
+}
+PREFIX = (
+    b"crates/apexes-engine/src/bin/futures_demo_operator/",
+    b"crates/apexes-engine/src/futures_demo",
+    b"crates/apexes-oms/src/futures_demo",
+    b"crates/apexes-gateway-binance/src/futures_demo",
+)
+SCRIPT_NAMES = {
+    b"stage_futures_demo_native.py", b"run_futures_demo_native.py",
+    b"package_futures_demo_macos.py", b"qualify_futures_demo_macos.py",
+    b"qualify_futures_demo_native.py", b"test_futures_demo_native.py",
+    b"test_package_futures_demo_macos.py", b"select_futures_demo_macos_ci.py",
+    b"test_select_futures_demo_macos_ci.py",
+    b"qualify_futures_demo_binary_evidence.py",
+    b"review_futures_demo_operator.py", b"bundle_futures_demo_evidence.py",
+    b"review_futures_demo_setup.py", b"bundle_futures_demo_setup.py",
+}
+
+
+def required(raw):
+    if raw and not raw.endswith(b"\x00"):
+        raise ValueError("git diff must be NUL terminated")
+    selected = False
+    for path in raw.split(b"\x00")[:-1]:
+        if not path or path.startswith(b"/") or b".." in path.split(b"/"):
+            raise ValueError("invalid git diff path")
+        if path in EXACT or path.startswith(PREFIX):
+            selected = True
+        if path.startswith(b"scripts/") and path[8:] in SCRIPT_NAMES:
+            selected = True
+    return selected
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("changes", type=Path)
+    args = p.parse_args()
+    print("required=" + ("true" if required(args.changes.read_bytes()) else "false"))
+
+
+if __name__ == "__main__":
+    main()
