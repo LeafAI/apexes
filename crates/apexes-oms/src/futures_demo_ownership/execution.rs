@@ -250,6 +250,11 @@ async fn signed_position(conn: &mut PgConnection) -> Result<Decimal, Error> {
 }
 
 impl FuturesDemoOwnershipLease {
+    /// Product writer identity without implying health or readiness.
+    pub fn is_oms_writer(&self) -> bool {
+        self.schema_mode == SchemaMode::OwnedOmsWriter
+    }
+
     fn require_writer(&self) -> Result<(), Error> {
         if self.poisoned
             || self.schema_mode != SchemaMode::OwnedOmsWriter

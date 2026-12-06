@@ -652,6 +652,7 @@ impl BinanceFuturesDemoAccount {
     }
 }
 
+pub mod dispatch;
 pub mod settled;
 
 #[cfg(test)]
