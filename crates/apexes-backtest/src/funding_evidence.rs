@@ -139,6 +139,21 @@ impl FundingSettlementEvidence {
         Ok(())
     }
 
+    /// Require an independent mark-price candle receipt for every policy row.
+    pub fn qualify_observed_policy_with_references(
+        &self,
+        policy: &crate::observed_funding::ObservedFundingPolicy,
+        through: DateTime<Utc>,
+        scope: &[(apexes_core::Venue, String)],
+    ) -> Result<(), ObservationError> {
+        self.qualify_observed_policy(policy, through, scope)?;
+        self.source_receipt
+            .as_ref()
+            .ok_or(ObservationError::Mismatch)?
+            .validate_complete_references(policy)
+            .map_err(|_| ObservationError::Mismatch)
+    }
+
     pub fn validate_for_scope(
         &self,
         through: DateTime<Utc>,
@@ -360,6 +375,24 @@ mod tests {
                 completed,
             )
             .unwrap();
+        let reference_endpoint = format!(
+            "https://fapi.binance.com/fapi/v1/markPriceKlines?symbol=BTCUSDT&interval=1m&startTime={boundary_ms}&endTime={}&limit=2",
+            boundary_ms + 60_000
+        );
+        let reference_raw = format!(
+            "[[{boundary_ms},\"50000\",\"50100\",\"49900\",\"50000\",\"0\",{},\"0\",60,\"0\",\"0\",\"0\"],[{},\"50000\",\"50100\",\"49900\",\"50000\",\"0\",{},\"0\",60,\"0\",\"0\",\"0\"]]",
+            boundary_ms + 59_999,
+            boundary_ms + 60_000,
+            boundary_ms + 119_999
+        );
+        let reference = crate::observed_funding::ObservedFundingReferenceReceipt::from_binance_mark_price_klines_response(
+            "BTCUSDT", settlement.boundary, reference_endpoint, 200,
+            reference_raw.as_bytes(), started, completed,
+        ).unwrap();
+        let receipt = receipt
+            .with_reference_responses(&policy, vec![reference])
+            .unwrap();
+        receipt.validate_complete_references(&policy).unwrap();
         let mut report = crate::funding_attribution::FundingReport::new(None);
         report.observed_policy = Some(policy.clone());
         report.observed_source_receipt = Some(receipt.clone());
@@ -372,6 +405,9 @@ mod tests {
             .unwrap();
         evidence
             .qualify_observed_policy(&policy, settlement.observed_at, &scope)
+            .unwrap();
+        evidence
+            .qualify_observed_policy_with_references(&policy, settlement.observed_at, &scope)
             .unwrap();
         let encoded = serde_json::to_vec(&evidence).unwrap();
         let decoded: FundingSettlementEvidence = serde_json::from_slice(&encoded).unwrap();
@@ -389,6 +425,19 @@ mod tests {
             .push(' ');
         assert!(
             tampered
+                .validate_for_scope(settlement.observed_at, Some(&scope))
+                .is_err()
+        );
+        let mut tampered_reference = decoded;
+        tampered_reference
+            .source_receipt
+            .as_mut()
+            .unwrap()
+            .reference_responses[0]
+            .raw_response
+            .push(' ');
+        assert!(
+            tampered_reference
                 .validate_for_scope(settlement.observed_at, Some(&scope))
                 .is_err()
         );
