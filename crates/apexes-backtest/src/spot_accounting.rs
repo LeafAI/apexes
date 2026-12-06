@@ -232,6 +232,33 @@ impl SpotAccounting {
         );
     }
 
+    /// Record a caller-supplied conversion with a bounded source identity,
+    /// content digest and causal observation time. The digest is a local
+    /// commitment only; callers must retain the referenced source bytes.
+    pub fn record_valued_with_evidence(
+        &mut self,
+        fill: &Fill,
+        base: &str,
+        quote: &str,
+        external_fee: bool,
+        fee_value: Option<Decimal>,
+        evidence: crate::fee_evidence::ProvidedFeeValuationEvidence,
+    ) {
+        self.record_with_source(
+            fill,
+            base,
+            quote,
+            external_fee,
+            fee_value,
+            crate::fee_evidence::FeeDecisionSource::ProvidedWithEvidence {
+                source_id: evidence.source_id,
+                evidence_sha256: evidence.evidence_sha256,
+                observed_at: evidence.observed_at,
+                rate: evidence.rate,
+            },
+        );
+    }
+
     fn record_with_source(
         &mut self,
         fill: &Fill,
@@ -428,12 +455,18 @@ mod tests {
             "USDT",
             false,
         );
-        accounting.record_valued(
+        accounting.record_valued_with_evidence(
             &fill(Side::Buy, dec!(1), dec!(100), dec!(0.01), "BNB", at),
             "BTC",
             "USDT",
             true,
             Some(dec!(3.5)),
+            crate::fee_evidence::ProvidedFeeValuationEvidence {
+                source_id: "fee-conversion-feed-v1".into(),
+                evidence_sha256: "a".repeat(64),
+                observed_at: at,
+                rate: dec!(350),
+            },
         );
         let state = accounting.inspect_evidence(&scope).unwrap();
         let decisions = state.decisions.as_ref().unwrap();
@@ -453,7 +486,15 @@ mod tests {
         assert_eq!(decisions[2].source, Source::Quote);
         assert_eq!(decisions[3].source, Source::Base);
         assert_eq!(decisions[4].source, Source::Zero);
-        assert_eq!(decisions[5].source, Source::Provided);
+        assert_eq!(
+            decisions[5].source,
+            Source::ProvidedWithEvidence {
+                source_id: "fee-conversion-feed-v1".into(),
+                evidence_sha256: "a".repeat(64),
+                observed_at: at,
+                rate: dec!(350),
+            }
+        );
         assert_eq!(state.accounts[0].historical_fee, dec!(8.5));
         assert_eq!(state.accounts[0].missing_execution_valuations, 1);
         let mut invalid = state.clone();
@@ -465,6 +506,31 @@ mod tests {
         let mut invalid = state.clone();
         let rows = invalid.decisions.as_mut().unwrap();
         rows[1].fill_id = rows[0].fill_id;
+        assert!(invalid.validate(&scope).is_err());
+        let mut invalid = state.clone();
+        if let Source::ProvidedWithEvidence {
+            evidence_sha256, ..
+        } = &mut invalid.decisions.as_mut().unwrap()[5].source
+        {
+            *evidence_sha256 = "z".repeat(64);
+        }
+        assert!(invalid.validate(&scope).is_err());
+        let mut invalid = state.clone();
+        if let Source::ProvidedWithEvidence { observed_at, .. } =
+            &mut invalid.decisions.as_mut().unwrap()[5].source
+        {
+            *observed_at = at + TimeDelta::seconds(1);
+        }
+        assert!(invalid.validate(&scope).is_err());
+        let mut invalid = state.clone();
+        if let Source::ProvidedWithEvidence { rate, .. } =
+            &mut invalid.decisions.as_mut().unwrap()[5].source
+        {
+            *rate = dec!(351);
+        }
+        assert!(invalid.validate(&scope).is_err());
+        let mut invalid = state.clone();
+        invalid.decisions.as_mut().unwrap()[5].source = Source::Provided;
         assert!(invalid.validate(&scope).is_err());
         let mut legacy = state.clone();
         legacy.decisions = None;
@@ -478,6 +544,89 @@ mod tests {
             state,
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap()
         );
+    }
+
+    #[test]
+    fn unproven_caller_valuation_remains_attributable_but_cannot_be_retained() {
+        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut accounting = SpotAccounting::default();
+        accounting.record_valued(
+            &fill(Side::Buy, dec!(1), dec!(100), dec!(0.01), "BNB", at),
+            "BTC",
+            "USDT",
+            true,
+            Some(dec!(3.5)),
+        );
+        assert_eq!(
+            accounting.summaries()["BTCUSDT"].fee_at_execution,
+            Some(dec!(3.5))
+        );
+        assert!(
+            accounting
+                .inspect_evidence(&[(Venue::Binance, "BTCUSDT".into())])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn provided_fee_evidence_requires_bounded_causal_source_commitment() {
+        use crate::fee_evidence::FeeDecisionSource as Source;
+        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut accounting = SpotAccounting::default();
+        accounting.record_valued_with_evidence(
+            &fill(Side::Buy, dec!(1), dec!(100), dec!(0.01), "BNB", at),
+            "BTC",
+            "USDT",
+            true,
+            Some(dec!(3.5)),
+            crate::fee_evidence::ProvidedFeeValuationEvidence {
+                source_id: "conversion-source-v1".into(),
+                evidence_sha256: "a".repeat(64),
+                observed_at: at - TimeDelta::minutes(5),
+                rate: dec!(350),
+            },
+        );
+        let scope = [(Venue::Binance, "BTCUSDT".into())];
+        let valid = accounting.inspect_evidence(&scope).unwrap();
+        assert!(valid.validate(&scope).is_ok());
+        for (source_id, digest, observed_at, value) in [
+            (String::new(), "a".repeat(64), at, Some(dec!(3.5))),
+            (
+                "conversion-source-v1".into(),
+                "z".repeat(64),
+                at,
+                Some(dec!(3.5)),
+            ),
+            (
+                "conversion-source-v1".into(),
+                "a".repeat(63),
+                at,
+                Some(dec!(3.5)),
+            ),
+            (
+                "conversion-source-v1".into(),
+                "a".repeat(64),
+                at + TimeDelta::seconds(1),
+                Some(dec!(3.5)),
+            ),
+            (
+                "conversion-source-v1".into(),
+                "a".repeat(64),
+                at - TimeDelta::minutes(5) - TimeDelta::nanoseconds(1),
+                Some(dec!(3.5)),
+            ),
+            ("conversion-source-v1".into(), "a".repeat(64), at, None),
+        ] {
+            let mut changed = valid.clone();
+            changed.decisions.as_mut().unwrap()[0].source = Source::ProvidedWithEvidence {
+                source_id,
+                evidence_sha256: digest,
+                observed_at,
+                rate: dec!(350),
+            };
+            changed.decisions.as_mut().unwrap()[0].value = value;
+            assert!(changed.validate(&scope).is_err());
+        }
     }
 
     #[test]

@@ -445,6 +445,21 @@ mod tests {
             .unwrap()[0]
             .source = apexes_backtest::fee_evidence::FeeDecisionSource::Provided;
         assert_eq!(check(&evidence, &supplied), Err(E::FeeMismatch));
+        let mut supplied = captured.clone();
+        supplied
+            .fee_valuation
+            .as_mut()
+            .unwrap()
+            .decisions
+            .as_mut()
+            .unwrap()[0]
+            .source = apexes_backtest::fee_evidence::FeeDecisionSource::ProvidedWithEvidence {
+            source_id: "caller-supplied".into(),
+            evidence_sha256: "a".repeat(64),
+            observed_at: at(1),
+            rate: dec!(300),
+        };
+        assert_eq!(check(&evidence, &supplied), Err(E::FeeMismatch));
     }
 
     #[test]

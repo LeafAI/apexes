@@ -2116,6 +2116,24 @@ mod tests {
             .as_mut()
             .unwrap()[2]
             .source = Source::Provided;
+        assert_eq!(
+            check(&altered),
+            Err(LedgerContinuityError::CapturedLedgerMismatch)
+        );
+        let mut altered = captured.clone();
+        altered
+            .fee_valuation
+            .as_mut()
+            .unwrap()
+            .decisions
+            .as_mut()
+            .unwrap()[2]
+            .source = Source::ProvidedWithEvidence {
+            source_id: "caller-supplied".into(),
+            evidence_sha256: "a".repeat(64),
+            observed_at: at(3),
+            rate: dec!(300),
+        };
         assert_eq!(check(&altered), Err(LedgerContinuityError::FeeMismatch));
         let mut altered = captured.clone();
         altered
