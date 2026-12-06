@@ -1,6 +1,9 @@
 //! F04.05: bounded funding settlement facts retained with observation captures.
 //! This records what the simulated ledger applied; it does not authenticate the source.
-use crate::funding_attribution::{FundingPriceSource, FundingSettlement};
+use crate::funding_attribution::{
+    FundingPriceSource, FundingRateObservationEvidence, FundingSettlement,
+    MAX_FUNDING_RATE_OBSERVATIONS, MAX_FUNDING_RATE_TOTAL_BYTES,
+};
 use crate::observation_receipt::ObservationError;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -20,6 +23,9 @@ pub struct FundingSettlementEvidence {
     /// Exact raw response bytes and retrieval window, when independently retained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_receipt: Option<crate::observed_funding::ObservedFundingSourceReceipt>,
+    /// Live exchange event-time observations, deduplicated by rate change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rate_observations: Vec<FundingRateObservationEvidence>,
     /// Settlements actually applied by the loop, in application order.
     pub settlements: Vec<FundingSettlement>,
 }
@@ -47,10 +53,18 @@ impl FundingSettlementEvidence {
                     .map_err(|_| ObservationError::Encoding)
             })
             .transpose()?;
+        let mut rate_observations = report
+            .rate_observations
+            .iter()
+            .filter(|observation| observation.event_time <= through)
+            .cloned()
+            .collect::<Vec<_>>();
+        rate_observations.sort_by(|a, b| (a.event_time, &a.symbol).cmp(&(b.event_time, &b.symbol)));
         let evidence = Self {
             source_id: report.observed_policy.as_ref().map(|p| p.source_id.clone()),
             source_sha256,
             source_receipt: report.observed_source_receipt.clone(),
+            rate_observations,
             settlements,
         };
         evidence.validate(through)?;
@@ -170,7 +184,14 @@ impl FundingSettlementEvidence {
             }
             _ => false,
         };
-        if self.settlements.len() > MAX_FUNDING_SETTLEMENTS || !source_pair_valid {
+        let rate_payload_bytes = self.rate_observations.iter().try_fold(0usize, |sum, item| {
+            sum.checked_add(item.source_payload.len())
+        });
+        if self.settlements.len() > MAX_FUNDING_SETTLEMENTS
+            || self.rate_observations.len() > MAX_FUNDING_RATE_OBSERVATIONS
+            || rate_payload_bytes.is_none_or(|bytes| bytes > MAX_FUNDING_RATE_TOTAL_BYTES)
+            || !source_pair_valid
+        {
             return Err(ObservationError::Capacity);
         }
         if let Some(receipt) = &self.source_receipt {
@@ -182,6 +203,21 @@ impl FundingSettlementEvidence {
             {
                 return Err(ObservationError::Mismatch);
             }
+        }
+        let mut previous_rate: Option<(DateTime<Utc>, String)> = None;
+        for observation in &self.rate_observations {
+            let key = (observation.event_time, observation.symbol.clone());
+            observation
+                .validate(scope)
+                .map_err(|_| ObservationError::Time)?;
+            if observation.event_time > through
+                || previous_rate
+                    .as_ref()
+                    .is_some_and(|previous| previous > &key)
+            {
+                return Err(ObservationError::Time);
+            }
+            previous_rate = Some(key);
         }
         let mut previous: Option<(DateTime<Utc>, DateTime<Utc>, String)> = None;
         for settlement in &self.settlements {
@@ -257,6 +293,7 @@ mod tests {
             source_id: Some("venue-export-2026-12-06".into()),
             source_sha256: Some("a".repeat(64)),
             source_receipt: None,
+            rate_observations: vec![],
             settlements: vec![settlement.clone()],
         };
         evidence.validate(settlement.observed_at).unwrap();
@@ -275,6 +312,7 @@ mod tests {
             source_id: Some("venue-export".into()),
             source_sha256: Some("b".repeat(64)),
             source_receipt: None,
+            rate_observations: vec![],
             settlements: vec![settlement],
         };
         let mut future = sample();
@@ -313,6 +351,7 @@ mod tests {
             source_id: None,
             source_sha256: None,
             source_receipt: None,
+            rate_observations: vec![],
             settlements: vec![mark.clone(), fallback.clone()],
         };
         // Both facts are retained without asserting external source provenance.
@@ -823,6 +862,7 @@ mod tests {
                 source_id: Some("malformed-fixture".into()),
                 source_sha256: Some("9".repeat(64)),
                 source_receipt: None,
+                rate_observations: vec![],
                 settlements: vec![settlement],
             };
             assert!(evidence.validate(through).is_err());
@@ -836,6 +876,7 @@ mod tests {
             source_id: Some("observed-source".into()),
             source_sha256: Some("d".repeat(64)),
             source_receipt: None,
+            rate_observations: vec![],
             settlements: vec![settlement.clone()],
         };
         evidence.validate(settlement.observed_at).unwrap();
@@ -856,6 +897,7 @@ mod tests {
             source_id: Some("ordered-source".into()),
             source_sha256: Some("e".repeat(64)),
             source_receipt: None,
+            rate_observations: vec![],
             settlements: vec![first.clone(), second.clone()],
         };
         evidence.validate(second.observed_at).unwrap();
@@ -878,6 +920,7 @@ mod tests {
             source_id: Some("scope-source".into()),
             source_sha256: Some("f".repeat(64)),
             source_receipt: None,
+            rate_observations: vec![],
             settlements: vec![settlement.clone()],
         };
         let scope = vec![(Venue::Binance, "BTCUSDT".into())];
@@ -896,6 +939,159 @@ mod tests {
                 .validate_for_scope(settlement.observed_at, Some(&wrong_venue))
                 .is_err()
         );
+        let stream = sample_rate_observation(1_234_567_890_000);
+        let mut stream_evidence = FundingSettlementEvidence {
+            source_id: None,
+            source_sha256: None,
+            rate_observations: vec![stream.clone()],
+            settlements: vec![],
+        };
+        stream_evidence
+            .validate_for_scope(stream.event_time, Some(&scope))
+            .unwrap();
+        stream_evidence.rate_observations[0].symbol = "ETHUSDT".into();
+        assert!(
+            stream_evidence
+                .validate_for_scope(stream.event_time, Some(&scope))
+                .is_err()
+        );
+    }
+
+    fn sample_rate_observation(event_ms: i64) -> FundingRateObservationEvidence {
+        let payload = format!(
+            r#"{{"stream":"btcusdt@markPrice@1s","data":{{"e":"markPriceUpdate","E":{event_ms},"s":"BTCUSDT","p":"65012.34","r":"0.00010000","T":1234598400000}}}}"#
+        );
+        FundingRateObservationEvidence {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            event_time: Utc.timestamp_millis_opt(event_ms).unwrap(),
+            received_at: Utc.timestamp_millis_opt(event_ms + 50).unwrap(),
+            next_funding_time: Utc.timestamp_millis_opt(1_234_598_400_000).unwrap(),
+            mark_price: dec!(65012.34),
+            rate: dec!(0.0001),
+            source_id: "binance-usdm-mark-price-1s".into(),
+            source_payload_sha256: format!("{:x}", sha2::Sha256::digest(payload.as_bytes())),
+            source_payload: payload,
+        }
+    }
+
+    #[test]
+    fn mark_price_update_converts_to_verifiable_stream_evidence_and_report_round_trips() {
+        let evidence = sample_rate_observation(1_234_567_890_000);
+        let update = apexes_core::MarkPriceUpdate {
+            symbol: evidence.symbol.clone(),
+            venue: evidence.venue,
+            mark_price: evidence.mark_price,
+            timestamp: evidence.event_time,
+            funding: Some(apexes_core::FundingRateObservation {
+                rate: evidence.rate,
+                next_funding_time: evidence.next_funding_time,
+                source_id: evidence.source_id.clone(),
+                source_payload_sha256: evidence.source_payload_sha256.clone(),
+                source_payload: evidence.source_payload.clone(),
+                received_at: evidence.received_at,
+            }),
+        };
+        assert_eq!(
+            FundingRateObservationEvidence::from_mark_price(&update).unwrap(),
+            Some(evidence.clone())
+        );
+        let mut report = crate::funding_attribution::FundingReport::new(None);
+        report.record_rate_observation(evidence.clone()).unwrap();
+        let bytes = serde_json::to_vec(&report).unwrap();
+        let restored: crate::funding_attribution::FundingReport =
+            serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored.rate_observations, vec![evidence]);
+    }
+
+    #[test]
+    fn live_rate_observations_validate_exact_payload_digest_and_causal_boundary() {
+        let observation = sample_rate_observation(1_234_567_890_000);
+        observation.validate(None).unwrap();
+        let mut bad_digest = observation.clone();
+        bad_digest.source_payload_sha256 = "0".repeat(64);
+        assert!(bad_digest.validate(None).is_err());
+        let mut changed_rate = observation.clone();
+        changed_rate.rate = dec!(0.0002);
+        assert!(changed_rate.validate(None).is_err());
+        let mut late_boundary = observation.clone();
+        late_boundary.next_funding_time = late_boundary.event_time;
+        assert!(late_boundary.validate(None).is_err());
+        let mut variable_interval = observation.clone();
+        let old_boundary = variable_interval
+            .next_funding_time
+            .timestamp_millis()
+            .to_string();
+        variable_interval.next_funding_time =
+            variable_interval.event_time + chrono::TimeDelta::hours(4);
+        variable_interval.source_payload = variable_interval.source_payload.replace(
+            &old_boundary,
+            &variable_interval
+                .next_funding_time
+                .timestamp_millis()
+                .to_string(),
+        );
+        variable_interval.source_payload_sha256 = format!(
+            "{:x}",
+            sha2::Sha256::digest(variable_interval.source_payload.as_bytes())
+        );
+        variable_interval.validate(None).unwrap();
+        let mut wrong_mark = observation;
+        wrong_mark.mark_price = dec!(65013);
+        assert!(wrong_mark.validate(None).is_err());
+    }
+
+    #[test]
+    fn report_capture_retains_only_rate_observations_through_its_cursor() {
+        let first = sample_rate_observation(1_234_567_890_000);
+        let mut later = sample_rate_observation(1_234_567_891_000);
+        later.rate = dec!(0.0002);
+        later.source_payload = later.source_payload.replace("0.00010000", "0.00020000");
+        later.source_payload_sha256 = format!(
+            "{:x}",
+            sha2::Sha256::digest(later.source_payload.as_bytes())
+        );
+        let mut report = crate::funding_attribution::FundingReport::new(None);
+        report.record_rate_observation(first.clone()).unwrap();
+        report.record_rate_observation(later).unwrap();
+        let captured = FundingSettlementEvidence::from_report(&report, first.event_time).unwrap();
+        assert_eq!(captured.rate_observations, vec![first]);
+        assert!(captured.settlements.is_empty());
+        assert!(captured.source_id.is_none());
+    }
+
+    #[test]
+    fn live_rate_observations_are_deduplicated_by_boundary_and_rate_change() {
+        let first = sample_rate_observation(1_234_567_890_000);
+        let mut repeated = first.clone();
+        repeated.event_time += chrono::TimeDelta::seconds(1);
+        repeated.received_at += chrono::TimeDelta::seconds(1);
+        repeated.source_payload = repeated
+            .source_payload
+            .replace("1234567890000", "1234567891000");
+        repeated.source_payload_sha256 = format!(
+            "{:x}",
+            sha2::Sha256::digest(repeated.source_payload.as_bytes())
+        );
+        let mut changed = repeated.clone();
+        changed.event_time += chrono::TimeDelta::seconds(1);
+        changed.received_at += chrono::TimeDelta::seconds(1);
+        changed.rate = dec!(0.0002);
+        changed.source_payload = changed
+            .source_payload
+            .replace("0.00010000", "0.00020000")
+            .replace("1234567891000", "1234567892000");
+        changed.source_payload_sha256 = format!(
+            "{:x}",
+            sha2::Sha256::digest(changed.source_payload.as_bytes())
+        );
+        let mut report = crate::funding_attribution::FundingReport::new(None);
+        report.record_rate_observation(first.clone()).unwrap();
+        report.record_rate_observation(repeated).unwrap();
+        report.record_rate_observation(changed.clone()).unwrap();
+        assert_eq!(report.rate_observations.len(), 2);
+        assert_eq!(report.rate_observations[0], first);
+        assert_eq!(report.rate_observations[1], changed);
     }
 
     #[test]

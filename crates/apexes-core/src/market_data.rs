@@ -144,6 +144,20 @@ pub struct TradeEvent {
     pub timestamp: DateTime<Utc>,
 }
 
+/// A raw Binance USDⓈ-M mark-price-stream funding-rate observation. The
+/// exchange event timestamp and local receive time are both retained; the
+/// payload digest is only a local byte commitment, not a venue signature.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundingRateObservation {
+    pub rate: Decimal,
+    pub next_funding_time: DateTime<Utc>,
+    pub source_id: String,
+    pub source_payload_sha256: String,
+    pub source_payload: String,
+    pub received_at: DateTime<Utc>,
+}
+
 /// A perpetual/futures instrument's current mark price -- the
 /// index-and-funding-basis-adjusted price real exchanges use for
 /// margin ratio / liquidation / unrealized PnL calculations,
@@ -159,6 +173,10 @@ pub struct MarkPriceUpdate {
     pub venue: Venue,
     pub mark_price: Decimal,
     pub timestamp: DateTime<Utc>,
+    /// Present only when the upstream stream supplied a complete funding-rate
+    /// observation. Missing is not interpreted as a zero funding rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding: Option<FundingRateObservation>,
 }
 
 /// Streams normalized [`MarketEvent`]s for a set of [`Instrument`]s.
@@ -259,6 +277,7 @@ mod tests {
             venue: Venue::Binance,
             mark_price: dec!(1),
             timestamp: Utc::now(),
+            funding: None,
         });
         assert_eq!(mark.symbol(), "SOLUSDT");
     }
@@ -374,10 +393,29 @@ mod tests {
             venue: Venue::Binance,
             mark_price: dec!(65012.34),
             timestamp: Utc::now(),
+            funding: None,
         });
         let json = serde_json::to_string(&event).unwrap();
         let round_tripped: MarketEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(event, round_tripped);
+    }
+
+    #[test]
+    fn legacy_mark_price_payload_without_funding_evidence_remains_readable() {
+        let event = MarketEvent::MarkPrice(MarkPriceUpdate {
+            symbol: "BTCUSDT".to_string(),
+            venue: Venue::Binance,
+            mark_price: dec!(65012.34),
+            timestamp: Utc::now(),
+            funding: None,
+        });
+        let mut value = serde_json::to_value(&event).unwrap();
+        value["MarkPrice"]
+            .as_object_mut()
+            .unwrap()
+            .remove("funding");
+        let decoded: MarketEvent = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, event);
     }
 
     #[test]

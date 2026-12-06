@@ -1089,6 +1089,11 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                         {
                             mark_prices.insert(base.clone(), update.mark_price);
                         }
+                        if let Some(report) = funding_report.as_mut()
+                            && let Some(observation) = crate::funding_attribution::FundingRateObservationEvidence::from_mark_price(update)?
+                        {
+                            report.record_rate_observation(observation)?;
+                        }
                     }
                     _ => {}
                 }
@@ -3447,6 +3452,7 @@ mod tests {
             venue: apexes_core::Venue::Binance,
             mark_price: price,
             timestamp,
+            funding: None,
         })
     }
 

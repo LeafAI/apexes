@@ -1057,6 +1057,7 @@ mod tests {
             venue: apexes_core::Venue::Binance,
             mark_price: dec!(100),
             timestamp: at,
+            funding: None,
         });
         let depth_delta = MarketEvent::Depth(apexes_core::DepthUpdate {
             symbol: "BTCUSDT".into(),
