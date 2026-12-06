@@ -7,6 +7,7 @@ use apexes_strategy::{
     ExecutionAlgoSpec, FillOutcome, OrderRouting, ParentOutcome, ParentOutcomeKind, ParentPhase,
     TerminalKind, TerminalOutcome,
 };
+use sha2::Digest;
 
 struct EmsBoundaryProbe {
     value: u64,
@@ -337,6 +338,270 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         .inspect_coherent_recovery(&previous, &receipt, OWNER_SHA256, &fixture.url)
         .await
         .expect("v2 inspection must include the verified EMS journal boundary");
+    assert!(
+        verifier
+            .inspect_coherent_startup_claim(&previous, &receipt, OWNER_SHA256)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut wrong_predecessor = previous.clone();
+    wrong_predecessor.envelope_sha256 = "0".repeat(64);
+    assert!(matches!(
+        verifier
+            .claim_coherent_recovery_startup(
+                &wrong_predecessor,
+                &receipt,
+                OWNER_SHA256,
+                &fixture.url
+            )
+            .await,
+        Err(apexes_oms::CheckpointStoreError::Conflict)
+    ));
+    assert!(matches!(
+        verifier
+            .claim_coherent_recovery_startup(
+                &previous,
+                &receipt,
+                "f".repeat(64).as_str(),
+                &fixture.url
+            )
+            .await,
+        Err(apexes_oms::CheckpointStoreError::Owner)
+    ));
+    assert!(matches!(
+        verifier
+            .claim_coherent_recovery_startup(
+                &previous,
+                &receipt,
+                OWNER_SHA256,
+                "postgres://wrong-database"
+            )
+            .await,
+        Err(apexes_oms::CheckpointStoreError::DatabaseScope)
+    ));
+    sqlx::query("UPDATE parent_orders SET failure_reason='pre-claim mutation' WHERE id=$1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        verifier
+            .claim_coherent_recovery_startup(&previous, &receipt, OWNER_SHA256, &fixture.url)
+            .await
+            .is_err()
+    );
+    let claim_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM strategy_coherent_startup_claim")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        claim_count, 0,
+        "a rejected journal must not consume startup"
+    );
+    sqlx::query("UPDATE parent_orders SET failure_reason=NULL WHERE id=$1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE parent_order_children SET sequence_number=sequence_number+7 WHERE parent_order_id=$1 AND child_order_id=$2")
+        .bind(parent).bind(child.0).execute(&pool).await.unwrap();
+    assert!(
+        verifier
+            .claim_coherent_recovery_startup(&previous, &receipt, OWNER_SHA256, &fixture.url)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE parent_order_children SET sequence_number=sequence_number-7 WHERE parent_order_id=$1 AND child_order_id=$2")
+        .bind(parent).bind(child.0).execute(&pool).await.unwrap();
+    sqlx::query(
+        "UPDATE spot_parent_allocations SET release_requested=NOT release_requested WHERE id=$1",
+    )
+    .bind(parent)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        verifier
+            .claim_coherent_recovery_startup(&previous, &receipt, OWNER_SHA256, &fixture.url)
+            .await
+            .is_err()
+    );
+    sqlx::query(
+        "UPDATE spot_parent_allocations SET release_requested=NOT release_requested WHERE id=$1",
+    )
+    .bind(parent)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE orders SET updated_at=updated_at+interval '1 second' WHERE id=$1")
+        .bind(child.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        verifier
+            .claim_coherent_recovery_startup(&previous, &receipt, OWNER_SHA256, &fixture.url)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE orders SET updated_at=updated_at-interval '1 second' WHERE id=$1")
+        .bind(child.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE fills SET fee=fee+0.0001 WHERE order_id=$1")
+        .bind(child.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        verifier
+            .claim_coherent_recovery_startup(&previous, &receipt, OWNER_SHA256, &fixture.url)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE fills SET fee=fee-0.0001 WHERE order_id=$1")
+        .bind(child.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let claim_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM strategy_coherent_startup_claim")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        claim_count, 0,
+        "every rejected OMS/EMS witness must roll back the claim"
+    );
+    let mut bad_digest = receipt.clone();
+    bad_digest.journal_sha256 = "0".repeat(64);
+    assert!(
+        verifier
+            .claim_coherent_recovery_startup(&previous, &bad_digest, OWNER_SHA256, &fixture.url)
+            .await
+            .is_err()
+    );
+    let mut bad_version = receipt.clone();
+    bad_version.version = 1;
+    assert!(matches!(
+        verifier
+            .claim_coherent_recovery_startup(&previous, &bad_version, OWNER_SHA256, &fixture.url)
+            .await,
+        Err(apexes_oms::CheckpointStoreError::Boundary)
+    ));
+    let claimed = verifier
+        .claim_coherent_recovery_startup(&previous, &receipt, OWNER_SHA256, &fixture.url)
+        .await
+        .expect("the exact coherent OMS/EMS boundary must be claimable once");
+    assert_eq!(claimed.envelope, snapshot.envelope);
+    assert_eq!(claimed.orders, snapshot.orders);
+    assert_eq!(claimed.fills.len(), snapshot.fills.len());
+    assert_eq!(claimed.accepted_intents, snapshot.accepted_intents);
+    assert_eq!(claimed.fill_delivery_order, snapshot.fill_delivery_order);
+    assert_eq!(
+        claimed.terminal_delivery_order,
+        snapshot.terminal_delivery_order
+    );
+    assert_eq!(claimed.ems, snapshot.ems);
+    assert!(matches!(
+        verifier
+            .claim_coherent_recovery_startup(&previous, &receipt, OWNER_SHA256, &fixture.url)
+            .await,
+        Err(apexes_oms::CheckpointStoreError::CoherentAlreadyClaimed)
+    ));
+    let (claim_owner, claim_predecessor, claim_receipt, claim_digest): (String, String, String, String) =
+        sqlx::query_as("SELECT owner,predecessor,receipt,boundary_sha256 FROM strategy_coherent_startup_claim WHERE singleton")
+            .fetch_one(&pool).await.unwrap();
+    assert_eq!(claim_owner, OWNER);
+    assert_eq!(claim_predecessor, serde_json::to_string(&previous).unwrap());
+    assert_eq!(claim_receipt, serde_json::to_string(&receipt).unwrap());
+    assert_eq!(
+        claim_digest,
+        format!("{:x}", sha2::Sha256::digest(claim_receipt.as_bytes()))
+    );
+    let inspected_claim = verifier
+        .inspect_coherent_startup_claim(&previous, &receipt, OWNER_SHA256)
+        .await
+        .unwrap()
+        .expect("the durable claim must resolve the commit outcome");
+    assert_eq!(inspected_claim.owner_sha256, OWNER_SHA256);
+    assert_eq!(inspected_claim.predecessor, previous);
+    assert_eq!(inspected_claim.receipt, receipt);
+    assert_eq!(inspected_claim.boundary_sha256, claim_digest);
+    sqlx::query("UPDATE strategy_coherent_startup_claim SET boundary_sha256=$1 WHERE singleton")
+        .bind("0".repeat(64))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        verifier
+            .inspect_coherent_startup_claim(&previous, &receipt, OWNER_SHA256)
+            .await,
+        Err(apexes_oms::CheckpointStoreError::Corrupt)
+    ));
+    sqlx::query("UPDATE strategy_coherent_startup_claim SET boundary_sha256=$1 WHERE singleton")
+        .bind(&claim_digest)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE strategy_coherent_startup_claim SET receipt='{}' WHERE singleton")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        verifier
+            .inspect_coherent_startup_claim(&previous, &receipt, OWNER_SHA256)
+            .await,
+        Err(apexes_oms::CheckpointStoreError::Conflict)
+            | Err(apexes_oms::CheckpointStoreError::Corrupt)
+    ));
+    sqlx::query("UPDATE strategy_coherent_startup_claim SET receipt=$1 WHERE singleton")
+        .bind(&claim_receipt)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE strategy_coherent_startup_claim SET owner='wrong-owner' WHERE singleton")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        verifier
+            .inspect_coherent_startup_claim(&previous, &receipt, OWNER_SHA256)
+            .await,
+        Err(apexes_oms::CheckpointStoreError::Owner)
+    ));
+    sqlx::query("UPDATE strategy_coherent_startup_claim SET owner=$1 WHERE singleton")
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE strategy_coherent_startup_claim SET predecessor='{}' WHERE singleton")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        verifier
+            .inspect_coherent_startup_claim(&previous, &receipt, OWNER_SHA256)
+            .await,
+        Err(apexes_oms::CheckpointStoreError::Conflict)
+            | Err(apexes_oms::CheckpointStoreError::Corrupt)
+    ));
+    sqlx::query("UPDATE strategy_coherent_startup_claim SET predecessor=$1 WHERE singleton")
+        .bind(&claim_predecessor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut wrong_selected_boundary = receipt.clone();
+    wrong_selected_boundary.journal_sha256 = "f".repeat(64);
+    assert!(matches!(
+        verifier
+            .inspect_coherent_startup_claim(&previous, &wrong_selected_boundary, OWNER_SHA256)
+            .await,
+        Err(apexes_oms::CheckpointStoreError::Conflict)
+    ));
     assert_eq!(snapshot.orders.len(), 1);
     assert_eq!(snapshot.orders[0].id, child);
     assert_eq!(snapshot.fills.len(), 1);

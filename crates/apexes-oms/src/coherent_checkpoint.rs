@@ -1438,6 +1438,153 @@ impl OrderStore {
         finish(tx, result).await
     }
 
+    /// Consume the independently selected coherent boundary exactly once.
+    /// The predecessor claim, coherent receipt, OMS/EMS journal witness and
+    /// recovery snapshot are verified in one transaction. A committed claim
+    /// is intentionally not retryable: a lost response or process crash must
+    /// be reconciled operationally rather than replaying lifecycle callbacks.
+    pub async fn claim_coherent_recovery_startup(
+        &mut self,
+        previous: &CheckpointReceipt,
+        expected: &CoherentCheckpointReceipt,
+        owner_sha256: &str,
+        ems_postgres_url: &str,
+    ) -> Result<CoherentRecoverySnapshot> {
+        if !matches!(expected.version, 1 | 2)
+            || (expected.version == 1 && expected.ems.is_some())
+            || (expected.version == 2 && expected.ems.is_none())
+            || !(0..=2048).contains(&expected.order_count)
+            || !(0..=8192).contains(&expected.fill_count)
+        {
+            return Err(CheckpointStoreError::Boundary);
+        }
+        let encoded_boundary =
+            serde_json::to_string(expected).map_err(|_| CheckpointStoreError::Corrupt)?;
+        if encoded_boundary.len() > 32_768 {
+            return Err(CheckpointStoreError::Boundary);
+        }
+        let boundary_sha256 = format!("{:x}", Sha256::digest(encoded_boundary.as_bytes()));
+        let url_hash: [u8; 32] = Sha256::digest(ems_postgres_url.as_bytes()).into();
+        if self.checkpoint_database_sha256 != url_hash {
+            return Err(CheckpointStoreError::DatabaseScope);
+        }
+        let lease = self.checkpoint_connection()?;
+        if format!("{:x}", Sha256::digest(lease.owner.as_bytes())) != owner_sha256 {
+            return Err(CheckpointStoreError::Owner);
+        }
+        let (owner, mut tx, identity_guard) = lease.begin().await?;
+        let result = async {
+            validate_transition(Some(previous), &expected.checkpoint)?;
+            sqlx::query("SET LOCAL lock_timeout = '250ms'")
+                .execute(&mut *tx).await?;
+            sqlx::query("SET LOCAL statement_timeout = '5s'")
+                .execute(&mut *tx).await?;
+            sqlx::query("SET LOCAL synchronous_commit = on")
+                .execute(&mut *tx).await?;
+            sqlx::query("LOCK TABLE strategy_coherent_startup_claim IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+                .execute(&mut *tx).await?;
+            let prior_claim: Option<(String, String)> = sqlx::query_as(
+                "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE NOWAIT",
+            ).fetch_optional(&mut *tx).await?;
+            let predecessor = serde_json::to_string(previous)
+                .map_err(|_| CheckpointStoreError::Corrupt)?;
+            if prior_claim != Some((owner.to_owned(), predecessor.clone())) {
+                return Err(CheckpointStoreError::Conflict);
+            }
+            let already_claimed: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM strategy_coherent_startup_claim)",
+            ).fetch_one(&mut *tx).await?;
+            if already_claimed {
+                return Err(CheckpointStoreError::CoherentAlreadyClaimed);
+            }
+            lock_terminal_boundary(&mut tx).await?;
+            let (envelope, capture) = verify_boundary(&mut tx, owner, expected).await?;
+            let snapshot = read_recovery_snapshot(&mut tx, expected, envelope, capture).await?;
+            sqlx::query(
+                "INSERT INTO strategy_coherent_startup_claim
+                 (singleton, owner, predecessor, receipt, boundary_sha256)
+                 VALUES (TRUE, $1, $2, $3, $4)",
+            )
+            .bind(owner)
+            .bind(predecessor)
+            .bind(&encoded_boundary)
+            .bind(&boundary_sha256)
+            .execute(&mut *tx).await?;
+            Ok(snapshot)
+        }.await;
+        let result = identity_guard.qualify(&mut tx, result).await;
+        finish(tx, result).await
+    }
+
+    /// Resolve the durable outcome of a coherent claim without retrying it.
+    /// The table lock makes an absent row a point-in-time, non-racing
+    /// observation relative to cooperating claim writers.
+    pub async fn inspect_coherent_startup_claim(
+        &mut self,
+        previous: &CheckpointReceipt,
+        expected: &CoherentCheckpointReceipt,
+        owner_sha256: &str,
+    ) -> Result<Option<CoherentStartupClaim>> {
+        let lease = self.checkpoint_connection()?;
+        if format!("{:x}", Sha256::digest(lease.owner.as_bytes())) != owner_sha256 {
+            return Err(CheckpointStoreError::Owner);
+        }
+        let (owner, mut tx, identity_guard) = lease.begin().await?;
+        let result = async {
+            sqlx::query("SET LOCAL lock_timeout = '250ms'")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SET LOCAL statement_timeout = '5s'")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("LOCK TABLE strategy_coherent_startup_claim IN SHARE MODE NOWAIT")
+                .execute(&mut *tx)
+                .await?;
+            let row: Option<(String, String, String, String)> = sqlx::query_as(
+                "SELECT owner,predecessor,receipt,boundary_sha256
+                 FROM strategy_coherent_startup_claim WHERE singleton FOR SHARE",
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((stored_owner, predecessor_json, receipt_json, digest)) = row else {
+                return Ok(None);
+            };
+            if stored_owner != owner {
+                return Err(CheckpointStoreError::Owner);
+            }
+            let predecessor: CheckpointReceipt = serde_json::from_str(&predecessor_json)
+                .map_err(|_| CheckpointStoreError::Corrupt)?;
+            if serde_json::to_string(&predecessor).map_err(|_| CheckpointStoreError::Corrupt)?
+                != predecessor_json
+                || &predecessor != previous
+            {
+                return Err(CheckpointStoreError::Conflict);
+            }
+            let receipt: CoherentCheckpointReceipt =
+                serde_json::from_str(&receipt_json).map_err(|_| CheckpointStoreError::Corrupt)?;
+            if serde_json::to_string(&receipt).map_err(|_| CheckpointStoreError::Corrupt)?
+                != receipt_json
+                || &receipt != expected
+            {
+                return Err(CheckpointStoreError::Conflict);
+            }
+            let actual_digest = format!("{:x}", Sha256::digest(receipt_json.as_bytes()));
+            if digest != actual_digest {
+                return Err(CheckpointStoreError::Corrupt);
+            }
+            Ok(Some(CoherentStartupClaim {
+                owner_sha256: owner_sha256.to_owned(),
+                predecessor,
+                receipt,
+                boundary_sha256: digest,
+            }))
+        }
+        .await;
+        let result = identity_guard.qualify(&mut tx, result).await;
+        tx.rollback().await?;
+        result
+    }
+
     /// Bounded locked snapshot of the independently selected boundary.
     pub async fn inspect_coherent_recovery(
         &mut self,
@@ -1487,6 +1634,17 @@ impl OrderStore {
         let result = identity_guard.qualify(&mut tx, result).await;
         finish(tx, result).await
     }
+}
+
+/// Read-only proof that a coherent startup claim committed. This is useful
+/// after an uncertain commit response, but it is not a retry token and does
+/// not authorize state application, callback replay, or live execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoherentStartupClaim {
+    pub owner_sha256: String,
+    pub predecessor: CheckpointReceipt,
+    pub receipt: CoherentCheckpointReceipt,
+    pub boundary_sha256: String,
 }
 
 /// Exact journal and envelope selected by a read-only inspection.
