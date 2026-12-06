@@ -78,6 +78,141 @@ class Gaps:
                     str(bound): self.buckets[bound] for bound in GAP_BOUNDS}}
 
 
+INTERLEAVING = ("adjacent_in_global_rows", "interleaved_other_symbol_rows")
+
+
+def reconcile_gaps(total, parts):
+    """Reconcile every bucket and duration, not only adjacency counts."""
+    expected = Gaps()
+    for part in parts:
+        expected.merge(part)
+    require(expected.report() == total, "cadence gap partition mismatch")
+
+
+class InterveningRows:
+    """Exact count of retained rows between same-symbol endpoints."""
+    def __init__(self):
+        self.count = self.total = self.zero = 0
+        self.minimum = self.maximum = None
+
+    def add(self, count):
+        obs.integer(count,0,obs.MAX_TRADES)
+        self.count += 1
+        self.total += count
+        self.zero += int(count == 0)
+        self.minimum = count if self.minimum is None else min(self.minimum,count)
+        self.maximum = count if self.maximum is None else max(self.maximum,count)
+
+    def merge(self, other):
+        self.count += other.count
+        self.total += other.total
+        self.zero += other.zero
+        if other.count:
+            self.minimum = other.minimum if self.minimum is None else min(self.minimum,other.minimum)
+            self.maximum = other.maximum if self.maximum is None else max(self.maximum,other.maximum)
+
+    def report(self, expected, direct):
+        require(all(type(n) is int and n >= 0 for n in (self.count,self.total,self.zero))
+                and self.count == expected and self.zero == direct <= self.count,
+                "cadence intervening row mismatch")
+        positive = self.count-self.zero
+        if self.count:
+            require(type(self.minimum) is int and type(self.maximum) is int
+                    and 0 <= self.minimum <= self.maximum <= obs.MAX_TRADES
+                    and (self.minimum == 0) == (self.zero > 0)
+                    and (self.maximum > 0) == (positive > 0)
+                    and positive <= self.total <= positive*self.maximum
+                    and self.count*self.minimum <= self.total <= self.count*self.maximum,
+                    "cadence intervening row extrema mismatch")
+        else:
+            require(self.minimum is None and self.maximum is None and self.total == 0,
+                    "invented empty intervening row statistics")
+        return {"count":self.count,"minimum":self.minimum,"maximum":self.maximum,
+                "sum":self.total,"zero":self.zero,"positive":positive}
+
+
+class Adjacency:
+    """Receipt-local pair and interleaving timing support; no retained rows."""
+    def __init__(self):
+        self.pairs = {(a,b): Gaps() for a in SCOPE for b in SCOPE}
+        self.by_symbol = {
+            s: {(kind,direction): Gaps() for kind in INTERLEAVING for direction in DIRECTIONS}
+            for s in SCOPE}
+        self.skipped = {s: InterveningRows() for s in SCOPE}
+        self.prior = {}
+        self.last = None
+        self.rows = 0
+
+    def add(self, symbol, elapsed, source):
+        require(self.rows == 0 or self.last is not None, "cannot append to merged adjacency")
+        require(symbol in SCOPE and type(source) is int and source > 0,
+                "invalid cadence adjacency row")
+        obs.integer(elapsed, self.last[1] if self.last else 0, obs.MAX_U64)
+        index = self.rows+1
+        if self.last is not None:
+            prior_symbol, prior_elapsed = self.last
+            self.pairs[prior_symbol,symbol].add(elapsed-prior_elapsed)
+        if symbol in self.prior:
+            prior_index, prior_elapsed, prior_source = self.prior[symbol]
+            skipped = index-prior_index-1
+            kind = INTERLEAVING[int(skipped>0)]
+            direction = epochs.time_class(prior_source,source)
+            self.by_symbol[symbol][kind,direction].add(elapsed-prior_elapsed)
+            self.skipped[symbol].add(skipped)
+        self.last = (symbol,elapsed)
+        self.prior[symbol] = (index,elapsed,source)
+        self.rows = index
+
+    def merge(self, other):
+        # Merge only existing within-epoch observations. Never reuse last
+        # or prior from another epoch, including reconnects.
+        require(not self.prior and self.last is None, "cannot merge into active adjacency")
+        self.rows += other.rows
+        for key, value in other.pairs.items():
+            self.pairs[key].merge(value)
+        for s in SCOPE:
+            for key, value in other.by_symbol[s].items():
+                self.by_symbol[s][key].merge(value)
+            self.skipped[s].merge(other.skipped[s])
+
+    def report(self, all_rows, symbols, pair_counts):
+        require(self.rows == all_rows["recorded_rows_including_repeats"],
+                "cadence adjacency row mismatch")
+        reconcile_gaps(all_rows["adjacent_elapsed_gaps"], self.pairs.values())
+        for (a,b), gaps in self.pairs.items():
+            require(gaps.count == pair_counts[a][b], "cadence pair timing count mismatch")
+        by_symbol = {}
+        for symbol in SCOPE:
+            groups = self.by_symbol[symbol]
+            scope = symbols[symbol]
+            reconcile_gaps(scope["adjacent_elapsed_gaps"],groups.values())
+            reconcile_gaps(self.pairs[symbol,symbol].report(),
+                           [groups[INTERLEAVING[0],d] for d in DIRECTIONS])
+            joint = scope["elapsed_and_source_order_counts"]
+            if joint is None:
+                require(not self.rows, "missing cadence source ordering")
+                joint = {e:dict.fromkeys(DIRECTIONS,0) for e in ELAPSED_CLASSES}
+            for direction in DIRECTIONS:
+                subset = [groups[kind,direction] for kind in INTERLEAVING]
+                require(sum(g.count for g in subset) == sum(joint[e][direction] for e in ELAPSED_CLASSES)
+                        and sum(g.buckets[0] for g in subset) == joint["equal"][direction],
+                        "cadence source-direction gap mismatch")
+            skipped = self.skipped[symbol]
+            direct = self.pairs[symbol,symbol].count
+            by_symbol[symbol] = {
+                "elapsed_gaps_by_interleaving_and_source_direction": {
+                    kind: {direction:groups[kind,direction].report() for direction in DIRECTIONS}
+                    for kind in INTERLEAVING},
+                "intervening_other_symbol_rows": skipped.report(
+                    scope["adjacent_elapsed_gaps"]["count"],direct),
+            }
+        return {"global_elapsed_gaps_by_adjacent_symbol_pair":{
+                    a:{b:self.pairs[a,b].report() for b in SCOPE} for a in SCOPE},
+                "per_symbol":by_symbol,
+                "cross_epoch_pairs_created":False,
+                "intervening_rows_prove_source_loss":False}
+
+
 class Window:
     """One ordered series of retained rows within one admitted epoch."""
     def __init__(self, admitted, duration, *, source_order=False):
@@ -153,6 +288,7 @@ class Epoch:
         self.all = Window(admitted, duration)
         self.symbols = {symbol: Window(admitted, duration, source_order=True) for symbol in SCOPE}
         self.pairs = Counter()
+        self.adjacency = Adjacency()
         previous = None
         for index, row in enumerate(report["trades"], 1):
             obs.integer(row["ordinal"], index, index)
@@ -160,7 +296,9 @@ class Epoch:
             symbol = trade["symbol"]
             require(symbol in self.symbols, "cadence row outside scope")
             self.all.add(elapsed)
-            self.symbols[symbol].add(elapsed, obs.timestamp(trade["timestamp"], positive=True))
+            source = obs.timestamp(trade["timestamp"], positive=True)
+            self.symbols[symbol].add(elapsed, source)
+            self.adjacency.add(symbol, elapsed, source)
             if previous is not None:
                 self.pairs[previous, symbol] += 1
             previous = symbol
@@ -183,13 +321,16 @@ class Epoch:
         require(sum(self.pairs.values()) == self.all.gaps.count
                 and set(self.pairs) <= {(a,b) for a in SCOPE for b in SCOPE},
                 "cadence symbol adjacency mismatch")
+        all_rows = self.all.report()
+        all_symbols = {symbol: window.report() for symbol,window in self.symbols.items()}
+        pairs = {a:{b:self.pairs[a,b] for b in SCOPE} for a in SCOPE}
         return {"collection": self.collection, "epoch": self.ordinal, "mode": self.mode,
                 "recorded_admitted": self.all.admitted,
                 "observation_elapsed_ns": self.all.duration,
-                "all_rows": self.all.report(),
-                "per_symbol": {symbol: window.report() for symbol,window in self.symbols.items()},
-                "adjacent_recorded_symbol_pairs": {
-                    a: {b: self.pairs[a,b] for b in SCOPE} for a in SCOPE}}
+                "all_rows": all_rows, "per_symbol": all_symbols,
+                "adjacent_recorded_symbol_pairs": pairs,
+                "adjacency_timing": self.adjacency.report(all_rows,all_symbols,pairs)}
+
 
 
 def aggregate(windows):
@@ -249,16 +390,19 @@ class Coverage:
         symbols = {symbol: aggregate([e.symbols[symbol] for e in self.epochs])
                    for symbol in SCOPE}
         pairs = Counter()
+        adjacency = Adjacency()
         for epoch in self.epochs:
             pairs.update(epoch.pairs)
+            adjacency.merge(epoch.adjacency)
         require(overall["recorded_rows_including_repeats"] ==
                 sum(s["recorded_rows_including_repeats"] for s in symbols.values())
                 and sum(pairs.values()) == overall["adjacent_elapsed_gaps"]["count"],
                 "cadence campaign inventory mismatch")
+        pair_counts = {a:{b:pairs[a,b] for b in SCOPE} for a in SCOPE}
         return {"epochs_by_selection": [epoch.report() for epoch in self.epochs],
                 "all_rows": overall, "per_symbol": symbols,
-                "adjacent_recorded_symbol_pairs": {
-                    a: {b: pairs[a,b] for b in SCOPE} for a in SCOPE},
+                "adjacent_recorded_symbol_pairs": pair_counts,
+                "adjacency_timing": adjacency.report(overall,symbols,pair_counts),
                 "gap_bucket_lower_bounds_ns": list(GAP_BOUNDS),
                 "adjacency_is_within_epoch_only": True,
                 "elapsed_values_are_not_source_timestamps": True,
