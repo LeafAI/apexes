@@ -608,6 +608,8 @@ fn key_response(raw: &[u8]) -> Result<String, DemoUserStreamError> {
 struct KeyClient {
     http: reqwest::Client,
     api_key: HeaderValue,
+    #[cfg(test)]
+    fixture_rest: Option<String>,
 }
 
 impl KeyClient {
@@ -617,6 +619,7 @@ impl KeyClient {
         let http = reqwest::Client::builder()
             .https_only(true)
             .no_proxy()
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(REQUEST_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
@@ -625,13 +628,23 @@ impl KeyClient {
         Ok(Self {
             http,
             api_key: header,
+            #[cfg(test)]
+            fixture_rest: None,
         })
+    }
+
+    fn endpoint(&self) -> &str {
+        #[cfg(test)]
+        if let Some(endpoint) = &self.fixture_rest {
+            return endpoint;
+        }
+        REST
     }
 
     async fn key(&self, method: Method) -> Result<String, DemoUserStreamError> {
         let mut response = self
             .http
-            .request(method, REST)
+            .request(method, self.endpoint())
             .header("X-MBX-APIKEY", self.api_key.clone())
             .send()
             .await
@@ -716,6 +729,15 @@ impl BinanceFuturesDemoUserStream {
     ) -> Result<Self, DemoUserStreamError> {
         let scope = DemoUserScope::new(api_key, symbol, margin_mode)?;
         let client = KeyClient::new(api_key)?;
+        Self::connect_inner(scope, client, WS).await
+    }
+
+    // The only release-build caller supplies the fixed demo websocket host.
+    async fn connect_inner(
+        scope: DemoUserScope,
+        client: KeyClient,
+        websocket: &str,
+    ) -> Result<Self, DemoUserStreamError> {
         let created = Instant::now();
         // POST may return an existing account key: no blind retry or DELETE.
         let key = client.key(Method::POST).await?;
@@ -724,7 +746,7 @@ impl BinanceFuturesDemoUserStream {
             .max_frame_size(Some(MAX_FRAME));
         let (socket, _) = timeout(
             SOCKET_TIMEOUT,
-            connect_async_with_config(format!("{WS}/{key}"), Some(config), false),
+            connect_async_with_config(format!("{websocket}/{key}"), Some(config), false),
         )
         .await
         .map_err(|_| DemoUserStreamError::Connect)?
@@ -1149,3 +1171,6 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+pub(crate) mod fixture;
