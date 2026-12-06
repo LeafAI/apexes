@@ -10,6 +10,7 @@ import jetstream_outage_observations as observations
 import jetstream_outage_paths as paths
 import jetstream_outage_post_replay as post_replay
 import jetstream_outage_replay_admission as replay_admission
+import jetstream_outage_replay_paths as replay_paths
 from pathlib import Path
 import sys
 
@@ -102,6 +103,7 @@ def summarize(rows):
         "receipt_local_observations": observations.collect(rows),
         "post_replay_coverage": post_replay.collect(rows),
         "replay_admission_coverage": replay_admission.collect(rows),
+        "replay_path_coverage": replay_paths.collect(rows),
         "redelivery_attempts": [r["after"]["redelivered"]["deliveries"] for r in rows],
         "minimum_quiescent_ns": min(r["quiescent_ns"] for r in rows),
         "maximum_signal_dispatch_ns": max(r["outage"]["signal_dispatch_ns"] for r in rows),

@@ -9,6 +9,7 @@ import jetstream_outage_paths as paths
 import jetstream_outage_observations as observations
 import jetstream_outage_post_replay as post_replay
 import jetstream_outage_replay_admission as replay_admission
+import jetstream_outage_replay_paths as replay_paths
 
 NODES = campaign.drill.NODES
 CLAIMS = (
@@ -111,7 +112,9 @@ def summarize(review):
         minimum, maximum, campaign.drill.QUIESCENCE_MS * 1_000_000, campaign.outage.MAX_NS)
     post = post_replay.validate(review["post_replay_coverage"], count)
     admission = replay_admission.validate(review["replay_admission_coverage"], post)
+    replay = replay_paths.validate(review["replay_path_coverage"], joint, post, admission)
     return {
+        "replay_path_coverage": replay,
         "post_replay_coverage": post,
         "replay_admission_coverage": admission,
         "leadership_paths": trajectories,
