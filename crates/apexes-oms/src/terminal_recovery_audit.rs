@@ -210,6 +210,7 @@ mod tests {
     fn fixture() -> (CoherentRecoverySnapshot, Vec<TerminalOrderEvidence>) {
         let at = DateTime::from_timestamp(1_800_000_000, 123_000).unwrap();
         let order = |status, exchange_id: Option<&str>, filled| Order {
+            reduce_only: false,
             id: OrderId(Uuid::new_v4()),
             exchange_order_id: exchange_id.map(str::to_owned),
             symbol: "BTCUSDT".into(),

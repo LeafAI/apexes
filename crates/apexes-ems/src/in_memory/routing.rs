@@ -96,6 +96,7 @@ fn score_as_intent(
     market_state: &VenueMarketState,
 ) -> HashMap<AssetClass, Decimal> {
     let intent = apexes_strategy::OrderIntent {
+        reduce_only: false,
         symbol: request.symbol.clone(),
         venue: request.venue,
         asset_class: AssetClass::Spot,

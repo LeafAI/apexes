@@ -1040,6 +1040,7 @@ async fn runner_refuses_zero_fill_execution_history_and_burns_failed_semantic_cl
     let now = cursor().observed_at;
     store
         .upsert_order(&Order {
+            reduce_only: false,
             id: OrderId(uuid::Uuid::new_v4()),
             exchange_order_id: None,
             symbol: "BTCUSDT".into(),

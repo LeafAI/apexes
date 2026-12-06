@@ -603,6 +603,7 @@ mod tests {
             margin_mode: None,
         };
         let order = Order {
+            reduce_only: false,
             id: order_id,
             exchange_order_id: Some("exchange-1".into()),
             symbol: fill.symbol.clone(),

@@ -362,6 +362,7 @@ mod tests {
             if let MarketEvent::Trade(trade) = event {
                 self.bought = true;
                 return vec![OrderIntent {
+                    reduce_only: false,
                     symbol: trade.symbol.clone(),
                     venue: trade.venue,
                     asset_class: AssetClass::Spot,

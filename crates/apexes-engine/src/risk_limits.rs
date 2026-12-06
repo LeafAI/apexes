@@ -164,6 +164,7 @@ mod tests {
 
     fn buy(quantity: Decimal, price: Decimal) -> apexes_strategy::OrderIntent {
         apexes_strategy::OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: apexes_core::Venue::Binance,
             asset_class: apexes_core::AssetClass::Spot,

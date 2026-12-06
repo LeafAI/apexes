@@ -86,6 +86,7 @@ impl MatchingEngineChildOrderSink {
             .unwrap_or_else(|p| p.into_inner())
             .next_order_id();
         let order = Order {
+            reduce_only: false,
             id,
             exchange_order_id: None,
             symbol: intent.symbol.clone(),

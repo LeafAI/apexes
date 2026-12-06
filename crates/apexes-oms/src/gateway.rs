@@ -121,6 +121,12 @@ pub struct SpotPreflight {
 
 #[async_trait]
 pub trait ExecutionGateway: Send + Sync {
+    /// True only for an implementation that transmits and verifies explicit
+    /// exchange-enforced reduction, never an ordinary opening order.
+    fn supports_reduce_only(&self) -> bool {
+        false
+    }
+
     /// Submits `order` (already persisted locally with status `New` by
     /// the caller before this is invoked -- see
     /// `OrderManager::submit_order`) to the exchange. Implementations

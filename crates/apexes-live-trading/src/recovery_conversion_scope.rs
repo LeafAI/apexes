@@ -272,6 +272,7 @@ mod tests {
         );
         ledger.observe_spot_price("BNBUSDT", at(1), dec!(300));
         let order = Order {
+            reduce_only: false,
             id: OrderId(Uuid::new_v4()),
             exchange_order_id: Some("test".into()),
             symbol: "BTCUSDT".into(),

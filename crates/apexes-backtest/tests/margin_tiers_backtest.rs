@@ -31,6 +31,7 @@ impl Strategy for LeveragedBuyOnce {
         if !self.bought && matches!(event, MarketEvent::Trade(_)) {
             self.bought = true;
             return vec![OrderIntent {
+                reduce_only: false,
                 symbol: "BTCUSDT".to_string(),
                 venue: Venue::Binance,
                 asset_class: AssetClass::Perpetual,

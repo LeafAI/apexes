@@ -1454,6 +1454,7 @@ mod tests {
                     (
                         id,
                         Order {
+                            reduce_only: false,
                             id,
                             exchange_order_id: None,
                             symbol: "BTCUSDT".into(),
@@ -1510,6 +1511,7 @@ mod tests {
             let id = OrderId(Uuid::new_v4());
             let now = Utc::now();
             let order = Order {
+                reduce_only: false,
                 id,
                 exchange_order_id: None,
                 symbol: intent.symbol,

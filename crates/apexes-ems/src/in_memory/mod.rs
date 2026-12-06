@@ -1617,6 +1617,7 @@ mod tests {
         ) -> Result<Option<apexes_core::Order>, EmsError> {
             let status = self.statuses.lock().unwrap().get(&order_id).copied();
             Ok(status.map(|status| apexes_core::Order {
+                reduce_only: false,
                 id: order_id,
                 exchange_order_id: None,
                 symbol: "BTCUSDT".to_string(),

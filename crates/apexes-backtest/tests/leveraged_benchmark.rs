@@ -325,6 +325,7 @@ impl Strategy for BuyLeveraged {
             return vec![];
         }
         vec![OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             asset_class: AssetClass::Perpetual,

@@ -78,6 +78,7 @@ impl Fixture {
 
 fn intent() -> OrderIntent {
     OrderIntent {
+        reduce_only: false,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         asset_class: AssetClass::Spot,

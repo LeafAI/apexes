@@ -332,6 +332,7 @@ fn engine_fill(o: &QueueObservation, factor: Decimal) -> Decimal {
     engine
         .submit_limit_order(
             &OrderIntent {
+                reduce_only: false,
                 symbol: o.snapshot.symbol.clone(),
                 venue: o.snapshot.venue,
                 asset_class: AssetClass::Spot,

@@ -1145,6 +1145,7 @@ mod tests {
 
     fn sample_intent() -> OrderIntent {
         OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             asset_class: AssetClass::Spot,

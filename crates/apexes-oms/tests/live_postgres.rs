@@ -20,6 +20,7 @@ const POSTGRES_URL: &str = "postgres://apexes:apexes@localhost:5432/apexes";
 
 fn sample_intent() -> OrderIntent {
     OrderIntent {
+        reduce_only: false,
         symbol: "BTCUSDT".to_string(),
         venue: Venue::Binance,
         asset_class: AssetClass::Spot,

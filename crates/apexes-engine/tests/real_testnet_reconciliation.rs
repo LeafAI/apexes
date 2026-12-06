@@ -80,6 +80,7 @@ async fn credentialed_testnet_missing_order_does_not_terminalize_local_oms_order
     ]
     .into_iter()
     .map(|exchange_order_id| Order {
+        reduce_only: false,
         id: OrderId(Uuid::new_v4()),
         exchange_order_id: Some(exchange_order_id.into()),
         symbol: "BTCUSDT".into(),

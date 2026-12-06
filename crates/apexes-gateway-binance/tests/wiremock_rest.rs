@@ -17,6 +17,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn sample_order(id: Uuid) -> Order {
     Order {
+        reduce_only: false,
         id: OrderId(id),
         exchange_order_id: None,
         symbol: "BTCUSDT".to_string(),
@@ -34,6 +35,164 @@ fn sample_order(id: Uuid) -> Order {
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }
+}
+
+fn reduce_order() -> Order {
+    let mut order = sample_order(Uuid::new_v4());
+    order.asset_class = AssetClass::Perpetual;
+    order.side = Side::Sell;
+    order.reduce_only = true;
+    order.leverage = Some(dec!(2));
+    order.margin_mode = Some(apexes_core::MarginMode::Isolated);
+    order
+}
+
+fn reduce_ack(order: &Order) -> serde_json::Value {
+    serde_json::json!({
+        "orderId": 42, "clientOrderId": order.id.0.to_string(),
+        "symbol": order.symbol, "side": "SELL", "type": "MARKET",
+        "positionSide": "BOTH", "reduceOnly": true,
+        "origQty": "1", "price": "0", "status": "NEW", "executedQty": "0"
+    })
+}
+
+#[tokio::test]
+async fn reduce_only_submit_transmits_explicit_flag_without_margin_mutations() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    let order = reduce_order();
+    Mock::given(method("POST"))
+        .and(path("/fapi/v1/order"))
+        .and(query_param("reduceOnly", "true"))
+        .and(query_param("positionSide", "BOTH"))
+        .and(query_param("newClientOrderId", order.id.0.to_string()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(reduce_ack(&order)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    assert!(gateway.supports_reduce_only());
+    assert!(
+        matches!(gateway.submit_order(&order).await, GatewayOutcome::Accepted { exchange_order_id } if exchange_order_id == "42")
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn reduce_only_missing_or_false_ack_is_uncertain() {
+    for field in [
+        "reduceOnly",
+        "positionSide",
+        "origQty",
+        "clientOrderId",
+        "price",
+    ] {
+        let server = MockServer::start().await;
+        mount_clock(&server).await;
+        let order = reduce_order();
+        let mut ack = reduce_ack(&order);
+        ack.as_object_mut().unwrap().remove(field);
+        Mock::given(method("POST"))
+            .and(path("/fapi/v1/order"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ack))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            gateway_against(&server).await.submit_order(&order).await,
+            GatewayOutcome::Uncertain { .. }
+        ));
+    }
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    let order = reduce_order();
+    let mut ack = reduce_ack(&order);
+    ack["reduceOnly"] = serde_json::json!(false);
+    Mock::given(method("POST"))
+        .and(path("/fapi/v1/order"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ack))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        gateway_against(&server).await.submit_order(&order).await,
+        GatewayOutcome::Uncertain { .. }
+    ));
+}
+
+#[tokio::test]
+async fn reduce_only_invalid_scope_never_sends_request() {
+    let server = MockServer::start().await;
+    let gateway = gateway_against(&server).await;
+    for field in [
+        "spot",
+        "trigger",
+        "invalid-symbol",
+        "wrong-venue",
+        "too-many-decimals",
+    ] {
+        let mut order = reduce_order();
+        match field {
+            "spot" => order.asset_class = AssetClass::Spot,
+            "trigger" => order.stop_price = Some(dec!(100)),
+            "invalid-symbol" => order.symbol = "BTCUSD".into(),
+            "wrong-venue" => order.venue = Venue::Okx,
+            _ => order.quantity = dec!(1.000000000000000000001),
+        }
+        assert!(
+            matches!(
+                gateway.submit_order(&order).await,
+                GatewayOutcome::Rejected { .. }
+            ),
+            "{field}"
+        );
+    }
+    let spot = gateway_against(&server).await.spot_only();
+    assert!(!spot.supports_reduce_only());
+    assert!(matches!(
+        spot.submit_order(&reduce_order()).await,
+        GatewayOutcome::Rejected { .. }
+    ));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn reduce_only_query_and_cancel_bind_original_protection() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    let mut order = reduce_order();
+    order.exchange_order_id = Some("42".into());
+    let mut ack = reduce_ack(&order);
+    ack["reduceOnly"] = serde_json::json!(false);
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/order"))
+        .and(query_param("orderId", "42"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ack))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut canceled = reduce_ack(&order);
+    canceled["status"] = serde_json::json!("CANCELED");
+    Mock::given(method("DELETE"))
+        .and(path("/fapi/v1/order"))
+        .and(query_param("orderId", "42"))
+        .and(query_param("origClientOrderId", order.id.0.to_string()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(canceled))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    assert!(gateway.query_order_status(&order).await.is_err());
+    assert!(
+        matches!(gateway.cancel_order(&order).await,GatewayOutcome::Accepted {exchange_order_id} if exchange_order_id=="42")
+    );
 }
 
 async fn gateway_against(mock_server: &MockServer) -> BinanceExecutionGateway {
