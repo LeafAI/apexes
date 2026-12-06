@@ -57,6 +57,12 @@ def qualify(binary):
         out, err = invoke(install, checksum, root, ["inspect-recovery", *selected[:9]], 1)
         q.require(not out and b"missing APEXES_FUTURES_DEMO_DATABASE_URL" in err,
                   "staged inspection must require dedicated runtime URL")
+        out, err = invoke(install, checksum, root, ["audit-recovery", *selected[:9]], 2)
+        q.require(not out and err, "audit without marker must refuse")
+        out, err = invoke(install, checksum, root, ["audit-recovery", *selected[:9],
+            "--confirm-epoch", "1", "--confirm-session-id", "1c5e0000-0000-4000-8000-000000000001"], 1)
+        q.require(not out and b"missing APEXES_FUTURES_DEMO_DATABASE_URL" in err,
+                  "staged audit must require dedicated runtime URL")
         incorrect = "0" * 64 if checksum != "0" * 64 else "1" * 64
         out, err = invoke(install, incorrect, root, ["plan", str(config)], 1)
         q.require(not out and err, "wrong native binary pin must refuse")
@@ -65,6 +71,7 @@ def qualify(binary):
             "native_execution_requires_confirmation": True,
             "native_binary_pin_enforced": True,
             "native_recovery_requires_selected_runtime": True,
+            "native_audit_requires_selected_marker_and_runtime": True,
             "authenticated_demo_qualification_claimed": False,
         }
 
