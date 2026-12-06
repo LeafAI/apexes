@@ -18,13 +18,15 @@ use apexes_market_data::futures_demo_relay::BinanceFuturesDemoRelayProvider;
 use apexes_oms::futures_demo_ownership::FuturesDemoOwnershipLease;
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{sync::watch, task::JoinHandle};
 
-use super::{KEY, RUNTIME_URL, SECRET, plan, print, required};
+use super::{KEY, RUNTIME_URL, SECRET, plan, print, report_text, required};
 
 const PRODUCT: &str = "binance-usdm-demo";
 const RELAY_TOKEN: &str = "APEXES_FUTURES_DEMO_RELAY_TOKEN";
 const RECOVERY_REQUIRED: u8 = 3;
+const REPORT_VERSION: &str = "apexes-futures-demo-operator-v1";
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum MarketSource {
@@ -191,27 +193,66 @@ impl Drop for StopSignals {
     }
 }
 
+#[derive(serde::Serialize)]
+struct ExecutionContract {
+    duration_seconds: u64,
+    drain_seconds: u64,
+    max_orders: u64,
+    max_market_events: u64,
+    drain_policy: &'static str,
+    relay_port: Option<u16>,
+}
+impl ExecutionContract {
+    fn from_args(args: &ExecuteArgs) -> Self {
+        Self {
+            duration_seconds: args.duration_seconds,
+            drain_seconds: args.drain_seconds,
+            max_orders: args.max_orders,
+            max_market_events: args.max_market_events,
+            drain_policy: match args.drain_policy {
+                DrainPolicy::ObserveOnly => "observe-only",
+                DrainPolicy::CancelOwnedOrder => "cancel-owned-order",
+            },
+            relay_port: args.relay_port,
+        }
+    }
+}
+
 struct Identity {
     schema: String,
     owner_sha256: String,
     runtime_db_sha256: String,
     strategy_sha256: String,
+    plan_sha256: String,
     market_source: &'static str,
+    contract: ExecutionContract,
 }
 impl Identity {
-    fn from_plan(plan: &FuturesDemoPlan, market_source: &'static str) -> Self {
-        Self {
+    fn from_plan(
+        plan: &FuturesDemoPlan,
+        args: &ExecuteArgs,
+        market_source: &'static str,
+    ) -> Result<Self, String> {
+        // Hash the exact stdout bytes of the independently reviewed plan,
+        // including its newline. Never reopen the configuration or source.
+        let plan_value =
+            serde_json::to_value(&plan.summary).map_err(|_| "report encoding failed")?;
+        let plan_sha256 = format!("{:x}", Sha256::digest(report_text(&plan_value)?.as_bytes()));
+        Ok(Self {
             schema: plan.summary.schema.clone(),
             owner_sha256: plan.summary.owner_sha256.clone(),
             runtime_db_sha256: plan.summary.runtime_database_sha256.clone(),
             strategy_sha256: plan.summary.strategy_sha256.clone(),
+            plan_sha256,
             market_source,
-        }
+            contract: ExecutionContract::from_args(args),
+        })
     }
     fn json(&self) -> Value {
         json!({"product":PRODUCT,"schema":self.schema,"owner_sha256":self.owner_sha256,
             "runtime_database_sha256":self.runtime_db_sha256,"strategy_sha256":self.strategy_sha256,
-            "market_source":self.market_source})
+            "plan_sha256":self.plan_sha256,"market_source":self.market_source,
+            "execution_contract":self.contract})
     }
 }
 
@@ -287,7 +328,7 @@ fn report_json(identity: &Identity, report: &DemoRunReport) -> Value {
     let snapshot = &report.last_snapshot;
     let released =
         report.drain == DemoDrainResult::ReadOnlyReleased && !snapshot.durable_unresolved;
-    json!({"identity":identity.json(),"strategy_execution_enabled":true,
+    json!({"report_version":REPORT_VERSION,"identity":identity.json(),"strategy_execution_enabled":true,
         "stop_reason":reason_code(report.reason),"stop_detail":reason_detail(report.reason),
         "drain":drain_code(report.drain),"drain_detail":match report.drain { DemoDrainResult::Failed(e) => Some(e.to_string()), _ => None },
         "cancellation":cancel_code(report.cancellation),
@@ -311,7 +352,7 @@ fn startup_report(
     claimed: bool,
     released: bool,
 ) -> Value {
-    json!({"identity":identity.json(),"strategy_execution_enabled":false,"stop_reason":reason,
+    json!({"report_version":REPORT_VERSION,"identity":identity.json(),"strategy_execution_enabled":false,"stop_reason":reason,
         "stop_detail":detail,"ownership_claimed":claimed,"read_only_lease_released":released,
         "operator_recovery_required":claimed && !released,"automatic_restart_allowed":false,
         "authenticated_demo_qualification_claimed":false})
@@ -334,7 +375,7 @@ pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
     let selected = plan(&args.config).await?;
     args.verify(&selected)?;
     let choice = FeedChoice::read(&args)?;
-    let identity = Identity::from_plan(&selected, choice.label());
+    let identity = Identity::from_plan(&selected, &args, choice.label())?;
     let url = required(RUNTIME_URL)?;
     let account = BinanceFuturesDemoAccount::new(required(KEY)?, required(SECRET)?)
         .map_err(|e| e.to_string())?;
@@ -549,7 +590,9 @@ mod tests {
             owner_sha256: "a".repeat(64),
             runtime_db_sha256: "b".repeat(64),
             strategy_sha256: "c".repeat(64),
+            plan_sha256: "d".repeat(64),
             market_source: "direct",
+            contract: ExecutionContract::from_args(&parse(arguments())),
         }
     }
 
@@ -650,6 +693,23 @@ mod tests {
         assert!(args.verify(&selected).is_err());
         args.confirm_runtime_db_sha256 = selected.summary.runtime_database_sha256.clone();
         assert!(args.verify(&selected).is_ok());
+        let report_identity = Identity::from_plan(&selected, &args, "direct").unwrap();
+        let value = serde_json::to_value(&selected.summary).unwrap();
+        let output = report_text(&value).unwrap();
+        assert!(output.ends_with('\n'));
+        assert_eq!(
+            report_identity.plan_sha256,
+            format!("{:x}", Sha256::digest(output.as_bytes()))
+        );
+        let identity_json = report_identity.json();
+        assert_eq!(identity_json["execution_contract"]["duration_seconds"], 60);
+        assert_eq!(identity_json["execution_contract"]["max_orders"], 2);
+        assert_eq!(
+            identity_json["execution_contract"]["drain_policy"],
+            "observe-only"
+        );
+        assert!(identity_json["execution_contract"]["relay_port"].is_null());
+        assert_eq!(identity_json["market_source"], "direct");
         // A changed source-pinned risk configuration with the same
         // credential/schema/runtime identity must require new confirmation.
         let mut changed = raw;
@@ -658,5 +718,7 @@ mod tests {
         let changed = plan(&config).await.unwrap();
         assert_eq!(selected.summary.schema, changed.summary.schema);
         assert!(args.verify(&changed).is_err());
+        let changed_identity = Identity::from_plan(&changed, &args, "direct").unwrap();
+        assert_ne!(report_identity.plan_sha256, changed_identity.plan_sha256);
     }
 }
