@@ -12,6 +12,7 @@ import review_depth_book as book
 import review_depth_grid as grid
 import review_depth_inventory as inventory
 import review_depth_journal as journal
+import depth_reset_quote_support as quote_support
 
 require = journal.require
 SIDES = book.SIDES
@@ -127,6 +128,8 @@ def diagnostics(events, selection, instrument, validated):
     intervals = availability.Gaps()
     gap_intervals = availability.Gaps()
     examples = []
+    quote_pairs = quote_support.Support()
+    gap_events = paired_invalidations = unpaired_invalidations = 0
     previous = None
     for index, event in enumerate(events):
         value, stamp, invalid = journal.depth(event, selection["symbol"])
@@ -144,6 +147,7 @@ def diagnostics(events, selection, instrument, validated):
                         pending[side].reconcile()
                         discarded[side].update(endpoint(pending[side].levels))
             gap_last = stamp
+            gap_events += 1
             continue
         snapshot = value["is_snapshot"]
         if snapshot:
@@ -162,12 +166,20 @@ def diagnostics(events, selection, instrument, validated):
             if pending is None:
                 require(first_valid is None, "unexpected unpaired recovery")
                 groups["leading"] += 1
+                unpaired_invalidations += gap_events
             else:
                 groups["paired"] += 1
                 require(last_valid is not None and last_valid <= gap_start <= gap_last <= stamp,
                         "reset interval mismatch")
                 intervals.add(stamp - last_valid)
                 gap_intervals.add(stamp - gap_start)
+                old_top = quote_support.best(pending,tick,lot)
+                new_top = quote_support.best(active,tick,lot)
+                segment = validated["book"]["segments"][snapshots-2]
+                require(segment["end_index_exclusive"] == index-gap_events, "reset quote segment ordinal mismatch")
+                quote_support.reconcile_top(old_top,segment["last_top"])
+                quote_pairs.add(old_top,new_top,last_valid,gap_start,gap_last,stamp,gap_events)
+                paired_invalidations += gap_events
                 sides = {}
                 for side in SIDES:
                     result = compare(pending[side].levels, active[side].levels)
@@ -180,10 +192,12 @@ def diagnostics(events, selection, instrument, validated):
                                      "by_side": sides})
             pending = None
             gap_start = gap_last = None
+            gap_events = 0
         first_valid = stamp if first_valid is None else first_valid
         last_valid = stamp
     if gap_start is not None:
         groups["trailing"] += 1
+        unpaired_invalidations += gap_events
         require(pending is not None, "no valid inventory before trailing gap")
         for side in SIDES:
             unpaired[side].update(endpoint(pending[side].levels))
@@ -194,6 +208,9 @@ def diagnostics(events, selection, instrument, validated):
             == groups["paired"] + groups["trailing"], "reset closed segment mismatch")
     require(rows == validated["book"]["normalized_level_rows"], "reset level inventory mismatch")
     require(intervals.count == gap_intervals.count == groups["paired"], "reset duration count mismatch")
+    require(paired_invalidations + unpaired_invalidations == validated["book"]["invalidations"],
+            "reset quote invalidation accounting mismatch")
+    quote_report = quote_pairs.report(groups["paired"],paired_invalidations,intervals.report(),gap_intervals.report())
     result = {}
     for side in SIDES:
         total = totals[side].report()
@@ -206,6 +223,7 @@ def diagnostics(events, selection, instrument, validated):
     return {"gap_groups": {key: groups[key] for key in ("leading", "paired", "trailing")},
             "last_valid_to_snapshot_ns": intervals.report(),
             "first_invalidation_to_snapshot_ns": gap_intervals.report(),
+            "quote_endpoint_support": quote_report,
             "by_side": result, "examples": examples,
             "examples_truncated": groups["paired"] > len(examples),
             "endpoint_overlap_proves_order_identity": False,
