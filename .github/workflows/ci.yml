@@ -141,6 +141,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_alpaca_epochs.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_alpaca_reconnect.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_alpaca_collection.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_alpaca_collection_publication.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_alpaca_collection_campaign.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_alpaca_campaign_admission.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_alpaca_campaign_cadence.py -v

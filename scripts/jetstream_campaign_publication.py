@@ -17,11 +17,17 @@ from depth_evidence_pinning import component, require
 from production_release_gate import open_directory
 
 STAGING_PREFIX = ".jetstream-outage-staging-"
+ALPACA_STAGING_PREFIX = ".alpaca-collection-staging-"
 MAX_ATTEMPTS = 16
 
 
 def inode(info):
     return info.st_dev, info.st_ino
+
+
+def fingerprint(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
 def stat_at(fd, name):
@@ -67,6 +73,7 @@ class Publication:
         self.parent_id = inode(os.fstat(parent_fd))
         self.staging_id = inode(os.fstat(staging_fd))
         self.files = {}
+        self.sealed = {}
         self.published = False
 
     @property
@@ -86,10 +93,12 @@ class Publication:
         self.check_staging()
         require(set(os.listdir(self.fd)) == set(self.files),
                 "unexpected campaign staging inventory")
+        require(set(self.sealed) == set(self.files), "unsealed staging file")
         for name, expected in self.files.items():
             info = stat_at(self.fd, name)
             require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                    and inode(info) == expected,
+                    and inode(info) == expected
+                    and fingerprint(info) == self.sealed[name],
                     "campaign staging file changed")
 
     def write(self, name, raw):
@@ -105,6 +114,7 @@ class Publication:
                 stream.write(raw)
                 stream.flush()
                 os.fsync(fd)
+                self.sealed[name] = fingerprint(os.fstat(fd))
         finally:
             os.close(fd)
         self.check_inventory()
@@ -113,6 +123,7 @@ class Publication:
         self.check_inventory()
         absent(self.parent_fd, self.target)
         os.fsync(self.fd)
+        self.check_inventory()
         # The final syscall itself excludes collisions, even after the check.
         rename_noreplace(self.parent_fd, self.staging, self.target)
         self.published = True
@@ -149,16 +160,18 @@ class Publication:
 
 
 @contextmanager
-def publication(destination):
+def publication(destination, *, staging_prefix=STAGING_PREFIX):
     path = Path(destination).absolute()
     target = component(path.name)
-    require(not target.startswith(STAGING_PREFIX), "reserved campaign destination")
+    require(staging_prefix in (STAGING_PREFIX, ALPACA_STAGING_PREFIX), "invalid staging prefix")
+    require(not target.startswith((STAGING_PREFIX, ALPACA_STAGING_PREFIX)),
+            "reserved campaign destination")
     parent = path.parent
     parent_fd = open_directory(parent)
     try:
         absent(parent_fd, target)
         for _ in range(MAX_ATTEMPTS):
-            staging = STAGING_PREFIX + secrets.token_hex(16)
+            staging = staging_prefix + secrets.token_hex(16)
             try:
                 os.mkdir(staging, mode=0o700, dir_fd=parent_fd)
                 break
