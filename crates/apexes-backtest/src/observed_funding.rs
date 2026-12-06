@@ -46,10 +46,20 @@ pub struct ObservedFundingSourceReceipt {
     pub record_count: u32,
     pub retrieved_started_at: DateTime<Utc>,
     pub retrieved_completed_at: DateTime<Utc>,
+    /// DER-encoded leaf certificate observed on the verified HTTPS connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_peer_certificate_der: Option<Vec<u8>>,
+    /// SHA-256 commitment to the retained TLS leaf certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_peer_certificate_sha256: Option<String>,
+    /// Acquisition path version; absent for caller-supplied legacy receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acquisition_method: Option<String>,
     pub raw_response: String,
 }
 
 pub const MAX_FUNDING_SOURCE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_FUNDING_TLS_CERTIFICATE_BYTES: usize = 64 * 1024;
 const BINANCE_FUNDING_ENDPOINT: &str = "https://fapi.binance.com/fapi/v1/fundingRate?";
 
 #[derive(Deserialize)]
@@ -209,11 +219,115 @@ impl ObservedFundingPolicy {
             record_count: policy.observations.len() as u32,
             retrieved_started_at,
             retrieved_completed_at,
+            tls_peer_certificate_der: None,
+            tls_peer_certificate_sha256: None,
+            acquisition_method: None,
             raw_response: raw_text,
         };
         receipt.validate_for_policy(&policy)?;
         Ok((policy, receipt))
     }
+}
+
+impl ObservedFundingPolicy {
+    /// Fetch one bounded Binance USDⓈ-M funding-rate page over a verified
+    /// HTTPS connection. The default Rustls verifier validates the certificate
+    /// chain and hostname; redirects and environment proxies are disabled.
+    /// This captures the TLS leaf certificate and exact response bytes, but
+    /// does not prove pagination completeness or create a signed attestation.
+    pub async fn fetch_binance_funding_rate_page(
+        source_id: impl Into<String>,
+        symbol: &str,
+        start_time_ms: i64,
+        end_time_ms: i64,
+        limit: u16,
+    ) -> Result<(Self, ObservedFundingSourceReceipt), ApexesError> {
+        let endpoint = binance_funding_request_url(symbol, start_time_ms, end_time_ms, limit)?;
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(20))
+            .tls_info(true)
+            .build()
+            .map_err(|_| invalid("cannot construct verified Binance funding HTTP client"))?;
+        let started = Utc::now();
+        let mut response = client
+            .get(&endpoint)
+            .send()
+            .await
+            .map_err(|_| invalid("Binance funding-rate HTTPS request failed"))?;
+        let completed_headers = Utc::now();
+        if response.url().as_str() != endpoint || response.status() != reqwest::StatusCode::OK {
+            return Err(invalid(
+                "Binance funding-rate response URL or HTTP status is invalid",
+            ));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length as usize > MAX_FUNDING_SOURCE_RESPONSE_BYTES)
+        {
+            return Err(invalid(
+                "Binance funding-rate response exceeds the byte limit",
+            ));
+        }
+        let peer_certificate = response
+            .extensions()
+            .get::<reqwest::tls::TlsInfo>()
+            .and_then(reqwest::tls::TlsInfo::peer_certificate)
+            .map(ToOwned::to_owned)
+            .filter(|certificate| !certificate.is_empty())
+            .ok_or_else(|| {
+                invalid("verified TLS peer certificate was not exposed by the HTTP client")
+            })?;
+        let mut raw = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| invalid("failed while reading Binance funding-rate response"))?
+        {
+            if raw.len().saturating_add(chunk.len()) > MAX_FUNDING_SOURCE_RESPONSE_BYTES {
+                return Err(invalid(
+                    "Binance funding-rate response exceeds the byte limit",
+                ));
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        let completed = Utc::now().max(completed_headers);
+        let (policy, mut receipt) = Self::from_binance_funding_rate_response(
+            source_id, endpoint, 200, &raw, started, completed,
+        )?;
+        receipt.tls_peer_certificate_sha256 = Some(digest(&peer_certificate));
+        receipt.tls_peer_certificate_der = Some(peer_certificate);
+        receipt.acquisition_method = Some("reqwest-rustls-verified-https-v1".into());
+        receipt.validate_for_policy(&policy)?;
+        Ok((policy, receipt))
+    }
+}
+
+/// Build a canonical, bounded funding-rate query. A page is deliberately
+/// limited to 1000 records; callers must not infer range completeness from a
+/// single page unless they independently know the requested interval fits.
+pub fn binance_funding_request_url(
+    symbol: &str,
+    start_time_ms: i64,
+    end_time_ms: i64,
+    limit: u16,
+) -> Result<String, ApexesError> {
+    if symbol.is_empty()
+        || symbol.len() > 128
+        || !symbol
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        || start_time_ms < 0
+        || end_time_ms < start_time_ms
+        || !(1..=1000).contains(&limit)
+    {
+        return Err(invalid("invalid Binance funding-rate query bounds"));
+    }
+    Ok(format!(
+        "{BINANCE_FUNDING_ENDPOINT}symbol={symbol}&startTime={start_time_ms}&endTime={end_time_ms}&limit={limit}"
+    ))
 }
 
 impl ObservedFundingSourceReceipt {
@@ -235,6 +349,29 @@ impl ObservedFundingSourceReceipt {
                 .policy_sha256
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || self.tls_peer_certificate_der.is_some() != self.tls_peer_certificate_sha256.is_some()
+            || self
+                .tls_peer_certificate_der
+                .as_ref()
+                .is_some_and(|der| der.is_empty() || der.len() > MAX_FUNDING_TLS_CERTIFICATE_BYTES)
+            || self
+                .tls_peer_certificate_sha256
+                .as_ref()
+                .is_some_and(|hash| {
+                    hash.len() != 64
+                        || !hash
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+            || self
+                .tls_peer_certificate_der
+                .as_ref()
+                .zip(self.tls_peer_certificate_sha256.as_ref())
+                .is_some_and(|(der, hash)| digest(der) != *hash)
+            || self.acquisition_method.as_ref().is_some_and(|method| {
+                method != "reqwest-rustls-verified-https-v1"
+                    || self.tls_peer_certificate_der.is_none()
+            })
         {
             return Err(invalid(
                 "raw source receipt identity, size, digest or retrieval window mismatch",
@@ -778,6 +915,103 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn funding_rate_request_url_is_canonical_and_strictly_bounded() {
+        assert_eq!(
+            binance_funding_request_url("BTCUSDT", 1000, 2000, 100).unwrap(),
+            "https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&startTime=1000&endTime=2000&limit=100"
+        );
+        for (symbol, start, end, limit) in [
+            ("", 0, 1, 1),
+            ("btcUsdt", 0, 1, 1),
+            ("BTCUSDT&limit=1000", 0, 1, 1),
+            ("BTCUSDT", -1, 1, 1),
+            ("BTCUSDT", 2, 1, 1),
+            ("BTCUSDT", 0, 1, 0),
+            ("BTCUSDT", 0, 1, 1001),
+        ] {
+            assert!(binance_funding_request_url(symbol, start, end, limit).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_funding_source_receipts_deserialize_without_tls_metadata() {
+        let bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/binance-funding-2026-12-01/funding-rate.json"
+        ));
+        let endpoint = "https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&startTime=1796083200000&endTime=1796169599999&limit=10";
+        let started = Utc.with_ymd_and_hms(2026, 12, 3, 12, 26, 41).unwrap();
+        let completed = Utc.with_ymd_and_hms(2026, 12, 3, 12, 26, 42).unwrap();
+        let (policy, receipt) = ObservedFundingPolicy::from_binance_funding_rate_response(
+            "legacy-source",
+            endpoint,
+            200,
+            bytes,
+            started,
+            completed,
+        )
+        .unwrap();
+        let mut json = serde_json::to_value(&receipt).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.remove("tls_peer_certificate_der");
+        object.remove("tls_peer_certificate_sha256");
+        object.remove("acquisition_method");
+        let legacy: ObservedFundingSourceReceipt = serde_json::from_value(json).unwrap();
+        assert!(legacy.tls_peer_certificate_der.is_none());
+        assert!(legacy.tls_peer_certificate_sha256.is_none());
+        assert!(legacy.acquisition_method.is_none());
+        legacy.validate_for_policy(&policy).unwrap();
+    }
+
+    #[test]
+    fn retained_tls_leaf_certificate_is_digest_bound_and_versioned() {
+        let bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/binance-funding-2026-12-01/funding-rate.json"
+        ));
+        let endpoint = "https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&startTime=1796083200000&endTime=1796169599999&limit=10";
+        let started = Utc.with_ymd_and_hms(2026, 12, 3, 12, 26, 41).unwrap();
+        let completed = Utc.with_ymd_and_hms(2026, 12, 3, 12, 26, 42).unwrap();
+        let (policy, mut receipt) = ObservedFundingPolicy::from_binance_funding_rate_response(
+            "tls-bound-source",
+            endpoint,
+            200,
+            bytes,
+            started,
+            completed,
+        )
+        .unwrap();
+        let certificate = vec![0x30, 0x82, 0x01, 0x00, 0x01, 0x02, 0x03];
+        receipt.tls_peer_certificate_sha256 = Some(digest(&certificate));
+        receipt.tls_peer_certificate_der = Some(certificate);
+        receipt.acquisition_method = Some("reqwest-rustls-verified-https-v1".into());
+        receipt.validate_for_policy(&policy).unwrap();
+
+        let mut changed_certificate = receipt.clone();
+        changed_certificate
+            .tls_peer_certificate_der
+            .as_mut()
+            .unwrap()[0] ^= 1;
+        assert!(changed_certificate.validate_for_policy(&policy).is_err());
+        let mut missing_certificate = receipt.clone();
+        missing_certificate.tls_peer_certificate_der = None;
+        assert!(missing_certificate.validate_for_policy(&policy).is_err());
+        let mut unknown_method = receipt.clone();
+        unknown_method.acquisition_method = Some("caller-asserted-tls".into());
+        assert!(unknown_method.validate_for_policy(&policy).is_err());
+        let mut oversized_certificate = receipt;
+        oversized_certificate.tls_peer_certificate_der =
+            Some(vec![0; MAX_FUNDING_TLS_CERTIFICATE_BYTES + 1]);
+        oversized_certificate.tls_peer_certificate_sha256 = Some(digest(
+            oversized_certificate
+                .tls_peer_certificate_der
+                .as_ref()
+                .unwrap(),
+        ));
+        assert!(oversized_certificate.validate_for_policy(&policy).is_err());
     }
 
     #[test]
