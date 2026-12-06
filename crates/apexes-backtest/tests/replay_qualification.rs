@@ -91,6 +91,7 @@ fn mark(ms: i64) -> MarketEvent {
         venue: Venue::Binance,
         mark_price: dec!(100),
         timestamp: at(ms),
+        funding: None,
     })
 }
 

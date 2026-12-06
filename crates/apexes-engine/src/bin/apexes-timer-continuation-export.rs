@@ -217,6 +217,7 @@ mod tests {
                     decisions: Some(vec![]),
                 }),
             }),
+            opening_ledger: None,
             fill_observation_prefixes: Some(vec![]),
             opening_risk: None,
             closing_risk_captured_at: None,

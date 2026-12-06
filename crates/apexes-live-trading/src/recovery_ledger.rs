@@ -669,6 +669,7 @@ mod tests {
             margin_tiers: None,
             funding_settlements: None,
             ledger: Some(ledger.inspect_evidence().unwrap()),
+            opening_ledger: None,
             fill_observation_prefixes: Some(prefixes),
             opening_risk: None,
             closing_risk_captured_at: None,
@@ -827,6 +828,7 @@ mod tests {
                         venue: Venue::Binance,
                         mark_price: price,
                         timestamp,
+                        funding: None,
                     }),
                 }
             })
@@ -883,6 +885,7 @@ mod tests {
             margin_tiers: None,
             funding_settlements: None,
             ledger: Some(ledger.inspect_evidence().unwrap()),
+            opening_ledger: None,
             fill_observation_prefixes: Some(vec![FillObservationPrefix {
                 fill_id: fills[0].id,
                 observations: 1,
@@ -1009,6 +1012,7 @@ mod tests {
                 venue: Venue::Binance,
                 mark_price,
                 timestamp,
+                funding: None,
             })
         };
         for (event, available, price, expected) in [
@@ -1161,6 +1165,7 @@ mod tests {
                 venue: Venue::Binance,
                 mark_price: price,
                 timestamp: at(time),
+                funding: None,
             }),
         };
         let history = |records: &[CompletedObservation]| {
@@ -1240,6 +1245,7 @@ mod tests {
             margin_tiers: None,
             funding_settlements: None,
             ledger: Some(ledger.inspect_evidence().unwrap()),
+            opening_ledger: None,
             fill_observation_prefixes: Some(vec![]),
             opening_risk: None,
             closing_risk_captured_at: None,

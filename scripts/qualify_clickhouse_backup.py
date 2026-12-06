@@ -67,54 +67,74 @@ def require_status(result, expected):
 
 
 def qualify(retained=None):
-    image = image_id()
-    with tempfile.TemporaryDirectory(prefix="apexes-clickhouse-recovery-") as directory:
-        root = Path(directory)
-        config = root / "recovery.xml"
-        config.write_text(CONFIG)
-        config.chmod(0o644)
-        archive = root / "synthetic.zip"
-        with Server(image, config) as source:
-            source_version = version(source)
-            fixture.initialize(source)
-            before = snapshot(source)
-            require_status(source.sql(f"BACKUP DATABASE synthetic TO File('{ARCHIVE}')"),
-                           "BACKUP_CREATED")
-            expected = source.export_archive(archive)
-            if archive_identity(archive) != expected:
-                raise RuntimeError("exported archive differs from source")
-        with pinned_archive(archive) as selected:
-            if selected.digest() != expected:
-                raise RuntimeError("exported archive differs from source")
-            with Server(image, config) as target:
-                if version(target) != source_version:
-                    raise RuntimeError("source and target version mismatch")
-                if target.sql("EXISTS DATABASE synthetic").strip() != b"0":
-                    raise RuntimeError("restore target is not fresh")
-                selected.check()
-                if target.import_archive(archive) != expected:
-                    raise RuntimeError("imported archive differs from source")
-                selected.check()
-                require_status(target.sql(f"RESTORE DATABASE synthetic FROM File('{ARCHIVE}')"),
-                               "RESTORED")
-                after = snapshot(target)
-                require_equal(before, after)
-            if selected.digest() != expected:
-                raise RuntimeError("archive changed during restore")
-            if retained is not None:
-                retain_archive(selected, retained, expected)
-        return {
-            "kind": "synthetic_clickhouse_native_recovery",
-            "clickhouse": source_version, "local_image_id": image,
-            "archive_bytes": expected[0], "archive_sha256": expected[1],
-            "ddl_sha256": digest("\n".join(fixture.schema().values()).encode()),
-            "rows": {table: values[0] for table, values in after.items()},
-            "rowbinary_sha256": {table: digest(values[3]) for table, values in after.items()},
-            "exact_schema_and_rows_restored": True,
-            "archive_transfer_verified": True,
-            "fresh_network_isolated_servers": True,
-            "deployment_recovery_qualified": False,
-        }
+    stage = "resolve pinned local ClickHouse image"
+    try:
+        image = image_id()
+        with tempfile.TemporaryDirectory(prefix="apexes-clickhouse-recovery-") as directory:
+            root = Path(directory)
+            config = root / "recovery.xml"
+            config.write_text(CONFIG)
+            config.chmod(0o644)
+            archive = root / "synthetic.zip"
+            stage = "start isolated source ClickHouse server"
+            with Server(image, config) as source:
+                stage = "verify source server version"
+                source_version = version(source)
+                stage = "initialize synthetic source fixtures"
+                fixture.initialize(source)
+                stage = "capture exact source schema and rows"
+                before = snapshot(source)
+                stage = "create native source backup"
+                require_status(source.sql(f"BACKUP DATABASE synthetic TO File('{ARCHIVE}')"),
+                               "BACKUP_CREATED")
+                stage = "export and verify native archive"
+                expected = source.export_archive(archive)
+                if archive_identity(archive) != expected:
+                    raise RuntimeError("exported archive differs from source")
+            stage = "verify archive before restore"
+            with pinned_archive(archive) as selected:
+                if selected.digest() != expected:
+                    raise RuntimeError("exported archive differs from source")
+                stage = "start isolated restore target ClickHouse server"
+                with Server(image, config) as target:
+                    stage = "verify restore target version"
+                    if version(target) != source_version:
+                        raise RuntimeError("source and target version mismatch")
+                    stage = "verify restore target is fresh"
+                    if target.sql("EXISTS DATABASE synthetic").strip() != b"0":
+                        raise RuntimeError("restore target is not fresh")
+                    selected.check()
+                    stage = "transfer and verify archive to restore target"
+                    if target.import_archive(archive) != expected:
+                        raise RuntimeError("imported archive differs from source")
+                    selected.check()
+                    stage = "restore native ClickHouse backup"
+                    require_status(target.sql(f"RESTORE DATABASE synthetic FROM File('{ARCHIVE}')"),
+                                   "RESTORED")
+                    stage = "compare restored schema and rows byte-for-byte"
+                    after = snapshot(target)
+                    require_equal(before, after)
+                stage = "reverify archive after restore"
+                if selected.digest() != expected:
+                    raise RuntimeError("archive changed during restore")
+                if retained is not None:
+                    stage = "retain verified native archive"
+                    retain_archive(selected, retained, expected)
+            return {
+                "kind": "synthetic_clickhouse_native_recovery",
+                "clickhouse": source_version, "local_image_id": image,
+                "archive_bytes": expected[0], "archive_sha256": expected[1],
+                "ddl_sha256": digest("\n".join(fixture.schema().values()).encode()),
+                "rows": {table: values[0] for table, values in after.items()},
+                "rowbinary_sha256": {table: digest(values[3]) for table, values in after.items()},
+                "exact_schema_and_rows_restored": True,
+                "archive_transfer_verified": True,
+                "fresh_network_isolated_servers": True,
+                "deployment_recovery_qualified": False,
+            }
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired, KeyError) as error:
+        # Stage-only diagnostics avoid leaking temporary paths or command data.
+        raise RuntimeError(f"qualification stage: {stage} ({type(error).__name__})") from error
 
 
 def main():
@@ -123,8 +143,8 @@ def main():
     args = parser.parse_args()
     try:
         print(json.dumps(qualify(args.retain_archive), indent=2, sort_keys=True))
-    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired, KeyError):
-        print("Isolated ClickHouse native recovery drill failed", file=sys.stderr)
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired, KeyError) as error:
+        print(f"Isolated ClickHouse native recovery drill failed: {error}", file=sys.stderr)
         return 1
     return 0
 
