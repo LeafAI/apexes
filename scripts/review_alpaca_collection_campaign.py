@@ -8,6 +8,7 @@ import sys
 
 from depth_evidence_pinning import pinned_directory
 import qualify_alpaca_collection as collection
+import alpaca_campaign_admission as admission
 import review_alpaca_epochs as epochs
 import review_alpaca_observation as obs
 
@@ -65,6 +66,7 @@ def normalized_rows(marker, raw, result):
 
 class Accounting:
     def __init__(self):
+        self.admission = admission.Coverage()
         self.ids = {symbol: epochs.CrossEpochIDs() for symbol in collection.SCOPE}
         self.stops = Counter()
         self.failures = Counter()
@@ -79,6 +81,7 @@ class Accounting:
         self.requested_seconds = self.requested_rows = 0
 
     def add(self, ordinal, marker, result, reports):
+        self.admission.add_collection(ordinal, marker["mode"], reports)
         self.mode_counts[marker["mode"]] += 1
         self.binary_digests.add(marker["binary_sha256"])
         maximum = marker["max_epochs"] or 1
@@ -170,7 +173,18 @@ class Accounting:
         obs.require(self.trade_count <= self.requested_rows
                     and self.connection_count <= self.epoch_count*3,
                     "campaign observation budget exceeded")
+        admission_coverage = self.admission.summarize()
+        obs.require(admission_coverage["selected_epoch_count"] == self.epoch_count
+                    and admission_coverage["recorded_connection_attempts"] == self.connection_count
+                    and admission_coverage["recorded_admitted_epochs"] == self.admitted
+                    and admission_coverage["recorded_attempt_failure_counts"] == dict(self.startup_failures)
+                    and admission_coverage["recorded_rows_by_symbol"] ==
+                    {symbol: state["recorded_rows"] for symbol, state in ids.items()}
+                    and sum(sum(row.values()) for row in
+                            admission_coverage["rate_or_capacity_refusals_by_stage"].values()) == self.rate_refusals,
+                    "campaign admission coverage mismatch")
         return {
+            "admission_coverage": admission_coverage,
             "selected_scope": collection.SCOPE.copy(),
             "selected_collection_count": len(self.rows),
             "selected_mode_counts": dict(sorted(self.mode_counts.items())),
