@@ -182,7 +182,7 @@ pub struct UnifiedLoopConfig {
 /// authorize live startup, order admission, or durable recovery claims.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_unified_event_loop_with_ledger_restore_snapshot(
-    config: UnifiedLoopConfig,
+    mut config: UnifiedLoopConfig,
     market_events: impl Stream<Item = MarketEvent> + Unpin,
     clock: BacktestClock,
     executor: Arc<dyn OrderExecutor>,
@@ -5534,6 +5534,7 @@ mod tests {
             instruments: vec![instrument],
             initial_balances: HashMap::new(),
             initial_positions: HashMap::new(),
+            initial_ledger: None,
             initial_prices: HashMap::from([("BTCUSDT".to_string(), dec!(40000))]),
             funding_rate_bps: None,
             risk_free_return: Decimal::ZERO,
@@ -5588,6 +5589,7 @@ mod tests {
             instruments: vec![instrument.clone()],
             initial_balances: HashMap::new(),
             initial_positions: HashMap::new(),
+            initial_ledger: None,
             initial_prices: HashMap::new(),
             funding_rate_bps: None,
             risk_free_return: Decimal::ZERO,
