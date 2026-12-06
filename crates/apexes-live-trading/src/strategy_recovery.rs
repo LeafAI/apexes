@@ -2,8 +2,8 @@
 //! live strategy startup. Not an atomic strategy/OMS recovery protocol.
 use apexes_core::MarketEvent;
 use apexes_oms::{CheckpointStoreError, OrderManager};
-use apexes_strategy::Strategy;
 use apexes_strategy::checkpoint::{CheckpointError, CheckpointReceipt, restore};
+use apexes_strategy::{IntentId, ParentCallbackCheckpoint, ParentOrderId, ParentPhase, Strategy};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -145,6 +145,16 @@ impl RecoverySelection {
         selection.connected_database_sha256 = Some(database.sha256().into());
         selection.encode()?;
         Ok(selection)
+    }
+
+    pub(super) fn expected_database(
+        &self,
+    ) -> Result<Option<apexes_oms::ConnectedDatabaseIdentity>> {
+        if self.connected_database_sha256.is_some() {
+            self.connected_database_identity().map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn connected_database_identity(&self) -> Result<apexes_oms::ConnectedDatabaseIdentity> {
@@ -436,12 +446,26 @@ impl IndependentLaunchPolicy {
 /// qualified scoped strategy configuration, before starting the runner.
 /// No mutable state or external side effects may be shared with the active
 /// strategy.
+pub(crate) struct RecoveredStrategyLifecycle {
+    pub(crate) parent_callbacks: Vec<ParentCallbackCheckpoint>,
+    pub(crate) last_intent: u64,
+    pub(crate) run_scope: uuid::Uuid,
+}
+
 pub enum StrategyStartup<S> {
     Legacy(S),
     Restore {
         active: S,
         candidate: S,
         selection: Box<RecoverySelection>,
+    },
+    /// Restore from a selected coherent OMS/EMS execution boundary. The
+    /// manager must already have reconciled exchange state and reconstructed
+    /// exact fill/terminal delivery baselines before this one-use claim.
+    RestoreCoherent {
+        active: S,
+        candidate: S,
+        selection: Box<crate::CoherentRecoverySelection>,
     },
 }
 
@@ -450,10 +474,9 @@ impl<S: Strategy> StrategyStartup<S> {
         &self,
     ) -> Result<Option<apexes_oms::ConnectedDatabaseIdentity>> {
         match self {
-            Self::Restore { selection, .. } if selection.connected_database_sha256.is_some() => {
-                selection.connected_database_identity().map(Some)
-            }
-            _ => Ok(None),
+            Self::Restore { selection, .. } => selection.expected_database(),
+            Self::RestoreCoherent { selection, .. } => selection.predecessor().expected_database(),
+            Self::Legacy(_) => Ok(None),
         }
     }
 
@@ -462,7 +485,7 @@ impl<S: Strategy> StrategyStartup<S> {
         manager: &mut OrderManager,
         config: &crate::LiveTradingConfig,
         registry: &apexes_core::registry::Registry,
-    ) -> Result<(S, Option<DateTime<Utc>>)> {
+    ) -> Result<(S, Option<DateTime<Utc>>, Option<RecoveredStrategyLifecycle>)> {
         let result = self.prepare_inner(manager, config, registry).await;
         if result.is_err() {
             manager.report_health_fault("live strategy checkpoint restoration refused");
@@ -478,11 +501,11 @@ impl<S: Strategy> StrategyStartup<S> {
         manager: &mut OrderManager,
         config: &crate::LiveTradingConfig,
         registry: &apexes_core::registry::Registry,
-    ) -> Result<(S, Option<DateTime<Utc>>)> {
+    ) -> Result<(S, Option<DateTime<Utc>>, Option<RecoveredStrategyLifecycle>)> {
         match self {
             Self::Legacy(strategy) => {
                 manager.check_legacy_strategy_startup().await?;
-                Ok((strategy, None))
+                Ok((strategy, None, None))
             }
             Self::Restore {
                 mut active,
@@ -542,7 +565,112 @@ impl<S: Strategy> StrategyStartup<S> {
                     &receipt.identity,
                     receipt.cursor,
                 )?;
-                Ok((active, Some(receipt.cursor.observed_at)))
+                Ok((active, Some(receipt.cursor.observed_at), None))
+            }
+            Self::RestoreCoherent {
+                mut active,
+                candidate,
+                selection,
+            } => {
+                if active.timer_capacity().is_some() || candidate.timer_capacity().is_some() {
+                    return Err(StrategyRecoveryError::UnsupportedTimers);
+                }
+                let same_gate = manager
+                    .submission_gate()
+                    .zip(config.kill_switch.as_ref())
+                    .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(&a, b));
+                if !same_gate || !config.initial_positions.is_empty() {
+                    return Err(StrategyRecoveryError::StartupConfig);
+                }
+                if !manager.matches_restored_spot_scope(&config.instruments) {
+                    return Err(StrategyRecoveryError::StartupScope);
+                }
+                selection
+                    .encode()
+                    .map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+                let predecessor = selection.predecessor();
+                predecessor.validate()?;
+                if predecessor.launch_policy_sha256.is_some() {
+                    let evidence = registry
+                        .try_one::<IndependentLaunchPolicy>()
+                        .map_err(|_| StrategyRecoveryError::LaunchPolicyMismatch)?
+                        .ok_or(StrategyRecoveryError::LaunchPolicyMismatch)?;
+                    predecessor.verify_launch_policy(&evidence.0)?;
+                }
+                if let Some(expected) = predecessor.expected_database()? {
+                    manager
+                        .verify_connected_database(&expected)
+                        .await
+                        .map_err(|_| StrategyRecoveryError::DatabaseIdentityMismatch)?;
+                }
+                let receipt = selection.receipt();
+                if receipt.version != 2 || receipt.ems.is_none() {
+                    return Err(StrategyRecoveryError::InvalidReceipt);
+                }
+                if predecessor.source_sha256().is_some_and(|expected| {
+                    active.checkpoint_source_sha256() != Some(expected)
+                        || candidate.checkpoint_source_sha256() != Some(expected)
+                }) {
+                    return Err(CheckpointError::Identity.into());
+                }
+                apexes_strategy::checkpoint::verify_strategy_config(
+                    &active,
+                    &receipt.checkpoint.identity,
+                )?;
+                apexes_strategy::checkpoint::verify_strategy_config(
+                    &candidate,
+                    &receipt.checkpoint.identity,
+                )?;
+                let snapshot = manager
+                    .claim_coherent_strategy_startup(
+                        predecessor.receipt(),
+                        receipt,
+                        predecessor.owner_fingerprint(),
+                        &config.ems_postgres_url,
+                    )
+                    .await?;
+                let parent_callbacks = if let Some(ems) = snapshot.ems.as_ref() {
+                    let lifecycle = ems.lifecycle()?;
+                    lifecycle.validate_orders(&snapshot.orders)?;
+                    lifecycle.child_execution_views(&snapshot.orders, &snapshot.fills)?;
+                    lifecycle
+                        .callbacks
+                        .into_iter()
+                        .map(|callback| {
+                            let phase = match callback.phase.as_str() {
+                                "completed" => ParentPhase::Completed,
+                                "cancelled" => ParentPhase::Cancelled,
+                                "failed" => ParentPhase::Failed,
+                                _ => return Err(StrategyRecoveryError::InvalidReceipt),
+                            };
+                            Ok(ParentCallbackCheckpoint {
+                                parent_id: ParentOrderId(callback.parent_id),
+                                intent_id: IntentId(callback.intent_ordinal),
+                                phase,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                } else if receipt.version == 2 {
+                    return Err(StrategyRecoveryError::InvalidReceipt);
+                } else {
+                    Vec::new()
+                };
+                restore(
+                    &mut active,
+                    candidate,
+                    &snapshot.envelope,
+                    &receipt.checkpoint.identity,
+                    receipt.checkpoint.cursor,
+                )?;
+                Ok((
+                    active,
+                    Some(receipt.checkpoint.cursor.observed_at),
+                    Some(RecoveredStrategyLifecycle {
+                        parent_callbacks,
+                        last_intent: receipt.last_intent,
+                        run_scope: receipt.run_scope,
+                    }),
+                ))
             }
         }
     }

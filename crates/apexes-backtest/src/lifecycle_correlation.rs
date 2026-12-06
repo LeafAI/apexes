@@ -33,6 +33,17 @@ fn link<K: Eq + Hash + std::fmt::Debug>(
 }
 
 impl LifecycleCorrelation {
+    pub(crate) fn restore_parent_callbacks(
+        &mut self,
+        last_intent: u64,
+        callbacks: &[apexes_strategy::ParentCallbackCheckpoint],
+    ) {
+        self.next = last_intent;
+        for callback in callbacks {
+            self.bind_parent(callback.parent_id, Some(callback.intent_id));
+        }
+    }
+
     pub(crate) fn archive_evidence(&self) -> crate::lifecycle_archive::Evidence {
         let mut orders: Vec<_> = self
             .orders
@@ -158,6 +169,21 @@ impl LifecycleCorrelation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restored_parent_callbacks_seed_intent_identity_without_replaying_events() {
+        let parent = ParentOrderId(uuid::Uuid::new_v4());
+        let callbacks = [apexes_strategy::ParentCallbackCheckpoint {
+            parent_id: parent,
+            intent_id: IntentId(3),
+            phase: apexes_strategy::ParentPhase::Completed,
+        }];
+        let mut correlation = LifecycleCorrelation::default();
+        correlation.restore_parent_callbacks(7, &callbacks);
+        assert_eq!(correlation.parent(parent), Some(IntentId(3)));
+        assert_eq!(correlation.last_intent(), 7);
+        assert_eq!(correlation.allocate(), Some(IntentId(8)));
+    }
+
     #[test]
     fn explicit_motives_follow_authoritative_membership_and_conflicts_remain_unknown() {
         use apexes_core::order::ExitMotive;

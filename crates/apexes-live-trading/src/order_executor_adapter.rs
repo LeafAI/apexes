@@ -20,7 +20,7 @@ use apexes_core::{ApexesError, AssetClass, Fill, Instrument, MarketEvent, Order,
 use apexes_oms::{ExchangeUpdate, OrderManager};
 use apexes_strategy::{
     BookObservation, CostObservation, LiquidationPolicy, LiquidationReason, OrderExecutor,
-    OrderIntent, Position, SupplementalFillSource,
+    OrderIntent, ParentCallbackCheckpoint, Position, SupplementalFillSource,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -48,6 +48,7 @@ async fn resolve_spot_fee_schedule(
 /// Internal, single-run opt-in and acknowledged stop receipt.
 pub(crate) struct StopCheckpoint {
     pub(crate) previous: apexes_strategy::checkpoint::CheckpointReceipt,
+    pub(crate) previous_boundary: Option<apexes_oms::CoherentCheckpointReceipt>,
     pub(crate) published: std::sync::Mutex<Option<apexes_oms::CoherentCheckpointReceipt>>,
     pub(crate) opening_risk_handoff:
         std::sync::Mutex<Option<(crate::RecoverySelection, crate::OpeningRiskHandoff)>>,
@@ -70,6 +71,8 @@ pub struct OrderManagerExecutor {
     last_open_orders: std::sync::Mutex<HashMap<OrderId, Order>>,
     live_costs: Arc<std::sync::RwLock<HashMap<String, CostObservation>>>,
     stop_checkpoint: Option<Arc<StopCheckpoint>>,
+    recovered_parent_callbacks: Vec<ParentCallbackCheckpoint>,
+    recovered_last_intent: u64,
 }
 
 /// How long the loop waits for the order manager before using its last known
@@ -96,18 +99,33 @@ impl OrderManagerExecutor {
         let mut manager = tokio::time::timeout(Duration::from_secs(2), self.order_manager.lock())
             .await
             .map_err(|_| failure("checkpoint boundary could not obtain the OMS lease".into()))?;
-        let receipt = manager
-            .publish_coherent_strategy_checkpoint_with_capture_and_parent_callbacks(
-                previous,
-                cursor,
-                self.intent_scope,
-                last_intent,
-                envelope,
-                capture,
-                parents,
-            )
-            .await
-            .map_err(|error| failure(format!("coherent strategy checkpoint: {error}")))?;
+        let receipt = if let Some(previous_boundary) = request.previous_boundary.as_ref() {
+            manager
+                .publish_coherent_strategy_checkpoint_after_restore(
+                    previous,
+                    previous_boundary,
+                    cursor,
+                    self.intent_scope,
+                    last_intent,
+                    envelope,
+                    capture,
+                    parents,
+                )
+                .await
+        } else {
+            manager
+                .publish_coherent_strategy_checkpoint_with_capture_and_parent_callbacks(
+                    previous,
+                    cursor,
+                    self.intent_scope,
+                    last_intent,
+                    envelope,
+                    capture,
+                    parents,
+                )
+                .await
+        }
+        .map_err(|error| failure(format!("coherent strategy checkpoint: {error}")))?;
         *request
             .published
             .lock()
@@ -127,6 +145,8 @@ impl OrderManagerExecutor {
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
             live_costs: Arc::new(std::sync::RwLock::new(HashMap::new())),
             stop_checkpoint: None,
+            recovered_parent_callbacks: Vec::new(),
+            recovered_last_intent: 0,
         }
     }
 
@@ -211,6 +231,20 @@ impl OrderManagerExecutor {
         self
     }
 
+    pub(crate) fn with_recovered_lifecycle(
+        mut self,
+        callbacks: Vec<ParentCallbackCheckpoint>,
+        last_intent: u64,
+        run_scope: Option<uuid::Uuid>,
+    ) -> Self {
+        self.recovered_parent_callbacks = callbacks;
+        self.recovered_last_intent = last_intent;
+        if let Some(run_scope) = run_scope {
+            self.intent_scope = run_scope;
+        }
+        self
+    }
+
     /// Scope of the live executor's session-local strategy intent ordinals.
     pub fn intent_scope(&self) -> uuid::Uuid {
         self.intent_scope
@@ -229,6 +263,8 @@ impl OrderManagerExecutor {
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
             live_costs: Arc::new(std::sync::RwLock::new(HashMap::new())),
             stop_checkpoint: None,
+            recovered_parent_callbacks: Vec::new(),
+            recovered_last_intent: 0,
         }
     }
 }
@@ -416,6 +452,14 @@ impl OrderExecutor for OrderManagerExecutor {
 
     fn intent_run_scope(&self) -> Option<uuid::Uuid> {
         Some(self.intent_scope)
+    }
+
+    fn recovered_parent_callbacks(&self) -> Vec<ParentCallbackCheckpoint> {
+        self.recovered_parent_callbacks.clone()
+    }
+
+    fn recovered_last_intent(&self) -> u64 {
+        self.recovered_last_intent
     }
     fn cost_observation(&self, instrument: &Instrument) -> Option<CostObservation> {
         if instrument.venue != Venue::Binance || instrument.asset_class != AssetClass::Spot {

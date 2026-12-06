@@ -711,7 +711,9 @@ fn legacy_strategy(
 ) -> Result<Box<dyn Strategy>, EngineError> {
     match startup {
         StrategyStartup::Legacy(strategy) => Ok(strategy),
-        StrategyStartup::Restore { .. } => Err(EngineError::UnsupportedStrategyRecovery),
+        StrategyStartup::Restore { .. } | StrategyStartup::RestoreCoherent { .. } => {
+            Err(EngineError::UnsupportedStrategyRecovery)
+        }
     }
 }
 

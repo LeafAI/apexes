@@ -1075,8 +1075,35 @@ impl OrderStore {
         prefix: CompletedPrefix,
         capture: Option<&[u8]>,
     ) -> Result<CoherentCheckpointReceipt> {
-        self.write_coherent_boundary(previous, cursor, envelope, prefix, capture, None, false)
-            .await
+        self.write_coherent_boundary(
+            previous, cursor, envelope, prefix, capture, None, None, false,
+        )
+        .await
+    }
+
+    pub(crate) async fn publish_coherent_boundary_after_restore(
+        &mut self,
+        previous: &CheckpointReceipt,
+        previous_boundary: &CoherentCheckpointReceipt,
+        cursor: StateCursor,
+        envelope: &[u8],
+        prefix: CompletedPrefix,
+        capture: Option<&[u8]>,
+    ) -> Result<CoherentCheckpointReceipt> {
+        if previous_boundary.checkpoint != *previous {
+            return Err(CheckpointStoreError::Conflict);
+        }
+        self.write_coherent_boundary(
+            previous,
+            cursor,
+            envelope,
+            prefix,
+            capture,
+            None,
+            Some(previous_boundary),
+            false,
+        )
+        .await
     }
 
     pub(crate) async fn stage_coherent_boundary_rollback(
@@ -1095,6 +1122,7 @@ impl OrderStore {
             prefix,
             Some(capture),
             Some(expected),
+            None,
             true,
         )
         .await
@@ -1117,6 +1145,7 @@ impl OrderStore {
             prefix,
             Some(capture),
             Some(selected),
+            None,
             false,
         )
         .await
@@ -1131,6 +1160,7 @@ impl OrderStore {
         prefix: CompletedPrefix,
         capture: Option<&[u8]>,
         selected: Option<&apexes_strategy::PeriodicExecutionPrefix>,
+        previous_boundary: Option<&CoherentCheckpointReceipt>,
         rollback: bool,
     ) -> Result<CoherentCheckpointReceipt> {
         if capture.is_some_and(|bytes| bytes.is_empty() || bytes.len() > 68 * 1024 * 1024) {
@@ -1154,9 +1184,29 @@ impl OrderStore {
             }
             lock_terminal_boundary(&mut tx).await?;
             select_head(&mut tx, owner, Some(previous)).await?;
-            let mut receipt = witness(&mut tx, prefix, next.clone()).await?;
             lock_batch(&mut tx).await?;
-            require_absent(&mut tx).await?;
+            let previous_boundary_json = if let Some(previous_boundary) = previous_boundary {
+                let encoded = serde_json::to_string(previous_boundary)
+                    .map_err(|_| CheckpointStoreError::Corrupt)?;
+                let stored: Option<(String, String)> = sqlx::query_as(
+                    "SELECT owner,receipt FROM strategy_checkpoint_boundary WHERE singleton FOR UPDATE NOWAIT",
+                )
+                .fetch_optional(&mut *tx).await?;
+                if stored != Some((owner.to_owned(), encoded.clone())) {
+                    return Err(CheckpointStoreError::Boundary);
+                }
+                let batch_exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM strategy_checkpoint_batch) OR EXISTS(SELECT 1 FROM strategy_checkpoint_batch_members)",
+                ).fetch_one(&mut *tx).await?;
+                if batch_exists {
+                    return Err(CheckpointStoreError::Boundary);
+                }
+                Some(encoded)
+            } else {
+                require_absent(&mut tx).await?;
+                None
+            };
+            let mut receipt = witness(&mut tx, prefix, next.clone()).await?;
             if let Some(expected) = selected {
                 let rows = periodic_rows(&mut tx, &receipt).await?;
                 let actual = apexes_strategy::PeriodicExecutionPrefix {
@@ -1178,8 +1228,23 @@ impl OrderStore {
             let head_json = serde_json::to_string(&next).map_err(|_| CheckpointStoreError::Corrupt)?;
             write_head(&mut tx, owner, Some(previous), &next, &head_json, envelope).await?;
             let receipt_json = serde_json::to_string(&receipt).map_err(|_| CheckpointStoreError::Corrupt)?;
-            sqlx::query("INSERT INTO strategy_checkpoint_boundary (singleton, owner, receipt, capture) VALUES (TRUE,$1,$2,$3)")
-                .bind(owner).bind(receipt_json).bind(capture).execute(&mut *tx).await?;
+            if let Some(previous_boundary_json) = previous_boundary_json {
+                let updated = sqlx::query(
+                    "UPDATE strategy_checkpoint_boundary SET receipt=$1,capture=$2
+                     WHERE singleton AND owner=$3 AND receipt=$4",
+                )
+                .bind(receipt_json)
+                .bind(capture)
+                .bind(owner)
+                .bind(previous_boundary_json)
+                .execute(&mut *tx).await?;
+                if updated.rows_affected() != 1 {
+                    return Err(CheckpointStoreError::Boundary);
+                }
+            } else {
+                sqlx::query("INSERT INTO strategy_checkpoint_boundary (singleton, owner, receipt, capture) VALUES (TRUE,$1,$2,$3)")
+                    .bind(owner).bind(receipt_json).bind(capture).execute(&mut *tx).await?;
+            }
             Ok(receipt)
         }.await;
         let result = identity_guard.qualify(&mut tx, result).await;
@@ -1483,23 +1548,67 @@ impl OrderStore {
                 .execute(&mut *tx).await?;
             sqlx::query("LOCK TABLE strategy_coherent_startup_claim IN SHARE ROW EXCLUSIVE MODE NOWAIT")
                 .execute(&mut *tx).await?;
+            let predecessor = serde_json::to_string(previous)
+                .map_err(|_| CheckpointStoreError::Corrupt)?;
+            let existing: Option<(String, String, String, String)> = sqlx::query_as(
+                "SELECT owner,predecessor,receipt,boundary_sha256
+                 FROM strategy_coherent_startup_claim WHERE singleton FOR UPDATE NOWAIT",
+            ).fetch_optional(&mut *tx).await?;
+            if let Some((claimed_owner, old_predecessor, old_receipt, old_digest)) = existing {
+                if claimed_owner != owner {
+                    return Err(CheckpointStoreError::Owner);
+                }
+                if old_receipt == encoded_boundary {
+                    return Err(CheckpointStoreError::CoherentAlreadyClaimed);
+                }
+                let prior_boundary: CoherentCheckpointReceipt = serde_json::from_str(&old_receipt)
+                    .map_err(|_| CheckpointStoreError::Corrupt)?;
+                let prior_predecessor: CheckpointReceipt = serde_json::from_str(&old_predecessor)
+                    .map_err(|_| CheckpointStoreError::Corrupt)?;
+                if serde_json::to_string(&prior_boundary).map_err(|_| CheckpointStoreError::Corrupt)? != old_receipt
+                    || serde_json::to_string(&prior_predecessor).map_err(|_| CheckpointStoreError::Corrupt)? != old_predecessor
+                    || format!("{:x}", Sha256::digest(old_receipt.as_bytes())) != old_digest
+                    || prior_boundary.checkpoint != *previous
+                {
+                    return Err(CheckpointStoreError::Conflict);
+                }
+                validate_transition(Some(&prior_predecessor), &prior_boundary.checkpoint)?;
+                if prior_boundary.checkpoint != *previous
+                {
+                    return Err(CheckpointStoreError::Conflict);
+                }
+            }
             let prior_claim: Option<(String, String)> = sqlx::query_as(
                 "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR UPDATE NOWAIT",
             ).fetch_optional(&mut *tx).await?;
-            let predecessor = serde_json::to_string(previous)
-                .map_err(|_| CheckpointStoreError::Corrupt)?;
             if prior_claim != Some((owner.to_owned(), predecessor.clone())) {
                 return Err(CheckpointStoreError::Conflict);
-            }
-            let already_claimed: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM strategy_coherent_startup_claim)",
-            ).fetch_one(&mut *tx).await?;
-            if already_claimed {
-                return Err(CheckpointStoreError::CoherentAlreadyClaimed);
             }
             lock_terminal_boundary(&mut tx).await?;
             let (envelope, capture) = verify_boundary(&mut tx, owner, expected).await?;
             let snapshot = read_recovery_snapshot(&mut tx, expected, envelope, capture).await?;
+            if let Some(ems) = snapshot.ems.as_ref() {
+                let lifecycle = ems.lifecycle()?;
+                lifecycle.validate_orders(&snapshot.orders)?;
+                lifecycle.child_execution_views(&snapshot.orders, &snapshot.fills)?;
+            } else if expected.version == 2 {
+                return Err(CheckpointStoreError::Boundary);
+            }
+            let next_head = serde_json::to_string(&expected.checkpoint)
+                .map_err(|_| CheckpointStoreError::Corrupt)?;
+            let advanced = sqlx::query(
+                "UPDATE strategy_checkpoint_startup_claim SET receipt=$1
+                 WHERE singleton AND owner=$2 AND receipt=$3",
+            )
+            .bind(next_head)
+            .bind(owner)
+            .bind(&predecessor)
+            .execute(&mut *tx).await?;
+            if advanced.rows_affected() != 1 {
+                return Err(CheckpointStoreError::Conflict);
+            }
+            sqlx::query("DELETE FROM strategy_coherent_startup_claim WHERE singleton AND owner=$1")
+                .bind(owner).execute(&mut *tx).await?;
             sqlx::query(
                 "INSERT INTO strategy_coherent_startup_claim
                  (singleton, owner, predecessor, receipt, boundary_sha256)
@@ -1568,6 +1677,7 @@ impl OrderStore {
             {
                 return Err(CheckpointStoreError::Conflict);
             }
+            validate_transition(Some(&predecessor), &receipt.checkpoint)?;
             let actual_digest = format!("{:x}", Sha256::digest(receipt_json.as_bytes()));
             if digest != actual_digest {
                 return Err(CheckpointStoreError::Corrupt);
@@ -1624,7 +1734,21 @@ impl OrderStore {
                 "SELECT owner, receipt FROM strategy_checkpoint_startup_claim WHERE singleton FOR SHARE NOWAIT",
             ).fetch_optional(&mut *tx).await?;
             let encoded = serde_json::to_string(previous).map_err(|_| CheckpointStoreError::Corrupt)?;
-            if claim != Some((owner.to_owned(),encoded)) {
+            let direct_claim = claim == Some((owner.to_owned(), encoded.clone()));
+            let claimed_boundary = if direct_claim {
+                false
+            } else {
+                let receipt_json = serde_json::to_string(expected)
+                    .map_err(|_| CheckpointStoreError::Corrupt)?;
+                let next_head = serde_json::to_string(&expected.checkpoint)
+                    .map_err(|_| CheckpointStoreError::Corrupt)?;
+                let durable: Option<(String, String, String)> = sqlx::query_as(
+                    "SELECT owner,predecessor,receipt FROM strategy_coherent_startup_claim WHERE singleton",
+                ).fetch_optional(&mut *tx).await?;
+                durable == Some((owner.to_owned(), encoded, receipt_json))
+                    && claim == Some((owner.to_owned(), next_head))
+            };
+            if !direct_claim && !claimed_boundary {
                 return Err(CheckpointStoreError::Conflict);
             }
             lock_terminal_boundary(&mut tx).await?;
