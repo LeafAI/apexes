@@ -305,6 +305,7 @@ dependencies = [
  "chrono",
  "futures",
  "rand 0.10.2",
+ "reqwest",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",

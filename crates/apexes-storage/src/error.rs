@@ -20,6 +20,9 @@ pub enum StorageError {
     #[error("invalid depth range: {reason}")]
     InvalidDepthRange { reason: String },
 
+    #[error("invalid persisted row: {reason}")]
+    InvalidRow { reason: String },
+
     #[error("ClickHouse query failed: {reason}")]
     QueryFailed { reason: String },
 
