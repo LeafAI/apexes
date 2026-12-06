@@ -700,7 +700,7 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     let manager_registry = registry_with(
         Arc::new(MockExecutionGateway::new()),
         Arc::new(MockMarketDataProvider {
-            events: vec![],
+            events: sample_events(),
             keep_open: true,
         }),
     );
@@ -811,10 +811,21 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         resumed_capture.registered_risk.as_ref(),
         Some(&retained_risk)
     );
+    let resumed_market = resumed_capture
+        .market_monitor
+        .as_ref()
+        .expect("the resumed capture retains its independent market monitor");
+    assert_eq!(resumed_market.symbols.len(), retained_market.symbols.len());
     assert_eq!(
-        resumed_capture.market_monitor.as_ref(),
-        Some(&retained_market)
+        resumed_market.symbols[0].last_price,
+        retained_market.symbols[0].last_price
     );
+    assert_eq!(
+        resumed_market.symbols[0].volatility.sample_count(),
+        retained_market.symbols[0].volatility.sample_count() + 1,
+        "the post-restart trade must extend, not reset, the retained warm-up window"
+    );
+    assert_eq!(resumed_capture, next_capture);
     assert_eq!(
         restored_risk_checker.inspect_registered_state().unwrap(),
         retained_risk,
@@ -1043,11 +1054,23 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     assert_eq!(parent_json["id"], parent.to_string());
     assert_eq!(child_link["child_order_id"], child.0.to_string());
     drop(verifier);
+    let second_registry = registry_with(
+        Arc::new(MockExecutionGateway::new()),
+        Arc::new(MockMarketDataProvider {
+            events: vec![],
+            keep_open: true,
+        }),
+    );
+    let second_risk_checker = make_risk_checker();
+    second_registry
+        .register::<Arc<apexes_risk::CompositeRiskChecker>, ()>((), second_risk_checker.clone())
+        .unwrap();
     let second_health = Arc::new(apexes_oms::KillSwitch::managed());
     let mut second_config = base_config();
     second_config.reconcile_interval = Duration::from_millis(25);
     second_config.ems_postgres_url = fixture.url.clone();
     second_config.kill_switch = Some(second_health.clone());
+    second_config.market_condition_config = Some(market_config.clone());
     second_config.initial_balances =
         HashMap::from([("USDT".into(), dec!(99900)), ("BTC".into(), dec!(1))]);
     second_config.initial_positions = HashMap::from([(
@@ -1061,7 +1084,7 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
             allocated_margin: rust_decimal::Decimal::ZERO,
         },
     )]);
-    let mut second_manager = OrderManager::new(fixture.store().await, &manager_registry)
+    let mut second_manager = OrderManager::new(fixture.store().await, &second_registry)
         .await
         .unwrap()
         .with_kill_switch(second_health.clone())
@@ -1100,7 +1123,7 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         Duration::from_secs(20),
         run_live_trading_with_startup(
             second_config,
-            &manager_registry,
+            &second_registry,
             StrategyStartup::RestoreCoherent {
                 active: EmsBoundaryProbe::new(None),
                 candidate: EmsBoundaryProbe::new(None)
@@ -1120,6 +1143,11 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     assert_eq!(
         second_callback_count.load(std::sync::atomic::Ordering::Relaxed),
         0
+    );
+    assert_eq!(
+        second_risk_checker.inspect_registered_state().unwrap(),
+        retained_risk,
+        "a subsequent process must independently reconstruct the same retained risk state"
     );
     let mut verifier = fixture.store().await;
     let latest_claim = verifier
