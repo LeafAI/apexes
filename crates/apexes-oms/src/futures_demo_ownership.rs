@@ -1,0 +1,825 @@
+//! Dedicated USD-M demo ownership boundary. Unlike the Spot OMS owner,
+//! this is an explicit product-specific schema with no inherited orders.
+//! A lost lease or an armed session requires audited recovery, not a
+//! replacement startup based on an apparently flat account.
+
+use std::time::Duration;
+
+use apexes_core::MarginMode;
+use rust_decimal::Decimal;
+use sha2::{Digest, Sha256};
+use sqlx::{Connection, PgConnection};
+use uuid::Uuid;
+
+use crate::ConnectedDatabaseIdentity;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+// Same cooperating schema lock namespace as the existing inventory lease.
+// The canonical schema name is derived from the credential fingerprint;
+// this prevents changing the strategy or schema to bypass a dirty owner.
+const SCHEMA_LOCK_KEY: i32 = 20261126;
+const TABLE: &str = "futures_demo_owner";
+const DDL: &str = r"
+CREATE TABLE futures_demo_owner (
+    singleton boolean PRIMARY KEY CHECK(singleton),
+    credential_sha256 text NOT NULL CHECK(credential_sha256 ~ '^[0-9a-f]{64}$'),
+    owner_sha256 text NOT NULL CHECK(owner_sha256 ~ '^[0-9a-f]{64}$'),
+    epoch bigint NOT NULL CHECK(epoch >= 0),
+    phase text NOT NULL CHECK(phase IN ('idle','observing','execution_unresolved')),
+    session_id uuid,
+    CHECK ((phase='idle' AND session_id IS NULL)
+        OR (phase<>'idle' AND session_id IS NOT NULL
+            AND session_id <> '00000000-0000-0000-0000-000000000000'::uuid))
+)";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FuturesDemoOwnershipError {
+    #[error("invalid Futures demo ownership identity")]
+    Identity,
+    #[error("selected Futures demo database or canonical schema mismatch")]
+    Database,
+    #[error("Futures demo schema not exclusively provisioned for this product")]
+    Schema,
+    #[error("Futures demo runtime principal has unsafe or insufficient privileges")]
+    Role,
+    #[error("Futures demo ownership is already leased")]
+    Busy,
+    #[error("Futures demo schema belongs to another credential or strategy configuration")]
+    Owner,
+    #[error("prior Futures demo session is unresolved; audited recovery required")]
+    Recovery,
+    #[error("Futures demo ownership lease was lost or contradicted")]
+    Lease,
+    #[error("Futures demo ownership transition is not permitted")]
+    Transition,
+    #[error("Futures demo ownership database operation failed or timed out")]
+    Storage,
+}
+
+type Error = FuturesDemoOwnershipError;
+
+fn sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Identifies the initial single-symbol, one-way, USDT demo policy.
+/// The caller must independently pin the complete strategy/config digest,
+/// including strategy parameters, limits, and product-specific settings.
+/// No secrets or raw API keys belong in this type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuturesDemoOwner {
+    credential_sha256: String,
+    configuration_sha256: String,
+    symbol: String,
+    leverage: u8,
+    margin_mode: MarginMode,
+    minimum_available_usdt: Decimal,
+}
+
+impl FuturesDemoOwner {
+    pub fn new(
+        credential_sha256: &str,
+        configuration_sha256: &str,
+        symbol: &str,
+        leverage: u8,
+        margin_mode: MarginMode,
+        minimum_available_usdt: Decimal,
+    ) -> Result<Self, Error> {
+        if !sha256(credential_sha256)
+            || !sha256(configuration_sha256)
+            || !(1..=5).contains(&leverage)
+            || minimum_available_usdt <= Decimal::ZERO
+            || !symbol.strip_suffix("USDT").is_some_and(|base| {
+                (1..=14).contains(&base.len())
+                    && base
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            })
+        {
+            return Err(Error::Identity);
+        }
+        Ok(Self {
+            credential_sha256: credential_sha256.into(),
+            configuration_sha256: configuration_sha256.into(),
+            symbol: symbol.into(),
+            leverage,
+            margin_mode,
+            minimum_available_usdt: minimum_available_usdt.normalize(),
+        })
+    }
+
+    /// Canonical database-local owner namespace. Changing strategy or
+    /// risk configuration does not create a fresh namespace.
+    pub fn schema_name(&self) -> String {
+        format!("apexes_futures_demo_{}", &self.credential_sha256[..40])
+    }
+
+    pub fn digest(&self) -> String {
+        let mode = match self.margin_mode {
+            MarginMode::Cross => "cross",
+            MarginMode::Isolated => "isolated",
+        };
+        format!(
+            "{:x}",
+            Sha256::digest(
+                format!(
+                    "apexes:binance-usdm-demo-owner:v1\0{}\0{}\0{}\0{}\0{mode}\0{}",
+                    self.credential_sha256,
+                    self.configuration_sha256,
+                    self.symbol,
+                    self.leverage,
+                    self.minimum_available_usdt,
+                )
+                .as_bytes()
+            )
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FuturesDemoOwnershipPhase {
+    Observing,
+    ExecutionUnresolved,
+}
+
+impl FuturesDemoOwnershipPhase {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Observing => "observing",
+            Self::ExecutionUnresolved => "execution_unresolved",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+struct OwnerRow {
+    credential_sha256: String,
+    owner_sha256: String,
+    epoch: i64,
+    phase: String,
+    session_id: Option<Uuid>,
+}
+
+async fn connected(
+    url: &str,
+    expected: &ConnectedDatabaseIdentity,
+    owner: &FuturesDemoOwner,
+) -> Result<PgConnection, Error> {
+    let mut conn = tokio::time::timeout(TIMEOUT, PgConnection::connect(url))
+        .await
+        .map_err(|_| Error::Storage)?
+        .map_err(|_| Error::Storage)?;
+    verify_database(&mut conn, expected, owner).await?;
+    Ok(conn)
+}
+
+async fn verify_database(
+    conn: &mut PgConnection,
+    expected: &ConnectedDatabaseIdentity,
+    owner: &FuturesDemoOwner,
+) -> Result<(), Error> {
+    tokio::time::timeout(TIMEOUT, expected.verify_connection(conn))
+        .await
+        .map_err(|_| Error::Database)?
+        .map_err(|_| Error::Database)?;
+    let exact: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.current_schema()::text=$1
+            AND pg_catalog.current_schemas(false)::text[]=ARRAY[$1]::text[]
+            AND pg_catalog.pg_my_temp_schema()=0",
+    )
+    .bind(owner.schema_name())
+    .fetch_one(conn)
+    .await
+    .map_err(|_| Error::Database)?;
+    if !exact {
+        return Err(Error::Database);
+    }
+    Ok(())
+}
+
+async fn try_lock(conn: &mut PgConnection, transaction: bool) -> Result<(), Error> {
+    let sql: &'static str = if transaction {
+        "SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtext(pg_catalog.current_schema()),$1)"
+    } else {
+        "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtext(pg_catalog.current_schema()),$1)"
+    };
+    let held: bool = sqlx::query_scalar(sql)
+        .bind(SCHEMA_LOCK_KEY)
+        .fetch_one(conn)
+        .await
+        .map_err(|_| Error::Storage)?;
+    if !held {
+        return Err(Error::Busy);
+    }
+    Ok(())
+}
+
+async fn verify_lock(conn: &mut PgConnection) -> Result<(), Error> {
+    let held:bool=sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks
+            WHERE locktype='advisory' AND pid=pg_catalog.pg_backend_pid()
+            AND database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database())
+            AND classid::bigint=(pg_catalog.hashtext(pg_catalog.current_schema())::bigint & 4294967295)
+            AND objid::bigint=$1 AND objsubid=2 AND mode='ExclusiveLock' AND granted)")
+        .bind(i64::from(SCHEMA_LOCK_KEY)).fetch_one(conn).await.map_err(|_|Error::Lease)?;
+    if !held {
+        return Err(Error::Lease);
+    }
+    Ok(())
+}
+
+async fn relations(conn: &mut PgConnection) -> Result<Vec<String>, Error> {
+    sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+         WHERE n.nspname=pg_catalog.current_schema() AND c.relkind IN ('r','p','v','m','f','S')
+         ORDER BY c.relname")
+        .fetch_all(conn).await.map_err(|_|Error::Schema)
+}
+
+async fn verify_schema(conn: &mut PgConnection) -> Result<(), Error> {
+    if relations(conn).await? != [TABLE] {
+        return Err(Error::Schema);
+    }
+    // Check ordinary permanent table, exact column names/types/nullability,
+    // singleton primary key and declared checks. This is a cooperating
+    // application boundary, not attestation against a hostile DB owner.
+    let valid:bool=sqlx::query_scalar(
+        "SELECT c.relkind='r' AND c.relpersistence='p' AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
+          AND (SELECT count(*) FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped)=6
+          AND (SELECT count(*) FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+                AND (a.attname::text, a.atttypid::regtype::text, a.attnotnull) IN
+                (('singleton','boolean',true),('credential_sha256','text',true),('owner_sha256','text',true),
+                 ('epoch','bigint',true),('phase','text',true),('session_id','uuid',false)))=6
+          AND (SELECT count(*) FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid AND k.contype='p'
+                AND k.convalidated AND k.conkey=ARRAY[1]::smallint[])=1
+          AND (SELECT count(*) FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid AND k.contype='c' AND k.convalidated)=6
+          AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal)
+          AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class=c.oid)
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+         WHERE n.nspname=pg_catalog.current_schema() AND c.relname='futures_demo_owner'")
+        .fetch_one(conn).await.map_err(|_|Error::Schema)?;
+    if !valid {
+        return Err(Error::Schema);
+    }
+    Ok(())
+}
+
+async fn verify_runtime_role(conn: &mut PgConnection) -> Result<(), Error> {
+    // Explicit migration principal provisions the row. The runtime is
+    // allowed SELECT and UPDATE on transition columns only, never owner,
+    // insert/delete/truncate or DDL. Do not run with the migration login.
+    let ok: bool = sqlx::query_scalar(
+        "SELECT current_user=session_user AND r.rolcanlogin
+            AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member=r.oid)
+            AND NOT r.rolsuper AND NOT r.rolcreaterole AND NOT r.rolcreatedb
+            AND NOT r.rolreplication AND NOT r.rolbypassrls
+            AND NOT pg_catalog.pg_has_role(current_user,n.nspowner,'MEMBER')
+            AND NOT pg_catalog.pg_has_role(current_user,c.relowner,'MEMBER')
+            AND NOT pg_catalog.pg_has_role(current_user,d.datdba,'MEMBER')
+            AND NOT pg_catalog.has_schema_privilege(current_user,n.oid,'CREATE')
+            AND pg_catalog.has_schema_privilege(current_user,n.oid,'USAGE')
+            AND NOT pg_catalog.has_database_privilege(current_user,d.oid,'CREATE')
+            AND pg_catalog.has_table_privilege(current_user,c.oid,'SELECT')
+            AND NOT pg_catalog.has_table_privilege(current_user,c.oid,'INSERT')
+            AND NOT pg_catalog.has_table_privilege(current_user,c.oid,'UPDATE')
+            AND NOT pg_catalog.has_table_privilege(current_user,c.oid,'DELETE')
+            AND NOT pg_catalog.has_table_privilege(current_user,c.oid,'TRUNCATE')
+            AND NOT pg_catalog.has_table_privilege(current_user,c.oid,'REFERENCES')
+            AND NOT pg_catalog.has_table_privilege(current_user,c.oid,'TRIGGER')
+            AND NOT pg_catalog.has_any_column_privilege(current_user,c.oid,'INSERT')
+            AND NOT pg_catalog.has_any_column_privilege(current_user,c.oid,'REFERENCES')
+            AND NOT pg_catalog.has_column_privilege(current_user,c.oid,'singleton','UPDATE')
+            AND NOT pg_catalog.has_column_privilege(current_user,c.oid,'credential_sha256','UPDATE')
+            AND NOT pg_catalog.has_column_privilege(current_user,c.oid,'owner_sha256','UPDATE')
+            AND pg_catalog.has_column_privilege(current_user,c.oid,'epoch','UPDATE')
+            AND pg_catalog.has_column_privilege(current_user,c.oid,'phase','UPDATE')
+            AND pg_catalog.has_column_privilege(current_user,c.oid,'session_id','UPDATE')
+         FROM pg_catalog.pg_roles r
+         JOIN pg_catalog.pg_database d ON d.datname=pg_catalog.current_database()
+         JOIN pg_catalog.pg_namespace n ON n.nspname=pg_catalog.current_schema()
+         JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname='futures_demo_owner'
+         WHERE r.rolname=current_user",
+    )
+    .fetch_one(conn)
+    .await
+    .map_err(|_| Error::Role)?;
+    if !ok {
+        return Err(Error::Role);
+    }
+    Ok(())
+}
+
+async fn owner_row(conn: &mut PgConnection, owner: &FuturesDemoOwner) -> Result<OwnerRow, Error> {
+    let rows:Vec<OwnerRow>=sqlx::query_as(
+        "SELECT credential_sha256,owner_sha256,epoch,phase,session_id FROM futures_demo_owner LIMIT 2")
+        .fetch_all(conn).await.map_err(|_|Error::Storage)?;
+    let [row] = rows.as_slice() else {
+        return Err(Error::Schema);
+    };
+    if row.credential_sha256 != owner.credential_sha256 || row.owner_sha256 != owner.digest() {
+        return Err(Error::Owner);
+    }
+    if row.epoch < 0
+        || match row.phase.as_str() {
+            "idle" => row.session_id.is_some(),
+            "observing" | "execution_unresolved" => {
+                row.epoch == 0 || row.session_id.is_none_or(|id| id.is_nil())
+            }
+            _ => true,
+        }
+    {
+        return Err(Error::Schema);
+    }
+    Ok(row.clone())
+}
+
+/// Explicit provisioning only. The administrator must pre-create the
+/// canonical schema and use an independently pinned database identity.
+/// Never adopts or resets an existing table, even for the same owner.
+pub async fn provision_futures_demo_owner(
+    url: &str,
+    expected: &ConnectedDatabaseIdentity,
+    owner: &FuturesDemoOwner,
+) -> Result<(), Error> {
+    tokio::time::timeout(TIMEOUT,async {
+        let mut conn=connected(url,expected,owner).await?;
+        let mut tx=conn.begin().await.map_err(|_|Error::Storage)?;
+        try_lock(&mut tx,true).await?;
+        if !relations(&mut tx).await?.is_empty(){return Err(Error::Schema);}
+        sqlx::query(DDL).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
+        sqlx::query("INSERT INTO futures_demo_owner(singleton,credential_sha256,owner_sha256,epoch,phase,session_id)
+                    VALUES(TRUE,$1,$2,0,'idle',NULL)")
+            .bind(&owner.credential_sha256).bind(owner.digest()).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
+        verify_schema(&mut tx).await?;
+        tx.commit().await.map_err(|_|Error::Storage)
+    }).await.map_err(|_|Error::Storage)?
+}
+
+/// Non-cloneable, single dedicated connection. Never returns to a pool.
+/// Dropping after a crash leaves the durable marker intact.
+pub struct FuturesDemoOwnershipLease {
+    conn: PgConnection,
+    expected: ConnectedDatabaseIdentity,
+    owner: FuturesDemoOwner,
+    session_id: Uuid,
+    epoch: i64,
+    phase: FuturesDemoOwnershipPhase,
+    poisoned: bool,
+}
+
+impl FuturesDemoOwnershipLease {
+    /// Claims a new read-only observation session before any exchange
+    /// reads. An existing non-idle marker requires explicit future
+    /// recovery; flat REST inventory alone cannot clear it.
+    pub async fn claim(
+        url: &str,
+        expected: &ConnectedDatabaseIdentity,
+        owner: &FuturesDemoOwner,
+    ) -> Result<Self, Error> {
+        tokio::time::timeout(TIMEOUT,async {
+            let mut conn=connected(url,expected,owner).await?;
+            try_lock(&mut conn,false).await?;
+            verify_schema(&mut conn).await?;
+            verify_runtime_role(&mut conn).await?;
+            let row=owner_row(&mut conn,owner).await?;
+            if row.phase!="idle"{return Err(Error::Recovery);}
+            let epoch=row.epoch.checked_add(1).ok_or(Error::Recovery)?;
+            let session_id=Uuid::new_v4();
+            let updated=sqlx::query(
+                "UPDATE futures_demo_owner SET epoch=$1,phase='observing',session_id=$2
+                 WHERE singleton AND owner_sha256=$3 AND epoch=$4 AND phase='idle' AND session_id IS NULL")
+                .bind(epoch).bind(session_id).bind(owner.digest()).bind(row.epoch)
+                .execute(&mut conn).await.map_err(|_|Error::Storage)?;
+            if updated.rows_affected()!=1 {return Err(Error::Lease);}
+            Ok(Self{conn,expected:expected.clone(),owner:owner.clone(),session_id,epoch,
+                phase:FuturesDemoOwnershipPhase::Observing,poisoned:false})
+        }).await.map_err(|_|Error::Storage)?
+    }
+
+    pub fn owner(&self) -> &FuturesDemoOwner {
+        &self.owner
+    }
+    pub fn epoch(&self) -> i64 {
+        self.epoch
+    }
+    pub fn session_id(&self) -> Uuid {
+        self.session_id
+    }
+    pub fn phase(&self) -> FuturesDemoOwnershipPhase {
+        self.phase
+    }
+
+    async fn verify_inner(&mut self) -> Result<(), Error> {
+        verify_database(&mut self.conn, &self.expected, &self.owner).await?;
+        verify_lock(&mut self.conn).await?;
+        verify_schema(&mut self.conn).await?;
+        verify_runtime_role(&mut self.conn).await?;
+        let row = owner_row(&mut self.conn, &self.owner).await?;
+        if row.epoch != self.epoch
+            || row.session_id != Some(self.session_id)
+            || row.phase != self.phase.wire()
+        {
+            return Err(Error::Lease);
+        }
+        Ok(())
+    }
+
+    /// A cancellation or error permanently invalidates this handle. No
+    /// implicit reconnect or lease reacquisition is permitted.
+    pub async fn verify(&mut self) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::Lease);
+        }
+        self.poisoned = true;
+        let result = tokio::time::timeout(TIMEOUT, self.verify_inner())
+            .await
+            .map_err(|_| Error::Lease)?;
+        if result.is_ok() {
+            self.poisoned = false;
+        }
+        result
+    }
+
+    /// Durable irreversible marker BEFORE any potentially mutating
+    /// exchange request. This is necessary but NOT execution permission.
+    /// Until the full reconciliation contract exists no armed session
+    /// can be cleared by this API, even if an exchange reports flat.
+    pub async fn mark_execution_unresolved(&mut self) -> Result<(), Error> {
+        if self.phase != FuturesDemoOwnershipPhase::Observing {
+            return Err(Error::Transition);
+        }
+        self.verify().await?;
+        self.poisoned = true;
+        let updated=tokio::time::timeout(TIMEOUT,sqlx::query(
+            "UPDATE futures_demo_owner SET phase='execution_unresolved'
+             WHERE singleton AND owner_sha256=$1 AND epoch=$2 AND session_id=$3 AND phase='observing'")
+            .bind(self.owner.digest()).bind(self.epoch).bind(self.session_id).execute(&mut self.conn))
+            .await.map_err(|_|Error::Lease)?.map_err(|_|Error::Storage)?;
+        if updated.rows_affected() != 1 {
+            return Err(Error::Lease);
+        }
+        self.phase = FuturesDemoOwnershipPhase::ExecutionUnresolved;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    /// Only a never-armed read-only session can explicitly release its
+    /// durable claim. A dropped/poisoned handle cannot erase evidence.
+    pub async fn finish_read_only(mut self) -> Result<(), Error> {
+        if self.phase != FuturesDemoOwnershipPhase::Observing {
+            return Err(Error::Transition);
+        }
+        self.verify().await?;
+        self.poisoned = true;
+        let updated=tokio::time::timeout(TIMEOUT,sqlx::query(
+            "UPDATE futures_demo_owner SET phase='idle',session_id=NULL
+             WHERE singleton AND owner_sha256=$1 AND epoch=$2 AND session_id=$3 AND phase='observing'")
+            .bind(self.owner.digest()).bind(self.epoch).bind(self.session_id).execute(&mut self.conn))
+            .await.map_err(|_|Error::Lease)?.map_err(|_|Error::Storage)?;
+        if updated.rows_affected() != 1 {
+            return Err(Error::Lease);
+        }
+        // Explicit close relinquishes the session advisory lock. The
+        // idle update is already durable and there was no external mutation.
+        tokio::time::timeout(TIMEOUT, self.conn.close())
+            .await
+            .map_err(|_| Error::Storage)?
+            .map_err(|_| Error::Storage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::OrderStore;
+
+    fn owner() -> FuturesDemoOwner {
+        FuturesDemoOwner::new(
+            &format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes())),
+            &"a".repeat(64),
+            "BTCUSDT",
+            2,
+            MarginMode::Isolated,
+            Decimal::from(100),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn canonical_schema_and_configuration_binding() {
+        let a = owner();
+        let mut b = a.clone();
+        b.configuration_sha256 = "b".repeat(64);
+        assert_eq!(a.schema_name(), b.schema_name());
+        assert_ne!(a.digest(), b.digest());
+        b = a.clone();
+        b.symbol = "ETHUSDT".into();
+        assert_ne!(a.digest(), b.digest());
+        b = a.clone();
+        b.leverage = 3;
+        assert_ne!(a.digest(), b.digest());
+        b = a.clone();
+        b.margin_mode = MarginMode::Cross;
+        assert_ne!(a.digest(), b.digest());
+        b = a.clone();
+        b.minimum_available_usdt = Decimal::from(101);
+        assert_ne!(a.digest(), b.digest());
+        assert_eq!(a.schema_name().len(), 60);
+    }
+
+    #[test]
+    fn rejects_malformed_identity_and_unsupported_policy() {
+        for (key, config, symbol, leverage) in [
+            ("a".repeat(63), "b".repeat(64), "BTCUSDT", 2),
+            ("A".repeat(64), "b".repeat(64), "BTCUSDT", 2),
+            ("a".repeat(64), "b".repeat(64), "BTCUSD", 2),
+            ("a".repeat(64), "b".repeat(64), "BTC?USDT", 2),
+            ("a".repeat(64), "b".repeat(64), "USDT", 2),
+            ("a".repeat(64), "b".repeat(64), "BTCUSDT", 0),
+            ("a".repeat(64), "b".repeat(64), "BTCUSDT", 6),
+            ("a".repeat(64), "b".repeat(63), "BTCUSDT", 2),
+        ] {
+            assert_eq!(
+                FuturesDemoOwner::new(
+                    &key,
+                    &config,
+                    symbol,
+                    leverage,
+                    MarginMode::Cross,
+                    Decimal::from(100)
+                ),
+                Err(Error::Identity)
+            );
+        }
+    }
+
+    struct Fixture {
+        admin: PgConnection,
+        schema: String,
+        role: String,
+        migration_url: String,
+        runtime_url: String,
+        migration_identity: ConnectedDatabaseIdentity,
+        runtime_identity: ConnectedDatabaseIdentity,
+        owner: FuturesDemoOwner,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            // CI uses this same isolated PostgreSQL endpoint for OMS tests.
+            let url = std::env::var("APEXES_POST_TRADE_TEST_POSTGRES_URL")
+                .unwrap_or_else(|_| "postgres://apexes:apexes@localhost:5432/apexes".into());
+            let mut admin = PgConnection::connect(&url).await.unwrap();
+            let owner = owner();
+            let schema = owner.schema_name();
+            let role = format!("future_{}", Uuid::new_v4().simple());
+            let password = Uuid::new_v4().simple().to_string();
+            let (_, host) = url.rsplit_once('@').expect("test URL requires userinfo");
+            let sep = if url.contains('?') { '&' } else { '?' };
+            let migration_url = format!("{url}{sep}options=-csearch_path%3D{schema}");
+            let runtime_url =
+                format!("postgres://{role}:{password}@{host}{sep}options=-csearch_path%3D{schema}");
+            for command in [
+                format!("CREATE SCHEMA {schema}"),
+                format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"),
+                format!("GRANT USAGE ON SCHEMA {schema} TO {role}"),
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(command))
+                    .execute(&mut admin)
+                    .await
+                    .unwrap();
+            }
+            let migration_identity = OrderStore::inspect_connected_database(&migration_url)
+                .await
+                .unwrap();
+            let runtime_identity = OrderStore::inspect_connected_database(&runtime_url)
+                .await
+                .unwrap();
+            Self {
+                admin,
+                schema,
+                role,
+                migration_url,
+                runtime_url,
+                migration_identity,
+                runtime_identity,
+                owner,
+            }
+        }
+
+        async fn provision(&mut self) {
+            provision_futures_demo_owner(
+                &self.migration_url,
+                &self.migration_identity,
+                &self.owner,
+            )
+            .await
+            .unwrap();
+            self.exec(format!(
+                "GRANT SELECT, UPDATE(epoch,phase,session_id) ON {}.{TABLE} TO {}",
+                self.schema, self.role
+            ))
+            .await;
+        }
+
+        async fn exec(&mut self, command: String) {
+            sqlx::query(sqlx::AssertSqlSafe(command))
+                .execute(&mut self.admin)
+                .await
+                .unwrap();
+        }
+
+        async fn claim(&self) -> Result<FuturesDemoOwnershipLease, Error> {
+            FuturesDemoOwnershipLease::claim(&self.runtime_url, &self.runtime_identity, &self.owner)
+                .await
+        }
+
+        async fn row(&mut self) -> OwnerRow {
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT credential_sha256,owner_sha256,epoch,phase,session_id FROM {}.{TABLE}",
+                self.schema
+            )))
+            .fetch_one(&mut self.admin)
+            .await
+            .unwrap()
+        }
+
+        async fn cleanup(mut self) {
+            self.exec(format!("DROP SCHEMA {} CASCADE", self.schema))
+                .await;
+            self.exec(format!("DROP ROLE {}", self.role)).await;
+            self.admin.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn explicit_provisioning_excludes_spot_or_other_relations() {
+        let mut f = Fixture::new().await;
+        assert!(matches!(f.claim().await, Err(Error::Schema)));
+        f.exec(format!("CREATE TABLE {}.orders(id uuid)", f.schema))
+            .await;
+        assert_eq!(
+            provision_futures_demo_owner(&f.migration_url, &f.migration_identity, &f.owner).await,
+            Err(Error::Schema)
+        );
+        f.exec(format!("DROP TABLE {}.orders", f.schema)).await;
+        f.provision().await;
+        assert_eq!(
+            provision_futures_demo_owner(&f.migration_url, &f.migration_identity, &f.owner).await,
+            Err(Error::Schema)
+        );
+        assert_eq!(f.row().await.phase, "idle");
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn lease_exclusive_and_clean_read_only_release_advances_epoch() {
+        let mut f = Fixture::new().await;
+        f.provision().await;
+        let mut a = f.claim().await.unwrap();
+        assert_eq!(a.epoch(), 1);
+        assert_eq!(a.phase(), FuturesDemoOwnershipPhase::Observing);
+        assert!(matches!(f.claim().await, Err(Error::Busy)));
+        a.verify().await.unwrap();
+        let first = a.session_id();
+        a.finish_read_only().await.unwrap();
+        let b = f.claim().await.unwrap();
+        assert_eq!(b.epoch(), 2);
+        assert_ne!(b.session_id(), first);
+        b.finish_read_only().await.unwrap();
+        let row = f.row().await;
+        assert_eq!(row.epoch, 2);
+        assert_eq!(row.phase, "idle");
+        assert!(row.session_id.is_none());
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn dropped_observation_and_armed_session_cannot_be_restarted() {
+        for arm in [false, true] {
+            let mut f = Fixture::new().await;
+            f.provision().await;
+            let mut a = f.claim().await.unwrap();
+            let id = a.session_id();
+            if arm {
+                a.mark_execution_unresolved().await.unwrap();
+                a.verify().await.unwrap();
+                assert_eq!(a.mark_execution_unresolved().await, Err(Error::Transition));
+                assert_eq!(a.finish_read_only().await, Err(Error::Transition));
+            } else {
+                // Close the connection without clearing the persisted claim,
+                // equivalent to a dead writer after its committed claim.
+                a.conn.close().await.unwrap();
+            }
+            // A dropped SQLx connection may take a scheduling turn to
+            // release its backend lock; only Recovery is acceptable after.
+            let mut blocked = false;
+            for _ in 0..20 {
+                match f.claim().await {
+                    Err(Error::Recovery) => {
+                        blocked = true;
+                        break;
+                    }
+                    Err(Error::Busy) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    _ => panic!("unresolved session was not refused"),
+                }
+            }
+            assert!(blocked);
+            let row = f.row().await;
+            assert_eq!(
+                row.phase,
+                if arm {
+                    "execution_unresolved"
+                } else {
+                    "observing"
+                }
+            );
+            assert_eq!(row.session_id, Some(id));
+            f.cleanup().await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn immutable_owner_cannot_be_replaced_with_another_configuration() {
+        let mut f = Fixture::new().await;
+        f.provision().await;
+        let mut other = f.owner.clone();
+        other.configuration_sha256 = "b".repeat(64);
+        assert_eq!(other.schema_name(), f.schema);
+        assert!(matches!(
+            FuturesDemoOwnershipLease::claim(&f.runtime_url, &f.runtime_identity, &other).await,
+            Err(Error::Owner)
+        ));
+        let mut wrong = f.owner.clone();
+        wrong.credential_sha256 = "f".repeat(64);
+        assert!(matches!(
+            FuturesDemoOwnershipLease::claim(&f.runtime_url, &f.runtime_identity, &wrong).await,
+            Err(Error::Database)
+        ));
+        assert_eq!(f.row().await.epoch, 0);
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn unsafe_principal_and_database_identity_are_refused() {
+        let mut f = Fixture::new().await;
+        f.provision().await;
+        assert!(matches!(
+            FuturesDemoOwnershipLease::claim(&f.migration_url, &f.migration_identity, &f.owner)
+                .await,
+            Err(Error::Role)
+        ));
+        assert!(matches!(
+            FuturesDemoOwnershipLease::claim(&f.runtime_url, &f.migration_identity, &f.owner).await,
+            Err(Error::Database)
+        ));
+        f.exec(format!(
+            "GRANT UPDATE(owner_sha256) ON {}.{TABLE} TO {}",
+            f.schema, f.role
+        ))
+        .await;
+        assert!(matches!(f.claim().await, Err(Error::Role)));
+        assert_eq!(f.row().await.epoch, 0);
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn lost_lock_poisoned_handle_cannot_clear_durable_claim() {
+        let mut f = Fixture::new().await;
+        f.provision().await;
+        let mut a = f.claim().await.unwrap();
+        sqlx::query("SELECT pg_catalog.pg_advisory_unlock_all()")
+            .execute(&mut a.conn)
+            .await
+            .unwrap();
+        assert_eq!(a.verify().await, Err(Error::Lease));
+        assert_eq!(a.verify().await, Err(Error::Lease));
+        assert_eq!(a.finish_read_only().await, Err(Error::Lease));
+        assert_eq!(f.row().await.phase, "observing");
+        assert!(matches!(f.claim().await, Err(Error::Recovery)));
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn changed_namespace_or_catalog_poison_the_live_lease() {
+        let mut f = Fixture::new().await;
+        f.provision().await;
+        let mut a = f.claim().await.unwrap();
+        f.exec(format!("CREATE TABLE {}.unexpected(id uuid)", f.schema))
+            .await;
+        assert_eq!(a.verify().await, Err(Error::Schema));
+        assert_eq!(a.finish_read_only().await, Err(Error::Lease));
+        assert_eq!(f.row().await.phase, "observing");
+        f.cleanup().await;
+    }
+}
