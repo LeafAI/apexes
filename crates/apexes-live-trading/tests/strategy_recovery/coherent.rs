@@ -17326,7 +17326,8 @@ async fn qualify_executed_successor(
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
-async fn independently_preserved_flat_successor_boundaries_requalify_without_claim_mutation() {
+async fn independently_preserved_flat_successor_boundaries_refuse_unrestored_ledger_qualification()
+{
     use apexes_live_trading as live;
     let first = Fixture::new().await;
     let second = Fixture::new().await;
@@ -17379,8 +17380,9 @@ async fn independently_preserved_flat_successor_boundaries_requalify_without_cla
         )
         .await
         .unwrap();
-    // The restored-ledger successor path consumes the same exact durable
-    // capture and ordered OMS fills, not caller-supplied replay material.
+    // The cold-start fixture retains no opening-ledger snapshot. The restored
+    // ledger successor path must refuse it rather than treating a closing
+    // capture as proof that this run actually opened from the prior ledger.
     let (prior_capture, prior_fills) = a
         .selection
         .inspect_durable_capture_with_fills(&mut first_store, &first.url)
@@ -17421,26 +17423,29 @@ async fn independently_preserved_flat_successor_boundaries_requalify_without_cla
     )
     .await
     .unwrap();
-    live::inspect_offline_successor_with_restored_ledger(
-        live::SuccessorRun {
-            selection: &a.selection,
-            store: &mut first_store,
-            ems_postgres_url: &first.url,
-            strategies: (Probe::new(0), Probe::new(0)),
-            evidence: &ae,
-            witness: &aw,
-        },
-        live::SuccessorRun {
-            selection: &b.selection,
-            store: &mut second_store,
-            ems_postgres_url: &second.url,
-            strategies: (Probe::new(0), Probe::new(0)),
-            evidence: &be,
-            witness: &bw,
-        },
-    )
-    .await
-    .unwrap();
+    assert!(
+        live::inspect_offline_successor_with_restored_ledger(
+            live::SuccessorRun {
+                selection: &a.selection,
+                store: &mut first_store,
+                ems_postgres_url: &first.url,
+                strategies: (Probe::new(0), Probe::new(0)),
+                evidence: &ae,
+                witness: &aw,
+            },
+            live::SuccessorRun {
+                selection: &b.selection,
+                store: &mut second_store,
+                ems_postgres_url: &second.url,
+                strategies: (Probe::new(0), Probe::new(0)),
+                evidence: &be,
+                witness: &bw,
+            },
+        )
+        .await
+        .is_err(),
+        "a cold-start successor without retained opening-ledger evidence must refuse",
+    );
     // Even an otherwise valid witness from the other run cannot substitute.
     assert!(
         live::inspect_offline_successor(
