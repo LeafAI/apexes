@@ -20,7 +20,7 @@ import time
 import nats
 from nats.js.api import (AckPolicy, ConsumerConfig, DeliverPolicy, DiscardPolicy,
                          RetentionPolicy, StorageType, StreamConfig)
-from nats.js.errors import FetchTimeoutError
+from nats.js.errors import FetchTimeoutError, NotFoundError
 
 import qualify_jetstream as baseline
 import qualify_jetstream_replicas as replicas
@@ -31,6 +31,8 @@ SUBJECT = "apexes.outage.market"
 DURABLE = "outage-worker"
 REPLAY = "outage-replay"
 ACK_WAIT = 5
+REPLAY_CREATE_TIMEOUT_MS = 15_000
+CONSUMER_NOT_FOUND = 10014
 QUIESCENCE_MS = 1000
 DEADLINE = 150
 SERVER = "nats-server: v2.15.3"
@@ -131,13 +133,17 @@ def stream_matches(info, count):
         and replicas.current_cluster(info, set(NODES)))
 
 
-def consumer_matches(info, name, floor, pending, unconsumed):
+def consumer_config_matches(info, name):
     c = info.config
     expected = consumer_config(name)
     return (info.name == name and info.stream_name == STREAM
             and all(getattr(c, key) == getattr(expected, key) for key in (
                 "durable_name", "filter_subject", "ack_policy", "deliver_policy",
-                "num_replicas", "ack_wait", "max_ack_pending", "max_deliver"))
+                "num_replicas", "ack_wait", "max_ack_pending", "max_deliver")))
+
+
+def consumer_matches(info, name, floor, pending, unconsumed):
+    return (consumer_config_matches(info, name)
             and (info.ack_floor.stream_seq, info.num_ack_pending, info.num_pending)
             == (floor, pending, unconsumed)
             and replicas.current_cluster(info, set(NODES)))
@@ -214,6 +220,56 @@ def kill_all(processes):
     return {"signal_dispatch_ns": sent, "terminated": killed}
 
 
+def untouched_replay(info):
+    return (consumer_matches(info, REPLAY, 0, 0, 4)
+            and info.ack_floor.consumer_seq == 0
+            and info.delivered.consumer_seq == 0
+            and info.delivered.stream_seq == 0
+            and info.num_redelivered == 0)
+
+
+async def admit_replay(js):
+    """Exactly one creation request, after explicit consumer absence.
+
+    A timeout is ambiguous, not evidence that creation did not happen.
+    Never retry or adopt a pre-existing consumer. Only a successful
+    response followed by a fully current untouched cursor admits pulls.
+    """
+    try:
+        await js.consumer_info(STREAM, REPLAY)
+    except NotFoundError as exc:
+        if exc.code != 404 or exc.err_code != CONSUMER_NOT_FOUND:
+            raise StageFailure("replay absence: unexpected not-found code") from exc
+    except (asyncio.TimeoutError, nats.errors.Error) as exc:
+        raise StageFailure(f"replay absence: {type(exc).__name__}") from exc
+    else:
+        raise StageFailure("replay absence: consumer already exists")
+    started = time.monotonic_ns()
+    created = await stage("provision replay consumer", js.add_consumer(
+        STREAM, config=consumer_config(REPLAY), timeout=REPLAY_CREATE_TIMEOUT_MS / 1000))
+    elapsed = time.monotonic_ns() - started
+    require(0 <= elapsed <= DEADLINE * 1_000_000_000, "invalid replay creation elapsed")
+    require(consumer_config_matches(created, REPLAY), "unexpected replay creation response")
+    initial = await observe("fully replicated untouched replay cursor",
+                            lambda: js.consumer_info(STREAM, REPLAY), untouched_replay)
+    # Recheck the returned observation instead of manufacturing cursor data.
+    require(untouched_replay(initial), "replay consumer is not untouched")
+    return {
+        "absence_error_code": CONSUMER_NOT_FOUND,
+        "creation_acknowledged": True,
+        "creation_requests": 1,
+        "creation_timeout_ms": REPLAY_CREATE_TIMEOUT_MS,
+        "creation_elapsed_ns": elapsed,
+        "initial_consumer": {
+            **consumer_record(initial),
+            "ack_floor_consumer_sequence": initial.ack_floor.consumer_seq,
+            "delivered_consumer_sequence": initial.delivered.consumer_seq,
+            "delivered_stream_sequence": initial.delivered.stream_seq,
+            "redelivered": initial.num_redelivered,
+        },
+    }
+
+
 async def after_outage(js):
     # No provisioning or replacement consumer is allowed before observing
     # the original recovered stream and durable consumer on all replicas.
@@ -227,7 +283,7 @@ async def after_outage(js):
     await stage("ack durable sequence 4", message.ack_sync(timeout=5))
     final = await snapshot(js, 4, 4, 0, 0)
     await empty(sub)
-    await stage("provision replay consumer", js.add_consumer(STREAM, config=consumer_config(REPLAY)))
+    admission = await admit_replay(js)
     replay = await stage("bind replay consumer", js.pull_subscribe_bind(stream=STREAM, consumer=REPLAY))
     observed = []
     for i in (1, 2, 3, 4):
@@ -251,7 +307,7 @@ async def after_outage(js):
     }
     return {"recovered": recovered, "duplicates": duplicate, "fresh": fresh,
             "redelivered": redelivered, "last": last, "final": final, "replayed": observed,
-            "post_replay": return_post_replay}
+            "post_replay": return_post_replay, "replay_admission": admission}
 
 
 def cluster_files(root, logs):
@@ -302,7 +358,7 @@ async def run(binary):
                 after = await after_outage(nc.jetstream(timeout=5))
             finally:
                 await nc.close()
-            return {"schema_version": 2, "kind": "synthetic_jetstream_cluster_outage",
+            return {"schema_version": 3, "kind": "synthetic_jetstream_cluster_outage",
                     "server": SERVER, "client": CLIENT, "nodes": list(NODES),
                     "required_quiescence_ms": QUIESCENCE_MS, "quiescent_ns": waited,
                     "outage": outage, "before": before, "after": after,

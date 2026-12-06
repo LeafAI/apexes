@@ -63,7 +63,7 @@ class VersionTests(unittest.TestCase):
         self.assertTrue(all(result[k] is False for k in drill.CLAIMS))
 
     def test_version_and_field_inventory_cannot_be_downgraded(self):
-        for version in (0,3,True,2.0,"2"):
+        for version in (0,4,True,2.0,"2"):
             row=v2()
             row["schema_version"]=version
             with self.subTest(version=version),self.assertRaises(ValueError):
@@ -282,7 +282,7 @@ class LiveBoundaryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(predicate(info))
             return info
         return js,events,{"snapshot":snapshot,"publish":publish,"fetch":fetch,
-                          "empty":empty,"observe":observe}
+                          "empty":empty,"observe":observe,"admit_replay":AsyncMock(return_value={})}
 
     async def execute(self,js,mocks):
         with patch.multiple(drill,**mocks):
@@ -298,6 +298,7 @@ class LiveBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events.count(("empty",drill.DURABLE)),2)
         self.assertEqual(result["post_replay"],v2()["after"]["post_replay"])
         row=receipt()
+        result.pop("replay_admission")
         row.update(schema_version=2,after=result)
         self.assertTrue(review.review(row)["recorded_post_replay_boundary_verified"])
 
