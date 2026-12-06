@@ -387,6 +387,7 @@ mod tests {
             source_id: Some(policy.source_id.clone()),
             source_sha256: Some(format!("{:x}", sha2::Sha256::digest(bytes))),
             source_receipt: None,
+            rate_observations: vec![],
             settlements: vec![settlement],
         }
     }
@@ -810,6 +811,7 @@ mod tests {
             source_id: None,
             source_sha256: None,
             source_receipt: None,
+            rate_observations: vec![],
             settlements: vec![fixed],
         };
         let policy = observed_policy(&settlement);
@@ -943,6 +945,7 @@ mod tests {
         let mut stream_evidence = FundingSettlementEvidence {
             source_id: None,
             source_sha256: None,
+            source_receipt: None,
             rate_observations: vec![stream.clone()],
             settlements: vec![],
         };
