@@ -3,7 +3,7 @@
 //! exchange and market transport are deterministic mocks.
 use super::*;
 use apexes_live_trading::{
-    run_live_trading_with_checkpoint_on_stop, run_live_trading_with_startup,
+    run_live_trading_with_observation_capture_on_stop, run_live_trading_with_startup,
 };
 use apexes_strategy::{
     ExecutionAlgoSpec, FillOutcome, OrderRouting, ParentOutcome, ParentOutcomeKind, ParentPhase,
@@ -250,7 +250,7 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     let (stop, receiver) = oneshot::channel();
     let run_result = tokio::time::timeout(
         Duration::from_secs(30),
-        run_live_trading_with_checkpoint_on_stop(
+        run_live_trading_with_observation_capture_on_stop(
             config,
             &runner_registry,
             StrategyStartup::Restore {
@@ -266,7 +266,7 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     )
     .await
     .expect("EMS stop checkpoint runner must complete");
-    let (report, receipt) = match run_result {
+    let (report, receipt, captured) = match run_result {
         Ok(value) => value,
         Err(error) => {
             let parents: Vec<serde_json::Value> =
@@ -299,6 +299,17 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     assert_eq!(
         initial_callback_count.load(std::sync::atomic::Ordering::Relaxed),
         4
+    );
+    assert!(
+        receipt.capture_sha256.is_some(),
+        "the returned coherent receipt must commit the observation capture digest",
+    );
+    let captured_ledger = captured.ledger.as_ref().expect("actual ledger capture");
+    assert_eq!(captured_ledger.positions.len(), 1);
+    assert_eq!(captured_ledger.positions[0].quantity, dec!(1));
+    assert_eq!(
+        captured_ledger.balances,
+        vec![("BTC".into(), dec!(1)), ("USDT".into(), dec!(99900))]
     );
 
     assert_eq!(report.trades.len(), 1);
@@ -366,6 +377,10 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         .inspect_coherent_recovery(&previous, &receipt, OWNER_SHA256, &fixture.url)
         .await
         .expect("v2 inspection must include the verified EMS journal boundary");
+    assert!(
+        snapshot.capture.is_some(),
+        "the selected durable snapshot must retain the committed observation capture",
+    );
     assert!(
         verifier
             .inspect_coherent_startup_claim(&previous, &receipt, OWNER_SHA256)
@@ -565,6 +580,19 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     manager_config.reconcile_interval = Duration::from_millis(25);
     manager_config.ems_postgres_url = fixture.url.clone();
     manager_config.kill_switch = Some(health.clone());
+    manager_config.initial_balances =
+        HashMap::from([("BTC".into(), dec!(1)), ("USDT".into(), dec!(99900))]);
+    manager_config.initial_positions = HashMap::from([(
+        "BTCUSDT".into(),
+        apexes_strategy::Position {
+            symbol: "BTCUSDT".into(),
+            quantity: dec!(1),
+            average_entry_price: dec!(100),
+            leverage: None,
+            margin_mode: None,
+            allocated_margin: rust_decimal::Decimal::ZERO,
+        },
+    )]);
     let mut manager = OrderManager::new(fixture.store().await, &manager_registry)
         .await
         .unwrap()
@@ -588,9 +616,9 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         tokio::time::sleep(Duration::from_millis(150)).await;
         let _ = stop.send(());
     });
-    let (restored_report, next_receipt) = tokio::time::timeout(
+    let (restored_report, next_receipt, next_capture) = tokio::time::timeout(
         Duration::from_secs(20),
-        run_live_trading_with_checkpoint_on_stop(
+        run_live_trading_with_observation_capture_on_stop(
             manager_config,
             &manager_registry,
             StrategyStartup::RestoreCoherent {
@@ -608,6 +636,7 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     .expect("coherent restored runner must start and publish its next checkpoint")
     .expect("coherent startup and callback-prefix checkpoint must succeed");
     stop_driver.await.unwrap();
+    assert!(next_capture.ledger.is_some());
     assert!(
         restored_report.trades.is_empty(),
         "restored callback effects must not be replayed as a new order"
@@ -862,14 +891,31 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     second_config.reconcile_interval = Duration::from_millis(25);
     second_config.ems_postgres_url = fixture.url.clone();
     second_config.kill_switch = Some(second_health.clone());
+    second_config.initial_balances =
+        HashMap::from([("USDT".into(), dec!(99900)), ("BTC".into(), dec!(1))]);
+    second_config.initial_positions = HashMap::from([(
+        "BTCUSDT".into(),
+        apexes_strategy::Position {
+            symbol: "BTCUSDT".into(),
+            quantity: dec!(1),
+            average_entry_price: dec!(100),
+            leverage: None,
+            margin_mode: None,
+            allocated_margin: rust_decimal::Decimal::ZERO,
+        },
+    )]);
     let mut second_manager = OrderManager::new(fixture.store().await, &manager_registry)
         .await
         .unwrap()
         .with_kill_switch(second_health.clone())
         .with_spot_scope(&second_config.instruments);
     second_health.begin_reconciliation();
+    let exchange_snapshot = ExchangeSnapshot {
+        balances: second_config.initial_balances.clone(),
+        positions: second_config.initial_positions.clone(),
+    };
     recover_live_state(&mut second_manager, &[AssetClass::Spot], async {
-        Ok(ExchangeSnapshot::default())
+        Ok(exchange_snapshot)
     })
     .await
     .unwrap();

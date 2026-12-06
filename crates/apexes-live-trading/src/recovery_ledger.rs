@@ -54,6 +54,102 @@ pub enum LedgerContinuityError {
 /// Independently restore and replay one adjacent retained Spot-ledger handoff.
 /// The reconstructed state is returned as an isolated candidate; this does not
 /// grant startup, risk progression, or order-admission authority.
+/// Restore one retained capture's opening ledger, replay its exact market/fill
+/// prefix, and return the closing Spot ledger only after evidence equality.
+/// Unlike an adjacent-run handoff this does not claim predecessor continuity;
+/// the caller must bind the capture to its independently selected checkpoint.
+pub fn restore_captured_ledger_candidate(
+    capture: &apexes_backtest::observation_receipt::CapturedObservations,
+    instruments: &[Instrument],
+    fills: &[Fill],
+) -> Result<apexes_backtest::ledger::PortfolioLedger, LedgerContinuityError> {
+    crate::recovery_ledger_application::restore_capture(capture, instruments, fills)
+}
+
+/// Select only OMS fills applied after this capture's retained opening ledger.
+/// Coherent OMS snapshots can include older durable fill rows already folded
+/// into the opening fee journal; replaying those rows again would double-apply
+/// them. The observation-prefix IDs are the exact current-run applied set.
+pub(crate) fn select_capture_fills(
+    capture: &apexes_backtest::observation_receipt::CapturedObservations,
+    fills: &[Fill],
+) -> Result<Vec<Fill>, LedgerContinuityError> {
+    use LedgerContinuityError as E;
+    capture
+        .validate_for_recovery()
+        .map_err(|_| E::CapturedLedgerMismatch)?;
+    let opening = capture.opening_ledger.as_ref().ok_or(E::RestoreMismatch)?;
+    let opening_fees = opening
+        .ledger
+        .fee_valuation
+        .as_ref()
+        .ok_or(E::FeeMismatch)?;
+    let opening_decisions = opening_fees.decisions.as_deref().ok_or(E::FeeMismatch)?;
+    let closing_decisions = capture
+        .ledger
+        .as_ref()
+        .and_then(|ledger| ledger.fee_valuation.as_ref())
+        .and_then(|fees| fees.decisions.as_deref())
+        .ok_or(E::FeeMismatch)?;
+    if closing_decisions.get(..opening_decisions.len()) != Some(opening_decisions) {
+        return Err(E::FeeMismatch);
+    }
+    let baseline: HashMap<_, _> = opening_decisions
+        .iter()
+        .map(|decision| (decision.fill_id, decision))
+        .collect();
+    let prefixes = capture
+        .fill_observation_prefixes
+        .as_deref()
+        .unwrap_or_default();
+    let current = prefixes
+        .iter()
+        .map(|prefix| prefix.fill_id)
+        .collect::<std::collections::HashSet<_>>();
+    if baseline.len() != opening_decisions.len()
+        || current.len() != prefixes.len()
+        || current.iter().any(|id| baseline.contains_key(id))
+        || fills.len() != baseline.len() + current.len()
+    {
+        return Err(E::FeeMismatch);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut selected = Vec::with_capacity(current.len());
+    for fill in fills {
+        if !seen.insert(fill.id) {
+            return Err(E::FeeMismatch);
+        }
+        if let Some(decision) = baseline.get(&fill.id) {
+            let account = opening_fees
+                .accounts
+                .iter()
+                .find(|account| account.symbol == fill.symbol)
+                .ok_or(E::FeeMismatch)?;
+            let asset = fill
+                .fee_currency
+                .as_deref()
+                .unwrap_or(account.quote.as_str());
+            if decision.venue != fill.venue
+                || decision.symbol != fill.symbol
+                || decision.filled_at != fill.filled_at
+                || decision.price != fill.price
+                || decision.fee != fill.fee
+                || decision.asset != asset
+            {
+                return Err(E::FeeMismatch);
+            }
+        } else if current.contains(&fill.id) {
+            selected.push(fill.clone());
+        } else {
+            return Err(E::FeeMismatch);
+        }
+    }
+    if selected.len() != current.len() {
+        return Err(E::FeeMismatch);
+    }
+    Ok(selected)
+}
+
 pub fn restore_ledger_handoff_candidate(
     predecessor: &apexes_backtest::observation_receipt::CapturedObservations,
     successor: &apexes_backtest::observation_receipt::CapturedObservations,
@@ -824,7 +920,7 @@ mod tests {
             ledger: Some(expected.inspect_evidence().unwrap()),
             opening_ledger: Some(OpeningLedgerSnapshot {
                 captured_at: at(4),
-                ledger: opening_evidence,
+                ledger: opening_evidence.clone(),
             }),
             fill_observation_prefixes: Some(vec![FillObservationPrefix {
                 fill_id: next_fill.id,
@@ -838,13 +934,121 @@ mod tests {
             margin_ticks: None,
         };
 
-        compare_restored_ledger_handoff(
-            &predecessor,
+        // A coherent OMS snapshot may retain the historical buy/sell fills
+        // already represented in the opening ledger's fee decision journal.
+        // Only the successor prefix is replayed; baseline rows are not applied twice.
+        assert_eq!(
+            select_capture_fills(&successor, &[buy.clone(), sell.clone(), next_fill.clone()],)
+                .unwrap(),
+            vec![next_fill.clone()]
+        );
+        assert_eq!(
+            select_capture_fills(&successor, &[buy.clone(), sell.clone()]),
+            Err(LedgerContinuityError::FeeMismatch)
+        );
+        let mut no_new_fills = successor.clone();
+        no_new_fills.ledger = Some(opening_evidence.clone());
+        no_new_fills.fill_observation_prefixes = None;
+        assert!(
+            select_capture_fills(&no_new_fills, &[buy.clone(), sell.clone()])
+                .unwrap()
+                .is_empty(),
+            "a later boundary with no new fills must accept the cumulative baseline rows",
+        );
+        assert_eq!(
+            select_capture_fills(
+                &successor,
+                &[
+                    buy.clone(),
+                    sell.clone(),
+                    next_fill.clone(),
+                    next_fill.clone()
+                ],
+            ),
+            Err(LedgerContinuityError::FeeMismatch)
+        );
+        let mut unrelated = next_fill.clone();
+        unrelated.id = FillId(Uuid::new_v4());
+        assert_eq!(
+            select_capture_fills(&successor, &[buy.clone(), sell.clone(), unrelated]),
+            Err(LedgerContinuityError::FeeMismatch)
+        );
+
+        // The coherent OMS snapshot is cumulative. The opening ledger has
+        // already accounted for the predecessor's buy/sell fills, so only
+        // the successor's prefixed fill is replayed from its opening snapshot.
+        let successor_fills =
+            select_capture_fills(&successor, &[buy.clone(), sell.clone(), next_fill.clone()])
+                .unwrap();
+        compare_restored_ledger_handoff(&predecessor, &successor, &instruments, &successor_fills)
+            .unwrap();
+        let restored_capture = restore_captured_ledger_candidate(
             &successor,
             &instruments,
             std::slice::from_ref(&next_fill),
         )
         .unwrap();
+        assert_eq!(
+            restored_capture.inspect_evidence().unwrap(),
+            *successor.ledger.as_ref().unwrap(),
+        );
+
+        let mut missing_opening = successor.clone();
+        missing_opening.opening_ledger = None;
+        assert!(matches!(
+            restore_captured_ledger_candidate(
+                &missing_opening,
+                &instruments,
+                std::slice::from_ref(&next_fill)
+            ),
+            Err(LedgerContinuityError::CapturedLedgerMismatch)
+        ));
+
+        let mut invalid_receipt = successor.clone();
+        invalid_receipt.receipt.through.ordinal += 1;
+        assert!(matches!(
+            restore_captured_ledger_candidate(
+                &invalid_receipt,
+                &instruments,
+                std::slice::from_ref(&next_fill)
+            ),
+            Err(LedgerContinuityError::CapturedLedgerMismatch)
+        ));
+
+        let mut missing_fill_prefix = successor.clone();
+        missing_fill_prefix.fill_observation_prefixes = None;
+        assert!(matches!(
+            restore_captured_ledger_candidate(
+                &missing_fill_prefix,
+                &instruments,
+                std::slice::from_ref(&next_fill)
+            ),
+            Err(LedgerContinuityError::FeeMismatch)
+        ));
+
+        let mut changed_closing = successor.clone();
+        changed_closing.ledger.as_mut().unwrap().balances[0].1 += dec!(1);
+        assert!(matches!(
+            restore_captured_ledger_candidate(
+                &changed_closing,
+                &instruments,
+                std::slice::from_ref(&next_fill)
+            ),
+            Err(LedgerContinuityError::ApplicationMismatch)
+        ));
+
+        let wrong_instrument = Instrument {
+            symbol: "ETHUSDT".into(),
+            ..instruments[0].clone()
+        };
+        assert!(matches!(
+            restore_captured_ledger_candidate(
+                &successor,
+                &[wrong_instrument],
+                std::slice::from_ref(&next_fill)
+            ),
+            Err(LedgerContinuityError::Execution)
+        ));
 
         let mut changed = successor.clone();
         changed.ledger.as_mut().unwrap().balances[0].1 += dec!(1);
@@ -865,7 +1069,7 @@ mod tests {
                 &predecessor,
                 &missing_prefix,
                 &instruments,
-                std::slice::from_ref(&next_fill),
+                &[buy.clone(), sell.clone(), next_fill.clone()],
             ),
             Err(LedgerContinuityError::FeeMismatch),
         );

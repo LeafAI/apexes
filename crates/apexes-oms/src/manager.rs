@@ -360,6 +360,45 @@ impl OrderManager {
         result
     }
 
+    /// Read-only preflight of the exact coherent recovery snapshot. This uses
+    /// the same reconciled delivery/OMS preconditions as the one-time claim but
+    /// does not consume either durable startup claim or mutate manager state.
+    pub async fn inspect_coherent_strategy_startup(
+        &mut self,
+        previous: &apexes_strategy::checkpoint::CheckpointReceipt,
+        expected: &crate::CoherentCheckpointReceipt,
+        owner_sha256: &str,
+        ems_postgres_url: &str,
+    ) -> Result<crate::CoherentRecoverySnapshot, crate::CheckpointStoreError> {
+        let delivery_matches_boundary = self.fill_delivery.as_ref().is_some_and(|delivery| {
+            delivery.recovered_checkpoint == expected.fill_sequence
+                && delivery.checkpoint == expected.fill_sequence
+                && delivery.notification_checkpoint == expected.fill_sequence
+                && delivery.recovered_terminal_checkpoint == expected.terminal_sequence
+                && delivery.terminal_checkpoint == expected.terminal_sequence
+                && !delivery.failed
+                && !delivery.notification_failed
+                && !delivery.terminal_failed
+                && delivery.pending.is_none()
+                && delivery.notification_pending.is_none()
+                && delivery.terminal_pending.is_none()
+                && !delivery.dirty
+        });
+        let ready = self.kill_switch.as_ref().is_some_and(|gate| {
+            gate.phase() == Some(crate::SessionPhase::Reconciling) && !gate.is_engaged()
+        }) && delivery_matches_boundary
+            && self.open_orders.is_empty()
+            && self.spot_reservations.is_empty()
+            && !self.reservation_breached
+            && self.spot_scope.is_some();
+        if !ready {
+            return Err(crate::CheckpointStoreError::StartupPhase);
+        }
+        self.store
+            .inspect_coherent_recovery(previous, expected, owner_sha256, ems_postgres_url)
+            .await
+    }
+
     /// Claim an independently selected coherent checkpoint after exchange
     /// reconciliation and inventory-baseline reconstruction. Unlike opening
     /// startup, this admits historical execution only when the manager's

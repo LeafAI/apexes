@@ -73,12 +73,58 @@ use std::sync::Arc;
 /// (real fills have no "queue position model"). See
 /// [`UnifiedLoopConfig::funding_rate_bps`] for the one funding-related
 /// exception.
+fn validate_restored_initial_ledger(
+    instruments: &[Instrument],
+    initial_balances: &HashMap<String, Decimal>,
+    initial_positions: &HashMap<String, Position>,
+    restored: &PortfolioLedger,
+) -> Result<(), ApexesError> {
+    let evidence =
+        restored
+            .inspect_evidence()
+            .map_err(|error| ApexesError::InvalidBacktestConfig {
+                reason: format!("restored initial ledger evidence is invalid: {error}"),
+            })?;
+    let mut expected_scope = instruments
+        .iter()
+        .map(|instrument| (instrument.venue, instrument.symbol.clone()))
+        .collect::<Vec<_>>();
+    expected_scope.sort_by(|left, right| left.1.cmp(&right.1));
+    let balances_match = restored.balances().iter().all(|(asset, amount)| {
+        initial_balances
+            .get(asset)
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+            == *amount
+    }) && initial_balances.iter().all(|(asset, amount)| {
+        restored
+            .balances()
+            .get(asset)
+            .copied()
+            .unwrap_or(Decimal::ZERO)
+            == *amount
+    });
+    if evidence.scope != expected_scope
+        || !balances_match
+        || restored.positions() != initial_positions
+    {
+        return Err(ApexesError::InvalidBacktestConfig {
+            reason: "restored initial ledger differs from independently reconciled scope, balances, or positions".into(),
+        });
+    }
+    Ok(())
+}
+
 pub struct UnifiedLoopConfig {
     pub instruments: Vec<Instrument>,
     pub initial_balances: HashMap<String, Decimal>,
     /// Pre-existing positions to seed the ledger with (live startup
     /// recovery from the exchange). Empty for backtest/paper.
     pub initial_positions: HashMap<String, Position>,
+    /// Fully reconstructed retained Spot ledger for a qualified live restart.
+    /// When present, balances and positions must match the independently
+    /// reconciled startup snapshot; otherwise a fresh ledger is constructed.
+    pub initial_ledger: Option<PortfolioLedger>,
     /// Funding rate (in basis points) for open leveraged positions;
     /// `None` disables funding settlement entirely.
     ///
@@ -136,7 +182,7 @@ pub struct UnifiedLoopConfig {
 /// authorize live startup, order admission, or durable recovery claims.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_unified_event_loop_with_ledger_restore_snapshot(
-    config: UnifiedLoopConfig,
+    mut config: UnifiedLoopConfig,
     market_events: impl Stream<Item = MarketEvent> + Unpin,
     clock: BacktestClock,
     executor: Arc<dyn OrderExecutor>,
@@ -149,7 +195,10 @@ pub async fn run_unified_event_loop_with_ledger_restore_snapshot(
     snapshot: &crate::ledger_restore::LedgerRestoreSnapshot,
     observations: Option<&mut Option<crate::observation_receipt::CapturedObservations>>,
 ) -> Result<BacktestReport, ApexesError> {
-    if !config.initial_balances.is_empty() || !config.initial_positions.is_empty() {
+    if config.initial_ledger.is_some()
+        || !config.initial_balances.is_empty()
+        || !config.initial_positions.is_empty()
+    {
         return Err(ApexesError::InvalidBacktestConfig {
             reason: "restored ledger cannot be combined with initial balance or position seeds"
                 .into(),
@@ -171,7 +220,10 @@ pub async fn run_unified_event_loop_with_ledger_restore_snapshot(
             reason: "ledger restore snapshot does not match the configured instrument scope or evidence contract".into(),
         }
     })?;
-    run_unified_event_loop_with_attribution_and_initial_ledger(
+    config.initial_balances = ledger.balances().clone();
+    config.initial_positions = ledger.positions().clone();
+    config.initial_ledger = Some(ledger);
+    run_unified_event_loop_with_attribution(
         config,
         market_events,
         clock,
@@ -190,7 +242,6 @@ pub async fn run_unified_event_loop_with_ledger_restore_snapshot(
         None,
         None,
         None,
-        Some(ledger),
     )
     .await
 }
@@ -707,7 +758,7 @@ fn completed_parent_callbacks(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_unified_event_loop_with_attribution(
-    config: UnifiedLoopConfig,
+    mut config: UnifiedLoopConfig,
     market_events: impl Stream<Item = MarketEvent> + Unpin,
     clock: BacktestClock,
     executor: Arc<dyn OrderExecutor>,
@@ -726,6 +777,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
     diagnostic: Option<&mut dyn crate::periodic_capture::FinalStopDiagnostic>,
     timer_output: Option<TimerOutput<'_>>,
 ) -> Result<BacktestReport, ApexesError> {
+    let initial_ledger = config.initial_ledger.take();
     run_unified_event_loop_with_attribution_and_initial_ledger(
         config,
         market_events,
@@ -745,7 +797,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
         periodic,
         diagnostic,
         timer_output,
-        None,
+        initial_ledger,
     )
     .await
 }
@@ -782,7 +834,15 @@ pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
     // strategy's PnL is separated from. Taken here, before any fill moves a
     // balance (the start equity is fixed after the first event's fills).
     let (starting_balances, mut ledger) = match initial_ledger {
-        Some(ledger) => (ledger.balances().clone(), ledger),
+        Some(ledger) => {
+            validate_restored_initial_ledger(
+                &config.instruments,
+                &config.initial_balances,
+                &config.initial_positions,
+                &ledger,
+            )?;
+            (ledger.balances().clone(), ledger)
+        }
         None => {
             let balances = config.initial_balances.clone();
             let ledger =
@@ -3248,6 +3308,87 @@ mod tests {
     }
 
     #[test]
+    fn restored_initial_ledger_requires_exact_scope_balances_and_positions() {
+        let mut config = unified_loop_config(dec!(1000), None, HashMap::new());
+        config.instruments = vec![spot_btcusdt()];
+        let instruments: HashMap<String, Instrument> = config
+            .instruments
+            .iter()
+            .cloned()
+            .map(|instrument| (instrument.symbol.clone(), instrument))
+            .collect();
+        let valid = PortfolioLedger::new(
+            instruments.clone(),
+            HashMap::from([("USDT".to_string(), dec!(1000))]),
+        );
+        validate_restored_initial_ledger(
+            &config.instruments,
+            &config.initial_balances,
+            &config.initial_positions,
+            &valid,
+        )
+        .unwrap();
+
+        let wrong_balance = PortfolioLedger::new(
+            instruments,
+            HashMap::from([("USDT".to_string(), dec!(999))]),
+        );
+        assert!(
+            validate_restored_initial_ledger(
+                &config.instruments,
+                &config.initial_balances,
+                &config.initial_positions,
+                &wrong_balance,
+            )
+            .is_err()
+        );
+
+        let wrong_scope = PortfolioLedger::new(
+            HashMap::from([(
+                "ETHUSDT".to_string(),
+                Instrument {
+                    symbol: "ETHUSDT".into(),
+                    asset_class: AssetClass::Spot,
+                    ..btcusdt_perpetual_instrument()
+                },
+            )]),
+            HashMap::from([("USDT".to_string(), dec!(1000))]),
+        );
+        assert!(
+            validate_restored_initial_ledger(
+                &config.instruments,
+                &config.initial_balances,
+                &config.initial_positions,
+                &wrong_scope,
+            )
+            .is_err()
+        );
+
+        let mut wrong_positions = unified_loop_config(dec!(1000), None, HashMap::new());
+        wrong_positions.instruments = vec![spot_btcusdt()];
+        wrong_positions.initial_positions.insert(
+            "BTCUSDT".into(),
+            Position {
+                symbol: "BTCUSDT".into(),
+                quantity: dec!(1),
+                average_entry_price: dec!(100),
+                leverage: None,
+                margin_mode: None,
+                allocated_margin: Decimal::ZERO,
+            },
+        );
+        assert!(
+            validate_restored_initial_ledger(
+                &wrong_positions.instruments,
+                &wrong_positions.initial_balances,
+                &wrong_positions.initial_positions,
+                &valid,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn supplemental_duplicate_and_refused_execution_are_not_counted_twice_or_as_applied() {
         let accepted = live_fill(Side::Buy, dec!(0.5), Decimal::ZERO, "USDT");
         let refused = live_fill(Side::Buy, dec!(10), Decimal::ZERO, "USDT");
@@ -3718,6 +3859,7 @@ mod tests {
             instruments: vec![btcusdt_perpetual_instrument()],
             initial_balances,
             initial_positions: HashMap::new(),
+            initial_ledger: None,
             funding_rate_bps,
             risk_free_return: Decimal::ZERO,
             risk_checker: None,
@@ -5047,6 +5189,7 @@ mod tests {
             instruments: vec![btcusdt_perpetual_instrument()],
             initial_balances,
             initial_positions: HashMap::new(),
+            initial_ledger: None,
             funding_rate_bps: None,
             risk_free_return: Decimal::ZERO,
             risk_checker: None,
@@ -5093,6 +5236,7 @@ mod tests {
             instruments: vec![btcusdt_perpetual_instrument()],
             initial_balances,
             initial_positions: HashMap::new(),
+            initial_ledger: None,
             funding_rate_bps: None,
             risk_free_return: Decimal::ZERO,
             risk_checker: None,
@@ -5390,6 +5534,7 @@ mod tests {
             instruments: vec![instrument],
             initial_balances: HashMap::new(),
             initial_positions: HashMap::new(),
+            initial_ledger: None,
             initial_prices: HashMap::from([("BTCUSDT".to_string(), dec!(40000))]),
             funding_rate_bps: None,
             risk_free_return: Decimal::ZERO,
@@ -5444,6 +5589,7 @@ mod tests {
             instruments: vec![instrument.clone()],
             initial_balances: HashMap::new(),
             initial_positions: HashMap::new(),
+            initial_ledger: None,
             initial_prices: HashMap::new(),
             funding_rate_bps: None,
             risk_free_return: Decimal::ZERO,
