@@ -471,6 +471,7 @@ jobs:
           cargo build --locked -p apexes-engine --bin futures-demo-operator
           python3 -B scripts/qualify_futures_demo_binary_evidence.py --binary target/debug/futures-demo-operator
           python3 -B scripts/qualify_futures_demo_native.py --binary target/debug/futures-demo-operator
+          python3 -B scripts/qualify_futures_demo_runtime_grants.py --ci-binary target/debug/futures-demo-operator
       - name: Qualify actual synthetic OTLP HTTP exporter
         shell: bash
         run: |
