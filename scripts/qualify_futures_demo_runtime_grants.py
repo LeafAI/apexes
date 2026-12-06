@@ -236,13 +236,13 @@ class Fixture:
                 "staged recovery changed journal or privileges")
         return report
 
-    def refuse_audit(self, epoch, session, expected):
+    def refuse_audit(self, epoch, session, expected, action="audit-recovery"):
         binary, directory, selected, env = self.real
         runtime_env = {"APEXES_FUTURES_DEMO_DATABASE_URL":
                        env["APEXES_FUTURES_DEMO_DATABASE_URL"]}
         before = self.recovery_snapshot()
         acl = self.acl()
-        args = ["audit-recovery", *selected[:9], "--confirm-epoch", str(epoch),
+        args = [action, *selected[:9], "--confirm-epoch", str(epoch),
                 "--confirm-session-id", session]
         out, err, _ = q.run(binary, directory, args, 1, runtime_env)
         require(not out and expected.encode() in err, "audit admission refusal")
@@ -304,6 +304,10 @@ class Fixture:
         self.refuse_audit(2, session, "original unresolved epoch/session confirmation differs")
         self.refuse_audit(1, str(uuid.uuid4()), "original unresolved epoch/session confirmation differs")
         self.refuse_audit(1, session, "missing APEXES_FUTURES_DEMO_API_KEY")
+        self.refuse_audit(2, session, "original unresolved epoch/session confirmation differs",
+                          "audit-recovery-income")
+        self.refuse_audit(1, session, "missing APEXES_FUTURES_DEMO_API_KEY",
+                          "audit-recovery-income")
 
         require(Decimal(report["signed_quantity"]) == Decimal("0.01")
                 and Decimal(report["realized_pnl_usdt"]) == 0
