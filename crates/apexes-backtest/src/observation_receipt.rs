@@ -620,6 +620,10 @@ impl CapturedObservations {
         }
         if let Some(funding) = &self.funding_settlements {
             funding.validate_for_scope(self.receipt.through.observed_at, Some(&self.scope))?;
+            funding.validate_application_prefixes(
+                &self.records,
+                self.fill_observation_prefixes.as_deref(),
+            )?;
         }
         if let Some(ledger) = &self.ledger {
             ledger.validate(&self.scope)?;
@@ -1063,6 +1067,11 @@ pub(crate) struct ObservationCapture {
 }
 
 impl ObservationCapture {
+    /// Number of completed market observations before the event currently being processed.
+    pub(crate) fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
     pub(crate) fn new(
         predecessor: StateCursor,
         clock: ObservationClock,
@@ -1608,6 +1617,8 @@ mod tests {
             settlements: vec![FundingSettlement {
                 boundary: at(0),
                 observed_at: at(1),
+                applied_fills: Some(0),
+                observation_index: Some(0),
                 movement: FundingMovement {
                     symbol: "BTCUSDT".into(),
                     venue: Venue::Binance,

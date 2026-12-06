@@ -33,10 +33,23 @@ pub struct FundingMovement {
     pub balance_delta: Decimal,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FundingApplicationPrefix {
+    pub applied_fills: usize,
+    pub observation_index: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundingSettlement {
     pub boundary: DateTime<Utc>,
     pub observed_at: DateTime<Utc>,
+    /// Exact number of fills already applied when this settlement was recorded.
+    /// Absent on legacy reports that did not retain an observation capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_fills: Option<usize>,
+    /// Zero-based completed-observation record index for the settlement event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_index: Option<usize>,
     #[serde(flatten)]
     pub movement: FundingMovement,
 }
@@ -296,6 +309,7 @@ pub(crate) fn settle(
     cost_model: &CostModel,
     boundary: DateTime<Utc>,
     observed_at: DateTime<Utc>,
+    application: Option<FundingApplicationPrefix>,
     report: Option<&mut FundingReport>,
 ) -> Result<(), ApexesError> {
     let movements = match report.as_ref().and_then(|r| r.observed_policy.as_ref()) {
@@ -326,6 +340,8 @@ pub(crate) fn settle(
             .extend(movements.into_iter().map(|movement| FundingSettlement {
                 boundary,
                 observed_at,
+                applied_fills: application.map(|prefix| prefix.applied_fills),
+                observation_index: application.map(|prefix| prefix.observation_index),
                 movement,
             }));
     }

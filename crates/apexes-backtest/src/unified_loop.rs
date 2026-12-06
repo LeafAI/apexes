@@ -1296,7 +1296,20 @@ pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
                     // this observed event, not orders that will arrive on it.
                     let boundary = last_funding_boundary(timestamp);
                     if last_funding_settlement != Some(boundary) {
-                        crate::funding_attribution::settle(&mut ledger, &mark_prices, &funding_cost_model, boundary, timestamp, funding_report.as_mut())?;
+                        crate::funding_attribution::settle(
+                            &mut ledger,
+                            &mark_prices,
+                            &funding_cost_model,
+                            boundary,
+                            timestamp,
+                            observation_capture.as_ref().map(|capture| {
+                                crate::funding_attribution::FundingApplicationPrefix {
+                                    applied_fills: all_fills.len(),
+                                    observation_index: capture.record_count(),
+                                }
+                            }),
+                            funding_report.as_mut(),
+                        )?;
                         last_funding_settlement = Some(boundary);
                     }
                     // Sample current marked equity once before matching.
@@ -1505,7 +1518,20 @@ pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
                 // one new boundary.
                 let current_funding_boundary = last_funding_boundary(timestamp);
                 if last_funding_settlement != Some(current_funding_boundary) {
-                    crate::funding_attribution::settle(&mut ledger, &mark_prices, &funding_cost_model, current_funding_boundary, timestamp, funding_report.as_mut())?;
+                    crate::funding_attribution::settle(
+                        &mut ledger,
+                        &mark_prices,
+                        &funding_cost_model,
+                        current_funding_boundary,
+                        timestamp,
+                        observation_capture.as_ref().map(|capture| {
+                            crate::funding_attribution::FundingApplicationPrefix {
+                                applied_fills: all_fills.len(),
+                                observation_index: capture.record_count(),
+                            }
+                        }),
+                        funding_report.as_mut(),
+                    )?;
                     last_funding_settlement = Some(current_funding_boundary);
                 }
 
