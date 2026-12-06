@@ -1939,6 +1939,9 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                         let mut captured=capture.clone().finish(cursor).map_err(|_|R::CaptureFailed)?;
                         captured.opening_risk=opening_risk.clone();
                         captured.ledger=Some(ledger.inspect_evidence().map_err(|_|R::CaptureFailed)?);
+                        captured.funding_settlements = funding_report.as_ref().map(|report|
+                            crate::funding_evidence::FundingSettlementEvidence::from_report(report, cursor.observed_at)
+                        ).transpose().map_err(|_| R::CaptureFailed)?;
                         captured.registered_risk=risk_checker.as_ref().map(|c|c.inspect_registered_state()).transpose().map_err(|_|R::CaptureFailed)?;
                         captured.market_monitor=market_condition_monitor.as_ref().map(|(_,_,m)|m.inspect_checkpoint()).transpose().map_err(|_|R::CaptureFailed)?;
                         if !config.margin_tiers.is_empty() {
@@ -2302,6 +2305,18 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     reason: format!("ledger evidence capture refused: {error}"),
                 }
             })?);
+            capture.funding_settlements = funding_report
+                .as_ref()
+                .map(|report| {
+                    crate::funding_evidence::FundingSettlementEvidence::from_report(
+                        report,
+                        cursor.observed_at,
+                    )
+                })
+                .transpose()
+                .map_err(|error| ApexesError::InvalidBacktestConfig {
+                    reason: format!("funding settlement evidence capture refused: {error}"),
+                })?;
 
             capture.registered_risk = risk_checker
                 .as_ref()

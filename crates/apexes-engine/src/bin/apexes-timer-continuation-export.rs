@@ -203,6 +203,7 @@ mod tests {
             margin_monitor_unqualified: false,
             market_monitor: None,
             margin_tiers: None,
+            funding_settlements: None,
             ledger: Some(apexes_backtest::ledger_evidence::LedgerEvidence {
                 version: 1,
                 scope: scope(),
