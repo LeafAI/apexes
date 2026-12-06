@@ -417,6 +417,22 @@ impl OpeningRiskSnapshot {
     }
 }
 
+/// Actual opening ledger snapshot taken before the first market or
+/// supplemental event is consumed. This is a read-only continuity witness,
+/// not a restore format or proof of external account state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpeningLedgerSnapshot {
+    pub captured_at: chrono::DateTime<chrono::Utc>,
+    pub ledger: crate::ledger_evidence::LedgerEvidence,
+}
+
+impl OpeningLedgerSnapshot {
+    fn validate(&self, scope: &[(Venue, String)]) -> Result<(), ObservationError> {
+        self.ledger.validate(scope)
+    }
+}
+
 /// Actual loop-local observations returned only after the existing
 /// checkpoint publication has acknowledged success. Coverage remains
 /// partial; this cannot prove upstream completeness or risk restoration.
@@ -444,6 +460,9 @@ pub struct CapturedObservations {
     /// Actual basic loop-local ledger maps; absent on legacy receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger: Option<crate::ledger_evidence::LedgerEvidence>,
+    /// Actual ledger state before the first event; absent on legacy captures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_ledger: Option<OpeningLedgerSnapshot>,
     /// Actual applied-fill order and observation prefix, absent on legacy captures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_observation_prefixes: Option<Vec<FillObservationPrefix>>,
@@ -540,6 +559,34 @@ impl CapturedObservations {
         Ok(())
     }
 
+    /// Require exact closing-to-opening ledger continuity between adjacent
+    /// captures. This compares independently retained snapshots; it does not
+    /// prove that either snapshot reflects an exchange account or authorize restore.
+    pub fn qualify_ledger_handoff(
+        &self,
+        successor: &CapturedObservations,
+    ) -> Result<(), ObservationError> {
+        self.validate()?;
+        successor.validate()?;
+        let closing = self.ledger.as_ref().ok_or(ObservationError::Mismatch)?;
+        let closed_at = self
+            .closing_risk_captured_at
+            .ok_or(ObservationError::Mismatch)?;
+        let opening = successor
+            .opening_ledger
+            .as_ref()
+            .ok_or(ObservationError::Mismatch)?;
+        if self.scope != successor.scope
+            || self.receipt.clock != successor.receipt.clock
+            || self.receipt.through != successor.receipt.predecessor
+            || closing != &opening.ledger
+            || opening.captured_at < closed_at
+        {
+            return Err(ObservationError::Mismatch);
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), ObservationError> {
         self.receipt.verify(&self.scope, &self.records)?;
         if let Some(opening) = &self.opening_risk {
@@ -549,6 +596,21 @@ impl CapturedObservations {
             && closing < opening.captured_at
         {
             return Err(ObservationError::Time);
+        }
+        if let Some(opening) = &self.opening_ledger {
+            opening.validate(&self.scope)?;
+            let closing = self
+                .closing_risk_captured_at
+                .ok_or(ObservationError::Mismatch)?;
+            if self.ledger.is_none()
+                || opening.captured_at > closing
+                || self
+                    .opening_risk
+                    .as_ref()
+                    .is_some_and(|risk| opening.captured_at < risk.captured_at)
+            {
+                return Err(ObservationError::Time);
+            }
         }
         if let Some(funding) = &self.funding_settlements {
             funding.validate_for_scope(self.receipt.through.observed_at, Some(&self.scope))?;
@@ -1214,6 +1276,7 @@ impl ObservationCapture {
             margin_tiers: None,
             funding_settlements: None,
             ledger: None,
+            opening_ledger: None,
             fill_observation_prefixes: self.fill_observation_prefixes,
             opening_risk: None,
             closing_risk_captured_at: None,
@@ -1258,6 +1321,168 @@ mod tests {
     }
     fn scope() -> Vec<(Venue, String)> {
         vec![(Venue::Binance, "BTCUSDT".into())]
+    }
+
+    fn sample_ledger(balance: rust_decimal::Decimal) -> crate::ledger_evidence::LedgerEvidence {
+        crate::ledger_evidence::LedgerEvidence {
+            version: 1,
+            scope: scope(),
+            balances: vec![("USDT".into(), balance)],
+            positions: vec![],
+            realized_pnl: vec![],
+            fee_valuation: None,
+        }
+    }
+
+    fn captured_range(
+        from: u64,
+        from_time: i64,
+        through: u64,
+        through_time: i64,
+    ) -> CapturedObservations {
+        let mut capture = ObservationCapture::new(
+            cursor(from, from_time),
+            ObservationClock::ConsumerUtc,
+            scope(),
+        );
+        let item = trade(through, through_time, through_time);
+        capture.record(item.cursor, &item.event).unwrap();
+        capture.finish(item.cursor).unwrap()
+    }
+
+    #[test]
+    fn adjacent_captures_require_exact_closing_to_opening_ledger_handoff() {
+        let ledger = sample_ledger(dec!(100));
+        let mut predecessor = captured_range(10, 0, 11, 1);
+        predecessor.ledger = Some(ledger.clone());
+        predecessor.opening_ledger = Some(OpeningLedgerSnapshot {
+            captured_at: at(0),
+            ledger: sample_ledger(dec!(125)),
+        });
+        predecessor.closing_risk_captured_at = Some(at(2));
+
+        let mut successor = captured_range(11, 1, 12, 2);
+        successor.opening_ledger = Some(OpeningLedgerSnapshot {
+            captured_at: at(3),
+            ledger: ledger.clone(),
+        });
+        successor.ledger = Some(sample_ledger(dec!(110)));
+        successor.closing_risk_captured_at = Some(at(4));
+        predecessor.qualify_ledger_handoff(&successor).unwrap();
+
+        let bytes = successor.encode_durable().unwrap();
+        assert_eq!(
+            CapturedObservations::decode_durable(&bytes, cursor(11, 1), cursor(12, 2)).unwrap(),
+            successor
+        );
+
+        let mut changed_balance = successor.clone();
+        changed_balance
+            .opening_ledger
+            .as_mut()
+            .unwrap()
+            .ledger
+            .balances[0]
+            .1 = dec!(99);
+        assert!(
+            predecessor
+                .qualify_ledger_handoff(&changed_balance)
+                .is_err()
+        );
+
+        let mut changed_position = successor.clone();
+        changed_position
+            .opening_ledger
+            .as_mut()
+            .unwrap()
+            .ledger
+            .positions
+            .push(apexes_strategy::Position {
+                symbol: "BTCUSDT".into(),
+                quantity: rust_decimal::Decimal::ZERO,
+                average_entry_price: rust_decimal::Decimal::ZERO,
+                leverage: None,
+                margin_mode: None,
+                allocated_margin: rust_decimal::Decimal::ZERO,
+            });
+        assert!(
+            predecessor
+                .qualify_ledger_handoff(&changed_position)
+                .is_err()
+        );
+
+        let mut changed_realized = successor.clone();
+        changed_realized
+            .opening_ledger
+            .as_mut()
+            .unwrap()
+            .ledger
+            .realized_pnl = vec![("BTCUSDT".into(), dec!(1))];
+        assert!(
+            predecessor
+                .qualify_ledger_handoff(&changed_realized)
+                .is_err()
+        );
+
+        let mut early_open = successor.clone();
+        early_open.opening_ledger.as_mut().unwrap().captured_at = at(1);
+        assert!(predecessor.qualify_ledger_handoff(&early_open).is_err());
+
+        let mut missing_open = successor.clone();
+        missing_open.opening_ledger = None;
+        assert!(predecessor.qualify_ledger_handoff(&missing_open).is_err());
+
+        let mut missing_close = predecessor.clone();
+        missing_close.ledger = None;
+        assert!(missing_close.qualify_ledger_handoff(&successor).is_err());
+
+        let mut missing_close_time = predecessor.clone();
+        missing_close_time.closing_risk_captured_at = None;
+        assert!(
+            missing_close_time
+                .qualify_ledger_handoff(&successor)
+                .is_err()
+        );
+
+        let mut wrong_cursor = captured_range(12, 1, 13, 3);
+        wrong_cursor.opening_ledger = successor.opening_ledger.clone();
+        assert!(predecessor.qualify_ledger_handoff(&wrong_cursor).is_err());
+    }
+
+    #[test]
+    fn opening_ledger_snapshot_rejects_wrong_scope_and_invalid_capture_time() {
+        let mut captured = captured_range(10, 0, 11, 1);
+        captured.ledger = Some(sample_ledger(dec!(100)));
+        captured.opening_ledger = Some(OpeningLedgerSnapshot {
+            captured_at: at(2),
+            ledger: sample_ledger(dec!(100)),
+        });
+        captured.closing_risk_captured_at = Some(at(3));
+        assert!(captured.encode_durable().is_ok());
+
+        let mut wrong_scope = captured.clone();
+        wrong_scope.opening_ledger.as_mut().unwrap().ledger.scope[0].1 = "ETHUSDT".into();
+        assert!(wrong_scope.encode_durable().is_err());
+
+        let mut after_close = captured.clone();
+        after_close.opening_ledger.as_mut().unwrap().captured_at = at(4);
+        assert!(after_close.encode_durable().is_err());
+
+        let mut missing_close = captured.clone();
+        missing_close.ledger = None;
+        assert!(missing_close.encode_durable().is_err());
+
+        let mut missing_close_time = captured.clone();
+        missing_close_time.closing_risk_captured_at = None;
+        assert!(missing_close_time.encode_durable().is_err());
+
+        let mut opening_after_risk = captured;
+        opening_after_risk.opening_risk = Some(OpeningRiskSnapshot {
+            captured_at: at(3),
+            registered_risk: None,
+            market_monitor: None,
+        });
+        assert!(opening_after_risk.encode_durable().is_err());
     }
 
     #[test]
