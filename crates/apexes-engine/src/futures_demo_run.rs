@@ -479,10 +479,10 @@ pub async fn run_demo_strategy<S: Strategy + 'static>(
     let last_snapshot = session.operator_snapshot();
     lifecycle.stop();
     // Never advertise a release before it actually succeeds.
-    if result == DemoDrainResult::ReadOnlyReleased {
-        if let Err(error) = session.finish_read_only().await {
-            result = DemoDrainResult::Failed(error);
-        }
+    if result == DemoDrainResult::ReadOnlyReleased
+        && let Err(error) = session.finish_read_only().await
+    {
+        result = DemoDrainResult::Failed(error);
     }
     Ok(DemoRunReport {
         reason,
