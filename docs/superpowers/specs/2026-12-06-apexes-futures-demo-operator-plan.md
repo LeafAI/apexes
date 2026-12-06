@@ -51,8 +51,14 @@ qualify strategy behavior, performance, callbacks or checkpoint state.
     scripts/run-futures-demo-operator.sh plan demo.json
     scripts/run-futures-demo-operator.sh inspect-db migration
     scripts/run-futures-demo-operator.sh inspect-db runtime
-    scripts/run-futures-demo-operator.sh provision demo.json
-    scripts/run-futures-demo-operator.sh observe demo.json
+    scripts/run-futures-demo-operator.sh provision demo.json <COMMON_CONFIRMATIONS> --confirm-migration-db-sha256 REVIEWED_MIGRATION_DB_SHA256
+    scripts/run-futures-demo-operator.sh observe demo.json <COMMON_CONFIRMATIONS>
+
+COMMON_CONFIRMATIONS denotes all four explicit flags:
+--confirm-product binance-usdm-demo, --confirm-owner-sha256,
+--confirm-runtime-db-sha256 and --confirm-plan-sha256, using independently
+reviewed digests. See the setup confirmation specification. Provision
+also requires the independently reviewed migration database digest.
 
 plan is entirely offline, with no database or exchange request.
 inspect-db reads the selected dedicated connection fingerprint only;

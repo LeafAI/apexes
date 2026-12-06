@@ -55,4 +55,23 @@ bash "$WRAPPER" check-runtime 'config files/plan.json' --confirm-plan-sha256 exa
 mapfile -t args < "$APEXES_TEST_ARGV"
 [[ "${args[7]}" == check-runtime && "${args[8]}" == "$TMP/config files/plan.json" ]]
 [[ "${args[9]}" == --confirm-plan-sha256 && "${args[10]}" == exact-bytes ]]
+setup_flags=(--confirm-product binance-usdm-demo --confirm-owner-sha256 owner
+    --confirm-runtime-db-sha256 runtime --confirm-plan-sha256 exact-bytes)
+refuse observe 'config files/plan.json'
+refuse provision 'config files/plan.json'
+refuse provision 'config files/plan.json' "${setup_flags[@]}"
+refuse observe 'config files/plan.json' "${setup_flags[@]}" --confirm-migration-db-sha256 migration
+refuse observe 'config files/plan.json' "${setup_flags[@]}" --confirm-plan-sha256 another
+refuse observe 'config files/plan.json' "${setup_flags[@]}" --max-orders 1
+refuse observe 'config files/plan.json' --confirm-product binance-usdm-demo
+refuse observe 'config files/plan.json' --confirm-product
+refuse provision missing.json "${setup_flags[@]}" --confirm-migration-db-sha256 migration
+bash "$WRAPPER" observe 'config files/plan.json' "${setup_flags[@]}"
+mapfile -t args < "$APEXES_TEST_ARGV"
+[[ "${args[7]}" == observe && "${args[8]}" == "$TMP/config files/plan.json" ]]
+[[ "${args[*]:9}" == "${setup_flags[*]}" ]]
+bash "$WRAPPER" provision 'config files/plan.json' "${setup_flags[@]}" --confirm-migration-db-sha256 migration
+mapfile -t args < "$APEXES_TEST_ARGV"
+[[ "${args[7]}" == provision && "${args[8]}" == "$TMP/config files/plan.json" ]]
+[[ "${args[*]:9}" == "${setup_flags[*]} --confirm-migration-db-sha256 migration" ]]
 echo 'Futures demo wrapper argument boundary passed (fake cargo)'

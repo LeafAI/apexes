@@ -8,13 +8,15 @@ use apexes_oms::{
     OrderStore,
     futures_demo_ownership::{FuturesDemoOwnershipLease, provision_futures_demo_owner_with_oms},
 };
-use clap::{Parser, Subcommand, ValueEnum};
-use serde_json::json;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{path::PathBuf, process::ExitCode};
 
 #[path = "futures_demo_operator/execute.rs"]
 mod execute;
 
+const PRODUCT: &str = "binance-usdm-demo";
 const RUNTIME_URL: &str = "APEXES_FUTURES_DEMO_DATABASE_URL";
 const MIGRATION_URL: &str = "APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL";
 const KEY: &str = "APEXES_FUTURES_DEMO_API_KEY";
@@ -40,15 +42,156 @@ enum Action {
     /// Observe a role-bound DB fingerprint; independently verify it before use.
     InspectDb { database: Database },
     /// Provision a new empty canonical schema using the migration principal.
-    Provision { config: PathBuf },
+    Provision(ProvisionArgs),
     /// Claim and verify flat startup, then finish a never-armed read-only session.
-    Observe { config: PathBuf },
+    Observe(PlanConfirmation),
     /// Validate exact plan and execution selection offline, without credentials or ownership.
     PrepareExecute(execute::ExecuteArgs),
     /// Inspect the selected runtime claim prerequisites without a durable claim or venue access.
     CheckRuntime(execute::ExecuteArgs),
     /// Explicit bounded strategy execution on the isolated demo product.
     Execute(execute::ExecuteArgs),
+}
+
+/// Common explicit admission for every action that can change durable
+/// ownership or provision a schema. No implicit confirmation from config.
+#[derive(Args)]
+struct PlanConfirmation {
+    config: PathBuf,
+    /// Must be the exact product from the independently reviewed plan.
+    #[arg(long)]
+    confirm_product: String,
+    /// Copy the owner digest from the independently reviewed offline plan.
+    #[arg(long)]
+    confirm_owner_sha256: String,
+    /// Copy the independently verified runtime database identity.
+    #[arg(long)]
+    confirm_runtime_db_sha256: String,
+    /// SHA-256 of the independently retained exact plan stdout, including newline.
+    #[arg(long)]
+    confirm_plan_sha256: String,
+}
+
+fn digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn plan_digest(plan: &FuturesDemoPlan) -> Result<String, String> {
+    let value = serde_json::to_value(&plan.summary).map_err(|_| "report encoding failed")?;
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(report_text(&value)?.as_bytes())
+    ))
+}
+
+impl PlanConfirmation {
+    fn validate(&self) -> Result<(), String> {
+        if self.confirm_product != PRODUCT
+            || !digest(&self.confirm_owner_sha256)
+            || !digest(&self.confirm_runtime_db_sha256)
+            || !digest(&self.confirm_plan_sha256)
+        {
+            return Err(
+                "explicit product and canonical owner/runtime/plan digests required".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn verify(&self, selected: &FuturesDemoPlan) -> Result<String, String> {
+        let plan_sha256 = plan_digest(selected)?;
+        if self.confirm_plan_sha256 != plan_sha256
+            || self.confirm_product != selected.summary.product
+            || self.confirm_owner_sha256 != selected.summary.owner_sha256
+            || self.confirm_owner_sha256 != selected.owner.digest()
+            || self.confirm_runtime_db_sha256 != selected.runtime_database.sha256()
+            || self.confirm_runtime_db_sha256 != selected.summary.runtime_database_sha256
+        {
+            return Err("execution confirmation differs from the validated offline plan".into());
+        }
+        Ok(plan_sha256)
+    }
+
+    async fn admit(&self) -> Result<(FuturesDemoPlan, String), String> {
+        self.validate()?;
+        let selected = plan(&self.config).await?;
+        let confirmed = self.verify(&selected)?;
+        Ok((selected, confirmed))
+    }
+}
+
+#[derive(Args)]
+struct ProvisionArgs {
+    #[command(flatten)]
+    selected: PlanConfirmation,
+    /// Independently verified migration principal/database identity.
+    #[arg(long)]
+    confirm_migration_db_sha256: String,
+}
+
+impl ProvisionArgs {
+    async fn admit(&self) -> Result<(FuturesDemoPlan, String), String> {
+        if !digest(&self.confirm_migration_db_sha256) {
+            return Err("explicit canonical migration database digest required".into());
+        }
+        let (selected, confirmed) = self.selected.admit().await?;
+        if self.confirm_migration_db_sha256 != selected.summary.migration_database_sha256
+            || self.confirm_migration_db_sha256 != selected.migration_database.sha256()
+        {
+            return Err(
+                "provision confirmation differs from the validated migration database".into(),
+            );
+        }
+        Ok((selected, confirmed))
+    }
+}
+
+/// Different receipt family from an active strategy report. A successful
+/// setup/observation never grants release, restart or execution authority.
+fn setup_identity(selected: &FuturesDemoPlan, confirmed: &str) -> Value {
+    json!({
+        "product": selected.summary.product,
+        "schema": selected.summary.schema,
+        "owner_sha256": selected.summary.owner_sha256,
+        "strategy_sha256": selected.summary.strategy_sha256,
+        "migration_database_sha256": selected.summary.migration_database_sha256,
+        "runtime_database_sha256": selected.summary.runtime_database_sha256,
+        "plan_sha256": confirmed,
+    })
+}
+
+fn provision_report(selected: &FuturesDemoPlan, confirmed: &str) -> Value {
+    json!({
+        "setup_report_version": "apexes-futures-demo-setup-v1",
+        "action": "provision",
+        "identity": setup_identity(selected, confirmed),
+        "schema": selected.summary.schema,
+        "owner_sha256": selected.summary.owner_sha256,
+        "provisioned": true,
+        "runtime_grants_required": true,
+        "strategy_execution_enabled": false,
+        "authenticated_demo_qualification_claimed": false,
+        "ownership_release_authorized": false,
+        "automatic_restart_allowed": false,
+    })
+}
+
+fn observe_report(selected: &FuturesDemoPlan, confirmed: &str) -> Value {
+    json!({
+        "setup_report_version": "apexes-futures-demo-setup-v1",
+        "action": "observe",
+        "identity": setup_identity(selected, confirmed),
+        "schema": selected.summary.schema,
+        "owner_sha256": selected.summary.owner_sha256,
+        "flat_start_verified": true,
+        "read_only_lease_released": true,
+        "strategy_execution_enabled": false,
+        "authenticated_demo_qualification_claimed": false,
+        "ownership_release_authorized": false,
+        "automatic_restart_allowed": false,
+    })
 }
 
 fn required(name: &'static str) -> Result<String, String> {
@@ -91,8 +234,8 @@ async fn run(action: Action) -> Result<u8, String> {
                 json!({"database_sha256":identity.sha256(),"source":name,"independent_verification_required":true}),
             )
         }
-        Action::Provision { config } => {
-            let selected = plan(&config).await?;
+        Action::Provision(args) => {
+            let (selected, confirmed) = args.admit().await?;
             let url = required(MIGRATION_URL)?;
             provision_futures_demo_owner_with_oms(
                 &url,
@@ -101,13 +244,10 @@ async fn run(action: Action) -> Result<u8, String> {
             )
             .await
             .map_err(|e| e.to_string())?;
-            print(
-                json!({"schema":selected.summary.schema,"owner_sha256":selected.summary.owner_sha256,
-                "provisioned":true,"runtime_grants_required":true,"strategy_execution_enabled":false}),
-            )
+            print(provision_report(&selected, &confirmed))
         }
-        Action::Observe { config } => {
-            let selected = plan(&config).await?;
+        Action::Observe(args) => {
+            let (selected, confirmed) = args.admit().await?;
             let url = required(RUNTIME_URL)?;
             let account = BinanceFuturesDemoAccount::new(required(KEY)?, required(SECRET)?)
                 .map_err(|e| e.to_string())?;
@@ -121,6 +261,9 @@ async fn run(action: Action) -> Result<u8, String> {
             )
             .await
             .map_err(|e| e.to_string())?;
+            // Capture the reviewed receipt identity before transferring policy and limits.
+            // Emit it only after successful read-only lease release.
+            let report = observe_report(&selected, &confirmed);
             let session = DemoDispatchSession::start(
                 account,
                 selected.policy,
@@ -142,10 +285,7 @@ async fn run(action: Action) -> Result<u8, String> {
             session.finish_read_only().await.map_err(|e| {
                 format!("read-only release refused; inspect original owner marker: {e}")
             })?;
-            print(
-                json!({"schema":selected.summary.schema,"owner_sha256":selected.summary.owner_sha256,
-                "flat_start_verified":true,"read_only_lease_released":true,"strategy_execution_enabled":false}),
-            )
+            print(report)
         }
         Action::PrepareExecute(args) => return execute::prepare(args).await,
         Action::CheckRuntime(args) => return execute::check_runtime(args).await,
@@ -172,7 +312,8 @@ mod tests {
     fn nontrading_actions_remain_explicit_and_trade_aliases_are_refused() {
         assert!(Cli::try_parse_from(["futures-demo-operator", "plan", "plan.json"]).is_ok());
         assert!(Cli::try_parse_from(["futures-demo-operator", "inspect-db", "runtime"]).is_ok());
-        assert!(Cli::try_parse_from(["futures-demo-operator", "observe", "plan.json"]).is_ok());
+        assert!(Cli::try_parse_from(["futures-demo-operator", "observe", "plan.json"]).is_err());
+        assert!(Cli::try_parse_from(["futures-demo-operator", "provision", "plan.json"]).is_err());
         for args in [
             vec!["futures-demo-operator"],
             vec!["futures-demo-operator", "trade", "plan.json"],
