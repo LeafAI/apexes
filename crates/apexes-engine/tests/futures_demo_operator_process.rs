@@ -588,6 +588,104 @@ fn nontrading_commands_and_credential_roles_have_no_legacy_fallback() {
 }
 
 #[test]
+fn ownership_claim_refusal_emits_bound_unknown_state_without_network_or_trading() {
+    let f = Fixture::new();
+    let mut selected = f.raw.clone();
+    selected["credential_sha256"] = json!(sha(format!("binance-usdm-demo:{FAKE_KEY}").as_bytes()));
+    f.write(&selected);
+    let plan_output = f.invoke(&f.action("plan"), &[]);
+    assert!(plan_output.status.success());
+    let plan: Value = serde_json::from_str(&plan_output.stdout).unwrap();
+    let plan_digest = sha(plan_output.stdout.as_bytes());
+    let args = f.execute(&plan);
+    // An invalid port is rejected by URL parsing. There is no external
+    // host, test database, valid connection, or exchange credential.
+    let malformed = "postgresql://fixture:synthetic_password@127.0.0.1:99999/unreachable_fixture";
+    let result = f.invoke(
+        &args,
+        &[(RUNTIME, malformed), (KEY, FAKE_KEY), (SECRET, FAKE_SECRET)],
+    );
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stderr.contains("ownership_claim_refused"));
+    assert!(result.stderr.contains("Inspect original owner marker"));
+    let report: Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(report["report_version"], "apexes-futures-demo-operator-v1");
+    assert_eq!(report["identity"]["plan_sha256"], plan_digest);
+    for field in [
+        "product",
+        "schema",
+        "owner_sha256",
+        "strategy_sha256",
+        "runtime_database_sha256",
+    ] {
+        assert_eq!(report["identity"][field], plan[field], "{field}");
+    }
+    assert_eq!(report["identity"]["market_source"], "direct");
+    assert_eq!(
+        report["identity"]["execution_contract"],
+        json!({
+            "duration_seconds":10,"drain_seconds":5,"max_orders":1,"max_market_events":10,
+            "drain_policy":"observe-only","relay_port":null
+        })
+    );
+    assert_eq!(report["stop_reason"], "ownership_claim_refused");
+    assert!(
+        report["stop_detail"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(report.get("ownership_claimed").is_some_and(Value::is_null));
+    assert_eq!(report["read_only_lease_released"], false);
+    assert_eq!(report["operator_recovery_required"], true);
+    assert_eq!(report["strategy_execution_enabled"], false);
+    assert_eq!(report["automatic_restart_allowed"], false);
+    assert_eq!(report["authenticated_demo_qualification_claimed"], false);
+    assert!(report.get("counts").is_none());
+    assert!(report.get("last_local_snapshot").is_none());
+    // A credential mismatch continues to refuse before the claim boundary.
+    f.refuse(
+        &args,
+        &[
+            (RUNTIME, malformed),
+            (KEY, "DifferentSyntheticCredential"),
+            (SECRET, FAKE_SECRET),
+        ],
+        "credential or database identity invalid",
+    );
+    // The alternate feed choice is independently pinned but never reached.
+    let mut relay = args;
+    change(&mut relay, "--market-source", "loopback-relay");
+    let port = f.listener.local_addr().unwrap().port().to_string();
+    relay.extend(["--relay-port".into(), port.clone()]);
+    change(&mut relay, "--drain-policy", "cancel-owned-order");
+    let result = f.invoke(
+        &relay,
+        &[
+            (RUNTIME, malformed),
+            (KEY, FAKE_KEY),
+            (SECRET, FAKE_SECRET),
+            (RELAY, FAKE_RELAY),
+        ],
+    );
+    assert_eq!(result.status.code(), Some(1));
+    let report: Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(report["stop_reason"], "ownership_claim_refused");
+    assert_eq!(report["identity"]["market_source"], "loopback-relay");
+    assert_eq!(
+        report["identity"]["execution_contract"]["relay_port"],
+        port.parse::<u16>().unwrap()
+    );
+    assert_eq!(
+        report["identity"]["execution_contract"]["drain_policy"],
+        "cancel-owned-order"
+    );
+    assert_eq!(report["identity"]["plan_sha256"], plan_digest);
+    assert!(report.get("ownership_claimed").is_some_and(Value::is_null));
+    assert_eq!(report["operator_recovery_required"], true);
+    assert_eq!(report["read_only_lease_released"], false);
+}
+
+#[test]
 fn relay_selection_and_credentials_are_independent_and_never_fall_back() {
     let f = Fixture::new();
     let mut args = f.execute(&f.plan());

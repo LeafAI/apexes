@@ -345,29 +345,135 @@ fn report_json(identity: &Identity, report: &DemoRunReport) -> Value {
         "exit_code":exit_status(report)})
 }
 
-fn startup_report(
-    identity: &Identity,
-    reason: &str,
-    detail: Option<&str>,
-    claimed: bool,
+/// A startup report describes only the local process boundary. A refused
+/// claim may have committed the observing marker before its acknowledgement
+/// was lost, or the original owner may already require recovery. Never
+/// turn a claim error into a positive absence or release assertion.
+#[derive(Debug)]
+enum StartupOutcome {
+    RequestedBeforeClaim,
+    ClaimRefused(String),
+    RequestedAfterClaim { released: bool },
+    SessionRefused(String),
+    RequestedAfterStartup { released: bool },
+    MarketRefused { detail: String, released: bool },
+    ExecutionRefused(String),
+}
+
+struct StartupStatus<'a> {
+    reason: &'static str,
+    detail: Option<&'a str>,
+    claimed: Option<bool>,
     released: bool,
-) -> Value {
-    json!({"report_version":REPORT_VERSION,"identity":identity.json(),"strategy_execution_enabled":false,"stop_reason":reason,
-        "stop_detail":detail,"ownership_claimed":claimed,"read_only_lease_released":released,
-        "operator_recovery_required":claimed && !released,"automatic_restart_allowed":false,
-        "authenticated_demo_qualification_claimed":false})
+    exit_code: u8,
+}
+
+impl StartupOutcome {
+    fn status(&self) -> StartupStatus<'_> {
+        let (reason, detail, claimed, released, exit_code) = match self {
+            Self::RequestedBeforeClaim => ("requested_before_claim", None, Some(false), false, 0),
+            Self::ClaimRefused(detail) => (
+                "ownership_claim_refused",
+                Some(detail.as_str()),
+                None,
+                false,
+                1,
+            ),
+            Self::RequestedAfterClaim { released } => (
+                "requested_after_claim",
+                None,
+                Some(true),
+                *released,
+                u8::from(!released),
+            ),
+            Self::SessionRefused(detail) => (
+                "session_startup_refused",
+                Some(detail.as_str()),
+                Some(true),
+                false,
+                1,
+            ),
+            Self::RequestedAfterStartup { released } => (
+                "requested_after_startup",
+                None,
+                Some(true),
+                *released,
+                u8::from(!released),
+            ),
+            Self::MarketRefused { detail, released } => (
+                "market_startup_failed",
+                Some(detail.as_str()),
+                Some(true),
+                *released,
+                1,
+            ),
+            Self::ExecutionRefused(detail) => (
+                "execution_startup_refused",
+                Some(detail.as_str()),
+                Some(true),
+                false,
+                1,
+            ),
+        };
+        StartupStatus {
+            reason,
+            detail,
+            claimed,
+            released,
+            exit_code,
+        }
+    }
+}
+
+fn startup_report(identity: &Identity, outcome: &StartupOutcome) -> (Value, u8) {
+    let status = outcome.status();
+    let inspect_original_owner = status.claimed != Some(false) && !status.released;
+    let report = json!({
+        "report_version": REPORT_VERSION,
+        "identity": identity.json(),
+        "strategy_execution_enabled": false,
+        "stop_reason": status.reason,
+        "stop_detail": status.detail,
+        "ownership_claimed": status.claimed,
+        "read_only_lease_released": status.released,
+        "operator_recovery_required": inspect_original_owner,
+        "automatic_restart_allowed": false,
+        "authenticated_demo_qualification_claimed": false,
+    });
+    (report, status.exit_code)
+}
+
+fn emit_startup(identity: &Identity, outcome: StartupOutcome) -> Result<u8, String> {
+    let (report, code) = startup_report(identity, &outcome);
+    print(report)?;
+    if code != 0 {
+        // Keep a human-readable stderr diagnostic while stdout contains a
+        // single machine-readable report. Details come from bounded typed
+        // errors, not a URL, SQL error payload, or exchange response body.
+        let status = outcome.status();
+        if let Some(detail) = status.detail {
+            eprintln!("Futures demo operator refused: {}: {detail}", status.reason);
+        } else {
+            eprintln!("Futures demo operator refused: {}", status.reason);
+        }
+        if status.claimed != Some(false) && !status.released {
+            eprintln!("Inspect original owner marker; automatic restart is not allowed.");
+        }
+    }
+    Ok(code)
 }
 
 async fn finish_unarmed(
     session: DemoDispatchSession,
     identity: &Identity,
-    reason: &str,
-    detail: Option<&str>,
-    stopped: bool,
+    market_error: Option<String>,
 ) -> Result<u8, String> {
     let released = session.finish_read_only().await.is_ok();
-    print(startup_report(identity, reason, detail, true, released))?;
-    Ok(if stopped && released { 0 } else { 1 })
+    let outcome = match market_error {
+        Some(detail) => StartupOutcome::MarketRefused { detail, released },
+        None => StartupOutcome::RequestedAfterStartup { released },
+    };
+    emit_startup(identity, outcome)
 }
 
 pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
@@ -384,34 +490,25 @@ pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
         .map_err(|e| e.to_string())?;
     let signals = StopSignals::install()?;
     if signals.requested() {
-        print(startup_report(
-            &identity,
-            "requested_before_claim",
-            None,
-            false,
-            false,
-        ))?;
-        return Ok(0);
+        return emit_startup(&identity, StartupOutcome::RequestedBeforeClaim);
     }
-    let lease = FuturesDemoOwnershipLease::claim_with_oms_baseline_writer(
+    let lease = match FuturesDemoOwnershipLease::claim_with_oms_baseline_writer(
         &url,
         &selected.runtime_database,
         &selected.owner,
     )
     .await
-    .map_err(|e| format!("ownership claim refused; inspect original owner marker: {e}"))?;
+    {
+        Ok(lease) => lease,
+        Err(error) => {
+            return emit_startup(&identity, StartupOutcome::ClaimRefused(error.to_string()));
+        }
+    };
     if signals.requested() {
         let released = lease.finish_read_only().await.is_ok();
-        print(startup_report(
-            &identity,
-            "requested_after_claim",
-            None,
-            true,
-            released,
-        ))?;
-        return Ok(if released { 0 } else { 1 });
+        return emit_startup(&identity, StartupOutcome::RequestedAfterClaim { released });
     }
-    let session = DemoDispatchSession::start(
+    let session = match DemoDispatchSession::start(
         account,
         selected.policy.clone(),
         selected.summary.strategy_sha256.clone(),
@@ -419,25 +516,21 @@ pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
         lease,
     )
     .await
-    .map_err(|e| format!("startup refused; inspect original owner marker: {e}"))?;
+    {
+        Ok(session) => session,
+        Err(error) => {
+            return emit_startup(&identity, StartupOutcome::SessionRefused(error.to_string()));
+        }
+    };
     if signals.requested() {
-        return finish_unarmed(session, &identity, "requested_after_startup", None, true).await;
+        return finish_unarmed(session, &identity, None).await;
     }
     let feed = match choice.connect(&session).await {
         Ok(feed) => feed,
-        Err(error) => {
-            return finish_unarmed(
-                session,
-                &identity,
-                "market_startup_failed",
-                Some(&error),
-                false,
-            )
-            .await;
-        }
+        Err(error) => return finish_unarmed(session, &identity, Some(error)).await,
     };
     // The exact retained compiled source is moved, never reread from disk.
-    let report = run_demo_strategy(
+    let report = match run_demo_strategy(
         session,
         feed,
         selected.into_strategy(),
@@ -445,7 +538,15 @@ pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
         signals.receiver.clone(),
     )
     .await
-    .map_err(|e| format!("execution startup refused; inspect original owner marker: {e}"))?;
+    {
+        Ok(report) => report,
+        Err(error) => {
+            return emit_startup(
+                &identity,
+                StartupOutcome::ExecutionRefused(error.to_string()),
+            );
+        }
+    };
     print(report_json(&identity, &report))?;
     Ok(exit_status(&report))
 }
@@ -653,21 +754,114 @@ mod tests {
         assert_eq!(json["exit_code"], 1);
     }
     #[test]
-    fn startup_report_does_not_claim_execution_or_release_on_failure() {
-        let json = startup_report(
-            &identity(),
-            "market_startup_failed",
-            Some("feed refused"),
-            true,
-            false,
-        );
-        assert_eq!(json["strategy_execution_enabled"], false);
-        assert_eq!(json["read_only_lease_released"], false);
-        assert_eq!(json["operator_recovery_required"], true);
-        assert_eq!(json["authenticated_demo_qualification_claimed"], false);
-        let json = startup_report(&identity(), "requested_before_claim", None, false, false);
-        assert_eq!(json["operator_recovery_required"], false);
-        assert_eq!(json["ownership_claimed"], false);
+    fn startup_report_is_exhaustive_and_distinguishes_unknown_ownership() {
+        let cases = [
+            (
+                StartupOutcome::RequestedBeforeClaim,
+                "requested_before_claim",
+                None,
+                Some(false),
+                false,
+                0,
+            ),
+            (
+                StartupOutcome::ClaimRefused("claim outcome unknown".into()),
+                "ownership_claim_refused",
+                Some("claim outcome unknown"),
+                None,
+                false,
+                1,
+            ),
+            (
+                StartupOutcome::RequestedAfterClaim { released: true },
+                "requested_after_claim",
+                None,
+                Some(true),
+                true,
+                0,
+            ),
+            (
+                StartupOutcome::RequestedAfterClaim { released: false },
+                "requested_after_claim",
+                None,
+                Some(true),
+                false,
+                1,
+            ),
+            (
+                StartupOutcome::SessionRefused("session refused".into()),
+                "session_startup_refused",
+                Some("session refused"),
+                Some(true),
+                false,
+                1,
+            ),
+            (
+                StartupOutcome::RequestedAfterStartup { released: true },
+                "requested_after_startup",
+                None,
+                Some(true),
+                true,
+                0,
+            ),
+            (
+                StartupOutcome::RequestedAfterStartup { released: false },
+                "requested_after_startup",
+                None,
+                Some(true),
+                false,
+                1,
+            ),
+            (
+                StartupOutcome::MarketRefused {
+                    detail: "feed refused".into(),
+                    released: false,
+                },
+                "market_startup_failed",
+                Some("feed refused"),
+                Some(true),
+                false,
+                1,
+            ),
+            (
+                StartupOutcome::MarketRefused {
+                    detail: "feed refused".into(),
+                    released: true,
+                },
+                "market_startup_failed",
+                Some("feed refused"),
+                Some(true),
+                true,
+                1,
+            ),
+            (
+                StartupOutcome::ExecutionRefused("runner refused".into()),
+                "execution_startup_refused",
+                Some("runner refused"),
+                Some(true),
+                false,
+                1,
+            ),
+        ];
+        for (outcome, reason, detail, claimed, released, expected_code) in cases {
+            let (value, code) = startup_report(&identity(), &outcome);
+            assert_eq!(code, expected_code, "{outcome:?}");
+            assert_eq!(value["stop_reason"], reason);
+            assert_eq!(value["stop_detail"], json!(detail));
+            assert_eq!(value["ownership_claimed"], json!(claimed));
+            assert_eq!(value["read_only_lease_released"], released);
+            assert_eq!(
+                value["operator_recovery_required"],
+                claimed != Some(false) && !released
+            );
+            assert_eq!(value["strategy_execution_enabled"], false);
+            assert_eq!(value["automatic_restart_allowed"], false);
+            assert_eq!(value["authenticated_demo_qualification_claimed"], false);
+            assert_eq!(value["report_version"], REPORT_VERSION);
+            assert_eq!(value["identity"], identity().json());
+            assert!(value.get("counts").is_none());
+            assert!(value.get("last_local_snapshot").is_none());
+        }
     }
 
     #[tokio::test]
