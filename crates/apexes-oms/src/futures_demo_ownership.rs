@@ -18,6 +18,8 @@ use crate::store::{
     verify_existing_schema_on,
 };
 
+pub mod execution;
+
 const TIMEOUT: Duration = Duration::from_secs(5);
 // Same cooperating schema lock namespace as the existing inventory lease.
 // The canonical schema name is derived from the credential fingerprint;
@@ -273,11 +275,12 @@ async fn verify_owner_table(conn: &mut PgConnection) -> Result<(), Error> {
 enum SchemaMode {
     OwnerOnly,
     OwnedOmsReader,
+    OwnedOmsWriter,
 }
 
 fn expected_relations(mode: SchemaMode) -> Vec<String> {
     let mut names = vec![TABLE.to_owned()];
-    if mode == SchemaMode::OwnedOmsReader {
+    if mode != SchemaMode::OwnerOnly {
         names.extend(
             REQUIRED_TABLES
                 .iter()
@@ -299,7 +302,7 @@ async fn verify_relations(conn: &mut PgConnection, mode: SchemaMode) -> Result<(
 
 async fn verify_schema_mode(conn: &mut PgConnection, mode: SchemaMode) -> Result<(), Error> {
     verify_relations(conn, mode).await?;
-    if mode == SchemaMode::OwnedOmsReader {
+    if mode != SchemaMode::OwnerOnly {
         let mut tx = conn.begin().await.map_err(|_| Error::Storage)?;
         verify_existing_schema_on(&mut tx)
             .await
@@ -311,7 +314,10 @@ async fn verify_schema_mode(conn: &mut PgConnection, mode: SchemaMode) -> Result
 
 /// The combined schema is a reader boundary, not the general Spot
 /// runtime role. No execution writes or sequence mutations yet.
-async fn verify_oms_reader_role(conn: &mut PgConnection) -> Result<(), Error> {
+async fn verify_oms_role(conn: &mut PgConnection, mode: SchemaMode) -> Result<(), Error> {
+    if mode == SchemaMode::OwnedOmsWriter {
+        return execution::verify_writer_role(conn).await;
+    }
     let names: Vec<&str> = REQUIRED_TABLES
         .iter()
         .chain(REQUIRED_READ_ONLY_TABLES)
@@ -504,7 +510,7 @@ async fn provision_with_mode(
         sqlx::query("INSERT INTO futures_demo_owner(singleton,credential_sha256,owner_sha256,epoch,phase,session_id)
                     VALUES(TRUE,$1,$2,0,'idle',NULL)")
             .bind(&owner.credential_sha256).bind(owner.digest()).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
-        if mode==SchemaMode::OwnedOmsReader {
+        if mode!=SchemaMode::OwnerOnly {
             apply_schema_migrations_on(&mut tx).await.map_err(|_|Error::Schema)?;
         }
         verify_relations(&mut tx,mode).await?;
@@ -547,6 +553,16 @@ impl FuturesDemoOwnershipLease {
         Self::claim_mode(url, expected, owner, SchemaMode::OwnedOmsReader).await
     }
 
+    /// Explicit writer claim. Requires the same fresh combined schema
+    /// with narrowly scoped execution grants, not the reader role.
+    pub async fn claim_with_oms_writer(
+        url: &str,
+        expected: &ConnectedDatabaseIdentity,
+        owner: &FuturesDemoOwner,
+    ) -> Result<Self, Error> {
+        Self::claim_mode(url, expected, owner, SchemaMode::OwnedOmsWriter).await
+    }
+
     async fn claim_mode(
         url: &str,
         expected: &ConnectedDatabaseIdentity,
@@ -558,8 +574,8 @@ impl FuturesDemoOwnershipLease {
             try_lock(&mut conn,false).await?;
             verify_schema_mode(&mut conn,mode).await?;
             verify_runtime_role(&mut conn).await?;
-            if mode==SchemaMode::OwnedOmsReader {
-                verify_oms_reader_role(&mut conn).await?;
+            if mode!=SchemaMode::OwnerOnly {
+                verify_oms_role(&mut conn,mode).await?;
                 verify_oms_scope(&mut conn,owner,true).await?;
             }
             let row=owner_row(&mut conn,owner).await?;
@@ -595,14 +611,25 @@ impl FuturesDemoOwnershipLease {
         verify_lock(&mut self.conn).await?;
         verify_schema_mode(&mut self.conn, self.schema_mode).await?;
         verify_runtime_role(&mut self.conn).await?;
-        if self.schema_mode == SchemaMode::OwnedOmsReader {
-            verify_oms_reader_role(&mut self.conn).await?;
+        if self.schema_mode != SchemaMode::OwnerOnly {
+            verify_oms_role(&mut self.conn, self.schema_mode).await?;
             verify_oms_scope(
                 &mut self.conn,
                 &self.owner,
                 self.phase == FuturesDemoOwnershipPhase::Observing,
             )
             .await?;
+            if self.schema_mode == SchemaMode::OwnedOmsWriter {
+                let missing: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM fills WHERE futures_realized_pnl_usdt IS NULL)",
+                )
+                .fetch_one(&mut self.conn)
+                .await
+                .map_err(|_| Error::Recovery)?;
+                if missing {
+                    return Err(Error::Recovery);
+                }
+            }
         }
         let row = owner_row(&mut self.conn, &self.owner).await?;
         if row.epoch != self.epoch
@@ -639,7 +666,7 @@ impl FuturesDemoOwnershipLease {
         id: OrderId,
     ) -> Result<Option<FuturesDemoOrderEvidence>, Error> {
         if self.poisoned
-            || self.schema_mode != SchemaMode::OwnedOmsReader
+            || self.schema_mode == SchemaMode::OwnerOnly
             || self.phase != FuturesDemoOwnershipPhase::ExecutionUnresolved
             || id.0.is_nil()
         {
@@ -870,6 +897,33 @@ mod tests {
             .await;
         }
 
+        async fn grant_writer(&mut self) {
+            use execution::{FILL_INSERT, ORDER_INSERT, ORDER_UPDATE};
+            for (table, privilege, columns) in [
+                ("orders", "INSERT", ORDER_INSERT),
+                ("orders", "UPDATE", ORDER_UPDATE),
+                ("fills", "INSERT", FILL_INSERT),
+            ] {
+                self.exec(format!(
+                    "GRANT {privilege}({}) ON {}.{table} TO {}",
+                    columns.join(","),
+                    self.schema,
+                    self.role
+                ))
+                .await;
+            }
+            self.exec(format!("GRANT USAGE ON SEQUENCE {}.oms_terminal_delivery_seq,{}.fills_delivery_seq_seq TO {}",self.schema,self.schema,self.role)).await;
+        }
+
+        async fn claim_writer(&self) -> Result<FuturesDemoOwnershipLease, Error> {
+            FuturesDemoOwnershipLease::claim_with_oms_writer(
+                &self.runtime_url,
+                &self.runtime_identity,
+                &self.owner,
+            )
+            .await
+        }
+
         async fn claim_oms(&self) -> Result<FuturesDemoOwnershipLease, Error> {
             FuturesDemoOwnershipLease::claim_with_oms(
                 &self.runtime_url,
@@ -917,6 +971,262 @@ mod tests {
             self.exec(format!("DROP ROLE {}", self.role)).await;
             self.admin.close().await.unwrap();
         }
+    }
+
+    fn pending_order(
+        side: apexes_core::Side,
+        reduce_only: bool,
+        quantity: i64,
+    ) -> apexes_core::Order {
+        use apexes_core::{AssetClass, Order, OrderStatus, OrderType, Venue};
+        use chrono::{TimeZone, Utc};
+        let time = Utc
+            .timestamp_millis_opt(1_800_000_000_000)
+            .single()
+            .unwrap();
+        Order {
+            id: OrderId(Uuid::new_v4()),
+            exchange_order_id: None,
+            symbol: "BTCUSDT".into(),
+            asset_class: AssetClass::Perpetual,
+            venue: Venue::Binance,
+            side,
+            order_type: OrderType::Market,
+            quantity: Decimal::from(quantity),
+            price: None,
+            stop_price: None,
+            leverage: Some(Decimal::from(2)),
+            margin_mode: Some(MarginMode::Isolated),
+            reduce_only,
+            filled_quantity: Decimal::ZERO,
+            status: OrderStatus::New,
+            created_at: time,
+            updated_at: time,
+        }
+    }
+
+    fn execution_batch(
+        order: &apexes_core::Order,
+        exchange_id: i64,
+        status: apexes_core::OrderStatus,
+        total: i64,
+        trades: &[(i64, i64, i64)],
+    ) -> execution::FuturesDemoExecution {
+        execution::FuturesDemoExecution {
+            order_id: order.id,
+            exchange_id,
+            status,
+            executed_quantity: Decimal::from(total),
+            update_time_ms: order.created_at.timestamp_millis() + 1000,
+            new_trades: trades
+                .iter()
+                .map(|&(id, qty, pnl)| execution::FuturesDemoTrade {
+                    trade_id: id,
+                    quantity: Decimal::from(qty),
+                    price: Decimal::from(100),
+                    fee_usdt: Decimal::new(1, 2),
+                    realized_pnl_usdt: Decimal::from(pnl),
+                    time_ms: order.created_at.timestamp_millis() + id,
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn writer_requires_exact_column_and_sequence_grants() {
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        assert!(matches!(f.claim_writer().await, Err(Error::Role)));
+        f.grant_writer().await;
+        assert!(matches!(f.claim_oms().await, Err(Error::Role)));
+        f.exec(format!(
+            "GRANT UPDATE(quantity) ON {}.orders TO {}",
+            f.schema, f.role
+        ))
+        .await;
+        assert!(matches!(f.claim_writer().await, Err(Error::Role)));
+        f.exec(format!(
+            "REVOKE UPDATE(quantity) ON {}.orders FROM {}",
+            f.schema, f.role
+        ))
+        .await;
+        let lease = f.claim_writer().await.unwrap();
+        lease.finish_read_only().await.unwrap();
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn writer_atomically_commits_partial_terminal_and_reducing_fills_with_pnl() {
+        use crate::SubmissionState;
+        use apexes_core::{OrderStatus, Side};
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        let open = pending_order(Side::Buy, false, 2);
+        assert_eq!(lease.prepare_oms_order(&open).await, Err(Error::Transition));
+        lease.mark_execution_unresolved().await.unwrap();
+        lease.prepare_oms_order(&open).await.unwrap();
+        let initial = lease
+            .read_oms_order_evidence(open.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(initial.submission, SubmissionState::Submitting);
+        let first = execution_batch(&open, 41, OrderStatus::PartiallyFilled, 1, &[(1, 1, 0)]);
+        let receipt = lease.commit_oms_execution(&initial, &first).await.unwrap();
+        assert_eq!(receipt.new_fills.len(), 1);
+        assert_eq!(receipt.order.filled_quantity, Decimal::ONE);
+        let partial = lease
+            .read_oms_order_evidence(open.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(partial.submission, SubmissionState::Accepted);
+        assert_eq!(partial.fills[0].realized_pnl_usdt, Some(Decimal::ZERO));
+        let final_batch = execution_batch(&open, 41, OrderStatus::Filled, 2, &[(2, 1, 0)]);
+        let terminal = lease
+            .commit_oms_execution(&partial, &final_batch)
+            .await
+            .unwrap();
+        assert_eq!(terminal.order.status, OrderStatus::Filled);
+        let settled = lease
+            .read_oms_order_evidence(open.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let repeated = execution_batch(&open, 41, OrderStatus::Filled, 2, &[]);
+        assert!(
+            lease
+                .commit_oms_execution(&settled, &repeated)
+                .await
+                .unwrap()
+                .new_fills
+                .is_empty()
+        );
+        assert_eq!(lease.read_committed_trades(open.id).await.unwrap().len(), 2);
+        let close = pending_order(Side::Sell, true, 2);
+        lease.prepare_oms_order(&close).await.unwrap();
+        let prepared = lease
+            .read_oms_order_evidence(close.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let close_batch = execution_batch(&close, 42, OrderStatus::Filled, 2, &[(3, 2, 7)]);
+        let receipt = lease
+            .commit_oms_execution(&prepared, &close_batch)
+            .await
+            .unwrap();
+        assert!(receipt.order.reduce_only);
+        assert_eq!(
+            lease.read_committed_trades(close.id).await.unwrap()[0].realized_pnl_usdt,
+            Decimal::from(7)
+        );
+        let pnl: Decimal = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT SUM(futures_realized_pnl_usdt) FROM {}.fills",
+            f.schema
+        )))
+        .fetch_one(&mut f.admin)
+        .await
+        .unwrap();
+        assert_eq!(pnl, Decimal::from(7));
+        let terminal_count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {}.orders WHERE terminal_delivery_seq IS NOT NULL",
+            f.schema
+        )))
+        .fetch_one(&mut f.admin)
+        .await
+        .unwrap();
+        assert_eq!(terminal_count, 2);
+        drop(lease);
+        assert_eq!(f.row().await.phase, "execution_unresolved");
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn writer_refuses_stale_prefix_without_writing_new_fills() {
+        use apexes_core::{OrderStatus, Side};
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease.mark_execution_unresolved().await.unwrap();
+        let o = pending_order(Side::Buy, false, 2);
+        lease.prepare_oms_order(&o).await.unwrap();
+        let prior = lease.read_oms_order_evidence(o.id).await.unwrap().unwrap();
+        let partial = execution_batch(&o, 41, OrderStatus::PartiallyFilled, 1, &[(1, 1, 0)]);
+        lease.commit_oms_execution(&prior, &partial).await.unwrap();
+        let stale = execution_batch(&o, 41, OrderStatus::Filled, 2, &[(2, 2, 0)]);
+        assert_eq!(
+            lease.commit_oms_execution(&prior, &stale).await,
+            Err(Error::Recovery)
+        );
+        assert_eq!(lease.verify().await, Err(Error::Lease));
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {}.fills",
+            f.schema
+        )))
+        .fetch_one(&mut f.admin)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+        drop(lease);
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn writer_refuses_second_working_order_and_preserves_submission_marker() {
+        use apexes_core::Side;
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease.mark_execution_unresolved().await.unwrap();
+        let first = pending_order(Side::Buy, false, 1);
+        lease.prepare_oms_order(&first).await.unwrap();
+        let second = pending_order(Side::Buy, false, 1);
+        assert_eq!(lease.prepare_oms_order(&second).await, Err(Error::Recovery));
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {}.orders WHERE submission_state='Submitting'",
+            f.schema
+        )))
+        .fetch_one(&mut f.admin)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+        drop(lease);
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn writer_cannot_prepare_unowned_reduce_only_order() {
+        use apexes_core::Side;
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease.mark_execution_unresolved().await.unwrap();
+        assert_eq!(
+            lease
+                .prepare_oms_order(&pending_order(Side::Sell, true, 1))
+                .await,
+            Err(Error::Recovery)
+        );
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {}.orders",
+            f.schema
+        )))
+        .fetch_one(&mut f.admin)
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+        drop(lease);
+        f.cleanup().await;
     }
 
     #[test]

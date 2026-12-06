@@ -9,7 +9,10 @@ use std::time::Duration;
 use apexes_core::{Order, OrderId, OrderStatus, OrderType, Side};
 use apexes_oms::{
     OrderStore,
-    futures_demo_ownership::{FuturesDemoOwnershipLease, FuturesDemoOwnershipPhase},
+    futures_demo_ownership::{
+        FuturesDemoOwnershipLease, FuturesDemoOwnershipPhase,
+        execution::{FuturesDemoCommitReceipt, FuturesDemoExecution, FuturesDemoTrade},
+    },
     store::futures_demo_order_evidence::{FuturesDemoOrderEvidence, MAX_FUTURES_DEMO_TRADES},
 };
 use chrono::{TimeZone, Utc};
@@ -280,6 +283,9 @@ fn compare_prefix(
             || known.fill.quantity != observed.quantity
             || known.fill.price != observed.price
             || known.fill.fee != observed.fee
+            || known
+                .realized_pnl_usdt
+                .is_some_and(|p| p != observed.realized_pnl)
             || known.fill.filled_at.timestamp_millis() != observed.time_ms
         {
             return Err(Error::Trades);
@@ -459,6 +465,7 @@ impl BinanceFuturesDemoAccount {
             observation,
         )
         .await
+        .map(|(_, proposal)| proposal)
     }
 
     /// The product-owned counterpart reads both durable prefixes on the
@@ -487,6 +494,58 @@ impl BinanceFuturesDemoAccount {
             observation,
         )
         .await
+        .map(|(_, proposal)| proposal)
+    }
+
+    /// Reconcile and commit without losing the exact read prefix across
+    /// the authenticated REST seam. No exchange mutation is made.
+    pub async fn reconcile_and_commit_private_order(
+        &self,
+        scope: &DemoUserScope,
+        policy: &DemoStartupPolicy,
+        configuration_sha256: &str,
+        lease: &mut FuturesDemoOwnershipLease,
+        observation: &DemoPrivateObservation,
+    ) -> Result<FuturesDemoCommitReceipt, Error> {
+        let owner = self
+            .ownership_identity(policy, configuration_sha256)
+            .map_err(|_| Error::Scope)?;
+        if lease.owner() != &owner
+            || lease.phase() != FuturesDemoOwnershipPhase::ExecutionUnresolved
+        {
+            return Err(Error::Scope);
+        }
+        let (local, proposal) = self
+            .reconcile_private_order_with_source(
+                scope,
+                policy,
+                EvidenceSource::Owned(&mut *lease),
+                observation,
+            )
+            .await?;
+        let batch = FuturesDemoExecution {
+            order_id: proposal.order_id,
+            exchange_id: proposal.exchange_id,
+            status: proposal.status,
+            executed_quantity: proposal.executed_quantity,
+            update_time_ms: proposal.update_time_ms,
+            new_trades: proposal
+                .new_trades
+                .into_iter()
+                .map(|t| FuturesDemoTrade {
+                    trade_id: t.trade_id,
+                    quantity: t.quantity,
+                    price: t.price,
+                    fee_usdt: t.fee,
+                    realized_pnl_usdt: t.realized_pnl,
+                    time_ms: t.time_ms,
+                })
+                .collect(),
+        };
+        lease
+            .commit_oms_execution(&local, &batch)
+            .await
+            .map_err(|_| Error::Durable)
     }
 
     async fn reconcile_private_order_with_source(
@@ -495,7 +554,7 @@ impl BinanceFuturesDemoAccount {
         policy: &DemoStartupPolicy,
         mut source: EvidenceSource<'_>,
         observation: &DemoPrivateObservation,
-    ) -> Result<DemoReconciledOrder, Error> {
+    ) -> Result<(FuturesDemoOrderEvidence, DemoReconciledOrder), Error> {
         if !scope.matches_identity(&policy.symbol, policy.margin_mode, &self.fingerprint) {
             return Err(Error::Scope);
         }
@@ -525,7 +584,8 @@ impl BinanceFuturesDemoAccount {
             if first!=second{return Err(Error::Changed);}
             let after=source.read(OrderId(id),policy).await?.ok_or(Error::Changed)?;
             if local!=after{return Err(Error::Changed);}
-            reconcile(&local,second,trades,observation)
+            let proposal=reconcile(&local,second,trades,observation)?;
+            Ok((local,proposal))
         }).await.map_err(|_|Error::Timeout)?
     }
 }
@@ -585,6 +645,7 @@ mod tests {
             fills: vec![FuturesDemoDurableFill {
                 exchange_trade_id: 13,
                 fill,
+                realized_pnl_usdt: None,
             }],
         }
     }
@@ -839,6 +900,17 @@ mod tests {
         let r = remote(&l);
         let t = trades(&l, &r);
         assert_eq!(reconcile(&l, r, t, &obs), Err(Error::Observation));
+    }
+
+    #[test]
+    fn committed_realized_pnl_is_immutable_prefix_evidence() {
+        let mut l = local();
+        let r = remote(&l);
+        let trades = trades(&l, &r);
+        l.fills[0].realized_pnl_usdt = Some(dec!(-0.5));
+        assert_eq!(compare_prefix(&l, &trades), Ok(1));
+        l.fills[0].realized_pnl_usdt = Some(dec!(0));
+        assert_eq!(compare_prefix(&l, &trades), Err(Error::Trades));
     }
 
     #[test]

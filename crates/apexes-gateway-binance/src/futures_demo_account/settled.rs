@@ -11,6 +11,8 @@ use apexes_core::{Order, OrderId, OrderStatus, Side};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SettledError {
+    #[error("durable Futures demo ownership or execution evidence refused")]
+    Durable,
     #[error("settled Futures demo identity mismatch")]
     Scope,
     #[error("incomplete or duplicate settled order history")]
@@ -412,6 +414,92 @@ fn verify_risk(
 }
 
 impl BinanceFuturesDemoAccount {
+    fn check_owned_projection(
+        &self,
+        policy: &DemoStartupPolicy,
+        configuration_sha256: &str,
+        lease: &FuturesDemoOwnershipLease,
+        projection: &DemoSettledProjection,
+    ) -> Result<(), SettledError> {
+        let owner = self
+            .ownership_identity(policy, configuration_sha256)
+            .map_err(|_| SettledError::Scope)?;
+        let initial = &projection.initial;
+        if lease.owner() != &owner
+            || lease.phase() != FuturesDemoOwnershipPhase::ExecutionUnresolved
+            || initial.credential_fingerprint != self.fingerprint
+            || initial.symbol != policy.symbol
+            || initial.leverage != policy.leverage
+            || initial.margin_mode != policy.margin_mode
+        {
+            return Err(SettledError::Scope);
+        }
+        Ok(())
+    }
+
+    /// Apply complete committed terminal history from the actual writer
+    /// lease, not caller-constructed fills. The projection is published
+    /// only after both durable reads agree and the lease still verifies.
+    pub async fn apply_owned_terminal_order(
+        &self,
+        policy: &DemoStartupPolicy,
+        configuration_sha256: &str,
+        lease: &mut FuturesDemoOwnershipLease,
+        projection: &mut DemoSettledProjection,
+        id: OrderId,
+    ) -> Result<(), SettledError> {
+        self.check_owned_projection(policy, configuration_sha256, lease, projection)?;
+        let before = lease
+            .read_oms_order_evidence(id)
+            .await
+            .map_err(|_| SettledError::Durable)?
+            .ok_or(SettledError::Durable)?;
+        let trades = lease
+            .read_committed_trades(id)
+            .await
+            .map_err(|_| SettledError::Durable)?
+            .into_iter()
+            .map(|t| SettledTrade {
+                trade_id: t.trade_id,
+                quantity: t.quantity,
+                price: t.price,
+                fee_usdt: t.fee_usdt,
+                realized_pnl_usdt: t.realized_pnl_usdt,
+                time_ms: t.time_ms,
+            })
+            .collect::<Vec<_>>();
+        let after = lease
+            .read_oms_order_evidence(id)
+            .await
+            .map_err(|_| SettledError::Durable)?
+            .ok_or(SettledError::Durable)?;
+        if before != after {
+            return Err(SettledError::Changed);
+        }
+        let mut candidate = projection.clone();
+        candidate.apply_terminal_order(&before.order, &trades)?;
+        lease.verify().await.map_err(|_| SettledError::Durable)?;
+        *projection = candidate;
+        Ok(())
+    }
+
+    /// Verify the same product owner around both REST samples. The
+    /// caller still owns the continuous stream seam and must not treat
+    /// this non-atomic read as permission to submit.
+    pub async fn observe_settled_account_owned(
+        &self,
+        policy: &DemoStartupPolicy,
+        configuration_sha256: &str,
+        lease: &mut FuturesDemoOwnershipLease,
+        projection: &DemoSettledProjection,
+    ) -> Result<DemoSettledAccount, SettledError> {
+        self.check_owned_projection(policy, configuration_sha256, lease, projection)?;
+        lease.verify().await.map_err(|_| SettledError::Durable)?;
+        let account = self.observe_settled_account(policy, projection).await?;
+        lease.verify().await.map_err(|_| SettledError::Durable)?;
+        Ok(account)
+    }
+
     async fn settled_sample(
         &self,
         policy: &DemoStartupPolicy,
