@@ -130,3 +130,38 @@ histograms, manifest binding and propagation into the baseline closure.
 This extends the offline evidence review only. Issue #240 remains open;
 independently witnessed physical multi-host recovery and operational
 qualification are outside this change.
+
+## Publication boundary
+
+The collector stages its files in a private sibling directory under the
+operator-controlled destination parent. The final output name is not visible
+until all runs have passed receipt validation, the manifest is written, and
+the complete digest-selected campaign has passed offline review. Files and
+the staging directory are synchronized before publication. Linux uses
+`renameat2(RENAME_NOREPLACE)`; macOS uses `renameatx_np(RENAME_EXCL)`.
+Unsupported platforms/filesystems refuse publication rather than fall back to
+an overwrite-capable rename. The parent must already exist.
+
+A concurrent destination (including an empty directory or dangling symlink)
+is preserved. Before publication, ordinary exceptions and cancellation clean
+only the collector's known files in its original staging directory.
+Unexpected entries or substituted directory identities are not recursively
+removed. An abrupt collector termination may leave a hidden staging directory;
+operators may inspect and remove abandoned staging directories after verifying
+no collection owns them. A failure after publication, including parent
+synchronization failure, is reported without deleting the complete result.
+Review the published selection independently before use.
+
+The parent is trusted operator-controlled storage, not a sandbox against a
+malicious same-UID process. Synchronization is not a qualification of
+filesystem power-loss durability, independent execution or broker persistence.
+No production claim or receipt format changes.
+
+The publication regression suite exercises prepublication visibility, complete
+review, cancellation, collisions, file and directory substitution, descriptor
+relative cleanup, unsupported rename, sync failures and digest preservation.
+Run it using the pinned nats-py environment:
+
+```sh
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_jetstream_campaign_publication.py
+```
