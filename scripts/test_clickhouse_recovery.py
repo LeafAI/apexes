@@ -1,14 +1,26 @@
 """Fail-closed synthetic ClickHouse recovery guards (no Docker required)."""
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import clickhouse_recovery_fixture as fixture
+import clickhouse_recovery_container as container
 import qualify_clickhouse_backup as recovery
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_docker_failure_exposes_bounded_path_redacted_diagnostic(self):
+        failure = subprocess.CompletedProcess(
+            ["docker", "exec"], 1, b"", b"Code: 60. Missing table at /var/lib/clickhouse/data/db/table\nsecret detail"
+        )
+        with patch.object(container, "capture", return_value=failure):
+            with self.assertRaisesRegex(RuntimeError, r"Code: 60.*<path>") as raised:
+                container.docker("exec", "container-id")
+        self.assertNotIn("/var/lib/clickhouse", str(raised.exception))
+        self.assertNotIn("secret detail", str(raised.exception))
+
     def test_extracts_actual_seven_schemas(self):
         self.assertEqual(set(fixture.schema()), set(fixture.SEED))
         self.assertEqual(set(fixture.schema()), set(fixture.ORDERS))
