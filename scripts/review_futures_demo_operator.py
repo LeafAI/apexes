@@ -112,26 +112,42 @@ def reject_constant(_):
     raise Refusal("nonfinite JSON")
 
 
-def load_pinned(path, expected):
-    digest(expected, "selected SHA-256")
+def decode_artifact(data):
     try:
-        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(path, flags)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            require(stat.S_ISREG(info.st_mode), "regular artifact required")
-            require(0 < info.st_size <= MAX_BYTES, "artifact size")
-            data = stream.read(MAX_BYTES + 1)
         require(0 < len(data) <= MAX_BYTES, "artifact size")
-        require(sha(data) == expected, "artifact SHA-256 mismatch")
         return json.loads(data.decode("utf-8"), object_pairs_hook=pairs,
                           parse_constant=reject_constant)
-    except (OSError, UnicodeError, json.JSONDecodeError, RecursionError, OverflowError):
-        raise Refusal("artifact read or JSON decode failed") from None
+    except (UnicodeError, json.JSONDecodeError, RecursionError, OverflowError):
+        raise Refusal("artifact JSON decode failed") from None
     except ValueError as error:
         if isinstance(error, Refusal):
             raise
         raise Refusal("artifact JSON decode failed") from None
+
+
+def read_pinned_bytes(path, expected, *, allow_empty=False, dir_fd=None, private=False):
+    digest(expected, "selected SHA-256")
+    minimum = 0 if allow_empty else 1
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, dir_fd=dir_fd)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            require(stat.S_ISREG(info.st_mode), "regular artifact required")
+            if private:
+                require(info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0
+                        and info.st_nlink == 1, "private regular bundle member required")
+            require(minimum <= info.st_size <= MAX_BYTES, "artifact size")
+            data = stream.read(MAX_BYTES + 1)
+        require(minimum <= len(data) <= MAX_BYTES, "artifact size")
+        require(sha(data) == expected, "artifact SHA-256 mismatch")
+        return data
+    except OSError:
+        raise Refusal("artifact read or JSON decode failed") from None
+
+
+def load_pinned(path, expected):
+    return decode_artifact(read_pinned_bytes(path, expected))
 
 
 def validate_plan(plan):
@@ -331,12 +347,16 @@ def validate_active(report, selected):
 
 
 def review(args):
+    return review_values(args, load_pinned(args.plan, args.plan_sha256),
+                         load_pinned(args.report, args.report_sha256))
+
+
+def review_values(args, plan, report):
+    """Review already pinned/decoded bytes without reopening the artifacts."""
     selected = contract(args)
     observed = integer(args.observed_exit_code, 0, 3, "observed exit code")
     require(observed in {0, 1, 3}, "observed exit code")
-    plan = load_pinned(args.plan, args.plan_sha256)
     validate_plan(plan)
-    report = load_pinned(args.report, args.report_sha256)
     require(type(report) is dict, "report object")
     require(report.get("report_version") == VERSION, "report version")
     identity = keys(report.get("identity"), IDENTITY_FIELDS, "report identity fields")
