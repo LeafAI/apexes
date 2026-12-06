@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use apexes_core::{AssetClass, Fill, MarginMode, Order, OrderId, OrderStatus, Venue};
 use rust_decimal::Decimal;
+use sqlx::{Connection, PgConnection};
 
 use super::{OrderStore, SubmissionState};
 use crate::{
@@ -152,52 +153,65 @@ impl OrderStore {
         leverage: u8,
         mode: MarginMode,
     ) -> Result<Option<FuturesDemoOrderEvidence>, OmsError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .execute(&mut *tx)
-            .await?;
-        #[derive(sqlx::FromRow)]
-        struct Row {
-            #[sqlx(flatten)]
-            order: OrderRow,
-            submission_state: String,
-        }
-        let row: Option<Row> = sqlx::query_as("SELECT * FROM orders WHERE id=$1")
-            .bind(id.0)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let Some(row) = row else {
-            tx.commit().await?;
-            return Ok(None);
-        };
-        let duplicate: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM fills a JOIN fills b
+        let mut conn = self.pool.acquire().await?;
+        read_order_evidence_on(&mut conn, id, symbol, leverage, mode).await
+    }
+}
+
+/// Reuse the identical durable evidence query on the actual leased
+/// connection rather than a separately selected pooled database.
+pub(crate) async fn read_order_evidence_on(
+    conn: &mut PgConnection,
+    id: OrderId,
+    symbol: &str,
+    leverage: u8,
+    mode: MarginMode,
+) -> Result<Option<FuturesDemoOrderEvidence>, OmsError> {
+    let mut tx = conn.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        #[sqlx(flatten)]
+        order: OrderRow,
+        submission_state: String,
+    }
+    let row: Option<Row> = sqlx::query_as("SELECT * FROM orders WHERE id=$1")
+        .bind(id.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(row) = row else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+    let duplicate: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM fills a JOIN fills b
              ON a.venue=b.venue AND a.symbol=b.symbol AND a.exchange_trade_id=b.exchange_trade_id
              AND a.order_id<>b.order_id WHERE a.order_id=$1)",
-        )
-        .bind(id.0)
-        .fetch_one(&mut *tx)
-        .await?;
-        if duplicate {
-            return Err(invalid());
-        }
-        let rows: Vec<FillRow> = sqlx::query_as(
-            "SELECT * FROM fills WHERE order_id=$1 ORDER BY exchange_trade_id,id LIMIT 1000",
-        )
-        .bind(id.0)
-        .fetch_all(&mut *tx)
-        .await?;
-        let evidence = validate(
-            Order::try_from(row.order)?,
-            SubmissionState::parse(&row.submission_state)?,
-            rows,
-            symbol,
-            leverage,
-            mode,
-        )?;
-        tx.commit().await?;
-        Ok(Some(evidence))
+    )
+    .bind(id.0)
+    .fetch_one(&mut *tx)
+    .await?;
+    if duplicate {
+        return Err(invalid());
     }
+    let rows: Vec<FillRow> = sqlx::query_as(
+        "SELECT * FROM fills WHERE order_id=$1 ORDER BY exchange_trade_id,id LIMIT 1000",
+    )
+    .bind(id.0)
+    .fetch_all(&mut *tx)
+    .await?;
+    let evidence = validate(
+        Order::try_from(row.order)?,
+        SubmissionState::parse(&row.submission_state)?,
+        rows,
+        symbol,
+        leverage,
+        mode,
+    )?;
+    tx.commit().await?;
+    Ok(Some(evidence))
 }
 
 #[cfg(test)]
