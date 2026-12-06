@@ -39,6 +39,8 @@ pub enum LedgerContinuityError {
     FeeMismatch,
     #[error("isolated ledger fill application failed or exact closing state differed")]
     ApplicationMismatch,
+    #[error("opening ledger snapshot is incomplete or cannot be restored exactly")]
+    RestoreMismatch,
     #[error(
         "retained equity sample differs from independently replayed local ledger inputs or is unqualified"
     )]
@@ -47,6 +49,23 @@ pub enum LedgerContinuityError {
     RiskFillMismatch,
     #[error("retained margin tick coverage or independently replayed status differs")]
     MarginTickMismatch,
+}
+
+/// Independently restore and replay one adjacent retained Spot-ledger handoff.
+/// The reconstructed state is isolated and read-only; success does not grant
+/// startup, risk progression, or order-admission authority.
+pub fn compare_restored_ledger_handoff(
+    predecessor: &apexes_backtest::observation_receipt::CapturedObservations,
+    successor: &apexes_backtest::observation_receipt::CapturedObservations,
+    instruments: &[Instrument],
+    fills: &[Fill],
+) -> Result<(), LedgerContinuityError> {
+    crate::recovery_ledger_application::compare_restored_handoff(
+        predecessor,
+        successor,
+        instruments,
+        fills,
+    )
 }
 
 /// Independently retained closing position evidence. Only a read-only
@@ -575,6 +594,232 @@ mod tests {
             vec![instrument],
             fills,
         )
+    }
+
+    #[test]
+    fn restored_opening_ledger_replays_successor_and_preserves_fee_history() {
+        use apexes_backtest::{
+            ledger::PortfolioLedger,
+            observation_receipt::{
+                CapturedObservations, CompletedObservation, FillObservationPrefix,
+                ObservationClock, ObservationReceipt, OpeningLedgerSnapshot,
+            },
+        };
+        use apexes_core::{MarketEvent, TradeEvent};
+
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            dec!(1),
+        )
+        .unwrap();
+        let instruments = vec![instrument.clone()];
+        let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+        let by_symbol = HashMap::from([("BTCUSDT".into(), instrument)]);
+        let make_fill = |side, price, quantity, fee, time| Fill {
+            id: FillId(Uuid::new_v4()),
+            order_id: OrderId(Uuid::new_v4()),
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            side,
+            price,
+            quantity,
+            fee,
+            fee_currency: Some("USDT".into()),
+            filled_at: time,
+            leverage: None,
+            margin_mode: None,
+        };
+        let mut opening_ledger = PortfolioLedger::new(
+            by_symbol.clone(),
+            HashMap::from([("USDT".into(), dec!(1000))]),
+        );
+        let buy = make_fill(Side::Buy, dec!(100), dec!(1), dec!(0.1), at(-2));
+        opening_ledger.observe_spot_price("BTCUSDT", at(-2), dec!(100));
+        opening_ledger.apply_fill(&buy).unwrap();
+        let sell = make_fill(Side::Sell, dec!(110), dec!(1), dec!(0.1), at(-1));
+        opening_ledger.observe_spot_price("BTCUSDT", at(-1), dec!(110));
+        opening_ledger.apply_fill(&sell).unwrap();
+        opening_ledger.observe_spot_price("BTCUSDT", at(2), dec!(115));
+        let opening_evidence = opening_ledger.inspect_evidence().unwrap();
+        assert_eq!(
+            opening_evidence.realized_pnl,
+            vec![("BTCUSDT".into(), dec!(10))]
+        );
+        assert_eq!(opening_evidence.positions[0].quantity, Decimal::ZERO);
+
+        let predecessor_record = CompletedObservation {
+            cursor: StateCursor {
+                ordinal: 11,
+                observed_at: at(2),
+            },
+            event: MarketEvent::Trade(TradeEvent {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                price: dec!(115),
+                quantity: dec!(1),
+                side: None,
+                trade_id: Some("prior".into()),
+                timestamp: at(2),
+            }),
+        };
+        let predecessor = CapturedObservations {
+            receipt: ObservationReceipt::build(
+                StateCursor {
+                    ordinal: 10,
+                    observed_at: at(0),
+                },
+                predecessor_record.cursor,
+                ObservationClock::SourceAvailability,
+                &scope,
+                std::slice::from_ref(&predecessor_record),
+            )
+            .unwrap(),
+            scope: scope.clone(),
+            records: vec![predecessor_record],
+            registered_risk: None,
+            market_monitor_unqualified: false,
+            margin_monitor_unqualified: false,
+            market_monitor: None,
+            margin_tiers: None,
+            funding_settlements: None,
+            ledger: Some(opening_evidence.clone()),
+            opening_ledger: None,
+            fill_observation_prefixes: None,
+            opening_risk: None,
+            closing_risk_captured_at: Some(at(3)),
+            equity_observations: None,
+            order_acceptances: None,
+            risk_fill_observations: None,
+            margin_ticks: None,
+        };
+
+        let next_fill = make_fill(Side::Buy, dec!(120), dec!(0.5), dec!(0.05), at(5));
+        let successor_record = CompletedObservation {
+            cursor: StateCursor {
+                ordinal: 12,
+                observed_at: at(5),
+            },
+            event: MarketEvent::Trade(TradeEvent {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                price: dec!(120),
+                quantity: dec!(0.5),
+                side: None,
+                trade_id: Some("successor".into()),
+                timestamp: at(5),
+            }),
+        };
+        let mut expected = PortfolioLedger::restore_from_snapshot(
+            by_symbol.clone(),
+            &apexes_backtest::ledger_restore::LedgerRestoreSnapshot::from_evidence(
+                &opening_evidence,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        expected.observe_spot_price("BTCUSDT", at(5), dec!(120));
+        expected.apply_fill(&next_fill).unwrap();
+        let successor = CapturedObservations {
+            receipt: ObservationReceipt::build(
+                predecessor.receipt.through,
+                successor_record.cursor,
+                ObservationClock::SourceAvailability,
+                &scope,
+                std::slice::from_ref(&successor_record),
+            )
+            .unwrap(),
+            scope,
+            records: vec![successor_record],
+            registered_risk: None,
+            market_monitor_unqualified: false,
+            margin_monitor_unqualified: false,
+            market_monitor: None,
+            margin_tiers: None,
+            funding_settlements: None,
+            ledger: Some(expected.inspect_evidence().unwrap()),
+            opening_ledger: Some(OpeningLedgerSnapshot {
+                captured_at: at(4),
+                ledger: opening_evidence,
+            }),
+            fill_observation_prefixes: Some(vec![FillObservationPrefix {
+                fill_id: next_fill.id,
+                observations: 1,
+            }]),
+            opening_risk: None,
+            closing_risk_captured_at: Some(at(6)),
+            equity_observations: None,
+            order_acceptances: None,
+            risk_fill_observations: None,
+            margin_ticks: None,
+        };
+
+        compare_restored_ledger_handoff(
+            &predecessor,
+            &successor,
+            &instruments,
+            std::slice::from_ref(&next_fill),
+        )
+        .unwrap();
+
+        let mut changed = successor.clone();
+        changed.ledger.as_mut().unwrap().balances[0].1 += dec!(1);
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &predecessor,
+                &changed,
+                &instruments,
+                std::slice::from_ref(&next_fill),
+            ),
+            Err(LedgerContinuityError::ApplicationMismatch),
+        );
+
+        let mut missing_prefix = successor.clone();
+        missing_prefix.fill_observation_prefixes = None;
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &predecessor,
+                &missing_prefix,
+                &instruments,
+                std::slice::from_ref(&next_fill),
+            ),
+            Err(LedgerContinuityError::FeeMismatch),
+        );
+
+        let mut early_opening = successor.clone();
+        early_opening.opening_ledger.as_mut().unwrap().captured_at = at(2);
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &predecessor,
+                &early_opening,
+                &instruments,
+                std::slice::from_ref(&next_fill),
+            ),
+            Err(LedgerContinuityError::CapturedLedgerMismatch),
+        );
+
+        let mut incomplete_opening = predecessor.clone();
+        let mut incomplete_evidence = incomplete_opening.ledger.clone().unwrap();
+        incomplete_evidence.fee_valuation = None;
+        incomplete_opening.ledger = Some(incomplete_evidence.clone());
+        let mut incomplete_successor = successor.clone();
+        incomplete_successor.opening_ledger.as_mut().unwrap().ledger = incomplete_evidence;
+        incomplete_successor.fill_observation_prefixes = None;
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &incomplete_opening,
+                &incomplete_successor,
+                &instruments,
+                &[],
+            ),
+            Err(LedgerContinuityError::RestoreMismatch),
+        );
     }
 
     #[test]

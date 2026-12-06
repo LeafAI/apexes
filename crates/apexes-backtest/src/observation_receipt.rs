@@ -629,14 +629,31 @@ impl CapturedObservations {
                 .and_then(|l| l.fee_valuation.as_ref())
                 .and_then(|f| f.decisions.as_deref())
                 .ok_or(ObservationError::Mismatch)?;
+            // Opening-ledger decisions are a pre-existing baseline. Prefixes
+            // describe only fills applied during this capture, so compare them
+            // with the closing journal suffix rather than its full lifetime.
+            let baseline = if let Some(opening) = &self.opening_ledger {
+                opening
+                    .ledger
+                    .fee_valuation
+                    .as_ref()
+                    .and_then(|fees| fees.decisions.as_ref())
+                    .map(Vec::len)
+                    .ok_or(ObservationError::Mismatch)?
+            } else {
+                0
+            };
+            let appended = decisions
+                .get(baseline..)
+                .ok_or(ObservationError::Mismatch)?;
             if prefixes.len() > crate::fee_evidence::MAX_DECISIONS
-                || prefixes.len() != decisions.len()
+                || prefixes.len() != appended.len()
                 || prefixes
                     .windows(2)
                     .any(|w| w[0].observations > w[1].observations)
                 || prefixes
                     .iter()
-                    .zip(decisions)
+                    .zip(appended)
                     .any(|(p, d)| p.fill_id != d.fill_id || p.observations > self.records.len())
             {
                 return Err(ObservationError::Mismatch);
