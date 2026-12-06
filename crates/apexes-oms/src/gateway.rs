@@ -4,7 +4,7 @@
 //! implements it against a real exchange; this crate ships only
 //! [`crate::mock_gateway::MockExecutionGateway`] for testing.
 
-use apexes_core::{AssetClass, Order, OrderId, OrderStatus};
+use apexes_core::{AssetClass, Instrument, Order, OrderId, OrderStatus, SpotFeeSchedule};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -166,6 +166,13 @@ pub trait ExecutionGateway: Send + Sync {
     /// must refuse rather than guess availability.
     async fn spot_sell_inventory(&self, _symbol: &str) -> Result<(String, Decimal), String> {
         Err("spot sell inventory is not supported".into())
+    }
+
+    /// Read the authenticated account-level Spot fee schedule without
+    /// submitting an order. Unsupported gateways must report unavailable;
+    /// they must never manufacture a zero-fee schedule.
+    async fn spot_fee_schedule(&self, _instrument: &Instrument) -> Result<SpotFeeSchedule, String> {
+        Err("live Spot fee schedule unavailable".into())
     }
 
     /// Validate current exchange rules for the exact intent and retrieve

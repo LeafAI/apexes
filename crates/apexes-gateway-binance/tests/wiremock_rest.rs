@@ -61,6 +61,141 @@ async fn mount_clock(server: &MockServer) {
     }
 }
 
+fn spot_instrument() -> Instrument {
+    Instrument::new(
+        "BTCUSDT",
+        MarketType::Crypto,
+        Venue::Binance,
+        AssetClass::Spot,
+        Some("BTC".into()),
+        Some("USDT".into()),
+        dec!(0.01),
+        dec!(0.001),
+        rust_decimal::Decimal::ONE,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn spot_fee_schedule_reads_signed_account_commission_and_uses_worst_case_roles() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/account/commission"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "symbol": "BTCUSDT",
+            "standardCommission": {
+                "maker": "0.001", "taker": "0.001",
+                "buyer": "0.0001", "seller": "0.0002"
+            },
+            "specialCommission": {
+                "maker": "0", "taker": "0", "buyer": "0", "seller": "0"
+            },
+            "taxCommission": {
+                "maker": "0", "taker": "0", "buyer": "0", "seller": "0"
+            },
+            "discount": {
+                "enabledForAccount": true, "enabledForSymbol": true,
+                "discountAsset": "BNB", "discount": "0.25"
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    let before = Utc::now();
+    let schedule = gateway.spot_fee_schedule(&spot_instrument()).await.unwrap();
+    let after = Utc::now();
+    assert_eq!(schedule.symbol, "BTCUSDT");
+    assert_eq!(schedule.maker_rate, dec!(0.0012));
+    assert_eq!(schedule.taker_rate, dec!(0.0012));
+    assert_eq!(schedule.discounted_maker_rate, dec!(0.0003));
+    assert_eq!(schedule.discounted_taker_rate, dec!(0.0003));
+    assert_eq!(schedule.discount_asset.as_deref(), Some("BNB"));
+    assert!(schedule.observed_at >= before && schedule.observed_at <= after);
+    assert!(schedule.valid());
+    let requests = server.received_requests().await.unwrap();
+    let commission_request = requests
+        .iter()
+        .find(|request| request.url.path() == "/api/v3/account/commission")
+        .expect("signed account commission request");
+    let query: std::collections::HashMap<_, _> =
+        commission_request.url.query_pairs().into_owned().collect();
+    assert!(query.contains_key("timestamp"));
+    assert!(query.contains_key("signature"));
+}
+
+#[tokio::test]
+async fn spot_fee_schedule_keeps_discount_unavailable_when_exchange_disables_it() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/account/commission"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "symbol": "BTCUSDT",
+            "standardCommission": {
+                "maker": "0.001", "taker": "0.0012",
+                "buyer": "0", "seller": "0"
+            },
+            "specialCommission": {
+                "maker": "0", "taker": "0", "buyer": "0", "seller": "0"
+            },
+            "taxCommission": {
+                "maker": "0", "taker": "0", "buyer": "0", "seller": "0"
+            },
+            "discount": {"enabledForAccount": false, "enabledForSymbol": false}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    let schedule = gateway.spot_fee_schedule(&spot_instrument()).await.unwrap();
+    assert_eq!(schedule.discount_asset, None);
+    assert_eq!(schedule.discounted_maker_rate, schedule.maker_rate);
+    assert_eq!(schedule.discounted_taker_rate, schedule.taker_rate);
+    assert!(schedule.valid());
+}
+
+#[tokio::test]
+async fn spot_fee_schedule_refuses_negative_commission_components() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/account/commission"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "symbol": "BTCUSDT",
+            "standardCommission": {
+                "maker": "-0.001", "taker": "0.001",
+                "buyer": "0", "seller": "0"
+            },
+            "specialCommission": {
+                "maker": "0", "taker": "0", "buyer": "0", "seller": "0"
+            },
+            "taxCommission": {
+                "maker": "0", "taker": "0", "buyer": "0", "seller": "0"
+            },
+            "discount": {"enabledForAccount": false, "enabledForSymbol": false}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    assert!(gateway.spot_fee_schedule(&spot_instrument()).await.is_err());
+}
+
+#[tokio::test]
+async fn spot_fee_schedule_refuses_non_spot_instrument_before_network_io() {
+    let server = MockServer::start().await;
+    let gateway = gateway_against(&server).await;
+    let mut instrument = spot_instrument();
+    instrument.asset_class = AssetClass::Perpetual;
+    assert!(gateway.spot_fee_schedule(&instrument).await.is_err());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn authoritative_execution_snapshot_requires_identity_and_cumulative_quantity() {
     let server = MockServer::start().await;

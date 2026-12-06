@@ -273,7 +273,7 @@ pub struct StrategyContext<'a> {
     pub market: Option<crate::InstrumentContext<'a>>,
     /// Validated simulated remaining depth or event-bound live top-of-book quote.
     pub book: Option<crate::BookObservation>,
-    /// Frozen simulated fee assumptions for the event instrument.
+    /// Frozen simulated or fresh authenticated live fee evidence for the event instrument.
     pub costs: Option<crate::CostObservation>,
     /// Tracked local Spot reservations; absent when unsupported. Missing asset entries are unknown.
     pub capital: Option<HashMap<String, crate::CapitalObservation>>,

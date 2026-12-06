@@ -7,10 +7,14 @@
 //! waiting for the next `reconcile()` call.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use apexes_core::registry::Registry;
-use apexes_core::{AssetClass, Fill, FillId, Order, OrderId, OrderStatus, Side};
+use apexes_core::{
+    AssetClass, Fill, FillId, Instrument, Order, OrderId, OrderStatus, Side, SpotFeeSchedule,
+};
 use apexes_risk::CompositeRiskChecker;
 use apexes_strategy::{OrderIntent, Position};
 use chrono::Utc;
@@ -129,6 +133,17 @@ pub struct OrderManager {
 }
 
 impl OrderManager {
+    /// Build an owned read-only fee observation request. The returned future
+    /// owns the gateway handle, so callers can release the OMS lock before
+    /// awaiting network I/O.
+    pub fn spot_fee_schedule_request(
+        &self,
+        instrument: Instrument,
+    ) -> Pin<Box<dyn Future<Output = Result<SpotFeeSchedule, String>> + Send + 'static>> {
+        let gateway = Arc::clone(&self.gateway);
+        Box::pin(async move { gateway.spot_fee_schedule(&instrument).await })
+    }
+
     /// Constructs a new manager, rebuilding `open_orders` from
     /// `store.get_open_orders()` -- the "recover in-flight order state
     /// after a process restart" half of reconnect reconciliation;

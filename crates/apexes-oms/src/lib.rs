@@ -24,6 +24,7 @@ pub mod mock_gateway;
 pub mod schema;
 pub mod store;
 
+pub use apexes_core::SpotFeeSchedule;
 pub use error::OmsError;
 pub use exchange_update::ExchangeUpdate;
 pub use gateway::{

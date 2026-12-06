@@ -338,13 +338,56 @@ fn cost_value(costs: &crate::CostObservation) -> DriftValue {
                 .map_or(DriftValue::Null, number)
         })
     });
+    let source = match costs.source() {
+        crate::CostSource::FrozenSimulated => "frozen_simulated_fees",
+        crate::CostSource::LiveBinanceAccountCommission => "live_binance_account_commission",
+    };
     object([
         ("symbol", string(costs.symbol())),
         ("venue", string(super::convert::venue_to_str(costs.venue()))),
-        ("source", string("frozen_simulated_fees")),
+        ("source", string(source)),
+        (
+            "fee_estimate_basis",
+            string(match costs.source() {
+                crate::CostSource::FrozenSimulated => "frozen_simulated_rates",
+                crate::CostSource::LiveBinanceAccountCommission => "undiscounted_worst_case_roles",
+            }),
+        ),
+        (
+            "discount_balance_verified",
+            if costs.source() == crate::CostSource::LiveBinanceAccountCommission
+                && costs.discount_asset().is_some()
+            {
+                DriftValue::Bool(false)
+            } else {
+                DriftValue::Null
+            },
+        ),
+        (
+            "observed_at",
+            costs
+                .observed_at()
+                .map_or(DriftValue::Null, |observed| string(&observed.to_rfc3339())),
+        ),
         ("quote_currency", string(costs.quote_currency())),
         ("maker_fee_bps", number(costs.maker_fee_bps())),
         ("taker_fee_bps", number(costs.taker_fee_bps())),
+        (
+            "discount_asset",
+            costs.discount_asset().map_or(DriftValue::Null, string),
+        ),
+        (
+            "discounted_maker_fee_bps",
+            costs
+                .discounted_maker_fee_bps()
+                .map_or(DriftValue::Null, number),
+        ),
+        (
+            "discounted_taker_fee_bps",
+            costs
+                .discounted_taker_fee_bps()
+                .map_or(DriftValue::Null, number),
+        ),
         ("estimate_fee", DriftValue::NativeFunction(estimate)),
         (
             "funding_source",
@@ -507,7 +550,7 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
         let costs = context
             .costs
             .as_ref()
-            .filter(|c| market.is_some_and(|m| c.matches(event, m.instrument())));
+            .filter(|c| market.is_some_and(|m| c.matches_at(event, m.instrument(), context.now)));
         fields.insert("costs".into(), costs.map_or(DriftValue::Null, cost_value));
         fields.insert(
             "modeled_crossing".into(),
@@ -531,6 +574,65 @@ mod tests {
     use apexes_core::{PriceLevel, Venue};
     use chrono::{TimeDelta, Utc};
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn cost_value_exposes_live_source_time_and_discount_availability() {
+        let instrument = apexes_core::Instrument::new(
+            "BTCUSDT",
+            apexes_core::MarketType::Crypto,
+            Venue::Binance,
+            apexes_core::AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let observed_at = Utc::now();
+        let schedule = apexes_core::SpotFeeSchedule {
+            symbol: "BTCUSDT".into(),
+            maker_rate: dec!(0.001),
+            taker_rate: dec!(0.0012),
+            discounted_maker_rate: dec!(0.00075),
+            discounted_taker_rate: dec!(0.0009),
+            observed_at,
+            discount_asset: Some("BNB".into()),
+        };
+        let costs = crate::CostObservation::from_live_spot_fee_schedule(&instrument, &schedule)
+            .expect("valid live fee observation");
+        let DriftValue::Object(fields) = cost_value(&costs) else {
+            panic!("cost context must be an object");
+        };
+        assert!(matches!(
+            fields.get("source"),
+            Some(DriftValue::String(source)) if source.as_str() == "live_binance_account_commission"
+        ));
+        assert!(matches!(
+            fields.get("observed_at"),
+            Some(DriftValue::String(value)) if value.as_str() == observed_at.to_rfc3339()
+        ));
+        assert!(matches!(
+            fields.get("discount_asset"),
+            Some(DriftValue::String(asset)) if asset.as_str() == "BNB"
+        ));
+        assert!(matches!(
+            fields.get("discount_balance_verified"),
+            Some(DriftValue::Bool(false))
+        ));
+        assert!(matches!(
+            fields.get("fee_estimate_basis"),
+            Some(DriftValue::String(basis)) if basis.as_str() == "undiscounted_worst_case_roles"
+        ));
+        assert!(matches!(
+            fields.get("discounted_maker_fee_bps"),
+            Some(DriftValue::Number(value)) if (*value - 7.5).abs() < f64::EPSILON
+        ));
+        assert!(matches!(
+            fields.get("funding_rate_bps"),
+            Some(DriftValue::Null)
+        ));
+    }
 
     #[test]
     fn book_value_preserves_live_source_and_top_of_book_only_integrity() {

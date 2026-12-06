@@ -895,11 +895,29 @@ async fn run_live_trading_inner<S: Strategy>(
     // costs nothing in the common case.
     let exchange_updates = exchange_updates.chain(futures::stream::pending());
 
-    let live_executor =
+    let live_executor = Arc::new(
         OrderManagerExecutor::with_submission_gate(Arc::clone(&order_manager), submission_gate)
-            .with_stop_checkpoint(stop_checkpoint.clone());
+            .with_stop_checkpoint(stop_checkpoint.clone()),
+    );
     tracing::info!(intent_scope = %live_executor.intent_scope(), "live strategy intent correlation scope");
-    let executor: Arc<dyn OrderExecutor> = Arc::new(live_executor);
+    if config.instruments.iter().any(|instrument| {
+        instrument.venue == Venue::Binance
+            && instrument.asset_class == apexes_core::AssetClass::Spot
+    }) {
+        let fee_executor = Arc::clone(&live_executor);
+        let fee_instruments = config.instruments.clone();
+        halt_tasks.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                fee_executor
+                    .refresh_live_cost_observations(&fee_instruments)
+                    .await;
+            }
+        }));
+    }
+    let executor: Arc<dyn OrderExecutor> = live_executor;
     let liquidation_policy = Arc::new(LiveLiquidationPolicy::new(config.auto_derisk_live));
     let mut supplemental_fills = LiveSupplementalFillSource::new(
         Arc::clone(&order_manager),
