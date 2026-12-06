@@ -7,6 +7,7 @@ from depth_evidence_pinning import require
 import review_jetstream_outage_campaign as campaign
 import jetstream_outage_paths as paths
 import jetstream_outage_observations as observations
+import jetstream_outage_post_replay as post_replay
 
 NODES = campaign.drill.NODES
 CLAIMS = (
@@ -107,7 +108,9 @@ def summarize(review):
     joint = observations.summarize(
         review["receipt_local_observations"], NODES, count, trajectories, redelivery,
         minimum, maximum, campaign.drill.QUIESCENCE_MS * 1_000_000, campaign.outage.MAX_NS)
+    post = post_replay.validate(review["post_replay_coverage"], count)
     return {
+        "post_replay_coverage": post,
         "leadership_paths": trajectories,
         "receipt_local_coverage": joint,
         "selected_run_count": count,
@@ -133,5 +136,6 @@ def summarize(review):
             stage + "_stream_consumer_named_pairs_missing"
             for stage, missing in joint["unobserved_named_leader_pairs_by_boundary"].items()
             if missing
-        ],
+        ] + (["legacy_receipts_without_post_replay_boundary"]
+             if post["legacy_receipts_without_post_replay_boundary"] else []),
     }
