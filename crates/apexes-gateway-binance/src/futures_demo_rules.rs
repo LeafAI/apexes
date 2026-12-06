@@ -299,7 +299,8 @@ impl DemoSymbolRules {
         now: DateTime<Utc>,
         cap: Decimal,
     ) -> Result<Decimal, DemoRuleError> {
-        if intent.symbol != self.symbol
+        if intent.reduce_only
+            || intent.symbol != self.symbol
             || intent.venue != Venue::Binance
             || intent.asset_class != AssetClass::Perpetual
             || intent.execution_algo.is_some()
@@ -400,6 +401,7 @@ mod tests {
     }
     fn intent() -> OrderIntent {
         OrderIntent {
+            reduce_only: false,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             asset_class: AssetClass::Perpetual,
