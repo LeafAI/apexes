@@ -956,6 +956,7 @@ mod tests {
             margin_monitor_unqualified: false,
             market_monitor: None,
             margin_tiers: None,
+            funding_settlements: None,
             ledger: None,
             fill_observation_prefixes: None,
             opening_risk: None,

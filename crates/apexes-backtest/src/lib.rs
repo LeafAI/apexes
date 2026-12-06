@@ -112,6 +112,7 @@ pub mod leveraged_benchmark;
 pub mod portfolio_benchmark;
 
 pub mod funding_attribution;
+pub mod funding_evidence;
 pub mod observed_funding;
 
 pub mod exit_attribution;
