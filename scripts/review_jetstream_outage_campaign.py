@@ -11,6 +11,7 @@ import jetstream_outage_paths as paths
 import jetstream_outage_post_replay as post_replay
 import jetstream_outage_replay_admission as replay_admission
 import jetstream_outage_replay_paths as replay_paths
+import jetstream_outage_replay_cohorts as replay_cohorts
 from pathlib import Path
 import sys
 
@@ -77,6 +78,8 @@ def transitions(rows, role):
 
 def summarize(rows):
     require(MIN_RUNS <= len(rows) <= MAX_RUNS, "invalid campaign size")
+    local = observations.collect(rows)
+    replay = replay_paths.collect(rows)
     return {
         "schema_version": 1,
         "kind": "offline_jetstream_outage_campaign_review",
@@ -100,10 +103,12 @@ def summarize(rows):
         "stream_leader_transitions": transitions(rows, "stream"),
         "consumer_leader_transitions": transitions(rows, "consumer"),
         "leadership_paths": paths.collect(rows, drill.NODES),
-        "receipt_local_observations": observations.collect(rows),
+        "receipt_local_observations": local,
         "post_replay_coverage": post_replay.collect(rows),
         "replay_admission_coverage": replay_admission.collect(rows),
-        "replay_path_coverage": replay_paths.collect(rows),
+        "replay_path_coverage": replay,
+        "replay_outage_cohorts": replay_cohorts.summarize(local, replay["observations_by_selection"],
+                                                       replay["receipt_versions_by_selection"]),
         "redelivery_attempts": [r["after"]["redelivered"]["deliveries"] for r in rows],
         "minimum_quiescent_ns": min(r["quiescent_ns"] for r in rows),
         "maximum_signal_dispatch_ns": max(r["outage"]["signal_dispatch_ns"] for r in rows),
