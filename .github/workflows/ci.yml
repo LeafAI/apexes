@@ -177,6 +177,19 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_canary_authorized_release.py -v
       - name: Test signed canary journal audit snapshots
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_canary_audit.py -v
+      - name: Independently verify retained funding provenance and accounting
+        run: |
+          set -euo pipefail
+          mkdir -p qualification-evidence
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_verify_funding_provenance.py -v
+          python3 -B scripts/verify_funding_provenance.py > qualification-evidence/funding-provenance-review.json
+      - name: Retain independent funding provenance review
+        uses: actions/upload-artifact@v4
+        with:
+          name: funding-provenance-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: qualification-evidence/funding-provenance-review.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Qualify offline shadow cohort routing
         run: python3 -m unittest discover -s scripts -p test_canary_routing.py -v
       - name: Qualify fenced shadow process supervision
