@@ -46,6 +46,7 @@ def run(binary, architecture, output, commit, run_id, attempt):
         q.require(not err, "original preparation stderr")
         prepared, err = native.invoke(install, pin, root, ["prepare-execute", *selected], 0)
         q.require(prepared == original and not err, "reinstalled preparation output drift")
+        workspace_ok = native.qualify_workspace(install, pin, root, config, installed, prepared)
         out, err = native.invoke(install, pin, root, ["execute", str(config)], 2)
         q.require(not out and err, "reinstalled execution confirmation must refuse")
         out, err = native.invoke(install, pin, root, ["inspect-recovery", *selected[:9]], 1)
@@ -63,6 +64,7 @@ def run(binary, architecture, output, commit, run_id, attempt):
               "run_attempt": attempt, "macos_version": platform.mac_ver()[0],
               "build_profile": "dev-without-debug-info",
               "reinstalled_plan_and_preparation_match": True,
+              "reinstalled_rehearsal_workspace_verified": workspace_ok,
               "reinstalled_execution_requires_confirmation": True,
               "reinstalled_recovery_requires_selected_runtime": True,
               "reinstalled_audit_requires_selected_marker_and_runtime": True,
