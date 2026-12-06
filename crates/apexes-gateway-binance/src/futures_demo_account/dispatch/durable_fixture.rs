@@ -1,5 +1,6 @@
 //! Test-only REST and real PostgreSQL fixture. No Binance network requests.
 use super::*;
+use crate::futures_demo_user_stream::fixture::PrivatePeer;
 use apexes_core::AssetClass;
 use apexes_oms::{
     OrderStore, futures_demo_ownership::provision_futures_demo_owner_with_oms,
@@ -393,7 +394,8 @@ impl Database {
 struct Fixture {
     db: Database,
     session: DemoDispatchSession,
-    sender: mpsc::Sender<DemoPrivateObservation>,
+    peer: PrivatePeer,
+    last_event_ms: i64,
     exchange: Arc<Mutex<Exchange>>,
     _server: MockServer,
 }
@@ -426,13 +428,8 @@ impl Fixture {
         DemoDispatchSession::validate_start(&account, &policy(), &config, &mut lease)
             .await
             .unwrap();
-        let (sender, events) = mpsc::channel(64);
-        let pump = PrivatePump {
-            scope: DemoUserScope::new(&key, "BTCUSDT", MarginMode::Isolated).unwrap(),
-            events,
-            staged: None,
-            task: tokio::spawn(std::future::pending::<()>()),
-        };
+        let (stream, peer) = PrivatePeer::connect(&key, "BTCUSDT", MarginMode::Isolated).await;
+        let pump = PrivatePump::start(stream);
         let session =
             DemoDispatchSession::start_observing(account, policy(), config, limits(), lease, pump)
                 .await
@@ -440,7 +437,8 @@ impl Fixture {
         Self {
             db,
             session,
-            sender,
+            peer,
+            last_event_ms: 0,
             exchange,
             _server: server,
         }
@@ -462,24 +460,27 @@ impl Fixture {
             state.advance(phase);
             (state.client_id.unwrap(), state.update_ms)
         };
-        self.sender
-            .send(DemoPrivateObservation {
-                event_ms: at,
-                transaction_ms: at,
-                event: DemoPrivateEvent::TradeHint {
-                    client_id: id,
-                    exchange_id: EXCHANGE_ID,
-                    trade_id,
-                },
-            })
+        // The REST history can legitimately be unchanged on a later
+        // notification. Use a strictly increasing stream timestamp while
+        // retaining the original authenticated trade timestamps.
+        let event_ms = at
+            .max(Utc::now().timestamp_millis())
+            .max(self.last_event_ms + 1);
+        self.last_event_ms = event_ms;
+        self.peer
+            .send(json!({"e":"TRADE_LITE","E":event_ms,"T":event_ms,
+            "s":"BTCUSDT","c":id,"i":EXCHANGE_ID,"t":trade_id}))
+            .await;
+        tokio::time::timeout(Duration::from_secs(3), self.session.stage_next_update())
             .await
+            .unwrap()
             .unwrap();
-        self.session.stage_next_update().await.unwrap();
         self.session.process_staged_update().await
     }
     async fn cleanup(self) {
         drop(self.session);
-        drop(self.sender);
+        assert_eq!(self.peer.key_requests(), ["POST"]);
+        drop(self.peer);
         self.db.cleanup().await;
     }
 }
@@ -689,23 +690,16 @@ async fn wallet_mismatch_keeps_committed_fills_but_refuses_sealed_terminal_recei
 async fn staged_account_event_blocks_submission_until_processed() {
     let mut f = Fixture::start().await;
     let now = Utc::now().timestamp_millis();
-    f.sender
-        .send(DemoPrivateObservation {
-            event_ms: now,
-            transaction_ms: now,
-            event: DemoPrivateEvent::Account(DemoAccountDelta {
-                reason: DemoAccountReason::Order,
-                balance: Some(crate::futures_demo_user_stream::DemoBalanceDelta {
-                    wallet_usdt: dec!(200),
-                    cross_wallet_usdt: dec!(200),
-                    balance_change: Decimal::ZERO,
-                }),
-                position: None,
-            }),
-        })
+    f.peer
+        .send(
+            json!({"e":"ACCOUNT_UPDATE","E":now,"T":now,"a":{"m":"ORDER",
+        "B":[{"a":"USDT","wb":"200","cw":"200","bc":"0"}],"P":[]}}),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), f.session.stage_next_update())
         .await
+        .unwrap()
         .unwrap();
-    f.session.stage_next_update().await.unwrap();
     assert_eq!(
         f.session.dispatch(&intent()).await,
         Err(DemoDispatchError::Pending)
@@ -751,4 +745,88 @@ async fn expired_or_stopped_decision_cannot_arm_or_send_and_read_only_release_is
     assert_eq!(lease.epoch(), 2);
     lease.finish_read_only().await.unwrap();
     f.db.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL with role creation"]
+async fn private_websocket_loss_after_owned_post_blocks_lookup_and_preserves_durable_order() {
+    let mut f = Fixture::start().await;
+    let DemoDispatchOutcome::Acknowledged { order_id, .. } =
+        f.session.dispatch(&intent()).await.unwrap()
+    else {
+        panic!("ACK")
+    };
+    f.peer.close().await;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), f.session.stage_next_update())
+            .await
+            .unwrap(),
+        Err(DemoDispatchError::Stream)
+    ));
+    assert_eq!(f.db.counts().await, (1, 0, 1));
+    assert_eq!(f.session.pending_order(), Some(order_id));
+    assert!(f.session.operator_snapshot().durable_unresolved);
+    assert!(f.session.reconcile_pending().await.is_err());
+    assert!(f.session.cancel_pending().await.is_err());
+    assert!(f.session.dispatch(&intent()).await.is_err());
+    assert_eq!(f.mutations(), (1, 0));
+    assert_eq!(f.db.phase().await, "execution_unresolved");
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL with role creation"]
+async fn private_foreign_frame_invalidates_pump_before_any_durable_mutation() {
+    let mut f = Fixture::start().await;
+    let at = Utc::now().timestamp_millis();
+    f.peer
+        .send(json!({"e":"TRADE_LITE","E":at,"T":at,"s":"ETHUSDT","c":Uuid::new_v4(),"i":42,"t":1}))
+        .await;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), f.session.stage_next_update())
+            .await
+            .unwrap(),
+        Err(DemoDispatchError::Stream)
+    ));
+    assert_eq!(f.db.counts().await, (0, 0, 0));
+    assert_eq!(f.db.phase().await, "observing");
+    assert!(f.session.dispatch(&intent()).await.is_err());
+    assert_eq!(f.mutations(), (0, 0));
+    assert!(f.session.finish_read_only().await.is_err());
+    // No quiet stream means no positive release; keep the original marker.
+    assert_eq!(f.db.phase().await, "observing");
+    f.db.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL with role creation"]
+async fn private_pump_overflow_invalidates_boundary_instead_of_dropping_and_continuing() {
+    let mut f = Fixture::start().await;
+    let at = Utc::now().timestamp_millis();
+    // Hold back the consumer. The real pump must fail on its bounded
+    // queue rather than block the private socket or silently drop data.
+    for i in 0..=STREAM_CAPACITY {
+        let ms = at + i as i64;
+        f.peer
+            .send(json!({"e":"ACCOUNT_UPDATE","E":ms,"T":ms,"a":{"m":"ORDER",
+            "B":[{"a":"USDT","wb":"200","cw":"200","bc":"0"}],"P":[]}}))
+            .await;
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !f.session.pump.task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.session.pump.events.len(), STREAM_CAPACITY);
+    assert_eq!(
+        f.session.dispatch(&intent()).await,
+        Err(DemoDispatchError::Stream)
+    );
+    assert_eq!(f.db.counts().await, (0, 0, 0));
+    assert_eq!(f.mutations(), (0, 0));
+    assert!(f.session.stage_next_update().await.is_err());
+    assert_eq!(f.db.phase().await, "observing");
+    f.cleanup().await;
 }
