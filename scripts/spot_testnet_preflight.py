@@ -111,16 +111,25 @@ def clock_sample(address, context):
     with socket.create_connection((address, 443), timeout=4) as sock:
         with context.wrap_socket(sock, server_hostname=HOST) as tls:
             tls.settimeout(4)
-            with http.client.HTTPSConnection(HOST, 443, timeout=4) as connection:
+            connection = http.client.HTTPSConnection(HOST, 443, timeout=4)
+            try:
+                # HTTPSConnection is not a context manager on all supported
+                # Python runtimes; close it explicitly while retaining the
+                # pinned-IP socket and hostname-verified TLS session.
                 connection.sock = tls
                 wall_start = time.time()
                 start = time.monotonic()
                 connection.request("GET", "/api/v3/time")
-                with connection.getresponse() as response:
+                response = connection.getresponse()
+                try:
                     raw = response.read(MAX_CLOCK_BODY + 1)
                     status = response.status
+                finally:
+                    response.close()
                 elapsed = time.monotonic() - start
                 wall_end = time.time()
+            finally:
+                connection.close()
     return evaluate_clock(raw, status, wall_start, wall_end, elapsed)
 
 
