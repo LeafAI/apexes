@@ -19,6 +19,7 @@ use crate::store::{
 };
 
 pub mod execution;
+pub mod recovery;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 // Same cooperating schema lock namespace as the existing inventory lease.
@@ -1030,6 +1031,192 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn recovery_inspection_preserves_idle_and_unresolved_markers() {
+        use recovery::{RecoveryPhase, inspect_futures_demo_recovery};
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let idle = inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+            .await
+            .unwrap();
+        assert_eq!(idle.phase, RecoveryPhase::Idle);
+        assert_eq!(idle.epoch, 0);
+        assert!(idle.orders.is_empty());
+        let mut lease = f.claim_writer().await.unwrap();
+        assert_eq!(
+            inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner).await,
+            Err(Error::Busy)
+        );
+        lease.mark_execution_unresolved().await.unwrap();
+        let epoch = lease.epoch();
+        let session = lease.session_id();
+        drop(lease);
+        let evidence = inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+            .await
+            .unwrap();
+        assert_eq!(evidence.phase, RecoveryPhase::ExecutionUnresolved);
+        assert_eq!(evidence.epoch, epoch);
+        assert_eq!(evidence.session_id, Some(session));
+        assert!(evidence.pending_order.is_none());
+        assert_eq!(f.row().await.phase, "execution_unresolved");
+        assert!(matches!(f.claim_writer().await, Err(Error::Recovery)));
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn recovery_inspection_preserves_prepared_unknown_order_and_refuses_wrong_identity() {
+        use apexes_core::Side;
+        use recovery::{RecoveryPhase, inspect_futures_demo_recovery};
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease.mark_execution_unresolved().await.unwrap();
+        let o = pending_order(Side::Buy, false, 1);
+        lease.prepare_oms_order(&o).await.unwrap();
+        drop(lease);
+        let a = inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+            .await
+            .unwrap();
+        assert_eq!(a.phase, RecoveryPhase::ExecutionUnresolved);
+        assert_eq!(a.pending_order, Some(o.id));
+        assert_eq!(a.orders[0].submission, crate::SubmissionState::Submitting);
+        assert_eq!(a.orders[0].order.exchange_order_id, None);
+        assert_eq!(a.signed_quantity, Decimal::ZERO);
+        assert_eq!(
+            a,
+            inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await
+                .unwrap()
+        );
+        let mut wrong = f.owner.clone();
+        wrong.configuration_sha256 = "b".repeat(64);
+        assert_eq!(
+            inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &wrong).await,
+            Err(Error::Owner)
+        );
+        assert_eq!(f.row().await.phase, "execution_unresolved");
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn recovery_inspection_reconstructs_committed_round_trip_and_refuses_missing_pnl() {
+        use apexes_core::{OrderStatus, Side};
+        use recovery::inspect_futures_demo_recovery;
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease.mark_execution_unresolved().await.unwrap();
+        let open = pending_order(Side::Buy, false, 2);
+        lease.prepare_oms_order(&open).await.unwrap();
+        let before = lease
+            .read_oms_order_evidence(open.id)
+            .await
+            .unwrap()
+            .unwrap();
+        lease
+            .commit_oms_execution(
+                &before,
+                &execution_batch(&open, 41, OrderStatus::Filled, 2, &[(1, 2, 0)]),
+            )
+            .await
+            .unwrap();
+        let mut close = pending_order(Side::Sell, true, 1);
+        close.created_at += chrono::Duration::seconds(2);
+        close.updated_at = close.created_at;
+        lease.prepare_oms_order(&close).await.unwrap();
+        let before = lease
+            .read_oms_order_evidence(close.id)
+            .await
+            .unwrap()
+            .unwrap();
+        lease
+            .commit_oms_execution(
+                &before,
+                &execution_batch(&close, 42, OrderStatus::Filled, 1, &[(2, 1, 7)]),
+            )
+            .await
+            .unwrap();
+        drop(lease);
+        let report = inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+            .await
+            .unwrap();
+        assert_eq!(report.orders.len(), 2);
+        assert_eq!(report.orders[0].order.id, open.id);
+        assert_eq!(report.orders[1].order.id, close.id);
+        assert_eq!(report.signed_quantity, Decimal::ONE);
+        assert_eq!(report.realized_pnl_usdt, Decimal::from(7));
+        assert_eq!(report.fees_usdt, Decimal::new(2, 2));
+        assert!(report.pending_order.is_none());
+        f.exec(format!(
+            "UPDATE {}.fills SET futures_realized_pnl_usdt=NULL WHERE order_id='{}'",
+            f.schema, close.id.0
+        ))
+        .await;
+        assert_eq!(
+            inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner).await,
+            Err(Error::Recovery)
+        );
+        assert_eq!(f.row().await.phase, "execution_unresolved");
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn recovery_inspection_refuses_corrupt_terminal_sequence_and_broad_grant() {
+        use apexes_core::{OrderStatus, Side};
+        use recovery::inspect_futures_demo_recovery;
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease.mark_execution_unresolved().await.unwrap();
+        let open = pending_order(Side::Buy, false, 1);
+        lease.prepare_oms_order(&open).await.unwrap();
+        let before = lease
+            .read_oms_order_evidence(open.id)
+            .await
+            .unwrap()
+            .unwrap();
+        lease
+            .commit_oms_execution(
+                &before,
+                &execution_batch(&open, 41, OrderStatus::Filled, 1, &[(1, 1, 0)]),
+            )
+            .await
+            .unwrap();
+        drop(lease);
+        f.exec(format!(
+            "GRANT UPDATE(quantity) ON {}.orders TO {}",
+            f.schema, f.role
+        ))
+        .await;
+        assert_eq!(
+            inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner).await,
+            Err(Error::Role)
+        );
+        f.exec(format!(
+            "REVOKE UPDATE(quantity) ON {}.orders FROM {}",
+            f.schema, f.role
+        ))
+        .await;
+        f.exec(format!(
+            "UPDATE {}.orders SET terminal_delivery_seq=NULL",
+            f.schema
+        ))
+        .await;
+        assert_eq!(
+            inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner).await,
+            Err(Error::Recovery)
+        );
+        f.cleanup().await;
     }
 
     #[tokio::test]
