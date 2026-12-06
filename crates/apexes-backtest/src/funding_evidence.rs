@@ -57,6 +57,79 @@ impl FundingSettlementEvidence {
         self.validate_for_scope(through, None)
     }
 
+    /// Requalify the exact retained policy bytes and every applied movement
+    /// against a separately selected observed policy. The digest proves only
+    /// byte equality with the supplied policy, not the policy's authorship.
+    /// Unused policy rows are allowed because a scoped instrument can have no
+    /// open position at a boundary; this does not prove response completeness.
+    pub fn qualify_observed_policy(
+        &self,
+        policy: &crate::observed_funding::ObservedFundingPolicy,
+        through: DateTime<Utc>,
+        scope: &[(apexes_core::Venue, String)],
+    ) -> Result<(), ObservationError> {
+        self.validate_for_scope(through, Some(scope))?;
+        let policy_digest = serde_json::to_vec(policy)
+            .map(|bytes| format!("{:x}", sha2::Sha256::digest(bytes)))
+            .map_err(|_| ObservationError::Encoding)?;
+        if self.source_id.as_deref() != Some(policy.source_id.as_str())
+            || self.source_sha256.as_deref() != Some(policy_digest.as_str())
+        {
+            return Err(ObservationError::Mismatch);
+        }
+        if !apexes_strategy::ObservedFundingContext::valid_source_id(&policy.source_id)
+            || policy.observations.is_empty()
+            || policy.observations.len() > MAX_FUNDING_SETTLEMENTS
+        {
+            return Err(ObservationError::Encoding);
+        }
+        let mut observations = std::collections::BTreeMap::new();
+        for observation in &policy.observations {
+            let key = (observation.boundary, observation.symbol.as_str());
+            if observation.symbol.is_empty()
+                || observation.symbol.len() > 128
+                || observation.symbol.chars().any(char::is_control)
+                || !scope.iter().any(|(venue, symbol)| {
+                    *venue == observation.venue && symbol == &observation.symbol
+                })
+                || observation.boundary.timestamp().rem_euclid(28_800) != 0
+                || observation.boundary.timestamp_subsec_nanos() != 0
+                || observation.published_at > observation.boundary
+                || observation.settlement_price <= rust_decimal::Decimal::ZERO
+                || observation.rate_bps.abs() > rust_decimal::Decimal::from(10_000)
+                || observations.insert(key, observation).is_some()
+            {
+                return Err(ObservationError::Encoding);
+            }
+        }
+        for settlement in &self.settlements {
+            let movement = &settlement.movement;
+            let observation = observations
+                .get(&(settlement.boundary, movement.symbol.as_str()))
+                .ok_or(ObservationError::Mismatch)?;
+            let notional = movement
+                .position_quantity
+                .abs()
+                .checked_mul(observation.settlement_price);
+            let delta = movement
+                .position_quantity
+                .checked_mul(observation.settlement_price)
+                .and_then(|value| value.checked_mul(observation.rate_bps))
+                .and_then(|value| value.checked_div(rust_decimal::Decimal::from(10_000)))
+                .and_then(|value| rust_decimal::Decimal::ZERO.checked_sub(value));
+            if settlement.observed_at < observation.published_at
+                || movement.price_source != FundingPriceSource::ObservedSettlement
+                || movement.rate_bps != observation.rate_bps
+                || movement.valuation_price != observation.settlement_price
+                || notional != Some(movement.notional)
+                || delta != Some(movement.balance_delta)
+            {
+                return Err(ObservationError::Mismatch);
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate_for_scope(
         &self,
         through: DateTime<Utc>,
@@ -211,6 +284,372 @@ mod tests {
         ordered
             .validate(ordered.settlements[1].observed_at)
             .unwrap();
+    }
+
+    fn observed_policy(
+        settlement: &FundingSettlement,
+    ) -> crate::observed_funding::ObservedFundingPolicy {
+        crate::observed_funding::ObservedFundingPolicy {
+            source_id: "observed-rates-fixture".into(),
+            observations: vec![crate::observed_funding::FundingObservation {
+                symbol: settlement.movement.symbol.clone(),
+                venue: settlement.movement.venue,
+                boundary: settlement.boundary,
+                published_at: settlement.boundary,
+                rate_bps: settlement.movement.rate_bps,
+                settlement_price: settlement.movement.valuation_price,
+            }],
+        }
+    }
+
+    fn policy_evidence(
+        policy: &crate::observed_funding::ObservedFundingPolicy,
+        settlement: FundingSettlement,
+    ) -> FundingSettlementEvidence {
+        let bytes = serde_json::to_vec(policy).unwrap();
+        FundingSettlementEvidence {
+            source_id: Some(policy.source_id.clone()),
+            source_sha256: Some(format!("{:x}", sha2::Sha256::digest(bytes))),
+            settlements: vec![settlement],
+        }
+    }
+
+    #[test]
+    fn observed_policy_qualification_reconstructs_each_retained_movement() {
+        let settlement = sample();
+        let policy = observed_policy(&settlement);
+        let evidence = policy_evidence(&policy, settlement.clone());
+        let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+        evidence
+            .qualify_observed_policy(&policy, settlement.observed_at, &scope)
+            .unwrap();
+
+        let mut short = settlement.clone();
+        short.movement.position_quantity = dec!(-2);
+        short.movement.balance_delta = dec!(10);
+        let short_evidence = policy_evidence(&policy, short.clone());
+        short_evidence
+            .qualify_observed_policy(&policy, short.observed_at, &scope)
+            .unwrap();
+    }
+
+    #[test]
+    fn observed_policy_qualification_rejects_source_and_movement_mutations() {
+        let settlement = sample();
+        let policy = observed_policy(&settlement);
+        let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+        let through = settlement.observed_at;
+
+        let mut wrong_source = policy_evidence(&policy, settlement.clone());
+        wrong_source.source_id = Some("other-source".into());
+        assert!(
+            wrong_source
+                .qualify_observed_policy(&policy, through, &scope)
+                .is_err()
+        );
+        let mut wrong_digest = policy_evidence(&policy, settlement.clone());
+        wrong_digest.source_sha256 = Some("a".repeat(64));
+        assert!(
+            wrong_digest
+                .qualify_observed_policy(&policy, through, &scope)
+                .is_err()
+        );
+
+        for mutate in 0..5 {
+            let mut changed = settlement.clone();
+            match mutate {
+                0 => changed.movement.rate_bps = dec!(2),
+                1 => changed.movement.valuation_price = dec!(101),
+                2 => changed.movement.notional = dec!(201),
+                3 => changed.movement.balance_delta = dec!(-0.03),
+                _ => changed.observed_at = changed.boundary - chrono::TimeDelta::seconds(1),
+            }
+            let evidence = policy_evidence(&policy, changed);
+            assert!(
+                evidence
+                    .qualify_observed_policy(&policy, through, &scope)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn observed_policy_qualification_rejects_bad_scope_and_policy_timeline() {
+        let settlement = sample();
+        let policy = observed_policy(&settlement);
+        let evidence = policy_evidence(&policy, settlement.clone());
+        let wrong_scope = vec![(Venue::Okx, "BTCUSDT".into())];
+        assert!(
+            evidence
+                .qualify_observed_policy(&policy, settlement.observed_at, &wrong_scope)
+                .is_err()
+        );
+
+        let mut wrong_venue = policy.clone();
+        wrong_venue.observations[0].venue = Venue::Okx;
+        let wrong_venue_evidence = policy_evidence(&wrong_venue, settlement.clone());
+        assert!(
+            wrong_venue_evidence
+                .qualify_observed_policy(&wrong_venue, settlement.observed_at, &wrong_scope)
+                .is_err()
+        );
+
+        let mut late_publication = policy.clone();
+        late_publication.observations[0].published_at += chrono::TimeDelta::seconds(1);
+        let late_evidence = policy_evidence(&late_publication, settlement.clone());
+        assert!(
+            late_evidence
+                .qualify_observed_policy(
+                    &late_publication,
+                    settlement.observed_at,
+                    &[(Venue::Binance, "BTCUSDT".into())]
+                )
+                .is_err()
+        );
+
+        let mut duplicate = policy.clone();
+        duplicate
+            .observations
+            .push(duplicate.observations[0].clone());
+        let duplicate_evidence = policy_evidence(&duplicate, settlement.clone());
+        assert!(
+            duplicate_evidence
+                .qualify_observed_policy(
+                    &duplicate,
+                    settlement.observed_at,
+                    &[(Venue::Binance, "BTCUSDT".into())]
+                )
+                .is_err()
+        );
+
+        let mut wrong_boundary = policy.clone();
+        wrong_boundary.observations[0].boundary += chrono::TimeDelta::seconds(1);
+        let wrong_boundary_evidence = policy_evidence(&wrong_boundary, settlement.clone());
+        assert!(
+            wrong_boundary_evidence
+                .qualify_observed_policy(
+                    &wrong_boundary,
+                    settlement.observed_at,
+                    &[(Venue::Binance, "BTCUSDT".into())]
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn observed_policy_qualification_supports_multiple_boundaries_and_symbols() {
+        let first = sample();
+        let mut second = first.clone();
+        second.movement.symbol = "ETHUSDT".into();
+        second.boundary += chrono::TimeDelta::hours(8);
+        second.observed_at += chrono::TimeDelta::hours(8);
+        second.movement.position_quantity = dec!(-3);
+        second.movement.valuation_price = dec!(2000);
+        second.movement.notional = dec!(6000);
+        second.movement.balance_delta = dec!(0.6);
+        let policy = crate::observed_funding::ObservedFundingPolicy {
+            source_id: "multi-symbol-rates".into(),
+            observations: vec![
+                crate::observed_funding::FundingObservation {
+                    symbol: first.movement.symbol.clone(),
+                    venue: first.movement.venue,
+                    boundary: first.boundary,
+                    published_at: first.boundary,
+                    rate_bps: first.movement.rate_bps,
+                    settlement_price: first.movement.valuation_price,
+                },
+                crate::observed_funding::FundingObservation {
+                    symbol: second.movement.symbol.clone(),
+                    venue: second.movement.venue,
+                    boundary: second.boundary,
+                    published_at: second.boundary,
+                    rate_bps: second.movement.rate_bps,
+                    settlement_price: second.movement.valuation_price,
+                },
+            ],
+        };
+        let mut evidence = policy_evidence(&policy, first.clone());
+        evidence.settlements.push(second.clone());
+        let scope = vec![
+            (Venue::Binance, "BTCUSDT".into()),
+            (Venue::Binance, "ETHUSDT".into()),
+        ];
+        evidence
+            .qualify_observed_policy(&policy, second.observed_at, &scope)
+            .unwrap();
+
+        let mut omitted_policy_row = policy.clone();
+        omitted_policy_row.observations.pop();
+        let omitted_evidence = policy_evidence(&omitted_policy_row, first);
+        assert!(
+            omitted_evidence
+                .qualify_observed_policy(&omitted_policy_row, second.observed_at, &scope)
+                .is_ok()
+        );
+        assert!(
+            evidence
+                .qualify_observed_policy(&omitted_policy_row, second.observed_at, &scope)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn observed_policy_qualification_refuses_overflow_and_malformed_policy_rows() {
+        let settlement = sample();
+        let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+        let through = settlement.observed_at;
+        let policy = observed_policy(&settlement);
+
+        let mut overflow = settlement.clone();
+        overflow.movement.position_quantity = Decimal::MAX;
+        let overflow_evidence = policy_evidence(&policy, overflow);
+        assert!(
+            overflow_evidence
+                .qualify_observed_policy(&policy, through, &scope)
+                .is_err()
+        );
+
+        let mut invalid_rate = policy.clone();
+        invalid_rate.observations[0].rate_bps = dec!(10001);
+        let invalid_rate_evidence = policy_evidence(&invalid_rate, settlement.clone());
+        assert!(
+            invalid_rate_evidence
+                .qualify_observed_policy(&invalid_rate, through, &scope)
+                .is_err()
+        );
+
+        let mut invalid_price = policy.clone();
+        invalid_price.observations[0].settlement_price = Decimal::ZERO;
+        let invalid_price_evidence = policy_evidence(&invalid_price, settlement.clone());
+        assert!(
+            invalid_price_evidence
+                .qualify_observed_policy(&invalid_price, through, &scope)
+                .is_err()
+        );
+
+        let mut invalid_symbol = policy.clone();
+        invalid_symbol.observations[0].symbol = "BTC\nUSDT".into();
+        let invalid_symbol_evidence = policy_evidence(&invalid_symbol, settlement.clone());
+        assert!(
+            invalid_symbol_evidence
+                .qualify_observed_policy(&invalid_symbol, through, &scope)
+                .is_err()
+        );
+
+        let mut invalid_source = policy.clone();
+        invalid_source.source_id = "\n".into();
+        let invalid_source_evidence = policy_evidence(&invalid_source, settlement);
+        assert!(
+            invalid_source_evidence
+                .qualify_observed_policy(&invalid_source, through, &scope)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn observed_policy_qualification_rejects_malformed_policy_identity_and_coverage() {
+        let settlement = sample();
+        let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+        let through = settlement.observed_at;
+        let base = observed_policy(&settlement);
+
+        let mut empty = base.clone();
+        empty.observations.clear();
+        let empty_evidence = policy_evidence(&empty, settlement.clone());
+        assert!(
+            empty_evidence
+                .qualify_observed_policy(&empty, through, &scope)
+                .is_err()
+        );
+
+        let mut invalid_source = base.clone();
+        invalid_source.source_id = "bad\nsource".into();
+        let invalid_source_evidence = policy_evidence(&invalid_source, settlement.clone());
+        assert!(
+            invalid_source_evidence
+                .qualify_observed_policy(&invalid_source, through, &scope)
+                .is_err()
+        );
+
+        let mut out_of_scope = base.clone();
+        out_of_scope.observations[0].symbol = "ETHUSDT".into();
+        let out_of_scope_evidence = policy_evidence(&out_of_scope, settlement.clone());
+        assert!(
+            out_of_scope_evidence
+                .qualify_observed_policy(&out_of_scope, through, &scope)
+                .is_err()
+        );
+
+        let mut unaligned = base.clone();
+        unaligned.observations[0].boundary += chrono::TimeDelta::seconds(1);
+        let unaligned_evidence = policy_evidence(&unaligned, settlement.clone());
+        assert!(
+            unaligned_evidence
+                .qualify_observed_policy(&unaligned, through, &scope)
+                .is_err()
+        );
+
+        let mut duplicate = base.clone();
+        duplicate
+            .observations
+            .push(duplicate.observations[0].clone());
+        let duplicate_evidence = policy_evidence(&duplicate, settlement.clone());
+        assert!(
+            duplicate_evidence
+                .qualify_observed_policy(&duplicate, through, &scope)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn observed_policy_accepts_an_empty_applied_settlement_list() {
+        let settlement = sample();
+        let policy = observed_policy(&settlement);
+        let evidence = policy_evidence(&policy, settlement.clone());
+        let empty = FundingSettlementEvidence {
+            settlements: Vec::new(),
+            ..evidence
+        };
+        let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+        empty
+            .qualify_observed_policy(&policy, settlement.observed_at, &scope)
+            .unwrap();
+    }
+
+    #[test]
+    fn observed_policy_may_retain_unapplied_rows_without_claiming_completeness() {
+        let settlement = sample();
+        let mut policy = observed_policy(&settlement);
+        let mut unused = policy.observations[0].clone();
+        unused.symbol = "ETHUSDT".into();
+        policy.observations.push(unused);
+        let evidence = policy_evidence(&policy, settlement.clone());
+        let scope = vec![
+            (Venue::Binance, "BTCUSDT".into()),
+            (Venue::Binance, "ETHUSDT".into()),
+        ];
+        evidence
+            .qualify_observed_policy(&policy, settlement.observed_at, &scope)
+            .unwrap();
+    }
+
+    #[test]
+    fn fixed_rate_evidence_cannot_be_qualified_as_observed_policy() {
+        let settlement = sample();
+        let mut fixed = settlement.clone();
+        fixed.movement.price_source = FundingPriceSource::Mark;
+        let evidence = FundingSettlementEvidence {
+            source_id: None,
+            source_sha256: None,
+            settlements: vec![fixed],
+        };
+        let policy = observed_policy(&settlement);
+        let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+        assert!(
+            evidence
+                .qualify_observed_policy(&policy, settlement.observed_at, &scope)
+                .is_err()
+        );
     }
 
     #[test]

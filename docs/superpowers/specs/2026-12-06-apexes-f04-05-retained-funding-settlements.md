@@ -60,3 +60,30 @@ continues to exercise exact boundary settlement and deterministic accounting.
 - A capture consumer must treat `None` as unavailable evidence, not as proof
   that no funding occurred. Exact-match qualification is deliberately opt-in
   and requires a separately selected evidence object.
+
+## Independent observed-policy qualification
+
+A consumer that has independently selected the observed funding policy may call
+`CapturedObservations::qualify_funding_policy` with both that policy and an
+independently selected settlement-evidence object. Qualification:
+
+- Recomputes SHA-256 over the exact serialized policy and requires the retained
+  source ID and digest to match.
+- Validates policy source identity, bounded observation count, unique
+  symbol/boundary keys, venue/symbol scope, UTC eight-hour boundaries,
+  publication no later than settlement boundary, positive settlement price,
+  and bounded funding rate.
+- Requires each retained observed settlement to resolve to the selected
+  policy observation for the same symbol and boundary, and requires its
+  observation time not to precede publication.
+- Recomputes notional and signed funding balance delta with checked Decimal
+  arithmetic from the retained position quantity and the selected policy's
+  price/rate. Price source, rate, and valuation price must agree exactly.
+- Requires the independently selected settlement evidence to pass the same
+  policy qualification and equal the capture's retained evidence.
+
+This closes local consistency between the selected policy bytes and recorded
+settlement arithmetic. It still does not authenticate the provider, prove
+that the provider's response was complete, or prove the independent selection
+was obtained through a trusted channel. Those require a separately qualified
+source adapter/signature or venue reconciliation path.
