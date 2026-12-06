@@ -9,6 +9,7 @@ import sys
 from depth_evidence_pinning import pinned_directory
 import qualify_alpaca_collection as collection
 import alpaca_campaign_admission as admission
+import alpaca_campaign_cadence as cadence
 import review_alpaca_epochs as epochs
 import review_alpaca_observation as obs
 
@@ -67,6 +68,7 @@ def normalized_rows(marker, raw, result):
 class Accounting:
     def __init__(self):
         self.admission = admission.Coverage()
+        self.cadence = cadence.Coverage()
         self.ids = {symbol: epochs.CrossEpochIDs() for symbol in collection.SCOPE}
         self.stops = Counter()
         self.failures = Counter()
@@ -82,6 +84,7 @@ class Accounting:
 
     def add(self, ordinal, marker, result, reports):
         self.admission.add_collection(ordinal, marker["mode"], reports)
+        self.cadence.add_collection(ordinal, marker["mode"], reports)
         self.mode_counts[marker["mode"]] += 1
         self.binary_digests.add(marker["binary_sha256"])
         maximum = marker["max_epochs"] or 1
@@ -183,8 +186,18 @@ class Accounting:
                     and sum(sum(row.values()) for row in
                             admission_coverage["rate_or_capacity_refusals_by_stage"].values()) == self.rate_refusals,
                     "campaign admission coverage mismatch")
+        cadence_coverage = self.cadence.summarize()
+        obs.require(cadence_coverage["all_rows"]["epochs"] == self.epoch_count
+                    and cadence_coverage["all_rows"]["recorded_rows_including_repeats"] == self.trade_count
+                    and cadence_coverage["all_rows"]["epoch_support_counts"]["not_admitted"]
+                        == self.epoch_count-self.admitted
+                    and {symbol: state["recorded_rows_including_repeats"]
+                         for symbol, state in cadence_coverage["per_symbol"].items()}
+                        == {symbol: state["recorded_rows"] for symbol, state in ids.items()},
+                    "campaign cadence coverage mismatch")
         return {
             "admission_coverage": admission_coverage,
+            "observation_cadence": cadence_coverage,
             "selected_scope": collection.SCOPE.copy(),
             "selected_collection_count": len(self.rows),
             "selected_mode_counts": dict(sorted(self.mode_counts.items())),
