@@ -286,13 +286,29 @@ fn account_snapshot(
     account: Account,
     expected: &DemoSettledProjection,
 ) -> Result<DemoSettledAccount, SettledError> {
+    snapshot_for_scope(
+        account,
+        &expected.initial.symbol,
+        expected.initial.margin_mode,
+        expected.position,
+        Some(expected.wallet),
+    )
+}
+
+pub(super) fn snapshot_for_scope(
+    account: Account,
+    symbol: &str,
+    mode: MarginMode,
+    quantity: Decimal,
+    expected_wallet: Option<Decimal>,
+) -> Result<DemoSettledAccount, SettledError> {
     zero(&[&account.total_open_order_initial_margin])?;
     let mut seen = HashSet::new();
     let mut selected = None;
     for row in account.positions {
         position_identity(&mut seen, row.symbol.clone(), &row.position_side)
             .map_err(SettledError::Remote)?;
-        if row.symbol == expected.initial.symbol {
+        if row.symbol == symbol {
             selected = Some(position_row(
                 &row.position_amt,
                 &row.notional,
@@ -300,7 +316,7 @@ fn account_snapshot(
                 &row.initial_margin,
                 &row.maint_margin,
                 &row.unrealized_profit,
-                expected.initial.margin_mode,
+                mode,
             )?);
             if amount(&row.isolated_margin)? < Decimal::ZERO {
                 return Err(SettledError::Mismatch);
@@ -350,8 +366,8 @@ fn account_snapshot(
         }
     }
     let (wallet, margin, available) = usdt.ok_or(SettledError::Mismatch)?;
-    if wallet != expected.wallet
-        || position != expected.position
+    if expected_wallet.is_some_and(|w| wallet != w)
+        || position != quantity
         || wallet != amount(&account.total_wallet_balance)?
         || margin != amount(&account.total_margin_balance)?
         || available != amount(&account.available_balance)?
@@ -375,13 +391,27 @@ fn verify_risk(
     expected: &DemoSettledProjection,
     snapshot: &DemoSettledAccount,
 ) -> Result<(), SettledError> {
+    risk_for_scope(
+        rows,
+        &expected.initial.symbol,
+        expected.initial.margin_mode,
+        snapshot,
+    )
+}
+
+pub(super) fn risk_for_scope(
+    rows: Vec<PositionRisk>,
+    symbol: &str,
+    mode: MarginMode,
+    snapshot: &DemoSettledAccount,
+) -> Result<(), SettledError> {
     let mut seen = HashSet::new();
     let mut selected = None;
     for row in rows {
         position_identity(&mut seen, row.symbol.clone(), &row.position_side)
             .map_err(SettledError::Remote)?;
         zero(&[&row.open_order_initial_margin])?;
-        if row.symbol == expected.initial.symbol {
+        if row.symbol == symbol {
             selected = Some(position_row(
                 &row.position_amt,
                 &row.notional,
@@ -389,7 +419,7 @@ fn verify_risk(
                 &row.initial_margin,
                 &row.maint_margin,
                 &row.unrealized_profit,
-                expected.initial.margin_mode,
+                mode,
             )?);
             if amount(&row.isolated_margin)? < Decimal::ZERO
                 || amount(&row.position_initial_margin)? < Decimal::ZERO

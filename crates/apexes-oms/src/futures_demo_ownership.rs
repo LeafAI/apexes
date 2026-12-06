@@ -1035,6 +1035,30 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn recovery_audit_lock_retains_exclusivity_and_detects_changed_marker() {
+        use recovery::RecoveryAuditLock;
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut guard = RecoveryAuditLock::acquire(&f.runtime_url, &f.runtime_identity, &f.owner)
+            .await
+            .unwrap();
+        assert!(matches!(f.claim_writer().await, Err(Error::Busy)));
+        guard.verify_unchanged().await.unwrap();
+        f.exec(format!(
+            "UPDATE {}.futures_demo_owner SET epoch=epoch+1",
+            f.schema
+        ))
+        .await;
+        assert_eq!(guard.verify_unchanged().await, Err(Error::Recovery));
+        assert_eq!(guard.verify_unchanged().await, Err(Error::Lease));
+        drop(guard);
+        assert_eq!(f.row().await.epoch, 1);
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
     async fn recovery_inspection_preserves_idle_and_unresolved_markers() {
         use recovery::{RecoveryPhase, inspect_futures_demo_recovery};
         let mut f = Fixture::new().await;

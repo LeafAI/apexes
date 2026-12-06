@@ -198,42 +198,104 @@ async fn sample(
     Ok(evidence)
 }
 
-/// Read two complete matching durable snapshots while holding the same
-/// canonical advisory lock as the writer. Uses the independently pinned
-/// runtime identity and exact writer grants but issues no DML at all.
-/// Busy means a cooperating session still holds the lock. A successful
-/// result neither claims ownership nor authorizes clearing the marker,
-/// resubmission, exchange adoption or new trading.
+/// Non-cloneable read-only guard. Holding it prevents another cooperating
+/// owner from claiming the canonical schema during an external audit.
+/// It cannot change the marker or promote itself to an execution lease.
+pub struct RecoveryAuditLock {
+    conn: PgConnection,
+    owner: FuturesDemoOwner,
+    expected: ConnectedDatabaseIdentity,
+    evidence: RecoveryEvidence,
+    poisoned: bool,
+}
+
+async fn verify_context(
+    conn: &mut PgConnection,
+    expected: &ConnectedDatabaseIdentity,
+    owner: &FuturesDemoOwner,
+) -> Result<(), Error> {
+    verify_database(conn, expected, owner).await?;
+    verify_lock(conn).await?;
+    verify_schema_mode(conn, SchemaMode::OwnedOmsWriter).await?;
+    verify_runtime_role(conn).await?;
+    verify_oms_role(conn, SchemaMode::OwnedOmsWriter).await
+}
+
+impl RecoveryAuditLock {
+    pub async fn acquire(
+        url: &str,
+        expected: &ConnectedDatabaseIdentity,
+        owner: &FuturesDemoOwner,
+    ) -> Result<Self, Error> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut conn = connected(url, expected, owner).await?;
+            try_lock(&mut conn, false).await?;
+            verify_context(&mut conn, expected, owner).await?;
+            let first = sample(&mut conn, owner).await?;
+            let second = sample(&mut conn, owner).await?;
+            if first != second {
+                return Err(Error::Recovery);
+            }
+            let mut guard = Self {
+                conn,
+                owner: owner.clone(),
+                expected: expected.clone(),
+                evidence: second,
+                poisoned: false,
+            };
+            guard.verify_unchanged().await?;
+            Ok(guard)
+        })
+        .await
+        .map_err(|_| Error::Storage)?
+    }
+
+    pub fn owner(&self) -> &FuturesDemoOwner {
+        &self.owner
+    }
+    pub fn evidence(&self) -> &RecoveryEvidence {
+        &self.evidence
+    }
+
+    /// Recheck the entire durable prefix and original owner marker, not
+    /// just the existence of the advisory lock. A canceled/failed check
+    /// permanently invalidates this guard.
+    pub async fn verify_unchanged(&mut self) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::Lease);
+        }
+        self.poisoned = true;
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            verify_context(&mut self.conn, &self.expected, &self.owner).await?;
+            let after = sample(&mut self.conn, &self.owner).await?;
+            if after != self.evidence {
+                return Err(Error::Recovery);
+            }
+            verify_context(&mut self.conn, &self.expected, &self.owner).await?;
+            let row = owner_row(&mut self.conn, &self.owner).await?;
+            if phase(&row)? != after.phase
+                || row.epoch != after.epoch
+                || row.session_id != after.session_id
+            {
+                return Err(Error::Recovery);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::Storage)?;
+        if result.is_ok() {
+            self.poisoned = false;
+        }
+        result
+    }
+}
+
+/// Read matching durable snapshots under the canonical lock. No DML.
 pub async fn inspect_futures_demo_recovery(
     url: &str,
     expected: &ConnectedDatabaseIdentity,
     owner: &FuturesDemoOwner,
 ) -> Result<RecoveryEvidence, Error> {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let mut conn = connected(url, expected, owner).await?;
-        try_lock(&mut conn, false).await?;
-        verify_schema_mode(&mut conn, SchemaMode::OwnedOmsWriter).await?;
-        verify_runtime_role(&mut conn).await?;
-        verify_oms_role(&mut conn, SchemaMode::OwnedOmsWriter).await?;
-        let first = sample(&mut conn, owner).await?;
-        let second = sample(&mut conn, owner).await?;
-        if first != second {
-            return Err(Error::Recovery);
-        }
-        verify_database(&mut conn, expected, owner).await?;
-        verify_lock(&mut conn).await?;
-        verify_schema_mode(&mut conn, SchemaMode::OwnedOmsWriter).await?;
-        verify_runtime_role(&mut conn).await?;
-        verify_oms_role(&mut conn, SchemaMode::OwnedOmsWriter).await?;
-        let final_row = owner_row(&mut conn, owner).await?;
-        if phase(&final_row)? != second.phase
-            || final_row.epoch != second.epoch
-            || final_row.session_id != second.session_id
-        {
-            return Err(Error::Recovery);
-        }
-        Ok(second)
-    })
-    .await
-    .map_err(|_| Error::Storage)?
+    let guard = RecoveryAuditLock::acquire(url, expected, owner).await?;
+    Ok(guard.evidence)
 }
