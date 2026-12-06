@@ -157,6 +157,68 @@ async fn server_error_is_never_a_negative_spot_status_lookup() {
 }
 
 #[tokio::test]
+async fn status_lookup_preserves_non_missing_binance_error_details() {
+    let order = selected();
+    let (server, gateway) = setup().await;
+    let body = json!({"code":-1021,"msg":"Timestamp outside recvWindow"});
+    Mock::given(method("GET"))
+        .and(path("/api/v3/order"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(body))
+        .expect(2) // explicit timestamp rejection permits one synchronized retry
+        .mount(&server)
+        .await;
+
+    let error = gateway.query_order_status(&order).await.unwrap_err();
+    assert!(error.contains("HTTP 400"));
+    assert!(error.contains("-1021"));
+    assert!(error.contains("Timestamp outside recvWindow"));
+}
+
+#[tokio::test]
+async fn only_explicit_unknown_order_error_is_negative_across_other_client_errors() {
+    let order = selected();
+    for (status, code, message) in [
+        (400, -1022, "Invalid signature"),
+        (400, -2014, "API-key format invalid"),
+        (400, -2015, "Invalid API-key, IP, or permissions"),
+        (400, -1003, "Too many requests"),
+    ] {
+        let (server, gateway) = setup().await;
+        order_response(&server, "GET", status, json!({"code":code,"msg":message})).await;
+        let error = gateway.query_order_status(&order).await.unwrap_err();
+        assert!(error.contains(&code.to_string()), "{error}");
+        assert!(error.contains(message), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn execution_snapshot_preserves_missing_order_error_details() {
+    let order = selected();
+    let (server, gateway) = setup().await;
+    let body = json!({"code":-2013,"msg":"Order does not exist."});
+    order_response(&server, "GET", 400, body).await;
+
+    let error = gateway.query_order_execution(&order).await.unwrap_err();
+    assert!(error.contains("HTTP 400"));
+    assert!(error.contains("-2013"));
+    assert!(error.contains("Order does not exist"));
+}
+
+#[tokio::test]
+async fn status_lookup_preserves_authentication_rejection_details() {
+    let order = selected();
+    let (server, gateway) = setup().await;
+    let body = json!({"code":-2015,"msg":"Invalid API-key, IP, or permissions"});
+    order_response(&server, "GET", 400, body.clone()).await;
+
+    let error = gateway.query_order_status(&order).await.unwrap_err();
+    assert!(error.contains("HTTP 400"));
+    assert!(error.contains("-2015"));
+    assert!(error.contains("Invalid API-key, IP, or permissions"));
+}
+
+#[tokio::test]
 async fn cancellation_requires_original_client_id_and_terminal_state() {
     let order = selected();
     let reply = cancel_reply(&order);
@@ -334,6 +396,29 @@ async fn trades_response(server: &MockServer, trades: Value) {
         .expect(1)
         .mount(server)
         .await;
+}
+
+#[tokio::test]
+async fn trades_lookup_preserves_missing_order_error_details() {
+    let order = selected();
+    let (server, gateway) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/myTrades"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .and(query_param("orderId", "123"))
+        .and(query_param("limit", "1000"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(json!({"code":-2013,"msg":"Order does not exist."})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = gateway.query_fills_for_order(&order).await.unwrap_err();
+    assert!(error.contains("HTTP 400"));
+    assert!(error.contains("-2013"));
+    assert!(error.contains("Order does not exist"));
 }
 
 #[tokio::test]

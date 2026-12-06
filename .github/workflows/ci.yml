@@ -91,6 +91,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_queue_censored_transition_support.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_queue_attrition_window_support.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_queue_threshold_progression_support.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_queue_joint_threshold_error_support.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_paired_depth.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_journal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_book.py -v
@@ -105,6 +106,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_batch_boundaries.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_inventory.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_reset_support.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_depth_reset_quote_support.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_daily.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_paired_daily.py -v
       - name: Test Spot Testnet launcher preflight
