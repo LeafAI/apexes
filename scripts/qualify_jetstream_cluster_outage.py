@@ -32,6 +32,9 @@ DURABLE = "outage-worker"
 REPLAY = "outage-replay"
 ACK_WAIT = 5
 REPLAY_CREATE_TIMEOUT_MS = 15_000
+REPLAY_ABSENCE_ATTEMPTS = 3
+REPLAY_ABSENCE_TIMEOUT = 5
+REPLAY_ABSENCE_DELAY = 0.2
 CONSUMER_NOT_FOUND = 10014
 QUIESCENCE_MS = 1000
 DEADLINE = 150
@@ -228,22 +231,36 @@ def untouched_replay(info):
             and info.num_redelivered == 0)
 
 
+async def require_replay_absent(js):
+    """Repeat only timed-out read-only probes, never infer absence from silence."""
+    for attempt in range(REPLAY_ABSENCE_ATTEMPTS):
+        try:
+            await asyncio.wait_for(
+                js.consumer_info(STREAM, REPLAY, timeout=REPLAY_ABSENCE_TIMEOUT),
+                timeout=REPLAY_ABSENCE_TIMEOUT)
+        except NotFoundError as exc:
+            if exc.code != 404 or exc.err_code != CONSUMER_NOT_FOUND:
+                raise StageFailure("replay absence: unexpected not-found code") from exc
+            return
+        except asyncio.TimeoutError as exc:
+            if attempt + 1 == REPLAY_ABSENCE_ATTEMPTS:
+                raise StageFailure(f"replay absence: {type(exc).__name__}") from exc
+            await asyncio.sleep(REPLAY_ABSENCE_DELAY)
+        except nats.errors.Error as exc:
+            raise StageFailure(f"replay absence: {type(exc).__name__}") from exc
+        else:
+            raise StageFailure("replay absence: consumer already exists")
+
+
 async def admit_replay(js):
     """Exactly one creation request, after explicit consumer absence.
 
-    A timeout is ambiguous, not evidence that creation did not happen.
-    Never retry or adopt a pre-existing consumer. Only a successful
-    response followed by a fully current untouched cursor admits pulls.
+    A read-only probe timeout is not evidence of absence. A creation
+    timeout is ambiguous and never retried. Never adopt a pre-existing
+    consumer. Only a successful response followed by a fully current
+    untouched cursor admits pulls.
     """
-    try:
-        await js.consumer_info(STREAM, REPLAY)
-    except NotFoundError as exc:
-        if exc.code != 404 or exc.err_code != CONSUMER_NOT_FOUND:
-            raise StageFailure("replay absence: unexpected not-found code") from exc
-    except (asyncio.TimeoutError, nats.errors.Error) as exc:
-        raise StageFailure(f"replay absence: {type(exc).__name__}") from exc
-    else:
-        raise StageFailure("replay absence: consumer already exists")
+    await require_replay_absent(js)
     started = time.monotonic_ns()
     created = await stage("provision replay consumer", js.add_consumer(
         STREAM, config=consumer_config(REPLAY), timeout=REPLAY_CREATE_TIMEOUT_MS / 1000))

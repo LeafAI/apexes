@@ -1,4 +1,5 @@
 """Fresh replay creation and version-three digest-selected boundaries."""
+import asyncio
 from copy import deepcopy
 import hashlib
 import itertools
@@ -66,7 +67,7 @@ def absent():
 class AdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def test_exact_single_create_then_read_only_replicated_observation(self):
         events=[]
-        async def read(stream,name):
+        async def read(stream,name,timeout=None):
             self.assertEqual((stream,name),(drill.STREAM,drill.REPLAY))
             events.append("read")
             if len(events)==1:
@@ -114,6 +115,70 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(error=type(error)),self.assertRaises(drill.StageFailure):
                 await drill.admit_replay(js)
             js.add_consumer.assert_not_awaited()
+
+    async def test_read_timeout_then_explicit_absence_allows_exactly_one_creation(self):
+        js=SimpleNamespace(consumer_info=AsyncMock(side_effect=[
+            nats.errors.TimeoutError(), asyncio.TimeoutError(), absent(), info()]),
+            add_consumer=AsyncMock(return_value=info()))
+        async def observed(label, operation, predicate):
+            result=await operation()
+            self.assertTrue(predicate(result))
+            return result
+        with patch.object(drill,"observe",observed), patch.object(drill.asyncio,"sleep",AsyncMock()):
+            result=await drill.admit_replay(js)
+        self.assertEqual(result["creation_requests"],1)
+        self.assertEqual(js.consumer_info.await_count,4)
+        self.assertEqual(js.add_consumer.await_count,1)
+        for call in js.consumer_info.await_args_list[:3]:
+            self.assertEqual(call.kwargs,{"timeout":drill.REPLAY_ABSENCE_TIMEOUT})
+
+    async def test_timeout_exhaustion_never_creates(self):
+        js=SimpleNamespace(consumer_info=AsyncMock(side_effect=nats.errors.TimeoutError()),
+                           add_consumer=AsyncMock())
+        with patch.object(drill.asyncio,"sleep",AsyncMock()) as sleep:
+            with self.assertRaisesRegex(drill.StageFailure,"replay absence"):
+                await drill.admit_replay(js)
+        self.assertEqual(js.consumer_info.await_count,drill.REPLAY_ABSENCE_ATTEMPTS)
+        self.assertEqual(sleep.await_count,drill.REPLAY_ABSENCE_ATTEMPTS-1)
+        js.add_consumer.assert_not_awaited()
+
+    async def test_timeout_followed_by_existing_consumer_never_creates(self):
+        js=SimpleNamespace(consumer_info=AsyncMock(side_effect=[
+            nats.errors.TimeoutError(),info()]),add_consumer=AsyncMock())
+        with patch.object(drill.asyncio,"sleep",AsyncMock()):
+            with self.assertRaisesRegex(drill.StageFailure,"already exists"):
+                await drill.admit_replay(js)
+        self.assertEqual(js.consumer_info.await_count,2)
+        js.add_consumer.assert_not_awaited()
+
+    async def test_timeout_followed_by_wrong_not_found_never_creates(self):
+        js=SimpleNamespace(consumer_info=AsyncMock(side_effect=[
+            nats.errors.TimeoutError(),NotFoundError(code=404,err_code=10059)]),
+            add_consumer=AsyncMock())
+        with patch.object(drill.asyncio,"sleep",AsyncMock()):
+            with self.assertRaisesRegex(drill.StageFailure,"unexpected not-found"):
+                await drill.admit_replay(js)
+        self.assertEqual(js.consumer_info.await_count,2)
+        js.add_consumer.assert_not_awaited()
+
+    async def test_hung_read_is_bounded_and_never_creates(self):
+        async def hang(*args,**kwargs):
+            await asyncio.Event().wait()
+        js=SimpleNamespace(consumer_info=AsyncMock(side_effect=hang),
+                           add_consumer=AsyncMock())
+        with patch.object(drill,"REPLAY_ABSENCE_TIMEOUT",0.01), patch.object(drill.asyncio,"sleep",AsyncMock()):
+            with self.assertRaisesRegex(drill.StageFailure,"replay absence"):
+                await drill.admit_replay(js)
+        self.assertEqual(js.consumer_info.await_count,drill.REPLAY_ABSENCE_ATTEMPTS)
+        js.add_consumer.assert_not_awaited()
+
+    async def test_cancelled_read_does_not_retry_or_create(self):
+        js=SimpleNamespace(consumer_info=AsyncMock(side_effect=asyncio.CancelledError()),
+                           add_consumer=AsyncMock())
+        with self.assertRaises(asyncio.CancelledError):
+            await drill.admit_replay(js)
+        self.assertEqual(js.consumer_info.await_count,1)
+        js.add_consumer.assert_not_awaited()
 
     async def test_ambiguous_create_timeout_never_retried_or_adopted(self):
         for error in (nats.errors.TimeoutError(),APIError(code=503,err_code=10005)):
