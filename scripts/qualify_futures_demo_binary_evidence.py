@@ -17,6 +17,7 @@ import tempfile
 
 import bundle_futures_demo_evidence as bundle
 import review_futures_demo_operator as reviewer
+import review_futures_demo_setup as setup
 
 PRODUCT = "binance-usdm-demo"
 KEY = "SyntheticDemoCredentialNeverReal"
@@ -128,6 +129,32 @@ def bundle_selection(directory, plan_bytes, report_bytes, observed, source, poli
     return result["manifest_sha256"]
 
 
+def review_setup(action, plan, plan_bytes, receipt, observed, source=None,
+                 policy=None, port=None):
+    args = argparse.Namespace(
+        action=action, product=PRODUCT, plan_sha256=sha(plan_bytes),
+        owner_sha256=plan["owner_sha256"],
+        runtime_database_sha256=plan["runtime_database_sha256"],
+        migration_database_sha256=(plan["migration_database_sha256"]
+                                   if action == "provision" else None),
+        receipt_sha256=sha(receipt), receipt_missing=False, observed_exit_code=observed,
+        duration_seconds=10 if source else None, drain_seconds=5 if source else None,
+        max_orders=1 if source else None, max_market_events=10 if source else None,
+        market_source=source, drain_policy=policy, relay_port=port,
+    )
+    evidence = setup.summarize(args, plan_bytes, receipt)
+    require(evidence["local_evidence_status"] ==
+            ("local_consistent" if observed == 0 else "process_failed"),
+            "real non-execution evidence classification")
+    require(evidence["inspect_original_owner_required"] ==
+            (action in setup.SETUP and observed != 0), "setup inspection mismatch")
+    for field in setup.AUTHORITY | {"runtime_ownership_reserved",
+                                    "database_state_independently_verified",
+                                    "exchange_state_independently_verified"}:
+        require(evidence[field] is False, "non-execution evidence authority")
+    return evidence
+
+
 def assert_no_connection(sentinel):
     try:
         conn, _ = sentinel.accept()
@@ -154,6 +181,8 @@ def scenario(binary, directory, config, plan_bytes, plan, source, policy, port, 
     for field in ("strategy_execution_enabled", "authenticated_demo_qualification_claimed",
                   "ownership_release_authorized", "automatic_restart_allowed"):
         require(prepared[field] is False, "offline preparation authority")
+    review_setup("prepare-execute", plan, plan_bytes, preparation, 0,
+                 source, policy, port)
     assert_no_connection(sentinel)
     # Prepare with a poisoned but unused environment. Execution reaches only
     # the malformed port parser, not a live database or authenticated venue.
@@ -168,6 +197,22 @@ def scenario(binary, directory, config, plan_bytes, plan, source, policy, port, 
     }
     repeated, err, _ = run(binary, directory, ["prepare-execute", *selected], 0, env)
     require(preparation == repeated and not err, "preparation depends on environment")
+    refused, err, observed = run(binary, directory, ["check-runtime", *selected], 1, env)
+    require(not refused and err, "runtime refusal must not emit positive receipt")
+    review_setup("check-runtime", plan, plan_bytes, refused, observed, source, policy, port)
+    # Both state-changing setup commands receive deliberately invalid DB URLs.
+    # This must refuse before any authenticated startup or provisioning.
+    setup_env = {**env, "APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL":
+                 env["APEXES_FUTURES_DEMO_DATABASE_URL"]}
+    common = selected[:9]
+    require(common[-2] == "--confirm-plan-sha256", "setup common flags")
+    for action in ("provision", "observe"):
+        action_flags = list(common)
+        if action == "provision":
+            action_flags += ["--confirm-migration-db-sha256", plan["migration_database_sha256"]]
+        refused, err, observed = run(binary, directory, [action, *action_flags], 1, setup_env)
+        require(not refused and err, "setup refusal must not emit positive receipt")
+        review_setup(action, plan, plan_bytes, refused, observed)
     report_bytes, err, observed = run(binary, directory, ["execute", *selected], 1, env)
     require(b"ownership_claim_refused" in err, "missing typed startup diagnostic")
     report = reviewer.decode_artifact(report_bytes)
@@ -222,6 +267,7 @@ def qualify(binary):
         "kind": "synthetic_offline_real_binary_evidence",
         "real_binary_plan_and_report_reviewed": True,
         "direct_and_relay_contracts_reviewed": True,
+        "non_execution_preparation_and_refusals_reviewed": True,
         "migration_only_plan_change_refused": True,
         "authenticated_demo_qualification_claimed": False,
         "ownership_release_authorized": False,
