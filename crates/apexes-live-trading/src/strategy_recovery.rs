@@ -16,8 +16,18 @@ pub(super) const MAX_RECEIPT_FILE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StrategyRecoveryError {
-    #[error("invalid recovery receipt file")]
+    #[error("invalid recovery receipt file or selected checkpoint metadata")]
     InvalidReceipt,
+    #[error("coherent recovery snapshot has no retained observation capture")]
+    MissingCapture,
+    #[error("coherent observation capture cannot be decoded")]
+    CaptureDecode,
+    #[error("coherent observation capture cursor differs from selected checkpoint boundary")]
+    CaptureCursor,
+    #[error("coherent OMS fill rows cannot be rehydrated exactly")]
+    FillRows,
+    #[error("coherent claim returned a different snapshot than the prepared read-only snapshot")]
+    SnapshotChanged,
     #[error("acknowledged publication does not match the prepared capture")]
     PublicationMismatch,
     #[error("resolved inventory owner does not match the independently selected recovery receipt")]
@@ -638,14 +648,14 @@ impl<S: Strategy> StrategyStartup<S> {
                 let capture_bytes = inspected
                     .capture
                     .as_deref()
-                    .ok_or(StrategyRecoveryError::InvalidReceipt)?;
+                    .ok_or(StrategyRecoveryError::MissingCapture)?;
                 let capture: apexes_backtest::observation_receipt::CapturedObservations =
                     serde_json::from_slice(capture_bytes)
-                        .map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+                        .map_err(|_| StrategyRecoveryError::CaptureDecode)?;
                 if capture.receipt.predecessor != predecessor.receipt().cursor
                     || capture.receipt.through != receipt.checkpoint.cursor
                 {
-                    return Err(StrategyRecoveryError::InvalidReceipt);
+                    return Err(StrategyRecoveryError::CaptureCursor);
                 }
                 let fills = inspected
                     .fills
@@ -653,7 +663,7 @@ impl<S: Strategy> StrategyStartup<S> {
                     .cloned()
                     .map(apexes_core::Fill::try_from)
                     .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+                    .map_err(|_| StrategyRecoveryError::FillRows)?;
                 let initial_ledger = crate::recovery_ledger::restore_captured_ledger_candidate(
                     &capture,
                     &config.instruments,
@@ -756,7 +766,7 @@ impl<S: Strategy> StrategyStartup<S> {
                     || snapshot.terminal_delivery_order != inspected.terminal_delivery_order
                     || snapshot.ems != inspected.ems
                 {
-                    return Err(StrategyRecoveryError::InvalidReceipt);
+                    return Err(StrategyRecoveryError::SnapshotChanged);
                 }
                 Ok((
                     active,
