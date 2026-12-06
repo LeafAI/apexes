@@ -362,6 +362,7 @@ jobs:
           cargo test -p apexes-ems --locked -- --include-ignored --test-threads=1
           cargo test -p apexes-live-trading --locked -- --include-ignored --test-threads=1
           cargo test -p apexes-engine --locked --test account_catalog -- --ignored --test-threads=1
+          cargo test -p apexes-gateway-binance --locked --lib durable_fixture -- --ignored --test-threads=1
       - name: Qualify isolated native ClickHouse backup and restore
         timeout-minutes: 8
         shell: bash
