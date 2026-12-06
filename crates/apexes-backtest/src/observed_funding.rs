@@ -6,7 +6,8 @@ use apexes_strategy::Position;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use sha2::Digest;
+use std::{collections::BTreeSet, str::FromStr};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +29,251 @@ pub struct FundingObservation {
 pub struct ObservedFundingPolicy {
     pub source_id: String,
     pub observations: Vec<FundingObservation>,
+}
+
+/// Bounded raw-response evidence for a caller-selected Binance funding-rate
+/// response. It preserves exact UTF-8 response bytes; timestamps and endpoint
+/// are caller supplied and are not cryptographically authenticated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedFundingSourceReceipt {
+    pub source_id: String,
+    pub endpoint: String,
+    pub http_status: u16,
+    pub response_sha256: String,
+    pub policy_sha256: String,
+    pub response_bytes: u64,
+    pub record_count: u32,
+    pub retrieved_started_at: DateTime<Utc>,
+    pub retrieved_completed_at: DateTime<Utc>,
+    pub raw_response: String,
+}
+
+pub const MAX_FUNDING_SOURCE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const BINANCE_FUNDING_ENDPOINT: &str = "https://fapi.binance.com/fapi/v1/fundingRate?";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BinanceFundingRateRecord {
+    symbol: String,
+    funding_time: i64,
+    funding_rate: String,
+    mark_price: String,
+    rate_type: String,
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+fn binance_endpoint_window(endpoint: &str, symbol: &str) -> Option<(i64, i64)> {
+    if endpoint.len() > 2048
+        || !endpoint.starts_with(BINANCE_FUNDING_ENDPOINT)
+        || endpoint.chars().any(char::is_control)
+        || endpoint.contains('#')
+    {
+        return None;
+    }
+    let query = endpoint.split_once('?')?.1;
+    let mut values = std::collections::BTreeMap::new();
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        if values.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    if values.len() != 4 || values.get("symbol").copied() != Some(symbol) {
+        return None;
+    }
+    let start = values.get("startTime")?.parse::<i64>().ok()?;
+    let end = values.get("endTime")?.parse::<i64>().ok()?;
+    let limit = values.get("limit")?.parse::<u16>().ok()?;
+    (start >= 0 && end >= start && (1..=1000).contains(&limit)).then_some((start, end))
+}
+
+fn parse_binance_funding_response(bytes: &[u8]) -> Result<Vec<FundingObservation>, ApexesError> {
+    if bytes.is_empty() || bytes.len() > MAX_FUNDING_SOURCE_RESPONSE_BYTES {
+        return Err(invalid(
+            "raw funding response is empty or exceeds the byte limit",
+        ));
+    }
+    let records: Vec<BinanceFundingRateRecord> = serde_json::from_slice(bytes)
+        .map_err(|_| invalid("invalid Binance funding response JSON"))?;
+    if records.is_empty() || records.len() > 4096 {
+        return Err(invalid(
+            "funding response record count is outside the supported bound",
+        ));
+    }
+    let mut observations = Vec::with_capacity(records.len());
+    let mut previous: Option<(i64, String)> = None;
+    for record in records {
+        if record.rate_type != "Regular"
+            || record.symbol.is_empty()
+            || record.symbol.len() > 128
+            || !record
+                .symbol
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            || previous
+                .as_ref()
+                .is_some_and(|prior| (record.funding_time, record.symbol.clone()) <= *prior)
+        {
+            return Err(invalid(
+                "unsupported, malformed, duplicate or reordered funding response row",
+            ));
+        }
+        let scheduled_ms = record.funding_time.div_euclid(28_800_000) * 28_800_000;
+        if record.funding_time < scheduled_ms || record.funding_time - scheduled_ms > 1_000 {
+            return Err(invalid(
+                "funding timestamp is outside the one-second settlement tolerance",
+            ));
+        }
+        let boundary = DateTime::from_timestamp_millis(scheduled_ms)
+            .ok_or_else(|| invalid("funding timestamp is outside UTC range"))?;
+        let rate = Decimal::from_str(&record.funding_rate)
+            .map_err(|_| invalid("invalid funding rate decimal"))?;
+        let rate_bps = rate
+            .checked_mul(Decimal::from(10_000))
+            .ok_or_else(|| invalid("funding rate conversion overflow"))?;
+        let settlement_price = Decimal::from_str(&record.mark_price)
+            .map_err(|_| invalid("invalid funding mark-price decimal"))?;
+        if settlement_price <= Decimal::ZERO || rate_bps.abs() > Decimal::from(10_000) {
+            return Err(invalid(
+                "funding response price or rate is outside supported bounds",
+            ));
+        }
+        previous = Some((record.funding_time, record.symbol.clone()));
+        observations.push(FundingObservation {
+            symbol: record.symbol,
+            venue: Venue::Binance,
+            boundary,
+            // The historical endpoint exposes fundingTime but no separate
+            // publication timestamp. Do not claim pre-boundary availability.
+            published_at: boundary,
+            rate_bps,
+            settlement_price,
+        });
+    }
+    Ok(observations)
+}
+
+impl ObservedFundingPolicy {
+    /// Parse exact Binance USDⓈ-M funding-rate response bytes into the policy
+    /// used by the replay and a receipt that can later reparse those same bytes.
+    pub fn from_binance_funding_rate_response(
+        source_id: impl Into<String>,
+        endpoint: impl Into<String>,
+        http_status: u16,
+        raw_response: &[u8],
+        retrieved_started_at: DateTime<Utc>,
+        retrieved_completed_at: DateTime<Utc>,
+    ) -> Result<(Self, ObservedFundingSourceReceipt), ApexesError> {
+        let source_id = source_id.into();
+        let endpoint = endpoint.into();
+        if !apexes_strategy::ObservedFundingContext::valid_source_id(&source_id)
+            || retrieved_started_at > retrieved_completed_at
+            || http_status != 200
+            || raw_response.is_empty()
+            || raw_response.len() > MAX_FUNDING_SOURCE_RESPONSE_BYTES
+        {
+            return Err(invalid(
+                "invalid source ID, retrieval window or raw response size",
+            ));
+        }
+        let raw_text = std::str::from_utf8(raw_response)
+            .map_err(|_| invalid("funding response is not UTF-8 JSON"))?
+            .to_owned();
+        let observations = parse_binance_funding_response(raw_response)?;
+        if observations.iter().any(|o| {
+            binance_endpoint_window(&endpoint, &o.symbol).is_none_or(|(start, end)| {
+                o.boundary.timestamp_millis() < start || o.boundary.timestamp_millis() > end
+            })
+        }) {
+            return Err(invalid(
+                "endpoint must be the Binance USD-M fundingRate route for the response symbol",
+            ));
+        }
+        let policy = Self {
+            source_id: source_id.clone(),
+            observations,
+        };
+        let policy_bytes = serde_json::to_vec(&policy)
+            .map_err(|_| invalid("cannot serialize parsed funding policy"))?;
+        let receipt = ObservedFundingSourceReceipt {
+            source_id,
+            endpoint,
+            http_status,
+            response_sha256: digest(raw_response),
+            policy_sha256: digest(&policy_bytes),
+            response_bytes: raw_response.len() as u64,
+            record_count: policy.observations.len() as u32,
+            retrieved_started_at,
+            retrieved_completed_at,
+            raw_response: raw_text,
+        };
+        receipt.validate_for_policy(&policy)?;
+        Ok((policy, receipt))
+    }
+}
+
+impl ObservedFundingSourceReceipt {
+    /// Reparse and validate the exact retained response bytes. This verifies
+    /// local derivation, not TLS identity, venue authorship or completeness.
+    pub fn reconstruct_policy(&self) -> Result<ObservedFundingPolicy, ApexesError> {
+        if !apexes_strategy::ObservedFundingContext::valid_source_id(&self.source_id)
+            || self.http_status != 200
+            || self.retrieved_started_at > self.retrieved_completed_at
+            || self.raw_response.is_empty()
+            || self.raw_response.len() > MAX_FUNDING_SOURCE_RESPONSE_BYTES
+            || self.response_bytes != self.raw_response.len() as u64
+            || self.response_sha256 != digest(self.raw_response.as_bytes())
+            || !self
+                .response_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !self
+                .policy_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(invalid(
+                "raw source receipt identity, size, digest or retrieval window mismatch",
+            ));
+        }
+        let observations = parse_binance_funding_response(self.raw_response.as_bytes())?;
+        if observations.len() != self.record_count as usize
+            || observations.iter().any(|o| {
+                binance_endpoint_window(&self.endpoint, &o.symbol).is_none_or(|(start, end)| {
+                    o.boundary.timestamp_millis() < start || o.boundary.timestamp_millis() > end
+                })
+            })
+        {
+            return Err(invalid(
+                "raw source receipt endpoint or record count does not match response",
+            ));
+        }
+        let policy = ObservedFundingPolicy {
+            source_id: self.source_id.clone(),
+            observations,
+        };
+        let policy_bytes = serde_json::to_vec(&policy)
+            .map_err(|_| invalid("cannot serialize reparsed funding policy"))?;
+        if digest(&policy_bytes) != self.policy_sha256 {
+            return Err(invalid(
+                "raw source bytes do not reproduce the committed policy digest",
+            ));
+        }
+        Ok(policy)
+    }
+
+    pub fn validate_for_policy(&self, policy: &ObservedFundingPolicy) -> Result<(), ApexesError> {
+        if self.reconstruct_policy()? != *policy {
+            return Err(invalid(
+                "raw source bytes do not reproduce the selected funding policy",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn invalid(reason: impl Into<String>) -> ApexesError {
@@ -413,6 +659,127 @@ mod tests {
         assert_eq!(valid.balances()["USDT"], dec!(999.76));
         assert_eq!(movements[0].balance_delta, dec!(-0.24));
     }
+    #[test]
+    fn raw_binance_response_receipt_reproduces_exact_policy_and_bytes() {
+        let bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/binance-funding-2026-12-01/funding-rate.json"
+        ));
+        let endpoint = "https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&startTime=1796083200000&endTime=1796169599999&limit=10";
+        let started = Utc.with_ymd_and_hms(2026, 12, 3, 12, 26, 41).unwrap();
+        let completed = Utc.with_ymd_and_hms(2026, 12, 3, 12, 26, 42).unwrap();
+        let (policy, receipt) = ObservedFundingPolicy::from_binance_funding_rate_response(
+            "binance-usdm-fapi-v1-fundingRate-2026-12-01",
+            endpoint,
+            200,
+            bytes,
+            started,
+            completed,
+        )
+        .unwrap();
+        assert_eq!(policy.observations.len(), 3);
+        assert_eq!(receipt.record_count, 3);
+        assert_eq!(receipt.response_bytes, bytes.len() as u64);
+        assert_eq!(receipt.response_sha256, digest(bytes));
+        receipt.validate_for_policy(&policy).unwrap();
+        policy.validate(&[instrument()]).unwrap();
+
+        let mut changed_policy = policy.clone();
+        changed_policy.observations[0].rate_bps += Decimal::ONE;
+        assert!(receipt.validate_for_policy(&changed_policy).is_err());
+        let mut changed_bytes = receipt.clone();
+        changed_bytes.raw_response.push(' ');
+        assert!(changed_bytes.validate_for_policy(&policy).is_err());
+        let mut changed_endpoint = receipt.clone();
+        changed_endpoint.endpoint = endpoint.replace("BTCUSDT", "ETHUSDT");
+        assert!(changed_endpoint.validate_for_policy(&policy).is_err());
+        let mut changed_count = receipt.clone();
+        changed_count.record_count += 1;
+        assert!(changed_count.validate_for_policy(&policy).is_err());
+        let mut changed_window = receipt;
+        changed_window.retrieved_started_at = completed + chrono::TimeDelta::seconds(1);
+        assert!(changed_window.validate_for_policy(&policy).is_err());
+    }
+
+    #[test]
+    fn raw_binance_response_parser_refuses_untrusted_route_and_malformed_rows() {
+        let bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/binance-funding-2026-12-01/funding-rate.json"
+        ));
+        let started = Utc.with_ymd_and_hms(2026, 12, 3, 12, 26, 41).unwrap();
+        let completed = Utc.with_ymd_and_hms(2026, 12, 3, 12, 26, 42).unwrap();
+        let endpoint = "https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&startTime=1&endTime=2&limit=10";
+        for bad_endpoint in [
+            "http://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT",
+            "https://example.com/fapi/v1/fundingRate?symbol=BTCUSDT",
+            "https://fapi.binance.com/fapi/v1/markPriceKlines?symbol=BTCUSDT",
+            "https://fapi.binance.com/fapi/v1/fundingRate?symbol=ETHUSDT",
+        ] {
+            assert!(
+                ObservedFundingPolicy::from_binance_funding_rate_response(
+                    "fixture-source",
+                    bad_endpoint,
+                    200,
+                    bytes,
+                    started,
+                    completed
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            ObservedFundingPolicy::from_binance_funding_rate_response(
+                "fixture-source",
+                endpoint,
+                200,
+                b"not-json",
+                started,
+                completed
+            )
+            .is_err()
+        );
+        assert!(
+            ObservedFundingPolicy::from_binance_funding_rate_response(
+                "fixture-source",
+                endpoint,
+                503,
+                bytes,
+                started,
+                completed
+            )
+            .is_err()
+        );
+        assert!(
+            ObservedFundingPolicy::from_binance_funding_rate_response(
+                "fixture-source",
+                endpoint,
+                200,
+                bytes,
+                completed,
+                started
+            )
+            .is_err()
+        );
+        assert!(
+            ObservedFundingPolicy::from_binance_funding_rate_response(
+                "fixture-source",
+                endpoint,
+                200,
+                &[],
+                started,
+                completed
+            )
+            .is_err()
+        );
+        assert!(
+            ObservedFundingPolicy::from_binance_funding_rate_response(
+                "\n", endpoint, 200, bytes, started, completed
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn retained_binance_funding_records_match_independent_mark_prices_and_cash_math() {
         #[derive(serde::Deserialize)]

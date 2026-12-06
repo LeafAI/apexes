@@ -65,6 +65,9 @@ pub struct FundingReport {
     /// Exact supplied historical rates and prices; absent on legacy fixed-rate reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_policy: Option<crate::observed_funding::ObservedFundingPolicy>,
+    /// Optional exact raw-response receipt for observed funding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_source_receipt: Option<crate::observed_funding::ObservedFundingSourceReceipt>,
     pub observed_settlement_passes: u64,
     pub settlements: Vec<FundingSettlement>,
     pub per_symbol: BTreeMap<String, SymbolFunding>,
@@ -75,6 +78,7 @@ impl FundingReport {
         Self {
             rate_bps,
             observed_policy: None,
+            observed_source_receipt: None,
             observed_settlement_passes: 0,
             settlements: Vec::new(),
             per_symbol: BTreeMap::new(),

@@ -1333,6 +1333,7 @@ mod tests {
         captured.funding_settlements = Some(crate::funding_evidence::FundingSettlementEvidence {
             source_id: Some("observed-rates-fixture".into()),
             source_sha256: Some("c".repeat(64)),
+            source_receipt: None,
             settlements: vec![FundingSettlement {
                 boundary: at(0),
                 observed_at: at(1),
