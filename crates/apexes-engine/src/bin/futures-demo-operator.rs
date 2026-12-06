@@ -48,8 +48,10 @@ fn required(name: &'static str) -> Result<String, String> {
         .filter(|v| !v.is_empty())
         .ok_or_else(|| format!("missing {name}"))
 }
-fn plan(config: &std::path::Path) -> Result<FuturesDemoPlan, String> {
-    FuturesDemoPlan::load(config).map_err(|e| e.to_string())
+async fn plan(config: &std::path::Path) -> Result<FuturesDemoPlan, String> {
+    FuturesDemoPlan::load(config)
+        .await
+        .map_err(|e| e.to_string())
 }
 fn print(value: serde_json::Value) -> Result<(), String> {
     println!(
@@ -62,7 +64,7 @@ fn print(value: serde_json::Value) -> Result<(), String> {
 async fn run(action: Action) -> Result<(), String> {
     match action {
         Action::Plan { config } => {
-            let selected = plan(&config)?;
+            let selected = plan(&config).await?;
             print(serde_json::to_value(&selected.summary).map_err(|_| "report encoding failed")?)
         }
         Action::InspectDb { database } => {
@@ -79,7 +81,7 @@ async fn run(action: Action) -> Result<(), String> {
             )
         }
         Action::Provision { config } => {
-            let selected = plan(&config)?;
+            let selected = plan(&config).await?;
             let url = required(MIGRATION_URL)?;
             provision_futures_demo_owner_with_oms(
                 &url,
@@ -94,7 +96,7 @@ async fn run(action: Action) -> Result<(), String> {
             )
         }
         Action::Observe { config } => {
-            let selected = plan(&config)?;
+            let selected = plan(&config).await?;
             let url = required(RUNTIME_URL)?;
             let account = BinanceFuturesDemoAccount::new(required(KEY)?, required(SECRET)?)
                 .map_err(|e| e.to_string())?;

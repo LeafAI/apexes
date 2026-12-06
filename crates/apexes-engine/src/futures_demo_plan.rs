@@ -157,7 +157,17 @@ pub struct FuturesDemoPlan {
 }
 
 impl FuturesDemoPlan {
-    pub fn load(path: &Path) -> Result<Self, DemoPlanError> {
+    /// Drift initialization uses Handle::block_on internally. Run the entire
+    /// bounded load on a Tokio blocking worker, never on an async worker.
+    /// This retains the exact initialized strategy without rereading its source.
+    pub async fn load(path: &Path) -> Result<Self, DemoPlanError> {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || Self::load_blocking(&path))
+            .await
+            .map_err(|_| DemoPlanError::Strategy)?
+    }
+
+    fn load_blocking(path: &Path) -> Result<Self, DemoPlanError> {
         let bytes = read_bounded(path, MAX_CONFIG)?;
         let config: Config = serde_json::from_slice(&bytes).map_err(|_| DemoPlanError::Config)?;
         Self::from_config(config, path.parent().unwrap_or_else(|| Path::new(".")))
@@ -319,14 +329,14 @@ mod tests {
         });
         (d, p, raw)
     }
-    fn load(path: &Path, value: &Value) -> Result<FuturesDemoPlan, DemoPlanError> {
+    async fn load(path: &Path, value: &Value) -> Result<FuturesDemoPlan, DemoPlanError> {
         std::fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
-        FuturesDemoPlan::load(path)
+        FuturesDemoPlan::load(path).await
     }
-    #[test]
-    fn plan_binds_exact_source_risk_and_canonical_parameters() {
+    #[tokio::test]
+    async fn plan_binds_exact_source_risk_and_canonical_parameters() {
         let (_d, p, mut raw) = fixture();
-        let a = load(&p, &raw).unwrap();
+        let a = load(&p, &raw).await.unwrap();
         assert_eq!(a.summary.product, PRODUCT);
         assert_eq!(
             a.summary.schema,
@@ -336,15 +346,15 @@ mod tests {
         assert!(!a.summary.strategy_execution_enabled);
         raw["parameters"]["period"] = json!("2.0");
         raw["max_order_notional_usdt"] = json!("50.0");
-        let b = load(&p, &raw).unwrap();
+        let b = load(&p, &raw).await.unwrap();
         assert_eq!(a.summary.strategy_sha256, b.summary.strategy_sha256);
         assert_eq!(a.owner, b.owner);
         raw["parameters"]["period"] = json!("3");
-        let c = load(&p, &raw).unwrap();
+        let c = load(&p, &raw).await.unwrap();
         assert_ne!(c.summary.strategy_sha256, b.summary.strategy_sha256);
         assert_ne!(c.owner, b.owner);
         raw["max_order_notional_usdt"] = json!("51");
-        let d = load(&p, &raw).unwrap();
+        let d = load(&p, &raw).await.unwrap();
         assert_eq!(d.summary.strategy_sha256, c.summary.strategy_sha256);
         assert_ne!(
             d.summary.configuration_sha256,
@@ -353,31 +363,31 @@ mod tests {
         assert_ne!(d.owner, c.owner);
     }
 
-    #[test]
-    fn owner_namespace_remains_canonical_when_policy_changes() {
+    #[tokio::test]
+    async fn owner_namespace_remains_canonical_when_policy_changes() {
         let (_d, p, mut raw) = fixture();
-        let a = load(&p, &raw).unwrap();
+        let a = load(&p, &raw).await.unwrap();
         raw["symbol"] = json!("ETHUSDT");
         raw["leverage"] = json!(3);
         raw["margin_mode"] = json!("cross");
-        let b = load(&p, &raw).unwrap();
+        let b = load(&p, &raw).await.unwrap();
         assert_eq!(a.owner.schema_name(), b.owner.schema_name());
         assert_ne!(a.owner, b.owner);
     }
 
-    #[test]
-    fn changed_or_invalid_source_refused_before_network() {
+    #[tokio::test]
+    async fn changed_or_invalid_source_refused_before_network() {
         let (d, p, mut raw) = fixture();
         std::fs::write(d.path().join("safe.drift"), "function changed() {}").unwrap();
-        assert!(matches!(load(&p, &raw), Err(DemoPlanError::Source)));
+        assert!(matches!(load(&p, &raw).await, Err(DemoPlanError::Source)));
         raw["source_sha256"] = json!(digest(b"function changed() {}"));
-        assert!(matches!(load(&p, &raw), Err(DemoPlanError::Strategy)));
+        assert!(matches!(load(&p, &raw).await, Err(DemoPlanError::Strategy)));
         raw["strategy_path"] = json!("safe.txt");
-        assert!(matches!(load(&p, &raw), Err(DemoPlanError::Source)));
+        assert!(matches!(load(&p, &raw).await, Err(DemoPlanError::Source)));
     }
 
-    #[test]
-    fn config_requires_explicit_demo_product_and_distinct_database_pins() {
+    #[tokio::test]
+    async fn config_requires_explicit_demo_product_and_distinct_database_pins() {
         let (_d, p, raw) = fixture();
         for (field, value, error) in [
             ("product", json!("binance-mainnet"), DemoPlanError::Product),
@@ -406,15 +416,15 @@ mod tests {
         ] {
             let mut bad = raw.clone();
             bad[field] = value;
-            assert!(matches!(load(&p,&bad),Err(e) if e==error), "{field}");
+            assert!(matches!(load(&p,&bad).await,Err(e) if e==error), "{field}");
         }
     }
 
-    #[test]
-    fn config_rejects_unknown_secret_and_duplicate_parameter_fields() {
+    #[tokio::test]
+    async fn config_rejects_unknown_secret_and_duplicate_parameter_fields() {
         let (_d, p, mut raw) = fixture();
         raw["api_key"] = json!("must-not-appear");
-        assert!(matches!(load(&p, &raw), Err(DemoPlanError::Config)));
+        assert!(matches!(load(&p, &raw).await, Err(DemoPlanError::Config)));
         raw.as_object_mut().unwrap().remove("api_key");
         let duplicate = serde_json::to_string(&raw).unwrap().replace(
             "\"period\":\"2.00\"",
@@ -422,13 +432,13 @@ mod tests {
         );
         std::fs::write(&p, duplicate).unwrap();
         assert!(matches!(
-            FuturesDemoPlan::load(&p),
+            FuturesDemoPlan::load(&p).await,
             Err(DemoPlanError::Config)
         ));
     }
 
-    #[test]
-    fn exact_parameters_reject_noncanonical_names_and_nondecimals() {
+    #[tokio::test]
+    async fn exact_parameters_reject_noncanonical_names_and_nondecimals() {
         let (_d, p, mut raw) = fixture();
         for params in [
             json!({"bad name":"1"}),
@@ -436,44 +446,47 @@ mod tests {
             json!({"period":"not-a-number"}),
         ] {
             raw["parameters"] = params;
-            assert!(matches!(load(&p, &raw), Err(DemoPlanError::Parameters)));
+            assert!(matches!(
+                load(&p, &raw).await,
+                Err(DemoPlanError::Parameters)
+            ));
         }
         raw["parameters"] = json!({"period":1});
-        assert!(matches!(load(&p, &raw), Err(DemoPlanError::Config)));
+        assert!(matches!(load(&p, &raw).await, Err(DemoPlanError::Config)));
     }
 
-    #[test]
-    fn oversized_config_and_source_refused() {
+    #[tokio::test]
+    async fn oversized_config_and_source_refused() {
         let (d, p, mut raw) = fixture();
         std::fs::write(&p, vec![b' '; MAX_CONFIG as usize + 1]).unwrap();
         assert!(matches!(
-            FuturesDemoPlan::load(&p),
+            FuturesDemoPlan::load(&p).await,
             Err(DemoPlanError::File)
         ));
         let bytes = vec![b' '; MAX_SOURCE as usize + 1];
         std::fs::write(d.path().join("safe.drift"), &bytes).unwrap();
         raw["source_sha256"] = json!(digest(&bytes));
-        assert!(matches!(load(&p, &raw), Err(DemoPlanError::File)));
+        assert!(matches!(load(&p, &raw).await, Err(DemoPlanError::File)));
     }
 
-    #[test]
-    fn explicit_credential_fingerprint_matches_without_network() {
+    #[tokio::test]
+    async fn explicit_credential_fingerprint_matches_without_network() {
         let (_d, p, mut raw) = fixture();
         let key = "A".repeat(64);
         raw["credential_sha256"] = json!(digest(format!("binance-usdm-demo:{key}").as_bytes()));
-        let a = load(&p, &raw).unwrap();
+        let a = load(&p, &raw).await.unwrap();
         let account = BinanceFuturesDemoAccount::new(key, "B".repeat(64)).unwrap();
         assert_eq!(a.verify_account(&account), Ok(()));
         let other = BinanceFuturesDemoAccount::new("C".repeat(64), "B".repeat(64)).unwrap();
         assert_eq!(a.verify_account(&other), Err(DemoPlanError::Identity));
     }
 
-    #[test]
-    fn retained_compiled_strategy_survives_source_file_replacement() {
+    #[tokio::test]
+    async fn retained_compiled_strategy_survives_source_file_replacement() {
         let (d, p, raw) = fixture();
-        let a = load(&p, &raw).unwrap();
+        let a = load(&p, &raw).await.unwrap();
         std::fs::write(d.path().join("safe.drift"), "invalid source").unwrap();
         let _strategy = a.into_strategy();
-        assert!(matches!(load(&p, &raw), Err(DemoPlanError::Source)));
+        assert!(matches!(load(&p, &raw).await, Err(DemoPlanError::Source)));
     }
 }
