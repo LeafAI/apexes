@@ -458,6 +458,7 @@ pub struct DemoDispatchSession {
     lease: FuturesDemoOwnershipLease,
     pump: PrivatePump,
     inventory: DemoFlatInventory,
+    startup_observed_ms: i64,
     projection: DemoSettledProjection,
     pending: Option<PendingOrder>,
     last_settled: Option<(OrderId, i64)>,
@@ -483,10 +484,13 @@ impl DemoDispatchSession {
         {
             return Err(DemoDispatchError::Durable);
         }
-        lease
-            .verify()
+        if !lease
+            .supports_startup_baseline()
             .await
-            .map_err(|_| DemoDispatchError::Durable)?;
+            .map_err(|_| DemoDispatchError::Durable)?
+        {
+            return Err(DemoDispatchError::Durable);
+        }
         let key = account
             .api_key
             .to_str()
@@ -513,6 +517,7 @@ impl DemoDispatchSession {
             lease,
             pump,
             inventory,
+            startup_observed_ms: Utc::now().timestamp_millis(),
             projection,
             pending: None,
             last_settled: None,
@@ -560,7 +565,11 @@ impl DemoDispatchSession {
     ) -> Result<DemoDispatchOutcome, DemoDispatchError> {
         if self.lease.phase() == FuturesDemoOwnershipPhase::Observing {
             self.lease
-                .mark_execution_unresolved()
+                .arm_with_startup_baseline(
+                    self.inventory.wallet_usdt,
+                    self.inventory.available_usdt,
+                    self.startup_observed_ms,
+                )
                 .await
                 .map_err(|_| DemoDispatchError::Durable)?;
         }

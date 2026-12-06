@@ -33,6 +33,8 @@ pub enum RecoveryAuditError {
     History,
     #[error("Futures recovery remote observations changed")]
     Changed,
+    #[error("Futures recovery wallet contradicts original startup baseline and trade history")]
+    Wallet,
     #[error("Futures recovery audit timed out")]
     Timeout,
 }
@@ -55,7 +57,9 @@ pub struct AuthenticatedRecoveryReport {
     pub projection: RecoveryTradeProjection,
     pub observed_account: DemoSettledAccount,
     pub pending_client_order: Option<OrderId>,
+    /// Arithmetic agreement only, not independently complete income history.
     pub wallet_baseline_verified: bool,
+    pub expected_wallet_usdt: Option<Decimal>,
     pub resume_authorized: bool,
 }
 
@@ -156,6 +160,39 @@ fn project_remote(
     })
 }
 
+fn expected_wallet(
+    local: &RecoveryEvidence,
+    projection: &RecoveryTradeProjection,
+) -> Result<Option<Decimal>, RecoveryAuditError> {
+    let Some(baseline) = &local.startup_baseline else {
+        return Ok(None);
+    };
+    if baseline.epoch != local.epoch
+        || Some(baseline.session_id) != local.session_id
+        || local
+            .orders
+            .iter()
+            .any(|o| o.order.created_at.timestamp_millis() < baseline.observed_at_ms)
+    {
+        return Err(RecoveryAuditError::Wallet);
+    }
+    let expected = baseline
+        .wallet_usdt
+        .checked_add(projection.realized_pnl_usdt)
+        .and_then(|w| w.checked_sub(projection.fees_usdt))
+        .filter(|w| *w >= Decimal::ZERO)
+        .ok_or(RecoveryAuditError::Wallet)?;
+    Ok(Some(expected))
+}
+
+fn compare_wallet(expected: Option<Decimal>, actual: Decimal) -> Result<bool, RecoveryAuditError> {
+    match expected {
+        Some(w) if w == actual => Ok(true),
+        Some(_) => Err(RecoveryAuditError::Wallet),
+        None => Ok(false),
+    }
+}
+
 impl BinanceFuturesDemoAccount {
     async fn recovery_sample(
         &self,
@@ -251,6 +288,7 @@ impl BinanceFuturesDemoAccount {
                 );
             }
             let projection = project_remote(&durable, &remote)?;
+            let expected_wallet_usdt = expected_wallet(&durable, &projection)?;
             let (first, max, rules) = self
                 .recovery_sample(policy, projection.signed_quantity)
                 .await?;
@@ -265,6 +303,8 @@ impl BinanceFuturesDemoAccount {
             {
                 return Err(RecoveryAuditError::Changed);
             }
+            let wallet_baseline_verified =
+                compare_wallet(expected_wallet_usdt, second.wallet_usdt)?;
             guard
                 .verify_unchanged()
                 .await
@@ -279,7 +319,8 @@ impl BinanceFuturesDemoAccount {
                     ..second
                 },
                 pending_client_order: durable.pending_order,
-                wallet_baseline_verified: false,
+                wallet_baseline_verified,
+                expected_wallet_usdt,
                 resume_authorized: false,
             })
         })
@@ -364,6 +405,7 @@ mod tests {
     fn report(orders: Vec<FuturesDemoOrderEvidence>) -> RecoveryEvidence {
         RecoveryEvidence {
             phase: RecoveryPhase::ExecutionUnresolved,
+            startup_baseline: None,
             epoch: 1,
             session_id: Some(Uuid::new_v4()),
             pending_order: orders
@@ -385,6 +427,67 @@ mod tests {
             new_trades: vec![],
             update_time_ms: NOW,
         }
+    }
+
+    fn baseline(
+        l: &RecoveryEvidence,
+    ) -> apexes_oms::futures_demo_ownership::baseline::StartupBaseline {
+        apexes_oms::futures_demo_ownership::baseline::StartupBaseline {
+            owner_sha256: "a".repeat(64),
+            epoch: l.epoch,
+            session_id: l.session_id.unwrap(),
+            wallet_usdt: dec!(200),
+            available_usdt: dec!(200),
+            observed_at_ms: NOW - 1,
+        }
+    }
+
+    #[test]
+    fn wallet_comparison_uses_exact_pnl_and_fees_and_never_guesses_legacy() {
+        let mut l = report(vec![
+            evidence(Side::Buy, false, dec!(2), dec!(2), 1),
+            evidence(Side::Sell, true, dec!(2), dec!(2), 2),
+        ]);
+        let remote = l.orders.iter().map(terminal).collect::<Vec<_>>();
+        let projection = project_remote(&l, &remote).unwrap();
+        assert_eq!(expected_wallet(&l, &projection), Ok(None));
+        assert_eq!(compare_wallet(None, dec!(1)), Ok(false));
+        l.startup_baseline = Some(baseline(&l));
+        let expected = expected_wallet(&l, &projection).unwrap();
+        assert_eq!(expected, Some(dec!(200.98)));
+        assert_eq!(compare_wallet(expected, dec!(200.98)), Ok(true));
+        assert_eq!(
+            compare_wallet(expected, dec!(200.99)),
+            Err(RecoveryAuditError::Wallet)
+        );
+    }
+
+    #[test]
+    fn wallet_baseline_refuses_foreign_epoch_session_or_late_observation() {
+        let mut l = report(vec![evidence(Side::Buy, false, dec!(1), dec!(1), 1)]);
+        let projection = project_remote(&l, &[terminal(&l.orders[0])]).unwrap();
+        let b = baseline(&l);
+        let mut invalid = b.clone();
+        invalid.epoch += 1;
+        l.startup_baseline = Some(invalid);
+        assert_eq!(
+            expected_wallet(&l, &projection),
+            Err(RecoveryAuditError::Wallet)
+        );
+        let mut invalid = b.clone();
+        invalid.session_id = Uuid::new_v4();
+        l.startup_baseline = Some(invalid);
+        assert_eq!(
+            expected_wallet(&l, &projection),
+            Err(RecoveryAuditError::Wallet)
+        );
+        let mut invalid = b;
+        invalid.observed_at_ms = NOW + 1;
+        l.startup_baseline = Some(invalid);
+        assert_eq!(
+            expected_wallet(&l, &projection),
+            Err(RecoveryAuditError::Wallet)
+        );
     }
 
     #[test]

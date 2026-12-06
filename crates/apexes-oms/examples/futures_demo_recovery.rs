@@ -67,6 +67,10 @@ async fn run() -> Result<(), String> {
         "signed_quantity":evidence.signed_quantity.to_string(),
         "realized_pnl_usdt":evidence.realized_pnl_usdt.to_string(),"fees_usdt":evidence.fees_usdt.to_string(),
         "pending_order":evidence.pending_order.map(|id|id.0),"orders":orders,
+        "startup_baseline":evidence.startup_baseline.as_ref().map(|b|json!({
+            "wallet_usdt":b.wallet_usdt.to_string(),"available_usdt":b.available_usdt.to_string(),
+            "observed_at_ms":b.observed_at_ms,
+        })),
         "exchange_verified":false,"resume_authorized":false,
         "owner_marker_changed":false,
     });
