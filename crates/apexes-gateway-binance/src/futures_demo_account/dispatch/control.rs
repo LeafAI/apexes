@@ -118,7 +118,8 @@ impl BinanceFuturesDemoAccount {
         let Ok(mut response) = self
             .client
             .delete(format!(
-                "{HOST}/fapi/v1/order?{query}&signature={signature}"
+                "{}/fapi/v1/order?{query}&signature={signature}",
+                self.host()
             ))
             .header("X-MBX-APIKEY", self.api_key.clone())
             .send()
