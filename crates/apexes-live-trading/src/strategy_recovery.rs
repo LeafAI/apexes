@@ -592,7 +592,7 @@ impl<S: Strategy> StrategyStartup<S> {
                     .submission_gate()
                     .zip(config.kill_switch.as_ref())
                     .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(&a, b));
-                if !same_gate || !config.initial_positions.is_empty() {
+                if !same_gate {
                     return Err(StrategyRecoveryError::StartupConfig);
                 }
                 if !manager.matches_restored_spot_scope(&config.instruments) {
@@ -649,14 +649,18 @@ impl<S: Strategy> StrategyStartup<S> {
                     .capture
                     .as_deref()
                     .ok_or(StrategyRecoveryError::MissingCapture)?;
-                let capture: apexes_backtest::observation_receipt::CapturedObservations =
-                    serde_json::from_slice(capture_bytes)
-                        .map_err(|_| StrategyRecoveryError::CaptureDecode)?;
-                if capture.receipt.predecessor != predecessor.receipt().cursor
-                    || capture.receipt.through != receipt.checkpoint.cursor
-                {
-                    return Err(StrategyRecoveryError::CaptureCursor);
-                }
+                let capture =
+                    apexes_backtest::observation_receipt::CapturedObservations::decode_durable(
+                        capture_bytes,
+                        predecessor.receipt().cursor,
+                        receipt.checkpoint.cursor,
+                    )
+                    .map_err(|error| match error {
+                        apexes_backtest::observation_receipt::ObservationError::Cursor => {
+                            StrategyRecoveryError::CaptureCursor
+                        }
+                        _ => StrategyRecoveryError::CaptureDecode,
+                    })?;
                 let fills = inspected
                     .fills
                     .iter()
