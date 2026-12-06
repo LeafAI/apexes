@@ -69,13 +69,17 @@ struct Subscription {
 }
 
 impl Subscription {
-    fn url(&self) -> String {
+    fn path(&self) -> String {
         format!(
-            "{BASE}/{}/ws/{}@{}",
+            "/{}/ws/{}@{}",
             self.feed.route(),
             self.symbol.to_ascii_lowercase(),
             self.feed.suffix()
         )
+    }
+
+    fn url(&self) -> String {
+        format!("{BASE}{}", self.path())
     }
 }
 
@@ -331,13 +335,25 @@ struct Connection {
 }
 
 impl Connection {
-    async fn open(spec: Subscription) -> Result<Self, ApexesError> {
+    async fn open(
+        spec: Subscription,
+        #[cfg(test)] fixture: Option<std::net::SocketAddr>,
+    ) -> Result<Self, ApexesError> {
+        let url = spec.url();
+        #[cfg(test)]
+        let url = match fixture {
+            Some(address) => {
+                assert!(address.ip().is_loopback());
+                format!("ws://{address}{}", spec.path())
+            }
+            None => url,
+        };
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_MESSAGE_BYTES));
         let result = tokio::time::timeout(
             CONNECT_TIMEOUT,
-            connect_async_with_config(spec.url(), Some(config), false),
+            connect_async_with_config(url, Some(config), false),
         )
         .await;
         let (socket, _) = result
@@ -408,7 +424,26 @@ fn all_or_stop(feeds: Vec<BoxStream<'static, Observation>>) -> BoxStream<'static
             None => None,
         }
     })
+    .fuse()
     .boxed()
+}
+
+async fn subscribe_inner(
+    instruments: &[Instrument],
+    #[cfg(test)] fixture: Option<std::net::SocketAddr>,
+) -> Result<BoxStream<'static, MarketEvent>, ApexesError> {
+    let specs = subscriptions(instruments)?;
+    let connections = futures::future::try_join_all(specs.into_iter().map(|spec| {
+        Connection::open(
+            spec,
+            #[cfg(test)]
+            fixture,
+        )
+    }))
+    .await?;
+    Ok(all_or_stop(
+        connections.into_iter().map(Connection::stream).collect(),
+    ))
 }
 
 /// Explicitly isolated public USD-M demo provider. No credentials, order
@@ -424,12 +459,12 @@ impl MarketDataProvider for BinanceFuturesDemoProvider {
         &self,
         instruments: &[Instrument],
     ) -> Result<BoxStream<'static, MarketEvent>, ApexesError> {
-        let specs = subscriptions(instruments)?;
-        let connections =
-            futures::future::try_join_all(specs.into_iter().map(Connection::open)).await?;
-        Ok(all_or_stop(
-            connections.into_iter().map(Connection::stream).collect(),
-        ))
+        subscribe_inner(
+            instruments,
+            #[cfg(test)]
+            None,
+        )
+        .await
     }
 }
 
@@ -695,3 +730,7 @@ mod tests {
         assert!(provider.subscribe(&[bad]).await.is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "futures_demo/transport_fixture.rs"]
+mod transport_fixture;
