@@ -1,0 +1,662 @@
+//! The execute command is distinct from plan/provision/observe. It is
+//! deliberately not selected implicitly by a configuration or env var.
+use std::{path::PathBuf, time::Duration};
+
+use apexes_engine::{
+    futures_demo_market::DemoMarketFeed,
+    futures_demo_plan::FuturesDemoPlan,
+    futures_demo_run::{
+        DemoCancelResult, DemoDrainPolicy, DemoDrainResult, DemoRunLimits, DemoRunReport,
+        DemoStopReason, run_demo_strategy,
+    },
+};
+use apexes_gateway_binance::futures_demo_account::{
+    BinanceFuturesDemoAccount,
+    dispatch::{DemoDispatchSession, DemoOperatorState},
+};
+use apexes_market_data::futures_demo_relay::BinanceFuturesDemoRelayProvider;
+use apexes_oms::futures_demo_ownership::FuturesDemoOwnershipLease;
+use clap::{Args, ValueEnum};
+use serde_json::{Value, json};
+use tokio::{sync::watch, task::JoinHandle};
+
+use super::{KEY, RUNTIME_URL, SECRET, plan, print, required};
+
+const PRODUCT: &str = "binance-usdm-demo";
+const RELAY_TOKEN: &str = "APEXES_FUTURES_DEMO_RELAY_TOKEN";
+const RECOVERY_REQUIRED: u8 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum MarketSource {
+    Direct,
+    LoopbackRelay,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DrainPolicy {
+    ObserveOnly,
+    CancelOwnedOrder,
+}
+
+#[derive(Args)]
+pub(super) struct ExecuteArgs {
+    config: PathBuf,
+    /// Must be the exact product from the independently reviewed plan.
+    #[arg(long)]
+    confirm_product: String,
+    /// Copy the owner digest from the independently reviewed offline plan.
+    #[arg(long)]
+    confirm_owner_sha256: String,
+    /// Copy the independently verified runtime database identity.
+    #[arg(long)]
+    confirm_runtime_db_sha256: String,
+    /// Explicit active run deadline, in seconds (1..=3600).
+    #[arg(long)]
+    duration_seconds: u64,
+    /// Explicit drain budget, in seconds (1..=120).
+    #[arg(long)]
+    drain_seconds: u64,
+    /// Maximum attempts, including uncertain acknowledgements (1..=100).
+    #[arg(long)]
+    max_orders: u64,
+    /// Maximum admitted market observations (1..=100000).
+    #[arg(long)]
+    max_market_events: u64,
+    /// Exact direct demo stream or explicit authenticated loopback relay.
+    #[arg(long, value_enum)]
+    market_source: MarketSource,
+    /// Required for loopback-relay only; token is read from environment.
+    #[arg(long)]
+    relay_port: Option<u16>,
+    /// Explicit shutdown behavior. Never sends a compensating order.
+    #[arg(long, value_enum)]
+    drain_policy: DrainPolicy,
+}
+
+fn digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl ExecuteArgs {
+    /// Validate every execution-only option before reading credentials or
+    /// acquiring ownership. No defaults and no source fallback.
+    fn limits(&self) -> Result<DemoRunLimits, String> {
+        if self.confirm_product != PRODUCT
+            || !digest(&self.confirm_owner_sha256)
+            || !digest(&self.confirm_runtime_db_sha256)
+        {
+            return Err("explicit product and canonical owner/runtime digests required".into());
+        }
+        match (self.market_source, self.relay_port) {
+            (MarketSource::Direct, None) => {}
+            (MarketSource::LoopbackRelay, Some(port)) if port != 0 => {}
+            _ => return Err("relay port is required only for the explicit loopback relay".into()),
+        }
+        let policy = match self.drain_policy {
+            DrainPolicy::ObserveOnly => DemoDrainPolicy::ObserveOnly,
+            DrainPolicy::CancelOwnedOrder => DemoDrainPolicy::CancelOwnedOrder,
+        };
+        DemoRunLimits::new(
+            Duration::from_secs(self.duration_seconds),
+            Duration::from_secs(self.drain_seconds),
+            self.max_orders,
+            self.max_market_events,
+            policy,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn verify(&self, selected: &FuturesDemoPlan) -> Result<(), String> {
+        if self.confirm_product != selected.summary.product
+            || self.confirm_owner_sha256 != selected.summary.owner_sha256
+            || self.confirm_owner_sha256 != selected.owner.digest()
+            || self.confirm_runtime_db_sha256 != selected.runtime_database.sha256()
+            || self.confirm_runtime_db_sha256 != selected.summary.runtime_database_sha256
+        {
+            return Err("execution confirmation differs from the validated offline plan".into());
+        }
+        Ok(())
+    }
+}
+
+enum FeedChoice {
+    Direct,
+    Relay { port: u16, token: String },
+}
+impl FeedChoice {
+    fn read(args: &ExecuteArgs) -> Result<Self, String> {
+        match (args.market_source, args.relay_port) {
+            (MarketSource::Direct, None) => Ok(Self::Direct),
+            (MarketSource::LoopbackRelay, Some(port)) => {
+                let token = required(RELAY_TOKEN)?;
+                // Reuse the exact provider's syntax validation offline.
+                BinanceFuturesDemoRelayProvider::new(port, token.clone())
+                    .map_err(|_| "invalid loopback relay configuration")?;
+                Ok(Self::Relay { port, token })
+            }
+            _ => Err("invalid explicit market source".into()),
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Relay { .. } => "loopback-relay",
+        }
+    }
+    async fn connect(self, session: &DemoDispatchSession) -> Result<DemoMarketFeed, String> {
+        match self {
+            Self::Direct => DemoMarketFeed::connect_direct(session).await,
+            Self::Relay { port, token } => {
+                DemoMarketFeed::connect_relay(session, port, token).await
+            }
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// Register both Unix termination signals before claiming the durable lease.
+/// The task only latches stop; it does not abort the in-flight gateway work.
+struct StopSignals {
+    receiver: watch::Receiver<bool>,
+    task: JoinHandle<()>,
+}
+impl StopSignals {
+    #[cfg(unix)]
+    fn install() -> Result<Self, String> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt =
+            signal(SignalKind::interrupt()).map_err(|_| "SIGINT registration failed")?;
+        let mut terminate =
+            signal(SignalKind::terminate()).map_err(|_| "SIGTERM registration failed")?;
+        let (sender, receiver) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+            let _ = sender.send(true);
+        });
+        Ok(Self { receiver, task })
+    }
+    #[cfg(not(unix))]
+    fn install() -> Result<Self, String> {
+        Err("execution requires Unix SIGINT/SIGTERM handling".into())
+    }
+    fn requested(&self) -> bool {
+        *self.receiver.borrow() || self.receiver.has_changed().is_err()
+    }
+}
+impl Drop for StopSignals {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct Identity {
+    schema: String,
+    owner_sha256: String,
+    runtime_db_sha256: String,
+    strategy_sha256: String,
+    market_source: &'static str,
+}
+impl Identity {
+    fn from_plan(plan: &FuturesDemoPlan, market_source: &'static str) -> Self {
+        Self {
+            schema: plan.summary.schema.clone(),
+            owner_sha256: plan.summary.owner_sha256.clone(),
+            runtime_db_sha256: plan.summary.runtime_database_sha256.clone(),
+            strategy_sha256: plan.summary.strategy_sha256.clone(),
+            market_source,
+        }
+    }
+    fn json(&self) -> Value {
+        json!({"product":PRODUCT,"schema":self.schema,"owner_sha256":self.owner_sha256,
+            "runtime_database_sha256":self.runtime_db_sha256,"strategy_sha256":self.strategy_sha256,
+            "market_source":self.market_source})
+    }
+}
+
+fn reason_code(reason: DemoStopReason) -> &'static str {
+    match reason {
+        DemoStopReason::Requested => "requested",
+        DemoStopReason::Duration => "duration",
+        DemoStopReason::OrderLimit => "order_limit",
+        DemoStopReason::MarketLimit => "market_limit",
+        DemoStopReason::PrivateLimit => "private_limit",
+        DemoStopReason::Market(_) => "market_failure",
+        DemoStopReason::Dispatch(_) => "dispatch_failure",
+        DemoStopReason::Lifecycle(_) => "lifecycle_failure",
+        DemoStopReason::CallbackDeadline => "callback_deadline",
+    }
+}
+fn reason_detail(reason: DemoStopReason) -> Option<String> {
+    match reason {
+        DemoStopReason::Market(error) => Some(error.to_string()),
+        DemoStopReason::Dispatch(error) => Some(error.to_string()),
+        DemoStopReason::Lifecycle(error) => Some(error.to_string()),
+        _ => None,
+    }
+}
+fn drain_code(drain: DemoDrainResult) -> &'static str {
+    match drain {
+        DemoDrainResult::ReadOnlyReleased => "read_only_released",
+        DemoDrainResult::ArmedRetained => "armed_retained",
+        DemoDrainResult::Unresolved => "unresolved",
+        DemoDrainResult::Failed(_) => "failed",
+    }
+}
+fn cancel_code(result: DemoCancelResult) -> &'static str {
+    match result {
+        DemoCancelResult::NotAttempted => "not_attempted",
+        DemoCancelResult::AlreadySettled => "already_settled",
+        DemoCancelResult::Acknowledged => "acknowledged",
+        DemoCancelResult::Uncertain => "uncertain",
+    }
+}
+fn phase_code(phase: DemoOperatorState) -> &'static str {
+    match phase {
+        DemoOperatorState::Observing => "observing",
+        DemoOperatorState::Ready => "ready",
+        DemoOperatorState::Working => "working",
+        DemoOperatorState::Draining => "draining",
+        DemoOperatorState::Stopped => "stopped",
+    }
+}
+
+fn exit_status(report: &DemoRunReport) -> u8 {
+    let normal = matches!(
+        report.reason,
+        DemoStopReason::Requested
+            | DemoStopReason::Duration
+            | DemoStopReason::OrderLimit
+            | DemoStopReason::MarketLimit
+    );
+    if !normal || report.callback_error.is_some() || report.last_snapshot.pending_order.is_some() {
+        return 1;
+    }
+    match report.drain {
+        DemoDrainResult::ReadOnlyReleased if !report.last_snapshot.durable_unresolved => 0,
+        DemoDrainResult::ArmedRetained if report.last_snapshot.durable_unresolved => {
+            RECOVERY_REQUIRED
+        }
+        _ => 1,
+    }
+}
+
+fn report_json(identity: &Identity, report: &DemoRunReport) -> Value {
+    let c = &report.counts;
+    let snapshot = &report.last_snapshot;
+    let released =
+        report.drain == DemoDrainResult::ReadOnlyReleased && !snapshot.durable_unresolved;
+    json!({"identity":identity.json(),"strategy_execution_enabled":true,
+        "stop_reason":reason_code(report.reason),"stop_detail":reason_detail(report.reason),
+        "drain":drain_code(report.drain),"drain_detail":match report.drain { DemoDrainResult::Failed(e) => Some(e.to_string()), _ => None },
+        "cancellation":cancel_code(report.cancellation),
+        "callback_error":report.callback_error.map(reason_code),"callback_detail":report.callback_error.and_then(reason_detail),
+        "counts":{"market_observations":c.market_observations,"market_callbacks":c.market_callbacks,
+            "suppressed_market_observations":c.suppressed_market_observations,"dispatch_attempts":c.dispatch_attempts,
+            "abandoned_decisions":c.abandoned_decisions,"uncertain_acknowledgments":c.uncertain_acknowledgments,
+            "private_updates":c.private_updates,"terminal_receipts":c.terminal_receipts,"terminal_notifications":c.terminal_notifications},
+        "last_local_snapshot":{"state":phase_code(snapshot.state),"pending_order":snapshot.pending_order,
+            "verified_exchange_id":snapshot.verified_exchange_id,"cancel_attempted":snapshot.cancel_attempted,
+            "position_quantity":snapshot.position_quantity.to_string(),"durable_unresolved":snapshot.durable_unresolved},
+        "read_only_lease_released":released,"operator_recovery_required":!released,
+        "automatic_restart_allowed":false,"authenticated_demo_qualification_claimed":false,
+        "exit_code":exit_status(report)})
+}
+
+fn startup_report(
+    identity: &Identity,
+    reason: &str,
+    detail: Option<&str>,
+    claimed: bool,
+    released: bool,
+) -> Value {
+    json!({"identity":identity.json(),"strategy_execution_enabled":false,"stop_reason":reason,
+        "stop_detail":detail,"ownership_claimed":claimed,"read_only_lease_released":released,
+        "operator_recovery_required":claimed && !released,"automatic_restart_allowed":false,
+        "authenticated_demo_qualification_claimed":false})
+}
+
+async fn finish_unarmed(
+    session: DemoDispatchSession,
+    identity: &Identity,
+    reason: &str,
+    detail: Option<&str>,
+    stopped: bool,
+) -> Result<u8, String> {
+    let released = session.finish_read_only().await.is_ok();
+    print(startup_report(identity, reason, detail, true, released))?;
+    Ok(if stopped && released { 0 } else { 1 })
+}
+
+pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
+    let limits = args.limits()?;
+    let selected = plan(&args.config).await?;
+    args.verify(&selected)?;
+    let choice = FeedChoice::read(&args)?;
+    let identity = Identity::from_plan(&selected, choice.label());
+    let url = required(RUNTIME_URL)?;
+    let account = BinanceFuturesDemoAccount::new(required(KEY)?, required(SECRET)?)
+        .map_err(|e| e.to_string())?;
+    selected
+        .verify_account(&account)
+        .map_err(|e| e.to_string())?;
+    let signals = StopSignals::install()?;
+    if signals.requested() {
+        print(startup_report(
+            &identity,
+            "requested_before_claim",
+            None,
+            false,
+            false,
+        ))?;
+        return Ok(0);
+    }
+    let lease = FuturesDemoOwnershipLease::claim_with_oms_baseline_writer(
+        &url,
+        &selected.runtime_database,
+        &selected.owner,
+    )
+    .await
+    .map_err(|e| format!("ownership claim refused; inspect original owner marker: {e}"))?;
+    if signals.requested() {
+        let released = lease.finish_read_only().await.is_ok();
+        print(startup_report(
+            &identity,
+            "requested_after_claim",
+            None,
+            true,
+            released,
+        ))?;
+        return Ok(if released { 0 } else { 1 });
+    }
+    let session = DemoDispatchSession::start(
+        account,
+        selected.policy.clone(),
+        selected.summary.strategy_sha256.clone(),
+        selected.limits,
+        lease,
+    )
+    .await
+    .map_err(|e| format!("startup refused; inspect original owner marker: {e}"))?;
+    if signals.requested() {
+        return finish_unarmed(session, &identity, "requested_after_startup", None, true).await;
+    }
+    let feed = match choice.connect(&session).await {
+        Ok(feed) => feed,
+        Err(error) => {
+            return finish_unarmed(
+                session,
+                &identity,
+                "market_startup_failed",
+                Some(&error),
+                false,
+            )
+            .await;
+        }
+    };
+    // The exact retained compiled source is moved, never reread from disk.
+    let report = run_demo_strategy(
+        session,
+        feed,
+        selected.into_strategy(),
+        limits,
+        signals.receiver.clone(),
+    )
+    .await
+    .map_err(|e| format!("execution startup refused; inspect original owner marker: {e}"))?;
+    print(report_json(&identity, &report))?;
+    Ok(exit_status(&report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Action, Cli};
+    use apexes_engine::futures_demo_run::DemoRunCounts;
+    use apexes_gateway_binance::futures_demo_account::dispatch::{
+        DemoDispatchError, DemoOperatorSnapshot,
+    };
+    use clap::Parser;
+    use rust_decimal::Decimal;
+
+    fn arguments() -> Vec<String> {
+        [
+            "futures-demo-operator",
+            "execute",
+            "plan.json",
+            "--confirm-product",
+            PRODUCT,
+            "--confirm-owner-sha256",
+            &"a".repeat(64),
+            "--confirm-runtime-db-sha256",
+            &"b".repeat(64),
+            "--duration-seconds",
+            "60",
+            "--drain-seconds",
+            "20",
+            "--max-orders",
+            "2",
+            "--max-market-events",
+            "100",
+            "--market-source",
+            "direct",
+            "--drain-policy",
+            "observe-only",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+    fn parse(args: Vec<String>) -> ExecuteArgs {
+        match Cli::try_parse_from(args).unwrap().action {
+            Action::Execute(args) => args,
+            _ => panic!("unexpected action"),
+        }
+    }
+    fn change(args: &mut [String], flag: &str, value: &str) {
+        let index = args.iter().position(|a| a == flag).unwrap();
+        args[index + 1] = value.into();
+    }
+
+    #[test]
+    fn every_execution_confirmation_and_bound_is_required() {
+        let args = arguments();
+        assert!(parse(args.clone()).limits().is_ok());
+        for flag in [
+            "--confirm-product",
+            "--confirm-owner-sha256",
+            "--confirm-runtime-db-sha256",
+            "--duration-seconds",
+            "--drain-seconds",
+            "--max-orders",
+            "--max-market-events",
+            "--market-source",
+            "--drain-policy",
+        ] {
+            let mut missing = args.clone();
+            let index = missing.iter().position(|a| a == flag).unwrap();
+            missing.drain(index..index + 2);
+            assert!(Cli::try_parse_from(missing).is_err(), "missing {flag}");
+        }
+    }
+
+    #[test]
+    fn refuses_wrong_product_digests_or_out_of_range_execution() {
+        for (flag, value) in [
+            ("--confirm-product", "binance-usdm-mainnet"),
+            ("--confirm-product", "binance-spot-testnet"),
+            ("--confirm-owner-sha256", "abc"),
+            ("--confirm-runtime-db-sha256", &"A".repeat(64)),
+            ("--duration-seconds", "3601"),
+            ("--drain-seconds", "121"),
+            ("--max-orders", "0"),
+            ("--max-market-events", "100001"),
+        ] {
+            let mut args = arguments();
+            change(&mut args, flag, value);
+            assert!(parse(args).limits().is_err(), "invalid {flag}");
+        }
+        for (flag, value) in [
+            ("--market-source", "mainnet"),
+            ("--market-source", "spot"),
+            ("--drain-policy", "flatten"),
+        ] {
+            let mut args = arguments();
+            change(&mut args, flag, value);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
+
+    #[test]
+    fn relay_is_explicit_no_port_for_direct_or_fallback() {
+        let mut args = arguments();
+        assert!(matches!(
+            FeedChoice::read(&parse(args.clone())),
+            Ok(FeedChoice::Direct)
+        ));
+        args.extend(["--relay-port".into(), "1234".into()]);
+        assert!(parse(args.clone()).limits().is_err());
+        change(&mut args, "--market-source", "loopback-relay");
+        assert!(parse(args.clone()).limits().is_ok());
+        change(&mut args, "--relay-port", "0");
+        assert!(parse(args).limits().is_err());
+        let mut args = arguments();
+        change(&mut args, "--market-source", "loopback-relay");
+        assert!(parse(args).limits().is_err());
+    }
+
+    fn report(reason: DemoStopReason, drain: DemoDrainResult, armed: bool) -> DemoRunReport {
+        DemoRunReport {
+            reason,
+            drain,
+            cancellation: DemoCancelResult::NotAttempted,
+            counts: DemoRunCounts::default(),
+            last_snapshot: DemoOperatorSnapshot {
+                state: DemoOperatorState::Draining,
+                pending_order: None,
+                verified_exchange_id: None,
+                cancel_attempted: false,
+                position_quantity: Decimal::ZERO,
+                durable_unresolved: armed,
+            },
+            callback_error: None,
+        }
+    }
+    fn identity() -> Identity {
+        Identity {
+            schema: "demo_schema".into(),
+            owner_sha256: "a".repeat(64),
+            runtime_db_sha256: "b".repeat(64),
+            strategy_sha256: "c".repeat(64),
+            market_source: "direct",
+        }
+    }
+
+    #[test]
+    fn normal_armed_flat_run_is_not_clean_restart_success() {
+        let report = report(
+            DemoStopReason::OrderLimit,
+            DemoDrainResult::ArmedRetained,
+            true,
+        );
+        assert_eq!(exit_status(&report), RECOVERY_REQUIRED);
+        let json = report_json(&identity(), &report);
+        assert_eq!(json["read_only_lease_released"], false);
+        assert_eq!(json["operator_recovery_required"], true);
+        assert_eq!(json["automatic_restart_allowed"], false);
+        assert_eq!(json["authenticated_demo_qualification_claimed"], false);
+        assert_eq!(json["last_local_snapshot"]["position_quantity"], "0");
+        assert_eq!(json["exit_code"], RECOVERY_REQUIRED);
+    }
+    #[test]
+    fn only_positive_unarmed_release_is_success_and_callback_failure_is_not_hidden() {
+        let mut report = report(
+            DemoStopReason::Requested,
+            DemoDrainResult::ReadOnlyReleased,
+            false,
+        );
+        assert_eq!(exit_status(&report), 0);
+        assert_eq!(
+            report_json(&identity(), &report)["operator_recovery_required"],
+            false
+        );
+        report.callback_error = Some(DemoStopReason::CallbackDeadline);
+        assert_eq!(exit_status(&report), 1);
+        report.callback_error = None;
+        report.last_snapshot.durable_unresolved = true;
+        assert_eq!(exit_status(&report), 1);
+        assert_eq!(
+            report_json(&identity(), &report)["operator_recovery_required"],
+            true
+        );
+    }
+    #[test]
+    fn failures_and_uncertain_drain_have_nonzero_exit_and_no_recovery_claim() {
+        let mut report = report(
+            DemoStopReason::Dispatch(DemoDispatchError::Durable),
+            DemoDrainResult::Unresolved,
+            true,
+        );
+        report.cancellation = DemoCancelResult::Uncertain;
+        report.counts.terminal_receipts = 1;
+        let json = report_json(&identity(), &report);
+        assert_eq!(json["stop_reason"], "dispatch_failure");
+        assert_eq!(json["drain"], "unresolved");
+        assert_eq!(json["cancellation"], "uncertain");
+        assert_eq!(json["counts"]["terminal_receipts"], 1);
+        assert_eq!(json["counts"]["terminal_notifications"], 0);
+        assert_eq!(json["operator_recovery_required"], true);
+        assert_eq!(json["exit_code"], 1);
+    }
+    #[test]
+    fn startup_report_does_not_claim_execution_or_release_on_failure() {
+        let json = startup_report(
+            &identity(),
+            "market_startup_failed",
+            Some("feed refused"),
+            true,
+            false,
+        );
+        assert_eq!(json["strategy_execution_enabled"], false);
+        assert_eq!(json["read_only_lease_released"], false);
+        assert_eq!(json["operator_recovery_required"], true);
+        assert_eq!(json["authenticated_demo_qualification_claimed"], false);
+        let json = startup_report(&identity(), "requested_before_claim", None, false, false);
+        assert_eq!(json["operator_recovery_required"], false);
+        assert_eq!(json["ownership_claimed"], false);
+    }
+
+    #[tokio::test]
+    async fn execution_confirmation_pins_actual_plan_owner_and_runtime_database() {
+        use sha2::{Digest, Sha256};
+        let d = tempfile::tempdir().unwrap();
+        let source = "function on_market_event(event, ctx) { return []; }";
+        std::fs::write(d.path().join("safe.drift"), source).unwrap();
+        let config = d.path().join("plan.json");
+        let raw = json!({
+            "product":PRODUCT,"strategy_path":"safe.drift",
+            "source_sha256":format!("{:x}", Sha256::digest(source.as_bytes())),
+            "parameters":{},"symbol":"BTCUSDT","leverage":2,"margin_mode":"isolated",
+            "minimum_available_usdt":"100","max_order_notional_usdt":"50","max_position_notional_usdt":"100",
+            "fee_reserve_rate":"0.01","credential_sha256":"a".repeat(64),
+            "migration_database_sha256":"b".repeat(64),"runtime_database_sha256":"c".repeat(64)
+        });
+        std::fs::write(&config, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let selected = plan(&config).await.unwrap();
+        let mut args = parse(arguments());
+        assert!(args.verify(&selected).is_err());
+        args.confirm_owner_sha256 = selected.summary.owner_sha256.clone();
+        assert!(args.verify(&selected).is_err());
+        args.confirm_runtime_db_sha256 = selected.summary.runtime_database_sha256.clone();
+        assert!(args.verify(&selected).is_ok());
+        // A changed source-pinned risk configuration with the same
+        // credential/schema/runtime identity must require new confirmation.
+        let mut changed = raw;
+        changed["max_order_notional_usdt"] = json!("51");
+        std::fs::write(&config, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let changed = plan(&config).await.unwrap();
+        assert_eq!(selected.summary.schema, changed.summary.schema);
+        assert!(args.verify(&changed).is_err());
+    }
+}
