@@ -18,6 +18,7 @@ import review_queue_calibration_numeric as numeric
 import review_queue_source_closure as closure
 import review_queue_source_crossing as crossing
 import review_queue_source_timing as timing
+import queue_landmark_error_support as errors
 from review_queue_fit_diagnostics import rational
 
 require = numeric.require
@@ -33,6 +34,8 @@ CLAIMS = crossing.CLAIMS + (
     "landmarks_optimized_on_holdout",
     "attrition_is_noninformative",
     "retained_cohort_is_representative",
+    "matched_timing_errors_represent_all_samples",
+    "censored_lower_bounds_are_exact_errors",
 )
 
 
@@ -63,6 +66,7 @@ class Landmark:
         self.eligible = 0
         self.short = 0
         self.counts = {threshold: Counter() for threshold in crossing.THRESHOLDS}
+        self.error_support = {threshold: errors.Support(horizon) for threshold in crossing.THRESHOLDS}
 
     def add(self, observed, predicted, duration):
         if duration < self.horizon:
@@ -71,6 +75,7 @@ class Landmark:
         self.eligible += 1
         for threshold, counts in self.counts.items():
             a, b = observed[threshold], predicted[threshold]
+            self.error_support[threshold].add(a,b)
             counts[outcome(a is not None and a <= self.horizon,
                            b is not None and b <= self.horizon)] += 1
 
@@ -93,6 +98,7 @@ class Landmark:
                 "paired_outcomes": counts,
                 "observed_reached": observed,
                 "predicted_reached": predicted,
+                "timing_error_support": self.error_support[name].report(counts),
             }
         return {
             "horizon_ns": self.horizon,
@@ -264,6 +270,7 @@ def reconcile(total, groups):
             for key in ("observed_reached", "predicted_reached"):
                 require(a[key] == sum(p[key] for p in b),
                         "landmark side threshold count mismatch")
+            errors.reconcile(a["timing_error_support"], [p["timing_error_support"] for p in b])
     reconcile_support(total["adjacent_horizon_support"],
                       [group["adjacent_horizon_support"] for group in groups])
 
