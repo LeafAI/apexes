@@ -11,6 +11,7 @@ import jetstream_outage_post_replay as post_replay
 import jetstream_outage_replay_admission as replay_admission
 import jetstream_outage_replay_paths as replay_paths
 import jetstream_outage_replay_cohorts as replay_cohorts
+import jetstream_outage_role_projections as role_projections
 
 NODES = campaign.drill.NODES
 CLAIMS = (
@@ -115,7 +116,9 @@ def summarize(review):
     admission = replay_admission.validate(review["replay_admission_coverage"], post)
     replay = replay_paths.validate(review["replay_path_coverage"], joint, post, admission)
     cohorts = replay_cohorts.validate(review["replay_outage_cohorts"], joint, replay)
+    projections = role_projections.validate(review["role_boundary_projections"], joint, replay)
     return {
+        "role_boundary_projections": projections,
         "replay_outage_cohorts": cohorts,
         "replay_path_coverage": replay,
         "post_replay_coverage": post,
