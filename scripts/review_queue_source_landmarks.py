@@ -20,6 +20,7 @@ import review_queue_source_crossing as crossing
 import review_queue_source_timing as timing
 import queue_landmark_error_support as errors
 import queue_adjacent_timing_support as transition_timing
+import queue_censored_transition_support as censored
 from review_queue_fit_diagnostics import rational
 
 require = numeric.require
@@ -134,6 +135,8 @@ class AdjacentSupport:
         self.attrition = {name: Counter() for name in crossing.THRESHOLDS}
         self.timing = {name: transition_timing.TimingTransition(earlier, later)
                        for name in crossing.THRESHOLDS}
+        self.censored = {name: censored.CensoredTransition(earlier, later)
+                         for name in crossing.THRESHOLDS}
         self.retained = self.lost = self.ineligible = 0
 
     def add(self, observed, predicted, duration):
@@ -151,6 +154,8 @@ class AdjacentSupport:
                 self.transitions[threshold][before, after] += 1
                 self.timing[threshold].add(observed[threshold], predicted[threshold],
                                            True, before, after)
+                self.censored[threshold].add(observed[threshold], predicted[threshold],
+                                             before, after)
             else:
                 # No classification at the later horizon is made, even
                 # when the threshold was reached before the earlier one.
@@ -186,16 +191,20 @@ class AdjacentSupport:
                     == earlier["thresholds"][threshold]["paired_outcomes"]
                     and current == later["thresholds"][threshold]["paired_outcomes"],
                     "adjacent support landmark marginal mismatch")
+            timing_support = self.timing[threshold].report(
+                matrix, prior, current, lost,
+                earlier["thresholds"][threshold]["timing_error_support"],
+                later["thresholds"][threshold]["timing_error_support"])
             thresholds[threshold] = {
                 "retained_transitions": matrix,
                 "retained_earlier_outcomes": prior,
                 "retained_later_outcomes": current,
                 "excluded_at_later_horizon_by_earlier_outcome": lost,
-                "timing_transition_support": self.timing[threshold].report(
-                    matrix, prior, current, lost,
-                    earlier["thresholds"][threshold]["timing_error_support"],
-                    later["thresholds"][threshold]["timing_error_support"]),
-
+                "timing_transition_support": timing_support,
+                "censored_transition_support": self.censored[threshold].report(
+                    matrix, timing_support["earlier_retained_timing_support"],
+                    later["thresholds"][threshold]["timing_error_support"],
+                    timing_support["later_newly_matched_by_earlier_outcome"]),
             }
         return {
             "earlier_horizon_ns": self.earlier, "later_horizon_ns": self.later,
@@ -231,6 +240,8 @@ def reconcile_support(total, groups):
                             "adjacent support partition marginal mismatch")
             transition_timing.reconcile(target["timing_transition_support"],
                                         [p["timing_transition_support"] for p in subs])
+            censored.reconcile(target["censored_transition_support"],
+                               [p["censored_transition_support"] for p in subs])
 
 
 class Cohort:

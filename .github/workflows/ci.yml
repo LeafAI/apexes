@@ -88,6 +88,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_queue_horizon_support.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_queue_landmark_error_support.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_queue_adjacent_timing_support.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_queue_censored_transition_support.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_paired_depth.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_journal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_depth_book.py -v
