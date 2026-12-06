@@ -697,13 +697,8 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         unclaimed, 0,
         "a stale manager watermark must not consume the claim"
     );
-    let manager_registry = registry_with(
-        Arc::new(MockExecutionGateway::new()),
-        Arc::new(MockMarketDataProvider {
-            events: sample_events(),
-            keep_open: true,
-        }),
-    );
+    let manager_registry =
+        registry_with(Arc::new(MockExecutionGateway::new()), Arc::new(SteadyFeed));
     let restored_risk_checker = make_risk_checker();
     manager_registry
         .register::<Arc<apexes_risk::CompositeRiskChecker>, ()>((), restored_risk_checker.clone())
@@ -747,7 +742,7 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     let restored_callback_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (stop, receiver) = oneshot::channel();
     let stop_driver = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
         let _ = stop.send(());
     });
     let (restored_report, next_receipt, next_capture) = tokio::time::timeout(
