@@ -40,6 +40,55 @@ impl CompositeRiskChecker {
         Self::default()
     }
 
+    /// Replace all registered risk components from an isolated, already
+    /// validated candidate while holding every registration lock. The caller
+    /// must invoke this only at a quiescent startup boundary after its durable
+    /// recovery claim succeeds; all existing Arc holders then observe the same
+    /// restored checker state.
+    pub fn replace_from_candidate(
+        &self,
+        mut candidate: CompositeRiskChecker,
+    ) -> Result<(), crate::RiskStateError> {
+        use crate::RiskStateError as E;
+        candidate.inspect_registered_state()?;
+        let mut pre_trade = self.pre_trade_checks.lock().map_err(|_| E::Poisoned)?;
+        let mut in_trade = self.in_trade_monitors.lock().map_err(|_| E::Poisoned)?;
+        let mut position = self.position_monitors.lock().map_err(|_| E::Poisoned)?;
+        let mut market = self
+            .market_condition_monitors
+            .lock()
+            .map_err(|_| E::Poisoned)?;
+        let candidate_pre_trade = std::mem::take(
+            candidate
+                .pre_trade_checks
+                .get_mut()
+                .map_err(|_| E::Poisoned)?,
+        );
+        let candidate_in_trade = std::mem::take(
+            candidate
+                .in_trade_monitors
+                .get_mut()
+                .map_err(|_| E::Poisoned)?,
+        );
+        let candidate_position = std::mem::take(
+            candidate
+                .position_monitors
+                .get_mut()
+                .map_err(|_| E::Poisoned)?,
+        );
+        let candidate_market = std::mem::take(
+            candidate
+                .market_condition_monitors
+                .get_mut()
+                .map_err(|_| E::Poisoned)?,
+        );
+        *pre_trade = candidate_pre_trade;
+        *in_trade = candidate_in_trade;
+        *position = candidate_position;
+        *market = candidate_market;
+        Ok(())
+    }
+
     /// Atomically replace every registered live-limit checker after strict
     /// validation. Returns an error if no checker accepts live limit updates.
     pub fn update_live_limits(&self, limits: crate::RiskLimits) -> Result<(), &'static str> {
@@ -493,6 +542,49 @@ mod tests {
         unsupported.pre_trade[0] = crate::RegisteredRiskState::Unsupported;
         assert!(unsupported.qualify_offline_candidate(&before).is_err());
         assert!(unsupported.qualify_isolated_restoration(&before).is_err());
+    }
+
+    #[test]
+    fn isolated_risk_candidate_can_replace_shared_runtime_checker_after_claim() {
+        use crate::{CircuitBreaker, LimitChecker, RiskLimits};
+        let limits = RiskLimits {
+            max_daily_trade_count: Some(2),
+            min_account_equity: Some(dec!(100)),
+            ..Default::default()
+        };
+        let make = || {
+            let (pre, monitor) = CircuitBreaker::new(limits.clone()).split();
+            CompositeRiskChecker::new()
+                .with_pre_trade_check(Box::new(LimitChecker::new(limits.clone())))
+                .with_pre_trade_check(Box::new(pre))
+                .with_in_trade_monitor(Box::new(monitor))
+        };
+        let shared = std::sync::Arc::new(make());
+        shared.on_order_accepted(&sample_intent(), now());
+        shared
+            .on_fill(&sample_fill(), &HashMap::new(), &HashMap::new())
+            .unwrap_err();
+        let retained = shared.inspect_registered_state().unwrap();
+        let pristine = make().inspect_registered_state().unwrap();
+        let candidate = retained.restore_candidate(&pristine).unwrap();
+        let same_arc = std::sync::Arc::clone(&shared);
+        shared.replace_from_candidate(candidate).unwrap();
+        assert_eq!(same_arc.inspect_registered_state().unwrap(), retained);
+        let positions = HashMap::new();
+        let balances = HashMap::from([("USDT".to_string(), dec!(1000))]);
+        let open_orders = HashMap::new();
+        assert!(
+            same_arc
+                .check(&sample_intent(), &positions, &balances, &open_orders, now())
+                .is_err(),
+            "the existing Arc must enforce the retained circuit-breaker trip"
+        );
+        assert!(
+            make()
+                .check(&sample_intent(), &positions, &balances, &open_orders, now())
+                .is_ok(),
+            "a pristine checker must not inherit the retained trip"
+        );
     }
 
     #[test]

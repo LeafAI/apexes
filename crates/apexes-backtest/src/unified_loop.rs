@@ -125,6 +125,9 @@ pub struct UnifiedLoopConfig {
     /// When present, balances and positions must match the independently
     /// reconciled startup snapshot; otherwise a fresh ledger is constructed.
     pub initial_ledger: Option<PortfolioLedger>,
+    /// Fully reconstructed separate market-condition monitor for coherent
+    /// restart. When present, it replaces the pristine configured monitor.
+    pub initial_market_condition_monitor: Option<apexes_risk::MarketConditionMonitor>,
     /// Funding rate (in basis points) for open leveraged positions;
     /// `None` disables funding settlement entirely.
     ///
@@ -932,10 +935,35 @@ pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
         .as_ref()
         .map(|c| c.include_spot)
         .unwrap_or(false);
-    let mut market_condition_monitor = config
-        .market_condition_config
-        .map(apexes_risk::MarketConditionMonitor::new)
-        .map(apexes_risk::MarketConditionMonitor::split);
+    let mut market_condition_monitor = match config.initial_market_condition_monitor {
+        Some(monitor) => {
+            let restored = monitor.inspect_checkpoint().map_err(|error| {
+                ApexesError::InvalidBacktestConfig {
+                    reason: format!("restored market-condition state is invalid: {error}"),
+                }
+            })?;
+            if config
+                .market_condition_config
+                .as_ref()
+                .is_none_or(|expected| expected != &restored.config)
+                || restored.symbols.iter().any(|symbol| {
+                    !config
+                        .instruments
+                        .iter()
+                        .any(|instrument| instrument.symbol == symbol.symbol)
+                })
+            {
+                return Err(ApexesError::InvalidBacktestConfig {
+                    reason: "restored market-condition state differs from configured policy or instrument scope".into(),
+                });
+            }
+            Some(monitor.split())
+        }
+        None => config
+            .market_condition_config
+            .map(apexes_risk::MarketConditionMonitor::new)
+            .map(apexes_risk::MarketConditionMonitor::split),
+    };
 
     // Constructed ONCE, outside the loop: an implementation may hold
     // internal state across yields (live trading's merges an exchange
@@ -3886,6 +3914,7 @@ mod tests {
             initial_balances,
             initial_positions: HashMap::new(),
             initial_ledger: None,
+            initial_market_condition_monitor: None,
             funding_rate_bps,
             risk_free_return: Decimal::ZERO,
             risk_checker: None,
@@ -3925,6 +3954,18 @@ mod tests {
         strategy: impl Strategy,
         clock: BacktestClock,
     ) -> BacktestReport {
+        run_result(config, cost_model, events, strategy, clock)
+            .await
+            .expect("event loop must not error")
+    }
+
+    async fn run_result(
+        config: UnifiedLoopConfig,
+        cost_model: CostModel,
+        events: Vec<MarketEvent>,
+        strategy: impl Strategy,
+        clock: BacktestClock,
+    ) -> Result<BacktestReport, ApexesError> {
         let matching_engine = Arc::new(Mutex::new(MatchingEngine::new(cost_model, dec!(0.5))));
         let executor: Arc<dyn OrderExecutor> = Arc::new(MatchingEngineOrderExecutor::new(
             Arc::clone(&matching_engine),
@@ -3952,7 +3993,6 @@ mod tests {
             None,
         )
         .await
-        .expect("event loop must not error")
     }
 
     type TimerTrace = Arc<Mutex<Vec<(&'static str, chrono::DateTime<Utc>)>>>;
@@ -5216,6 +5256,7 @@ mod tests {
             initial_balances,
             initial_positions: HashMap::new(),
             initial_ledger: None,
+            initial_market_condition_monitor: None,
             funding_rate_bps: None,
             risk_free_return: Decimal::ZERO,
             risk_checker: None,
@@ -5241,6 +5282,122 @@ mod tests {
         assert_eq!(report.trades[0].side, Side::Buy);
     }
 
+    /// A coherent restart must apply the independently reconstructed
+    /// market-condition state rather than silently constructing a fresh
+    /// monitor. Use a MarkPrice-only monitor so the first post-restart Trade
+    /// does not erase the retained breach before the strategy is admitted.
+    #[tokio::test]
+    async fn restored_market_condition_state_blocks_new_strategy_order() {
+        use apexes_risk::{MarketConditionEventMonitor, MarketConditionMonitor};
+
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let policy = apexes_risk::MarketConditionConfig {
+            volatility_threshold: dec!(1000000),
+            jump_threshold_pct: dec!(0.10),
+            sensitivity: dec!(1),
+            volatility_window: 20,
+            price_source: apexes_risk::PriceSource::MarkPrice,
+            account_equity_volatility_threshold: None,
+            include_spot: true,
+        };
+        let source = MarketConditionMonitor::new(policy.clone());
+        let (_, mut event_monitor, _) = source.split();
+        event_monitor
+            .on_market_event(&mark_price_event(dec!(100), t0))
+            .unwrap();
+        assert!(
+            event_monitor
+                .on_market_event(&mark_price_event(dec!(130), t0 + Duration::seconds(1)))
+                .is_err()
+        );
+        let apexes_risk::RegisteredRiskState::MarketCondition(retained) =
+            event_monitor.inspect_registered_state().unwrap()
+        else {
+            panic!("built-in market monitor did not retain its state");
+        };
+        let pristine = MarketConditionMonitor::new(policy.clone())
+            .inspect_checkpoint()
+            .unwrap();
+        let restored = retained.restore_candidate(&pristine).unwrap();
+
+        let mut config = unified_loop_config(dec!(10000), None, HashMap::new());
+        config.market_condition_config = Some(policy);
+        config.initial_market_condition_monitor = Some(restored);
+        let report = run(
+            config,
+            zero_cost_model(None),
+            vec![
+                depth_snapshot(t0 + Duration::seconds(2)),
+                // Trade events do not advance a MarkPrice-only monitor. The
+                // retained breach therefore remains active at pre-trade.
+                trade_event(dec!(131), t0 + Duration::seconds(3)),
+            ],
+            BuyOnceStrategy { bought: false },
+        )
+        .await;
+
+        assert!(report.trades.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restored_market_condition_state_refuses_policy_and_scope_mismatch() {
+        use apexes_risk::{MarketConditionEventMonitor, MarketConditionMonitor};
+
+        let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let policy = apexes_risk::MarketConditionConfig {
+            volatility_threshold: dec!(1000000),
+            jump_threshold_pct: dec!(0.10),
+            sensitivity: dec!(1),
+            volatility_window: 20,
+            price_source: apexes_risk::PriceSource::MarkPrice,
+            account_equity_volatility_threshold: None,
+            include_spot: true,
+        };
+        let (_, mut events, _) = MarketConditionMonitor::new(policy.clone()).split();
+        events
+            .on_market_event(&mark_price_event(dec!(100), t0))
+            .unwrap();
+        let apexes_risk::RegisteredRiskState::MarketCondition(snapshot) =
+            events.inspect_registered_state().unwrap()
+        else {
+            panic!("built-in market monitor did not expose its checkpoint");
+        };
+        let pristine = MarketConditionMonitor::new(policy.clone())
+            .inspect_checkpoint()
+            .unwrap();
+
+        let mut changed_policy = policy.clone();
+        changed_policy.sensitivity = dec!(0.5);
+        let mut changed_scope = unified_loop_config(dec!(10000), None, HashMap::new());
+        changed_scope.instruments[0].symbol = "ETHUSDT".into();
+        changed_scope.market_condition_config = Some(policy.clone());
+        let cases = [
+            {
+                let mut config = unified_loop_config(dec!(10000), None, HashMap::new());
+                config.market_condition_config = Some(changed_policy);
+                config
+            },
+            changed_scope,
+        ];
+        for config in cases {
+            let mut config = config;
+            config.initial_market_condition_monitor =
+                Some(snapshot.restore_candidate(&pristine).unwrap());
+            let result = run_result(
+                config,
+                zero_cost_model(None),
+                Vec::new(),
+                BuyOnceStrategy { bought: false },
+                BacktestClock::new(ReplaySpeed::AsFastAsPossible),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(ApexesError::InvalidBacktestConfig { .. })),
+                "restored state with a different policy or symbol scope must be refused"
+            );
+        }
+    }
+
     /// With `market_condition_config: Some(...)`, a price jump past
     /// `jump_threshold_pct` must drive an automatic partial-close
     /// market order through the `MatchingEngine` -- the strategy's
@@ -5263,6 +5420,7 @@ mod tests {
             initial_balances,
             initial_positions: HashMap::new(),
             initial_ledger: None,
+            initial_market_condition_monitor: None,
             funding_rate_bps: None,
             risk_free_return: Decimal::ZERO,
             risk_checker: None,
@@ -5561,6 +5719,7 @@ mod tests {
             initial_balances: HashMap::new(),
             initial_positions: HashMap::new(),
             initial_ledger: None,
+            initial_market_condition_monitor: None,
             initial_prices: HashMap::from([("BTCUSDT".to_string(), dec!(40000))]),
             funding_rate_bps: None,
             risk_free_return: Decimal::ZERO,
@@ -5616,6 +5775,7 @@ mod tests {
             initial_balances: HashMap::new(),
             initial_positions: HashMap::new(),
             initial_ledger: None,
+            initial_market_condition_monitor: None,
             initial_prices: HashMap::new(),
             funding_rate_bps: None,
             risk_free_return: Decimal::ZERO,
@@ -5927,6 +6087,7 @@ mod tests {
             initial_balances: HashMap::new(),
             initial_positions: HashMap::new(),
             initial_ledger: None,
+            initial_market_condition_monitor: None,
             initial_prices: HashMap::from([("BTCUSDT".to_string(), initial_price)]),
             funding_rate_bps: None,
             risk_free_return: Decimal::ZERO,
