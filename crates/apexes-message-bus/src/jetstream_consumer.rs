@@ -1,12 +1,11 @@
 //! Explicit pull consumer for a pre-provisioned durable JetStream subscription.
-use crate::durable::DurableScope;
+use crate::{durable::DurableScope, jetstream_policy};
 use apexes_core::MarketEvent;
 use async_nats::{
     HeaderMap, header,
     jetstream::{
         self,
         consumer::{AckPolicy, DeliverPolicy, PullConsumer},
-        stream::{DiscardPolicy, RetentionPolicy, StorageType},
     },
 };
 use futures::StreamExt;
@@ -48,17 +47,7 @@ impl JetStreamConsumer {
                 .get_stream(scope.stream())
                 .await
                 .map_err(|_| "JetStream stream lookup failed".to_string())?;
-            let config = &stream.cached_info().config;
-            if config.storage != StorageType::File
-                || config.retention != RetentionPolicy::Limits
-                || config.discard != DiscardPolicy::New
-                || config.no_ack
-                || config.max_messages <= 0
-                || config.max_bytes <= 0
-                || config.max_age.is_zero()
-            {
-                return Err("incompatible durable stream configuration".into());
-            }
+            jetstream_policy::validate_stream(&stream.cached_info().config, &scope)?;
             stream
                 .get_consumer(&durable)
                 .await
@@ -83,6 +72,7 @@ impl JetStreamConsumer {
             || !c.inactive_threshold.is_zero()
             || !c.backoff.is_empty()
             || c.ack_wait < Duration::from_secs(1)
+            || !jetstream_policy::compatible_pull_expiry(c.max_expires, timeout)
         {
             return Err("incompatible durable pull consumer configuration".into());
         }

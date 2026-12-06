@@ -20,6 +20,7 @@ pub mod durable;
 pub mod inbox;
 pub mod jetstream;
 pub mod jetstream_consumer;
+mod jetstream_policy;
 #[cfg(unix)]
 mod journal_files;
 #[cfg(unix)]
