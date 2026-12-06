@@ -14,6 +14,7 @@ import uuid
 
 from production_release_gate import identity, read_regular
 import depth_capture_process
+from depth_acquisition_retention import Retention
 
 MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
 MAX_JOURNAL_BYTES = 64 * 1024 * 1024
@@ -82,12 +83,16 @@ def write_bytes(path, data):
         os.fsync(stream.fileno())
 
 
-def publish_selection(root, selection):
+def publish_selection(root, selection, *, retained=None):
     """Publish complete bytes exclusively; retain ambiguous output on failure."""
     data = (json.dumps(selection, sort_keys=True, indent=2) + "\n").encode("utf-8")
     root = Path(root).absolute()
     parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        def check(*, content=False):
+            if retained is not None:
+                retained.publication_check(parent, selection["sha256"], content=content)
+        check(content=True)
         fd = os.open(".selection.tmp", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                      0o600, dir_fd=parent)
         try:
@@ -100,6 +105,7 @@ def publish_selection(root, selection):
             if (meta.st_uid != os.geteuid() or stat.S_IMODE(meta.st_mode) != 0o600
                     or before != identity(os.stat(".selection.tmp", dir_fd=parent, follow_symlinks=False))):
                 raise AcquisitionError("selection staging identity changed")
+            check()
             os.link(".selection.tmp", "selection.json", src_dir_fd=parent, dst_dir_fd=parent,
                     follow_symlinks=False)
             linked = os.fstat(fd)
@@ -113,8 +119,10 @@ def publish_selection(root, selection):
             read_regular(fd, MAX_INSTRUMENT_BYTES, raw.extend)
             if raw != data:
                 raise AcquisitionError("selection bytes changed")
+            check()
             parent_before = identity(os.fstat(parent))
             os.fsync(parent)
+            check(content=True)
             if (final != identity(os.fstat(fd))
                     or final != identity(os.stat("selection.json", dir_fd=parent, follow_symlinks=False))
                     or parent_before != identity(os.fstat(parent)) or parent_before != identity(root.lstat())):
@@ -220,65 +228,57 @@ def acquire(args):
     receipts = root / "receipts"
     receipts.mkdir(mode=0o700)
     sync_dir(root.parent)
+    with Retention(root) as retained:
+        return acquire_retained(args, env, collector, manifest, instrument, root, receipts, retained)
+
+
+def acquire_retained(args, env, collector, manifest, instrument, root, receipts, retained):
     instrument_path = root / "instrument.json"
     write_bytes(instrument_path, instrument)
-    observed = {}
-    if read_bytes(instrument_path, MAX_INSTRUMENT_BYTES, observed=observed) != instrument:
+    if retained.read("instrument.json", MAX_INSTRUMENT_BYTES) != instrument:
         raise AcquisitionError("instrument publication changed")
     completion_path = root / "completion.json"
     run_stage([str(collector), "--symbol", args.symbol, "--market", args.market,
                "--duration-seconds", str(args.duration_seconds),
                "--receipt-dir", str(receipts)], completion_path,
               args.duration_seconds + 180, env, stdout_limit=MAX_INSTRUMENT_BYTES)
-    completion_bytes = read_bytes(completion_path, MAX_INSTRUMENT_BYTES, observed=observed)
+    completion_bytes = retained.read("completion.json", MAX_INSTRUMENT_BYTES)
+    completion = parse_json(completion_bytes)
+    run_id = completion["run_id"]
+    if type(run_id) is not str or str(uuid.UUID(run_id)) != run_id:
+        raise AcquisitionError("noncanonical run ID")
+    raw = retained.read(f"receipts/{run_id}.jsonl", MAX_JOURNAL_BYTES)
     run_id, journal, raw = validate_completion(
-        parse_json(completion_bytes), receipts, args.symbol, args.market, observed=observed)
+        completion, receipts, args.symbol, args.market, raw=raw)
+    retained.check()
     qualified = root / "qualified.json"
     run_stage([str(manifest), "qualify-collector", str(journal)], qualified, 120, env,
               stdout_limit=MAX_ARTIFACT_BYTES)
-    # Preserve the exact bytes that the offline replay is about to consume.
-    qualified_bytes = read_bytes(qualified, MAX_ARTIFACT_BYTES, observed=observed)
+    qualified_bytes = retained.read("qualified.json", MAX_ARTIFACT_BYTES)
     dataset = validate_bundle(parse_json(qualified_bytes), raw, run_id,
                               args.symbol, args.market)
+    del qualified_bytes, raw, completion_bytes
     replay_path = root / "replay.json"
-    # The no-order replay is offline: do not pass even the capture-store URL.
     offline_env = {key: value for key, value in env.items()
                    if key != "APEXES_CAPTURE_CLICKHOUSE_URL"}
+    retained.check()
     run_stage([str(manifest), "verify-collector-replay", str(qualified),
                str(instrument_path)], replay_path, 120, offline_env,
               stdout_limit=MAX_ARTIFACT_BYTES)
-    replay_bytes = read_bytes(replay_path, MAX_ARTIFACT_BYTES, observed=observed)
+    replay_bytes = retained.read("replay.json", MAX_ARTIFACT_BYTES)
     validate_replay(parse_json(replay_bytes), dataset)
-    if read_bytes(journal, MAX_JOURNAL_BYTES, observed=observed) != raw:
-        raise AcquisitionError("original journal changed during qualification")
-    if (read_bytes(qualified, MAX_ARTIFACT_BYTES, observed=observed) != qualified_bytes
-            or read_bytes(instrument_path, MAX_INSTRUMENT_BYTES, observed=observed) != instrument
-            or read_bytes(completion_path, MAX_INSTRUMENT_BYTES, observed=observed) != completion_bytes):
-        raise AcquisitionError("replay inputs changed during qualification")
-    # Check every previously observed leaf again after the final reads.
-    for path, (before, parent_id) in observed.items():
-        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            if (identity(os.fstat(parent))[:2] != parent_id
-                    or identity(path.parent.lstat())[:2] != parent_id
-                    or identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != before):
-                raise AcquisitionError("previously read artifact changed")
-        finally:
-            os.close(parent)
+    del replay_bytes
     # This is a local byte commitment, NOT independent upstream attestation.
     selection = {
         "schema_version": 1, "run_id": run_id, "symbol": args.symbol,
         "market": args.market, "event_count": dataset["event_count"],
         "source_id": dataset["manifest"]["definition"]["source_id"],
         "upstream_completeness_verified": False, "independently_attested": False,
-        "sha256": {str(path.relative_to(root)): hashlib.sha256(data).hexdigest()
-                   for path, data in ((completion_path, completion_bytes),
-                                      (journal, raw), (qualified, qualified_bytes),
-                                      (instrument_path, instrument), (replay_path, replay_bytes))},
+        "sha256": retained.inventory(),
     }
-    sync_dir(receipts)
-    sync_dir(root)
-    return publish_selection(root, selection)
+    retained.receipts.sync()
+    retained.root.sync()
+    return publish_selection(root, selection, retained=retained)
 
 
 def main():

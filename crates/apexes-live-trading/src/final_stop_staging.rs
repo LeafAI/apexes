@@ -154,24 +154,40 @@ pub(crate) struct ManagedFinalStopDiagnostic<'a> {
     pub request: Arc<crate::order_executor_adapter::StopCheckpoint>,
 }
 
+// Classification is independent of persistence. A terminal inspection can
+// legitimately refuse before an earlier-candidate check (for example when
+// its bounded database inspection times out).
+fn select_final_candidates(
+    explicit: bool,
+    attempts: &[PeriodicAttempt],
+    final_candidate: Result<PeriodicCandidate, PeriodicRefusal>,
+) -> Result<(Vec<&PeriodicCandidate>, PeriodicCandidate), FinalStopRefusal> {
+    if !explicit {
+        return Err(FinalStopRefusal::NotExplicitStop);
+    }
+    let terminal = final_candidate.map_err(FinalStopRefusal::Candidate)?;
+    let earlier = attempts
+        .iter()
+        .filter_map(|a| a.result.as_ref().ok())
+        .filter(|c| c.cursor.ordinal < terminal.cursor.ordinal)
+        .collect::<Vec<_>>();
+    if earlier.is_empty() {
+        return Err(FinalStopRefusal::MissingEarlierCandidate);
+    }
+    Ok((earlier, terminal))
+}
+
 impl ManagedFinalStopDiagnostic<'_> {
     async fn stage(
         &mut self,
         attempts: &[PeriodicAttempt],
         final_candidate: Result<PeriodicCandidate, PeriodicRefusal>,
     ) -> Result<PeriodicBatchProposal, FinalStopRefusal> {
-        if !self.explicit_stop.load(Ordering::Acquire) {
-            return Err(FinalStopRefusal::NotExplicitStop);
-        }
-        let terminal = final_candidate.map_err(FinalStopRefusal::Candidate)?;
-        let earlier = attempts
-            .iter()
-            .filter_map(|a| a.result.as_ref().ok())
-            .filter(|c| c.cursor.ordinal < terminal.cursor.ordinal)
-            .collect::<Vec<_>>();
-        if earlier.is_empty() {
-            return Err(FinalStopRefusal::MissingEarlierCandidate);
-        }
+        let (earlier, terminal) = select_final_candidates(
+            self.explicit_stop.load(Ordering::Acquire),
+            attempts,
+            final_candidate,
+        )?;
         let mut receipts = Vec::with_capacity(earlier.len());
         for c in earlier {
             receipts.push(
@@ -275,5 +291,143 @@ impl FinalStopDiagnostic for ManagedFinalStopDiagnostic<'_> {
         } else {
             Ok(false)
         }
+    }
+}
+
+#[cfg(test)]
+mod classification_tests {
+    use super::*;
+    use apexes_strategy::{
+        PeriodicExecutionPrefix,
+        checkpoint::{CheckpointReceipt, StateCursor, StateIdentity},
+        periodic_journal::PeriodicJournalRows,
+    };
+
+    // These are detached synthetic candidates. Only the selection rule is
+    // tested here; later receipt validation must still verify their bytes.
+    fn candidate(ordinal: u64) -> PeriodicCandidate {
+        let at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let rows = PeriodicJournalRows {
+            orders: vec![],
+            fills: vec![],
+        };
+        PeriodicCandidate {
+            predecessor: CheckpointReceipt {
+                identity: StateIdentity {
+                    strategy: "fixture".into(),
+                    revision: "fixture".into(),
+                    config_sha256: "0".repeat(64),
+                    scope: "fixture".into(),
+                    payload_version: 1,
+                },
+                cursor: StateCursor {
+                    ordinal: 1,
+                    observed_at: at,
+                },
+                envelope_sha256: "0".repeat(64),
+            },
+            cursor: StateCursor {
+                ordinal,
+                observed_at: at,
+            },
+            envelope: vec![],
+            observation_bytes: vec![],
+            execution: PeriodicExecutionPrefix {
+                owner_sha256: "0".repeat(64),
+                journal_sha256: rows.journal_sha256(),
+                rows,
+                run_scope: uuid::Uuid::nil(),
+                last_intent: 0,
+                fill_sequence: 0,
+                terminal_sequence: 0,
+                order_count: 0,
+                fill_count: 0,
+            },
+        }
+    }
+
+    fn attempt(ordinal: u64, ok: bool) -> PeriodicAttempt {
+        let value = candidate(ordinal);
+        PeriodicAttempt {
+            cursor: value.cursor,
+            result: if ok {
+                Ok(value)
+            } else {
+                Err(PeriodicRefusal::ExecutionPrefixUnavailable)
+            },
+        }
+    }
+
+    #[test]
+    fn nonexplicit_stop_precedes_every_candidate_outcome() {
+        let attempts = [attempt(2, true)];
+        for result in [
+            Ok(candidate(3)),
+            Err(PeriodicRefusal::ExecutionPrefixUnavailable),
+            Err(PeriodicRefusal::InvalidBoundary),
+            Err(PeriodicRefusal::Capacity),
+            Err(PeriodicRefusal::CaptureFailed),
+        ] {
+            assert_eq!(
+                select_final_candidates(false, &attempts, result).unwrap_err(),
+                FinalStopRefusal::NotExplicitStop
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_refusal_precedes_missing_earlier_candidate() {
+        let attempts = [attempt(2, false)];
+        for reason in [
+            PeriodicRefusal::ExecutionPrefixUnavailable,
+            PeriodicRefusal::InvalidBoundary,
+            PeriodicRefusal::Capacity,
+            PeriodicRefusal::CaptureFailed,
+        ] {
+            for earlier in [&[][..], &attempts[..]] {
+                assert_eq!(
+                    select_final_candidates(true, earlier, Err(reason)).unwrap_err(),
+                    FinalStopRefusal::Candidate(reason)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn successful_terminal_requires_strictly_earlier_successful_candidate() {
+        for attempts in [
+            vec![],
+            vec![attempt(2, false)],
+            vec![attempt(3, true)],
+            vec![attempt(4, true)],
+            vec![attempt(2, false), attempt(3, true), attempt(4, true)],
+        ] {
+            assert_eq!(
+                select_final_candidates(true, &attempts, Ok(candidate(3))).unwrap_err(),
+                FinalStopRefusal::MissingEarlierCandidate
+            );
+        }
+    }
+
+    #[test]
+    fn selection_preserves_only_earlier_successes_and_exact_terminal() {
+        let attempts = [
+            attempt(2, true),
+            attempt(3, false),
+            attempt(4, true),
+            attempt(5, true),
+            attempt(6, true),
+        ];
+        let (earlier, terminal) =
+            select_final_candidates(true, &attempts, Ok(candidate(5))).unwrap();
+        assert_eq!(
+            earlier.iter().map(|c| c.cursor.ordinal).collect::<Vec<_>>(),
+            vec![2, 4]
+        );
+        assert_eq!(terminal.cursor.ordinal, 5);
+        assert!(std::ptr::eq(
+            earlier[0],
+            attempts[0].result.as_ref().unwrap()
+        ));
     }
 }
