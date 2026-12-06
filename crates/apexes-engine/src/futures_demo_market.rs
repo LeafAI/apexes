@@ -415,6 +415,7 @@ mod tests {
             venue: Venue::Binance,
             timestamp: at(offset),
             mark_price: dec!(100),
+            funding: None,
         })
     }
     fn warm(base: Instant, mark_offset: i64) -> Gate {

@@ -2905,6 +2905,7 @@ async fn exercise_periodic_candidates(
                     venue: Venue::Binance,
                     mark_price: dec!(110),
                     timestamp: Utc::now(),
+                    funding: None,
                 });
                 market_tx.unbounded_send(mark.clone()).unwrap();
                 sent.push(mark);
@@ -8156,6 +8157,7 @@ async fn flat_boundary_with_quote(
             venue: Venue::Binance,
             mark_price,
             timestamp,
+            funding: None,
         })
     };
     let mut expected_marks = vec![];
@@ -8946,6 +8948,7 @@ async fn managed_multi_asset_opening_preview_qualifies_but_cold_progression_refu
                 symbol: symbol.into(),
                 mark_price: price,
                 timestamp,
+                funding: None,
             }),
         }
     };
@@ -9650,6 +9653,7 @@ async fn exercise_seeded_mark_history(history: MarkHistory) {
             symbol: symbol.into(),
             mark_price: price,
             timestamp,
+            funding: None,
         }),
     };
     let records = vec![
@@ -12115,6 +12119,7 @@ async fn verify_reference_history_sequence(
         venue: Venue::Binance,
         mark_price: dec!(110),
         timestamp: extra.cursor.observed_at,
+        funding: None,
     });
     records.push(extra);
     let depth_start = records.last().unwrap().cursor;
@@ -13782,6 +13787,7 @@ async fn run_execution_progression_inner(
                 venue: Venue::Binance,
                 mark_price: price,
                 timestamp: observed_at,
+                funding: None,
             }),
         };
         let mut records = vec![
@@ -14308,6 +14314,7 @@ async fn run_execution_progression_inner(
                     venue: Venue::Binance,
                     mark_price: next_price,
                     timestamp: Utc::now(),
+                    funding: None,
                 });
                 market_tx.unbounded_send(mark.clone()).unwrap();
                 sent.push(mark);
@@ -18106,6 +18113,7 @@ async fn managed_startup_feed_faults_and_mark_only_coverage() {
                         venue: Venue::Binance,
                         mark_price: dec!(100),
                         timestamp: Utc::now(),
+                        funding: None,
                     })
                 } else if case.contains("wrong-") {
                     let mut event = sample_events().pop().unwrap();

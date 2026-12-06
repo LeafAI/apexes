@@ -1356,6 +1356,7 @@ mod tests {
             source_id: None,
             source_sha256: None,
             source_receipt: None,
+            rate_observations: vec![],
             settlements: vec![FundingSettlement {
                 boundary: at(0),
                 observed_at: at(1),

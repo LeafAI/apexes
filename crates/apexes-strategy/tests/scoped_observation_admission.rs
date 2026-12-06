@@ -94,6 +94,8 @@ impl Kind {
                 venue,
                 timestamp,
                 mark_price: price,
+
+                funding: None,
             }),
         }
     }

@@ -329,6 +329,7 @@ mod tests {
             venue: Venue::Binance,
             mark_price: dec!(100),
             timestamp: chrono::Utc::now(),
+            funding: None,
         }));
         clock.observe(&MarketEvent::Depth(DepthUpdate {
             symbol: "BTCUSDT".into(),
