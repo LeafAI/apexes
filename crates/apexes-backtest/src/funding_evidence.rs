@@ -17,6 +17,9 @@ pub struct FundingSettlementEvidence {
     /// This is a local byte commitment, not source authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sha256: Option<String>,
+    /// Exact raw response bytes and retrieval window, when independently retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_receipt: Option<crate::observed_funding::ObservedFundingSourceReceipt>,
     /// Settlements actually applied by the loop, in application order.
     pub settlements: Vec<FundingSettlement>,
 }
@@ -47,6 +50,7 @@ impl FundingSettlementEvidence {
         let evidence = Self {
             source_id: report.observed_policy.as_ref().map(|p| p.source_id.clone()),
             source_sha256,
+            source_receipt: report.observed_source_receipt.clone(),
             settlements,
         };
         evidence.validate(through)?;
@@ -76,6 +80,11 @@ impl FundingSettlementEvidence {
             || self.source_sha256.as_deref() != Some(policy_digest.as_str())
         {
             return Err(ObservationError::Mismatch);
+        }
+        if let Some(receipt) = &self.source_receipt {
+            receipt
+                .validate_for_policy(policy)
+                .map_err(|_| ObservationError::Mismatch)?;
         }
         if !apexes_strategy::ObservedFundingContext::valid_source_id(&policy.source_id)
             || policy.observations.is_empty()
@@ -148,6 +157,16 @@ impl FundingSettlementEvidence {
         };
         if self.settlements.len() > MAX_FUNDING_SETTLEMENTS || !source_pair_valid {
             return Err(ObservationError::Capacity);
+        }
+        if let Some(receipt) = &self.source_receipt {
+            let policy = receipt
+                .reconstruct_policy()
+                .map_err(|_| ObservationError::Mismatch)?;
+            if self.source_id.as_deref() != Some(policy.source_id.as_str())
+                || self.source_sha256.as_deref() != Some(receipt.policy_sha256.as_str())
+            {
+                return Err(ObservationError::Mismatch);
+            }
         }
         let mut previous: Option<(DateTime<Utc>, DateTime<Utc>, String)> = None;
         for settlement in &self.settlements {
@@ -222,6 +241,7 @@ mod tests {
         let evidence = FundingSettlementEvidence {
             source_id: Some("venue-export-2026-12-06".into()),
             source_sha256: Some("a".repeat(64)),
+            source_receipt: None,
             settlements: vec![settlement.clone()],
         };
         evidence.validate(settlement.observed_at).unwrap();
@@ -239,6 +259,7 @@ mod tests {
         let evidence = |settlement| FundingSettlementEvidence {
             source_id: Some("venue-export".into()),
             source_sha256: Some("b".repeat(64)),
+            source_receipt: None,
             settlements: vec![settlement],
         };
         let mut future = sample();
@@ -276,6 +297,7 @@ mod tests {
         let evidence = FundingSettlementEvidence {
             source_id: None,
             source_sha256: None,
+            source_receipt: None,
             settlements: vec![mark.clone(), fallback.clone()],
         };
         // Both facts are retained without asserting external source provenance.
@@ -310,8 +332,66 @@ mod tests {
         FundingSettlementEvidence {
             source_id: Some(policy.source_id.clone()),
             source_sha256: Some(format!("{:x}", sha2::Sha256::digest(bytes))),
+            source_receipt: None,
             settlements: vec![settlement],
         }
+    }
+
+    #[test]
+    fn raw_source_receipt_survives_report_capture_and_durable_validation() {
+        let settlement = sample();
+        let boundary_ms = settlement.boundary.timestamp_millis();
+        let raw = format!(
+            "[{{\"symbol\":\"BTCUSDT\",\"fundingTime\":{boundary_ms},\"fundingRate\":\"0.0001\",\"markPrice\":\"50000\",\"rateType\":\"Regular\"}}]"
+        );
+        let endpoint = format!(
+            "https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&startTime={boundary_ms}&endTime={}&limit=10",
+            boundary_ms + 1_000
+        );
+        let started = settlement.boundary - chrono::TimeDelta::seconds(1);
+        let completed = settlement.boundary;
+        let (policy, receipt) =
+            crate::observed_funding::ObservedFundingPolicy::from_binance_funding_rate_response(
+                "observed-source",
+                endpoint,
+                200,
+                raw.as_bytes(),
+                started,
+                completed,
+            )
+            .unwrap();
+        let mut report = crate::funding_attribution::FundingReport::new(None);
+        report.observed_policy = Some(policy.clone());
+        report.observed_source_receipt = Some(receipt.clone());
+        report.settlements.push(settlement.clone());
+        let evidence =
+            FundingSettlementEvidence::from_report(&report, settlement.observed_at).unwrap();
+        let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+        evidence
+            .validate_for_scope(settlement.observed_at, Some(&scope))
+            .unwrap();
+        evidence
+            .qualify_observed_policy(&policy, settlement.observed_at, &scope)
+            .unwrap();
+        let encoded = serde_json::to_vec(&evidence).unwrap();
+        let decoded: FundingSettlementEvidence = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, evidence);
+        decoded
+            .validate_for_scope(settlement.observed_at, Some(&scope))
+            .unwrap();
+
+        let mut tampered = evidence;
+        tampered
+            .source_receipt
+            .as_mut()
+            .unwrap()
+            .raw_response
+            .push(' ');
+        assert!(
+            tampered
+                .validate_for_scope(settlement.observed_at, Some(&scope))
+                .is_err()
+        );
     }
 
     #[test]
@@ -641,6 +721,7 @@ mod tests {
         let evidence = FundingSettlementEvidence {
             source_id: None,
             source_sha256: None,
+            source_receipt: None,
             settlements: vec![fixed],
         };
         let policy = observed_policy(&settlement);
@@ -692,6 +773,7 @@ mod tests {
             let evidence = FundingSettlementEvidence {
                 source_id: Some("malformed-fixture".into()),
                 source_sha256: Some("9".repeat(64)),
+                source_receipt: None,
                 settlements: vec![settlement],
             };
             assert!(evidence.validate(through).is_err());
@@ -704,6 +786,7 @@ mod tests {
         let mut evidence = FundingSettlementEvidence {
             source_id: Some("observed-source".into()),
             source_sha256: Some("d".repeat(64)),
+            source_receipt: None,
             settlements: vec![settlement.clone()],
         };
         evidence.validate(settlement.observed_at).unwrap();
@@ -723,6 +806,7 @@ mod tests {
         let evidence = FundingSettlementEvidence {
             source_id: Some("ordered-source".into()),
             source_sha256: Some("e".repeat(64)),
+            source_receipt: None,
             settlements: vec![first.clone(), second.clone()],
         };
         evidence.validate(second.observed_at).unwrap();
@@ -744,6 +828,7 @@ mod tests {
         let evidence = FundingSettlementEvidence {
             source_id: Some("scope-source".into()),
             source_sha256: Some("f".repeat(64)),
+            source_receipt: None,
             settlements: vec![settlement.clone()],
         };
         let scope = vec![(Venue::Binance, "BTCUSDT".into())];

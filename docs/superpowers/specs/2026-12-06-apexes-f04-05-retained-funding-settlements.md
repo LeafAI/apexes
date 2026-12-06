@@ -87,3 +87,27 @@ settlement arithmetic. It still does not authenticate the provider, prove
 that the provider's response was complete, or prove the independent selection
 was obtained through a trusted channel. Those require a separately qualified
 source adapter/signature or venue reconciliation path.
+
+## Raw-source response receipt
+
+The backtest registry may additionally provide an `ObservedFundingSourceReceipt`
+with the observed policy. Its Binance USDⓈ-M constructor accepts the exact UTF-8
+`fundingRate` response bytes, the bounded HTTPS endpoint/query, HTTP status, and
+caller-recorded retrieval window. It parses only the supported regular funding
+records, checks the response symbol and query time range, normalizes the venue's
+sub-second funding timestamp only within the existing one-second boundary
+allowance, and preserves the original response bytes plus SHA-256 and byte count.
+
+The receipt also commits to the parsed policy digest. Runner preflight reparses
+the retained bytes and refuses a policy/receipt mismatch before replay. When
+present, the raw response is carried through `FundingReport` into durable
+`FundingSettlementEvidence`; capture decoding rechecks its byte count, digest,
+endpoint, record count and policy commitment. Legacy policy-only configurations
+remain usable but do not claim raw-response retention.
+
+The HTTP status, endpoint and retrieval window are caller-supplied metadata;
+this does not itself establish a TLS peer, trusted clock, signed response,
+server authorship or upstream completeness. The historical Binance endpoint
+still supplies no separate publication timestamp, so modeled availability
+remains the settlement boundary. Independent mark-price candle comparison
+continues as a separate reference check in the fixture qualification.
