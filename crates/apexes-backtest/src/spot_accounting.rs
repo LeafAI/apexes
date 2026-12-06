@@ -69,6 +69,56 @@ pub struct SpotAccounting {
 }
 
 impl SpotAccounting {
+    /// Rebuild the exact bounded attribution state from a validated restore
+    /// snapshot. The caller must validate scope and instrument identity first.
+    pub(crate) fn restore_from_evidence(
+        evidence: &crate::fee_evidence::FeeValuationEvidence,
+        scope: &[(Venue, String)],
+    ) -> Result<Self, crate::observation_receipt::ObservationError> {
+        evidence.validate(scope)?;
+        let decisions = evidence
+            .decisions
+            .clone()
+            .ok_or(crate::observation_receipt::ObservationError::Mismatch)?;
+        let accounts = evidence
+            .accounts
+            .iter()
+            .map(|account| {
+                (
+                    account.symbol.clone(),
+                    SymbolAccount {
+                        quote: account.quote.clone(),
+                        base: account.base.clone(),
+                        venue: Some(account.venue),
+                        gross_quantity: account.gross_quantity,
+                        entry: account.entry,
+                        gross_realized: account.gross_realized,
+                        fees: account.fees.iter().cloned().collect(),
+                        external_fees: account.external_fees.iter().cloned().collect(),
+                        historical_fee: account.historical_fee,
+                        missing: account.missing_execution_valuations,
+                    },
+                )
+            })
+            .collect();
+        let prices = evidence
+            .prices
+            .iter()
+            .map(|price| {
+                (
+                    (price.venue, price.base.clone(), price.quote.clone()),
+                    price.observations.iter().cloned().collect(),
+                )
+            })
+            .collect();
+        Ok(Self {
+            accounts,
+            prices,
+            decisions,
+            decisions_incomplete: false,
+        })
+    }
+
     /// Inspect actual retained attribution aggregates and price windows.
     /// Does not claim that evicted observations can be recovered.
     pub(crate) fn inspect_evidence(

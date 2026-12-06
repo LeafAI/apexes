@@ -958,6 +958,7 @@ mod tests {
             margin_tiers: None,
             funding_settlements: None,
             ledger: None,
+            opening_ledger: None,
             fill_observation_prefixes: None,
             opening_risk: None,
             closing_risk_captured_at: None,
