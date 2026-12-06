@@ -71,3 +71,50 @@ This milestone verifies the atomic quiescent boundary only. EMS-aware
 restart application, durable exactly-once strategy callback replay, and
 real exchange/service lifecycle qualification remain separate acceptance
 items; F04.04 stays In Progress.
+
+## One-use coherent startup claim (subsequent milestone)
+
+The first recovery-admission primitive is a separate
+`strategy_coherent_startup_claim` row. It is deliberately distinct from the
+existing opening `strategy_checkpoint_startup_claim`: the latter continues
+to bind the original, execution-free predecessor receipt, while the new row
+binds that predecessor to one exact coherent boundary receipt and its digest.
+The coherent receipt is stored in a bounded column sized for the EMS callback
+prefix; its SHA-256 is retained independently for corruption checks and
+operational identification.
+
+Claiming uses one READ COMMITTED transaction with synchronous commit. The
+transaction locks the coherent-claim table before checking absence, locks and
+compares the predecessor claim, re-verifies the selected coherent boundary
+under the existing terminal/journal lock protocol, materializes the complete
+OMS/EMS recovery snapshot, and inserts the claim. The transaction commits
+only after all those steps succeed. Concurrent claim attempts serialize on
+the claim table; the second attempt observes the durable claim and is refused.
+
+A rejected predecessor, wrong owner/database scope, malformed boundary, or
+journal mutation does not consume the claim. A process crash or lost commit
+response after a successful commit is intentionally not retryable through
+this API. Operators must reconcile the durable claim rather than assume that
+no response means no commit. The API returns the verified snapshot but does
+not itself apply strategy state, restore EMS dispatch scheduling, replay
+callbacks, reconcile exchange orders, or authorize live execution. Those
+remain separate requirements before a live startup path can consume this
+claim safely.
+
+Qualification extends the real-PostgreSQL EMS boundary test to cover wrong
+predecessor, wrong owner, wrong database scope, mutation-before-claim
+rollback, exact successful claim, persisted receipt/digest readback, and
+second-claim refusal. The claim table is part of the immutable OMS migration
+ledger and runtime schema verification, so a runtime role cannot silently
+operate against a partially migrated schema.
+
+### Uncertain-commit resolution
+
+A separate read-only inspection API reports whether the exact predecessor
+and coherent receipt are durably claimed. It takes a SHARE table lock against
+cooperating claim writers, validates canonical receipt encodings and the
+stored boundary digest, and compares both receipts to the caller's
+independent selection. A missing row is only a point-in-time observation;
+it does not promise that a subsequent claim will succeed. A mismatched or
+corrupt row is refused. The result is diagnostic evidence only and cannot be
+used to retry the claim or bypass the one-use rule.

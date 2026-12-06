@@ -76,6 +76,10 @@ const LIMIT_MAKER_REFUSAL_STATEMENTS: &[&str] = &[
     "ALTER TABLE oms_pre_trade_risk_refusals ADD CONSTRAINT oms_pre_trade_risk_refusals_order_type_check CHECK (order_type IN ('Market','Limit','LimitMaker','Stop','StopLimit'))",
 ];
 
+const COHERENT_STARTUP_CLAIM_STATEMENTS: &[&str] = &[
+    "CREATE TABLE strategy_coherent_startup_claim (singleton BOOLEAN PRIMARY KEY CHECK(singleton), owner TEXT NOT NULL, predecessor TEXT NOT NULL CHECK(octet_length(predecessor) BETWEEN 1 AND 8192), receipt TEXT NOT NULL CHECK(octet_length(receipt) BETWEEN 1 AND 32768), boundary_sha256 TEXT NOT NULL CHECK(boundary_sha256 ~ '^[0-9a-f]{64}$'))",
+];
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -92,6 +96,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "oms-limit-maker-risk-refusal-order-type",
         statements: LIMIT_MAKER_REFUSAL_STATEMENTS,
     },
+    Migration {
+        version: 4,
+        name: "oms-coherent-recovery-startup-claim",
+        statements: COHERENT_STARTUP_CLAIM_STATEMENTS,
+    },
 ];
 
 const REQUIRED_TABLES: &[&str] = &[
@@ -107,6 +116,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "account_capital_state",
     "account_capital_journal",
     "oms_pre_trade_risk_refusals",
+    "strategy_coherent_startup_claim",
 ];
 
 const REQUIRED_READ_ONLY_TABLES: &[&str] = &["oms_schema_migrations"];
@@ -142,6 +152,8 @@ const REQUIRED_CONSTRAINTS: &[&str] = &[
     "oms_pre_trade_risk_refusals_quantity_check",
     "oms_pre_trade_risk_refusals_violations_check",
     "strategy_checkpoint_batch_members_batch_sha256_fkey",
+    "strategy_coherent_startup_claim_pkey",
+    "strategy_coherent_startup_claim_singleton_check",
     "oms_schema_migrations_pkey",
     "oms_schema_migrations_version_check",
     "oms_schema_migrations_checksum_check",
@@ -164,6 +176,7 @@ const REQUIRED_COLUMN_TYPES: &[(&str, &str, &str)] = &[
     ("spot_parent_allocations", "id", "uuid"),
     ("spot_parent_allocations", "budget", "numeric"),
     ("strategy_checkpoint_head", "envelope", "bytea"),
+    ("strategy_coherent_startup_claim", "singleton", "bool"),
     ("account_capital_state", "sequence", "int8"),
     ("account_capital_journal", "operation", "uuid"),
     ("account_capital_journal", "sequence", "int8"),
@@ -276,6 +289,11 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("strategy_checkpoint_batch_members", "batch_sha256"),
     ("strategy_checkpoint_batch_members", "member"),
     ("strategy_checkpoint_batch_members", "attachment"),
+    ("strategy_coherent_startup_claim", "singleton"),
+    ("strategy_coherent_startup_claim", "owner"),
+    ("strategy_coherent_startup_claim", "predecessor"),
+    ("strategy_coherent_startup_claim", "receipt"),
+    ("strategy_coherent_startup_claim", "boundary_sha256"),
     ("account_capital_state", "account_id"),
     ("account_capital_state", "genesis"),
     ("account_capital_state", "state"),
@@ -725,6 +743,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn coherent_startup_claim_migration_is_an_additive_pinned_contract() {
+        let migration = MIGRATIONS.last().expect("coherent claim migration");
+        assert_eq!(migration.version, 4);
+        assert_eq!(migration.name, "oms-coherent-recovery-startup-claim");
+        assert_eq!(migration.statements.len(), 1);
+        assert!(migration.statements[0].contains("strategy_coherent_startup_claim"));
+        assert!(migration.statements[0].contains("octet_length(predecessor) BETWEEN 1 AND 8192"));
+        assert!(migration.statements[0].contains("octet_length(receipt) BETWEEN 1 AND 32768"));
+        assert!(migration.statements[0].contains("boundary_sha256 ~ '^[0-9a-f]{64}$'"));
+        let hex: String = migration_checksum(migration)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "2605bb3c0f03d676c59d3e57ce196527382ca97d4a1cce59f63e6d496680129e"
+        );
+        assert!(REQUIRED_TABLES.contains(&"strategy_coherent_startup_claim"));
+        assert!(REQUIRED_COLUMNS.contains(&("strategy_coherent_startup_claim", "boundary_sha256")));
+        assert!(REQUIRED_CONSTRAINTS.contains(&"strategy_coherent_startup_claim_pkey"));
+    }
+
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL"]
     async fn baseline_migration_is_idempotent_and_concurrent_startup_is_serialized() {
@@ -746,7 +787,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(count, 3);
+        assert_eq!(count, 4);
         let order_type_check: String = sqlx::query_scalar(
             "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='oms_pre_trade_risk_refusals_order_type_check'",
         )
@@ -908,7 +949,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1, 2, 3]);
+        assert_eq!(versions, vec![1, 2, 3, 4]);
         verify_schema_in_pool(&pool).await.unwrap();
         drop_schema(&admin, pool, &schema).await;
     }
@@ -957,7 +998,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO oms_schema_migrations(version,name,checksum) VALUES(3,'future',decode(repeat('00',32),'hex'))",
+            "INSERT INTO oms_schema_migrations(version,name,checksum) VALUES(5,'future',decode(repeat('00',32),'hex'))",
         )
         .execute(&pool)
         .await

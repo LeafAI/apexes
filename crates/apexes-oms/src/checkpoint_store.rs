@@ -14,8 +14,8 @@ mod coherent_checkpoint;
 mod recovery_turnover;
 pub(crate) use coherent_checkpoint::CompletedPrefix;
 pub use coherent_checkpoint::{
-    BatchCommitState, BatchPublicationError, CoherentRecoverySnapshot, EmsRecoverySnapshot,
-    RollbackBatchMember,
+    BatchCommitState, BatchPublicationError, CoherentRecoverySnapshot, CoherentStartupClaim,
+    EmsRecoverySnapshot, RollbackBatchMember,
 };
 pub use coherent_checkpoint::{
     CoherentCheckpointReceipt, EmsCheckpointReceipt, EmsChildExecutionSnapshot,
@@ -36,6 +36,8 @@ pub enum CheckpointStoreError {
     Unexpected,
     #[error("checkpoint startup has already been claimed; atomic recovery is not available")]
     AlreadyClaimed,
+    #[error("coherent recovery startup has already been claimed")]
+    CoherentAlreadyClaimed,
     #[error("checkpoint startup requires an execution-history-free inventory")]
     ExecutionHistory,
     #[error("checkpoint startup requires the same database URL as the inventory")]
