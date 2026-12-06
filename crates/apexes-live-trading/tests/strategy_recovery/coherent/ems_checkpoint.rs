@@ -213,9 +213,34 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     let previous = selection.receipt().clone();
     let gateway = Arc::new(MockExecutionGateway::new());
     let runner_registry = registry_with(gateway.clone(), Arc::new(SteadyFeed));
+    let risk_limits = apexes_risk::RiskLimits {
+        max_daily_trade_count: Some(1),
+        ..Default::default()
+    };
+    let make_risk_checker = || {
+        Arc::new(
+            apexes_risk::CompositeRiskChecker::new().with_pre_trade_check(Box::new(
+                apexes_risk::LimitChecker::new(risk_limits.clone()),
+            )),
+        )
+    };
+    let initial_risk_checker = make_risk_checker();
+    runner_registry
+        .register::<Arc<apexes_risk::CompositeRiskChecker>, ()>((), initial_risk_checker.clone())
+        .unwrap();
+    let market_config = apexes_risk::MarketConditionConfig {
+        volatility_threshold: dec!(1000000),
+        jump_threshold_pct: dec!(0.50),
+        sensitivity: dec!(1),
+        volatility_window: 3,
+        price_source: apexes_risk::PriceSource::Trade,
+        account_equity_volatility_threshold: None,
+        include_spot: true,
+    };
     let (manager, mut config, health) = fixture.manager(&runner_registry).await;
     config.reconcile_interval = Duration::from_millis(25);
     config.kill_switch = Some(health.clone());
+    config.market_condition_config = Some(market_config.clone());
 
     let (updates, stream) = futures::channel::mpsc::unbounded();
     let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
@@ -377,6 +402,32 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         .inspect_coherent_recovery(&previous, &receipt, OWNER_SHA256, &fixture.url)
         .await
         .expect("v2 inspection must include the verified EMS journal boundary");
+    let opening_capture =
+        apexes_backtest::observation_receipt::CapturedObservations::decode_durable(
+            snapshot
+                .capture
+                .as_deref()
+                .expect("coherent boundary retains its capture"),
+            previous.cursor,
+            receipt.checkpoint.cursor,
+        )
+        .expect("the selected capture must be independently readable");
+    let retained_risk = opening_capture
+        .registered_risk
+        .clone()
+        .expect("the original risk registrations are captured");
+    let retained_market = opening_capture
+        .market_monitor
+        .clone()
+        .expect("the separate market-condition monitor is captured");
+    assert!(matches!(
+        retained_risk.pre_trade.first(),
+        Some(apexes_risk::RegisteredRiskState::Limits(state)) if state.trade_count == 1
+    ));
+    assert!(
+        !retained_market.symbols.is_empty(),
+        "the first execution must retain market-condition warm-up samples"
+    );
     assert!(
         snapshot.capture.is_some(),
         "the selected durable snapshot must retain the committed observation capture",
@@ -536,12 +587,30 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         Err(apexes_oms::CheckpointStoreError::Boundary)
     ));
     drop(verifier);
-    let manager_registry = registry();
+    let bad_registry = registry_with(
+        Arc::new(MockExecutionGateway::new()),
+        Arc::new(MockMarketDataProvider {
+            events: vec![],
+            keep_open: true,
+        }),
+    );
+    let wrong_limits = apexes_risk::RiskLimits {
+        max_daily_trade_count: Some(2),
+        ..Default::default()
+    };
+    let wrong_checker = Arc::new(
+        apexes_risk::CompositeRiskChecker::new()
+            .with_pre_trade_check(Box::new(apexes_risk::LimitChecker::new(wrong_limits))),
+    );
+    bad_registry
+        .register::<Arc<apexes_risk::CompositeRiskChecker>, ()>((), wrong_checker)
+        .unwrap();
     let bad_health = Arc::new(apexes_oms::KillSwitch::managed());
     let mut bad_config = base_config();
     bad_config.ems_postgres_url = fixture.url.clone();
     bad_config.kill_switch = Some(bad_health.clone());
-    let mut bad_manager = OrderManager::new(fixture.store().await, &manager_registry)
+    bad_config.market_condition_config = Some(market_config.clone());
+    let mut bad_manager = OrderManager::new(fixture.store().await, &bad_registry)
         .await
         .unwrap()
         .with_kill_switch(bad_health.clone())
@@ -567,6 +636,59 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         Err(apexes_oms::CheckpointStoreError::StartupPhase)
     ));
     drop(bad_manager);
+    let mismatch_health = Arc::new(apexes_oms::KillSwitch::managed());
+    let mut mismatched_config = base_config();
+    mismatched_config.ems_postgres_url = fixture.url.clone();
+    mismatched_config.kill_switch = Some(mismatch_health.clone());
+    mismatched_config.market_condition_config = Some(market_config.clone());
+    mismatched_config.initial_balances =
+        HashMap::from([("BTC".into(), dec!(1)), ("USDT".into(), dec!(99900))]);
+    mismatched_config.initial_positions = HashMap::from([(
+        "BTCUSDT".into(),
+        apexes_strategy::Position {
+            symbol: "BTCUSDT".into(),
+            quantity: dec!(1),
+            average_entry_price: dec!(100),
+            leverage: None,
+            margin_mode: None,
+            allocated_margin: rust_decimal::Decimal::ZERO,
+        },
+    )]);
+    let mut mismatched_manager = OrderManager::new(fixture.store().await, &bad_registry)
+        .await
+        .unwrap()
+        .with_kill_switch(mismatch_health.clone())
+        .with_spot_scope(&mismatched_config.instruments);
+    mismatch_health.begin_reconciliation();
+    recover_live_state(&mut mismatched_manager, &[AssetClass::Spot], async {
+        Ok(ExchangeSnapshot::default())
+    })
+    .await
+    .unwrap();
+    let mismatch_selection = apexes_live_trading::CoherentRecoverySelection::new(
+        RecoverySelection::new(OWNER_SHA256.into(), previous.clone(), HashMap::new()).unwrap(),
+        receipt.clone(),
+    )
+    .unwrap();
+    let (_unused_stop, mismatch_receiver) = oneshot::channel();
+    let mismatch_result = run_live_trading_with_startup(
+        mismatched_config,
+        &bad_registry,
+        StrategyStartup::RestoreCoherent {
+            active: EmsBoundaryProbe::new(None),
+            candidate: EmsBoundaryProbe::new(None),
+            selection: Box::new(mismatch_selection),
+        },
+        mismatched_manager,
+        futures::stream::empty(),
+        mismatch_receiver,
+    )
+    .await;
+    assert!(
+        mismatch_result.is_err(),
+        "changed risk policy must fail before claim"
+    );
+    assert!(mismatch_health.is_engaged());
     let unclaimed: i64 = sqlx::query_scalar("SELECT count(*) FROM strategy_coherent_startup_claim")
         .fetch_one(&pool)
         .await
@@ -575,6 +697,17 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         unclaimed, 0,
         "a stale manager watermark must not consume the claim"
     );
+    let manager_registry = registry_with(
+        Arc::new(MockExecutionGateway::new()),
+        Arc::new(MockMarketDataProvider {
+            events: vec![],
+            keep_open: true,
+        }),
+    );
+    let restored_risk_checker = make_risk_checker();
+    manager_registry
+        .register::<Arc<apexes_risk::CompositeRiskChecker>, ()>((), restored_risk_checker.clone())
+        .unwrap();
     let health = Arc::new(apexes_oms::KillSwitch::managed());
     let mut manager_config = base_config();
     manager_config.reconcile_interval = Duration::from_millis(25);
@@ -593,6 +726,7 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
             allocated_margin: rust_decimal::Decimal::ZERO,
         },
     )]);
+    manager_config.market_condition_config = Some(market_config.clone());
     let mut manager = OrderManager::new(fixture.store().await, &manager_registry)
         .await
         .unwrap()
@@ -663,6 +797,29 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         )
         .await
         .expect("the next boundary retains the restored EMS callback prefix");
+    let resumed_capture =
+        apexes_backtest::observation_receipt::CapturedObservations::decode_durable(
+            claimed
+                .capture
+                .as_deref()
+                .expect("the resumed boundary retains a capture"),
+            receipt.checkpoint.cursor,
+            next_receipt.checkpoint.cursor,
+        )
+        .expect("the resumed capture remains canonical and cursor-bound");
+    assert_eq!(
+        resumed_capture.registered_risk.as_ref(),
+        Some(&retained_risk)
+    );
+    assert_eq!(
+        resumed_capture.market_monitor.as_ref(),
+        Some(&retained_market)
+    );
+    assert_eq!(
+        restored_risk_checker.inspect_registered_state().unwrap(),
+        retained_risk,
+        "the existing registered Arc must observe the restored state"
+    );
     assert_eq!(claimed.orders, snapshot.orders);
     assert_eq!(claimed.fills.len(), snapshot.fills.len());
     assert_eq!(claimed.accepted_intents, snapshot.accepted_intents);

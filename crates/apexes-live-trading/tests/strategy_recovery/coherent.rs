@@ -5274,6 +5274,7 @@ async fn committed_timer_continued_runtime_retention_and_history() {
             .collect(),
         initial_positions: HashMap::new(),
         initial_ledger: None,
+        initial_market_condition_monitor: None,
         funding_rate_bps: None,
         risk_free_return: rust_decimal::Decimal::ZERO,
         risk_checker: None,

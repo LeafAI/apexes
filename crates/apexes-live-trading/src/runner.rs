@@ -703,7 +703,7 @@ async fn run_live_trading_inner<S: Strategy>(
     let startup_error = |error: crate::StrategyRecoveryError| ApexesError::InvalidBacktestConfig {
         reason: format!("strategy checkpoint startup: {error}"),
     };
-    let (strategy, restored_through, expected_database, recovered_lifecycle) =
+    let (strategy, restored_through, expected_database, mut recovered_lifecycle) =
         if let Some(handler) = timer_handler.as_ref() {
             let StrategyStartup::Legacy(active) = startup else {
                 return Err(ApexesError::InvalidBacktestConfig {
@@ -747,6 +747,22 @@ async fn run_live_trading_inner<S: Strategy>(
                 recovered_lifecycle,
             )
         };
+
+    if let Some(candidate) = recovered_lifecycle
+        .as_mut()
+        .and_then(|lifecycle| lifecycle.risk_candidate.take())
+    {
+        let checker = risk_checker
+            .as_ref()
+            .ok_or_else(|| ApexesError::InvalidBacktestConfig {
+                reason: "retained risk candidate has no configured live checker".into(),
+            })?;
+        checker.replace_from_candidate(candidate).map_err(|error| {
+            ApexesError::InvalidBacktestConfig {
+                reason: format!("restored risk checker application refused: {error}"),
+            }
+        })?;
+    }
 
     // `tokio::sync::Mutex` (matching `OrderManagerChildOrderSink`'s
     // expected type): every critical section the executor/sink runs
@@ -921,17 +937,23 @@ async fn run_live_trading_inner<S: Strategy>(
     // costs nothing in the common case.
     let exchange_updates = exchange_updates.chain(futures::stream::pending());
 
-    let (recovered_parent_callbacks, recovered_last_intent, recovered_run_scope, initial_ledger) =
-        recovered_lifecycle
-            .map(|state| {
-                (
-                    state.parent_callbacks,
-                    state.last_intent,
-                    Some(state.run_scope),
-                    state.initial_ledger,
-                )
-            })
-            .unwrap_or_default();
+    let (
+        recovered_parent_callbacks,
+        recovered_last_intent,
+        recovered_run_scope,
+        initial_ledger,
+        initial_market_condition_monitor,
+    ) = recovered_lifecycle
+        .map(|state| {
+            (
+                state.parent_callbacks,
+                state.last_intent,
+                Some(state.run_scope),
+                state.initial_ledger,
+                state.market_condition_monitor,
+            )
+        })
+        .unwrap_or_default();
     let live_executor = Arc::new(
         OrderManagerExecutor::with_submission_gate(Arc::clone(&order_manager), submission_gate)
             .with_stop_checkpoint(stop_checkpoint.clone())
@@ -993,6 +1015,7 @@ async fn run_live_trading_inner<S: Strategy>(
         initial_balances: config.initial_balances,
         initial_positions: config.initial_positions,
         initial_ledger,
+        initial_market_condition_monitor,
         funding_rate_bps,
         risk_free_return: config.risk_free_return,
         risk_checker,
