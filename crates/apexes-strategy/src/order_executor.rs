@@ -25,6 +25,27 @@ pub struct ParentCallbackCheckpoint {
     pub phase: ParentPhase,
 }
 
+/// Exact EMS lifecycle prefix observed alongside a detached periodic OMS
+/// candidate. The database witness authenticates these counts, journal digest
+/// and terminal callback records under the same transaction as OMS rows.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeriodicEmsParentCallback {
+    pub parent_id: uuid::Uuid,
+    pub intent_ordinal: u64,
+    pub phase: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeriodicEmsPrefix {
+    pub parent_count: i64,
+    pub child_count: i64,
+    pub allocation_count: i64,
+    pub journal_sha256: String,
+    pub parent_callbacks: Vec<PeriodicEmsParentCallback>,
+}
+
 /// Submits non-algo-routed `OrderIntent`s (Market/Limit/Stop/StopLimit)
 /// and answers "what's currently open" — the execution backend a
 /// unified event loop drives, abstracting over
@@ -296,6 +317,25 @@ pub trait OrderExecutor: Send + Sync {
         None
     }
 
+    /// Callback-aware periodic inspection. Backends that cannot authenticate
+    /// EMS callback state must refuse non-empty callback prefixes rather than
+    /// silently downgrade them to a direct-only candidate.
+    async fn inspect_periodic_candidate_prefix_with_parent_callbacks(
+        &self,
+        previous: &crate::checkpoint::CheckpointReceipt,
+        cursor: crate::checkpoint::StateCursor,
+        last_intent: u64,
+        envelope: &[u8],
+        parents: &[ParentCallbackCheckpoint],
+    ) -> Option<PeriodicExecutionPrefix> {
+        if parents.is_empty() {
+            self.inspect_periodic_candidate_prefix(previous, cursor, last_intent, envelope)
+                .await
+        } else {
+            None
+        }
+    }
+
     /// The loop calls this only after all synchronous callbacks for its
     /// completed observations and supplemental batches returned. The
     /// backend must independently verify the durable execution prefix.
@@ -380,6 +420,9 @@ pub struct PeriodicExecutionPrefix {
     pub order_count: i64,
     pub fill_count: i64,
     pub journal_sha256: String,
+    /// Omitted for legacy direct-only candidates, preserving their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ems: Option<PeriodicEmsPrefix>,
 }
 
 /// Distinguishes why a position is being force/partially-closed, since

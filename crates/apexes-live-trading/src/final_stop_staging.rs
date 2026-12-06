@@ -342,6 +342,7 @@ mod classification_tests {
                 terminal_sequence: 0,
                 order_count: 0,
                 fill_count: 0,
+                ems: None,
             },
         }
     }

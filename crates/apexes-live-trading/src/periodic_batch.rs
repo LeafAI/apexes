@@ -37,6 +37,8 @@ pub struct PeriodicBatchMember {
     pub terminal_sequence: i64,
     pub order_count: i64,
     pub fill_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ems: Option<apexes_strategy::PeriodicEmsPrefix>,
 }
 
 /// Immutable proposal, not an acknowledged batch. The final member is
@@ -113,6 +115,7 @@ pub fn inspect_periodic_batch(
             terminal_sequence: c.execution.terminal_sequence,
             order_count: c.execution.order_count,
             fill_count: c.execution.fill_count,
+            ems: c.execution.ems.clone(),
         });
         previous = Some(selected);
     }
@@ -271,7 +274,7 @@ pub fn expected_batch_terminal(
         fill_count: m.fill_count,
         journal_sha256: m.journal_sha256.clone(),
         capture_sha256: Some(m.capture_sha256.clone()),
-        ems: None,
+        ems: m.ems.as_ref().map(apexes_oms::EmsCheckpointReceipt::from),
     }
 }
 
@@ -370,4 +373,83 @@ pub async fn resolve_periodic_batch_commit(
         )
         .await
         .map_err(|_| PeriodicCommitmentError::FreshInspection.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apexes_strategy::{PeriodicEmsParentCallback, PeriodicEmsPrefix};
+    use chrono::TimeZone;
+
+    #[test]
+    fn expected_terminal_preserves_exact_ems_callback_receipt() {
+        let at = chrono::Utc.timestamp_opt(1_800_000_000, 0).unwrap();
+        let checkpoint = CheckpointReceipt {
+            identity: apexes_strategy::checkpoint::StateIdentity {
+                strategy: "fixture".into(),
+                revision: "fixture".into(),
+                config_sha256: "a".repeat(64),
+                scope: "fixture".into(),
+                payload_version: 1,
+            },
+            cursor: apexes_strategy::checkpoint::StateCursor {
+                ordinal: 2,
+                observed_at: at,
+            },
+            envelope_sha256: "b".repeat(64),
+        };
+        let ems = PeriodicEmsPrefix {
+            parent_count: 1,
+            child_count: 0,
+            allocation_count: 1,
+            journal_sha256: "c".repeat(64),
+            parent_callbacks: vec![PeriodicEmsParentCallback {
+                parent_id: uuid::Uuid::from_u128(7),
+                intent_ordinal: 1,
+                phase: "failed".into(),
+            }],
+        };
+        let proposal = PeriodicBatchProposal {
+            version: 1,
+            predecessor: checkpoint.clone(),
+            owner_sha256: "d".repeat(64),
+            run_scope: uuid::Uuid::from_u128(9),
+            members: vec![PeriodicBatchMember {
+                checkpoint: checkpoint.clone(),
+                candidate_sha256: "e".repeat(64),
+                attachment_sha256: "f".repeat(64),
+                capture_sha256: "1".repeat(64),
+                journal_sha256: "2".repeat(64),
+                last_intent: 1,
+                fill_sequence: 0,
+                terminal_sequence: 0,
+                order_count: 0,
+                fill_count: 0,
+                ems: Some(ems.clone()),
+            }],
+            sha256: "3".repeat(64),
+        };
+        let mut direct_only = proposal.members[0].clone();
+        direct_only.ems = None;
+        assert!(
+            serde_json::to_value(&direct_only)
+                .unwrap()
+                .get("ems")
+                .is_none()
+        );
+
+        let terminal = expected_batch_terminal(&proposal);
+        let actual = terminal.ems.unwrap();
+        assert_eq!(actual.parent_count, ems.parent_count);
+        assert_eq!(actual.child_count, ems.child_count);
+        assert_eq!(actual.allocation_count, ems.allocation_count);
+        assert_eq!(actual.journal_sha256, ems.journal_sha256);
+        assert_eq!(actual.parent_callbacks.len(), 1);
+        assert_eq!(
+            actual.parent_callbacks[0].parent_id,
+            uuid::Uuid::from_u128(7)
+        );
+        assert_eq!(actual.parent_callbacks[0].intent_ordinal, 1);
+        assert_eq!(actual.parent_callbacks[0].phase, "failed");
+    }
 }

@@ -59,6 +59,7 @@ impl crate::PeriodicExecutionPrefix {
     pub fn valid_rows(&self) -> bool {
         let rows = &self.rows;
         if self.run_scope.is_nil()
+            || !valid_ems_prefix(self.ems.as_ref(), self.last_intent)
             || self.owner_sha256.len() != 64
             || !self
                 .owner_sha256
@@ -105,6 +106,7 @@ impl crate::PeriodicExecutionPrefix {
             || self.last_intent < earlier.last_intent
             || self.fill_sequence < earlier.fill_sequence
             || self.terminal_sequence < earlier.terminal_sequence
+            || !ems_prefix_extends(self.ems.as_ref(), earlier.ems.as_ref(), earlier.last_intent)
         {
             return false;
         }
@@ -134,6 +136,88 @@ impl crate::PeriodicExecutionPrefix {
                         && !old_orders.contains_key(&r.order_id)
                 })
     }
+}
+
+fn valid_ems_prefix(ems: Option<&crate::PeriodicEmsPrefix>, last_intent: u64) -> bool {
+    let Some(ems) = ems else { return true };
+    let callbacks = &ems.parent_callbacks;
+    ems.parent_count > 0
+        && ems.parent_count <= 2048
+        && (0..=100_000).contains(&ems.child_count)
+        && ems.allocation_count == ems.parent_count
+        && callbacks.len() as i64 == ems.parent_count
+        && valid_digest(&ems.journal_sha256)
+        && callbacks
+            .windows(2)
+            .all(|w| w[0].parent_id < w[1].parent_id)
+        && callbacks.iter().all(|callback| {
+            !callback.parent_id.is_nil()
+                && callback.intent_ordinal > 0
+                && callback.intent_ordinal <= last_intent
+                && matches!(
+                    callback.phase.as_str(),
+                    "completed" | "cancelled" | "failed"
+                )
+        })
+        && callbacks
+            .iter()
+            .map(|c| c.intent_ordinal)
+            .collect::<HashSet<_>>()
+            .len()
+            == callbacks.len()
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn ems_prefix_extends(
+    next: Option<&crate::PeriodicEmsPrefix>,
+    previous: Option<&crate::PeriodicEmsPrefix>,
+    previous_last_intent: u64,
+) -> bool {
+    let Some(previous) = previous else {
+        return next.is_none_or(|next| {
+            next.parent_callbacks
+                .iter()
+                .all(|c| c.intent_ordinal > previous_last_intent)
+        });
+    };
+    let Some(next) = next else { return false };
+    if next.parent_count < previous.parent_count
+        || next.child_count < previous.child_count
+        || next.allocation_count < previous.allocation_count
+    {
+        return false;
+    }
+    let journal_rows_changed = next.parent_count != previous.parent_count
+        || next.child_count != previous.child_count
+        || next.allocation_count != previous.allocation_count;
+    if journal_rows_changed != (next.journal_sha256 != previous.journal_sha256) {
+        return false;
+    }
+    let by_id: HashMap<_, _> = next
+        .parent_callbacks
+        .iter()
+        .map(|c| (c.parent_id, c))
+        .collect();
+    previous
+        .parent_callbacks
+        .iter()
+        .all(|old| by_id.get(&old.parent_id) == Some(&old))
+        && next
+            .parent_callbacks
+            .iter()
+            .filter(|c| {
+                !previous
+                    .parent_callbacks
+                    .iter()
+                    .any(|old| old.parent_id == c.parent_id)
+            })
+            .all(|c| c.intent_ordinal > previous_last_intent)
 }
 
 #[cfg(test)]
@@ -170,7 +254,92 @@ mod tests {
             fill_sequence: count as i64,
             order_count: count as i64,
             fill_count: count as i64,
+            ems: None,
         }
+    }
+
+    fn ems_prefix(ids: &[u128]) -> crate::PeriodicEmsPrefix {
+        crate::PeriodicEmsPrefix {
+            parent_count: ids.len() as i64,
+            child_count: ids.len() as i64,
+            allocation_count: ids.len() as i64,
+            journal_sha256: format!("{:064x}", ids.len()),
+            parent_callbacks: ids
+                .iter()
+                .enumerate()
+                .map(|(index, id)| crate::PeriodicEmsParentCallback {
+                    parent_id: Uuid::from_u128(*id),
+                    intent_ordinal: index as u64 + 1,
+                    phase: "completed".into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn ems_callback_prefix_is_validated_and_must_extend_exactly() {
+        let mut old = prefix(1);
+        old.ems = Some(ems_prefix(&[1]));
+        let mut next = prefix(2);
+        next.ems = Some(ems_prefix(&[1, 2]));
+        assert!(old.valid_rows());
+        assert!(next.valid_rows());
+        assert!(next.extends_rows(&old));
+        let mut stale_digest = next.clone();
+        stale_digest.ems.as_mut().unwrap().journal_sha256 =
+            old.ems.as_ref().unwrap().journal_sha256.clone();
+        assert!(stale_digest.valid_rows());
+        assert!(!stale_digest.extends_rows(&old));
+
+        let mut removed = next.clone();
+        removed.ems = Some(ems_prefix(&[2]));
+        assert!(removed.valid_rows());
+        assert!(!removed.extends_rows(&old));
+
+        let mut changed = next.clone();
+        changed.ems.as_mut().unwrap().parent_callbacks[0].phase = "cancelled".into();
+        assert!(changed.valid_rows());
+        assert!(!changed.extends_rows(&old));
+
+        let mut regressed = next.clone();
+        regressed.ems.as_mut().unwrap().child_count = 0;
+        assert!(regressed.valid_rows());
+        assert!(!regressed.extends_rows(&old));
+
+        let mut missing = next.clone();
+        missing.ems = None;
+        assert!(!missing.extends_rows(&old));
+
+        let mut changed_journal = old.clone();
+        changed_journal.ems.as_mut().unwrap().journal_sha256 = "c".repeat(64);
+        assert!(changed_journal.valid_rows());
+        assert!(!changed_journal.extends_rows(&old));
+
+        let mut retroactive = prefix(2);
+        retroactive.ems = Some(ems_prefix(&[1]));
+        assert!(retroactive.valid_rows());
+        assert!(!retroactive.extends_rows(&prefix(1)));
+
+        let mut scheduling = next.clone();
+        scheduling.ems.as_mut().unwrap().parent_callbacks[0].phase = "scheduling".into();
+        assert!(!scheduling.valid_rows());
+
+        let mut duplicate_intent = next.clone();
+        duplicate_intent.ems.as_mut().unwrap().parent_callbacks[1].intent_ordinal = 1;
+        assert!(!duplicate_intent.valid_rows());
+    }
+
+    #[test]
+    fn direct_only_prefix_encoding_omits_optional_ems_field() {
+        let direct = prefix(1);
+        let encoded = serde_json::to_value(&direct).unwrap();
+        assert!(encoded.get("ems").is_none());
+
+        let mut managed = prefix(1);
+        managed.ems = Some(ems_prefix(&[1]));
+        let encoded = serde_json::to_value(&managed).unwrap();
+        assert_eq!(encoded["ems"]["parent_count"], 1);
+        assert_eq!(encoded["ems"]["parent_callbacks"][0]["phase"], "completed");
     }
 
     #[test]

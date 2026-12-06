@@ -48,6 +48,46 @@ pub struct EmsParentCallbackReceipt {
     pub phase: String,
 }
 
+impl From<&EmsCheckpointReceipt> for apexes_strategy::PeriodicEmsPrefix {
+    fn from(ems: &EmsCheckpointReceipt) -> Self {
+        Self {
+            parent_count: ems.parent_count,
+            child_count: ems.child_count,
+            allocation_count: ems.allocation_count,
+            journal_sha256: ems.journal_sha256.clone(),
+            parent_callbacks: ems
+                .parent_callbacks
+                .iter()
+                .map(|callback| apexes_strategy::PeriodicEmsParentCallback {
+                    parent_id: callback.parent_id,
+                    intent_ordinal: callback.intent_ordinal,
+                    phase: callback.phase.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<&apexes_strategy::PeriodicEmsPrefix> for EmsCheckpointReceipt {
+    fn from(ems: &apexes_strategy::PeriodicEmsPrefix) -> Self {
+        Self {
+            parent_count: ems.parent_count,
+            child_count: ems.child_count,
+            allocation_count: ems.allocation_count,
+            journal_sha256: ems.journal_sha256.clone(),
+            parent_callbacks: ems
+                .parent_callbacks
+                .iter()
+                .map(|callback| EmsParentCallbackReceipt {
+                    parent_id: callback.parent_id,
+                    intent_ordinal: callback.intent_ordinal,
+                    phase: callback.phase.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Constructed only from the manager's contiguous, process-local progress.
 /// The caller still owns the actual synchronous strategy observation and
 /// attempt callback boundary, not inferred from database rows.
@@ -946,7 +986,7 @@ fn terminal_receipt(member: &RollbackBatchMember<'_>) -> CoherentCheckpointRecei
         fill_count: e.fill_count,
         journal_sha256: e.journal_sha256.clone(),
         capture_sha256: Some(hash_bytes(member.capture)),
-        ems: None,
+        ems: e.ems.as_ref().map(EmsCheckpointReceipt::from),
     }
 }
 
@@ -1003,6 +1043,10 @@ async fn stage_locked_batch(
         order_count: receipt.order_count,
         fill_count: receipt.fill_count,
         journal_sha256: receipt.journal_sha256.clone(),
+        ems: receipt
+            .ems
+            .as_ref()
+            .map(apexes_strategy::PeriodicEmsPrefix::from),
     };
     if !actual.valid_rows() || &actual != final_member.execution {
         return Err(CheckpointStoreError::JournalChanged);
@@ -1219,6 +1263,7 @@ impl OrderStore {
                     order_count: receipt.order_count,
                     fill_count: receipt.fill_count,
                     journal_sha256: receipt.journal_sha256.clone(),
+                    ems: receipt.ems.as_ref().map(apexes_strategy::PeriodicEmsPrefix::from),
                 };
                 if !actual.valid_rows() || &actual != expected {
                     return Err(CheckpointStoreError::JournalChanged);
@@ -1468,6 +1513,7 @@ impl OrderStore {
                 run_scope:row.run_scope,last_intent:row.last_intent,
                 fill_sequence:row.fill_sequence,terminal_sequence:row.terminal_sequence,
                 order_count:row.order_count,fill_count:row.fill_count,journal_sha256:row.journal_sha256.clone(),
+                ems: row.ems.as_ref().map(apexes_strategy::PeriodicEmsPrefix::from),
             };
             if !result.valid_rows() {return Err(CheckpointStoreError::Boundary);}
             let snapshot = if include_snapshot {
@@ -2594,5 +2640,72 @@ mod ems_snapshot_tests {
         let mut changed_allocation = snapshot;
         changed_allocation.allocations[0] = json!({"id": Uuid::from_u128(8)}).to_string();
         assert!(changed_allocation.verify().is_err());
+    }
+}
+
+#[cfg(test)]
+mod periodic_ems_terminal_tests {
+    use super::*;
+
+    #[test]
+    fn batch_terminal_receipt_preserves_ems_prefix() {
+        let checkpoint = CheckpointReceipt {
+            identity: apexes_strategy::checkpoint::StateIdentity {
+                strategy: "fixture".into(),
+                revision: "v1".into(),
+                config_sha256: "a".repeat(64),
+                scope: "fixture".into(),
+                payload_version: 1,
+            },
+            cursor: apexes_strategy::checkpoint::StateCursor {
+                ordinal: 2,
+                observed_at: chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            },
+            envelope_sha256: "b".repeat(64),
+        };
+        let execution = apexes_strategy::PeriodicExecutionPrefix {
+            owner_sha256: "c".repeat(64),
+            rows: apexes_strategy::periodic_journal::PeriodicJournalRows {
+                orders: vec![],
+                fills: vec![],
+            },
+            run_scope: Uuid::from_u128(9),
+            last_intent: 1,
+            fill_sequence: 0,
+            terminal_sequence: 0,
+            order_count: 0,
+            fill_count: 0,
+            journal_sha256: "d".repeat(64),
+            ems: Some(apexes_strategy::PeriodicEmsPrefix {
+                parent_count: 1,
+                child_count: 0,
+                allocation_count: 1,
+                journal_sha256: "e".repeat(64),
+                parent_callbacks: vec![apexes_strategy::PeriodicEmsParentCallback {
+                    parent_id: Uuid::from_u128(7),
+                    intent_ordinal: 1,
+                    phase: "failed".into(),
+                }],
+            }),
+        };
+        let member = RollbackBatchMember {
+            checkpoint: &checkpoint,
+            execution: &execution,
+            envelope: b"envelope",
+            capture: b"capture",
+            attachment: b"attachment",
+            candidate_sha256: &"f".repeat(64),
+            attachment_sha256: &"1".repeat(64),
+        };
+        let terminal = terminal_receipt(&member);
+        let ems = terminal.ems.unwrap();
+        assert_eq!(
+            (ems.parent_count, ems.child_count, ems.allocation_count),
+            (1, 0, 1)
+        );
+        assert_eq!(ems.parent_callbacks.len(), 1);
+        assert_eq!(ems.parent_callbacks[0].parent_id, Uuid::from_u128(7));
+        assert_eq!(ems.parent_callbacks[0].intent_ordinal, 1);
+        assert_eq!(ems.parent_callbacks[0].phase, "failed");
     }
 }

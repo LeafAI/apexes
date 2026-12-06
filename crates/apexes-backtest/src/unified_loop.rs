@@ -619,6 +619,26 @@ impl TimerOutput<'_> {
     }
 }
 
+fn completed_parent_callbacks(
+    open_parent_orders: &HashMap<ParentOrderId, ParentOrderStatus>,
+    correlation: &crate::lifecycle_correlation::LifecycleCorrelation,
+) -> Vec<apexes_strategy::ParentCallbackCheckpoint> {
+    let mut callbacks = open_parent_orders
+        .iter()
+        .filter_map(|(id, status)| {
+            correlation
+                .parent(*id)
+                .map(|intent_id| apexes_strategy::ParentCallbackCheckpoint {
+                    parent_id: *id,
+                    intent_id,
+                    phase: apexes_strategy::ParentPhase::from(status),
+                })
+        })
+        .collect::<Vec<_>>();
+    callbacks.sort_by_key(|parent| parent.parent_id.0);
+    callbacks
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_unified_event_loop_with_attribution(
     config: UnifiedLoopConfig,
@@ -1918,7 +1938,11 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                         captured.closing_risk_captured_at=Some(chrono::Utc::now());
                         Ok(captured)
                     })();
-                    Box::pin(periodic.inspect(previous,cursor,correlation.last_intent(),&strategy,executor.as_ref(),snapshot)).await;
+                    let parent_callbacks = completed_parent_callbacks(&open_parent_orders, &correlation);
+                    Box::pin(periodic.inspect(
+                        previous, cursor, correlation.last_intent(), &parent_callbacks,
+                        &strategy, executor.as_ref(), snapshot,
+                    )).await;
                 }
 
                 if let Some(handle) = &mut control {
@@ -2251,19 +2275,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                 .map_err(|error| ApexesError::InvalidBacktestConfig {
                     reason: format!("completed strategy checkpoint capture refused: {error}"),
                 })?;
-        let mut parent_callbacks = open_parent_orders
-            .iter()
-            .filter_map(|(id, status)| {
-                correlation
-                    .parent(*id)
-                    .map(|intent_id| apexes_strategy::ParentCallbackCheckpoint {
-                        parent_id: *id,
-                        intent_id,
-                        phase: apexes_strategy::ParentPhase::from(status),
-                    })
-            })
-            .collect::<Vec<_>>();
-        parent_callbacks.sort_by_key(|parent| parent.parent_id.0);
+        let parent_callbacks = completed_parent_callbacks(&open_parent_orders, &correlation);
         let mut captured = observation_capture
             .map(|capture| capture.finish(cursor))
             .transpose()
@@ -2395,6 +2407,8 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                     })?;
             let published =
                 if let (Some(diagnostic), Some(periodic)) = (diagnostic, periodic.as_ref()) {
+                    let parent_callbacks =
+                        completed_parent_callbacks(&open_parent_orders, &correlation);
                     let final_candidate = crate::periodic_capture::inspect_final_candidate(
                         &previous,
                         cursor,
@@ -2402,6 +2416,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution(
                         &envelope,
                         &bytes,
                         executor.as_ref(),
+                        &parent_callbacks,
                         periodic_invalid,
                     )
                     .await;

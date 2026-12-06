@@ -22,7 +22,7 @@ pub use margin_tier::{MarginTier, MarginTierTable, PositionMarginStatus};
 pub use mark_price_provider::MarkPriceProvider;
 pub use order_executor::{
     LiquidationPolicy, LiquidationReason, OrderExecutor, ParentCallbackCheckpoint,
-    PeriodicExecutionPrefix, SupplementalFillSource,
+    PeriodicEmsParentCallback, PeriodicEmsPrefix, PeriodicExecutionPrefix, SupplementalFillSource,
 };
 pub use strategy::{
     ExecutionAlgoSpec, OrderIntent, OrderRouting, ParentOrderId, ParentOrderStatus, Position,

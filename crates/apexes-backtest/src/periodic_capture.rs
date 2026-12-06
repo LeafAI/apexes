@@ -65,11 +65,13 @@ impl PeriodicCapture {
                 .checked_sub(previous.ordinal)
                 .is_some_and(|n| n > 0 && n.is_multiple_of(self.every))
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn inspect(
         &mut self,
         previous: &CheckpointReceipt,
         cursor: StateCursor,
         last_intent: u64,
+        parent_callbacks: &[apexes_strategy::ParentCallbackCheckpoint],
         strategy: &dyn Strategy,
         executor: &dyn OrderExecutor,
         snapshot: Result<CapturedObservations, PeriodicRefusal>,
@@ -88,7 +90,13 @@ impl PeriodicCapture {
                 .filter(|n| *n <= MAX_RETAINED_BYTES)
                 .ok_or(PeriodicRefusal::Capacity)?;
             let execution = executor
-                .inspect_periodic_candidate_prefix(previous, cursor, last_intent, &envelope)
+                .inspect_periodic_candidate_prefix_with_parent_callbacks(
+                    previous,
+                    cursor,
+                    last_intent,
+                    &envelope,
+                    parent_callbacks,
+                )
                 .await
                 .ok_or(PeriodicRefusal::ExecutionPrefixUnavailable)?;
             if !execution.valid_rows()
@@ -141,6 +149,7 @@ pub trait FinalStopDiagnostic: Send {
 
 /// Capture from the exact bytes that will be passed to the terminal
 /// publisher. Do not call the strategy checkpoint hook a second time.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn inspect_final_candidate(
     previous: &CheckpointReceipt,
     cursor: StateCursor,
@@ -148,6 +157,7 @@ pub(crate) async fn inspect_final_candidate(
     envelope: &[u8],
     observation_bytes: &[u8],
     executor: &dyn OrderExecutor,
+    parent_callbacks: &[apexes_strategy::ParentCallbackCheckpoint],
     invalid: bool,
 ) -> Result<PeriodicCandidate, PeriodicRefusal> {
     if invalid {
@@ -157,7 +167,13 @@ pub(crate) async fn inspect_final_candidate(
         return Err(PeriodicRefusal::Capacity);
     }
     let execution = executor
-        .inspect_periodic_candidate_prefix(previous, cursor, last_intent, envelope)
+        .inspect_periodic_candidate_prefix_with_parent_callbacks(
+            previous,
+            cursor,
+            last_intent,
+            envelope,
+            parent_callbacks,
+        )
         .await
         .ok_or(PeriodicRefusal::ExecutionPrefixUnavailable)?;
     if execution.last_intent != last_intent {
