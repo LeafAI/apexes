@@ -49,6 +49,18 @@ evidence, invalid instrument scope, fill-prefix mismatch, and any closing ledger
 difference. A strategy candidate that restores successfully is dropped if any
 ledger segment fails; no partially prepared chain is returned.
 
+## Funding settlement application prefixes
+
+- When a retained funding settlement is produced while observation capture is
+  active, it records the number of fills already applied and the zero-based
+  index of the market observation that triggered settlement. The count is
+  pre-event: fills applied by the same event are not included.
+- Capture validation binds the settlement timestamp to that exact observation
+  and verifies the count against retained fill-observation prefixes. Partial
+  metadata is rejected; legacy settlements with both fields absent remain
+  readable. This records local causal ordering, not authoritative funding
+  rates, venue attestation, or completeness of the external funding source.
+
 ## Trust boundary
 
 This is joint offline candidate preparation, not an atomic live commit or proof
@@ -85,18 +97,21 @@ runtime state before any startup authority can be expanded.
   and is not wired into live startup.
 
 
-## Shared event-loop ledger application
+## Repeated shared-loop restart qualification
 
-- The shared event loop may be invoked with a `LedgerRestoreSnapshot`. It must
-  restore the snapshot against the exact configured instrument set before
-  processing any market event, and reject a simultaneous `initial_balances` or
-  `initial_positions` seed rather than silently merging two state sources.
-- The restored balances become the loop's starting-balance baseline and the
-  restored ledger itself is used for all subsequent event accounting, equity,
-  and observation paths. Missing fee-decision history or a mismatched scope
-  fails before event processing.
-- This applies only the local portfolio accounting projection for one loop
-  invocation. The caller remains responsible for independently reconciling
-  and initializing the executor, OMS, EMS, risk state, callback watermarks and
-  external account state. The API does not publish or consume a durable claim,
-  and is not wired into live startup.
+- A test executor may publish the loop's strategy checkpoint envelope and
+  complete durable observation capture at each acknowledged boundary. A fresh
+  strategy candidate must restore from the exact envelope/receipt pair, and a
+  new loop invocation must restore its Spot ledger from the prior capture's
+  validated closing ledger.
+- Each next invocation's actual opening ledger evidence must equal the prior
+  invocation's closing ledger evidence. The test sequence spans three fresh
+  strategy/executor/loop instances, executes one Spot fill per invocation,
+  preserves fee decisions and BTC/USDT balances, advances observation cursors,
+  and round-trips the exact retained capture bytes.
+- `LedgerRestoreSnapshot::from_captured_observations` validates the complete
+  retained capture before promoting its closing ledger, and refuses a modified
+  observation receipt, missing closing evidence or incomplete fee-decision
+  history. A modified strategy checkpoint also refuses restoration. This is
+  repeatable in-process isolation evidence, not an OS-process crash test or
+  proof of strategy callback progression between independently supplied snapshots.

@@ -48,6 +48,19 @@ impl LedgerRestoreSnapshot {
         Ok(snapshot)
     }
 
+    /// Promote the closing ledger from a complete retained observation capture.
+    /// Validate the entire capture first so a detached ledger map cannot be
+    /// promoted while its cursor, records, opening ledger, or other retained
+    /// fields are malformed. This still does not authenticate the capture's
+    /// external source or establish account completeness.
+    pub fn from_captured_observations(
+        capture: &crate::observation_receipt::CapturedObservations,
+    ) -> Result<Self, ObservationError> {
+        capture.validate_for_recovery()?;
+        let evidence = capture.ledger.as_ref().ok_or(ObservationError::Mismatch)?;
+        Self::from_evidence(evidence)
+    }
+
     pub fn validate(&self, scope: &[(Venue, String)]) -> Result<(), ObservationError> {
         if self.version != 1 || self.fee_valuation.decisions.is_none() {
             return Err(ObservationError::Mismatch);
