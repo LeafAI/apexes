@@ -25,7 +25,7 @@ def collect(rows):
         checked = receipt.review(row)
         version = checked["receipt_schema_version"]
         versions.append(version)
-        if version == 2:
+        if version >= 2:
             selected.append({"run":ordinal, "named_leaders":dict(zip(
                 ROLES,leaders(checked["post_replay"])))})
     return summarize_rows(versions, selected)
@@ -36,8 +36,8 @@ def summarize_rows(versions, selected):
     require(type(versions) is list and 2 <= len(versions) <= 4,
             "invalid post-replay selection count")
     for version in versions:
-        receipt.integer(version, 1, 2)
-    indices = [i for i,v in enumerate(versions,1) if v == 2]
+        receipt.integer(version, 1, 3)
+    indices = [i for i,v in enumerate(versions,1) if v >= 2]
     require(type(selected) is list and len(selected) == len(indices),
             "post-replay receipt version coverage mismatch")
     triples = Counter()

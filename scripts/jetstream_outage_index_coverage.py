@@ -8,6 +8,7 @@ import review_jetstream_outage_campaign as campaign
 import jetstream_outage_paths as paths
 import jetstream_outage_observations as observations
 import jetstream_outage_post_replay as post_replay
+import jetstream_outage_replay_admission as replay_admission
 
 NODES = campaign.drill.NODES
 CLAIMS = (
@@ -109,8 +110,10 @@ def summarize(review):
         review["receipt_local_observations"], NODES, count, trajectories, redelivery,
         minimum, maximum, campaign.drill.QUIESCENCE_MS * 1_000_000, campaign.outage.MAX_NS)
     post = post_replay.validate(review["post_replay_coverage"], count)
+    admission = replay_admission.validate(review["replay_admission_coverage"], post)
     return {
         "post_replay_coverage": post,
+        "replay_admission_coverage": admission,
         "leadership_paths": trajectories,
         "receipt_local_coverage": joint,
         "selected_run_count": count,
@@ -137,5 +140,7 @@ def summarize(review):
             for stage, missing in joint["unobserved_named_leader_pairs_by_boundary"].items()
             if missing
         ] + (["legacy_receipts_without_post_replay_boundary"]
-             if post["legacy_receipts_without_post_replay_boundary"] else []),
+             if post["legacy_receipts_without_post_replay_boundary"] else [])
+            + (["legacy_receipts_without_replay_admission"]
+               if admission["legacy_receipts_without_replay_admission"] else []),
     }

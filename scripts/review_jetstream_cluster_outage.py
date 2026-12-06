@@ -50,7 +50,7 @@ def review(value):
                   "required_quiescence_ms", "quiescent_ns", "outage", "before", "after",
                   *drill.CLAIMS))
     version = value["schema_version"]
-    integer(version, 1, 2)
+    integer(version, 1, 3)
     require(value["kind"] == "synthetic_jetstream_cluster_outage" and
             value["server"] == drill.SERVER and value["client"] == drill.CLIENT,
             "wrong receipt role or version")
@@ -75,7 +75,8 @@ def review(value):
     message(before["pending"], 3)
     state(before["state"], 3, 2, 1)
     exact(after, ("recovered", "duplicates", "fresh", "redelivered", "last", "final",
-                  "replayed", *(("post_replay",) if version == 2 else ())))
+                  "replayed", *(("post_replay",) if version >= 2 else ()),
+                  *(("replay_admission",) if version == 3 else ())))
     state(after["recovered"], 3, 2, 1)
     publications(after["duplicates"], (1, 3), True)
     publications([after["fresh"]], (4,), False)
@@ -85,7 +86,7 @@ def review(value):
     for row, seq in records(after["replayed"], (1, 2, 3, 4)):
         message(row, seq)
     post = None
-    if version == 2:
+    if version >= 2:
         post = after["post_replay"]
         exact(post, ("durable_consumer_empty_fetch", "replay_consumer_empty_fetch",
                      "replay_consumer", "durable_and_stream"))
@@ -97,10 +98,30 @@ def review(value):
         integer(replay["ack_pending"], 0, 0)
         integer(replay["unconsumed"], 0, 0)
         state(post["durable_and_stream"], 4, 4, 0)
+    admission = None
+    if version == 3:
+        admission = after["replay_admission"]
+        exact(admission, ("absence_error_code", "creation_acknowledged", "creation_requests",
+                          "creation_timeout_ms", "creation_elapsed_ns", "initial_consumer"))
+        integer(admission["absence_error_code"], drill.CONSUMER_NOT_FOUND, drill.CONSUMER_NOT_FOUND)
+        boolean(admission["creation_acknowledged"], True)
+        integer(admission["creation_requests"], 1, 1)
+        integer(admission["creation_timeout_ms"], drill.REPLAY_CREATE_TIMEOUT_MS,
+                drill.REPLAY_CREATE_TIMEOUT_MS)
+        integer(admission["creation_elapsed_ns"], 0, MAX_NS)
+        initial = admission["initial_consumer"]
+        cluster(initial, ("ack_floor", "ack_pending", "unconsumed", "ack_floor_consumer_sequence",
+                          "delivered_consumer_sequence", "delivered_stream_sequence", "redelivered"))
+        integer(initial["unconsumed"], 4, 4)
+        for key in ("ack_floor", "ack_pending", "ack_floor_consumer_sequence",
+                    "delivered_consumer_sequence", "delivered_stream_sequence", "redelivered"):
+            integer(initial[key], 0, 0)
     return {"schema_version": 1, "kind": "offline_jetstream_cluster_outage_review",
             "receipt_schema_version": version,
             "recorded_post_replay_boundary_verified": post is not None,
             "post_replay": post,
+            "recorded_replay_admission_verified": admission is not None,
+            "replay_admission": admission,
             "selected_receipt_contract_verified": True, "terminated_nodes": list(drill.NODES),
             "required_quiescence_ms": drill.QUIESCENCE_MS,
             "quiescent_ns": value["quiescent_ns"],

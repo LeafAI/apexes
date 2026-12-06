@@ -93,7 +93,9 @@ def observation(role, result):
                    recorded_delivery_count=result["recorded_delivery_count"])
         row.update(receipt_schema_version=result["receipt_schema_version"],
                    recorded_post_replay_boundary_verified=result["recorded_post_replay_boundary_verified"],
-                   post_replay=result["post_replay"])
+                   post_replay=result["post_replay"],
+                   recorded_replay_admission_verified=result["recorded_replay_admission_verified"],
+                   replay_admission=result["replay_admission"])
     return row
 
 
@@ -124,6 +126,8 @@ def coverage(observed):
         "recorded_complete_cluster_restart": True,
         "recorded_complete_outage_post_replay_boundary":
             observed["outage"]["recorded_post_replay_boundary_verified"],
+        "recorded_complete_outage_replay_admission":
+            observed["outage"]["recorded_replay_admission_verified"],
         "recorded_backpressure_refusal": True,
         "recorded_duplicate_suppression": True,
         "recorded_unacked_redelivery": True,
