@@ -1,6 +1,6 @@
 use crate::conversion::fixed_to_decimal;
 use crate::error::StorageError;
-use crate::schema::{BarRow, DepthRow, MarkPriceRow, TickRow, TradeRow};
+use crate::schema::{BarRow, DepthRow, MarkPriceLegacyRow, MarkPriceRow, TickRow, TradeRow};
 use apexes_core::{MarketEvent, Venue};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use clickhouse::Client;
@@ -180,21 +180,46 @@ impl StorageReader {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<MarketEvent>, StorageError> {
-        let rows = self
+        let has_funding_columns = self
             .client
-            .query(
-                "SELECT ?fields FROM mark_prices WHERE venue = ? AND symbol = ? AND timestamp >= ? AND timestamp < ? ORDER BY timestamp",
-            )
-            .bind(venue)
-            .bind(symbol)
-            .bind(start.format(CLICKHOUSE_DATETIME_FORMAT).to_string())
-            .bind(end.format(CLICKHOUSE_DATETIME_FORMAT).to_string())
-            .fetch_all::<MarkPriceRow>()
-            .await?;
-
-        rows.into_iter()
-            .map(|row| Ok(MarketEvent::MarkPrice(row.try_into()?)))
-            .collect()
+            .query("SELECT count() FROM system.columns WHERE database = currentDatabase() AND table = 'mark_prices' AND name = 'funding_rate'")
+            .fetch_one::<u64>()
+            .await?
+            > 0;
+        if has_funding_columns {
+            let rows = self
+                .client
+                .query(
+                    "SELECT ?fields FROM mark_prices WHERE venue = ? AND symbol = ? AND timestamp >= ? AND timestamp < ? ORDER BY timestamp",
+                )
+                .bind(venue)
+                .bind(symbol)
+                .bind(start.format(CLICKHOUSE_DATETIME_FORMAT).to_string())
+                .bind(end.format(CLICKHOUSE_DATETIME_FORMAT).to_string())
+                .fetch_all::<MarkPriceRow>()
+                .await?;
+            rows.into_iter()
+                .map(|row| Ok(MarketEvent::MarkPrice(row.try_into()?)))
+                .collect()
+        } else {
+            // Older installations have only the original four mark-price
+            // columns. Read them explicitly and treat missing provenance as
+            // unavailable rather than failing the entire historical query.
+            let rows = self
+                .client
+                .query(
+                    "SELECT ?fields FROM mark_prices WHERE venue = ? AND symbol = ? AND timestamp >= ? AND timestamp < ? ORDER BY timestamp",
+                )
+                .bind(venue)
+                .bind(symbol)
+                .bind(start.format(CLICKHOUSE_DATETIME_FORMAT).to_string())
+                .bind(end.format(CLICKHOUSE_DATETIME_FORMAT).to_string())
+                .fetch_all::<MarkPriceLegacyRow>()
+                .await?;
+            rows.into_iter()
+                .map(|row| Ok(MarketEvent::MarkPrice(row.try_into()?)))
+                .collect()
+        }
     }
 
     /// Builds a `VolumeCurve` for `symbol`/`venue` by averaging the

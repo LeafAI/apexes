@@ -43,7 +43,15 @@ mod recovery_rounding;
 pub use recovery_fee::{ThirdAssetFeeEvidence, ThirdAssetFeeRate};
 pub mod continued_timer_diagnostic;
 pub mod managed_timer_stop;
+mod recovery_atomic_state;
 pub mod recovery_ledger;
+pub use recovery_atomic_state::{
+    AtomicStrategyCheckpoint, AtomicStrategyLedgerError, AtomicStrategyLedgerInput,
+    AtomicStrategyLedgerSegment, PreparedAtomicStrategyLedgerRecovery,
+    PreparedRepeatableAtomicStrategyLedgerRecovery, RepeatableAtomicStrategyLedgerInput,
+    inspect_atomic_strategy_ledger_handoff, prepare_atomic_strategy_ledger_handoff,
+    prepare_repeatable_atomic_strategy_ledger_recovery,
+};
 pub mod recovery_lineage_account;
 pub mod recovery_lineage_account_retention;
 pub mod recovery_lineage_freshness;

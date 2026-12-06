@@ -22,6 +22,79 @@ pub struct PortfolioLedger {
 }
 
 impl PortfolioLedger {
+    /// Restore a bounded Spot ledger for isolated recovery reconstruction.
+    /// This is not wired to live startup or order admission.
+    pub fn restore_from_snapshot(
+        instruments: HashMap<String, Instrument>,
+        snapshot: &crate::ledger_restore::LedgerRestoreSnapshot,
+    ) -> Result<Self, crate::observation_receipt::ObservationError> {
+        use crate::observation_receipt::ObservationError as E;
+        use apexes_core::AssetClass;
+
+        if instruments.is_empty() || instruments.len() > 128 {
+            return Err(E::Capacity);
+        }
+        let mut scope = instruments
+            .iter()
+            .map(|(symbol, instrument)| {
+                if symbol != &instrument.symbol || instrument.asset_class != AssetClass::Spot {
+                    return Err(E::Scope);
+                }
+                Ok((instrument.venue, symbol.clone()))
+            })
+            .collect::<Result<Vec<_>, E>>()?;
+        scope.sort_by(|a, b| a.1.cmp(&b.1));
+        snapshot.validate(&scope)?;
+
+        for account in &snapshot.fee_valuation.accounts {
+            let instrument = instruments.get(&account.symbol).ok_or(E::Scope)?;
+            if instrument.venue != account.venue
+                || instrument.base_currency.as_deref() != Some(account.base.as_str())
+                || instrument.quote_currency.as_deref() != Some(account.quote.as_str())
+            {
+                return Err(E::Scope);
+            }
+        }
+        for price in &snapshot.fee_valuation.prices {
+            if !instruments.values().any(|instrument| {
+                instrument.venue == price.venue
+                    && instrument.base_currency.as_deref() == Some(price.base.as_str())
+                    && instrument.quote_currency.as_deref() == Some(price.quote.as_str())
+            }) {
+                return Err(E::Scope);
+            }
+        }
+
+        let ledger = Self {
+            instruments,
+            balances: snapshot.balances.iter().cloned().collect(),
+            positions: snapshot
+                .positions
+                .iter()
+                .cloned()
+                .map(|position| (position.symbol.clone(), position))
+                .collect(),
+            realized_pnl: snapshot.realized_pnl.iter().cloned().collect(),
+            spot_accounting: crate::spot_accounting::SpotAccounting::restore_from_evidence(
+                &snapshot.fee_valuation,
+                &scope,
+            )?,
+        };
+        if ledger.inspect_evidence()?
+            != (crate::ledger_evidence::LedgerEvidence {
+                version: snapshot.version,
+                scope: snapshot.scope.clone(),
+                balances: snapshot.balances.clone(),
+                positions: snapshot.positions.clone(),
+                realized_pnl: snapshot.realized_pnl.clone(),
+                fee_valuation: Some(snapshot.fee_valuation.clone()),
+            })
+        {
+            return Err(E::Mismatch);
+        }
+        Ok(ledger)
+    }
+
     /// Constructs a new ledger. `instruments` maps symbol -> `Instrument`
     /// (used to resolve each fill's base/quote currency for balance
     /// debit/credit). `initial_balances` is required explicit starting
@@ -1118,6 +1191,203 @@ mod tests {
         let mut initial_balances = HashMap::new();
         initial_balances.insert("USDT".to_string(), dec!(10000));
         PortfolioLedger::new(instruments, initial_balances)
+    }
+
+    fn restore_instruments() -> HashMap<String, Instrument> {
+        let mut bnb = btc_usdt();
+        bnb.symbol = "BNBUSDT".into();
+        bnb.base_currency = Some("BNB".into());
+        HashMap::from([("BTCUSDT".into(), btc_usdt()), ("BNBUSDT".into(), bnb)])
+    }
+
+    fn fill_at(
+        side: Side,
+        price: Decimal,
+        quantity: Decimal,
+        fee: Decimal,
+        fee_currency: &str,
+        at: chrono::DateTime<Utc>,
+    ) -> Fill {
+        Fill {
+            fee_currency: Some(fee_currency.into()),
+            filled_at: at,
+            ..sample_fill(side, price, quantity, fee)
+        }
+    }
+
+    #[test]
+    fn complete_restore_snapshot_round_trips_and_continues_exactly() {
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let instruments = restore_instruments();
+        let mut original = PortfolioLedger::new(
+            instruments.clone(),
+            HashMap::from([("USDT".into(), dec!(10000)), ("BNB".into(), dec!(1))]),
+        );
+        original.observe_spot_price("BNBUSDT", at, dec!(300));
+        original
+            .apply_fill(&fill_at(
+                Side::Buy,
+                dec!(100),
+                dec!(2),
+                dec!(0.01),
+                "BNB",
+                at,
+            ))
+            .unwrap();
+        original
+            .apply_fill(&fill_at(
+                Side::Sell,
+                dec!(120),
+                dec!(1),
+                dec!(0.1),
+                "USDT",
+                at + chrono::TimeDelta::seconds(1),
+            ))
+            .unwrap();
+        original
+            .apply_fill(&fill_at(
+                Side::Buy,
+                dec!(110),
+                dec!(0.5),
+                dec!(0.001),
+                "BTC",
+                at + chrono::TimeDelta::seconds(2),
+            ))
+            .unwrap();
+        original
+            .apply_fill(&fill_at(
+                Side::Sell,
+                dec!(115),
+                dec!(0.1),
+                Decimal::ZERO,
+                "ADA",
+                at + chrono::TimeDelta::seconds(3),
+            ))
+            .unwrap();
+        original
+            .apply_fill(&fill_at(
+                Side::Sell,
+                dec!(114),
+                dec!(0.1),
+                dec!(0.01),
+                "ADA",
+                at + chrono::TimeDelta::seconds(4),
+            ))
+            .unwrap();
+        original.observe_spot_price("BTCUSDT", at + chrono::TimeDelta::seconds(5), dec!(114));
+
+        let evidence = original.inspect_evidence().unwrap();
+        let snapshot =
+            crate::ledger_restore::LedgerRestoreSnapshot::from_evidence(&evidence).unwrap();
+        let encoded = serde_json::to_vec(&snapshot).unwrap();
+        let decoded: crate::ledger_restore::LedgerRestoreSnapshot =
+            serde_json::from_slice(&encoded).unwrap();
+        let mut restored = PortfolioLedger::restore_from_snapshot(instruments, &decoded).unwrap();
+        assert_eq!(restored.inspect_evidence().unwrap(), evidence);
+        assert_eq!(restored.spot_pnl(), original.spot_pnl());
+        assert_eq!(restored.balances(), original.balances());
+        assert_eq!(restored.positions(), original.positions());
+        assert_eq!(restored.realized_pnl(), original.realized_pnl());
+
+        let continuation = fill_at(
+            Side::Sell,
+            dec!(118),
+            dec!(0.2),
+            dec!(0.02),
+            "USDT",
+            at + chrono::TimeDelta::seconds(6),
+        );
+        original.apply_fill(&continuation).unwrap();
+        restored.apply_fill(&continuation).unwrap();
+        original.observe_spot_price("BTCUSDT", at + chrono::TimeDelta::seconds(7), dec!(118));
+        restored.observe_spot_price("BTCUSDT", at + chrono::TimeDelta::seconds(7), dec!(118));
+        assert_eq!(
+            restored.inspect_evidence().unwrap(),
+            original.inspect_evidence().unwrap()
+        );
+        assert_eq!(restored.spot_pnl(), original.spot_pnl());
+    }
+
+    #[test]
+    fn restore_snapshot_refuses_legacy_or_incomplete_fee_attribution() {
+        let ledger = ledger_with_10k_usdt();
+        let mut evidence = ledger.inspect_evidence().unwrap();
+        evidence.fee_valuation = None;
+        assert!(crate::ledger_restore::LedgerRestoreSnapshot::from_evidence(&evidence).is_err());
+
+        let mut evidence = ledger.inspect_evidence().unwrap();
+        evidence.fee_valuation.as_mut().unwrap().decisions = None;
+        assert!(crate::ledger_restore::LedgerRestoreSnapshot::from_evidence(&evidence).is_err());
+    }
+
+    #[test]
+    fn restore_snapshot_refuses_mismatched_instrument_identity_and_non_spot_scope() {
+        let mut ledger = ledger_with_10k_usdt();
+        ledger
+            .apply_fill(&sample_fill(Side::Buy, dec!(100), dec!(1), Decimal::ZERO))
+            .unwrap();
+        let snapshot = crate::ledger_restore::LedgerRestoreSnapshot::from_evidence(
+            &ledger.inspect_evidence().unwrap(),
+        )
+        .unwrap();
+        let mut btc = btc_usdt();
+        btc.base_currency = Some("XBT".into());
+        let mismatched = HashMap::from([("BTCUSDT".into(), btc)]);
+        assert!(PortfolioLedger::restore_from_snapshot(mismatched, &snapshot).is_err());
+
+        let mut perpetual = btc_usdt();
+        perpetual.asset_class = AssetClass::Perpetual;
+        assert!(
+            PortfolioLedger::restore_from_snapshot(
+                HashMap::from([("BTCUSDT".into(), perpetual)]),
+                &snapshot,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn restore_snapshot_rejects_tampered_fee_decision_and_duplicate_identity() {
+        let mut ledger = ledger_with_10k_usdt();
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        ledger
+            .apply_fill(&fill_at(
+                Side::Buy,
+                dec!(100),
+                dec!(1),
+                dec!(0.01),
+                "USDT",
+                at,
+            ))
+            .unwrap();
+        let evidence = ledger.inspect_evidence().unwrap();
+        let mut snapshot =
+            crate::ledger_restore::LedgerRestoreSnapshot::from_evidence(&evidence).unwrap();
+        snapshot.fee_valuation.decisions.as_mut().unwrap()[0].value = Some(dec!(99));
+        assert!(
+            PortfolioLedger::restore_from_snapshot(
+                HashMap::from([("BTCUSDT".into(), btc_usdt())]),
+                &snapshot,
+            )
+            .is_err()
+        );
+
+        let mut snapshot =
+            crate::ledger_restore::LedgerRestoreSnapshot::from_evidence(&evidence).unwrap();
+        let decision = snapshot.fee_valuation.decisions.as_ref().unwrap()[0].clone();
+        snapshot
+            .fee_valuation
+            .decisions
+            .as_mut()
+            .unwrap()
+            .push(decision);
+        assert!(
+            PortfolioLedger::restore_from_snapshot(
+                HashMap::from([("BTCUSDT".into(), btc_usdt())]),
+                &snapshot,
+            )
+            .is_err()
+        );
     }
 
     #[test]
