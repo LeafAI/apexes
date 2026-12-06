@@ -11,6 +11,7 @@
 pub mod auth;
 pub mod config;
 pub mod error;
+pub mod futures_demo_account;
 pub mod gateway;
 pub mod rest;
 pub mod signing;
