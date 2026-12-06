@@ -46,8 +46,26 @@ pub enum FeeDecisionSource {
         rate: Decimal,
     },
     Missing,
-    /// A caller supplied a valuation; the underlying rate is not known here.
+    /// A caller supplied a valuation without retained source provenance.
+    /// This remains decodable for compatibility but never qualifies a strict receipt.
     Provided,
+    /// A caller supplied valuation pinned to independently retained source bytes.
+    /// The digest is a local commitment, not proof of source authorship.
+    ProvidedWithEvidence {
+        source_id: String,
+        evidence_sha256: String,
+        observed_at: DateTime<Utc>,
+        rate: Decimal,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvidedFeeValuationEvidence {
+    pub source_id: String,
+    pub evidence_sha256: String,
+    pub observed_at: DateTime<Utc>,
+    pub rate: Decimal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,7 +191,24 @@ impl FeeDecisionEvidence {
                     && self.asset != account.quote
                     && self.value.is_none()
             }
-            Provided => true,
+            Provided => false,
+            ProvidedWithEvidence {
+                source_id,
+                evidence_sha256,
+                observed_at,
+                rate,
+            } => {
+                valid_key(source_id)
+                    && evidence_sha256.len() == 64
+                    && evidence_sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    && *observed_at <= self.filled_at
+                    && self.filled_at.signed_duration_since(*observed_at) <= TimeDelta::minutes(5)
+                    && self.fee > Decimal::ZERO
+                    && *rate > Decimal::ZERO
+                    && self.fee.checked_mul(*rate) == self.value
+            }
         };
         if !valid {
             return Err(E::Encoding);
