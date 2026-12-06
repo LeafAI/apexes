@@ -3,8 +3,8 @@
 //! names and script-facing shapes are precisely controlled.
 
 use apexes_core::{
-    AssetClass, Bar, BarInterval, DepthUpdate, MarkPriceUpdate, MarketEvent, OrderType, PriceLevel,
-    Side, Tick, TradeEvent, Venue,
+    AssetClass, Bar, BarInterval, DepthUpdate, MarginMode, MarkPriceUpdate, MarketEvent, OrderType,
+    PriceLevel, Side, Tick, TradeEvent, Venue,
 };
 use drift_script::DriftValue;
 use std::collections::HashMap;
@@ -215,6 +215,24 @@ pub fn position_to_drift_value(position: &Position) -> DriftValue {
         "average_entry_price".to_string(),
         decimal_to_number(position.average_entry_price),
     );
+    // Preserve the exact legacy Spot/default object. Contract positions
+    // expose observed terms without fabricating a missing margin mode.
+    if let Some(leverage) = position.leverage {
+        obj.insert("leverage".into(), decimal_to_number(leverage));
+        obj.insert(
+            "margin_mode".into(),
+            position.margin_mode.map_or(DriftValue::Null, |mode| {
+                string_value(match mode {
+                    MarginMode::Isolated => "isolated",
+                    MarginMode::Cross => "cross",
+                })
+            }),
+        );
+        obj.insert(
+            "allocated_margin".into(),
+            decimal_to_number(position.allocated_margin),
+        );
+    }
     DriftValue::Object(obj)
 }
 
@@ -340,6 +358,109 @@ fn f64_to_decimal(value: f64, field: &str, fn_name: &str) -> Result<rust_decimal
         .map_err(|_| format!("{fn_name}: field {field:?} is not a finite number ({value})"))
 }
 
+/// Explicit linear USD-M terms for the opt-in contract DSL path.
+/// Legacy callers that omit both terms retain their historical behavior;
+/// the engine must independently qualify the execution product.
+fn perpetual_terms(
+    obj: &HashMap<String, DriftValue>,
+    venue: Venue,
+    asset: AssetClass,
+    symbol: &str,
+    order: (
+        OrderType,
+        rust_decimal::Decimal,
+        Option<rust_decimal::Decimal>,
+        Option<rust_decimal::Decimal>,
+    ),
+) -> Result<(Option<rust_decimal::Decimal>, Option<MarginMode>), String> {
+    let (order_type, quantity, price, stop_price) = order;
+    const FN: &str = "on_market_event return value";
+    // These fields were never represented by OrderIntent. A request
+    // for protective exchange semantics must not silently become an
+    // ordinary opening order. Neutral false/null fields are harmless.
+    for field in [
+        "reduce_only",
+        "reduceOnly",
+        "close_position",
+        "closePosition",
+    ] {
+        if !matches!(
+            obj.get(field),
+            None | Some(DriftValue::Null | DriftValue::Undefined | DriftValue::Bool(false))
+        ) {
+            return Err(format!(
+                "{FN}: {field} is not supported by the current order lifecycle"
+            ));
+        }
+    }
+    for field in ["position_side", "positionSide"] {
+        if !matches!(
+            obj.get(field),
+            None | Some(DriftValue::Null | DriftValue::Undefined)
+        ) {
+            return Err(format!("{FN}: explicit {field} is not supported"));
+        }
+    }
+    let leverage = optional_num_field(obj, "leverage", FN)?;
+    let margin = match obj.get("margin_mode") {
+        None | Some(DriftValue::Null | DriftValue::Undefined) => None,
+        Some(DriftValue::String(s)) if s.as_str() == "isolated" => Some(MarginMode::Isolated),
+        Some(DriftValue::String(s)) if s.as_str() == "cross" => Some(MarginMode::Cross),
+        Some(_) => return Err(format!("{FN}: margin_mode must be isolated or cross")),
+    };
+    // Do not silently ignore a commonly used alternate spelling.
+    if !matches!(
+        obj.get("marginMode"),
+        None | Some(DriftValue::Null | DriftValue::Undefined)
+    ) {
+        return Err(format!("{FN}: use margin_mode, not marginMode"));
+    }
+    if leverage.is_none() && margin.is_none() {
+        return Ok((None, None));
+    }
+    let Some(leverage) = leverage else {
+        return Err(format!("{FN}: explicit margin_mode requires leverage"));
+    };
+    let Some(margin) = margin else {
+        return Err(format!("{FN}: explicit leverage requires margin_mode"));
+    };
+    let valid_symbol = symbol.strip_suffix("USDT").is_some_and(|base| {
+        (1..=14).contains(&base.len())
+            && base
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    });
+    if asset != AssetClass::Perpetual || venue != Venue::Binance || !valid_symbol {
+        return Err(format!(
+            "{FN}: explicit margin terms require Binance USDT perpetual"
+        ));
+    }
+    // The initial demo policy allows integral leverage 1–5, not an
+    // implicit truncation of fractional leverage or a default margin mode.
+    if !leverage.is_finite() || !(1.0..=5.0).contains(&leverage) || leverage.fract() != 0.0 {
+        return Err(format!(
+            "{FN}: explicit leverage must be an integer from 1 to 5"
+        ));
+    }
+    if quantity <= rust_decimal::Decimal::ZERO
+        || !matches!(order_type, OrderType::Market | OrderType::Limit)
+        || stop_price.is_some()
+        || match order_type {
+            OrderType::Market => price.is_some(),
+            OrderType::Limit => price.is_none_or(|p| p <= rust_decimal::Decimal::ZERO),
+            _ => true,
+        }
+    {
+        return Err(format!(
+            "{FN}: explicit perpetual terms require a positive market or limit order without trigger fields"
+        ));
+    }
+    Ok((
+        Some(f64_to_decimal(leverage, "leverage", FN)?),
+        Some(margin),
+    ))
+}
+
 /// Parses a Drift Script strategy's `on_market_event` return value (expected
 /// to be a `DriftValue::Array` of order-intent objects) into
 /// `Vec<OrderIntent>`. Returns `Err(message)` on any structural or
@@ -397,6 +518,13 @@ pub fn order_intents_from_drift_value(value: DriftValue) -> Result<Vec<OrderInte
                 _ => {}
             }
 
+            let (leverage, margin_mode) = perpetual_terms(
+                &obj,
+                venue,
+                asset_class,
+                &symbol,
+                (order_type, quantity, price, stop_price),
+            )?;
             Ok(OrderIntent {
                 symbol,
                 venue,
@@ -408,8 +536,8 @@ pub fn order_intents_from_drift_value(value: DriftValue) -> Result<Vec<OrderInte
                 stop_price,
                 execution_algo: None,
                 routing: crate::strategy::OrderRouting::Fixed,
-                leverage: None,
-                margin_mode: None,
+                leverage,
+                margin_mode,
             })
         })
         .collect()
@@ -566,6 +694,165 @@ mod tests {
             obj.insert(k.to_string(), v.clone());
         }
         DriftValue::Object(obj)
+    }
+
+    fn contract_object() -> HashMap<String, DriftValue> {
+        HashMap::from([
+            ("symbol".into(), string_value("BTCUSDT")),
+            ("venue".into(), string_value("binance")),
+            ("asset_class".into(), string_value("perpetual")),
+            ("side".into(), string_value("sell")),
+            ("order_type".into(), string_value("market")),
+            ("quantity".into(), DriftValue::Number(1.0)),
+            ("leverage".into(), DriftValue::Number(2.0)),
+            ("margin_mode".into(), string_value("isolated")),
+        ])
+    }
+
+    fn parse_contract(object: HashMap<String, DriftValue>) -> Result<Vec<OrderIntent>, String> {
+        order_intents_from_drift_value(DriftValue::Array(vec![DriftValue::Object(object)]))
+    }
+
+    #[test]
+    fn legacy_implicit_contract_terms_are_not_silently_defaulted() {
+        let mut obj = contract_object();
+        obj.remove("leverage");
+        obj.remove("margin_mode");
+        let intents = parse_contract(obj).unwrap();
+        assert_eq!(intents[0].leverage, None);
+        assert_eq!(intents[0].margin_mode, None);
+    }
+
+    #[test]
+    fn reject_non_binance_or_non_usdt_or_non_perpetual_explicit_terms() {
+        for (key, value) in [
+            ("asset_class", "spot"),
+            ("asset_class", "future"),
+            ("asset_class", "option"),
+            ("venue", "okx"),
+            ("symbol", "BTCUSD"),
+            ("symbol", "btcUSDT"),
+            ("symbol", "BTCUSDT?foo"),
+        ] {
+            let mut obj = contract_object();
+            obj.insert(key.into(), string_value(value));
+            assert!(parse_contract(obj).is_err(), "{key} {value}");
+        }
+    }
+
+    #[test]
+    fn reject_invalid_leverage_type_and_nonfinite_values() {
+        for value in [
+            string_value("2"),
+            DriftValue::Bool(true),
+            DriftValue::Number(f64::NAN),
+            DriftValue::Number(f64::INFINITY),
+            DriftValue::Number(1.0001),
+        ] {
+            let mut obj = contract_object();
+            obj.insert("leverage".into(), value);
+            assert!(parse_contract(obj).is_err());
+        }
+    }
+
+    #[test]
+    fn reject_unknown_mode_and_misspelled_margin_field() {
+        for value in [
+            string_value("CROSSED"),
+            string_value("unknown"),
+            DriftValue::Number(1.0),
+        ] {
+            let mut obj = contract_object();
+            obj.insert("margin_mode".into(), value);
+            assert!(parse_contract(obj).is_err());
+        }
+        let mut obj = contract_object();
+        obj.insert("marginMode".into(), string_value("cross"));
+        assert!(parse_contract(obj).is_err());
+    }
+
+    #[test]
+    fn reject_unimplemented_protection_and_position_mode_spelling() {
+        for field in [
+            "reduce_only",
+            "reduceOnly",
+            "close_position",
+            "closePosition",
+            "position_side",
+            "positionSide",
+        ] {
+            let mut obj = contract_object();
+            obj.insert(field.into(), DriftValue::Bool(true));
+            assert!(parse_contract(obj).is_err(), "{field}");
+        }
+        let mut obj = contract_object();
+        obj.insert("reduce_only".into(), DriftValue::Bool(false));
+        assert!(parse_contract(obj).is_ok());
+    }
+
+    #[test]
+    fn explicit_terms_accept_only_positive_non_trigger_market_or_limit() {
+        for (field, value) in [
+            ("quantity", DriftValue::Number(0.0)),
+            ("quantity", DriftValue::Number(-1.0)),
+            ("price", DriftValue::Number(1.0)),
+            ("stop_price", DriftValue::Number(1.0)),
+            ("order_type", string_value("limit_maker")),
+            ("order_type", string_value("stop")),
+        ] {
+            let mut obj = contract_object();
+            obj.insert(field.into(), value);
+            assert!(parse_contract(obj).is_err(), "{field}");
+        }
+        let mut obj = contract_object();
+        obj.insert("order_type".into(), string_value("limit"));
+        obj.insert("price".into(), DriftValue::Number(0.0));
+        assert!(parse_contract(obj.clone()).is_err());
+        obj.insert("price".into(), DriftValue::Number(100.0));
+        assert_eq!(parse_contract(obj).unwrap()[0].price, Some(dec!(100)));
+    }
+
+    #[test]
+    fn a_malformed_contract_intent_rejects_the_entire_callback_batch() {
+        let mut bad = contract_object();
+        bad.insert("reduce_only".into(), DriftValue::Bool(true));
+        assert!(
+            order_intents_from_drift_value(DriftValue::Array(vec![
+                DriftValue::Object(contract_object()),
+                DriftValue::Object(bad),
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn leveraged_position_exposes_signed_quantity_and_observed_margin_terms() {
+        let mut position = Position {
+            symbol: "BTCUSDT".to_owned(),
+            quantity: dec!(-1),
+            average_entry_price: dec!(100),
+            leverage: Some(dec!(2)),
+            margin_mode: Some(MarginMode::Cross),
+            allocated_margin: dec!(50),
+        };
+        let DriftValue::Object(obj) = position_to_drift_value(&position) else {
+            panic!("position object")
+        };
+        assert_eq!(get_num(&obj, "quantity"), -1.0);
+        assert_eq!(get_num(&obj, "leverage"), 2.0);
+        assert_eq!(get_num(&obj, "allocated_margin"), 50.0);
+        assert_eq!(get_str(&obj, "margin_mode"), "cross");
+        position.margin_mode = None;
+        let DriftValue::Object(obj) = position_to_drift_value(&position) else {
+            panic!("position object")
+        };
+        assert!(matches!(obj.get("margin_mode"), Some(DriftValue::Null)));
+        position.leverage = None;
+        let DriftValue::Object(obj) = position_to_drift_value(&position) else {
+            panic!("position object")
+        };
+        assert_eq!(obj.len(), 3);
+        assert!(!obj.contains_key("leverage"));
     }
 
     #[test]
