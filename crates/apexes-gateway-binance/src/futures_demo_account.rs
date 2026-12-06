@@ -13,6 +13,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
+use crate::futures_demo_rules::{DemoRuleError, DemoSymbolRules, ExchangeInfo};
 use crate::signing::sign_query_string;
 
 const HOST: &str = "https://demo-fapi.binance.com";
@@ -31,6 +32,8 @@ pub enum DemoAccountError {
     Transport,
     #[error("demo exchange refused a read (HTTP {0})")]
     Http(u16),
+    #[error("demo symbol rule admission failed: {0}")]
+    Rules(DemoRuleError),
     #[error("demo response invalid")]
     Response,
     #[error("demo clock is not qualified")]
@@ -100,6 +103,35 @@ pub struct DemoFlatInventory {
     pub available_usdt: Decimal,
     pub exchange_max_notional: Decimal,
     pub credential_fingerprint: String,
+    pub symbol_rules: DemoSymbolRules,
+}
+
+impl DemoFlatInventory {
+    /// Preflight an explicit opening intent using the account's observed
+    /// terms and verified demo symbol rules. This is not submission authority.
+    pub fn validate_opening_intent(
+        &self,
+        intent: &apexes_strategy::OrderIntent,
+        mark: &apexes_core::MarkPriceUpdate,
+        now: chrono::DateTime<Utc>,
+        local_notional_cap: Decimal,
+    ) -> Result<Decimal, DemoRuleError> {
+        if intent.symbol != self.symbol
+            || intent.leverage != Some(Decimal::from(self.leverage))
+            || intent.margin_mode != Some(self.margin_mode)
+        {
+            return Err(DemoRuleError::Scope);
+        }
+        if local_notional_cap <= Decimal::ZERO || local_notional_cap > Decimal::from(1000) {
+            return Err(DemoRuleError::MaximumNotional);
+        }
+        self.symbol_rules.check_opening(
+            intent,
+            mark,
+            now,
+            local_notional_cap.min(self.exchange_max_notional),
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -504,6 +536,11 @@ impl BinanceFuturesDemoAccount {
         &self,
         policy: &DemoStartupPolicy,
     ) -> Result<DemoFlatInventory, DemoAccountError> {
+        // Public metadata is read from the same fixed demo host with no
+        // signed query or API key. Each of the two snapshots must agree.
+        let info: ExchangeInfo = self.get("/fapi/v1/exchangeInfo", None).await?;
+        let symbol_rules =
+            DemoSymbolRules::select(info, &policy.symbol).map_err(DemoAccountError::Rules)?;
         validate_mode(self.read(Read::AccountConfig, policy).await?)?;
         let max_notional = validate_symbol(self.read(Read::SymbolConfig, policy).await?, policy)?;
         let (wallet, available) =
@@ -519,6 +556,7 @@ impl BinanceFuturesDemoAccount {
             available_usdt: available,
             exchange_max_notional: max_notional,
             credential_fingerprint: self.fingerprint.clone(),
+            symbol_rules,
         })
     }
 
