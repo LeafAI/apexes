@@ -217,6 +217,7 @@ async fn ping_pong_does_not_replace_real_event_and_disconnect_is_terminal() {
         venue: Venue::Binance,
         timestamp: DateTime::from_timestamp_millis(ms).unwrap(),
         mark_price: dec!(10),
+        funding: None,
     });
     let peer_task = tokio::spawn(async move {
         send(&mut peer, Message::Ping(vec![3, 7].into())).await;
