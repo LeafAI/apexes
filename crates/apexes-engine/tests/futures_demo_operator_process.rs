@@ -158,11 +158,18 @@ impl Fixture {
         let result = self.invoke(&self.action("plan"), &[]);
         assert!(result.status.success(), "{}", result.stderr);
         assert!(result.stderr.is_empty(), "{}", result.stderr);
-        serde_json::from_str(&result.stdout).unwrap()
+        let value: Value = serde_json::from_str(&result.stdout).unwrap();
+        assert_eq!(
+            result.stdout,
+            format!("{}\n", serde_json::to_string_pretty(&value).unwrap())
+        );
+        value
     }
 
     fn execute(&self, plan: &Value) -> Vec<String> {
         let mut args = self.action("execute");
+        let bytes = format!("{}\n", serde_json::to_string_pretty(plan).unwrap());
+        let plan_digest = sha(bytes.as_bytes());
         args.extend(
             [
                 "--confirm-product",
@@ -171,6 +178,8 @@ impl Fixture {
                 plan["owner_sha256"].as_str().unwrap(),
                 "--confirm-runtime-db-sha256",
                 plan["runtime_database_sha256"].as_str().unwrap(),
+                "--confirm-plan-sha256",
+                &plan_digest,
                 "--duration-seconds",
                 "10",
                 "--drain-seconds",
@@ -316,6 +325,7 @@ fn source_parameters_and_risk_changes_invalidate_old_execution_confirmation() {
         ("parameters", json!({"period":"3","size":"0.01"})),
         ("credential_sha256", json!("d".repeat(64))),
         ("runtime_database_sha256", json!("d".repeat(64))),
+        ("migration_database_sha256", json!("e".repeat(64))),
     ] {
         let mut changed = f.raw.clone();
         changed[field] = value;
@@ -342,6 +352,107 @@ fn source_parameters_and_risk_changes_invalidate_old_execution_confirmation() {
         &env,
         "execution confirmation differs from the validated offline plan",
     );
+}
+
+#[test]
+fn offline_preparation_requires_exact_stdout_and_never_reads_execution_environment() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    let output = f.invoke(&f.action("plan"), &[]);
+    let mut args = f.execute(&plan);
+    let plan_digest = sha(output.stdout.as_bytes());
+    change(&mut args, "--confirm-plan-sha256", &plan_digest);
+    args[0] = "prepare-execute".into();
+    let direct = f.invoke(&args, &[]);
+    assert!(direct.status.success(), "{}", direct.stderr);
+    assert!(direct.stderr.is_empty());
+    let selection: Value = serde_json::from_str(&direct.stdout).unwrap();
+    assert_eq!(selection["offline_preparation_only"], true);
+    assert_eq!(selection["strategy_execution_enabled"], false);
+    assert_eq!(selection["ownership_release_authorized"], false);
+    assert_eq!(selection["automatic_restart_allowed"], false);
+    assert_eq!(selection["authenticated_demo_qualification_claimed"], false);
+    assert_eq!(selection["identity"]["plan_sha256"], plan_digest);
+    assert_eq!(selection["identity"]["owner_sha256"], plan["owner_sha256"]);
+    assert_eq!(
+        selection["identity"]["runtime_database_sha256"],
+        plan["runtime_database_sha256"]
+    );
+    assert!(selection.get("ownership_claimed").is_none());
+    assert!(selection.get("stop_reason").is_none());
+
+    let url = f.database();
+    // Even deliberately invalid environment values are irrelevant to offline preparation.
+    let environment = [
+        (RUNTIME, url.as_str()),
+        (MIGRATION, url.as_str()),
+        (KEY, "invalid"),
+        (SECRET, "invalid"),
+        (RELAY, "invalid"),
+    ];
+    let repeated = f.invoke(&args, &environment);
+    assert!(repeated.status.success());
+    assert_eq!(repeated.stdout, direct.stdout);
+
+    // A matching digest of parsed but reformatted JSON is NOT the exact plan stdout.
+    let compact = serde_json::to_vec(&plan).unwrap();
+    assert_ne!(sha(&compact), plan_digest);
+    for incorrect in [sha(&compact), sha(output.stdout.trim_end().as_bytes())] {
+        let mut mismatched = args.clone();
+        change(&mut mismatched, "--confirm-plan-sha256", &incorrect);
+        f.refuse(&mismatched, &environment, "execution confirmation differs");
+        mismatched[0] = "execute".into();
+        f.refuse(&mismatched, &environment, "execution confirmation differs");
+    }
+    let mut missing = args.clone();
+    remove(&mut missing, "--confirm-plan-sha256");
+    f.parser_refuses(&missing);
+
+    // Relay preparation pins the explicit port without reading the secret or
+    // connecting; actual execution continues to require the relay credential.
+    let mut relay = args.clone();
+    change(&mut relay, "--market-source", "loopback-relay");
+    let port = f.listener.local_addr().unwrap().port();
+    relay.extend(["--relay-port".into(), port.to_string()]);
+    let prepared = f.invoke(&relay, &[]);
+    assert!(prepared.status.success());
+    let prepared: Value = serde_json::from_str(&prepared.stdout).unwrap();
+    assert_eq!(prepared["identity"]["market_source"], "loopback-relay");
+    assert_eq!(
+        prepared["identity"]["execution_contract"]["relay_port"],
+        port
+    );
+    relay[0] = "execute".into();
+    f.refuse(&relay, &[], "missing APEXES_FUTURES_DEMO_RELAY_TOKEN");
+}
+
+#[test]
+fn changed_migration_identity_requires_reselection_even_with_unchanged_owner_and_runtime() {
+    let f = Fixture::new();
+    let old = f.plan();
+    let original = f.execute(&old);
+    let mut changed = f.raw.clone();
+    changed["migration_database_sha256"] = json!("e".repeat(64));
+    f.write(&changed);
+    let new = f.plan();
+    assert_eq!(new["owner_sha256"], old["owner_sha256"]);
+    assert_eq!(
+        new["runtime_database_sha256"],
+        old["runtime_database_sha256"]
+    );
+    assert_ne!(
+        new["migration_database_sha256"],
+        old["migration_database_sha256"]
+    );
+    let mut prepare = original.clone();
+    prepare[0] = "prepare-execute".into();
+    f.refuse(&prepare, &[], "execution confirmation differs");
+    f.refuse(&original, &[], "execution confirmation differs");
+    let mut updated = f.execute(&new);
+    updated[0] = "prepare-execute".into();
+    assert!(f.invoke(&updated, &[]).status.success());
+    updated[0] = "execute".into();
+    f.refuse(&updated, &[], "missing APEXES_FUTURES_DEMO_DATABASE_URL");
 }
 
 #[test]
@@ -441,6 +552,7 @@ fn exact_execute_arguments_are_required_and_bounded_in_the_binary() {
         "--confirm-product",
         "--confirm-owner-sha256",
         "--confirm-runtime-db-sha256",
+        "--confirm-plan-sha256",
         "--duration-seconds",
         "--drain-seconds",
         "--max-orders",
@@ -486,17 +598,22 @@ fn exact_execute_arguments_are_required_and_bounded_in_the_binary() {
         ("--confirm-product", "binance-mainnet"),
         ("--confirm-owner-sha256", "invalid"),
         ("--confirm-runtime-db-sha256", "ABCDEF"),
+        ("--confirm-plan-sha256", "ABCDEF"),
     ] {
         let mut invalid = args.clone();
         change(&mut invalid, flag, value);
         f.refuse(
             &invalid,
             &[],
-            "explicit product and canonical owner/runtime digests required",
+            "explicit product and canonical owner/runtime/plan digests required",
         );
     }
     // Structurally valid but incorrect pins must fail before credentials.
-    for flag in ["--confirm-owner-sha256", "--confirm-runtime-db-sha256"] {
+    for flag in [
+        "--confirm-owner-sha256",
+        "--confirm-runtime-db-sha256",
+        "--confirm-plan-sha256",
+    ] {
         let mut invalid = args.clone();
         change(&mut invalid, flag, &"e".repeat(64));
         f.refuse(&invalid, &[], "execution confirmation differs");

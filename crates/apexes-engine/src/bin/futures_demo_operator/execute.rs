@@ -52,6 +52,9 @@ pub(super) struct ExecuteArgs {
     /// Copy the independently verified runtime database identity.
     #[arg(long)]
     confirm_runtime_db_sha256: String,
+    /// SHA-256 of the exact independently retained plan stdout, including newline.
+    #[arg(long)]
+    confirm_plan_sha256: String,
     /// Explicit active run deadline, in seconds (1..=3600).
     #[arg(long)]
     duration_seconds: u64,
@@ -88,8 +91,11 @@ impl ExecuteArgs {
         if self.confirm_product != PRODUCT
             || !digest(&self.confirm_owner_sha256)
             || !digest(&self.confirm_runtime_db_sha256)
+            || !digest(&self.confirm_plan_sha256)
         {
-            return Err("explicit product and canonical owner/runtime digests required".into());
+            return Err(
+                "explicit product and canonical owner/runtime/plan digests required".into(),
+            );
         }
         match (self.market_source, self.relay_port) {
             (MarketSource::Direct, None) => {}
@@ -110,8 +116,10 @@ impl ExecuteArgs {
         .map_err(|e| e.to_string())
     }
 
-    fn verify(&self, selected: &FuturesDemoPlan) -> Result<(), String> {
-        if self.confirm_product != selected.summary.product
+    fn verify(&self, selected: &FuturesDemoPlan) -> Result<String, String> {
+        let plan_sha256 = plan_digest(selected)?;
+        if self.confirm_plan_sha256 != plan_sha256
+            || self.confirm_product != selected.summary.product
             || self.confirm_owner_sha256 != selected.summary.owner_sha256
             || self.confirm_owner_sha256 != selected.owner.digest()
             || self.confirm_runtime_db_sha256 != selected.runtime_database.sha256()
@@ -119,8 +127,24 @@ impl ExecuteArgs {
         {
             return Err("execution confirmation differs from the validated offline plan".into());
         }
-        Ok(())
+        Ok(plan_sha256)
     }
+
+    fn market_label(&self) -> &'static str {
+        match self.market_source {
+            MarketSource::Direct => "direct",
+            MarketSource::LoopbackRelay => "loopback-relay",
+        }
+    }
+}
+
+/// One serialization path for the exact plan stdout, including its newline.
+fn plan_digest(plan: &FuturesDemoPlan) -> Result<String, String> {
+    let value = serde_json::to_value(&plan.summary).map_err(|_| "report encoding failed")?;
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(report_text(&value)?.as_bytes())
+    ))
 }
 
 enum FeedChoice {
@@ -139,12 +163,6 @@ impl FeedChoice {
                 Ok(Self::Relay { port, token })
             }
             _ => Err("invalid explicit market source".into()),
-        }
-    }
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Direct => "direct",
-            Self::Relay { .. } => "loopback-relay",
         }
     }
     async fn connect(self, session: &DemoDispatchSession) -> Result<DemoMarketFeed, String> {
@@ -228,25 +246,16 @@ struct Identity {
     contract: ExecutionContract,
 }
 impl Identity {
-    fn from_plan(
-        plan: &FuturesDemoPlan,
-        args: &ExecuteArgs,
-        market_source: &'static str,
-    ) -> Result<Self, String> {
-        // Hash the exact stdout bytes of the independently reviewed plan,
-        // including its newline. Never reopen the configuration or source.
-        let plan_value =
-            serde_json::to_value(&plan.summary).map_err(|_| "report encoding failed")?;
-        let plan_sha256 = format!("{:x}", Sha256::digest(report_text(&plan_value)?.as_bytes()));
-        Ok(Self {
+    fn from_plan(plan: &FuturesDemoPlan, args: &ExecuteArgs, verified_plan_sha256: String) -> Self {
+        Self {
             schema: plan.summary.schema.clone(),
             owner_sha256: plan.summary.owner_sha256.clone(),
             runtime_db_sha256: plan.summary.runtime_database_sha256.clone(),
             strategy_sha256: plan.summary.strategy_sha256.clone(),
-            plan_sha256,
-            market_source,
+            plan_sha256: verified_plan_sha256,
+            market_source: args.market_label(),
             contract: ExecutionContract::from_args(args),
-        })
+        }
     }
     fn json(&self) -> Value {
         json!({"product":PRODUCT,"schema":self.schema,"owner_sha256":self.owner_sha256,
@@ -476,12 +485,35 @@ async fn finish_unarmed(
     emit_startup(identity, outcome)
 }
 
-pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
+/// Both entrypoints run the same admission before consulting credentials,
+/// connecting to a relay, or acquiring any durable ownership.
+async fn admission(
+    args: &ExecuteArgs,
+) -> Result<(DemoRunLimits, FuturesDemoPlan, Identity), String> {
     let limits = args.limits()?;
     let selected = plan(&args.config).await?;
-    args.verify(&selected)?;
+    let verified_plan_sha256 = args.verify(&selected)?;
+    let identity = Identity::from_plan(&selected, args, verified_plan_sha256);
+    Ok((limits, selected, identity))
+}
+
+pub(super) async fn prepare(args: ExecuteArgs) -> Result<u8, String> {
+    let (_, _, identity) = admission(&args).await?;
+    print(json!({
+        "preparation_version": REPORT_VERSION,
+        "identity": identity.json(),
+        "offline_preparation_only": true,
+        "strategy_execution_enabled": false,
+        "authenticated_demo_qualification_claimed": false,
+        "ownership_release_authorized": false,
+        "automatic_restart_allowed": false,
+    }))?;
+    Ok(0)
+}
+
+pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
+    let (limits, selected, identity) = admission(&args).await?;
     let choice = FeedChoice::read(&args)?;
-    let identity = Identity::from_plan(&selected, &args, choice.label())?;
     let url = required(RUNTIME_URL)?;
     let account = BinanceFuturesDemoAccount::new(required(KEY)?, required(SECRET)?)
         .map_err(|e| e.to_string())?;
@@ -573,6 +605,8 @@ mod tests {
             &"a".repeat(64),
             "--confirm-runtime-db-sha256",
             &"b".repeat(64),
+            "--confirm-plan-sha256",
+            &"d".repeat(64),
             "--duration-seconds",
             "60",
             "--drain-seconds",
@@ -609,6 +643,7 @@ mod tests {
             "--confirm-product",
             "--confirm-owner-sha256",
             "--confirm-runtime-db-sha256",
+            "--confirm-plan-sha256",
             "--duration-seconds",
             "--drain-seconds",
             "--max-orders",
@@ -630,6 +665,7 @@ mod tests {
             ("--confirm-product", "binance-spot-testnet"),
             ("--confirm-owner-sha256", "abc"),
             ("--confirm-runtime-db-sha256", &"A".repeat(64)),
+            ("--confirm-plan-sha256", &"G".repeat(64)),
             ("--duration-seconds", "3601"),
             ("--drain-seconds", "121"),
             ("--max-orders", "0"),
@@ -886,8 +922,10 @@ mod tests {
         args.confirm_owner_sha256 = selected.summary.owner_sha256.clone();
         assert!(args.verify(&selected).is_err());
         args.confirm_runtime_db_sha256 = selected.summary.runtime_database_sha256.clone();
-        assert!(args.verify(&selected).is_ok());
-        let report_identity = Identity::from_plan(&selected, &args, "direct").unwrap();
+        assert!(args.verify(&selected).is_err());
+        args.confirm_plan_sha256 = plan_digest(&selected).unwrap();
+        let digest = args.verify(&selected).unwrap();
+        let report_identity = Identity::from_plan(&selected, &args, digest);
         let value = serde_json::to_value(&selected.summary).unwrap();
         let output = report_text(&value).unwrap();
         assert!(output.ends_with('\n'));
@@ -912,7 +950,6 @@ mod tests {
         let changed = plan(&config).await.unwrap();
         assert_eq!(selected.summary.schema, changed.summary.schema);
         assert!(args.verify(&changed).is_err());
-        let changed_identity = Identity::from_plan(&changed, &args, "direct").unwrap();
-        assert_ne!(report_identity.plan_sha256, changed_identity.plan_sha256);
+        assert_ne!(report_identity.plan_sha256, plan_digest(&changed).unwrap());
     }
 }

@@ -461,6 +461,12 @@ jobs:
           cargo test --workspace --locked
           --exclude apexes-chart --exclude apexes-oms --exclude apexes-ems
           --exclude apexes-live-trading
+      - name: Qualify actual Futures demo binary evidence offline
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          cargo build --locked -p apexes-engine --bin futures-demo-operator
+          python3 -B scripts/qualify_futures_demo_binary_evidence.py --binary target/debug/futures-demo-operator
       - name: Qualify actual synthetic OTLP HTTP exporter
         shell: bash
         run: |
