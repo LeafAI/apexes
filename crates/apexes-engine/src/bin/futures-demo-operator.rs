@@ -58,11 +58,13 @@ async fn plan(config: &std::path::Path) -> Result<FuturesDemoPlan, String> {
         .await
         .map_err(|e| e.to_string())
 }
+fn report_text(value: &serde_json::Value) -> Result<String, String> {
+    let mut text = serde_json::to_string_pretty(value).map_err(|_| "report encoding failed")?;
+    text.push('\n');
+    Ok(text)
+}
 fn print(value: serde_json::Value) -> Result<(), String> {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&value).map_err(|_| "report encoding failed")?
-    );
+    print!("{}", report_text(&value)?);
     Ok(())
 }
 
