@@ -118,6 +118,48 @@ class ClockTests(unittest.TestCase):
             with self.subTest(raw=raw[:32]), self.assertRaises(ValueError):
                 preflight.evaluate_clock(raw, 200, 1000, 1000.4, 0.4)
 
+    def test_clock_sample_closes_connection_without_context_manager(self):
+        class Response:
+            status = 200
+            def read(self, limit):
+                self.limit = limit
+                return b'{"serverTime":1000200}'
+            def close(self):
+                self.closed = True
+        class Connection:
+            def __init__(self, host, port, timeout):
+                self.host, self.port, self.timeout = host, port, timeout
+                self.closed = False
+            def request(self, method, path):
+                self.requested = (method, path)
+            def getresponse(self):
+                self.response = Response()
+                return self.response
+            def close(self):
+                self.closed = True
+        connection = None
+        def make_connection(*args, **kwargs):
+            nonlocal connection
+            connection = Connection(*args, **kwargs)
+            return connection
+        raw_socket = Mock()
+        tls_socket = Mock()
+        tls_socket.__enter__ = Mock(return_value=tls_socket)
+        tls_socket.__exit__ = Mock(return_value=False)
+        tls_socket.settimeout = Mock()
+        with patch.object(preflight.socket, "create_connection") as connect, \
+             patch.object(preflight.http.client, "HTTPSConnection", side_effect=make_connection), \
+             patch.object(preflight.time, "time", side_effect=[1000.0, 1000.4]), \
+             patch.object(preflight.time, "monotonic", side_effect=[10.0, 10.4]):
+            connect.return_value.__enter__.return_value = raw_socket
+            context = Mock()
+            context.wrap_socket.return_value = tls_socket
+            self.assertEqual(preflight.clock_sample("192.0.2.1", context), 0)
+        self.assertEqual(connection.requested, ("GET", "/api/v3/time"))
+        self.assertTrue(connection.response.closed)
+        self.assertTrue(connection.closed)
+        self.assertIs(connection.sock, tls_socket)
+
     def test_address_fallback_and_fixed_host(self):
         rows = [(2, 1, 6, "", ("127.0.0.2", 443)), (2, 1, 6, "", ("127.0.0.1", 443))]
         with patch.object(preflight.socket, "getaddrinfo", return_value=rows) as resolve, \
