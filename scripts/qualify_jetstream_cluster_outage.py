@@ -152,6 +152,11 @@ async def observe(label, operation, predicate):
         raise StageFailure(f"{label}: {type(error).__name__}") from error
 
 
+def consumer_record(info):
+    return {**cluster_record(info), "ack_floor": info.ack_floor.stream_seq,
+            "ack_pending": info.num_ack_pending, "unconsumed": info.num_pending}
+
+
 async def snapshot(js, count, floor, pending, unconsumed):
     stream = await observe(f"retained stream count {count}", lambda: js.stream_info(STREAM),
                            lambda i: stream_matches(i, count))
@@ -159,9 +164,7 @@ async def snapshot(js, count, floor, pending, unconsumed):
                              lambda i: consumer_matches(i, DURABLE, floor, pending, unconsumed))
     return {"messages": count, "first_sequence": stream.state.first_seq,
             "last_sequence": stream.state.last_seq, "stream": cluster_record(stream),
-            "consumer": {**cluster_record(consumer), "ack_floor": consumer.ack_floor.stream_seq,
-                         "ack_pending": consumer.num_ack_pending,
-                         "unconsumed": consumer.num_pending}}
+            "consumer": consumer_record(consumer)}
 
 
 async def provision(js):
@@ -232,10 +235,23 @@ async def after_outage(js):
         await stage(f"ack replay sequence {i}", message.ack_sync(timeout=5))
         observed.append(record)
     await empty(replay)
-    await observe("fully replicated replay cursor", lambda: js.consumer_info(STREAM, REPLAY),
-                  lambda i: consumer_matches(i, REPLAY, 4, 0, 0))
+    replay_info = await observe("fully replicated replay cursor",
+                                lambda: js.consumer_info(STREAM, REPLAY),
+                                lambda i: consumer_matches(i, REPLAY, 4, 0, 0))
+    # Re-observe the original consumer and stream after replay. Its
+    # pre-replay cursor alone cannot establish this retained boundary.
+    post_replay = await snapshot(js, 4, 4, 0, 0)
+    # Require both consumers still empty after the independent replay.
+    await empty(sub)
+    return_post_replay = {
+        "durable_consumer_empty_fetch": True,
+        "replay_consumer_empty_fetch": True,
+        "replay_consumer": consumer_record(replay_info),
+        "durable_and_stream": post_replay,
+    }
     return {"recovered": recovered, "duplicates": duplicate, "fresh": fresh,
-            "redelivered": redelivered, "last": last, "final": final, "replayed": observed}
+            "redelivered": redelivered, "last": last, "final": final, "replayed": observed,
+            "post_replay": return_post_replay}
 
 
 def cluster_files(root, logs):
@@ -286,7 +302,7 @@ async def run(binary):
                 after = await after_outage(nc.jetstream(timeout=5))
             finally:
                 await nc.close()
-            return {"schema_version": 1, "kind": "synthetic_jetstream_cluster_outage",
+            return {"schema_version": 2, "kind": "synthetic_jetstream_cluster_outage",
                     "server": SERVER, "client": CLIENT, "nodes": list(NODES),
                     "required_quiescence_ms": QUIESCENCE_MS, "quiescent_ns": waited,
                     "outage": outage, "before": before, "after": after,

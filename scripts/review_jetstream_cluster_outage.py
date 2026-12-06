@@ -49,7 +49,8 @@ def review(value):
     exact(value, ("schema_version", "kind", "server", "client", "nodes",
                   "required_quiescence_ms", "quiescent_ns", "outage", "before", "after",
                   *drill.CLAIMS))
-    integer(value["schema_version"], 1, 1)
+    version = value["schema_version"]
+    integer(version, 1, 2)
     require(value["kind"] == "synthetic_jetstream_cluster_outage" and
             value["server"] == drill.SERVER and value["client"] == drill.CLIENT,
             "wrong receipt role or version")
@@ -74,7 +75,7 @@ def review(value):
     message(before["pending"], 3)
     state(before["state"], 3, 2, 1)
     exact(after, ("recovered", "duplicates", "fresh", "redelivered", "last", "final",
-                  "replayed"))
+                  "replayed", *(("post_replay",) if version == 2 else ())))
     state(after["recovered"], 3, 2, 1)
     publications(after["duplicates"], (1, 3), True)
     publications([after["fresh"]], (4,), False)
@@ -83,7 +84,23 @@ def review(value):
     state(after["final"], 4, 4, 0)
     for row, seq in records(after["replayed"], (1, 2, 3, 4)):
         message(row, seq)
+    post = None
+    if version == 2:
+        post = after["post_replay"]
+        exact(post, ("durable_consumer_empty_fetch", "replay_consumer_empty_fetch",
+                     "replay_consumer", "durable_and_stream"))
+        boolean(post["durable_consumer_empty_fetch"], True)
+        boolean(post["replay_consumer_empty_fetch"], True)
+        replay = post["replay_consumer"]
+        cluster(replay, ("ack_floor", "ack_pending", "unconsumed"))
+        integer(replay["ack_floor"], 4, 4)
+        integer(replay["ack_pending"], 0, 0)
+        integer(replay["unconsumed"], 0, 0)
+        state(post["durable_and_stream"], 4, 4, 0)
     return {"schema_version": 1, "kind": "offline_jetstream_cluster_outage_review",
+            "receipt_schema_version": version,
+            "recorded_post_replay_boundary_verified": post is not None,
+            "post_replay": post,
             "selected_receipt_contract_verified": True, "terminated_nodes": list(drill.NODES),
             "required_quiescence_ms": drill.QUIESCENCE_MS,
             "quiescent_ns": value["quiescent_ns"],

@@ -97,6 +97,8 @@ def gap_inventory(synthetic, external, rows):
     ext = external["recorded_failover_coverage"]
     predicates = {
         "synthetic_rust_tls_receipt_missing": not synth["rust_tls_selected"],
+        "synthetic_outage_post_replay_boundary_missing":
+            not synth["recorded_complete_outage_post_replay_boundary"],
         "synthetic_named_isolation_targets_missing":
             any(not row["synthetic_isolation_count"] for row in rows),
         "synthetic_named_tls_targets_missing":
@@ -146,6 +148,8 @@ def summarize(synthetic, external):
             "tls_client_roles_selected": synth["tls_client_roles_selected"],
             "recorded_process_restart": synth["recorded_process_restart"],
             "recorded_complete_cluster_restart": synth["recorded_complete_cluster_restart"],
+            "recorded_complete_outage_post_replay_boundary":
+                synth["recorded_complete_outage_post_replay_boundary"],
             "recorded_backpressure_refusal": synth["recorded_backpressure_refusal"],
             "recorded_duplicate_suppression": synth["recorded_duplicate_suppression"],
             "recorded_unacked_redelivery": synth["recorded_unacked_redelivery"],
