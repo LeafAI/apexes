@@ -10,6 +10,7 @@ import tempfile
 from jetstream_tls_cluster import ACCOUNTS, openssl
 
 from jetstream_external_manifest import NODES, validate_manifest
+from jetstream_external_publication import publication
 
 ROLES = tuple(f"APEXES_{network}_{role}_PASSWORD"
               for network in ("TESTNET", "MAINNET")
@@ -35,7 +36,7 @@ def node_config(manifest, name):
             f'tls {{ {tls}; ca_file: "ca.pem"; verify: true }} }}\n')
 
 
-def generate(root, manifest):
+def generate_private(root, manifest):
     validate_manifest(manifest)
     root.mkdir(mode=0o700)
     credentials = {name: secrets.token_hex(32) for name in ROLES}
@@ -59,6 +60,7 @@ def generate(root, manifest):
             openssl(target, "x509", "-req", "-in", "node.csr", "-CA", str(ca / "ca.pem"),
                     "-CAkey", str(ca / "ca.key"), "-CAcreateserial", "-days", "2",
                     "-extfile", "node.ext", "-out", "node.pem")
+            (target / "node.pem").chmod(0o600)
             for file in ("node.csr", "node.ext"):
                 (target / file).unlink()
             private_write(target / "ca.pem", (ca / "ca.pem").read_text())
@@ -74,6 +76,29 @@ def generate(root, manifest):
     return manifest
 
 
+def generate(root, manifest):
+    validate_manifest(manifest)
+    # A private scratch tree avoids exposing incomplete credential material at
+    # the requested destination, even while OpenSSL is generating the PKI.
+    with publication(root) as tx:
+        with tempfile.TemporaryDirectory(prefix="apexes-external-private-") as directory:
+            source = pathlib.Path(directory) / "bundle"
+            generate_private(source, manifest)
+            # Local import avoids the existing node-to-bundle import cycle.
+            from jetstream_external_node import load_bundle, validate_node, private_file
+            expected, credentials = load_bundle(source / "verifier")
+            if expected != manifest:
+                raise ValueError("generated verifier manifest mismatch")
+            ca = private_file(source / "verifier" / "ca.pem")
+            for name in NODES:
+                observed, roles = validate_node(source / name, name)
+                if observed != manifest or roles != credentials or private_file(source / name / "ca.pem") != ca:
+                    raise ValueError("generated broker bundle mismatch")
+            tx.copy(source)
+            tx.publish()
+    return manifest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=pathlib.Path)
@@ -81,7 +106,7 @@ def main():
     args = parser.parse_args()
     manifest = {"version": 1, "run": secrets.token_hex(16),
                 "nodes": dict(zip(NODES, args.addresses))}
-    generate(args.output.resolve(), manifest)
+    generate(args.output.absolute(), manifest)
     print(json.dumps(manifest))
 
 
