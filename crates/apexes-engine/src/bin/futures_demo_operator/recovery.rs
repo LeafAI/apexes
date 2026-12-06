@@ -88,7 +88,7 @@ fn report(identity: Value, evidence: &RecoveryEvidence) -> Value {
     })
 }
 
-fn selected_report(
+pub(super) fn selected_report(
     selected: &FuturesDemoPlan,
     confirmed: &str,
     evidence: &RecoveryEvidence,

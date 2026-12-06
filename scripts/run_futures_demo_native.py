@@ -20,7 +20,7 @@ SUPPORT = {"run_futures_demo_native.py", "review_futures_demo_operator.py",
            "bundle_futures_demo_evidence.py", "review_futures_demo_setup.py",
            "bundle_futures_demo_setup.py"}
 MAX_BYTES = 512 * 1024 * 1024
-ACTIONS = {"plan", "inspect-db", "provision", "observe", "inspect-recovery", "prepare-execute",
+ACTIONS = {"plan", "inspect-db", "provision", "observe", "inspect-recovery", "audit-recovery", "prepare-execute",
            "check-runtime", "execute"}
 HEX = frozenset("0123456789abcdef")
 

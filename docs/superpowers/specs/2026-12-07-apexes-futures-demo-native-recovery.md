@@ -87,6 +87,9 @@ or interruption there is no positive inspection report; retain the
 original owner and investigate the cause. A successful inspection does
 not replace the separate authenticated recovery audit and safe
 finalization requirements.
+An authorized operator may explicitly select the
+[native authenticated read-only audit](2026-12-07-apexes-futures-demo-native-authenticated-audit.md)
+for the original unresolved epoch and session; no finalization is implied.
 
 ## Qualification
 
