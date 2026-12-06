@@ -15,6 +15,7 @@ from depth_evidence_pinning import pinned_directory
 import review_alpaca_epochs as epochs
 import review_alpaca_observation as obs
 import review_alpaca_reconnect as reconnect
+from jetstream_campaign_publication import publication, ALPACA_STAGING_PREFIX
 
 require = obs.require
 SCOPE = {"AAPL": "Nasdaq", "IBM": "Nyse"}
@@ -165,47 +166,43 @@ def collect(root, binary, mode, seconds, count, maximum):
     require(all(env.values()), "explicit Alpaca credentials required")
     binary = binary.absolute()
     identity = binary_digest(binary)
-    root.mkdir(mode=0o700, parents=False, exist_ok=False)
-    args = [str(binary), str(seconds), str(count), SPEC]
-    args += ["--startup-trace"] if mode == "single" else ["--reconnect-epochs", str(maximum)]
-    # Three 8s handshakes + 2/4s delays per admission; 2s between epochs.
-    n = maximum or 1
-    timeout = (seconds+30)*n+2*(n-1)+15
-    with tempfile.TemporaryFile(dir=root) as stdout, tempfile.TemporaryFile(dir=root) as stderr:
-        result = subprocess.run(args, cwd=root, env=env, stdin=subprocess.DEVNULL,
-                                stdout=stdout, stderr=stderr, timeout=timeout,
-                                preexec_fn=limit_output, check=False)
-        obs.integer(result.returncode, 0, 1)
-        raw = read_output(stdout, obs.MAX_BYTES)
-        trace = read_output(stderr, MAX_TRACE) if mode == "single" else None
-        if mode == "reconnect":
-            stderr.seek(0)
-            require(not stderr.read(1), "unexpected collector diagnostics")
-    require(binary_digest(binary) == identity, "collector changed during invocation")
-    marker = {"schema_version": 1, "kind": "alpaca_iex_selected_collection", **invocation,
-              "binary_sha256": identity[0], "receipt_sha256": digest(raw),
-              "startup_sha256": digest(trace) if trace is not None else None,
-              "exit_status": result.returncode}
-    marker_bytes = encode(marker)
-    manifest(marker_bytes)
-    # Never retain arbitrary stdout/stderr from an unsuccessful validation.
-    check_report(marker, raw, trace)
-    def write(name, data):
-        fd = os.open(root/name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-    write("observation.json" if mode == "single" else "reconnect.json", raw)
-    if trace is not None:
-        write("startup.json", trace)
-    write("selection.json", marker_bytes)
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    return selected(root, digest(marker_bytes))
+    with publication(root, staging_prefix=ALPACA_STAGING_PREFIX) as transaction:
+        args = [str(binary), str(seconds), str(count), SPEC]
+        args += ["--startup-trace"] if mode == "single" else ["--reconnect-epochs", str(maximum)]
+        # Three 8s handshakes + 2/4s delays per admission; 2s between epochs.
+        n = maximum or 1
+        timeout = (seconds+30)*n+2*(n-1)+15
+        transaction.check_inventory()
+        with tempfile.TemporaryFile(dir=transaction.path) as stdout, tempfile.TemporaryFile(dir=transaction.path) as stderr:
+            result = subprocess.run(args, cwd=transaction.path, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=stdout, stderr=stderr, timeout=timeout,
+                                    preexec_fn=limit_output, check=False)
+            obs.integer(result.returncode, 0, 1)
+            raw = read_output(stdout, obs.MAX_BYTES)
+            trace = read_output(stderr, MAX_TRACE) if mode == "single" else None
+            if mode == "reconnect":
+                stderr.seek(0)
+                require(not stderr.read(1), "unexpected collector diagnostics")
+        # The child may not leave any named file in the staging directory.
+        # Unknown files are never removed or included in selected evidence.
+        transaction.check_inventory()
+        require(binary_digest(binary) == identity, "collector changed during invocation")
+        marker = {"schema_version": 1, "kind": "alpaca_iex_selected_collection", **invocation,
+                  "binary_sha256": identity[0], "receipt_sha256": digest(raw),
+                  "startup_sha256": digest(trace) if trace is not None else None,
+                  "exit_status": result.returncode}
+        marker_bytes = encode(marker)
+        manifest(marker_bytes)
+        # Never retain arbitrary stdout/stderr from an unsuccessful validation.
+        check_report(marker, raw, trace)
+        transaction.write("observation.json" if mode == "single" else "reconnect.json", raw)
+        if trace is not None:
+            transaction.write("startup.json", trace)
+        transaction.write("selection.json", marker_bytes)
+        expected = digest(marker_bytes)
+        reviewed = selected(transaction.path, expected)
+        transaction.publish()
+        return reviewed
 
 
 def main(argv=None):

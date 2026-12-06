@@ -118,14 +118,13 @@ class CollectionTests(unittest.TestCase):
             self.program(raw,trace,status)
             with self.assertRaises((ValueError,KeyError)):
                 self.collect()
-            self.assertEqual(list(self.root.iterdir()),[])
-            self.root.rmdir()
+            self.assertFalse(self.root.exists())
 
     def test_receipt_and_startup_admission_must_agree(self):
         self.single(trace=campaigns.trace("busy",zero=True))
         with self.assertRaisesRegex(ValueError,"admission mismatch"):
             self.collect()
-        self.assertEqual(list(self.root.iterdir()),[])
+        self.assertFalse(self.root.exists())
 
     def test_invocation_scope_and_limits_reconciled(self):
         report=fixtures.fixture()
@@ -133,7 +132,6 @@ class CollectionTests(unittest.TestCase):
         self.single(report)
         with self.assertRaisesRegex(ValueError,"invocation"):
             self.collect()
-        self.root.rmdir()
         value=campaigns.recovered()
         value["max_epochs"]=4
         self.program(collection.encode(value),mode="reconnect")
@@ -145,14 +143,13 @@ class CollectionTests(unittest.TestCase):
                      mode="reconnect")
         with self.assertRaisesRegex(ValueError,"diagnostics"):
             self.collect("reconnect",3)
-        self.assertEqual(list(self.root.iterdir()),[])
+        self.assertFalse(self.root.exists())
 
     def test_output_cap_and_timeout_never_retain_receipts(self):
         self.program(b"",extra="sys.stdout.buffer.write(b'x' * (8*1024*1024+1))")
         with self.assertRaises(ValueError):
             self.collect()
-        self.assertEqual(list(self.root.iterdir()),[])
-        self.root.rmdir()
+        self.assertFalse(self.root.exists())
         self.single(extra="import time; time.sleep(1)")
         actual=subprocess.run
         def short(*args,**kwargs):
@@ -160,13 +157,13 @@ class CollectionTests(unittest.TestCase):
             return actual(*args,**kwargs)
         with patch.object(collection.subprocess,"run",short),self.assertRaises(subprocess.TimeoutExpired):
             self.collect()
-        self.assertEqual(list(self.root.iterdir()),[])
+        self.assertFalse(self.root.exists())
 
     def test_binary_change_during_collection_refused(self):
         self.single(extra="with open(sys.argv[0], 'a') as f: f.write('# changed')\n")
         with self.assertRaisesRegex(ValueError,"collector changed"):
             self.collect()
-        self.assertEqual(list(self.root.iterdir()),[])
+        self.assertFalse(self.root.exists())
 
     def test_missing_credentials_bad_config_and_existing_root_do_not_launch(self):
         self.single()
@@ -230,7 +227,7 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(result.returncode,2)
         self.assertEqual(result.stdout,b"")
         self.assertEqual(result.stderr,b"Alpaca selected collection refused\n")
-        self.assertEqual(list(self.root.iterdir()),[])
+        self.assertFalse(self.root.exists())
 
 
 if __name__=="__main__":
