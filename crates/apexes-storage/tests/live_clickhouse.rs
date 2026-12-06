@@ -256,6 +256,7 @@ async fn write_and_read_back_mark_prices() {
         venue: Venue::Binance,
         mark_price: dec!(65012.34567),
         timestamp: now,
+        funding: None,
     })];
 
     writer

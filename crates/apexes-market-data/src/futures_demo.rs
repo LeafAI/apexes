@@ -315,6 +315,7 @@ fn parse(
                 venue: Venue::Binance,
                 mark_price,
                 timestamp,
+                funding: None,
             }))
         }
     }
