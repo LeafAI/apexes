@@ -11,6 +11,9 @@ use crate::error::OmsError;
 use crate::manager::SpotReservation;
 use std::collections::HashMap;
 
+#[path = "futures_demo_order_evidence.rs"]
+pub mod futures_demo_order_evidence;
+
 #[path = "terminal_evidence.rs"]
 mod terminal_evidence;
 pub use terminal_evidence::TerminalEvidence;
