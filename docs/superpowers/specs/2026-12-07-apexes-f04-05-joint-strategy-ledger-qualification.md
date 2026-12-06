@@ -4,13 +4,18 @@
 
 Verify that one independently selected strategy checkpoint and one adjacent
 retained Spot-ledger handoff can both be reconstructed in isolated candidates.
-Return success only after the strategy reproduces the exact checkpoint bytes
-and the ledger replay reproduces the exact closing ledger evidence.
+Return a single owned candidate only after the strategy reproduces the exact
+checkpoint bytes and the ledger replay reproduces exact closing evidence across
+a bounded chain of adjacent retained run segments.
 
 ## Contract
 
 - Require a valid independently selected `CheckpointReceipt` and exact cursor
-  adjacency across predecessor/successor observation captures.
+  adjacency from its cursor through a causal chain of retained observation
+  captures. Every segment after the first must use the exact prior successor
+  capture as its predecessor; gaps, reordered segments, and forks fail closed.
+- Bound the chain to 64 segments and 32,768 total retained observations/fills
+  with checked aggregate sizing before replay.
 - If the strategy is source-pinned, require the same independently selected
   source digest on both active and candidate strategy instances; reject missing
   or inconsistent source pins.
@@ -18,27 +23,31 @@ and the ledger replay reproduces the exact closing ledger evidence.
 - Restore only into caller-supplied isolated strategy candidates. Re-encode the
   restored candidate and require byte-for-byte equality with the selected
   checkpoint before attempting ledger reconstruction.
-- Restore the complete bounded Spot ledger from the retained opening snapshot,
-  require its balances to match independently selected opening wallet allocation,
-  replay observations and fills in retained prefix order, and require exact
-  closing evidence equality. Nonflat opening positions and pre-existing fee
-  decision history must be preserved; legacy captures without an opening snapshot
-  retain only the old flat-start replay path.
-- Consume and drop both strategy candidates and the reconstructed ledger. No
-  mutable state, callback state, or runtime authority is returned.
+- Restore each segment's complete bounded Spot ledger from its retained opening
+  snapshot, replay observations and fills in retained prefix order, and require
+  exact closing evidence equality before advancing to the next segment. Nonflat
+  opening positions and pre-existing fee decision history must be preserved;
+  legacy captures without an opening snapshot retain only the old flat-start path.
+- Expose a prepared candidate that owns the restored strategy and final
+  reconstructed ledger together, with immutable accessors and one consuming
+  `into_parts` operation. The inspector-only API continues to discard it. No
+  callback state, durable claim, startup gate, or order authority is returned.
 
 ## Failure behavior
 
 Refuse receipt/cursor mismatch, invalid checkpoint bytes, schema/config/source
-mismatch, failed strategy restore, non-round-tripping strategy state, missing or
-incomplete ledger evidence, invalid instrument scope, fill-prefix mismatch, and
-any closing ledger difference. A strategy candidate that restores successfully
-must still be discarded if the ledger leg fails.
+mismatch, failed strategy restore, non-round-tripping strategy state, empty or
+oversized chains, segment gaps/forks/reordering, missing or incomplete ledger
+evidence, invalid instrument scope, fill-prefix mismatch, and any closing ledger
+difference. A strategy candidate that restores successfully is dropped if any
+ledger segment fails; no partially prepared chain is returned.
 
 ## Trust boundary
 
-This is joint offline candidate qualification, not an atomic live commit or a
-repeatable process restart. Opening positions are locally retained state and
+This is joint offline candidate preparation, not an atomic live commit or a
+repeatable process restart. It returns both validated in-memory components as
+one owned value only after every segment succeeds; it does not coordinate a
+durable transaction or install either component into a live runner. Opening positions are locally retained state and
 require adjacent-run ledger handoff qualification before they can be treated as
 continuous across runs. It does not restore OMS/EMS callback watermarks,
 prove external account/funding/deposit/withdrawal completeness, or authorize

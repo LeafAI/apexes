@@ -1,7 +1,7 @@
-//! Joint isolated strategy-checkpoint and Spot-ledger recovery qualification.
-//! No restored candidate escapes this inspection API.
+//! Joint isolated strategy-checkpoint and Spot-ledger recovery preparation.
+//! The prepared candidate is not a durable claim or runtime startup token.
 use crate::{LedgerContinuityError, StrategyRecoveryError, strategy_recovery::RecoverySelection};
-use apexes_backtest::observation_receipt::CapturedObservations;
+use apexes_backtest::{ledger::PortfolioLedger, observation_receipt::CapturedObservations};
 use apexes_core::{Fill, Instrument};
 use apexes_strategy::{Strategy, checkpoint};
 use thiserror::Error;
@@ -18,24 +18,49 @@ pub enum AtomicStrategyLedgerError {
     SourceMismatch,
     #[error("restored strategy did not reproduce the exact selected checkpoint bytes")]
     StrategyRoundTrip,
+    #[error("recovery segments are empty, oversized, or not exactly adjacent")]
+    SegmentChain,
     #[error("isolated Spot-ledger restoration or replay failed: {0}")]
     Ledger(#[from] LedgerContinuityError),
 }
 
-/// All independently selected evidence needed for one joint restore check.
-pub struct AtomicStrategyLedgerInput<'a> {
-    checkpoint_bytes: &'a [u8],
-    receipt: &'a checkpoint::CheckpointReceipt,
-    source_sha256: Option<&'a str>,
+/// One exact retained observation-ledger handoff segment. A multi-run chain
+/// requires each segment's predecessor to equal the prior segment's successor.
+pub struct AtomicStrategyLedgerSegment<'a> {
     predecessor: &'a CapturedObservations,
     successor: &'a CapturedObservations,
     instruments: &'a [Instrument],
     fills: &'a [Fill],
 }
 
+impl<'a> AtomicStrategyLedgerSegment<'a> {
+    pub fn new(
+        predecessor: &'a CapturedObservations,
+        successor: &'a CapturedObservations,
+        instruments: &'a [Instrument],
+        fills: &'a [Fill],
+    ) -> Self {
+        Self {
+            predecessor,
+            successor,
+            instruments,
+            fills,
+        }
+    }
+}
+
+/// All independently selected evidence needed for one joint restore chain.
+/// Segment order is causal order; the first predecessor must bind to the
+/// selected strategy checkpoint cursor.
+pub struct AtomicStrategyLedgerInput<'a> {
+    checkpoint_bytes: &'a [u8],
+    receipt: &'a checkpoint::CheckpointReceipt,
+    source_sha256: Option<&'a str>,
+    segments: Vec<AtomicStrategyLedgerSegment<'a>>,
+}
+
 impl<'a> AtomicStrategyLedgerInput<'a> {
-    /// Build an input from explicitly selected checkpoint metadata. The
-    /// inspector still validates the receipt against the exact envelope.
+    /// Build a one-segment input for compatibility with adjacent-run callers.
     pub fn new(
         checkpoint_bytes: &'a [u8],
         receipt: &'a checkpoint::CheckpointReceipt,
@@ -45,14 +70,32 @@ impl<'a> AtomicStrategyLedgerInput<'a> {
         instruments: &'a [Instrument],
         fills: &'a [Fill],
     ) -> Self {
+        Self::from_segments(
+            checkpoint_bytes,
+            receipt,
+            source_sha256,
+            vec![AtomicStrategyLedgerSegment::new(
+                predecessor,
+                successor,
+                instruments,
+                fills,
+            )],
+        )
+    }
+
+    /// Build a bounded multi-run handoff chain in causal order. Shape and
+    /// adjacency are checked again during preparation, not trusted here.
+    pub fn from_segments(
+        checkpoint_bytes: &'a [u8],
+        receipt: &'a checkpoint::CheckpointReceipt,
+        source_sha256: Option<&'a str>,
+        segments: Vec<AtomicStrategyLedgerSegment<'a>>,
+    ) -> Self {
         Self {
             checkpoint_bytes,
             receipt,
             source_sha256,
-            predecessor,
-            successor,
-            instruments,
-            fills,
+            segments,
         }
     }
 
@@ -77,30 +120,72 @@ impl<'a> AtomicStrategyLedgerInput<'a> {
             fills,
         ))
     }
+
+    /// Source-pinned selection constructor for a complete retained run chain.
+    pub fn from_selection_segments(
+        checkpoint_bytes: &'a [u8],
+        selection: &'a RecoverySelection,
+        segments: Vec<AtomicStrategyLedgerSegment<'a>>,
+    ) -> Result<Self, AtomicStrategyLedgerError> {
+        selection.validate()?;
+        Ok(Self::from_segments(
+            checkpoint_bytes,
+            selection.receipt(),
+            selection.source_sha256(),
+            segments,
+        ))
+    }
+}
+
+/// A single owned, fully verified strategy/ledger recovery candidate. The
+/// candidate exposes immutable views only; callers must consume the whole
+/// value with `into_parts` rather than obtaining one mutable subsystem early.
+/// This is a prepared in-memory candidate, not a durable startup claim.
+pub struct PreparedAtomicStrategyLedgerRecovery<S> {
+    strategy: S,
+    ledger: PortfolioLedger,
+    receipt: checkpoint::CheckpointReceipt,
+}
+
+impl<S> PreparedAtomicStrategyLedgerRecovery<S> {
+    pub fn strategy(&self) -> &S {
+        &self.strategy
+    }
+
+    pub fn ledger(&self) -> &PortfolioLedger {
+        &self.ledger
+    }
+
+    pub fn receipt(&self) -> &checkpoint::CheckpointReceipt {
+        &self.receipt
+    }
+
+    /// Consume the jointly prepared candidate as one value. This operation is
+    /// infallible because every validation and replay completed in prepare.
+    pub fn into_parts(self) -> (S, PortfolioLedger, checkpoint::CheckpointReceipt) {
+        (self.strategy, self.ledger, self.receipt)
+    }
 }
 
 /// Verify and restore a strategy checkpoint into a fresh isolated candidate,
-/// verify that the candidate re-encodes the exact selected bytes, then restore
-/// and replay the adjacent Spot-ledger handoff. Both operations must succeed
-/// before this function returns success. All candidates are consumed and
-/// dropped; no strategy, ledger, callback state, startup claim, or order
-/// authority is returned or mutated.
+/// require byte-for-byte checkpoint re-encoding, and reconstruct the successor
+/// Spot ledger from its retained nonflat opening state. Return both prepared
+/// candidates together only after ordered replay reproduces exact closing
+/// ledger evidence. No durable claim, callback replay, startup gate or order
+/// authority is changed.
 ///
 /// The supplied strategy instances must be isolated candidates with no shared
 /// mutable state or external side effects, as required by the checkpoint API.
-pub fn inspect_atomic_strategy_ledger_handoff<S: Strategy>(
+pub fn prepare_atomic_strategy_ledger_handoff<S: Strategy>(
     mut active: S,
     candidate: S,
     input: AtomicStrategyLedgerInput<'_>,
-) -> Result<(), AtomicStrategyLedgerError> {
+) -> Result<PreparedAtomicStrategyLedgerRecovery<S>, AtomicStrategyLedgerError> {
     let AtomicStrategyLedgerInput {
         checkpoint_bytes,
         receipt,
         source_sha256,
-        predecessor,
-        successor,
-        instruments,
-        fills,
+        segments,
     } = input;
     receipt.validate_metadata()?;
     match (
@@ -113,10 +198,28 @@ pub fn inspect_atomic_strategy_ledger_handoff<S: Strategy>(
             if active == expected && candidate == expected => {}
         _ => return Err(AtomicStrategyLedgerError::SourceMismatch),
     }
-    if predecessor.receipt.through != receipt.cursor
-        || successor.receipt.predecessor != receipt.cursor
+    if segments.is_empty() || segments.len() > 64 {
+        return Err(AtomicStrategyLedgerError::SegmentChain);
+    }
+    let total_records = segments.iter().try_fold(0usize, |total, segment| {
+        total.checked_add(segment.successor.records.len())
+    });
+    let total_fills = segments.iter().try_fold(0usize, |total, segment| {
+        total.checked_add(segment.fills.len())
+    });
+    if total_records.is_none_or(|total| total > 32_768)
+        || total_fills.is_none_or(|total| total > 32_768)
     {
+        return Err(AtomicStrategyLedgerError::SegmentChain);
+    }
+    if segments[0].predecessor.receipt.through != receipt.cursor {
         return Err(AtomicStrategyLedgerError::Receipt);
+    }
+    if segments
+        .windows(2)
+        .any(|pair| pair[0].successor != pair[1].predecessor)
+    {
+        return Err(AtomicStrategyLedgerError::SegmentChain);
     }
     let verified =
         checkpoint::verify_checkpoint(checkpoint_bytes, &receipt.identity, receipt.cursor)?;
@@ -134,11 +237,29 @@ pub fn inspect_atomic_strategy_ledger_handoff<S: Strategy>(
     if restored != checkpoint_bytes {
         return Err(AtomicStrategyLedgerError::StrategyRoundTrip);
     }
-    crate::recovery_ledger::compare_restored_ledger_handoff(
-        predecessor,
-        successor,
-        instruments,
-        fills,
-    )?;
-    Ok(())
+    let mut ledger = None;
+    for segment in &segments {
+        ledger = Some(crate::recovery_ledger::restore_ledger_handoff_candidate(
+            segment.predecessor,
+            segment.successor,
+            segment.instruments,
+            segment.fills,
+        )?);
+    }
+    let ledger = ledger.ok_or(AtomicStrategyLedgerError::SegmentChain)?;
+    Ok(PreparedAtomicStrategyLedgerRecovery {
+        strategy: active,
+        ledger,
+        receipt: receipt.clone(),
+    })
+}
+
+/// Inspection-only compatibility wrapper. It performs the same joint restore
+/// as preparation but deliberately discards both candidates.
+pub fn inspect_atomic_strategy_ledger_handoff<S: Strategy>(
+    active: S,
+    candidate: S,
+    input: AtomicStrategyLedgerInput<'_>,
+) -> Result<(), AtomicStrategyLedgerError> {
+    prepare_atomic_strategy_ledger_handoff(active, candidate, input).map(drop)
 }

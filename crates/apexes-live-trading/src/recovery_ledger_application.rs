@@ -104,14 +104,14 @@ fn qualify_opening_marks(
 
 /// Restore the successor's retained opening ledger into an isolated Spot
 /// projection, replay its exact observation/fill order, and compare the full
-/// closing state. This demonstrates state application without granting the
-/// result startup authority or exposing the reconstructed ledger to runtime.
-pub(crate) fn compare_restored_handoff(
+/// closing state. The candidate is returned only after exact equality; it does
+/// not grant startup authority or install state into a live runtime.
+pub(crate) fn restore_handoff(
     predecessor: &CapturedObservations,
     successor: &CapturedObservations,
     instruments: &[Instrument],
     fills: &[Fill],
-) -> Result<(), E> {
+) -> Result<PortfolioLedger, E> {
     predecessor
         .qualify_ledger_handoff(successor)
         .map_err(|_| E::CapturedLedgerMismatch)?;
@@ -206,7 +206,16 @@ pub(crate) fn compare_restored_handoff(
     {
         return Err(E::ApplicationMismatch);
     }
-    Ok(())
+    Ok(ledger)
+}
+
+pub(crate) fn compare_restored_handoff(
+    predecessor: &CapturedObservations,
+    successor: &CapturedObservations,
+    instruments: &[Instrument],
+    fills: &[Fill],
+) -> Result<(), E> {
+    restore_handoff(predecessor, successor, instruments, fills).map(drop)
 }
 
 pub(crate) fn compare_applied_ledger(
