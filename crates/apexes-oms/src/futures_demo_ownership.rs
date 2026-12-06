@@ -5,13 +5,18 @@
 
 use std::time::Duration;
 
-use apexes_core::MarginMode;
+use apexes_core::{MarginMode, OrderId};
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::ConnectedDatabaseIdentity;
+use crate::store::{
+    REQUIRED_READ_ONLY_TABLES, REQUIRED_SEQUENCES, REQUIRED_TABLES, apply_schema_migrations_on,
+    futures_demo_order_evidence::{FuturesDemoOrderEvidence, read_order_evidence_on},
+    verify_existing_schema_on,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 // Same cooperating schema lock namespace as the existing inventory lease.
@@ -239,10 +244,7 @@ async fn relations(conn: &mut PgConnection) -> Result<Vec<String>, Error> {
         .fetch_all(conn).await.map_err(|_|Error::Schema)
 }
 
-async fn verify_schema(conn: &mut PgConnection) -> Result<(), Error> {
-    if relations(conn).await? != [TABLE] {
-        return Err(Error::Schema);
-    }
+async fn verify_owner_table(conn: &mut PgConnection) -> Result<(), Error> {
     // Check ordinary permanent table, exact column names/types/nullability,
     // singleton primary key and declared checks. This is a cooperating
     // application boundary, not attestation against a hostile DB owner.
@@ -263,6 +265,135 @@ async fn verify_schema(conn: &mut PgConnection) -> Result<(), Error> {
         .fetch_one(conn).await.map_err(|_|Error::Schema)?;
     if !valid {
         return Err(Error::Schema);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaMode {
+    OwnerOnly,
+    OwnedOmsReader,
+}
+
+fn expected_relations(mode: SchemaMode) -> Vec<String> {
+    let mut names = vec![TABLE.to_owned()];
+    if mode == SchemaMode::OwnedOmsReader {
+        names.extend(
+            REQUIRED_TABLES
+                .iter()
+                .chain(REQUIRED_READ_ONLY_TABLES)
+                .chain(REQUIRED_SEQUENCES)
+                .map(|name| (*name).to_owned()),
+        );
+    }
+    names.sort_unstable();
+    names
+}
+
+async fn verify_relations(conn: &mut PgConnection, mode: SchemaMode) -> Result<(), Error> {
+    if relations(conn).await? != expected_relations(mode) {
+        return Err(Error::Schema);
+    }
+    verify_owner_table(conn).await
+}
+
+async fn verify_schema_mode(conn: &mut PgConnection, mode: SchemaMode) -> Result<(), Error> {
+    verify_relations(conn, mode).await?;
+    if mode == SchemaMode::OwnedOmsReader {
+        let mut tx = conn.begin().await.map_err(|_| Error::Storage)?;
+        verify_existing_schema_on(&mut tx)
+            .await
+            .map_err(|_| Error::Schema)?;
+        tx.rollback().await.map_err(|_| Error::Storage)?;
+    }
+    Ok(())
+}
+
+/// The combined schema is a reader boundary, not the general Spot
+/// runtime role. No execution writes or sequence mutations yet.
+async fn verify_oms_reader_role(conn: &mut PgConnection) -> Result<(), Error> {
+    let names: Vec<&str> = REQUIRED_TABLES
+        .iter()
+        .chain(REQUIRED_READ_ONLY_TABLES)
+        .copied()
+        .collect();
+    let tables_ok:bool=sqlx::query_scalar(
+        "SELECT count(*)=$2 AND COALESCE(bool_and(
+            c.relkind='r' AND c.relpersistence='p' AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
+            AND NOT pg_catalog.pg_has_role(current_user,c.relowner,'MEMBER')
+            AND pg_catalog.has_table_privilege(current_user,c.oid,'SELECT')
+            AND NOT pg_catalog.has_table_privilege(current_user,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+            AND NOT pg_catalog.has_any_column_privilege(current_user,c.oid,'INSERT,UPDATE,REFERENCES')
+            AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal)
+            AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class=c.oid)
+            ),false)
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+         WHERE n.nspname=pg_catalog.current_schema() AND c.relname::text=ANY($1)")
+        .bind(&names).bind(names.len() as i64).fetch_one(&mut *conn).await.map_err(|_|Error::Role)?;
+    let sequences_ok: bool = sqlx::query_scalar(
+        "SELECT count(*)=$2 AND COALESCE(bool_and(
+            c.relkind='S' AND NOT pg_catalog.pg_has_role(current_user,c.relowner,'MEMBER')
+            AND NOT pg_catalog.has_sequence_privilege(current_user,c.oid,'USAGE,SELECT,UPDATE')
+            ),false)
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+         WHERE n.nspname=pg_catalog.current_schema() AND c.relname::text=ANY($1)",
+    )
+    .bind(REQUIRED_SEQUENCES)
+    .bind(REQUIRED_SEQUENCES.len() as i64)
+    .fetch_one(conn)
+    .await
+    .map_err(|_| Error::Role)?;
+    if !tables_ok || !sequences_ok {
+        return Err(Error::Role);
+    }
+    Ok(())
+}
+
+/// The legacy-compatible schema cannot adopt Spot or unrelated history.
+async fn verify_oms_scope(
+    conn: &mut PgConnection,
+    owner: &FuturesDemoOwner,
+    require_empty: bool,
+) -> Result<(), Error> {
+    let empty_aux: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM spot_inventory_owner)
+         AND NOT EXISTS(SELECT 1 FROM spot_parent_allocations)
+         AND NOT EXISTS(SELECT 1 FROM strategy_checkpoint_head)
+         AND NOT EXISTS(SELECT 1 FROM strategy_checkpoint_startup_claim)
+         AND NOT EXISTS(SELECT 1 FROM strategy_checkpoint_boundary)
+         AND NOT EXISTS(SELECT 1 FROM strategy_checkpoint_batch)
+         AND NOT EXISTS(SELECT 1 FROM strategy_checkpoint_batch_members)
+         AND NOT EXISTS(SELECT 1 FROM strategy_coherent_startup_claim)
+         AND NOT EXISTS(SELECT 1 FROM account_capital_state)
+         AND NOT EXISTS(SELECT 1 FROM account_capital_journal)
+         AND NOT EXISTS(SELECT 1 FROM oms_pre_trade_risk_refusals)",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|_| Error::Schema)?;
+    if !empty_aux {
+        return Err(Error::Recovery);
+    }
+    let valid: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM orders WHERE
+           $1 OR symbol<>$2 OR venue<>'Binance' OR asset_class<>'Perpetual'
+           OR leverage IS DISTINCT FROM $3 OR margin_mode IS DISTINCT FROM $4
+           OR ems_parent_id IS NOT NULL OR ems_dispatch_id IS NOT NULL
+           OR parent_allocation_id IS NOT NULL OR reserved_amount IS NOT NULL
+           OR reservation_breached)
+         AND NOT EXISTS(SELECT 1 FROM fills f LEFT JOIN orders o ON o.id=f.order_id
+           WHERE $1 OR o.id IS NULL OR f.symbol<>o.symbol OR f.venue<>o.venue
+           OR f.side<>o.side OR f.fee_currency IS DISTINCT FROM 'USDT')",
+    )
+    .bind(require_empty)
+    .bind(&owner.symbol)
+    .bind(Decimal::from(owner.leverage))
+    .bind(format!("{:?}", owner.margin_mode))
+    .fetch_one(conn)
+    .await
+    .map_err(|_| Error::Schema)?;
+    if !valid {
+        return Err(Error::Recovery);
     }
     Ok(())
 }
@@ -344,6 +475,26 @@ pub async fn provision_futures_demo_owner(
     expected: &ConnectedDatabaseIdentity,
     owner: &FuturesDemoOwner,
 ) -> Result<(), Error> {
+    provision_with_mode(url, expected, owner, SchemaMode::OwnerOnly).await
+}
+
+/// Explicit combined provisioning, only into the empty canonical schema.
+/// Owner marker and checksum-pinned OMS migrations commit atomically.
+/// No automatic upgrade or adoption of an existing owner-only schema.
+pub async fn provision_futures_demo_owner_with_oms(
+    url: &str,
+    expected: &ConnectedDatabaseIdentity,
+    owner: &FuturesDemoOwner,
+) -> Result<(), Error> {
+    provision_with_mode(url, expected, owner, SchemaMode::OwnedOmsReader).await
+}
+
+async fn provision_with_mode(
+    url: &str,
+    expected: &ConnectedDatabaseIdentity,
+    owner: &FuturesDemoOwner,
+    mode: SchemaMode,
+) -> Result<(), Error> {
     tokio::time::timeout(TIMEOUT,async {
         let mut conn=connected(url,expected,owner).await?;
         let mut tx=conn.begin().await.map_err(|_|Error::Storage)?;
@@ -353,7 +504,10 @@ pub async fn provision_futures_demo_owner(
         sqlx::query("INSERT INTO futures_demo_owner(singleton,credential_sha256,owner_sha256,epoch,phase,session_id)
                     VALUES(TRUE,$1,$2,0,'idle',NULL)")
             .bind(&owner.credential_sha256).bind(owner.digest()).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
-        verify_schema(&mut tx).await?;
+        if mode==SchemaMode::OwnedOmsReader {
+            apply_schema_migrations_on(&mut tx).await.map_err(|_|Error::Schema)?;
+        }
+        verify_relations(&mut tx,mode).await?;
         tx.commit().await.map_err(|_|Error::Storage)
     }).await.map_err(|_|Error::Storage)?
 }
@@ -367,6 +521,7 @@ pub struct FuturesDemoOwnershipLease {
     session_id: Uuid,
     epoch: i64,
     phase: FuturesDemoOwnershipPhase,
+    schema_mode: SchemaMode,
     poisoned: bool,
 }
 
@@ -379,11 +534,34 @@ impl FuturesDemoOwnershipLease {
         expected: &ConnectedDatabaseIdentity,
         owner: &FuturesDemoOwner,
     ) -> Result<Self, Error> {
+        Self::claim_mode(url, expected, owner, SchemaMode::OwnerOnly).await
+    }
+
+    /// Claim the independently provisioned owner + OMS reader schema.
+    /// All history must be empty for a new idle claim.
+    pub async fn claim_with_oms(
+        url: &str,
+        expected: &ConnectedDatabaseIdentity,
+        owner: &FuturesDemoOwner,
+    ) -> Result<Self, Error> {
+        Self::claim_mode(url, expected, owner, SchemaMode::OwnedOmsReader).await
+    }
+
+    async fn claim_mode(
+        url: &str,
+        expected: &ConnectedDatabaseIdentity,
+        owner: &FuturesDemoOwner,
+        mode: SchemaMode,
+    ) -> Result<Self, Error> {
         tokio::time::timeout(TIMEOUT,async {
             let mut conn=connected(url,expected,owner).await?;
             try_lock(&mut conn,false).await?;
-            verify_schema(&mut conn).await?;
+            verify_schema_mode(&mut conn,mode).await?;
             verify_runtime_role(&mut conn).await?;
+            if mode==SchemaMode::OwnedOmsReader {
+                verify_oms_reader_role(&mut conn).await?;
+                verify_oms_scope(&mut conn,owner,true).await?;
+            }
             let row=owner_row(&mut conn,owner).await?;
             if row.phase!="idle"{return Err(Error::Recovery);}
             let epoch=row.epoch.checked_add(1).ok_or(Error::Recovery)?;
@@ -395,7 +573,7 @@ impl FuturesDemoOwnershipLease {
                 .execute(&mut conn).await.map_err(|_|Error::Storage)?;
             if updated.rows_affected()!=1 {return Err(Error::Lease);}
             Ok(Self{conn,expected:expected.clone(),owner:owner.clone(),session_id,epoch,
-                phase:FuturesDemoOwnershipPhase::Observing,poisoned:false})
+                phase:FuturesDemoOwnershipPhase::Observing,schema_mode:mode,poisoned:false})
         }).await.map_err(|_|Error::Storage)?
     }
 
@@ -415,8 +593,17 @@ impl FuturesDemoOwnershipLease {
     async fn verify_inner(&mut self) -> Result<(), Error> {
         verify_database(&mut self.conn, &self.expected, &self.owner).await?;
         verify_lock(&mut self.conn).await?;
-        verify_schema(&mut self.conn).await?;
+        verify_schema_mode(&mut self.conn, self.schema_mode).await?;
         verify_runtime_role(&mut self.conn).await?;
+        if self.schema_mode == SchemaMode::OwnedOmsReader {
+            verify_oms_reader_role(&mut self.conn).await?;
+            verify_oms_scope(
+                &mut self.conn,
+                &self.owner,
+                self.phase == FuturesDemoOwnershipPhase::Observing,
+            )
+            .await?;
+        }
         let row = owner_row(&mut self.conn, &self.owner).await?;
         if row.epoch != self.epoch
             || row.session_id != Some(self.session_id)
@@ -437,6 +624,44 @@ impl FuturesDemoOwnershipLease {
         let result = tokio::time::timeout(TIMEOUT, self.verify_inner())
             .await
             .map_err(|_| Error::Lease)?;
+        if result.is_ok() {
+            self.poisoned = false;
+        }
+        result
+    }
+
+    /// Read the exact durable OMS order prefix on the locked connection.
+    /// A missing row is not exchange absence. Only the combined product
+    /// schema and an armed boundary may supply this evidence.
+    /// Cancellation/ambiguity poisons the lease before another operation.
+    pub async fn read_oms_order_evidence(
+        &mut self,
+        id: OrderId,
+    ) -> Result<Option<FuturesDemoOrderEvidence>, Error> {
+        if self.poisoned
+            || self.schema_mode != SchemaMode::OwnedOmsReader
+            || self.phase != FuturesDemoOwnershipPhase::ExecutionUnresolved
+            || id.0.is_nil()
+        {
+            return Err(Error::Transition);
+        }
+        self.poisoned = true;
+        let result = tokio::time::timeout(TIMEOUT, async {
+            self.verify_inner().await?;
+            let evidence = read_order_evidence_on(
+                &mut self.conn,
+                id,
+                &self.owner.symbol,
+                self.owner.leverage,
+                self.owner.margin_mode,
+            )
+            .await
+            .map_err(|_| Error::Recovery)?;
+            self.verify_inner().await?;
+            Ok(evidence)
+        })
+        .await
+        .map_err(|_| Error::Lease)?;
         if result.is_ok() {
             self.poisoned = false;
         }
@@ -625,6 +850,45 @@ mod tests {
             .await;
         }
 
+        async fn provision_oms(&mut self) {
+            provision_futures_demo_owner_with_oms(
+                &self.migration_url,
+                &self.migration_identity,
+                &self.owner,
+            )
+            .await
+            .unwrap();
+            self.exec(format!(
+                "GRANT SELECT ON ALL TABLES IN SCHEMA {} TO {}",
+                self.schema, self.role
+            ))
+            .await;
+            self.exec(format!(
+                "GRANT UPDATE(epoch,phase,session_id) ON {}.{TABLE} TO {}",
+                self.schema, self.role
+            ))
+            .await;
+        }
+
+        async fn claim_oms(&self) -> Result<FuturesDemoOwnershipLease, Error> {
+            FuturesDemoOwnershipLease::claim_with_oms(
+                &self.runtime_url,
+                &self.runtime_identity,
+                &self.owner,
+            )
+            .await
+        }
+
+        async fn seed_order(&mut self, id: OrderId, asset_class: &str) {
+            // Test-only migration-principal fixture. The combined runtime
+            // role intentionally cannot insert these rows.
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO {}.orders(id,exchange_order_id,symbol,venue,asset_class,side,order_type,quantity,
+                 leverage,margin_mode,filled_quantity,status,created_at,updated_at,submission_state,reduce_only)
+                 VALUES($1,'42','BTCUSDT','Binance',$2,'Buy','Market',1,2,'Isolated',0,'New',NOW(),NOW(),'Accepted',FALSE)",self.schema
+            ))).bind(id.0).bind(asset_class).execute(&mut self.admin).await.unwrap();
+        }
+
         async fn exec(&mut self, command: String) {
             sqlx::query(sqlx::AssertSqlSafe(command))
                 .execute(&mut self.admin)
@@ -653,6 +917,153 @@ mod tests {
             self.exec(format!("DROP ROLE {}", self.role)).await;
             self.admin.close().await.unwrap();
         }
+    }
+
+    #[test]
+    fn combined_schema_uses_complete_migration_relations_not_a_spot_adoption() {
+        let expected = expected_relations(SchemaMode::OwnedOmsReader);
+        assert!(expected.windows(2).all(|pair| pair[0] < pair[1]));
+        for required in [
+            TABLE,
+            "orders",
+            "fills",
+            "oms_schema_migrations",
+            "fills_delivery_seq_seq",
+        ] {
+            assert!(expected.iter().any(|n| n == required));
+        }
+        assert_eq!(
+            expected_relations(SchemaMode::OwnerOnly),
+            vec![TABLE.to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn combined_provisioning_and_exclusive_reader_lease() {
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        assert!(matches!(f.claim().await, Err(Error::Schema)));
+        let mut lease = f.claim_oms().await.unwrap();
+        assert!(matches!(f.claim_oms().await, Err(Error::Busy)));
+        assert!(matches!(
+            lease.read_oms_order_evidence(OrderId(Uuid::new_v4())).await,
+            Err(Error::Transition)
+        ));
+        lease.verify().await.unwrap();
+        lease.finish_read_only().await.unwrap();
+        let again = f.claim_oms().await.unwrap();
+        assert_eq!(again.epoch(), 2);
+        again.finish_read_only().await.unwrap();
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn combined_provisioning_refuses_existing_owner_or_dirty_schema() {
+        let mut f = Fixture::new().await;
+        f.exec(format!("CREATE TABLE {}.orders(id uuid)", f.schema))
+            .await;
+        assert_eq!(
+            provision_futures_demo_owner_with_oms(
+                &f.migration_url,
+                &f.migration_identity,
+                &f.owner
+            )
+            .await,
+            Err(Error::Schema)
+        );
+        let absent: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NULL")
+            .bind(format!("{}.{TABLE}", f.schema))
+            .fetch_one(&mut f.admin)
+            .await
+            .unwrap();
+        assert!(absent);
+        f.exec(format!("DROP TABLE {}.orders", f.schema)).await;
+        f.provision().await;
+        assert_eq!(
+            provision_futures_demo_owner_with_oms(
+                &f.migration_url,
+                &f.migration_identity,
+                &f.owner
+            )
+            .await,
+            Err(Error::Schema)
+        );
+        assert!(matches!(f.claim_oms().await, Err(Error::Schema)));
+        f.claim().await.unwrap().finish_read_only().await.unwrap();
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn combined_reader_refuses_write_privilege_and_schema_drift() {
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.exec(format!(
+            "GRANT UPDATE(status) ON {}.orders TO {}",
+            f.schema, f.role
+        ))
+        .await;
+        assert!(matches!(f.claim_oms().await, Err(Error::Role)));
+        f.exec(format!(
+            "REVOKE UPDATE(status) ON {}.orders FROM {}",
+            f.schema, f.role
+        ))
+        .await;
+        let mut lease = f.claim_oms().await.unwrap();
+        f.exec(format!("CREATE TABLE {}.unrelated(id uuid)", f.schema))
+            .await;
+        assert_eq!(lease.verify().await, Err(Error::Schema));
+        f.exec(format!("DROP TABLE {}.unrelated", f.schema)).await;
+        assert_eq!(lease.verify().await, Err(Error::Lease));
+        drop(lease);
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn combined_claim_refuses_nonempty_legacy_inventory_or_order_history() {
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.exec(format!(
+            "INSERT INTO {}.spot_inventory_owner(singleton,owner) VALUES(TRUE,'legacy-spot')",
+            f.schema
+        ))
+        .await;
+        assert!(matches!(f.claim_oms().await, Err(Error::Recovery)));
+        f.exec(format!("DELETE FROM {}.spot_inventory_owner", f.schema))
+            .await;
+        let id = OrderId(Uuid::new_v4());
+        f.seed_order(id, "Perpetual").await;
+        assert!(matches!(f.claim_oms().await, Err(Error::Recovery)));
+        assert_eq!(f.row().await.phase, "idle");
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn combined_reader_uses_armed_lease_and_refuses_foreign_durable_rows() {
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        let mut lease = f.claim_oms().await.unwrap();
+        lease.mark_execution_unresolved().await.unwrap();
+        let id = OrderId(Uuid::new_v4());
+        assert!(lease.read_oms_order_evidence(id).await.unwrap().is_none());
+        f.seed_order(id, "Perpetual").await;
+        let evidence = lease.read_oms_order_evidence(id).await.unwrap().unwrap();
+        assert_eq!(evidence.order.id, id);
+        assert_eq!(evidence.order.exchange_order_id.as_deref(), Some("42"));
+        assert!(evidence.fills.is_empty());
+        f.seed_order(OrderId(Uuid::new_v4()), "Spot").await;
+        assert_eq!(
+            lease.read_oms_order_evidence(id).await,
+            Err(Error::Recovery)
+        );
+        assert_eq!(lease.verify().await, Err(Error::Lease));
+        drop(lease);
+        assert_eq!(f.row().await.phase, "execution_unresolved");
+        f.cleanup().await;
     }
 
     #[tokio::test]

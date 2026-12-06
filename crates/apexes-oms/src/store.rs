@@ -44,7 +44,11 @@ mod migrations;
 #[path = "parent_capital.rs"]
 mod parent_capital;
 use crate::schema::{FillRow, OrderRow};
-pub(crate) use migrations::{apply_schema_migrations, verify_existing_schema, verify_runtime_role};
+pub(crate) use migrations::{
+    REQUIRED_READ_ONLY_TABLES, REQUIRED_SEQUENCES, REQUIRED_TABLES, apply_schema_migrations,
+    apply_schema_migrations_on, verify_existing_schema, verify_existing_schema_on,
+    verify_runtime_role,
+};
 pub use migrations::{
     parse_runtime_role_setting, postgres_runtime_role_required, verify_runtime_role_for_objects,
 };

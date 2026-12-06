@@ -114,7 +114,7 @@ const MIGRATIONS: &[Migration] = &[
     },
 ];
 
-const REQUIRED_TABLES: &[&str] = &[
+pub(crate) const REQUIRED_TABLES: &[&str] = &[
     "orders",
     "fills",
     "spot_inventory_owner",
@@ -130,7 +130,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "strategy_coherent_startup_claim",
 ];
 
-const REQUIRED_READ_ONLY_TABLES: &[&str] = &["oms_schema_migrations"];
+pub(crate) const REQUIRED_READ_ONLY_TABLES: &[&str] = &["oms_schema_migrations"];
 
 const REQUIRED_INDEXES: &[&str] = &[
     "idx_orders_exchange_order_id",
@@ -145,7 +145,8 @@ const REQUIRED_INDEXES: &[&str] = &[
     "idx_oms_pre_trade_risk_refusals_time",
 ];
 
-const REQUIRED_SEQUENCES: &[&str] = &["oms_terminal_delivery_seq", "fills_delivery_seq_seq"];
+pub(crate) const REQUIRED_SEQUENCES: &[&str] =
+    &["oms_terminal_delivery_seq", "fills_delivery_seq_seq"];
 
 const REQUIRED_CONSTRAINTS: &[&str] = &[
     "orders_reduce_only_scope_check",
@@ -491,9 +492,17 @@ async fn verify_schema(transaction: &mut Transaction<'_, Postgres>) -> Result<()
 /// Verify the immutable OMS schema without attempting DDL or migration.
 pub(crate) async fn verify_existing_schema(pool: &PgPool) -> Result<(), OmsError> {
     let mut transaction = pool.begin().await?;
+    verify_existing_schema_on(&mut transaction).await?;
+    transaction.rollback().await?;
+    Ok(())
+}
+
+pub(crate) async fn verify_existing_schema_on(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<(), OmsError> {
     let rows: Vec<(i32, String, Vec<u8>)> =
         sqlx::query_as("SELECT version,name,checksum FROM oms_schema_migrations ORDER BY version")
-            .fetch_all(&mut *transaction)
+            .fetch_all(&mut **transaction)
             .await?;
     if rows.len() != MIGRATIONS.len()
         || rows.iter().zip(MIGRATIONS).any(|(row, migration)| {
@@ -504,8 +513,7 @@ pub(crate) async fn verify_existing_schema(pool: &PgPool) -> Result<(), OmsError
     {
         return Err(invalid("OMS runtime schema migration ledger refused"));
     }
-    verify_schema(&mut transaction).await?;
-    transaction.rollback().await?;
+    verify_schema(transaction).await?;
     Ok(())
 }
 
@@ -657,16 +665,26 @@ pub async fn verify_runtime_role_for_objects(
 /// idempotent baseline; versioned databases must match the pinned checksums.
 pub(crate) async fn apply_schema_migrations(pool: &PgPool) -> Result<(), OmsError> {
     let mut transaction = pool.begin().await?;
+    apply_schema_migrations_on(&mut transaction).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Apply the same immutable migrations inside the caller's transaction.
+/// Used for atomic creation of a new product-owned schema.
+pub(crate) async fn apply_schema_migrations_on(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<(), OmsError> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()), $1)")
         .bind(OMS_SCHEMA_LOCK_KEY)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
     sqlx::query(OMS_SCHEMA_MIGRATIONS_TABLE_DDL)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
     let applied: Vec<(i32, String, Vec<u8>)> =
         sqlx::query_as("SELECT version,name,checksum FROM oms_schema_migrations ORDER BY version")
-            .fetch_all(&mut *transaction)
+            .fetch_all(&mut **transaction)
             .await?;
     if applied.len() > MIGRATIONS.len()
         || applied
@@ -691,17 +709,16 @@ pub(crate) async fn apply_schema_migrations(pool: &PgPool) -> Result<(), OmsErro
     }
     for migration in MIGRATIONS.iter().skip(applied.len()) {
         for statement in migration.statements {
-            sqlx::query(*statement).execute(&mut *transaction).await?;
+            sqlx::query(*statement).execute(&mut **transaction).await?;
         }
         sqlx::query("INSERT INTO oms_schema_migrations(version,name,checksum) VALUES($1,$2,$3)")
             .bind(migration.version)
             .bind(migration.name)
             .bind(migration_checksum(migration).as_slice())
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await?;
     }
-    verify_schema(&mut transaction).await?;
-    transaction.commit().await?;
+    verify_schema(transaction).await?;
     Ok(())
 }
 

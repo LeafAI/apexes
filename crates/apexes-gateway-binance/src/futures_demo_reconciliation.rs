@@ -9,6 +9,7 @@ use std::time::Duration;
 use apexes_core::{Order, OrderId, OrderStatus, OrderType, Side};
 use apexes_oms::{
     OrderStore,
+    futures_demo_ownership::{FuturesDemoOwnershipLease, FuturesDemoOwnershipPhase},
     store::futures_demo_order_evidence::{FuturesDemoOrderEvidence, MAX_FUTURES_DEMO_TRADES},
 };
 use chrono::{TimeZone, Utc};
@@ -405,6 +406,35 @@ fn reconcile(
     })
 }
 
+enum EvidenceSource<'a> {
+    Unbound(&'a OrderStore),
+    Owned(&'a mut FuturesDemoOwnershipLease),
+}
+
+impl EvidenceSource<'_> {
+    async fn read(
+        &mut self,
+        id: OrderId,
+        policy: &DemoStartupPolicy,
+    ) -> Result<Option<FuturesDemoOrderEvidence>, Error> {
+        match self {
+            Self::Unbound(store) => store
+                .futures_demo_order_evidence(
+                    id,
+                    &policy.symbol,
+                    policy.leverage,
+                    policy.margin_mode,
+                )
+                .await
+                .map_err(|_| Error::Durable),
+            Self::Owned(lease) => lease
+                .read_oms_order_evidence(id)
+                .await
+                .map_err(|_| Error::Durable),
+        }
+    }
+}
+
 impl BinanceFuturesDemoAccount {
     /// Reconcile a private order observation against independently read
     /// durable local identity, two matching authenticated order reads and
@@ -422,6 +452,50 @@ impl BinanceFuturesDemoAccount {
         store: &OrderStore,
         observation: &DemoPrivateObservation,
     ) -> Result<DemoReconciledOrder, Error> {
+        self.reconcile_private_order_with_source(
+            scope,
+            policy,
+            EvidenceSource::Unbound(store),
+            observation,
+        )
+        .await
+    }
+
+    /// The product-owned counterpart reads both durable prefixes on the
+    /// actual leased connection, checking ownership and catalog identity
+    /// before and after each read. It never adopts a caller-selected pool.
+    pub async fn reconcile_private_order_owned(
+        &self,
+        scope: &DemoUserScope,
+        policy: &DemoStartupPolicy,
+        configuration_sha256: &str,
+        lease: &mut FuturesDemoOwnershipLease,
+        observation: &DemoPrivateObservation,
+    ) -> Result<DemoReconciledOrder, Error> {
+        let owner = self
+            .ownership_identity(policy, configuration_sha256)
+            .map_err(|_| Error::Scope)?;
+        if lease.owner() != &owner
+            || lease.phase() != FuturesDemoOwnershipPhase::ExecutionUnresolved
+        {
+            return Err(Error::Scope);
+        }
+        self.reconcile_private_order_with_source(
+            scope,
+            policy,
+            EvidenceSource::Owned(lease),
+            observation,
+        )
+        .await
+    }
+
+    async fn reconcile_private_order_with_source(
+        &self,
+        scope: &DemoUserScope,
+        policy: &DemoStartupPolicy,
+        mut source: EvidenceSource<'_>,
+        observation: &DemoPrivateObservation,
+    ) -> Result<DemoReconciledOrder, Error> {
         if !scope.matches_identity(&policy.symbol, policy.margin_mode, &self.fingerprint) {
             return Err(Error::Scope);
         }
@@ -436,8 +510,7 @@ impl BinanceFuturesDemoAccount {
             return Err(Error::Observation);
         }
         tokio::time::timeout(DEADLINE,async{
-            let local=store.futures_demo_order_evidence(OrderId(id),&policy.symbol,policy.leverage,policy.margin_mode)
-                .await.map_err(|_|Error::Durable)?.ok_or(Error::Unknown)?;
+            let local=source.read(OrderId(id),policy).await?.ok_or(Error::Unknown)?;
             let query=|timestamp|format!("symbol={}&origClientOrderId={id}&timestamp={timestamp}&recvWindow=5000",policy.symbol);
             let first:OrderWire=self.read_signed_query("/fapi/v1/order",query)
                 .await.map_err(Error::Remote)?;
@@ -450,8 +523,7 @@ impl BinanceFuturesDemoAccount {
                 .await.map_err(Error::Remote)?;
             let second=remote_order(second,&local.order,Utc::now().timestamp_millis())?;
             if first!=second{return Err(Error::Changed);}
-            let after=store.futures_demo_order_evidence(OrderId(id),&policy.symbol,policy.leverage,policy.margin_mode)
-                .await.map_err(|_|Error::Durable)?.ok_or(Error::Changed)?;
+            let after=source.read(OrderId(id),policy).await?.ok_or(Error::Changed)?;
             if local!=after{return Err(Error::Changed);}
             reconcile(&local,second,trades,observation)
         }).await.map_err(|_|Error::Timeout)?
