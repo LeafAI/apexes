@@ -123,6 +123,8 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_setup.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_bundle_futures_demo_setup.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_demo_native.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_package_futures_demo_macos.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_select_futures_demo_macos_ci.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_bundle_futures_demo_evidence.py -v
       - name: Test independent public observation clock qualification
         run: python3 -m unittest discover -s scripts -p test_qualify_public_observation_clock.py -v
@@ -594,13 +596,90 @@ jobs:
           cache-from: type=gha,scope=gateway
           cache-to: type=gha,mode=max,scope=gateway
 
+  # Use the same workflow run, not a second PR-triggered workflow.
+  # Ordinary PRs and master pushes do not need an expensive macOS rebuild.
+  native-selection:
+    runs-on: ubuntu-latest
+    outputs:
+      required: ${{ steps.select.outputs.required }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select native Futures demo qualification
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" != pull_request ]]; then
+            echo "required=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Default PR checkout is the tested merge commit. Its first parent
+          # is the base; compare the exact candidate tree, not a stale head.
+          git rev-parse --verify HEAD^1 >/dev/null
+          git rev-parse --verify HEAD^2 >/dev/null
+          git diff --name-only -z --no-renames HEAD^1 HEAD -- > "$RUNNER_TEMP/native-changes"
+          python3 -B scripts/select_futures_demo_macos_ci.py "$RUNNER_TEMP/native-changes" >> "$GITHUB_OUTPUT"
+
+  native-macos:
+    name: Native macOS (${{ matrix.arch }})
+    needs: native-selection
+    if: ${{ needs.native-selection.outputs.required == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: futures-demo-macos-${{ matrix.arch }}
+      - name: Test native installation and artifact boundaries
+        run: |
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_demo_native.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_package_futures_demo_macos.py -v
+      - name: Build and qualify actual native operator
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          cargo build --locked -p apexes-engine --bin futures-demo-operator
+          python3 -B scripts/qualify_futures_demo_macos.py \
+            --binary target/debug/futures-demo-operator --architecture "$ARCH" \
+            --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            --output "$RUNNER_TEMP/futures-demo-native"
+      - name: Retain native operator test artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: futures-demo-macos-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/futures-demo-native/futures-demo-operator.tar
+            ${{ runner.temp }}/futures-demo-native/receipt.json
+          if-no-files-found: error
+          retention-days: 14
+
   # Stable required check for the master ruleset. Always evaluate upstream
   # results, including failed, cancelled or skipped jobs; never accept a
   # green aggregate unless every required job actually succeeded.
   ci-checks:
     name: CI Checks
     runs-on: ubuntu-latest
-    needs: [lint, test, docker]
+    needs: [lint, test, docker, native-selection, native-macos]
     if: ${{ always() }}
     steps:
       - name: Require all CI jobs to succeed
@@ -608,9 +687,20 @@ jobs:
           LINT_RESULT: ${{ needs.lint.result }}
           TEST_RESULT: ${{ needs.test.result }}
           DOCKER_RESULT: ${{ needs.docker.result }}
+          NATIVE_SELECTION_RESULT: ${{ needs.native-selection.result }}
+          NATIVE_REQUIRED: ${{ needs.native-selection.outputs.required }}
+          NATIVE_RESULT: ${{ needs.native-macos.result }}
         run: |
           printf 'lint=%s test=%s docker=%s\n' "$LINT_RESULT" "$TEST_RESULT" "$DOCKER_RESULT"
-          test "$LINT_RESULT" = success && test "$TEST_RESULT" = success && test "$DOCKER_RESULT" = success
+          set -euo pipefail
+          test "$LINT_RESULT" = success
+          test "$TEST_RESULT" = success
+          test "$DOCKER_RESULT" = success
+          test "$NATIVE_SELECTION_RESULT" = success
+          case "$NATIVE_REQUIRED:$NATIVE_RESULT" in
+            true:success|false:skipped) ;;
+            *) echo "Required native macOS qualification did not succeed"; exit 1 ;;
+          esac
       - uses: actions/checkout@v4
       - name: Download PostgreSQL receipt from this workflow run
         uses: actions/download-artifact@v4
