@@ -45,6 +45,8 @@ enum Action {
     Observe { config: PathBuf },
     /// Validate exact plan and execution selection offline, without credentials or ownership.
     PrepareExecute(execute::ExecuteArgs),
+    /// Inspect the selected runtime claim prerequisites without a durable claim or venue access.
+    CheckRuntime(execute::ExecuteArgs),
     /// Explicit bounded strategy execution on the isolated demo product.
     Execute(execute::ExecuteArgs),
 }
@@ -146,6 +148,7 @@ async fn run(action: Action) -> Result<u8, String> {
             )
         }
         Action::PrepareExecute(args) => return execute::prepare(args).await,
+        Action::CheckRuntime(args) => return execute::check_runtime(args).await,
         Action::Execute(args) => return execute::run(args).await,
     }?;
     Ok(0)

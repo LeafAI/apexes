@@ -15,7 +15,9 @@ use apexes_gateway_binance::futures_demo_account::{
     dispatch::{DemoDispatchSession, DemoOperatorState},
 };
 use apexes_market_data::futures_demo_relay::BinanceFuturesDemoRelayProvider;
-use apexes_oms::futures_demo_ownership::FuturesDemoOwnershipLease;
+use apexes_oms::futures_demo_ownership::{
+    FuturesDemoOwnershipLease, preflight_futures_demo_runtime,
+};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -511,6 +513,37 @@ pub(super) async fn prepare(args: ExecuteArgs) -> Result<u8, String> {
     Ok(0)
 }
 
+fn runtime_preflight_report(identity: &Identity, observed_idle_epoch: i64) -> Value {
+    json!({
+        "runtime_preflight_version": REPORT_VERSION,
+        "identity": identity.json(),
+        "observed_idle_epoch": observed_idle_epoch,
+        "runtime_claim_prerequisites_observed": true,
+        "read_only_database_inspection": true,
+        "ownership_reserved": false,
+        "strategy_execution_enabled": false,
+        "exchange_state_verified": false,
+        "authenticated_demo_qualification_claimed": false,
+        "ownership_release_authorized": false,
+        "automatic_restart_allowed": false,
+    })
+}
+
+pub(super) async fn check_runtime(args: ExecuteArgs) -> Result<u8, String> {
+    let (_, selected, identity) = admission(&args).await?;
+    // No migration URL, exchange credential or relay token is consulted.
+    let url = required(RUNTIME_URL)?;
+    let evidence =
+        preflight_futures_demo_runtime(&url, &selected.runtime_database, &selected.owner)
+            .await
+            .map_err(|e| e.to_string())?;
+    print(runtime_preflight_report(
+        &identity,
+        evidence.observed_idle_epoch,
+    ))?;
+    Ok(0)
+}
+
 pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
     let (limits, selected, identity) = admission(&args).await?;
     let choice = FeedChoice::read(&args)?;
@@ -730,6 +763,41 @@ mod tests {
             plan_sha256: "d".repeat(64),
             market_source: "direct",
             contract: ExecutionContract::from_args(&parse(arguments())),
+        }
+    }
+
+    #[test]
+    fn runtime_preflight_receipt_is_not_an_execution_or_recovery_authorization() {
+        let identity = identity();
+        for epoch in [0, 1, i64::MAX - 1] {
+            let receipt = runtime_preflight_report(&identity, epoch);
+            assert_eq!(receipt["runtime_preflight_version"], REPORT_VERSION);
+            assert_eq!(receipt["identity"], identity.json());
+            assert_eq!(receipt["observed_idle_epoch"], epoch);
+            assert_eq!(receipt["runtime_claim_prerequisites_observed"], true);
+            assert_eq!(receipt["read_only_database_inspection"], true);
+            for field in [
+                "ownership_reserved",
+                "strategy_execution_enabled",
+                "exchange_state_verified",
+                "authenticated_demo_qualification_claimed",
+                "ownership_release_authorized",
+                "automatic_restart_allowed",
+            ] {
+                assert_eq!(receipt[field], false, "{field}");
+            }
+            for field in [
+                "session_id",
+                "ownership_claimed",
+                "stop_reason",
+                "counts",
+                "exit_code",
+                "last_local_snapshot",
+                "read_only_lease_released",
+            ] {
+                assert!(receipt.get(field).is_none(), "{field}");
+            }
+            assert_eq!(receipt.as_object().unwrap().len(), 11);
         }
     }
 
