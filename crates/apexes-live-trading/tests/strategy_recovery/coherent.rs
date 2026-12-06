@@ -19551,7 +19551,7 @@ fn receipt_bound_successor_requalifies_two_preserved_runs_and_rejects_late_closi
     // paired retained/reset handoff qualification below.
     std::thread::Builder::new()
         .name("receipt-bound-successor".into())
-        .stack_size(32 * 1024 * 1024)
+        .stack_size(64 * 1024 * 1024)
         .spawn(|| {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
