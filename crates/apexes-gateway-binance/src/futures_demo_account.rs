@@ -452,6 +452,8 @@ pub struct BinanceFuturesDemoAccount {
     api_key: HeaderValue,
     secret: String,
     fingerprint: String,
+    #[cfg(test)]
+    fixture_host: Option<String>,
 }
 
 impl BinanceFuturesDemoAccount {
@@ -481,7 +483,19 @@ impl BinanceFuturesDemoAccount {
             api_key: header,
             secret: api_secret,
             fingerprint,
+            #[cfg(test)]
+            fixture_host: None,
         })
+    }
+
+    // Release builds have no configurable origin. Only the in-crate
+    // offline fixture can install a numeric loopback HTTP origin.
+    fn host(&self) -> &str {
+        #[cfg(test)]
+        if let Some(host) = &self.fixture_host {
+            return host;
+        }
+        HOST
     }
 
     async fn get<T: DeserializeOwned>(
@@ -489,7 +503,7 @@ impl BinanceFuturesDemoAccount {
         path: &str,
         signed_query: Option<&str>,
     ) -> Result<T, DemoAccountError> {
-        let mut url = format!("{HOST}{path}");
+        let mut url = format!("{}{path}", self.host());
         if let Some(query) = signed_query {
             url.push('?');
             url.push_str(query);

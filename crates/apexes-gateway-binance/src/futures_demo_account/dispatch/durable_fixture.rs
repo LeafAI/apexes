@@ -1,0 +1,754 @@
+//! Test-only REST and real PostgreSQL fixture. No Binance network requests.
+use super::*;
+use apexes_core::AssetClass;
+use apexes_oms::{
+    OrderStore, futures_demo_ownership::provision_futures_demo_owner_with_oms,
+    store::ConnectedDatabaseIdentity,
+};
+use apexes_strategy::OrderRouting;
+use rust_decimal_macros::dec;
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection};
+use std::sync::{Arc, Mutex};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::path_regex};
+
+const SECRET: &str = "OfflineDemoSecretFixture1234";
+const STRATEGY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const EXCHANGE_ID: i64 = 42;
+
+fn limits() -> DemoDispatchLimits {
+    DemoDispatchLimits::new(dec!(150), dec!(250), dec!(0.01)).unwrap()
+}
+fn policy() -> DemoStartupPolicy {
+    DemoStartupPolicy::new("BTCUSDT", 2, MarginMode::Isolated, dec!(10)).unwrap()
+}
+fn intent() -> OrderIntent {
+    OrderIntent {
+        symbol: "BTCUSDT".into(),
+        venue: Venue::Binance,
+        asset_class: AssetClass::Perpetual,
+        side: Side::Buy,
+        order_type: OrderType::Market,
+        quantity: dec!(0.1),
+        price: None,
+        stop_price: None,
+        leverage: Some(dec!(2)),
+        margin_mode: Some(MarginMode::Isolated),
+        reduce_only: false,
+        routing: OrderRouting::Fixed,
+        execution_algo: None,
+    }
+}
+fn exchange_info() -> Value {
+    json!({"symbols":[{"symbol":"BTCUSDT","pair":"BTCUSDT","contractType":"PERPETUAL","status":"TRADING",
+        "baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT","orderTypes":["LIMIT","MARKET"],
+        "timeInForce":["GTC"],"marketTakeBound":"0.30","filters":[
+        {"filterType":"PRICE_FILTER","minPrice":"0.1","maxPrice":"1000000","tickSize":"0.1"},
+        {"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"100","stepSize":"0.001"},
+        {"filterType":"MARKET_LOT_SIZE","minQty":"0.001","maxQty":"10","stepSize":"0.001"},
+        {"filterType":"MIN_NOTIONAL","notional":"5"},{"filterType":"PERCENT_PRICE","multiplierUp":"1.10","multiplierDown":"0.90"},
+        {"filterType":"MAX_NUM_ORDERS","limit":100}]}]})
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Flat,
+    New,
+    Partial,
+    Filled,
+    Cancelled,
+}
+struct Exchange {
+    phase: Phase,
+    client_id: Option<Uuid>,
+    created_ms: i64,
+    update_ms: i64,
+    partial_ms: i64,
+    posts: u32,
+    deletes: u32,
+    ambiguous_post: bool,
+    ambiguous_delete: bool,
+    wrong_wallet: bool,
+    altered_prefix: bool,
+    paths: Vec<String>,
+}
+impl Default for Exchange {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Flat,
+            client_id: None,
+            created_ms: 0,
+            update_ms: 0,
+            partial_ms: 0,
+            posts: 0,
+            deletes: 0,
+            ambiguous_post: false,
+            ambiguous_delete: false,
+            wrong_wallet: false,
+            altered_prefix: false,
+            paths: Vec::new(),
+        }
+    }
+}
+impl Exchange {
+    fn advance(&mut self, phase: Phase) {
+        if self.phase == phase {
+            return;
+        }
+        self.phase = phase;
+        self.update_ms = Utc::now().timestamp_millis().max(self.update_ms);
+        if phase == Phase::Partial {
+            self.partial_ms = self.update_ms;
+        }
+    }
+    fn executed(&self) -> &'static str {
+        match self.phase {
+            Phase::Partial => "0.04",
+            Phase::Filled => "0.1",
+            _ => "0",
+        }
+    }
+    fn order(&self) -> Value {
+        json!({"symbol":"BTCUSDT","orderId":EXCHANGE_ID,"clientOrderId":self.client_id.unwrap(),"side":"BUY",
+            "type":"MARKET","origType":"MARKET","positionSide":"BOTH","reduceOnly":false,"closePosition":false,
+            "origQty":"0.1","price":"0","stopPrice":"0","executedQty":self.executed(),
+            "status":match self.phase { Phase::New=>"NEW", Phase::Partial=>"PARTIALLY_FILLED", Phase::Filled=>"FILLED",Phase::Cancelled=>"CANCELED",Phase::Flat=>panic!("no order") },
+            "time":self.created_ms,"updateTime":self.update_ms})
+    }
+    fn trades(&self) -> Value {
+        let mut rows = Vec::new();
+        if matches!(self.phase, Phase::Partial | Phase::Filled) {
+            rows.push(json!({"id":1,"orderId":EXCHANGE_ID,"symbol":"BTCUSDT","side":"BUY","positionSide":"BOTH",
+                "qty":"0.04","price":"1000","commission":if self.altered_prefix {"0.05"}else{"0.04"},"commissionAsset":"USDT","realizedPnl":"0","time":self.partial_ms}));
+        }
+        if self.phase == Phase::Filled {
+            rows.push(json!({"id":2,"orderId":EXCHANGE_ID,"symbol":"BTCUSDT","side":"BUY","positionSide":"BOTH",
+                "qty":"0.06","price":"1000","commission":"0.06","commissionAsset":"USDT","realizedPnl":"0","time":self.update_ms}));
+        }
+        json!(rows)
+    }
+    fn account(&self) -> Value {
+        let (wallet, available, initial, maint, positions) = if self.phase == Phase::Filled {
+            (
+                if self.wrong_wallet { "199.89" } else { "199.9" },
+                "149.9",
+                "50",
+                "1",
+                json!([{"symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"0.1",
+                "isolatedMargin":"50","isolatedWallet":"50","initialMargin":"50","maintMargin":"1","notional":"100","unrealizedProfit":"0"}]),
+            )
+        } else {
+            ("200", "200", "0", "0", json!([]))
+        };
+        json!({"totalWalletBalance":wallet,"totalMarginBalance":wallet,"availableBalance":available,"totalInitialMargin":initial,
+            "totalMaintMargin":maint,"totalPositionInitialMargin":initial,"totalOpenOrderInitialMargin":"0","totalUnrealizedProfit":"0","totalCrossUnPnl":"0",
+            "assets":[{"asset":"USDT","walletBalance":wallet,"marginBalance":wallet,"availableBalance":available,"unrealizedProfit":"0",
+            "initialMargin":initial,"maintMargin":maint,"positionInitialMargin":initial,"openOrderInitialMargin":"0","crossUnPnl":"0"}],"positions":positions})
+    }
+    fn risk(&self) -> Value {
+        if self.phase == Phase::Filled {
+            json!([{"symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"0.1","notional":"100",
+            "isolatedWallet":"50","isolatedMargin":"50","initialMargin":"50","maintMargin":"1","positionInitialMargin":"50",
+            "openOrderInitialMargin":"0","unRealizedProfit":"0"}])
+        } else {
+            json!([])
+        }
+    }
+}
+#[derive(Clone)]
+struct VenueFixture {
+    key: String,
+    exchange: Arc<Mutex<Exchange>>,
+}
+fn field<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .filter_map(|entry| entry.split_once('='))
+        .find_map(|(k, v)| (k == name).then_some(v))
+}
+impl Respond for VenueFixture {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let path = request.url.path();
+        let method = request.method.as_str();
+        let mut state = self.exchange.lock().unwrap();
+        state.paths.push(format!("{method} {path}"));
+        let query = if method == "POST" {
+            std::str::from_utf8(&request.body).unwrap()
+        } else {
+            request.url.query().unwrap_or("")
+        };
+        if !matches!(
+            path,
+            "/fapi/v1/time" | "/fapi/v1/exchangeInfo" | "/fapi/v1/premiumIndex"
+        ) {
+            let Some((unsigned, signature)) = query.rsplit_once("&signature=") else {
+                return ResponseTemplate::new(401);
+            };
+            if sign_query_string(SECRET, unsigned) != signature
+                || request
+                    .headers
+                    .get("x-mbx-apikey")
+                    .and_then(|v| v.to_str().ok())
+                    != Some(self.key.as_str())
+                || field(unsigned, "recvWindow") != Some("5000")
+            {
+                return ResponseTemplate::new(401);
+            }
+        } else if request.headers.contains_key("x-mbx-apikey") {
+            return ResponseTemplate::new(400);
+        }
+        let response = match (method, path) {
+            ("GET", "/fapi/v1/time") => json!({"serverTime":Utc::now().timestamp_millis()}),
+            ("GET", "/fapi/v1/exchangeInfo") => exchange_info(),
+            ("GET", "/fapi/v1/premiumIndex") => {
+                json!({"symbol":"BTCUSDT","markPrice":"1000","time":Utc::now().timestamp_millis()})
+            }
+            ("GET", "/fapi/v1/accountConfig") => {
+                json!({"canTrade":true,"dualSidePosition":false,"multiAssetsMargin":false})
+            }
+            ("GET", "/fapi/v1/symbolConfig") => {
+                json!([{"symbol":"BTCUSDT","marginType":"ISOLATED","isAutoAddMargin":false,"leverage":2,"maxNotionalValue":"1000"}])
+            }
+            ("GET", "/fapi/v3/account") => state.account(),
+            ("GET", "/fapi/v3/positionRisk") => state.risk(),
+            ("GET", "/fapi/v1/openOrders" | "/fapi/v1/openAlgoOrders") => json!([]),
+            ("POST", "/fapi/v1/order") => {
+                state.posts += 1;
+                if state.phase != Phase::Flat
+                    || field(query, "symbol") != Some("BTCUSDT")
+                    || field(query, "side") != Some("BUY")
+                    || field(query, "positionSide") != Some("BOTH")
+                    || field(query, "quantity") != Some("0.1")
+                    || field(query, "reduceOnly") != Some("false")
+                    || field(query, "newOrderRespType") != Some("ACK")
+                {
+                    return ResponseTemplate::new(400);
+                }
+                state.client_id =
+                    field(query, "newClientOrderId").and_then(|s| Uuid::parse_str(s).ok());
+                if state.client_id.is_none() {
+                    return ResponseTemplate::new(400);
+                }
+                state.created_ms = Utc::now().timestamp_millis();
+                state.update_ms = state.created_ms;
+                state.phase = Phase::New;
+                if state.ambiguous_post {
+                    return ResponseTemplate::new(503);
+                }
+                state.order()
+            }
+            ("GET", "/fapi/v1/order") => {
+                if field(query, "origClientOrderId")
+                    != state.client_id.as_ref().map(|id| id.to_string()).as_deref()
+                    || field(query, "symbol") != Some("BTCUSDT")
+                {
+                    return ResponseTemplate::new(404);
+                }
+                state.order()
+            }
+            ("GET", "/fapi/v1/userTrades") => {
+                if field(query, "orderId") != Some("42")
+                    || field(query, "symbol") != Some("BTCUSDT")
+                {
+                    return ResponseTemplate::new(400);
+                }
+                state.trades()
+            }
+            ("DELETE", "/fapi/v1/order") => {
+                state.deletes += 1;
+                if state.phase != Phase::New
+                    || field(query, "orderId") != Some("42")
+                    || field(query, "origClientOrderId")
+                        != state.client_id.as_ref().map(|id| id.to_string()).as_deref()
+                {
+                    return ResponseTemplate::new(400);
+                }
+                state.advance(Phase::Cancelled);
+                if state.ambiguous_delete {
+                    return ResponseTemplate::new(503);
+                }
+                state.order()
+            }
+            _ => return ResponseTemplate::new(404),
+        };
+        ResponseTemplate::new(200).set_body_json(response)
+    }
+}
+
+struct Database {
+    admin: PgConnection,
+    schema: String,
+    role: String,
+    runtime_url: String,
+    runtime_identity: ConnectedDatabaseIdentity,
+    owner: FuturesDemoOwner,
+}
+impl Database {
+    async fn create(owner: FuturesDemoOwner) -> Self {
+        let url = std::env::var("APEXES_POST_TRADE_TEST_POSTGRES_URL")
+            .unwrap_or_else(|_| "postgres://apexes:apexes@localhost:5432/apexes".into());
+        let mut admin = PgConnection::connect(&url).await.unwrap();
+        let schema = owner.schema_name();
+        let role = format!("demo_fixture_{}", Uuid::new_v4().simple());
+        let password = Uuid::new_v4().simple().to_string();
+        let (_, host) = url.rsplit_once('@').expect("test URL requires userinfo");
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let migration_url = format!("{url}{sep}options=-csearch_path%3D{schema}");
+        let runtime_url =
+            format!("postgres://{role}:{password}@{host}{sep}options=-csearch_path%3D{schema}");
+        for command in [
+            format!("CREATE SCHEMA {schema}"),
+            format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"),
+            format!("GRANT USAGE ON SCHEMA {schema} TO {role}"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(command))
+                .execute(&mut admin)
+                .await
+                .unwrap();
+        }
+        let migration_identity = OrderStore::inspect_connected_database(&migration_url)
+            .await
+            .unwrap();
+        let runtime_identity = OrderStore::inspect_connected_database(&runtime_url)
+            .await
+            .unwrap();
+        provision_futures_demo_owner_with_oms(&migration_url, &migration_identity, &owner)
+            .await
+            .unwrap();
+        let mut db = Self {
+            admin,
+            schema,
+            role,
+            runtime_url,
+            runtime_identity,
+            owner,
+        };
+        let s = &db.schema;
+        let r = &db.role;
+        let grants = [
+            format!("GRANT SELECT ON ALL TABLES IN SCHEMA {s} TO {r}"),
+            format!("GRANT UPDATE(epoch,phase,session_id) ON {s}.futures_demo_owner TO {r}"),
+            format!(
+                "GRANT INSERT(id,symbol,venue,asset_class,side,order_type,quantity,price,leverage,margin_mode,filled_quantity,status,created_at,updated_at,submission_state,reduce_only) ON {s}.orders TO {r}"
+            ),
+            format!(
+                "GRANT UPDATE(exchange_order_id,status,filled_quantity,updated_at,submission_state,terminal_delivery_seq) ON {s}.orders TO {r}"
+            ),
+            format!(
+                "GRANT INSERT(id,order_id,exchange_trade_id,symbol,venue,side,price,quantity,fee,fee_currency,filled_at,futures_realized_pnl_usdt) ON {s}.fills TO {r}"
+            ),
+            format!(
+                "GRANT USAGE ON SEQUENCE {s}.oms_terminal_delivery_seq,{s}.fills_delivery_seq_seq TO {r}"
+            ),
+            format!(
+                "GRANT INSERT(singleton,owner_sha256,epoch,session_id,wallet_usdt,available_usdt,observed_at_ms) ON {s}.futures_demo_startup_baseline TO {r}"
+            ),
+        ];
+        for grant in grants {
+            db.exec(grant).await;
+        }
+        db
+    }
+    async fn exec(&mut self, sql: String) {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut self.admin)
+            .await
+            .unwrap();
+    }
+    async fn claim(&self) -> FuturesDemoOwnershipLease {
+        FuturesDemoOwnershipLease::claim_with_oms_baseline_writer(
+            &self.runtime_url,
+            &self.runtime_identity,
+            &self.owner,
+        )
+        .await
+        .unwrap()
+    }
+    async fn phase(&mut self) -> String {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT phase FROM {}.futures_demo_owner WHERE singleton",
+            self.schema
+        )))
+        .fetch_one(&mut self.admin)
+        .await
+        .unwrap()
+    }
+    async fn counts(&mut self) -> (i64, i64, i64) {
+        let sql = format!(
+            "SELECT (SELECT count(*) FROM {s}.orders),(SELECT count(*) FROM {s}.fills),(SELECT count(*) FROM {s}.futures_demo_startup_baseline)",
+            s = self.schema
+        );
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .fetch_one(&mut self.admin)
+            .await
+            .unwrap()
+    }
+    async fn cleanup(mut self) {
+        self.exec(format!("DROP SCHEMA {} CASCADE", self.schema))
+            .await;
+        self.exec(format!("DROP ROLE {}", self.role)).await;
+        self.admin.close().await.unwrap();
+    }
+}
+
+struct Fixture {
+    db: Database,
+    session: DemoDispatchSession,
+    sender: mpsc::Sender<DemoPrivateObservation>,
+    exchange: Arc<Mutex<Exchange>>,
+    _server: MockServer,
+}
+impl Fixture {
+    async fn start() -> Self {
+        let server = MockServer::start().await;
+        let key = format!("OfflineDemo{}", Uuid::new_v4().simple());
+        let exchange = Arc::new(Mutex::new(Exchange::default()));
+        Mock::given(path_regex("^/fapi/"))
+            .respond_with(VenueFixture {
+                key: key.clone(),
+                exchange: exchange.clone(),
+            })
+            .mount(&server)
+            .await;
+        let mut account = BinanceFuturesDemoAccount::new(key.clone(), SECRET.into()).unwrap();
+        // Test-only client/host; server is a numeric loopback address.
+        assert!(server.address().ip().is_loopback());
+        account.fixture_host = Some(server.uri());
+        account.client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .unwrap();
+        let config = limits().configuration_digest(STRATEGY).unwrap();
+        let db = Database::create(account.ownership_identity(&policy(), &config).unwrap()).await;
+        let mut lease = db.claim().await;
+        DemoDispatchSession::validate_start(&account, &policy(), &config, &mut lease)
+            .await
+            .unwrap();
+        let (sender, events) = mpsc::channel(64);
+        let pump = PrivatePump {
+            scope: DemoUserScope::new(&key, "BTCUSDT", MarginMode::Isolated).unwrap(),
+            events,
+            staged: None,
+            task: tokio::spawn(std::future::pending::<()>()),
+        };
+        let session =
+            DemoDispatchSession::start_observing(account, policy(), config, limits(), lease, pump)
+                .await
+                .unwrap();
+        Self {
+            db,
+            session,
+            sender,
+            exchange,
+            _server: server,
+        }
+    }
+    fn mutate(&self, f: impl FnOnce(&mut Exchange)) {
+        f(&mut self.exchange.lock().unwrap());
+    }
+    fn mutations(&self) -> (u32, u32) {
+        let state = self.exchange.lock().unwrap();
+        (state.posts, state.deletes)
+    }
+    async fn hint(
+        &mut self,
+        phase: Phase,
+        trade_id: i64,
+    ) -> Result<DemoSessionUpdate, DemoDispatchError> {
+        let (id, at) = {
+            let mut state = self.exchange.lock().unwrap();
+            state.advance(phase);
+            (state.client_id.unwrap(), state.update_ms)
+        };
+        self.sender
+            .send(DemoPrivateObservation {
+                event_ms: at,
+                transaction_ms: at,
+                event: DemoPrivateEvent::TradeHint {
+                    client_id: id,
+                    exchange_id: EXCHANGE_ID,
+                    trade_id,
+                },
+            })
+            .await
+            .unwrap();
+        self.session.stage_next_update().await.unwrap();
+        self.session.process_staged_update().await
+    }
+    async fn cleanup(self) {
+        drop(self.session);
+        drop(self.sender);
+        self.db.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL with role creation"]
+async fn partial_then_terminal_receipt_is_durable_and_replay_does_not_duplicate_fills() {
+    let mut f = Fixture::start().await;
+    assert_eq!(f.db.phase().await, "observing");
+    assert_eq!(f.db.counts().await, (0, 0, 0));
+    let DemoDispatchOutcome::Acknowledged {
+        order_id,
+        exchange_id,
+    } = f.session.dispatch(&intent()).await.unwrap()
+    else {
+        panic!("expected verified ACK")
+    };
+    assert_eq!(exchange_id, EXCHANGE_ID);
+    assert_eq!(f.session.pending_order(), Some(order_id));
+    assert_eq!(f.db.phase().await, "execution_unresolved");
+    assert_eq!(f.db.counts().await, (1, 0, 1));
+    let DemoSessionUpdate::OrderCommitted {
+        order,
+        new_fill_count,
+    } = f.hint(Phase::Partial, 1).await.unwrap()
+    else {
+        panic!("partial must not publish terminal receipt")
+    };
+    assert_eq!(order.status, OrderStatus::PartiallyFilled);
+    assert_eq!(order.filled_quantity, dec!(0.04));
+    assert_eq!(new_fill_count, 1);
+    assert_eq!(f.db.counts().await, (1, 1, 1));
+    assert_eq!(f.session.position_quantity(), Decimal::ZERO);
+    assert_eq!(
+        f.session.dispatch(&intent()).await,
+        Err(DemoDispatchError::Pending)
+    );
+    let DemoSessionUpdate::Settled {
+        order,
+        new_fill_count,
+        account,
+        terminal,
+    } = f.hint(Phase::Filled, 2).await.unwrap()
+    else {
+        panic!("expected sealed terminal receipt")
+    };
+    assert_eq!(new_fill_count, 1);
+    assert_eq!(order.id, order_id);
+    assert_eq!(order.status, OrderStatus::Filled);
+    assert_eq!(terminal.order(), &order);
+    assert_eq!(terminal.binding(), &f.session.strategy_binding());
+    assert_eq!(terminal.fills().len(), 2);
+    assert_eq!(terminal.fills()[0].exchange_trade_id, 1);
+    assert_eq!(terminal.fills()[1].exchange_trade_id, 2);
+    assert_eq!(terminal.fills()[0].realized_pnl_usdt, Some(Decimal::ZERO));
+    assert_eq!(terminal.account(), &account);
+    assert_eq!(account.wallet_usdt, dec!(199.9));
+    assert_eq!(account.position_quantity, dec!(0.1));
+    assert_eq!(f.session.position_quantity(), dec!(0.1));
+    assert_eq!(f.session.pending_order(), None);
+    let evidence = f
+        .session
+        .lease
+        .read_oms_order_evidence(order_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence.order, order);
+    assert_eq!(evidence.fills.as_slice(), terminal.fills());
+    let DemoSessionUpdate::OrderCommitted { new_fill_count, .. } =
+        f.hint(Phase::Filled, 2).await.unwrap()
+    else {
+        panic!("duplicate must not issue terminal receipt")
+    };
+    assert_eq!(new_fill_count, 0);
+    assert_eq!(f.db.counts().await, (1, 2, 1));
+    assert_eq!(f.mutations(), (1, 0));
+    let paths = f.exchange.lock().unwrap().paths.clone();
+    assert!(paths.iter().any(|p| p == "GET /fapi/v1/userTrades"));
+    assert!(paths.iter().filter(|p| *p == "GET /fapi/v1/order").count() >= 6);
+    assert!(
+        paths
+            .iter()
+            .all(|p| p.starts_with("GET /fapi/") || p == "POST /fapi/v1/order")
+    );
+    f.session.begin_drain();
+    assert!(f.session.drain_quiet().unwrap());
+    assert!(f.session.operator_snapshot().durable_unresolved);
+    assert_eq!(f.db.phase().await, "execution_unresolved");
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL with role creation"]
+async fn uncertain_post_and_uncertain_cancel_require_positive_lookup_and_never_retry() {
+    let mut f = Fixture::start().await;
+    f.mutate(|x| {
+        x.ambiguous_post = true;
+        x.ambiguous_delete = true;
+    });
+    let DemoDispatchOutcome::Uncertain { order_id } = f.session.dispatch(&intent()).await.unwrap()
+    else {
+        panic!("HTTP failure is ambiguous")
+    };
+    assert_eq!(f.db.counts().await, (1, 0, 1));
+    assert_eq!(f.session.operator_snapshot().verified_exchange_id, None);
+    f.session.begin_drain();
+    assert!(matches!(
+        f.session.cancel_pending().await.unwrap(),
+        DemoCancelOutcome::Uncertain { .. }
+    ));
+    assert_eq!(f.mutations(), (1, 1));
+    assert_eq!(f.session.pending_order(), Some(order_id));
+    assert_eq!(
+        f.session.operator_snapshot().verified_exchange_id,
+        Some(EXCHANGE_ID)
+    );
+    assert!(matches!(
+        f.session.cancel_pending().await,
+        Err(DemoDispatchError::CancelAttempted)
+    ));
+    let DemoSessionUpdate::Settled {
+        order,
+        terminal,
+        account,
+        ..
+    } = f.session.reconcile_pending().await.unwrap()
+    else {
+        panic!("authenticated canceled history must settle")
+    };
+    assert_eq!(order.status, OrderStatus::Cancelled);
+    assert_eq!(order.id, order_id);
+    assert!(terminal.fills().is_empty());
+    assert_eq!(account.wallet_usdt, dec!(200));
+    assert_eq!(account.position_quantity, Decimal::ZERO);
+    assert_eq!(f.db.counts().await, (1, 0, 1));
+    assert!(f.session.drain_quiet().unwrap());
+    assert_eq!(f.db.phase().await, "execution_unresolved");
+    assert_eq!(f.mutations(), (1, 1));
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL with role creation"]
+async fn rewritten_committed_trade_prefix_refuses_terminal_history() {
+    let mut f = Fixture::start().await;
+    let DemoDispatchOutcome::Acknowledged { order_id, .. } =
+        f.session.dispatch(&intent()).await.unwrap()
+    else {
+        panic!("ACK")
+    };
+    assert!(matches!(
+        f.hint(Phase::Partial, 1).await.unwrap(),
+        DemoSessionUpdate::OrderCommitted {
+            new_fill_count: 1,
+            ..
+        }
+    ));
+    f.mutate(|x| x.altered_prefix = true);
+    assert!(matches!(
+        f.hint(Phase::Filled, 2).await,
+        Err(DemoDispatchError::Durable)
+    ));
+    assert_eq!(f.db.counts().await, (1, 1, 1));
+    assert_eq!(f.session.pending_order(), Some(order_id));
+    assert_eq!(
+        f.session.operator_snapshot().state,
+        DemoOperatorState::Stopped
+    );
+    assert_eq!(
+        f.session.dispatch(&intent()).await,
+        Err(DemoDispatchError::Ended)
+    );
+    assert_eq!(f.mutations(), (1, 0));
+    assert_eq!(f.db.phase().await, "execution_unresolved");
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL with role creation"]
+async fn wallet_mismatch_keeps_committed_fills_but_refuses_sealed_terminal_receipt() {
+    let mut f = Fixture::start().await;
+    let DemoDispatchOutcome::Acknowledged { order_id, .. } =
+        f.session.dispatch(&intent()).await.unwrap()
+    else {
+        panic!("ACK")
+    };
+    f.hint(Phase::Partial, 1).await.unwrap();
+    f.mutate(|x| x.wrong_wallet = true);
+    assert!(matches!(
+        f.hint(Phase::Filled, 2).await,
+        Err(DemoDispatchError::Settled(SettledError::Mismatch))
+    ));
+    assert_eq!(f.db.counts().await, (1, 2, 1));
+    assert_eq!(f.session.pending_order(), Some(order_id));
+    assert_eq!(
+        f.session.operator_snapshot().state,
+        DemoOperatorState::Stopped
+    );
+    assert!(f.session.operator_snapshot().durable_unresolved);
+    assert_eq!(f.mutations(), (1, 0));
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL with role creation"]
+async fn staged_account_event_blocks_submission_until_processed() {
+    let mut f = Fixture::start().await;
+    let now = Utc::now().timestamp_millis();
+    f.sender
+        .send(DemoPrivateObservation {
+            event_ms: now,
+            transaction_ms: now,
+            event: DemoPrivateEvent::Account(DemoAccountDelta {
+                reason: DemoAccountReason::Order,
+                balance: Some(crate::futures_demo_user_stream::DemoBalanceDelta {
+                    wallet_usdt: dec!(200),
+                    cross_wallet_usdt: dec!(200),
+                    balance_change: Decimal::ZERO,
+                }),
+                position: None,
+            }),
+        })
+        .await
+        .unwrap();
+    f.session.stage_next_update().await.unwrap();
+    assert_eq!(
+        f.session.dispatch(&intent()).await,
+        Err(DemoDispatchError::Pending)
+    );
+    assert_eq!(f.db.counts().await, (0, 0, 0));
+    assert_eq!(f.db.phase().await, "observing");
+    assert!(matches!(
+        f.session.process_staged_update().await.unwrap(),
+        DemoSessionUpdate::AccountObserved
+    ));
+    assert!(matches!(
+        f.session.dispatch(&intent()).await.unwrap(),
+        DemoDispatchOutcome::Acknowledged { .. }
+    ));
+    assert_eq!(f.mutations(), (1, 0));
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL with role creation"]
+async fn expired_or_stopped_decision_cannot_arm_or_send_and_read_only_release_is_real() {
+    let mut f = Fixture::start().await;
+    let (tx, rx) = watch::channel(false);
+    assert_eq!(
+        f.session
+            .dispatch_before(&intent(), Instant::now(), &rx)
+            .await,
+        Err(DemoDispatchError::DecisionDeadline)
+    );
+    tx.send(true).unwrap();
+    assert_eq!(
+        f.session
+            .dispatch_before(&intent(), Instant::now() + Duration::from_secs(5), &rx)
+            .await,
+        Err(DemoDispatchError::Draining)
+    );
+    assert_eq!(f.db.phase().await, "observing");
+    assert_eq!(f.db.counts().await, (0, 0, 0));
+    assert_eq!(f.mutations(), (0, 0));
+    f.session.finish_read_only().await.unwrap();
+    assert_eq!(f.db.phase().await, "idle");
+    let lease = f.db.claim().await;
+    assert_eq!(lease.epoch(), 2);
+    lease.finish_read_only().await.unwrap();
+    f.db.cleanup().await;
+}

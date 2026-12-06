@@ -364,7 +364,7 @@ impl BinanceFuturesDemoAccount {
         // cancel-all or transfer endpoints. No redirect or retry loop.
         let mut response = self
             .client
-            .post(format!("{HOST}/fapi/v1/order"))
+            .post(format!("{}/fapi/v1/order", self.host()))
             .header("X-MBX-APIKEY", self.api_key.clone())
             .header(
                 reqwest::header::CONTENT_TYPE,
@@ -565,8 +565,26 @@ impl DemoDispatchSession {
         mut lease: FuturesDemoOwnershipLease,
     ) -> Result<Self, DemoDispatchError> {
         let configuration_sha256 = limits.configuration_digest(&strategy_sha256)?;
+        Self::validate_start(&account, &policy, &configuration_sha256, &mut lease).await?;
+        let key = account
+            .api_key
+            .to_str()
+            .map_err(|_| DemoDispatchError::Configuration)?;
+        let stream = BinanceFuturesDemoUserStream::connect(key, &policy.symbol, policy.margin_mode)
+            .await
+            .map_err(|_| DemoDispatchError::Stream)?;
+        let pump = PrivatePump::start(stream);
+        Self::start_observing(account, policy, configuration_sha256, limits, lease, pump).await
+    }
+
+    async fn validate_start(
+        account: &BinanceFuturesDemoAccount,
+        policy: &DemoStartupPolicy,
+        configuration_sha256: &str,
+        lease: &mut FuturesDemoOwnershipLease,
+    ) -> Result<(), DemoDispatchError> {
         let expected = account
-            .ownership_identity(&policy, &configuration_sha256)
+            .ownership_identity(policy, configuration_sha256)
             .map_err(DemoDispatchError::Account)?;
         if !lease.is_oms_writer()
             || lease.owner() != &expected
@@ -581,14 +599,17 @@ impl DemoDispatchSession {
         {
             return Err(DemoDispatchError::Durable);
         }
-        let key = account
-            .api_key
-            .to_str()
-            .map_err(|_| DemoDispatchError::Configuration)?;
-        let stream = BinanceFuturesDemoUserStream::connect(key, &policy.symbol, policy.margin_mode)
-            .await
-            .map_err(|_| DemoDispatchError::Stream)?;
-        let pump = PrivatePump::start(stream);
+        Ok(())
+    }
+
+    async fn start_observing(
+        account: BinanceFuturesDemoAccount,
+        policy: DemoStartupPolicy,
+        configuration_sha256: String,
+        limits: DemoDispatchLimits,
+        mut lease: FuturesDemoOwnershipLease,
+        pump: PrivatePump,
+    ) -> Result<Self, DemoDispatchError> {
         let inventory = account
             .observe_flat_start_owned(&policy, &configuration_sha256, &mut lease)
             .await
@@ -1459,3 +1480,6 @@ mod tests {
         assert_eq!(pump.quiet(), Ok(()));
     }
 }
+
+#[cfg(test)]
+mod durable_fixture;
