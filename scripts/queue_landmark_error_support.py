@@ -59,13 +59,19 @@ class Support:
         self.observed_matched_sum = self.predicted_matched_sum = 0
 
     def add(self, observed, predicted):
+        self.add_at(observed, predicted, self.horizon)
+
+    def add_at(self, observed, predicted, horizon):
+        """Accumulate at an observed boundary no later than the report bound."""
+        require(type(horizon) is int and 0 < horizon <= self.horizon,
+                "invalid timing observation boundary")
         # Caller has already validated the complete ordered crossing arrays.
         # A crossing after this fixed landmark is not used in the statistic.
         for value in (observed,predicted):
             require(value is None or (type(value) is int and value > 0),
                     "invalid landmark timing value")
-        a = observed if observed is not None and observed <= self.horizon else None
-        b = predicted if predicted is not None and predicted <= self.horizon else None
+        a = observed if observed is not None and observed <= horizon else None
+        b = predicted if predicted is not None and predicted <= horizon else None
         if a is not None and b is not None:
             difference = b-a
             kind = ("observed_earlier" if difference > 0 else
@@ -75,10 +81,10 @@ class Support:
             self.observed_matched_sum += a
             self.predicted_matched_sum += b
         elif a is not None:
-            self.bounds["observed_only"].add(self.horizon-a)
+            self.bounds["observed_only"].add(horizon-a)
             self.counts["observed_only"] += 1
         elif b is not None:
-            self.bounds["predicted_only"].add(self.horizon-b)
+            self.bounds["predicted_only"].add(horizon-b)
             self.counts["predicted_only"] += 1
         else:
             self.counts["neither"] += 1
