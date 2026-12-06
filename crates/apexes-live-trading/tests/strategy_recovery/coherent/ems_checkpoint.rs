@@ -349,6 +349,83 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
     assert_eq!(ems_snapshot.child_links.len(), 1);
     assert_eq!(ems_snapshot.allocations.len(), 1);
     ems_snapshot.verify().unwrap();
+    let lifecycle = ems_snapshot
+        .lifecycle()
+        .expect("verified EMS journal must produce a typed read-only lifecycle projection");
+    assert_eq!(lifecycle.callbacks, ems_receipt.parent_callbacks);
+    assert_eq!(lifecycle.parents.len(), 1);
+    assert_eq!(lifecycle.parents[0].id, parent);
+    assert_eq!(lifecycle.parents[0].symbol, "BTCUSDT");
+    assert_eq!(lifecycle.parents[0].status, "Completed");
+    assert_eq!(lifecycle.parents[0].intent_ordinal, 1);
+    assert!(!lifecycle.parents[0].dispatch_pending);
+    assert_eq!(lifecycle.parents[0].pending_dispatch_id, None);
+    assert_eq!(lifecycle.child_links.len(), 1);
+    assert_eq!(lifecycle.child_links[0].parent_order_id, parent);
+    assert_eq!(lifecycle.child_links[0].child_order_id, child.0);
+    assert_eq!(lifecycle.child_links[0].sequence_number, 0);
+    assert_eq!(lifecycle.allocation_ids, vec![parent]);
+    assert_eq!(lifecycle.allocation_rows.len(), 1);
+    assert_eq!(lifecycle.parents[0].canonical_row, ems_snapshot.parents[0]);
+    lifecycle.validate_orders(&snapshot.orders).unwrap();
+    assert!(lifecycle.validate_orders(&[]).is_err());
+    let mut mismatched_orders = snapshot.orders.clone();
+    mismatched_orders[0].side = Side::Sell;
+    assert!(lifecycle.validate_orders(&mismatched_orders).is_err());
+
+    let wallet = HashMap::from([
+        (
+            "BTC".into(),
+            apexes_live_trading::spot_recovery::SpotWalletBalance {
+                free: dec!(1),
+                locked: dec!(0),
+            },
+        ),
+        (
+            "USDT".into(),
+            apexes_live_trading::spot_recovery::SpotWalletBalance {
+                free: dec!(100),
+                locked: dec!(0),
+            },
+        ),
+    ]);
+    let instruments = base_config().instruments;
+    let preview = coherent_selection
+        .inspect(
+            &mut verifier,
+            &fixture.url,
+            Probe::new(0),
+            Probe::new(0),
+            &instruments,
+            &wallet,
+        )
+        .await
+        .expect("v2 offline preview must retain typed EMS lifecycle evidence");
+    let preview_ems = preview.ems_lifecycle.expect("v2 EMS projection");
+    assert_eq!(preview_ems.callbacks, lifecycle.callbacks);
+    assert_eq!(preview_ems.child_links, lifecycle.child_links);
+    assert_eq!(preview.ems_children.len(), 1);
+    assert_eq!(preview.ems_children[0].parent_order_id, parent);
+    assert_eq!(preview.ems_children[0].child_order_id, child.0);
+    assert_eq!(preview.ems_children[0].status, OrderStatus::Filled);
+    assert_eq!(preview.ems_children[0].filled_quantity, dec!(1));
+    assert_eq!(preview.ems_children[0].fills.len(), 1);
+    assert_eq!(
+        preview.ems_children[0].fills[0].exchange_trade_id,
+        "atomic-ems-checkpoint-fill"
+    );
+    let mut wrong_fills = snapshot.fills.clone();
+    wrong_fills[0].quantity = dec!(0.5);
+    assert!(
+        lifecycle
+            .child_execution_views(&snapshot.orders, &wrong_fills)
+            .is_err()
+    );
+    assert!(
+        lifecycle
+            .child_execution_views(&snapshot.orders, &[])
+            .is_err()
+    );
     let mut tampered_snapshot = ems_snapshot.clone();
     tampered_snapshot.parents[0] = tampered_snapshot.parents[0].replace("Completed", "Cancelled");
     assert!(tampered_snapshot.verify().is_err());

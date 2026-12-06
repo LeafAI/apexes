@@ -18,7 +18,9 @@ pub use coherent_checkpoint::{
     RollbackBatchMember,
 };
 pub use coherent_checkpoint::{
-    CoherentCheckpointReceipt, EmsCheckpointReceipt, EmsParentCallbackReceipt,
+    CoherentCheckpointReceipt, EmsCheckpointReceipt, EmsChildExecutionSnapshot,
+    EmsChildFillSnapshot, EmsChildLifecycleLink, EmsLifecycleSnapshot, EmsParentCallbackReceipt,
+    EmsParentLifecycle,
 };
 pub use recovery_turnover::RecoveryTurnoverReceipt;
 

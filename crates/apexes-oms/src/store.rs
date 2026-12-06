@@ -20,8 +20,9 @@ mod checkpoint_store;
 pub(crate) use checkpoint_store::CompletedPrefix;
 pub use checkpoint_store::{
     BatchCommitState, BatchPublicationError, CheckpointStoreError, CoherentCheckpointReceipt,
-    CoherentRecoverySnapshot, EmsCheckpointReceipt, EmsParentCallbackReceipt, EmsRecoverySnapshot,
-    RecoveryTurnoverReceipt, RollbackBatchMember,
+    CoherentRecoverySnapshot, EmsCheckpointReceipt, EmsChildExecutionSnapshot,
+    EmsChildFillSnapshot, EmsChildLifecycleLink, EmsLifecycleSnapshot, EmsParentCallbackReceipt,
+    EmsParentLifecycle, EmsRecoverySnapshot, RecoveryTurnoverReceipt, RollbackBatchMember,
 };
 
 #[path = "execution_report.rs"]

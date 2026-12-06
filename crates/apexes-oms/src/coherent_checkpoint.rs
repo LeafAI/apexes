@@ -1504,6 +1504,319 @@ pub struct EmsRecoverySnapshot {
     pub allocations: Vec<String>,
 }
 
+/// Typed, read-only projection of the EMS portion of a selected coherent
+/// checkpoint. It deliberately contains no executable scheduler state: a
+/// caller must still reconcile each child with the exchange before restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmsLifecycleSnapshot {
+    pub callbacks: Vec<EmsParentCallbackReceipt>,
+    pub parents: Vec<EmsParentLifecycle>,
+    pub child_links: Vec<EmsChildLifecycleLink>,
+    pub allocation_ids: Vec<Uuid>,
+    /// Canonical allocation rows retain every exact budget/commission value.
+    pub allocation_rows: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmsParentLifecycle {
+    pub id: Uuid,
+    pub symbol: String,
+    pub venue: String,
+    pub side: String,
+    pub status: String,
+    pub intent_scope: Uuid,
+    pub intent_ordinal: u64,
+    pub dispatch_pending: bool,
+    pub pending_dispatch_id: Option<Uuid>,
+    pub pending_dispatch_quantity: Option<String>,
+    /// Full canonical row, including exact NUMERIC and scheduler parameters.
+    pub canonical_row: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmsChildLifecycleLink {
+    pub parent_order_id: Uuid,
+    pub child_order_id: Uuid,
+    pub sequence_number: i64,
+    pub dispatch_id: Uuid,
+}
+
+/// Exact OMS execution facts joined to one retained EMS child link. This is
+/// evidence for reconciliation, not a reconstructed scheduler or callback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmsChildExecutionSnapshot {
+    pub parent_order_id: Uuid,
+    pub child_order_id: Uuid,
+    pub sequence_number: i64,
+    pub dispatch_id: Uuid,
+    pub exchange_order_id: Option<String>,
+    pub status: apexes_core::OrderStatus,
+    pub quantity: Decimal,
+    pub filled_quantity: Decimal,
+    pub fills: Vec<EmsChildFillSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmsChildFillSnapshot {
+    pub id: Uuid,
+    pub exchange_trade_id: String,
+    pub price: Decimal,
+    pub quantity: Decimal,
+    pub fee: Decimal,
+    pub fee_currency: Option<String>,
+    pub filled_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl EmsRecoverySnapshot {
+    /// Produce a typed callback/lifecycle view after rechecking the complete
+    /// offline witness. This is inspection evidence only; it does not restore
+    /// EMS scheduling, issue callbacks, or authorize live order submission.
+    pub fn lifecycle(&self) -> Result<EmsLifecycleSnapshot> {
+        self.verify()?;
+        let parents = self
+            .parents
+            .iter()
+            .map(|text| {
+                let row: serde_json::Value =
+                    serde_json::from_str(text).map_err(|_| CheckpointStoreError::Corrupt)?;
+                let string = |key: &str| {
+                    row.get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .ok_or(CheckpointStoreError::Corrupt)
+                };
+                let uuid = |key: &str| {
+                    row.get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|value| Uuid::parse_str(value).ok())
+                        .ok_or(CheckpointStoreError::Corrupt)
+                };
+                let optional_uuid = |key: &str| -> Result<Option<Uuid>> {
+                    match row.get(key) {
+                        Some(value) if value.is_null() => Ok(None),
+                        Some(value) => value
+                            .as_str()
+                            .and_then(|value| Uuid::parse_str(value).ok())
+                            .map(Some)
+                            .ok_or(CheckpointStoreError::Corrupt),
+                        None => Err(CheckpointStoreError::Corrupt),
+                    }
+                };
+                let optional_decimal = |key: &str| -> Result<Option<String>> {
+                    match row.get(key) {
+                        Some(value) if value.is_null() => Ok(None),
+                        Some(value) => value
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| value.as_number().map(ToString::to_string))
+                            .map(Some)
+                            .ok_or(CheckpointStoreError::Corrupt),
+                        None => Err(CheckpointStoreError::Corrupt),
+                    }
+                };
+                Ok(EmsParentLifecycle {
+                    id: uuid("id")?,
+                    symbol: string("symbol")?,
+                    venue: string("venue")?,
+                    side: string("side")?,
+                    status: string("status")?,
+                    intent_scope: uuid("intent_scope")?,
+                    intent_ordinal: row
+                        .get("intent_ordinal")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or(CheckpointStoreError::Corrupt)?,
+                    dispatch_pending: row
+                        .get("dispatch_pending")
+                        .and_then(serde_json::Value::as_bool)
+                        .ok_or(CheckpointStoreError::Corrupt)?,
+                    pending_dispatch_id: optional_uuid("pending_dispatch_id")?,
+                    pending_dispatch_quantity: optional_decimal("pending_dispatch_quantity")?,
+                    canonical_row: text.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let child_links = self
+            .child_links
+            .iter()
+            .map(|text| {
+                let row: serde_json::Value =
+                    serde_json::from_str(text).map_err(|_| CheckpointStoreError::Corrupt)?;
+                let uuid = |key: &str| {
+                    row.get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|value| Uuid::parse_str(value).ok())
+                        .ok_or(CheckpointStoreError::Corrupt)
+                };
+                Ok(EmsChildLifecycleLink {
+                    parent_order_id: uuid("parent_order_id")?,
+                    child_order_id: uuid("child_order_id")?,
+                    sequence_number: row
+                        .get("sequence_number")
+                        .and_then(serde_json::Value::as_i64)
+                        .ok_or(CheckpointStoreError::Corrupt)?,
+                    dispatch_id: uuid("dispatch_id")?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let allocation_ids = self
+            .allocations
+            .iter()
+            .map(|text| {
+                let row: serde_json::Value =
+                    serde_json::from_str(text).map_err(|_| CheckpointStoreError::Corrupt)?;
+                row.get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|value| Uuid::parse_str(value).ok())
+                    .ok_or(CheckpointStoreError::Corrupt)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(EmsLifecycleSnapshot {
+            callbacks: self.receipt.parent_callbacks.clone(),
+            parents,
+            child_links,
+            allocation_ids,
+            allocation_rows: self.allocations.clone(),
+        })
+    }
+}
+
+impl EmsLifecycleSnapshot {
+    /// Cross-check each retained EMS child link against the same coherent
+    /// OMS order snapshot. A valid EMS digest alone cannot establish that a
+    /// child is present in the OMS journal or belongs to the linked parent.
+    pub fn validate_orders(&self, orders: &[apexes_core::Order]) -> Result<()> {
+        let parents: HashMap<Uuid, &EmsParentLifecycle> = self
+            .parents
+            .iter()
+            .map(|parent| (parent.id, parent))
+            .collect();
+        if parents.len() != self.parents.len() {
+            return Err(CheckpointStoreError::Corrupt);
+        }
+        let order_count = orders.len();
+        let orders: HashMap<Uuid, &apexes_core::Order> =
+            orders.iter().map(|order| (order.id.0, order)).collect();
+        if orders.len() != order_count {
+            return Err(CheckpointStoreError::Corrupt);
+        }
+        let mut children = HashSet::with_capacity(self.child_links.len());
+        for link in &self.child_links {
+            let parent = parents
+                .get(&link.parent_order_id)
+                .ok_or(CheckpointStoreError::Corrupt)?;
+            let child = orders
+                .get(&link.child_order_id)
+                .ok_or(CheckpointStoreError::Corrupt)?;
+            if !children.insert(link.child_order_id)
+                || parent.id == link.child_order_id
+                || child.symbol != parent.symbol
+                || format!("{:?}", child.venue) != parent.venue
+                || format!("{:?}", child.side) != parent.side
+                || child.asset_class != apexes_core::AssetClass::Spot
+            {
+                return Err(CheckpointStoreError::Corrupt);
+            }
+        }
+        Ok(())
+    }
+
+    /// Join the retained child sequence to OMS orders and fills without
+    /// synthesizing missing executions. Every linked child must exist and its
+    /// persisted fill total must equal the OMS cumulative quantity.
+    pub fn child_execution_views(
+        &self,
+        orders: &[apexes_core::Order],
+        fills: &[crate::schema::FillRow],
+    ) -> Result<Vec<EmsChildExecutionSnapshot>> {
+        self.validate_orders(orders)?;
+        if orders.len() > 2048 || fills.len() > 8192 {
+            return Err(CheckpointStoreError::Boundary);
+        }
+        let by_order: HashMap<Uuid, &apexes_core::Order> =
+            orders.iter().map(|order| (order.id.0, order)).collect();
+        let child_ids: HashSet<Uuid> = self
+            .child_links
+            .iter()
+            .map(|link| link.child_order_id)
+            .collect();
+        let mut by_child = HashMap::<Uuid, Vec<EmsChildFillSnapshot>>::new();
+        let mut fill_ids = HashSet::with_capacity(fills.len());
+        let mut trade_ids = HashSet::with_capacity(fills.len());
+        for fill in fills {
+            let order = by_order
+                .get(&fill.order_id)
+                .ok_or(CheckpointStoreError::Corrupt)?;
+            if !fill_ids.insert(fill.id)
+                || fill.exchange_trade_id.is_empty()
+                || !trade_ids.insert((
+                    fill.venue.as_str(),
+                    fill.symbol.as_str(),
+                    fill.exchange_trade_id.as_str(),
+                ))
+                || fill.symbol != order.symbol
+                || fill.venue != format!("{:?}", order.venue)
+                || fill.side != format!("{:?}", order.side)
+                || fill.price <= Decimal::ZERO
+                || fill.quantity <= Decimal::ZERO
+                || fill.fee < Decimal::ZERO
+            {
+                return Err(CheckpointStoreError::Corrupt);
+            }
+            if child_ids.contains(&fill.order_id) {
+                by_child
+                    .entry(fill.order_id)
+                    .or_default()
+                    .push(EmsChildFillSnapshot {
+                        id: fill.id,
+                        exchange_trade_id: fill.exchange_trade_id.clone(),
+                        price: fill.price,
+                        quantity: fill.quantity,
+                        fee: fill.fee,
+                        fee_currency: fill.fee_currency.clone(),
+                        filled_at: fill.filled_at,
+                    });
+            }
+        }
+        let mut views = Vec::with_capacity(self.child_links.len());
+        for link in &self.child_links {
+            let order = by_order
+                .get(&link.child_order_id)
+                .ok_or(CheckpointStoreError::Corrupt)?;
+            let mut child_fills = by_child.remove(&link.child_order_id).unwrap_or_default();
+            child_fills.sort_by(|left, right| {
+                left.filled_at
+                    .cmp(&right.filled_at)
+                    .then_with(|| left.exchange_trade_id.cmp(&right.exchange_trade_id))
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            let filled = child_fills.iter().try_fold(Decimal::ZERO, |total, fill| {
+                total
+                    .checked_add(fill.quantity)
+                    .ok_or(CheckpointStoreError::Corrupt)
+            })?;
+            if filled != order.filled_quantity {
+                return Err(CheckpointStoreError::Corrupt);
+            }
+            views.push(EmsChildExecutionSnapshot {
+                parent_order_id: link.parent_order_id,
+                child_order_id: link.child_order_id,
+                sequence_number: link.sequence_number,
+                dispatch_id: link.dispatch_id,
+                exchange_order_id: order.exchange_order_id.clone(),
+                status: order.status,
+                quantity: order.quantity,
+                filled_quantity: order.filled_quantity,
+                fills: child_fills,
+            });
+        }
+        if by_child.values().any(|child_fills| !child_fills.is_empty()) {
+            return Err(CheckpointStoreError::Corrupt);
+        }
+        views.sort_by_key(|view| (view.parent_order_id, view.sequence_number));
+        Ok(views)
+    }
+}
+
 impl EmsRecoverySnapshot {
     /// Recompute the v2 EMS journal digest without a database. Canonical
     /// JSONB text preserves NUMERIC precision and is hashed byte-for-byte.
@@ -1899,6 +2212,9 @@ mod ems_snapshot_tests {
         let parents = vec![
             json!({
                 "id": parent,
+                "symbol": "BTCUSDT",
+                "venue": "Binance",
+                "side": "Buy",
                 "status": "Completed",
                 "intent_scope": Uuid::from_u128(9),
                 "intent_ordinal": 1,
@@ -1951,6 +2267,15 @@ mod ems_snapshot_tests {
     fn offline_ems_snapshot_recomputes_the_exact_journal_digest() {
         let snapshot = fixture();
         snapshot.verify().unwrap();
+        let lifecycle = snapshot.lifecycle().unwrap();
+        assert_eq!(lifecycle.parents.len(), 1);
+        assert_eq!(lifecycle.parents[0].status, "Completed");
+        assert_eq!(lifecycle.parents[0].intent_ordinal, 1);
+        assert_eq!(lifecycle.child_links.len(), 2);
+        assert_eq!(lifecycle.child_links[0].sequence_number, 0);
+        assert_eq!(lifecycle.child_links[1].sequence_number, 1);
+        assert_eq!(lifecycle.allocation_ids, vec![Uuid::from_u128(1)]);
+        assert_eq!(lifecycle.callbacks, snapshot.receipt.parent_callbacks);
 
         let mut changed_parent = snapshot.clone();
         changed_parent.parents[0] = json!({"id": Uuid::from_u128(6)}).to_string();
