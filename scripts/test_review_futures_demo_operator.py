@@ -103,7 +103,7 @@ class ReviewTests(unittest.TestCase):
         value = {k: self.report[k] for k in r.COMMON}
         value.update(strategy_execution_enabled=False, stop_reason=reason, stop_detail=detail,
                      ownership_claimed=claimed, read_only_lease_released=released,
-                     operator_recovery_required=claimed and not released)
+                     operator_recovery_required=claimed is not False and not released)
         self.args.observed_exit_code = code
         return value
 
@@ -131,6 +131,55 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual(self.review(value)["local_outcome"], result)
         self.rejects(self.startup("requested_before_claim", True, False, 0), "claim mismatch")
         self.rejects(self.startup("requested_before_claim", False, True, 0), "release without claim")
+
+    def test_refused_claim_is_unknown_not_an_absence_or_release_assertion(self):
+        report = self.startup("ownership_claim_refused", None, False, 1,
+                              "owner storage refused")
+        result = self.review(report)
+        self.assertEqual(result["local_outcome"], "local_ownership_unknown")
+        self.assertEqual(result["startup_ownership_claim_as_reported"], "unknown")
+        self.assertTrue(result["operator_recovery_required_as_reported"])
+        self.assertFalse(result["ownership_release_authorized"])
+        self.assertFalse(result["automatic_restart_allowed"])
+        self.assertFalse(result["authenticated_demo_qualification_claimed"])
+        for claimed in (False, True, 0, 1, "unknown"):
+            self.rejects({**report, "ownership_claimed": claimed}, "unknown ownership")
+        self.rejects({**report, "read_only_lease_released": True}, "release with unknown")
+        self.rejects({**report, "operator_recovery_required": False}, "startup recovery flag")
+        self.rejects({**report, "stop_detail": None}, "startup detail")
+        self.args.observed_exit_code = 0
+        self.rejects(report, "observed process exit status mismatch")
+        self.args.observed_exit_code = 3
+        self.rejects(report, "observed process exit status mismatch")
+
+    def test_post_claim_startup_refusals_require_original_owner_inspection(self):
+        for reason in ("session_startup_refused", "execution_startup_refused"):
+            with self.subTest(reason=reason):
+                report = self.startup(reason, True, False, 1, "typed startup failure")
+                result = self.review(report)
+                self.assertEqual(result["local_outcome"], "local_startup_failure")
+                self.assertEqual(result["startup_ownership_claim_as_reported"], "claimed")
+                self.assertTrue(result["operator_recovery_required_as_reported"])
+                self.rejects({**report, "ownership_claimed": False}, "startup claim mismatch")
+                self.rejects({**report, "ownership_claimed": None}, "ownership claimed")
+                self.rejects({**report, "read_only_lease_released": True},
+                             "release without confirmed shutdown")
+                self.rejects({**report, "operator_recovery_required": False},
+                             "startup recovery flag")
+                self.rejects({**report, "stop_detail": None}, "startup detail")
+
+    def test_unknown_ownership_is_not_valid_for_other_startup_reasons(self):
+        for reason, detail in [
+            ("requested_before_claim", None), ("requested_after_claim", None),
+            ("requested_after_startup", None), ("market_startup_failed", "feed refused"),
+        ]:
+            with self.subTest(reason=reason):
+                report = self.startup(reason, None, False, 1, detail)
+                self.rejects(report, "ownership claimed")
+        result = self.review(self.startup("requested_before_claim", False, False, 0))
+        self.assertEqual(result["startup_ownership_claim_as_reported"], "not_claimed")
+        self.assertFalse(result["operator_recovery_required_as_reported"])
+        self.assertEqual(self.review()["startup_ownership_claim_as_reported"], "not_applicable")
 
     def test_exact_bytes_and_independent_plan_digest(self):
         self.write(self.report)
