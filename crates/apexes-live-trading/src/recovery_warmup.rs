@@ -100,18 +100,39 @@ pub fn inspect_no_order_warmup(
         .map(|i| (i.venue, i.symbol.clone()))
         .collect::<Vec<_>>();
     opening.verify_history(selection.owner_fingerprint(), target, &scope, records)?;
-    let mut candidate = match selection.source_sha256() {
-        Some(source_sha256) => DriftScriptStrategy::from_file_with_verified_scoped_checkpoints(
+    // The retained payload schema selects the interpreter state contract.
+    // V1 persists scoped symbol state and parameters; V2 additionally persists
+    // explicitly exported mutable globals. Reconstructing V2 with the V1
+    // constructor would fail the config fingerprint (or, if that guard were
+    // weakened, silently omit a risk-relevant state domain).
+    let mut candidate = match (target.identity.payload_version, selection.source_sha256()) {
+        (1, Some(source_sha256)) => {
+            DriftScriptStrategy::from_file_with_verified_scoped_checkpoints(
+                script,
+                selection.initial_params(),
+                instruments,
+                source_sha256,
+            )
+        }
+        (1, None) => DriftScriptStrategy::from_file_with_scoped_checkpoints(
             script,
             selection.initial_params(),
             instruments,
-            source_sha256,
         ),
-        None => DriftScriptStrategy::from_file_with_scoped_checkpoints(
+        (2, Some(source_sha256)) => {
+            DriftScriptStrategy::from_file_with_verified_scoped_global_checkpoints(
+                script,
+                selection.initial_params(),
+                instruments,
+                source_sha256,
+            )
+        }
+        (2, None) => DriftScriptStrategy::from_file_with_scoped_global_checkpoints(
             script,
             selection.initial_params(),
             instruments,
         ),
+        _ => return Err(WarmupInspectionError::Mismatch),
     }?;
     checkpoint::verify_strategy_config(&candidate, &target.identity)
         .map_err(|_| WarmupInspectionError::Mismatch)?;

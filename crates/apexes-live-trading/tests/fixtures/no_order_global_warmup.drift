@@ -1,0 +1,34 @@
+const factor = param("factor", 2);
+export let warm_count = 0;
+export let warm_last_symbol = "";
+
+function update_state(event, ctx) {
+    warm_count = warm_count + 1;
+    warm_last_symbol = event.symbol;
+    const count = ctx.state_get("count", 0) + 1;
+    ctx.state_set("count", count);
+    ctx.state_set("scaled", event.price * factor);
+    ctx.state_set("last_now", ctx.now);
+}
+
+function on_market_event(event, ctx) {
+    update_state(event, ctx);
+    return [];
+}
+
+function on_warmup_event(event, ctx) {
+    if (event.price == 990) {
+        warm_count = warm_count + 10;
+        return [1];
+    }
+    if (event.price == 991) {
+        warm_count = warm_count + 10;
+        return ctx.get_balance("USDT");
+    }
+    if (event.price == 992) {
+        ctx.time.try_cooldown("", 0);
+        return [];
+    }
+    update_state(event, ctx);
+    return [];
+}
