@@ -112,6 +112,24 @@ pub(in crate::drift_dsl) struct ScriptCheckpoint {
 }
 
 fn capture_entry(key: &(Venue, String), state: &InstrumentState) -> Result<Entry> {
+    let instrument = InstrumentKey {
+        venue: key.0,
+        symbol: key.1.clone(),
+    };
+    if !instrument.valid() {
+        return Err(CheckpointError::Identity);
+    }
+    if state.values.len() > MAX_KEYS
+        || state.indicators.len() > MAX_INDICATORS
+        || state
+            .values
+            .keys()
+            .chain(state.indicators.keys())
+            .any(|key| !valid_name(key))
+        || (state.values.is_empty() && state.indicators.is_empty() && state.time.is_empty())
+    {
+        return Err(CheckpointError::Payload);
+    }
     let mut values = state
         .values
         .iter()
@@ -125,13 +143,10 @@ fn capture_entry(key: &(Venue, String), state: &InstrumentState) -> Result<Entry
         .collect::<Result<Vec<_>>>()?;
     indicators.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(Entry {
-        instrument: InstrumentKey {
-            venue: key.0,
-            symbol: key.1.clone(),
-        },
+        instrument,
         values,
         indicators,
-        time: state.time.checkpoint(),
+        time: state.time.checked_checkpoint()?,
     })
 }
 
@@ -147,6 +162,10 @@ impl ScriptState {
     }
 }
 
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_NAME_BYTES
+}
+
 fn restore_map<V, T>(
     entries: Vec<(String, V)>,
     limit: usize,
@@ -157,7 +176,7 @@ fn restore_map<V, T>(
     }
     let mut map = HashMap::new();
     for (key, value) in entries {
-        if key.is_empty() || key.len() > MAX_NAME_BYTES || map.contains_key(&key) {
+        if !valid_name(&key) || map.contains_key(&key) {
             return Err(CheckpointError::Payload);
         }
         map.insert(key, restore(value)?);
@@ -171,6 +190,16 @@ impl ScriptCheckpoint {
         scope: &[InstrumentKey],
         through: DateTime<Utc>,
     ) -> Result<ScriptState> {
+        if scope.is_empty()
+            || scope.len() > MAX_SYMBOLS
+            || scope.iter().any(|key| !key.valid())
+            || scope
+                .iter()
+                .enumerate()
+                .any(|(index, key)| scope[..index].contains(key))
+        {
+            return Err(CheckpointError::Identity);
+        }
         if self.entries.len() > MAX_SYMBOLS
             || !self
                 .entries
@@ -194,6 +223,14 @@ impl ScriptCheckpoint {
                 )?,
                 time: entry.time.restore(through)?,
             };
+            // A clean callback never creates an entry. An empty entry would
+            // otherwise consume capacity without any committed observation.
+            if restored.values.is_empty()
+                && restored.indicators.is_empty()
+                && restored.time.is_empty()
+            {
+                return Err(CheckpointError::Payload);
+            }
             state
                 .0
                 .insert_checkpoint(instrument, restored)
@@ -397,6 +434,273 @@ mod tests {
             );
         }
         assert!(restored.finish(&bar, stage, true));
+    }
+
+    #[test]
+    fn empty_instrument_entries_are_refused_but_empty_sessions_are_valid() {
+        let key = key(Venue::Binance, "BTCUSDT");
+        let scope = std::slice::from_ref(&key);
+        let empty = ScriptState::default();
+        let checkpoint = empty.checkpoint().unwrap();
+        assert_eq!(
+            payload(&checkpoint.restore(scope, time(1000)).unwrap()),
+            payload(&empty)
+        );
+        let forged = ScriptCheckpoint {
+            entries: vec![Entry {
+                instrument: key.clone(),
+                values: vec![],
+                indicators: vec![],
+                time: TimeState::default().checkpoint(),
+            }],
+        };
+        assert!(matches!(
+            forged.restore(scope, time(1000)),
+            Err(CheckpointError::Payload)
+        ));
+    }
+
+    #[test]
+    fn capture_refuses_internal_state_that_cannot_be_restored() {
+        let key = key(Venue::Binance, "BTCUSDT");
+        let event = event(&key, 1000);
+        let mut state = ScriptState::default();
+        assert!(state.0.insert(&event, InstrumentState::default()).is_ok());
+        assert!(matches!(state.checkpoint(), Err(CheckpointError::Payload)));
+        let value = DriftValue::Number(1.0);
+        for invalid in [
+            HashMap::from([(String::new(), value.clone())]),
+            HashMap::from([("x".repeat(MAX_NAME_BYTES + 1), value.clone())]),
+            (0..=MAX_KEYS)
+                .map(|i| (format!("key{i}"), value.clone()))
+                .collect(),
+            HashMap::from([("value".into(), DriftValue::Number(f64::INFINITY))]),
+        ] {
+            let internal = InstrumentState {
+                values: invalid,
+                ..Default::default()
+            };
+            assert!(state.0.insert(&event, internal).is_ok());
+            assert!(matches!(state.checkpoint(), Err(CheckpointError::Payload)));
+        }
+        let mut invalid = ScriptState::default();
+        let internal = InstrumentState {
+            values: HashMap::from([("ok".into(), value)]),
+            ..Default::default()
+        };
+        assert!(
+            invalid
+                .0
+                .insert_checkpoint((Venue::Okx, String::new()), internal)
+                .is_ok()
+        );
+        assert!(matches!(
+            invalid.checkpoint(),
+            Err(CheckpointError::Identity)
+        ));
+    }
+
+    #[test]
+    fn invalid_universe_is_rejected_even_for_empty_checkpoint() {
+        let valid = key(Venue::Binance, "BTCUSDT");
+        let empty_symbol = key(Venue::Binance, "");
+        let long_symbol = key(Venue::Okx, &"X".repeat(MAX_NAME_BYTES + 1));
+        let too_many = (0..=MAX_SYMBOLS)
+            .map(|i| key(Venue::Binance, &format!("S{i}")))
+            .collect::<Vec<_>>();
+        let checkpoint = ScriptState::default().checkpoint().unwrap();
+        for scope in [
+            vec![],
+            vec![valid.clone(), valid.clone()],
+            vec![valid.clone(), empty_symbol],
+            vec![valid.clone(), long_symbol],
+            too_many,
+        ] {
+            assert!(matches!(
+                checkpoint.clone().restore(&scope, time(1000)),
+                Err(CheckpointError::Identity)
+            ));
+        }
+        assert!(checkpoint.restore(&[valid], time(1000)).is_ok());
+    }
+
+    #[test]
+    fn maximum_universe_preserves_venue_distinction() {
+        let mut scope = (0..MAX_SYMBOLS - 1)
+            .map(|i| key(Venue::Binance, &format!("S{i}")))
+            .collect::<Vec<_>>();
+        scope.push(key(Venue::Okx, "S0"));
+        let mut original = ScriptState::default();
+        for (index, instrument) in scope.iter().enumerate() {
+            let event = event(instrument, 1000);
+            let stage = original.begin(&event);
+            {
+                let mut guard = stage.0.lock().unwrap();
+                guard
+                    .state
+                    .values
+                    .insert("index".into(), DriftValue::Number(index as f64));
+                guard.dirty = true;
+            }
+            assert!(original.finish(&event, stage, true));
+        }
+        let checkpoint = original.checkpoint().unwrap();
+        assert_eq!(checkpoint.entries.len(), MAX_SYMBOLS);
+        scope.reverse();
+        let mut restored = checkpoint.restore(&scope, time(1000)).unwrap();
+        assert_eq!(payload(&restored), payload(&original));
+        let extra = event(&key(Venue::Binance, "overflow"), 1000);
+        let stage = restored.begin(&extra);
+        assert!(!stage.0.lock().unwrap().writable);
+        assert!(restored.finish(&extra, stage, true));
+        assert_eq!(payload(&restored), payload(&original));
+    }
+
+    #[test]
+    fn null_only_state_is_not_an_empty_entry() {
+        let key = key(Venue::Binance, "BTCUSDT");
+        let mut original = ScriptState::default();
+        let event = event(&key, 1000);
+        let stage = original.begin(&event);
+        {
+            let mut guard = stage.0.lock().unwrap();
+            guard.state.values.insert("null".into(), DriftValue::Null);
+            guard.dirty = true;
+        }
+        assert!(original.finish(&event, stage, true));
+        let restored = original
+            .checkpoint()
+            .unwrap()
+            .restore(&[key], time(1000))
+            .unwrap();
+        assert_eq!(payload(&restored), payload(&original));
+    }
+
+    #[test]
+    fn checkpoint_value_boundaries_round_trip_without_precision_loss() {
+        let scope = key(Venue::Binance, "BTCUSDT");
+        let event = event(&scope, 1000);
+        let mut state = ScriptState::default();
+        let stage = state.begin(&event);
+        {
+            let mut guard = stage.0.lock().unwrap();
+            guard.state.values = HashMap::from([
+                ("negative_zero".into(), DriftValue::Number(-0.0)),
+                ("subnormal".into(), DriftValue::Number(f64::from_bits(1))),
+                ("largest".into(), DriftValue::Number(f64::MAX)),
+                (
+                    "text".into(),
+                    DriftValue::String(Arc::new("é".repeat(MAX_STRING_BYTES / 2))),
+                ),
+                (
+                    "array".into(),
+                    DriftValue::Array(vec![DriftValue::Number(-0.0); MAX_ARRAY_LEN]),
+                ),
+                ("x".repeat(MAX_NAME_BYTES), DriftValue::Bool(false)),
+            ]);
+            guard.dirty = true;
+        }
+        assert!(state.finish(&event, stage, true));
+        let encoded = payload(&state);
+        let restored = serde_json::from_str::<ScriptCheckpoint>(&encoded)
+            .unwrap()
+            .restore(&[scope], time(1000))
+            .unwrap();
+        assert_eq!(payload(&restored), encoded);
+        let stage = restored.begin(&event);
+        let guard = stage.0.lock().unwrap();
+        for (name, expected) in [
+            ("negative_zero", (-0.0f64).to_bits()),
+            ("subnormal", 1),
+            ("largest", f64::MAX.to_bits()),
+        ] {
+            let DriftValue::Number(number) = guard.state.values[name] else {
+                panic!("expected number")
+            };
+            assert_eq!(number.to_bits(), expected);
+        }
+        assert!(
+            matches!(&guard.state.values["array"], DriftValue::Array(values) if values.len() == MAX_ARRAY_LEN && values.iter().all(|v| matches!(v, DriftValue::Number(n) if n.to_bits() == (-0.0f64).to_bits())))
+        );
+    }
+
+    #[test]
+    fn checkpoint_bytes_are_independent_of_instrument_insertion_order() {
+        let keys = [
+            key(Venue::Binance, "BTCUSDT"),
+            key(Venue::Okx, "BTCUSDT"),
+            key(Venue::Binance, "ETHUSDT"),
+        ];
+        let mut forward = ScriptState::default();
+        let mut reverse = ScriptState::default();
+        for step in 1..=4 {
+            for (index, instrument) in keys.iter().enumerate() {
+                advance(&mut forward, instrument, step * 1000, 20.0 + index as f64);
+            }
+            for (index, instrument) in keys.iter().enumerate().rev() {
+                advance(&mut reverse, instrument, step * 1000, 20.0 + index as f64);
+            }
+            assert_eq!(payload(&forward), payload(&reverse));
+        }
+        let mut forged = forward.checkpoint().unwrap();
+        forged.entries.reverse();
+        assert!(matches!(
+            forged.restore(&keys, time(4000)),
+            Err(CheckpointError::Payload)
+        ));
+    }
+
+    #[test]
+    fn serialized_value_limits_are_checked_before_admission() {
+        let scope = key(Venue::Binance, "BTCUSDT");
+        let mut state = ScriptState::default();
+        advance(&mut state, &scope, 1000, 20.0);
+        let original = state.checkpoint().unwrap();
+        for value in [
+            Value::Number(f64::INFINITY.to_bits()),
+            Value::Number(f64::NEG_INFINITY.to_bits()),
+            Value::String("é".repeat(MAX_STRING_BYTES / 2 + 1)),
+            Value::Array(vec![0; MAX_ARRAY_LEN + 1]),
+            Value::Array(vec![f64::NAN.to_bits()]),
+        ] {
+            let mut forged = original.clone();
+            forged.entries[0].values[0].1 = value;
+            assert!(matches!(
+                forged.restore(std::slice::from_ref(&scope), time(1000)),
+                Err(CheckpointError::Payload)
+            ));
+        }
+        for name in [String::new(), "é".repeat(MAX_NAME_BYTES / 2 + 1)] {
+            let mut forged = original.clone();
+            forged.entries[0].values[0].0 = name;
+            assert!(matches!(
+                forged.restore(std::slice::from_ref(&scope), time(1000)),
+                Err(CheckpointError::Payload)
+            ));
+        }
+        let mut forged = original.clone();
+        forged.entries[0].values = (0..=MAX_KEYS)
+            .map(|i| (format!("key{i:02}"), Value::Bool(true)))
+            .collect();
+        assert!(matches!(
+            forged.restore(std::slice::from_ref(&scope), time(1000)),
+            Err(CheckpointError::Payload)
+        ));
+        let mut forged = original.clone();
+        let indicator = forged.entries[0].indicators[0].1.clone();
+        forged.entries[0].indicators = (0..=MAX_INDICATORS)
+            .map(|i| (format!("key{i:02}"), indicator.clone()))
+            .collect();
+        assert!(matches!(
+            forged.restore(std::slice::from_ref(&scope), time(1000)),
+            Err(CheckpointError::Payload)
+        ));
+        let mut forged = original;
+        forged.entries[0].indicators.reverse();
+        assert!(matches!(
+            forged.restore(&[scope], time(1000)),
+            Err(CheckpointError::Payload)
+        ));
     }
 
     #[test]

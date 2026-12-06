@@ -116,6 +116,20 @@ impl TimeCheckpoint {
 }
 
 impl TimeState {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.last_observed.is_none() && self.last_grants.is_empty() && self.bar_ends.is_empty()
+    }
+
+    /// Capture only time state that can be admitted by recovery. The actual
+    /// recovery cursor is independently checked when the checkpoint is loaded.
+    pub(crate) fn checked_checkpoint(
+        &self,
+    ) -> Result<TimeCheckpoint, crate::checkpoint::CheckpointError> {
+        let checkpoint = self.checkpoint();
+        checkpoint.clone().restore(DateTime::<Utc>::MAX_UTC)?;
+        Ok(checkpoint)
+    }
+
     pub(crate) fn checkpoint(&self) -> TimeCheckpoint {
         let mut last_grants: Vec<_> = self
             .last_grants
@@ -302,6 +316,81 @@ mod tests {
             state.accept_closed_bar(o),
             Err(TimeGateError::RegressingObservation)
         );
+    }
+
+    #[test]
+    fn capture_refuses_unreachable_time_state() {
+        let mut state = TimeState::default();
+        assert!(state.checked_checkpoint().is_ok());
+        state.last_observed = Some(at(1000));
+        assert!(state.checked_checkpoint().is_err());
+        state.last_grants.insert("entry".into(), at(1001));
+        assert!(state.checked_checkpoint().is_err());
+        state.last_grants.insert("entry".into(), at(1000));
+        assert!(state.checked_checkpoint().is_ok());
+        state.bar_ends.insert(BarInterval::OneSecond, at(1001));
+        assert!(state.checked_checkpoint().is_err());
+        state.bar_ends.insert(BarInterval::OneSecond, at(999));
+        assert!(state.checked_checkpoint().is_ok());
+        state.last_observed = None;
+        assert!(state.checked_checkpoint().is_err());
+    }
+
+    #[test]
+    fn time_wire_rejects_noncanonical_and_out_of_boundary_records() {
+        let mut state = TimeState::default();
+        for name in ["z", "a"] {
+            assert!(state.try_cooldown(observation(1000), name, 1000).unwrap());
+        }
+        for interval in [BarInterval::OneSecond, BarInterval::OneMinute] {
+            let event = bar(0, 1000, interval);
+            assert!(
+                state
+                    .accept_closed_bar(TimeObservation::new(&event, at(1000)).unwrap())
+                    .unwrap()
+            );
+        }
+        let original = state.checked_checkpoint().unwrap();
+        let encoded = serde_json::to_vec(&original).unwrap();
+        assert_eq!(
+            serde_json::to_vec(
+                &original
+                    .clone()
+                    .restore(at(1000))
+                    .unwrap()
+                    .checked_checkpoint()
+                    .unwrap()
+            )
+            .unwrap(),
+            encoded
+        );
+        assert!(original.clone().restore(at(999)).is_err());
+        let mut invalid = original.clone();
+        invalid.last_grants.reverse();
+        assert!(invalid.restore(at(1000)).is_err());
+        let mut invalid = original.clone();
+        invalid.last_grants[1] = invalid.last_grants[0].clone();
+        assert!(invalid.restore(at(1000)).is_err());
+        let mut invalid = original.clone();
+        invalid.bar_ends.reverse();
+        assert!(invalid.restore(at(1000)).is_err());
+        let mut invalid = original.clone();
+        invalid.bar_ends[1] = invalid.bar_ends[0];
+        assert!(invalid.restore(at(1000)).is_err());
+        let mut invalid = original.clone();
+        invalid.last_grants[0].1 = at(1001);
+        assert!(invalid.restore(at(1000)).is_err());
+        let mut invalid = original.clone();
+        invalid.bar_ends[0].1 = at(1001);
+        assert!(invalid.restore(at(1000)).is_err());
+        let mut invalid = original.clone();
+        invalid.last_grants[0].0.clear();
+        assert!(invalid.restore(at(1000)).is_err());
+        let mut invalid = original;
+        invalid.last_grants = (0..=MAX_COOLDOWNS)
+            .map(|i| (format!("gate{i:02}"), at(1000)))
+            .collect();
+        assert!(invalid.restore(at(1000)).is_err());
     }
 
     #[test]
