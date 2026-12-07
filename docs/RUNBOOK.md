@@ -69,6 +69,9 @@ See [native deployment](superpowers/specs/2026-12-06-apexes-futures-demo-native.
 The deployment path does not qualify authenticated trading or enable
 mainnet Futures.
 
+The [demo-only Drift example and reduction boundary](superpowers/specs/2026-12-07-apexes-futures-demo-drift-reduce-only.md)
+exercises one explicitly enabled opening and one reduce-only request; it is nontrading by default.
+
 ## Deploy
 
 ```sh

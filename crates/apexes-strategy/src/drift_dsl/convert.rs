@@ -376,15 +376,9 @@ fn perpetual_terms(
 ) -> Result<(Option<rust_decimal::Decimal>, Option<MarginMode>), String> {
     let (order_type, quantity, price, stop_price) = order;
     const FN: &str = "on_market_event return value";
-    // These fields were never represented by OrderIntent. A request
-    // for protective exchange semantics must not silently become an
-    // ordinary opening order. Neutral false/null fields are harmless.
-    for field in [
-        "reduce_only",
-        "reduceOnly",
-        "close_position",
-        "closePosition",
-    ] {
+    // These aliases and close-position requests remain unsupported.
+    // A protective request must never become a plain opening order.
+    for field in ["reduceOnly", "close_position", "closePosition"] {
         if !matches!(
             obj.get(field),
             None | Some(DriftValue::Null | DriftValue::Undefined | DriftValue::Bool(false))
@@ -470,6 +464,22 @@ fn perpetual_terms(
 /// per the project's "single tick's strategy failure must not halt the
 /// loop" requirement.
 pub fn order_intents_from_drift_value(value: DriftValue) -> Result<Vec<OrderIntent>, String> {
+    parse_order_intents(value, false)
+}
+
+/// Only the explicit, source-verified Futures demo constructor can select
+/// this path. Direction and scope are checked against the callback context
+/// before the resulting intent can reach the engine.
+pub(super) fn demo_order_intents_from_drift_value(
+    value: DriftValue,
+) -> Result<Vec<OrderIntent>, String> {
+    parse_order_intents(value, true)
+}
+
+fn parse_order_intents(
+    value: DriftValue,
+    allow_demo_reduce_only: bool,
+) -> Result<Vec<OrderIntent>, String> {
     const FN: &str = "on_market_event return value";
     let DriftValue::Array(items) = value else {
         return Err(format!(
@@ -526,8 +536,42 @@ pub fn order_intents_from_drift_value(value: DriftValue) -> Result<Vec<OrderInte
                 &symbol,
                 (order_type, quantity, price, stop_price),
             )?;
+            let reduce_only = match obj.get("reduce_only") {
+                None | Some(DriftValue::Null | DriftValue::Undefined | DriftValue::Bool(false)) => {
+                    false
+                }
+                Some(DriftValue::Bool(true))
+                    if allow_demo_reduce_only
+                        && leverage.is_some()
+                        && margin_mode.is_some()
+                        && matches!(
+                            obj.get("reduceOnly"),
+                            None | Some(DriftValue::Null | DriftValue::Undefined)
+                        )
+                        && matches!(
+                            obj.get("close_position"),
+                            None | Some(DriftValue::Null | DriftValue::Undefined)
+                        )
+                        && matches!(
+                            obj.get("closePosition"),
+                            None | Some(DriftValue::Null | DriftValue::Undefined)
+                        )
+                        && apexes_core::order::reduce_only_scope(
+                            asset_class,
+                            venue,
+                            &symbol,
+                            order_type,
+                            quantity,
+                            price,
+                            stop_price,
+                        ) =>
+                {
+                    true
+                }
+                _ => return Err(format!("{FN}[{i}]: unsupported or invalid reduce_only")),
+            };
             Ok(OrderIntent {
-                reduce_only: false,
+                reduce_only,
                 symbol,
                 venue,
                 asset_class,

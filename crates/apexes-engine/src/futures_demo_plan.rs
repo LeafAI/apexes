@@ -197,16 +197,6 @@ impl FuturesDemoPlan {
         }
         let source = std::str::from_utf8(&bytes).map_err(|_| DemoPlanError::Source)?;
         let (canonical, overrides) = parse_parameters(config.parameters)?;
-        let strategy = DriftScriptStrategy::from_verified_source_with_params(
-            source,
-            overrides,
-            &config.source_sha256,
-        )
-        .map_err(|_| DemoPlanError::Strategy)?;
-        // Timers need an explicitly qualified scheduling loop.
-        if strategy.timer_capacity().is_some() {
-            return Err(DemoPlanError::Strategy);
-        }
         let identity = StrategyIdentity {
             domain: "apexes-futures-demo-operator-v1",
             source_sha256: &config.source_sha256,
@@ -227,6 +217,19 @@ impl FuturesDemoPlan {
             .map_err(|_| DemoPlanError::Risk)?;
         let limits = DemoDispatchLimits::new(order_cap, position_cap, fees)
             .map_err(|_| DemoPlanError::Risk)?;
+        let strategy = DriftScriptStrategy::from_verified_futures_demo_source_with_params(
+            source,
+            overrides,
+            &config.source_sha256,
+            &config.symbol,
+            config.leverage,
+            mode,
+        )
+        .map_err(|_| DemoPlanError::Strategy)?;
+        // Timers need an explicitly qualified scheduling loop.
+        if strategy.timer_capacity().is_some() {
+            return Err(DemoPlanError::Strategy);
+        }
         let configuration_sha256 = limits
             .configuration_digest(&strategy_sha256)
             .map_err(|_| DemoPlanError::Identity)?;
