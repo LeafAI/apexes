@@ -1099,3 +1099,119 @@ fn unsupported_result_revision_never_invokes_executor() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn streaming_publication_matches_legacy_canonical_bytes_and_id() {
+    use sha2::{Digest, Sha256};
+    let (store, root) = store();
+    let payload: Vec<u8> = (0..=255).cycle().take(250_001).collect();
+    let artifact = Artifact::new(
+        ArtifactKind::Dataset,
+        "source-测试",
+        "1",
+        BTreeMap::from([("description".into(), "escaped \"value\" \\".into())]),
+        payload,
+    )
+    .unwrap();
+    let expected = serde_json::to_vec(&artifact).unwrap();
+    let id = format!("{:x}", Sha256::digest(&expected));
+    assert_eq!(store.put(&artifact).unwrap(), id);
+    let path = root.join(format!("{id}.json"));
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+    assert_eq!(store.get(&id).unwrap(), artifact);
+    assert_eq!(store.put(&artifact).unwrap(), id);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn historical_noncanonical_file_uses_canonical_identity_not_raw_file_digest() {
+    use sha2::{Digest, Sha256};
+    let (store, root) = store();
+    let artifact = artifact(ArtifactKind::Dataset, b"historical artifact");
+    let canonical = serde_json::to_vec(&artifact).unwrap();
+    let id = format!("{:x}", Sha256::digest(&canonical));
+    let pretty = serde_json::to_vec_pretty(&artifact).unwrap();
+    let raw_id = format!("{:x}", Sha256::digest(&pretty));
+    assert_ne!(id, raw_id);
+    std::fs::write(root.join(format!("{id}.json")), &pretty).unwrap();
+    assert_eq!(store.get(&id).unwrap(), artifact);
+    assert_eq!(store.put(&artifact).unwrap(), id);
+    // Existing legacy files are not rewritten on idempotent publication.
+    assert_eq!(
+        std::fs::read(root.join(format!("{id}.json"))).unwrap(),
+        pretty
+    );
+    std::fs::write(root.join(format!("{raw_id}.json")), &pretty).unwrap();
+    assert!(matches!(store.get(&raw_id), Err(ResearchError::Integrity)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn streaming_concurrent_publishers_agree_on_exact_bytes() {
+    use sha2::{Digest, Sha256};
+    use std::sync::{Arc, Barrier};
+    let (store, root) = store();
+    let artifact = Arc::new(artifact(
+        ArtifactKind::Dataset,
+        &(0..=255).cycle().take(300_000).collect::<Vec<_>>(),
+    ));
+    let expected = serde_json::to_vec(artifact.as_ref()).unwrap();
+    let id = format!("{:x}", Sha256::digest(&expected));
+    let barrier = Arc::new(Barrier::new(6));
+    std::thread::scope(|scope| {
+        let tasks = (0..6)
+            .map(|_| {
+                let store = &store;
+                let artifact = Arc::clone(&artifact);
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    store.put(&artifact).unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        for task in tasks {
+            assert_eq!(task.join().unwrap(), id);
+        }
+    });
+    assert_eq!(
+        std::fs::read(root.join(format!("{id}.json"))).unwrap(),
+        expected
+    );
+    assert_eq!(store.get(&id).unwrap(), *artifact);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn oversized_publication_leaves_no_pending_or_destination_file() {
+    let (store, root) = store();
+    let artifact = Artifact::new(
+        ArtifactKind::Dataset,
+        "oversize",
+        "1",
+        BTreeMap::new(),
+        vec![255; 16 * 1024 * 1024 + 1],
+    )
+    .unwrap();
+    assert!(matches!(
+        store.put(&artifact),
+        Err(ResearchError::Invalid(_))
+    ));
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn streaming_collision_refusal_never_replaces_existing_corrupt_file() {
+    let (store, root) = store();
+    let artifact = artifact(ArtifactKind::Dataset, &vec![255; 100_000]);
+    let id = artifact.id().unwrap();
+    let path = root.join(format!("{id}.json"));
+    std::fs::write(&path, b"corrupted existing artifact").unwrap();
+    assert!(store.put(&artifact).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"corrupted existing artifact");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
