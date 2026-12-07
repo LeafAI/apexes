@@ -224,3 +224,42 @@ operator-visible acceptance/refusal notices in the next session snapshot.
 The multi-session monitoring wall remains read-only: it aggregates session
 identity, heartbeat/snapshot freshness, health, alerts, and engine metrics. It
 does not issue orders or combine separate session balances into one account.
+
+## Shared session alert acknowledgement API (#265)
+
+Authenticated paper/live engines expose `GET /session/alerts` and
+`POST /session/alerts/acknowledge` on their existing session HTTP listener.
+The GET response is a session ID and a bounded list of observed conditions
+with random occurrence UUIDs, first-observed UTC times and optional
+acknowledgement actor/time. Viewer and operator tokens can read; only named
+operators can acknowledge. Open authentication and the legacy shared
+credential cannot acknowledge. A configured durable audit sink is required.
+
+POST a JSON object containing exactly `session_id` and `occurrence` from
+the latest GET response. The first named operator wins, and retrying the
+same active occurrence returns the original acknowledgement without
+appending another audit entry. A cleared or replaced occurrence or different
+session returns 409; absent evidence or audit failure returns 503. Viewer
+or legacy shared-token mutation returns 403. Unauthenticated requests to a
+protected listener return 401. The request body is limited to 1024 bytes.
+Successful responses are not cacheable.
+
+The engine observes snapshot channel closure, stale/future-dated snapshots,
+halt and degraded managed health, unavailable valuation, the newest
+reported recent rejection, and reached risk limits. Snapshot-dependent
+conditions use a fixed five-second freshness budget; stale evidence cannot
+establish current valuation, rejection or risk status. The latest rejection
+and reached-limit set are occurrence-specific. Repeated samples retain the
+same occurrence until a clear or evidence change is observed. Initial
+placeholder/unknown identity and backtest snapshots are not admitted.
+Acknowledgement is process-local, shared among clients of that engine,
+not restored on restart; a restart creates new occurrence IDs. Audit rows
+retain session, mode, network, actor, occurrence and observation times.
+They never contain tokens or raw rejection/limit details.
+
+Observation samples a coalescing watch channel and periodically checks
+health; it is not an exhaustive incident journal. An unobserved transient
+clear cannot establish a new occurrence. Acknowledgement does not clear
+a condition, release a halt, submit orders, alter risk, or send an engine
+command. Existing UI-local acknowledgements are unchanged; native UI
+integration, external delivery and multi-host incident drills remain open.

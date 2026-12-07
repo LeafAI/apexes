@@ -47,7 +47,9 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
+#[path = "shared_alerts.rs"]
+mod shared_alerts;
 use futures::{SinkExt, StreamExt};
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
@@ -68,6 +70,8 @@ struct AppState {
     stop_tx: SharedStopSender,
     kill_switch: Option<Arc<KillSwitch>>,
     security: ServerSecurity,
+    alerts: Arc<Mutex<shared_alerts::SharedAlerts>>,
+    alert_observer_enabled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Authentication and audit configuration for the HTTP/WS surface.
@@ -162,10 +166,19 @@ pub fn build_app_secured(
         stop_tx: Arc::new(Mutex::new(Some(stop_tx))),
         kill_switch,
         security,
+        alerts: Arc::new(Mutex::new(shared_alerts::SharedAlerts::default())),
+        alert_observer_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
+    shared_alerts::start_observer(&state);
     let protected = Router::new()
         .route("/session/ws", get(session_ws_handler))
         .route("/metrics", get(metrics_handler))
+        .route("/session/alerts", get(shared_alerts::list_alerts))
+        .route(
+            "/session/alerts/acknowledge",
+            post(shared_alerts::acknowledge_alert)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
         .route("/canary/healthz", get(canary_healthz_handler))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
