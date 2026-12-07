@@ -396,9 +396,13 @@ def launch_shadow(artifact, config, workdir, fence, release_id, workload_id=None
         raise
 
 
-def start_locked(database, genesis, artifact_root, state_path, workdir, role, state, workload_id=None):
+def start_locked(database, genesis, artifact_root, state_path, workdir, role, state,
+                 workload_id=None, expected_policy=None):
     require(state["phase"] == "stopped", "a supervised shadow process is already recorded")
     policy = Journal.inspect_existing(database, genesis)
+    if expected_policy is not None:
+        require(policy == expected_policy,
+                "canary policy changed before fenced shadow switch")
     selected = select_release(policy, role)
     verified = artifact_paths(artifact_root, selected)
     fence = state["fence"] + 1
@@ -437,15 +441,24 @@ def start_locked(database, genesis, artifact_root, state_path, workdir, role, st
     return {"state": running, "shadow_only": True, "deployment_authorized": False}
 
 
-def start(database, genesis, artifact_root, state_path, lock_path, workdir, role="candidate", workload_id=None):
+def start(database, genesis, artifact_root, state_path, lock_path, workdir,
+          role="candidate", workload_id=None, expected_policy=None):
     with SupervisorLock(lock_path):
         return start_locked(database, genesis, artifact_root, state_path, workdir,
-                            role, read_state(state_path), workload_id)
+                            role, read_state(state_path), workload_id, expected_policy)
 
 
-def switch_shadow(database, genesis, artifact_root, state_path, lock_path, workdir, role, workload_id=None):
-    """Stop the currently fenced shadow and start the selected policy role under one lock."""
+def switch_shadow(database, genesis, artifact_root, state_path, lock_path, workdir,
+                  role, workload_id=None, expected_policy=None):
+    """Stop the fenced shadow and start the selected role under one lock.
+
+    When expected_policy is supplied, the exact journal snapshot is checked
+    before stopping the old process and again by start_locked before launch.
+    """
     with SupervisorLock(lock_path):
+        if expected_policy is not None:
+            require(Journal.inspect_existing(database, genesis) == expected_policy,
+                    "canary policy changed before fenced shadow switch")
         state = read_state(state_path)
         if state["phase"] != "stopped":
             require(process_matches(state), "recorded shadow process is absent or has been replaced")
@@ -456,7 +469,8 @@ def switch_shadow(database, genesis, artifact_root, state_path, lock_path, workd
             stopped.update(fence=state["fence"], updated_at=int(time.time()))
             write_state(state_path, stopped)
             state = stopped
-        return start_locked(database, genesis, artifact_root, state_path, workdir, role, state, workload_id)
+        return start_locked(database, genesis, artifact_root, state_path, workdir,
+                            role, state, workload_id, expected_policy)
 
 
 def stop(state_path, lock_path):
