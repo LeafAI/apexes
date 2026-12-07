@@ -172,7 +172,8 @@ impl ShellApp {
         ));
         Console {
             id: id.to_string(),
-            app: OperatorApp::new(info.control_url.clone(), event_rx, status_rx, command_tx),
+            app: OperatorApp::new(info.control_url.clone(), event_rx, status_rx, command_tx)
+                .with_shared_alerts(&self.runtime, info.token.clone()),
             task,
             metrics,
             metrics_task: Some(metrics_task),

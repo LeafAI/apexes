@@ -37,6 +37,14 @@ fn dash(value: Option<impl ToString>) -> String {
 const COLUMN_GAP_HALF: i8 = 6;
 
 pub fn show(ui: &mut egui::Ui, state: &mut OperatorState) -> Vec<SessionCommand> {
+    show_with_alerts(ui, state, None)
+}
+
+fn show_with_alerts(
+    ui: &mut egui::Ui,
+    state: &mut OperatorState,
+    shared_alerts: Option<&mut crate::shared_alert_console::SharedAlertConsole>,
+) -> Vec<SessionCommand> {
     let mut out = Vec::new();
     let palette = palette_of(ui.ctx());
 
@@ -112,6 +120,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut OperatorState) -> Vec<SessionCommand>
             let mut rect = ui.max_rect();
             rect.max.x -= body_right;
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                if let Some(alerts) = shared_alerts {
+                    alerts.render(ui, state);
+                }
                 body(ui, state, placement, &mut out);
             });
         });
@@ -1205,6 +1216,7 @@ pub struct OperatorApp {
     commands: Option<mpsc::UnboundedSender<SessionCommand>>,
     engine_url: String,
     preferences_path: Option<std::path::PathBuf>,
+    shared_alerts: Option<crate::shared_alert_console::SharedAlertConsole>,
 }
 
 impl OperatorApp {
@@ -1243,6 +1255,7 @@ impl OperatorApp {
             commands: Some(commands),
             engine_url,
             preferences_path,
+            shared_alerts: None,
         }
     }
 
@@ -1255,7 +1268,24 @@ impl OperatorApp {
             commands: None,
             engine_url: "test".to_string(),
             preferences_path: None,
+            shared_alerts: None,
         }
+    }
+
+    pub fn with_shared_alerts(
+        mut self,
+        runtime: &tokio::runtime::Handle,
+        token: Option<String>,
+    ) -> Self {
+        if let Some(status) = self.status_rx.clone() {
+            self.shared_alerts = Some(crate::shared_alert_console::SharedAlertConsole::spawn(
+                runtime,
+                &self.engine_url,
+                token,
+                status,
+            ));
+        }
+        self
     }
 
     pub fn state(&self) -> &OperatorState {
@@ -1303,7 +1333,7 @@ impl OperatorApp {
         }
         let before_thresholds = self.state.monitoring.thresholds();
         let before_acknowledgements = self.state.acknowledged_alerts.clone();
-        let commands = show(ui, &mut self.state);
+        let commands = show_with_alerts(ui, &mut self.state, self.shared_alerts.as_mut());
         if before_thresholds != self.state.monitoring.thresholds()
             || before_acknowledgements != self.state.acknowledged_alerts
         {

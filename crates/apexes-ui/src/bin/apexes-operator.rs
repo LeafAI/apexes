@@ -97,19 +97,21 @@ fn run_console_only(
     runtime.spawn(run(
         OperatorClientConfig {
             url: engine.clone(),
-            token,
+            token: token.clone(),
         },
         event_tx,
         status_tx,
         command_rx,
     ));
+    let handle = runtime.handle().clone();
     let _runtime = runtime;
     eframe::run_native(
         "Apexes operator console",
         apexes_ui::chrome::native_options(),
         Box::new(move |_cc| {
             Ok(Box::new(StandaloneConsole::new(
-                OperatorApp::new(engine, event_rx, status_rx, command_tx),
+                OperatorApp::new(engine, event_rx, status_rx, command_tx)
+                    .with_shared_alerts(&handle, token),
                 Chrome::from_home(),
             )))
         }),
