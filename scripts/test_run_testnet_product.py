@@ -54,6 +54,8 @@ ROLE_CASES = [
     (("inspect-local-archive", "config.json"), {select.MIGRATION}),
     (("preserve-local-archive", "config.json"), {select.MIGRATION}),
     (("audit-archived-flat", "config.json"), {select.MIGRATION, select.KEY, select.SECRET}),
+    (("finalize-archived-flat", "config.json"), {select.MIGRATION, select.KEY, select.SECRET}),
+    (("inspect-finalized-archive", "config.json"), {select.MIGRATION}),
     (("reconcile-terminal", "config.json"), {select.RUNTIME, select.KEY, select.SECRET}),
 ]
 
@@ -267,8 +269,15 @@ class ProductLauncherTests(unittest.TestCase):
     def test_archive_routes_require_distinct_migration_and_write_confirmations(self):
         common = self.confirm + ["--confirm-migration-db-sha256", PIN,
                                  "--confirm-epoch", "1", "--confirm-session-id", "session"]
+        retained = ["--confirm-archive-sha256", PIN, "--confirm-archive-bytes", "4096",
+                    "--confirm-order-count", "2", "--confirm-fill-count", "2"]
         for action, extra, allowed in (
             ("inspect-local-archive", [], {select.MIGRATION}),
+            ("inspect-finalized-archive", retained, {select.MIGRATION}),
+            ("finalize-archived-flat", retained + ["--confirm-inspection-sha256", PIN,
+                "--confirm-history-selection-sha256", PIN, "--confirm-history-not-before-ms", "9000",
+                "--confirm-dedicated-account", "exclusive-demo-account",
+                "--confirm-finalization-write", "finalize-original-flat-only"], {select.MIGRATION, select.KEY, select.SECRET}),
             ("preserve-local-archive", ["--confirm-archive-sha256", PIN,
                 "--confirm-archive-write", "preserve-local-only"], {select.MIGRATION}),
             ("audit-archived-flat", ["--confirm-archive-sha256", PIN,

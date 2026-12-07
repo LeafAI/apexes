@@ -75,6 +75,10 @@ enum Action {
     PreserveLocalArchive(archive::PreserveArgs),
     /// Read-only fresh paired flat history with the preserved archive pinned.
     AuditArchivedFlat(archive::ArchivedAuditArgs),
+    /// Explicit archive-verified finalization of the original flat demo owner.
+    FinalizeArchivedFlat(archive::FinalizeArgs),
+    /// Independently inspect the selected finalized archive and original idle epoch.
+    InspectFinalizedArchive(archive::FinalizedArgs),
     /// Validate exact plan and execution selection offline, without credentials or ownership.
     PrepareExecute(execute::ExecuteArgs),
     /// Inspect the selected runtime claim prerequisites without a durable claim or venue access.
@@ -326,6 +330,8 @@ async fn run(action: Action) -> Result<u8, String> {
         Action::InspectLocalArchive(args) => return archive::inspect(args).await,
         Action::PreserveLocalArchive(args) => return archive::preserve(args).await,
         Action::AuditArchivedFlat(args) => return archive::audit(args).await,
+        Action::FinalizeArchivedFlat(args) => return archive::finalize(args).await,
+        Action::InspectFinalizedArchive(args) => return archive::inspect_finalized(args).await,
         Action::PrepareExecute(args) => return execute::prepare(args).await,
         Action::CheckRuntime(args) => return execute::check_runtime(args).await,
         Action::Execute(args) => return execute::run(args).await,

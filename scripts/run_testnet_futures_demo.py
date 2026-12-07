@@ -32,6 +32,8 @@ ACTION_ENV = {
     "inspect-local-archive": frozenset({MIGRATION}),
     "preserve-local-archive": frozenset({MIGRATION}),
     "audit-archived-flat": frozenset({MIGRATION, KEY, SECRET}),
+    "finalize-archived-flat": frozenset({MIGRATION, KEY, SECRET}),
+    "inspect-finalized-archive": frozenset({MIGRATION}),
     "reconcile-terminal": frozenset({RUNTIME, KEY, SECRET}),
     "execute": frozenset({RUNTIME, KEY, SECRET}),
 }

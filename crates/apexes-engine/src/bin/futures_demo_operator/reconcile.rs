@@ -78,7 +78,7 @@ fn history_selection(history: &Value) -> Result<Value, String> {
     Ok(json!({"selection_version": SELECTION_VERSION, "history": selected}))
 }
 
-fn history_sha(history: &Value) -> Result<String, String> {
+pub(super) fn history_sha(history: &Value) -> Result<String, String> {
     let mut selected = history_selection(history)?;
     selected.sort_all_objects();
     let bytes =
