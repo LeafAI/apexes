@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import bundle_futures_demo_evidence as storage
 import bundle_futures_demo_terminal as custody
@@ -240,6 +241,53 @@ class CustodyTests(unittest.TestCase):
         with self.assertRaisesRegex(r.Refusal, "process status selection"):
             self.summary()
 
+
+    def test_interrupted_capture_cannot_be_adopted_or_overwritten(self):
+        self.prepare()
+        with patch.object(storage, "write_member", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                custody.capture(self.args)
+        self.assertTrue(self.args.output.is_dir())
+        self.assertFalse((self.args.output / custody.MANIFEST).exists())
+        with self.assertRaises(FileExistsError):
+            custody.capture(self.args)
+        self.args.manifest_sha256 = "a" * 64
+        with self.assertRaises(r.Refusal):
+            custody.verify(self.args)
+
+    def test_failed_receipt_retained_exactly_and_no_raw_data_in_summary(self):
+        self.args.receipt_exit_code = 7
+        captured = self.capture()
+        self.assertEqual(captured["receipt_status"], "process_failed")
+        self.assertIsNone(captured["receipt_review"])
+        self.assertEqual((self.args.bundle / custody.OPTIONAL["receipt"]).read_bytes(),
+                         self.receipt)
+        self.assertEqual(captured, custody.verify(self.args))
+        for field in (b'"remote_known_orders"', b'"committed_inspection"', b'"fresh_history_audit"'):
+            self.assertNotIn(field, storage.encoded(captured))
+        self.assert_denied(captured)
+
+    def test_tampered_receipt_authority_and_noncanonical_post_never_credited(self):
+        altered = r.decode_artifact(self.receipt)
+        altered["ownership_release_authorized"] = True
+        self.receipt = storage.encoded(altered)
+        self.post = json.dumps(r.decode_artifact(self.post)).encode()
+        captured = self.capture()
+        self.assertEqual(captured["receipt_status"], "unusable")
+        self.assertEqual(captured["post_inspection_status"], "unusable")
+        self.assertEqual(captured["local_evidence_status"], "attempt_outcome_unresolved")
+        self.assertEqual(captured, custody.verify(self.args))
+        self.assert_denied(captured)
+
+    def test_both_missing_with_zero_exit_still_unresolved(self):
+        self.receipt = None
+        self.post = None
+        captured = self.capture()
+        self.assertEqual(captured["local_evidence_status"], "attempt_outcome_unresolved")
+        self.assertEqual(set(os.listdir(self.args.bundle)),
+                         set(custody.REQUIRED.values()) | {custody.MANIFEST})
+        self.assertEqual(captured, custody.verify(self.args))
+        self.assert_denied(captured)
 
 class CustodyCliTest(unittest.TestCase):
     def test_capture_verify_cli_missing_attempt_unknown_status(self):
