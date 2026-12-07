@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local, transactional shadow-release policy; never authorizes real trading."""
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -45,10 +46,51 @@ def health(value, expected, generation, now, started):
     Integers avoid NaN, rounding and ambiguity. Unknown or incomplete evidence
     is refused; health claims are not authenticated by this module.
     """
-    require(isinstance(value, dict) and set(value) == {
+    base_fields = {
         "release_id", "generation", "start", "end", "samples",
         "errors", "p99_ms", "feed_fresh", "reconciled", "shadow_only",
-    }, "invalid health receipt")
+    }
+    require(type(value) is dict and set(value) in (base_fields, base_fields | {"transport"}),
+            "invalid health receipt")
+    if "transport" in value:
+        transport = value["transport"]
+        require(type(transport) is dict and transport.get("scheme") in ("http", "https"),
+                "invalid health transport receipt")
+        if transport["scheme"] == "http":
+            require(set(transport) == {"scheme", "hostname", "port"},
+                    "invalid loopback health transport receipt")
+            hostname = transport["hostname"]
+            require(type(hostname) is str and hostname == hostname.lower()
+                    and not hostname.endswith("."), "invalid loopback health hostname")
+            try:
+                loopback = ipaddress.ip_address(hostname).is_loopback
+            except (TypeError, ValueError):
+                loopback = hostname == "localhost"
+            require(loopback, "HTTP health transport must be loopback only")
+        else:
+            require(set(transport) == {
+                "scheme", "hostname", "port", "ca_sha256",
+                "client_certificate_sha256", "tls_min_version",
+            }, "invalid mutual TLS health transport receipt")
+            hostname = transport["hostname"]
+            require(type(hostname) is str and hostname == hostname.lower()
+                    and not hostname.endswith(".") and len(hostname) <= 253,
+                    "invalid TLS server identity")
+            try:
+                ipaddress.ip_address(hostname)
+            except ValueError:
+                labels = hostname.split(".")
+                require(all(1 <= len(label) <= 63
+                            and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+                            for label in labels), "invalid TLS server hostname")
+            for digest_name in ("ca_sha256", "client_certificate_sha256"):
+                require(type(transport[digest_name]) is str
+                        and HEX.fullmatch(transport[digest_name]),
+                        "invalid TLS trust digest")
+            require(transport["tls_min_version"] == "1.2",
+                    "health TLS minimum version must be 1.2 or newer")
+        require(type(transport["port"]) is int and 0 < transport["port"] <= 65535,
+                "invalid health transport port")
     require(value["release_id"] == identity(expected) and type(value["generation"]) is int
             and value["generation"] == generation, "wrong health binding")
     require(number(value["start"], started, now) and number(value["end"], value["start"], now)

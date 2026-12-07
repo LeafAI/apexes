@@ -1,8 +1,8 @@
 # 10.4 — Versioned shadow canary policy
 
 This opt-in canary workflow combines a local SQLite policy journal, offline
-cohort assignment, authenticated loopback health sampling and a fenced local
-process supervisor. It is separate from strategy promotion authorization
+cohort assignment, authenticated health sampling (loopback fixtures or remote
+mutual-TLS HTTPS) and a fenced local process supervisor. It is separate from strategy promotion authorization
 (F07.01) and the production release dossier (F07.03). The supervisor starts,
 stops and switches only isolated shadow workloads; it never changes the live
 service, routes live orders or authorizes deployment. Every command reports
@@ -38,6 +38,52 @@ evidence refuses promotion. These are synthetic conservative defaults,
 not deployment-specific SLOs. The caller must collect trustworthy
 evidence, authenticate both actors and retain the original measurements;
 this module does not prove the health claims.
+
+## Authenticated remote health transport
+
+`scripts/canary_health.py` keeps plain HTTP restricted to an explicit loopback
+fixture. A non-loopback deployment health endpoint must use HTTPS with mutual
+TLS; there is no remote bearer-only HTTP mode. The collector verifies the
+server certificate against only the supplied PEM CA bundle, checks the
+certificate hostname against the URL, requires TLS 1.2 or newer, and presents
+the supplied client certificate. The exact CA bundle bytes must match the
+operator-supplied `--ca-sha256` pin. System-wide CA roots and environment
+proxies are not used, and redirects are refused so the bearer token is never
+forwarded to another endpoint.
+
+The CA bundle, client certificate and client private key must each be an
+owner-owned, singly linked regular file with mode `0600` or stricter. Symlinks,
+hard links, special files, oversized inputs, observed file/parent replacement
+and a CA digest mismatch are refused. The private key is loaded through a
+private temporary directory and the temporary key file is removed immediately
+after the TLS context has loaded it. The existing bearer token remains
+required and uses the same private-file checks as loopback collection.
+
+Example remote collection (the CA pin is over the exact PEM bundle bytes):
+
+```sh
+HEALTH_CA_SHA256=$(shasum -a 256 /private/health-ca.pem | cut -d ' ' -f 1)
+python3 scripts/canary_health.py \
+  --database /private/canary.db --genesis-release /private/genesis.json \
+  --candidate-release /private/candidate.json --generation 2 \
+  --url https://engine.example.net:9443/canary/healthz \
+  --token-file /private/health-token \
+  --ca-file /private/health-ca.pem --ca-sha256 "$HEALTH_CA_SHA256" \
+  --client-cert-file /private/health-client.pem \
+  --client-key-file /private/health-client-key.pem \
+  --duration 30 --confirm-shadow-only
+```
+
+New receipts include the transport scheme, canonical server hostname and port;
+mutual-TLS receipts additionally bind the CA-bundle and client-certificate
+SHA-256 digests and TLS minimum version. The exact health receipt is included
+in the independent actor/reviewer approval statement, so changing the trust
+identity after signing invalidates the command. Legacy health receipts without
+transport metadata remain readable for existing local policy history, but the
+independent approval coordinator refuses them for a new promotion; new
+collector output always includes transport metadata. The Ed25519 registry still represents
+explicit operator key identities; this does not integrate an enterprise SSO or
+OIDC identity provider, and it does not authorize live deployment.
 
 ## Transaction and rollback
 

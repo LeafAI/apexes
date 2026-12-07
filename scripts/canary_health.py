@@ -9,14 +9,15 @@ import argparse
 import json
 import math
 import os
-from pathlib import Path
+import ssl
 import stat
 import sys
-from urllib.parse import urlsplit
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
+from canary_health_transport import parse_health_url, prepare_transport
 from canary_release import Journal, identity, read_document, release, require
 from production_release_gate import unique_pairs
 
@@ -77,12 +78,21 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def sample(url, token, timeout):
+def sample(url, token, timeout, ssl_context=None):
+    parsed, _port = parse_health_url(url)
+    if parsed.scheme == "https":
+        require(isinstance(ssl_context, ssl.SSLContext),
+                "HTTPS health sampling requires a validated mutual TLS context")
+    else:
+        require(ssl_context is None, "TLS context is not valid for loopback HTTP")
     request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}",
                                                    "Accept": "application/json"})
     started = time.monotonic_ns()
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+        handlers = [urllib.request.ProxyHandler({}), NoRedirect]
+        if parsed.scheme == "https":
+            handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
+        opener = urllib.request.build_opener(*handlers)
         with opener.open(request, timeout=timeout) as response:
             status = response.status
             if response.headers.get_content_type() != "application/json":
@@ -110,7 +120,8 @@ def sample(url, token, timeout):
 
 
 def collect(database, genesis, candidate, generation, url, token_file,
-            duration, interval, shadow_only):
+            duration, interval, shadow_only, ca_file=None, ca_sha256=None,
+            client_cert_file=None, client_key_file=None):
     require(shadow_only is True, "explicit shadow-only confirmation required")
     require(type(generation) is int and 0 <= generation <= 9999, "invalid generation")
     require(type(duration) is int and MIN_DURATION <= duration <= MAX_DURATION,
@@ -119,17 +130,14 @@ def collect(database, genesis, candidate, generation, url, token_file,
             "interval must be 0.1–10 seconds")
     expected_samples = int(duration / interval) + 1
     require(100 <= expected_samples <= MAX_SAMPLES, "sampling schedule must yield 100–100000 samples")
-    parsed_url = urlsplit(url) if isinstance(url, str) else None
-    require(parsed_url is not None and parsed_url.scheme in ("http", "https")
-            and parsed_url.hostname in ("127.0.0.1", "localhost", "::1")
-            and parsed_url.port is not None and parsed_url.path == "/canary/healthz"
-            and not parsed_url.query and parsed_url.username is None
-            and parsed_url.password is None and not parsed_url.fragment,
-            "health URL must use a loopback host, explicit port and no embedded credentials")
     selected = release(candidate)
     state = Journal.inspect_existing(database, genesis)
     require(state["generation"] == generation and state["candidate"] == selected,
             "candidate does not match the current staged policy")
+    transport = prepare_transport(
+        url, ca_file=ca_file, ca_sha256=ca_sha256,
+        client_cert_file=client_cert_file, client_key_file=client_key_file,
+    )
     token = read_token(token_file)
     start = int(time.time())
     deadline = time.monotonic() + duration
@@ -139,7 +147,9 @@ def collect(database, genesis, candidate, generation, url, token_file,
     reconciled = True
     samples = 0
     while True:
-        healthy, observation, latency = sample(url, token, timeout=min(5.0, max(1.0, interval * 4)))
+        healthy, observation, latency = sample(
+            url, token, timeout=min(5.0, max(1.0, interval * 4)),
+            ssl_context=transport.ssl_context)
         samples += 1
         latencies.append(latency)
         if not healthy:
@@ -169,6 +179,7 @@ def collect(database, genesis, candidate, generation, url, token_file,
         "feed_fresh": bool(feed_fresh and errors == 0),
         "reconciled": bool(reconciled and errors == 0),
         "shadow_only": True,
+        "transport": transport.receipt,
     }
 
 
@@ -180,6 +191,13 @@ def main():
     parser.add_argument("--generation", type=int, required=True)
     parser.add_argument("--url", required=True, help="authenticated /canary/healthz URL")
     parser.add_argument("--token-file", type=Path, required=True)
+    parser.add_argument("--ca-file", type=Path,
+                        help="private PEM CA bundle for remote mutual TLS HTTPS")
+    parser.add_argument("--ca-sha256", help="SHA-256 pin of the exact CA bundle bytes")
+    parser.add_argument("--client-cert-file", type=Path,
+                        help="private PEM client certificate for mutual TLS HTTPS")
+    parser.add_argument("--client-key-file", type=Path,
+                        help="private PEM client key for mutual TLS HTTPS")
     parser.add_argument("--duration", type=int, default=30)
     parser.add_argument("--interval", type=float, default=0.25)
     parser.add_argument("--confirm-shadow-only", action="store_true", required=True,
@@ -189,7 +207,8 @@ def main():
         receipt = collect(args.database, read_document(args.genesis_release),
                           read_document(args.candidate_release), args.generation,
                           args.url, args.token_file, args.duration, args.interval,
-                          args.confirm_shadow_only)
+                          args.confirm_shadow_only, args.ca_file, args.ca_sha256,
+                          args.client_cert_file, args.client_key_file)
     except (ValueError, TypeError, KeyError, OSError, PermissionError, RuntimeError) as error:
         print(f"Canary health collection refused: {error}", file=sys.stderr)
         return 1

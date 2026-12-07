@@ -35,9 +35,11 @@ def read_bundle(stack, args):
 
 def build_intent(state, args):
     if args.action == "promote":
+        health = policy.read_document(args.health)
+        policy.require(type(health) is dict and "transport" in health,
+                       "approved promotion requires transport-bound authenticated health evidence")
         return {"kind": "promote", "generation": state["generation"],
-                "actor": args.actor, "reviewer": args.reviewer,
-                "health": policy.read_document(args.health)}
+                "actor": args.actor, "reviewer": args.reviewer, "health": health}
     target = state["stable"] if state["candidate"] is not None else state["previous"]
     policy.require(target is not None, "no rollback target")
     return {"kind": "rollback", "generation": state["generation"],

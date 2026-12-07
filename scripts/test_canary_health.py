@@ -1,10 +1,11 @@
 import os
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import canary_health
+import canary_release
 from canary_release import Journal
 
 A = {"commit": "a" * 40, "artifact_sha256": "a" * 64, "config_sha256": "b" * 64}
@@ -62,6 +63,43 @@ class CanaryHealthTests(unittest.TestCase):
         self.assertTrue(receipt["feed_fresh"])
         self.assertTrue(receipt["reconciled"])
         self.assertTrue(receipt["shadow_only"])
+        self.assertEqual(receipt["transport"], {
+            "scheme": "http", "hostname": "127.0.0.1", "port": 9000,
+        })
+        self.assertTrue(canary_release.health(
+            receipt, B, 1, receipt["end"], receipt["start"]))
+
+    def test_health_gate_validates_and_binds_transport_identity(self):
+        receipt = {
+            "release_id": canary_health.identity(B), "generation": 1,
+            "start": 1_800_000_000, "end": 1_800_000_030,
+            "samples": 121, "errors": 0, "p99_ms": 20,
+            "feed_fresh": True, "reconciled": True, "shadow_only": True,
+            "transport": {
+                "scheme": "https", "hostname": "engine.internal", "port": 9443,
+                "ca_sha256": "a" * 64,
+                "client_certificate_sha256": "b" * 64,
+                "tls_min_version": "1.2",
+            },
+        }
+        self.assertTrue(canary_release.health(
+            receipt, B, 1, 1_800_000_030, 1_800_000_000))
+        for mutate in (
+            lambda value: value["transport"].update(ca_sha256="z" * 64),
+            lambda value: value["transport"].update(tls_min_version="1.0"),
+            lambda value: value["transport"].update(port=True),
+            lambda value: value["transport"].update(extra=True),
+        ):
+            changed = __import__("copy").deepcopy(receipt)
+            mutate(changed)
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                canary_release.health(changed, B, 1, 1_800_000_030, 1_800_000_000)
+        local_http = __import__("copy").deepcopy(receipt)
+        local_http["transport"] = {
+            "scheme": "http", "hostname": "example.com", "port": 9000,
+        }
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            canary_release.health(local_http, B, 1, 1_800_000_030, 1_800_000_000)
 
     def test_not_ready_observation_fails_health_gate(self):
         unhealthy = dict(HEALTHY, status="not_ready", ready=False, feed_fresh=False)
@@ -117,7 +155,7 @@ class CanaryHealthTests(unittest.TestCase):
         with patch.object(canary_health.urllib.request, "build_opener") as build:
             build.return_value.open.side_effect = error
             with self.assertRaises(PermissionError):
-                canary_health.sample("http://127.0.0.1/canary/healthz", "x" * 32, 0.01)
+                canary_health.sample("http://127.0.0.1:9000/canary/healthz", "x" * 32, 0.01)
 
     def test_sample_requires_json_and_exact_managed_ready_shape(self):
         from email.message import Message
