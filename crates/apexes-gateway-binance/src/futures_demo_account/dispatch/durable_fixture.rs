@@ -73,6 +73,9 @@ struct Exchange {
     income_reads: u32,
     unsupported_income: bool,
     change_income: bool,
+    foreign_history: bool,
+    foreign_algo: bool,
+    history_reads: u32,
     paths: Vec<String>,
 }
 impl Default for Exchange {
@@ -92,6 +95,9 @@ impl Default for Exchange {
             income_reads: 0,
             unsupported_income: false,
             change_income: false,
+            foreign_history: false,
+            foreign_algo: false,
+            history_reads: 0,
             paths: Vec::new(),
         }
     }
@@ -208,6 +214,18 @@ fn field<'a>(query: &'a str, name: &str) -> Option<&'a str> {
         .filter_map(|entry| entry.split_once('='))
         .find_map(|(k, v)| (k == name).then_some(v))
 }
+fn history_bounds(query: &str, symbol: Option<&str>) -> Option<(i64, i64)> {
+    let start = field(query, "startTime")?.parse::<i64>().ok()?;
+    let end = field(query, "endTime")?.parse::<i64>().ok()?;
+    (start > 0
+        && end >= start
+        && field(query, "symbol") == symbol
+        && field(query, "limit") == Some("1000")
+        && field(query, "orderId").is_none()
+        && field(query, "fromId").is_none())
+    .then_some((start, end))
+}
+
 impl Respond for VenueFixture {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let path = request.url.path();
@@ -287,6 +305,47 @@ impl Respond for VenueFixture {
                     return ResponseTemplate::new(404);
                 }
                 state.order()
+            }
+            ("GET", "/fapi/v1/allOrders") => {
+                let Some((start, end)) = history_bounds(query, None) else {
+                    return ResponseTemplate::new(400);
+                };
+                state.history_reads += 1;
+                let mut rows = Vec::new();
+                if (start..=end).contains(&state.created_ms) {
+                    rows.push(state.order());
+                }
+                if state.foreign_history {
+                    rows.push(json!({"symbol":"ETHUSDT","orderId":99,"clientOrderId":Uuid::new_v4(),
+                        "side":"BUY","type":"LIMIT","origType":"LIMIT","positionSide":"BOTH",
+                        "reduceOnly":false,"closePosition":false,"origQty":"0.1","price":"1000",
+                        "stopPrice":"0","executedQty":"0","status":"CANCELED","time":start,"updateTime":end}));
+                }
+                json!(rows)
+            }
+            ("GET", "/fapi/v1/allAlgoOrders") => {
+                if history_bounds(query, Some("BTCUSDT")).is_none() {
+                    return ResponseTemplate::new(400);
+                }
+                if state.foreign_algo {
+                    json!([{"algoId":1}])
+                } else {
+                    json!([])
+                }
+            }
+            ("GET", "/fapi/v1/userTrades") if field(query, "orderId").is_none() => {
+                let Some((start, end)) = history_bounds(query, Some("BTCUSDT")) else {
+                    return ResponseTemplate::new(400);
+                };
+                let Value::Array(mut rows) = state.trades() else {
+                    panic!("fixture trade page");
+                };
+                rows.retain(|row| {
+                    row["time"]
+                        .as_i64()
+                        .is_some_and(|t| (start..=end).contains(&t))
+                });
+                json!(rows)
             }
             ("GET", "/fapi/v1/userTrades") => {
                 if field(query, "orderId") != Some("42")
@@ -960,6 +1019,42 @@ async fn recovery_income_audits_remote_suffix_and_refuses_changed_or_foreign_flo
             .await,
         Err(RecoveryIncomeError::Flow)
     );
+    {
+        let mut state = exchange.lock().unwrap();
+        assert_eq!(state.income_reads, 5);
+        state.unsupported_income = false;
+    }
+    use crate::futures_demo_account::recovery_history::RecoveryHistoryError;
+    let history = account
+        .audit_unresolved_history(&policy(), &configuration_sha256, &mut guard)
+        .await
+        .unwrap();
+    assert_eq!(history.orders.len(), 1);
+    assert_eq!(history.orders[0].trade_ids, vec![1, 2]);
+    assert_eq!(history.orders[0].executed_quantity, dec!(0.1));
+    assert!(!history.income.known.resume_authorized);
+    {
+        let mut state = exchange.lock().unwrap();
+        assert_eq!(state.history_reads, 2);
+        state.foreign_history = true;
+    }
+    assert_eq!(
+        account
+            .audit_unresolved_history(&policy(), &configuration_sha256, &mut guard)
+            .await,
+        Err(RecoveryHistoryError::History)
+    );
+    {
+        let mut state = exchange.lock().unwrap();
+        state.foreign_history = false;
+        state.foreign_algo = true;
+    }
+    assert_eq!(
+        account
+            .audit_unresolved_history(&policy(), &configuration_sha256, &mut guard)
+            .await,
+        Err(RecoveryHistoryError::Algo)
+    );
     guard.verify_unchanged().await.unwrap();
     assert_eq!(guard.evidence(), &before);
     drop(guard);
@@ -968,7 +1063,8 @@ async fn recovery_income_audits_remote_suffix_and_refuses_changed_or_foreign_flo
     {
         let state = exchange.lock().unwrap();
         assert_eq!((state.posts, state.deletes), (1, 0));
-        assert_eq!(state.income_reads, 5);
+        assert_eq!(state.income_reads, 13);
+        assert_eq!(state.history_reads, 4);
     }
     db.cleanup().await;
 }

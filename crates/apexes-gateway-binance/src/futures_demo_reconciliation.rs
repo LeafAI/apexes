@@ -76,10 +76,10 @@ pub struct DemoReconciledOrder {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct OrderWire {
+pub(super) struct OrderWire {
     symbol: String,
     order_id: i64,
-    client_order_id: String,
+    pub(super) client_order_id: String,
     side: String,
     #[serde(rename = "type")]
     kind: String,
@@ -97,19 +97,19 @@ struct OrderWire {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RemoteOrder {
-    exchange_id: i64,
-    status: OrderStatus,
-    executed: Decimal,
-    created_ms: i64,
-    updated_ms: i64,
+pub(super) struct RemoteOrder {
+    pub(super) exchange_id: i64,
+    pub(super) status: OrderStatus,
+    pub(super) executed: Decimal,
+    pub(super) created_ms: i64,
+    pub(super) updated_ms: i64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct TradeWire {
+pub(super) struct TradeWire {
     id: i64,
-    order_id: i64,
+    pub(super) order_id: i64,
     symbol: String,
     side: String,
     position_side: String,
@@ -168,7 +168,11 @@ fn decimal(raw: &str, error: Error) -> Result<Decimal, Error> {
     exact(raw).map_err(|_| error)
 }
 
-fn remote_order(wire: OrderWire, local: &Order, now_ms: i64) -> Result<RemoteOrder, Error> {
+pub(super) fn remote_order(
+    wire: OrderWire,
+    local: &Order,
+    now_ms: i64,
+) -> Result<RemoteOrder, Error> {
     let expected_kind = wire_type(local.order_type)?;
     let quantity = decimal(&wire.orig_qty, Error::Identity)?;
     let price = decimal(&wire.price, Error::Identity)?;
@@ -221,7 +225,7 @@ pub(super) fn cancellation_ack(body: &[u8], order: &Order, exchange_id: i64, now
         .is_ok_and(|r| r.exchange_id == exchange_id && r.status == OrderStatus::Cancelled)
 }
 
-fn remote_trades(
+pub(super) fn remote_trades(
     rows: Vec<TradeWire>,
     local: &Order,
     remote: &RemoteOrder,
@@ -281,7 +285,7 @@ fn remote_trades(
     Ok(trades)
 }
 
-fn compare_prefix(
+pub(super) fn compare_prefix(
     local: &FuturesDemoOrderEvidence,
     trades: &[DemoReconciledTrade],
 ) -> Result<usize, Error> {
