@@ -904,6 +904,7 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
     );
     let refusals: apexes_oms::SubmissionRefusalExport =
         serde_json::from_slice(&result.stdout).unwrap();
+    check_refusal_attestation(&path, &result.stdout, &complete.journal_sha256);
     assert_eq!(refusals.report.journal_sha256(), complete.journal_sha256);
     assert_eq!(refusals.rejected_orders.len(), 2);
     assert!(
@@ -942,6 +943,131 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
     wrong = selection.clone();
     wrong["window"] = serde_json::json!(window);
     assert_eq!(run_refusals(&wrong).status.code(), Some(1));
+}
+
+/// Exercise the exact restricted refusal producer bytes with the independent
+/// Python admission/signature workflow using a disposable Ed25519 key.
+fn check_refusal_attestation(selection: &std::path::Path, evidence: &[u8], journal: &str) {
+    use sha2::{Digest, Sha256};
+    let directory =
+        std::env::temp_dir().join(format!("apexes-refusal-attestation-{}", Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Remove(directory.clone());
+    // Signature verification creates temporary files in the system temp
+    // directory; select a dedicated private parent for all pinned inputs.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let selection_path = directory.join("selection.json");
+    std::fs::copy(selection, &selection_path).unwrap();
+    let evidence_path = directory.join("evidence.json");
+    let message = directory.join("message.bin");
+    let private = directory.join("key.pem");
+    let public = directory.join("public.pem");
+    let signature = directory.join("signature.bin");
+    std::fs::write(&evidence_path, evidence).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/attest_submission_refusals.py");
+    let selection_pin = format!("{:x}", Sha256::digest(std::fs::read(selection).unwrap()));
+    let evidence_pin = format!("{:x}", Sha256::digest(evidence));
+    let base = |mode: &str| {
+        let mut cmd = std::process::Command::new("python3");
+        cmd.arg("-B")
+            .arg(&script)
+            .arg(mode)
+            .arg("--selection")
+            .arg(&selection_path)
+            .arg("--selection-sha256")
+            .arg(&selection_pin)
+            .arg("--evidence")
+            .arg(&evidence_path)
+            .arg("--evidence-sha256")
+            .arg(&evidence_pin);
+        cmd
+    };
+    let prepared = base("prepare")
+        .arg("--output")
+        .arg(&message)
+        .output()
+        .unwrap();
+    assert!(
+        prepared.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prepared.stderr)
+    );
+    let checked = |cmd: &mut std::process::Command| {
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    checked(
+        std::process::Command::new("openssl")
+            .args(["genpkey", "-algorithm", "ED25519", "-out"])
+            .arg(&private),
+    );
+    checked(
+        std::process::Command::new("openssl")
+            .args(["pkey", "-in"])
+            .arg(&private)
+            .args(["-pubout", "-out"])
+            .arg(&public),
+    );
+    let der = checked(
+        std::process::Command::new("openssl")
+            .args(["pkey", "-pubin", "-in"])
+            .arg(&public)
+            .args(["-outform", "DER"]),
+    );
+    let key_pin = format!("{:x}", Sha256::digest(der));
+    checked(
+        std::process::Command::new("openssl")
+            .args(["pkeyutl", "-sign", "-rawin", "-inkey"])
+            .arg(&private)
+            .arg("-in")
+            .arg(&message)
+            .arg("-out")
+            .arg(&signature),
+    );
+    let verified = checked(
+        base("verify")
+            .arg("--public-key")
+            .arg(&public)
+            .arg("--signature")
+            .arg(&signature)
+            .arg("--signer-key-sha256")
+            .arg(key_pin),
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&verified).unwrap();
+    assert_eq!(receipt["signature_verified"], true);
+    assert_eq!(receipt["statement"]["journal_sha256"], journal);
+    assert_eq!(receipt["statement"]["evidence_sha256"], evidence_pin);
+    assert_eq!(receipt["statement"]["reported_exit_code"], 2);
+    assert_eq!(receipt["statement"]["rejected_order_count"], 2);
+    assert_eq!(
+        receipt["statement"]["refusal_kind_counts"]["unclassified"],
+        1
+    );
+    assert_eq!(
+        receipt["statement"]["refusal_kind_counts"]["local_health_gate"],
+        1
+    );
+    assert_eq!(
+        receipt["statement"]["refusal_kind_counts"]["gateway_definite_rejection"],
+        0
+    );
+    assert_eq!(
+        receipt["statement"]["projection_completeness_independently_verified"],
+        false
+    );
 }
 
 /// Real producer-to-attestation contract, exercised only in the dedicated
