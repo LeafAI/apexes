@@ -1,7 +1,9 @@
 //! Explicit local durable inbox selection and bounded broker capture.
 use apexes_core::{MarketEvent, Venue, binance_network::BinanceNetwork};
 use apexes_message_bus::{
-    durable::DurableScope, inbox::ConsumerInbox, jetstream_consumer::JetStreamConsumer,
+    durable::DurableScope,
+    inbox::{ConsumerInbox, PrefixCheckpoint, PrefixObservation},
+    jetstream_consumer::JetStreamConsumer,
 };
 use serde::Deserialize;
 use std::{
@@ -25,6 +27,10 @@ pub struct InboxSelection {
     /// Omitted only for legacy configurations; never auto-replaced.
     #[serde(default, deserialize_with = "deserialize_policy_pin")]
     pub policy_sha256: Option<String>,
+    /// Independently retained original committed prefix. Omission is
+    /// legacy compatibility, never an implicit replacement selection.
+    #[serde(default, deserialize_with = "deserialize_checkpoint")]
+    pub prefix_checkpoint: Option<PrefixCheckpoint>,
 }
 
 // Omission is legacy compatibility, but an explicit null is not an
@@ -33,6 +39,12 @@ fn deserialize_policy_pin<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_checkpoint<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PrefixCheckpoint>, D::Error> {
+    PrefixCheckpoint::deserialize(deserializer).map(Some)
 }
 
 impl InboxSelection {
@@ -51,6 +63,9 @@ impl InboxSelection {
     }
 
     pub fn scope(&self) -> Result<DurableScope, String> {
+        if let Some(checkpoint) = &self.prefix_checkpoint {
+            checkpoint.validate()?;
+        }
         if let Some(pin) = &self.policy_sha256 {
             apexes_message_bus::jetstream_consumer::validate_policy_sha256(pin)?;
         }
@@ -109,6 +124,15 @@ impl InboxSelection {
     }
 
     pub fn open(&self) -> Result<ConsumerInbox, String> {
+        if let Some(checkpoint) = &self.prefix_checkpoint {
+            return ConsumerInbox::open_checkpointed(
+                &self.inbox_dir,
+                self.scope()?,
+                self.durable.clone(),
+                self.policy_sha256.as_deref(),
+                checkpoint,
+            );
+        }
         match &self.policy_sha256 {
             Some(pin) => ConsumerInbox::open_pinned(
                 &self.inbox_dir,
@@ -120,7 +144,27 @@ impl InboxSelection {
         }
     }
 
+    pub fn validate_creation(&self) -> Result<(), String> {
+        self.scope()?;
+        if self.prefix_checkpoint.is_some() {
+            return Err("selected existing inbox checkpoint forbids journal creation".into());
+        }
+        Ok(())
+    }
+
+    pub fn inspect_prefix(&self, count: u16) -> Result<PrefixObservation, String> {
+        ConsumerInbox::inspect_prefix(
+            &self.inbox_dir,
+            self.scope()?,
+            self.durable.clone(),
+            self.policy_sha256.as_deref(),
+            self.prefix_checkpoint.as_ref(),
+            count,
+        )
+    }
+
     pub fn create(&self) -> Result<ConsumerInbox, String> {
+        self.validate_creation()?;
         match &self.policy_sha256 {
             Some(pin) => ConsumerInbox::create_pinned(
                 &self.inbox_dir,
@@ -225,6 +269,7 @@ mod tests {
             inbox_dir: root.path().into(),
             prefix_count: 1024,
             policy_sha256: None,
+            prefix_checkpoint: None,
         };
         assert!(selection.scope().is_ok());
         selection.network = BinanceNetwork::Testnet;
@@ -277,6 +322,7 @@ mod tests {
             inbox_dir: root.path().into(),
             prefix_count: 1,
             policy_sha256: Some("a".repeat(64)),
+            prefix_checkpoint: None,
         };
         drop(selection.create().unwrap());
         let raw = std::fs::read(root.path().join("consumer.json")).unwrap();
@@ -296,6 +342,36 @@ mod tests {
         );
         selection.policy_sha256 = Some("a".repeat(64));
         assert_eq!(selection.open().unwrap().high_water().unwrap(), 0);
+    }
+
+    #[test]
+    fn checkpoint_selection_is_explicit_and_cannot_create_a_replacement_journal() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("inbox.json");
+        let mut config = serde_json::json!({
+            "network":"testnet","symbol":"BTCUSDT",
+            "stream":"binance-testnet-market","producer":"binance-testnet-feed",
+            "durable":"engine-1","inbox_dir":root.path(),"prefix_count":2,
+            "prefix_checkpoint":{"count":1,"sha256":"a".repeat(64)}
+        });
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let selection = InboxSelection::load(&path).unwrap();
+        assert!(selection.validate_creation().is_err());
+        assert!(selection.create().is_err());
+        assert!(selection.open().is_err());
+        assert!(selection.inspect_prefix(1).is_err());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!({"count":0,"sha256":"a".repeat(64)}),
+            serde_json::json!({"count":1025,"sha256":"a".repeat(64)}),
+            serde_json::json!({"count":1,"sha256":"A".repeat(64)}),
+            serde_json::json!({"count":1,"sha256":"a".repeat(64),"ignored":true}),
+        ] {
+            config["prefix_checkpoint"] = invalid;
+            std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+            assert!(InboxSelection::load(&path).is_err());
+        }
     }
 
     #[test]
@@ -324,6 +400,7 @@ mod tests {
             inbox_dir: root.path().into(),
             prefix_count: 2,
             policy_sha256: None,
+            prefix_checkpoint: None,
         };
         let scope = selection.scope().unwrap();
         drop(ConsumerInbox::create(root.path(), scope.clone(), selection.durable.clone()).unwrap());

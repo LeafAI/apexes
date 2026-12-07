@@ -90,6 +90,7 @@ mod tests {
             inbox_dir: path.into(),
             prefix_count: 2,
             policy_sha256: None,
+            prefix_checkpoint: None,
         }
     }
     fn config() -> LaunchConfig {
