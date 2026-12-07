@@ -192,6 +192,16 @@ pub trait OrderExecutor: Send + Sync {
         None
     }
 
+    /// Read-only synchronized live L2 depth. Simulated executors and live
+    /// sources without validated depth continuity return unavailable.
+    fn depth_book_observation(
+        &self,
+        _event: &MarketEvent,
+        _now: DateTime<Utc>,
+    ) -> Option<crate::DepthBookObservation> {
+        None
+    }
+
     /// Read-only simulated or authenticated live fee observations. Unknown
     /// routes and unavailable live fee sources do not imply a zero rate.
     fn cost_observation(

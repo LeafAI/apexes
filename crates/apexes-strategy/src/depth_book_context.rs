@@ -1,0 +1,929 @@
+//! F04.03 — validated live synchronized depth for read-only strategy context.
+//!
+//! The live gateway supplies an aligned snapshot followed by native Binance
+//! update ranges. This accumulator independently checks the sequence chain,
+//! keeps a bounded local book, and drops the book on every ambiguity. It does
+//! not authorize orders or claim that the exchange will execute at these levels.
+
+use apexes_core::{DepthUpdate, MarketEvent, PriceLevel, Side, Venue};
+use chrono::{DateTime, TimeDelta, Utc};
+use rust_decimal::Decimal;
+use std::collections::BTreeMap;
+
+pub const LIVE_DEPTH_MAX_AGE_MS: u32 = 1_000;
+pub const LIVE_DEPTH_MAX_LEVELS: usize = 1_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepthBookIntegrity {
+    /// An exchange snapshot with a base sequence, before any update is applied.
+    SnapshotOnly,
+    /// Barter's synchronized stream accepted strictly advancing updates.
+    Contiguous,
+    /// The snapshot plus every retained native update range was verified.
+    VerifiedRanges,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepthBookSource {
+    /// The production Barter provider has already aligned and gap-checked the
+    /// snapshot/update stream, but does not expose original U/u/pu ranges.
+    BinanceBarterSynchronizedL2,
+    /// An explicit raw capture retains original Binance update endpoints.
+    BinanceNativeRangeL2,
+}
+
+/// Detached, bounded view of a synchronized live L2 book at one callback time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DepthBookObservation {
+    pub symbol: String,
+    pub venue: Venue,
+    pub observed_at: DateTime<Utc>,
+    pub decision_at: DateTime<Utc>,
+    pub max_age_ms: u32,
+    pub sequence: u64,
+    pub integrity: DepthBookIntegrity,
+    pub source: DepthBookSource,
+    /// Best-to-worst, highest price first.
+    pub bids: Vec<PriceLevel>,
+    /// Best-to-worst, lowest price first.
+    pub asks: Vec<PriceLevel>,
+}
+
+impl DepthBookObservation {
+    pub fn matches_at(&self, event: &MarketEvent, now: DateTime<Utc>) -> bool {
+        self.symbol == event.symbol()
+            && self.venue == event.venue()
+            && self.decision_at == now
+            && self.is_fresh_and_valid()
+    }
+
+    pub fn age_ms(&self) -> i64 {
+        (self.decision_at - self.observed_at).num_milliseconds()
+    }
+
+    pub fn is_fresh_and_valid(&self) -> bool {
+        let integrity_matches_source = matches!(
+            (self.source, self.integrity),
+            (
+                DepthBookSource::BinanceBarterSynchronizedL2,
+                DepthBookIntegrity::SnapshotOnly | DepthBookIntegrity::Contiguous,
+            ) | (
+                DepthBookSource::BinanceNativeRangeL2,
+                DepthBookIntegrity::SnapshotOnly | DepthBookIntegrity::VerifiedRanges,
+            )
+        );
+        integrity_matches_source
+            && self.max_age_ms == LIVE_DEPTH_MAX_AGE_MS
+            && valid_symbol(&self.symbol)
+            && self.venue == Venue::Binance
+            && self.sequence > 0
+            && self.observed_at <= self.decision_at
+            && self.decision_at - self.observed_at
+                <= TimeDelta::milliseconds(i64::from(self.max_age_ms))
+            && self.bids.len() <= LIVE_DEPTH_MAX_LEVELS
+            && self.asks.len() <= LIVE_DEPTH_MAX_LEVELS
+            && valid_levels(&self.bids, true, false)
+            && valid_levels(&self.asks, false, false)
+            && self
+                .bids
+                .first()
+                .zip(self.asks.first())
+                .is_some_and(|(bid, ask)| bid.price < ask.price)
+    }
+
+    pub fn best_bid(&self) -> Option<PriceLevel> {
+        self.is_fresh_and_valid().then(|| self.bids[0])
+    }
+
+    pub fn best_ask(&self) -> Option<PriceLevel> {
+        self.is_fresh_and_valid().then(|| self.asks[0])
+    }
+
+    /// Hypothetical VWAP slippage through the retained levels relative to the
+    /// current midpoint. Returns None if the requested quantity exceeds the
+    /// captured book; it never extrapolates beyond observed liquidity.
+    pub fn estimate_walk_slippage_bps(&self, side: Side, quantity: Decimal) -> Option<Decimal> {
+        let (_, vwap, midpoint) = self.walk_inputs(side, quantity)?;
+        let adverse = match side {
+            Side::Buy => vwap.checked_sub(midpoint)?,
+            Side::Sell => midpoint.checked_sub(vwap)?,
+        };
+        if adverse <= Decimal::ZERO || midpoint <= Decimal::ZERO {
+            return None;
+        }
+        adverse
+            .checked_div(midpoint)?
+            .checked_mul(Decimal::from(10_000))
+            .filter(|bps| *bps > Decimal::ZERO)
+    }
+
+    /// Quote notional consumed by a hypothetical walk of the retained levels.
+    pub fn estimate_walk_quote_notional(&self, side: Side, quantity: Decimal) -> Option<Decimal> {
+        let (notional, _, _) = self.walk_inputs(side, quantity)?;
+        (notional > Decimal::ZERO).then_some(notional)
+    }
+
+    fn walk_inputs(&self, side: Side, quantity: Decimal) -> Option<(Decimal, Decimal, Decimal)> {
+        if quantity <= Decimal::ZERO || !self.is_fresh_and_valid() {
+            return None;
+        }
+        let levels = match side {
+            Side::Buy => &self.asks,
+            Side::Sell => &self.bids,
+        };
+        let mut remaining = quantity;
+        let mut notional = Decimal::ZERO;
+        for level in levels {
+            let taken = remaining.min(level.quantity);
+            notional = notional.checked_add(level.price.checked_mul(taken)?)?;
+            remaining = remaining.checked_sub(taken)?;
+            if remaining.is_zero() {
+                break;
+            }
+        }
+        if !remaining.is_zero() {
+            return None;
+        }
+        let vwap = notional.checked_div(quantity)?;
+        let bid = self.bids.first()?.price;
+        let ask = self.asks.first()?.price;
+        let midpoint = bid.checked_add(ask)?.checked_div(Decimal::TWO)?;
+        (midpoint > Decimal::ZERO).then_some((notional, vwap, midpoint))
+    }
+}
+
+/// Stateful per-symbol accumulator. Any missing range, gap, malformed level,
+/// stale event, reconnect invalidation or crossed result clears the book.
+#[derive(Debug, Default)]
+pub struct LiveDepthBook {
+    symbol: Option<String>,
+    venue: Option<Venue>,
+    sequence: Option<u64>,
+    observed_at: Option<DateTime<Utc>>,
+    integrity: Option<DepthBookIntegrity>,
+    source: Option<DepthBookSource>,
+    bids: BTreeMap<Decimal, Decimal>,
+    asks: BTreeMap<Decimal, Decimal>,
+}
+
+impl LiveDepthBook {
+    /// Consume the production Barter stream. Barter aligns snapshots and
+    /// gap-checks updates before publishing; this layer still requires strictly
+    /// advancing sequence IDs and keeps that weaker provenance explicit.
+    pub fn observe_barter(
+        &mut self,
+        event: &MarketEvent,
+        now: DateTime<Utc>,
+    ) -> Option<DepthBookObservation> {
+        self.observe_from(event, now, DepthBookSource::BinanceBarterSynchronizedL2)
+    }
+
+    /// Consume a capture path that preserves original Binance U/u/pu ranges.
+    pub fn observe_native_range(
+        &mut self,
+        event: &MarketEvent,
+        now: DateTime<Utc>,
+    ) -> Option<DepthBookObservation> {
+        self.observe_from(event, now, DepthBookSource::BinanceNativeRangeL2)
+    }
+
+    fn observe_from(
+        &mut self,
+        event: &MarketEvent,
+        now: DateTime<Utc>,
+        source: DepthBookSource,
+    ) -> Option<DepthBookObservation> {
+        if let MarketEvent::Depth(update) = event
+            && !self.apply_update(update, now, source)
+        {
+            return None;
+        }
+        self.observation(event.symbol(), event.venue(), now)
+    }
+
+    pub fn is_stale_at(&self, now: DateTime<Utc>) -> bool {
+        self.observed_at.is_none_or(|observed| {
+            observed > now
+                || now - observed > TimeDelta::milliseconds(i64::from(LIVE_DEPTH_MAX_AGE_MS))
+        })
+    }
+
+    pub fn clear(&mut self) {
+        self.symbol = None;
+        self.venue = None;
+        self.sequence = None;
+        self.observed_at = None;
+        self.integrity = None;
+        self.source = None;
+        self.bids.clear();
+        self.asks.clear();
+    }
+
+    fn apply_update(
+        &mut self,
+        update: &DepthUpdate,
+        now: DateTime<Utc>,
+        source: DepthBookSource,
+    ) -> bool {
+        if update.is_invalidation() {
+            self.clear();
+            return false;
+        }
+        if !valid_symbol(&update.symbol)
+            || update.venue != Venue::Binance
+            || update.timestamp > now
+            || now - update.timestamp > TimeDelta::milliseconds(i64::from(LIVE_DEPTH_MAX_AGE_MS))
+            || update.validate_source_range().is_err()
+        {
+            self.clear();
+            return false;
+        }
+
+        if update.is_snapshot {
+            if update.sequence.is_none_or(|sequence| sequence == 0)
+                || update.source_range.is_some()
+                || !valid_levels(&update.bids, true, false)
+                || !valid_levels(&update.asks, false, false)
+            {
+                self.clear();
+                return false;
+            }
+            self.symbol = Some(update.symbol.clone());
+            self.venue = Some(update.venue);
+            self.sequence = update.sequence;
+            self.observed_at = Some(update.timestamp);
+            self.integrity = Some(DepthBookIntegrity::SnapshotOnly);
+            self.source = Some(source);
+            self.bids = update
+                .bids
+                .iter()
+                .map(|level| (level.price, level.quantity))
+                .collect();
+            self.asks = update
+                .asks
+                .iter()
+                .map(|level| (level.price, level.quantity))
+                .collect();
+            self.trim_levels();
+        } else if !self.apply_delta(update, source) {
+            self.clear();
+            return false;
+        }
+
+        if !self.valid_book() {
+            self.clear();
+            return false;
+        }
+        true
+    }
+
+    fn apply_delta(&mut self, update: &DepthUpdate, source: DepthBookSource) -> bool {
+        let (Some(current), Some(next)) = (self.sequence, update.sequence) else {
+            return false;
+        };
+        if self.symbol.as_deref() != Some(update.symbol.as_str())
+            || self.venue != Some(update.venue)
+            || self.source != Some(source)
+            || update.timestamp < self.observed_at.unwrap_or(update.timestamp)
+            || next <= current
+            || (update.bids.is_empty() && update.asks.is_empty())
+            || !valid_levels(&update.bids, true, true)
+            || !valid_levels(&update.asks, false, true)
+        {
+            return false;
+        }
+
+        let integrity = match source {
+            DepthBookSource::BinanceBarterSynchronizedL2 => {
+                // Barter publishes the fully materialized current book after
+                // applying and gap-checking its internal deltas. Replace both
+                // sides so removed levels cannot survive in this cache.
+                if update.source_range.is_some()
+                    || !valid_levels(&update.bids, true, false)
+                    || !valid_levels(&update.asks, false, false)
+                {
+                    return false;
+                }
+                self.bids = update
+                    .bids
+                    .iter()
+                    .map(|level| (level.price, level.quantity))
+                    .collect();
+                self.asks = update
+                    .asks
+                    .iter()
+                    .map(|level| (level.price, level.quantity))
+                    .collect();
+                DepthBookIntegrity::Contiguous
+            }
+            DepthBookSource::BinanceNativeRangeL2 => {
+                let (Some(range), Some(next_expected)) =
+                    (update.source_range, current.checked_add(1))
+                else {
+                    return false;
+                };
+                if range.last != next
+                    || range.first > next_expected
+                    || range.last < next_expected
+                    || range
+                        .previous_final
+                        .is_some_and(|previous| previous != current)
+                {
+                    return false;
+                }
+                if !valid_levels(&update.bids, true, true)
+                    || !valid_levels(&update.asks, false, true)
+                    || (update.bids.is_empty() && update.asks.is_empty())
+                {
+                    return false;
+                }
+                apply_levels(&mut self.bids, &update.bids);
+                apply_levels(&mut self.asks, &update.asks);
+                DepthBookIntegrity::VerifiedRanges
+            }
+        };
+        self.trim_levels();
+        self.sequence = Some(next);
+        self.observed_at = Some(update.timestamp);
+        self.integrity = Some(integrity);
+        true
+    }
+
+    fn observation(
+        &self,
+        symbol: &str,
+        venue: Venue,
+        now: DateTime<Utc>,
+    ) -> Option<DepthBookObservation> {
+        if self.symbol.as_deref() != Some(symbol) || self.venue != Some(venue) {
+            return None;
+        }
+        let observation = DepthBookObservation {
+            symbol: symbol.to_owned(),
+            venue,
+            observed_at: self.observed_at?,
+            decision_at: now,
+            max_age_ms: LIVE_DEPTH_MAX_AGE_MS,
+            sequence: self.sequence?,
+            integrity: self.integrity?,
+            source: self.source?,
+            bids: self
+                .bids
+                .iter()
+                .rev()
+                .map(|(price, quantity)| PriceLevel {
+                    price: *price,
+                    quantity: *quantity,
+                })
+                .collect(),
+            asks: self
+                .asks
+                .iter()
+                .map(|(price, quantity)| PriceLevel {
+                    price: *price,
+                    quantity: *quantity,
+                })
+                .collect(),
+        };
+        observation.is_fresh_and_valid().then_some(observation)
+    }
+
+    fn valid_book(&self) -> bool {
+        let bids = self.bids.iter().next_back();
+        let asks = self.asks.iter().next();
+        bids.zip(asks)
+            .is_some_and(|((bid, bid_qty), (ask, ask_qty))| {
+                *bid > Decimal::ZERO
+                    && *ask > *bid
+                    && *bid_qty > Decimal::ZERO
+                    && *ask_qty > Decimal::ZERO
+            })
+    }
+
+    fn trim_levels(&mut self) {
+        while self.bids.len() > LIVE_DEPTH_MAX_LEVELS {
+            if let Some(price) = self.bids.keys().next().copied() {
+                self.bids.remove(&price);
+            }
+        }
+        while self.asks.len() > LIVE_DEPTH_MAX_LEVELS {
+            if let Some(price) = self.asks.keys().next_back().copied() {
+                self.asks.remove(&price);
+            }
+        }
+    }
+}
+
+fn apply_levels(book: &mut BTreeMap<Decimal, Decimal>, levels: &[PriceLevel]) {
+    for level in levels {
+        if level.quantity.is_zero() {
+            book.remove(&level.price);
+        } else {
+            book.insert(level.price, level.quantity);
+        }
+    }
+}
+
+fn valid_symbol(symbol: &str) -> bool {
+    !symbol.is_empty()
+        && symbol.len() <= 128
+        && symbol
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+}
+
+fn valid_levels(levels: &[PriceLevel], bids: bool, allow_zero: bool) -> bool {
+    (allow_zero || !levels.is_empty())
+        && levels.len() <= LIVE_DEPTH_MAX_LEVELS
+        && levels.iter().all(|level| {
+            level.price > Decimal::ZERO
+                && if allow_zero {
+                    level.quantity >= Decimal::ZERO
+                } else {
+                    level.quantity > Decimal::ZERO
+                }
+        })
+        && levels.windows(2).all(|pair| {
+            if bids {
+                pair[0].price > pair[1].price
+            } else {
+                pair[0].price < pair[1].price
+            }
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apexes_core::{DepthSourceRange, Tick};
+    use chrono::TimeDelta;
+    use rust_decimal_macros::dec;
+
+    fn at() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+    }
+
+    fn snapshot() -> DepthUpdate {
+        DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids: vec![
+                PriceLevel {
+                    price: dec!(100),
+                    quantity: dec!(2),
+                },
+                PriceLevel {
+                    price: dec!(99),
+                    quantity: dec!(3),
+                },
+            ],
+            asks: vec![
+                PriceLevel {
+                    price: dec!(101),
+                    quantity: dec!(2),
+                },
+                PriceLevel {
+                    price: dec!(102),
+                    quantity: dec!(3),
+                },
+            ],
+            sequence: Some(10),
+            source_range: None,
+            is_snapshot: true,
+            timestamp: at(),
+        }
+    }
+
+    fn delta(first: u64, last: u64, previous_final: Option<u64>) -> DepthUpdate {
+        DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids: vec![PriceLevel {
+                price: dec!(100),
+                quantity: dec!(0),
+            }],
+            asks: vec![PriceLevel {
+                price: dec!(101),
+                quantity: dec!(4),
+            }],
+            sequence: Some(last),
+            source_range: Some(DepthSourceRange {
+                first,
+                last,
+                previous_final,
+            }),
+            is_snapshot: false,
+            timestamp: at() + TimeDelta::milliseconds(10),
+        }
+    }
+
+    fn tick(symbol: &str) -> MarketEvent {
+        MarketEvent::Tick(Tick {
+            symbol: symbol.into(),
+            venue: Venue::Binance,
+            bid_price: dec!(100),
+            bid_size: dec!(1),
+            ask_price: dec!(101),
+            ask_size: dec!(1),
+            timestamp: at() + TimeDelta::milliseconds(20),
+        })
+    }
+
+    #[test]
+    fn snapshot_is_exposed_as_snapshot_only_and_keeps_all_levels() {
+        let mut book = LiveDepthBook::default();
+        let observation = book
+            .observe_barter(
+                &MarketEvent::Depth(snapshot()),
+                at() + TimeDelta::milliseconds(1),
+            )
+            .unwrap();
+        assert_eq!(observation.sequence, 10);
+        assert_eq!(observation.integrity, DepthBookIntegrity::SnapshotOnly);
+        assert_eq!(observation.bids.len(), 2);
+        assert_eq!(observation.asks.len(), 2);
+        assert!(observation.is_fresh_and_valid());
+    }
+
+    #[test]
+    fn contiguous_native_range_updates_book_and_promotes_integrity() {
+        let mut book = LiveDepthBook::default();
+        book.observe_native_range(
+            &MarketEvent::Depth(snapshot()),
+            at() + TimeDelta::milliseconds(1),
+        )
+        .unwrap();
+        let mut update = delta(11, 12, None);
+        update.timestamp = at() + TimeDelta::milliseconds(10);
+        let observation = book
+            .observe_native_range(
+                &MarketEvent::Depth(update),
+                at() + TimeDelta::milliseconds(11),
+            )
+            .unwrap();
+        assert_eq!(observation.sequence, 12);
+        assert_eq!(observation.integrity, DepthBookIntegrity::VerifiedRanges);
+        assert_eq!(observation.bids.len(), 1);
+        assert_eq!(observation.asks[0].quantity, dec!(4));
+    }
+
+    #[test]
+    fn barter_updates_are_labeled_contiguous_without_claiming_native_ranges() {
+        let mut book = LiveDepthBook::default();
+        book.observe_barter(
+            &MarketEvent::Depth(snapshot()),
+            at() + TimeDelta::milliseconds(1),
+        )
+        .unwrap();
+        let update = DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids: vec![PriceLevel {
+                price: dec!(99),
+                quantity: dec!(3),
+            }],
+            asks: vec![
+                PriceLevel {
+                    price: dec!(101),
+                    quantity: dec!(2),
+                },
+                PriceLevel {
+                    price: dec!(102),
+                    quantity: dec!(3),
+                },
+            ],
+            sequence: Some(12),
+            source_range: None,
+            is_snapshot: false,
+            timestamp: at() + TimeDelta::milliseconds(10),
+        };
+        let observation = book
+            .observe_barter(
+                &MarketEvent::Depth(update),
+                at() + TimeDelta::milliseconds(11),
+            )
+            .unwrap();
+        assert_eq!(
+            observation.source,
+            DepthBookSource::BinanceBarterSynchronizedL2
+        );
+        assert_eq!(observation.integrity, DepthBookIntegrity::Contiguous);
+        assert!(observation.is_fresh_and_valid());
+    }
+
+    #[test]
+    fn native_range_accepts_one_sided_updates_and_zero_quantity_deletes() {
+        let mut book = LiveDepthBook::default();
+        book.observe_native_range(
+            &MarketEvent::Depth(snapshot()),
+            at() + TimeDelta::milliseconds(1),
+        )
+        .unwrap();
+        let update = DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids: vec![],
+            asks: vec![PriceLevel {
+                price: dec!(102),
+                quantity: Decimal::ZERO,
+            }],
+            sequence: Some(11),
+            source_range: Some(DepthSourceRange {
+                first: 11,
+                last: 11,
+                previous_final: None,
+            }),
+            is_snapshot: false,
+            timestamp: at() + TimeDelta::milliseconds(10),
+        };
+        let observation = book
+            .observe_native_range(
+                &MarketEvent::Depth(update),
+                at() + TimeDelta::milliseconds(11),
+            )
+            .unwrap();
+        assert_eq!(observation.sequence, 11);
+        assert_eq!(observation.asks.len(), 1);
+        assert_eq!(observation.asks[0].price, dec!(101));
+    }
+
+    #[test]
+    fn depth_source_switch_requires_a_fresh_snapshot() {
+        let mut book = LiveDepthBook::default();
+        book.observe_barter(
+            &MarketEvent::Depth(snapshot()),
+            at() + TimeDelta::milliseconds(1),
+        )
+        .unwrap();
+        let update = delta(11, 12, None);
+        assert!(
+            book.observe_native_range(
+                &MarketEvent::Depth(update),
+                at() + TimeDelta::milliseconds(11)
+            )
+            .is_none()
+        );
+        assert!(
+            book.observe_barter(&tick("BTCUSDT"), at() + TimeDelta::milliseconds(20))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn snapshots_over_the_level_bound_are_refused() {
+        let mut oversized = snapshot();
+        oversized.bids = (0..=LIVE_DEPTH_MAX_LEVELS)
+            .map(|index| PriceLevel {
+                price: Decimal::from(2_000 - index as i64),
+                quantity: Decimal::ONE,
+            })
+            .collect();
+        oversized.asks = vec![PriceLevel {
+            price: dec!(3_000),
+            quantity: Decimal::ONE,
+        }];
+        let mut book = LiveDepthBook::default();
+        assert!(
+            book.observe_barter(
+                &MarketEvent::Depth(oversized),
+                at() + TimeDelta::milliseconds(1)
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn futures_previous_final_must_match_the_prior_sequence() {
+        let mut book = LiveDepthBook::default();
+        book.observe_native_range(
+            &MarketEvent::Depth(snapshot()),
+            at() + TimeDelta::milliseconds(1),
+        )
+        .unwrap();
+        let mut update = delta(11, 12, Some(10));
+        update.timestamp = at() + TimeDelta::milliseconds(10);
+        assert!(
+            book.observe_native_range(
+                &MarketEvent::Depth(update),
+                at() + TimeDelta::milliseconds(11)
+            )
+            .is_some()
+        );
+
+        let mut wrong = delta(13, 14, Some(12));
+        wrong.timestamp = at() + TimeDelta::milliseconds(12);
+        wrong.source_range.as_mut().unwrap().previous_final = Some(11);
+        assert!(
+            book.observe_native_range(
+                &MarketEvent::Depth(wrong),
+                at() + TimeDelta::milliseconds(13)
+            )
+            .is_none()
+        );
+        assert!(
+            book.observe_barter(&tick("BTCUSDT"), at() + TimeDelta::milliseconds(20))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn range_gap_missing_range_and_wrong_symbol_all_clear_the_book() {
+        for mut update in [
+            delta(12, 13, None),
+            delta(11, 12, None),
+            delta(11, 12, Some(9)),
+        ] {
+            let mut book = LiveDepthBook::default();
+            book.observe_native_range(
+                &MarketEvent::Depth(snapshot()),
+                at() + TimeDelta::milliseconds(1),
+            )
+            .unwrap();
+            if update.source_range.is_some() && update.source_range.unwrap().first == 11 {
+                update.source_range = None;
+            }
+            update.timestamp = at() + TimeDelta::milliseconds(10);
+            assert!(
+                book.observe_native_range(
+                    &MarketEvent::Depth(update),
+                    at() + TimeDelta::milliseconds(11)
+                )
+                .is_none()
+            );
+            assert!(
+                book.observe_barter(&tick("BTCUSDT"), at() + TimeDelta::milliseconds(20))
+                    .is_none()
+            );
+        }
+
+        let mut book = LiveDepthBook::default();
+        book.observe_native_range(
+            &MarketEvent::Depth(snapshot()),
+            at() + TimeDelta::milliseconds(1),
+        )
+        .unwrap();
+        let mut wrong_symbol = delta(11, 12, None);
+        wrong_symbol.symbol = "ETHUSDT".into();
+        wrong_symbol.timestamp = at() + TimeDelta::milliseconds(10);
+        assert!(
+            book.observe_native_range(
+                &MarketEvent::Depth(wrong_symbol),
+                at() + TimeDelta::milliseconds(11)
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn malformed_or_crossed_snapshot_and_reconnect_invalidation_clear_state() {
+        let mut crossed = snapshot();
+        crossed.asks[0].price = dec!(99);
+        let mut book = LiveDepthBook::default();
+        assert!(
+            book.observe_barter(
+                &MarketEvent::Depth(crossed),
+                at() + TimeDelta::milliseconds(1)
+            )
+            .is_none()
+        );
+
+        let mut book = LiveDepthBook::default();
+        book.observe_barter(
+            &MarketEvent::Depth(snapshot()),
+            at() + TimeDelta::milliseconds(1),
+        )
+        .unwrap();
+        let invalidation = DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids: vec![],
+            asks: vec![],
+            sequence: None,
+            source_range: None,
+            is_snapshot: true,
+            timestamp: at() + TimeDelta::milliseconds(2),
+        };
+        assert!(
+            book.observe_barter(
+                &MarketEvent::Depth(invalidation),
+                at() + TimeDelta::milliseconds(3)
+            )
+            .is_none()
+        );
+        assert!(
+            book.observe_barter(&tick("BTCUSDT"), at() + TimeDelta::milliseconds(20))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stale_future_and_non_monotonic_updates_are_not_exposed() {
+        let mut book = LiveDepthBook::default();
+        let mut future = snapshot();
+        future.timestamp = at() + TimeDelta::milliseconds(5);
+        assert!(
+            book.observe_barter(
+                &MarketEvent::Depth(future),
+                at() + TimeDelta::milliseconds(1)
+            )
+            .is_none()
+        );
+
+        let mut book = LiveDepthBook::default();
+        book.observe_barter(
+            &MarketEvent::Depth(snapshot()),
+            at() + TimeDelta::milliseconds(1),
+        )
+        .unwrap();
+        let older = DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids: vec![PriceLevel {
+                price: dec!(99),
+                quantity: dec!(3),
+            }],
+            asks: vec![PriceLevel {
+                price: dec!(101),
+                quantity: dec!(2),
+            }],
+            sequence: Some(11),
+            source_range: None,
+            is_snapshot: false,
+            timestamp: at() - TimeDelta::milliseconds(1),
+        };
+        assert!(
+            book.observe_barter(
+                &MarketEvent::Depth(older),
+                at() + TimeDelta::milliseconds(2)
+            )
+            .is_none()
+        );
+
+        let mut book = LiveDepthBook::default();
+        book.observe_barter(
+            &MarketEvent::Depth(snapshot()),
+            at() + TimeDelta::milliseconds(1),
+        )
+        .unwrap();
+        assert!(
+            book.observe_barter(&tick("BTCUSDT"), at() + TimeDelta::milliseconds(1_002))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn depth_walk_estimates_multi_level_vwap_and_refuses_insufficient_liquidity() {
+        let mut book = LiveDepthBook::default();
+        book.observe_barter(
+            &MarketEvent::Depth(snapshot()),
+            at() + TimeDelta::milliseconds(1),
+        )
+        .unwrap();
+        let observation = book
+            .observe_barter(&tick("BTCUSDT"), at() + TimeDelta::milliseconds(20))
+            .unwrap();
+        assert_eq!(
+            observation.estimate_walk_quote_notional(Side::Buy, dec!(3)),
+            Some(dec!(304))
+        );
+        assert_eq!(
+            observation.estimate_walk_quote_notional(Side::Sell, dec!(3)),
+            Some(dec!(299))
+        );
+        assert!(
+            observation
+                .estimate_walk_slippage_bps(Side::Buy, dec!(3))
+                .is_some_and(|bps| bps > Decimal::ZERO)
+        );
+        assert!(
+            observation
+                .estimate_walk_slippage_bps(Side::Sell, dec!(3))
+                .is_some_and(|bps| bps > Decimal::ZERO)
+        );
+        assert!(
+            observation
+                .estimate_walk_quote_notional(Side::Buy, dec!(6))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn observation_is_scoped_to_the_exact_callback_and_source_time() {
+        let mut book = LiveDepthBook::default();
+        book.observe_barter(
+            &MarketEvent::Depth(snapshot()),
+            at() + TimeDelta::milliseconds(1),
+        )
+        .unwrap();
+        let event = tick("BTCUSDT");
+        let observation = book
+            .observe_barter(&event, at() + TimeDelta::milliseconds(20))
+            .unwrap();
+        assert!(observation.matches_at(&event, at() + TimeDelta::milliseconds(20)));
+        assert!(!observation.matches_at(&event, at() + TimeDelta::milliseconds(21)));
+        assert!(
+            book.observe_barter(&tick("ETHUSDT"), at() + TimeDelta::milliseconds(20))
+                .is_none()
+        );
+    }
+}

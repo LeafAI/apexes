@@ -390,6 +390,7 @@ fn trend_guard_protects_recovered_position_on_first_trade_before_warmup() {
         capital: None,
         costs: None,
         book: None,
+        depth_book: None,
         market: None,
         positions: &positions,
         balances: &balances,

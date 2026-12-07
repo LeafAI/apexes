@@ -141,10 +141,7 @@ impl ScriptState {
             // A legacy write must not inherit a previously cached size.
             values.checkpoint_entry_bytes = None;
         }
-        if stage.dirty && self.0.insert(event, values).is_err() {
-            return false;
-        }
-        true
+        !(stage.dirty && self.0.insert(event, values).is_err())
     }
 }
 

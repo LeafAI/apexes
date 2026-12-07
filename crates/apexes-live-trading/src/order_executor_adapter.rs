@@ -19,8 +19,9 @@ use std::time::Duration;
 use apexes_core::{ApexesError, AssetClass, Fill, Instrument, MarketEvent, Order, OrderId, Venue};
 use apexes_oms::{ExchangeUpdate, OrderManager};
 use apexes_strategy::{
-    BookObservation, CostObservation, LiquidationPolicy, LiquidationReason, OrderExecutor,
-    OrderIntent, ParentCallbackCheckpoint, Position, SupplementalFillSource,
+    BookObservation, CostObservation, DepthBookObservation, LiquidationPolicy, LiquidationReason,
+    LiveDepthBook, OrderExecutor, OrderIntent, ParentCallbackCheckpoint, Position,
+    SupplementalFillSource,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -70,6 +71,7 @@ pub struct OrderManagerExecutor {
     /// slow exchange query (see [`OrderManagerExecutor::open_orders`]).
     last_open_orders: std::sync::Mutex<HashMap<OrderId, Order>>,
     live_costs: Arc<std::sync::RwLock<HashMap<String, CostObservation>>>,
+    live_depth_books: std::sync::Mutex<HashMap<(Venue, String), LiveDepthBook>>,
     stop_checkpoint: Option<Arc<StopCheckpoint>>,
     recovered_parent_callbacks: Vec<ParentCallbackCheckpoint>,
     recovered_last_intent: u64,
@@ -144,6 +146,7 @@ impl OrderManagerExecutor {
             intent_scope: uuid::Uuid::new_v4(),
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
             live_costs: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            live_depth_books: std::sync::Mutex::new(HashMap::new()),
             stop_checkpoint: None,
             recovered_parent_callbacks: Vec::new(),
             recovered_last_intent: 0,
@@ -262,6 +265,7 @@ impl OrderManagerExecutor {
             intent_scope: uuid::Uuid::new_v4(),
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
             live_costs: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            live_depth_books: std::sync::Mutex::new(HashMap::new()),
             stop_checkpoint: None,
             recovered_parent_callbacks: Vec::new(),
             recovered_last_intent: 0,
@@ -515,6 +519,21 @@ impl OrderExecutor for OrderManagerExecutor {
 
     fn book_observation(&self, event: &MarketEvent, now: DateTime<Utc>) -> Option<BookObservation> {
         live_book_observation(event, now)
+    }
+
+    fn depth_book_observation(
+        &self,
+        event: &MarketEvent,
+        now: DateTime<Utc>,
+    ) -> Option<DepthBookObservation> {
+        const MAX_SYMBOL_BOOKS: usize = 32;
+        let key = (event.venue(), event.symbol().to_owned());
+        let mut books = self.live_depth_books.lock().ok()?;
+        books.retain(|_, book| !book.is_stale_at(now));
+        if !books.contains_key(&key) && books.len() >= MAX_SYMBOL_BOOKS {
+            return None;
+        }
+        books.entry(key).or_default().observe_barter(event, now)
     }
 
     async fn submit(
@@ -1401,6 +1420,107 @@ mod tests {
         assert!(open_orders.contains_key(&order_one.id));
         assert!(open_orders.contains_key(&order_two.id));
         assert_eq!(open_orders.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn order_manager_executor_exposes_only_fresh_synchronized_depth() {
+        let gateway = Arc::new(MockExecutionGateway::new());
+        let manager = fresh_order_manager(gateway).await;
+        let executor = OrderManagerExecutor::new(Arc::new(tokio::sync::Mutex::new(manager)));
+        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let snapshot = MarketEvent::Depth(apexes_core::DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids: vec![
+                apexes_core::PriceLevel {
+                    price: dec!(100),
+                    quantity: dec!(2),
+                },
+                apexes_core::PriceLevel {
+                    price: dec!(99),
+                    quantity: dec!(3),
+                },
+            ],
+            asks: vec![
+                apexes_core::PriceLevel {
+                    price: dec!(101),
+                    quantity: dec!(2),
+                },
+                apexes_core::PriceLevel {
+                    price: dec!(102),
+                    quantity: dec!(3),
+                },
+            ],
+            sequence: Some(10),
+            source_range: None,
+            is_snapshot: true,
+            timestamp: at,
+        });
+        let first = executor
+            .depth_book_observation(&snapshot, at + chrono::TimeDelta::milliseconds(1))
+            .expect("synchronized snapshot");
+        assert_eq!(
+            first.integrity,
+            apexes_strategy::DepthBookIntegrity::SnapshotOnly
+        );
+        assert_eq!(
+            first.source,
+            apexes_strategy::DepthBookSource::BinanceBarterSynchronizedL2
+        );
+
+        // Barter sends a fully materialized current book, not raw deltas. The
+        // adapter must replace both sides so the removed 100 bid disappears.
+        let update = MarketEvent::Depth(apexes_core::DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids: vec![apexes_core::PriceLevel {
+                price: dec!(99),
+                quantity: dec!(3),
+            }],
+            asks: vec![
+                apexes_core::PriceLevel {
+                    price: dec!(101),
+                    quantity: dec!(2),
+                },
+                apexes_core::PriceLevel {
+                    price: dec!(102),
+                    quantity: dec!(3),
+                },
+            ],
+            sequence: Some(12),
+            source_range: None,
+            is_snapshot: false,
+            timestamp: at + chrono::TimeDelta::milliseconds(10),
+        });
+        let current = executor
+            .depth_book_observation(&update, at + chrono::TimeDelta::milliseconds(11))
+            .expect("contiguous Barter update");
+        assert_eq!(
+            current.integrity,
+            apexes_strategy::DepthBookIntegrity::Contiguous
+        );
+        assert_eq!(current.bids.len(), 1);
+        assert_eq!(current.bids[0].price, dec!(99));
+        assert_eq!(
+            current.estimate_walk_quote_notional(Side::Buy, dec!(3)),
+            Some(dec!(304))
+        );
+
+        let invalidation = MarketEvent::Depth(apexes_core::DepthUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids: vec![],
+            asks: vec![],
+            sequence: None,
+            source_range: None,
+            is_snapshot: true,
+            timestamp: at + chrono::TimeDelta::milliseconds(12),
+        });
+        assert!(
+            executor
+                .depth_book_observation(&invalidation, at + chrono::TimeDelta::milliseconds(13))
+                .is_none()
+        );
     }
 
     #[tokio::test]

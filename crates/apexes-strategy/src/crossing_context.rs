@@ -184,6 +184,7 @@ mod tests {
                 now,
                 market: InstrumentContext::for_event(event, instruments, &rules),
                 book,
+                depth_book: None,
                 costs,
                 capital: None,
                 health: None,

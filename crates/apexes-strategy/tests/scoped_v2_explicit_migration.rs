@@ -152,6 +152,7 @@ fn step(
         capital: None,
         costs,
         book: None,
+        depth_book: None,
         market,
         positions: &HashMap::new(),
         balances: &HashMap::new(),

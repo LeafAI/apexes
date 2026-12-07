@@ -63,6 +63,7 @@ fn intents_with_orders(
             capital: None,
             costs: None,
             book: None,
+            depth_book: None,
             market: None,
             positions,
             balances: &HashMap::new(),
