@@ -221,6 +221,8 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_evaluate_periodic_equity.py -v
       - name: Verify fixed-cadence empirical tail risk
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_evaluate_periodic_tail_risk.py -v
+      - name: Test native process-bound shadow canary health
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_collect_bound_canary_health.py -v
       - name: Test shadow canary release policy
         run: python3 -m unittest discover -s scripts -p test_canary_release.py -v
       - name: Test shadow release artifact verification
