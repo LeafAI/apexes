@@ -34,6 +34,18 @@ class DisplayQualificationChecklistTests(unittest.TestCase):
         self.assertIn("page_route", template["alert_routing"])
         self.assertIn("operations_owner", template["review"])
 
+    def test_retained_runtime_receipt_is_synthetic_and_never_claims_production(self):
+        receipt = json.loads(
+            (ROOT / "docs/evidence/monitoring-wall-synthetic-load-2026-12-07.json").read_text()
+        )
+        self.assertEqual(receipt["schema_version"], 1)
+        self.assertIs(receipt["synthetic_only"], True)
+        self.assertIs(receipt["production_qualified"], False)
+        self.assertEqual(receipt["dashboard_targets_checked"], 32)
+        self.assertEqual(receipt["concurrent_exporter_scrape_load"]["requests"], 128)
+        self.assertEqual(receipt["concurrent_query_load"]["query_errors"], 0)
+        self.assertTrue(all(value == 5 for value in receipt["concurrent_query_load"]["synthetic_feed_scrapes_during_load"].values()))
+
     def test_runbook_refuses_synthetic_or_partial_evidence_as_production_signoff(self):
         runbook = (ROOT / "docs/monitoring-wall-display-qualification.md").read_text()
         for required in (

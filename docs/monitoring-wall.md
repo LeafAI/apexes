@@ -216,5 +216,6 @@ instant-vector queries with eight workers (10,852 requests/second), p95 1.73 ms,
 maximum 9.28 ms and zero errors; each target continued scraping five times.
 These are synthetic local observations on the runner's two-vCPU Colima VM,
 not real feed, Grafana rendering, physical-display, production-capacity or
-service-level evidence. The receipt correctly retains `production_qualified`
-false.
+service-level evidence. The exact receipt is retained at
+`docs/evidence/monitoring-wall-synthetic-load-2026-12-07.json` and correctly
+retains `production_qualified` false.
