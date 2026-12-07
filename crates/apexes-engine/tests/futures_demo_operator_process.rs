@@ -1045,7 +1045,6 @@ fn paired_flat_audit_requires_exact_plan_and_marker_before_environment() {
     f.parser_refuses(&extra);
 }
 
-
 #[test]
 fn terminal_reconciliation_requires_all_exact_independent_confirmations_before_environment() {
     let f = Fixture::new();

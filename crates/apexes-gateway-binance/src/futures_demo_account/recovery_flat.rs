@@ -383,4 +383,81 @@ mod tests {
         bad.wallet_usdt += Decimal::ONE;
         assert!(!flat_wallet(&bad, original.wallet_usdt));
     }
+
+    #[test]
+    fn terminal_cancelled_order_requires_exact_remote_identity_and_no_suffix() {
+        use super::super::{reconciliation::DemoReconciledOrder, recovery_history::HistoryOrder};
+        use apexes_core::{AssetClass, MarginMode, Order, OrderId, OrderType, Side, Venue};
+        use apexes_oms::store::futures_demo_order_evidence::FuturesDemoOrderEvidence;
+
+        let (mut local, mut first, mut repeat) = fixture();
+        let id = OrderId(Uuid::new_v4());
+        let at = chrono::DateTime::from_timestamp_millis(1100).unwrap();
+        local.orders.push(FuturesDemoOrderEvidence {
+            order: Order {
+                id,
+                exchange_order_id: Some("42".into()),
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                asset_class: AssetClass::Perpetual,
+                side: Side::Buy,
+                order_type: OrderType::Market,
+                quantity: Decimal::ONE,
+                price: None,
+                stop_price: None,
+                leverage: Some(Decimal::from(2)),
+                margin_mode: Some(MarginMode::Isolated),
+                reduce_only: false,
+                filled_quantity: Decimal::ZERO,
+                status: OrderStatus::Cancelled,
+                created_at: at,
+                updated_at: at,
+            },
+            submission: SubmissionState::Accepted,
+            fills: vec![],
+        });
+        for history in [&mut first, &mut repeat] {
+            history.income.known.orders.push(DemoReconciledOrder {
+                order_id: id,
+                exchange_id: 42,
+                status: OrderStatus::Cancelled,
+                executed_quantity: Decimal::ZERO,
+                new_trades: vec![],
+                update_time_ms: 1100,
+            });
+            history.orders.push(HistoryOrder {
+                order_id: id,
+                exchange_order_id: 42,
+                status: OrderStatus::Cancelled,
+                executed_quantity: Decimal::ZERO,
+                created_ms: 1100,
+                updated_ms: 1100,
+                trade_ids: vec![],
+            });
+        }
+        assert_eq!(admit_pair(&local, &first, &repeat), Ok(()));
+        for change in 0..6 {
+            let mut bad = repeat.clone();
+            match change {
+                0 => bad.orders[0].exchange_order_id = 43,
+                1 => bad.orders[0].trade_ids.push(55),
+                2 => bad.income.known.orders[0].exchange_id = 43,
+                3 => bad.income.known.orders[0].status = OrderStatus::Filled,
+                4 => bad.orders[0].executed_quantity = Decimal::ONE,
+                5 => bad.orders[0].updated_ms += 1,
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                admit_pair(&local, &first, &bad),
+                Err(FlatRecoveryError::Projection)
+            );
+        }
+        // A coherent but changed remote observation is also refused.
+        repeat.orders[0].updated_ms += 1;
+        repeat.income.known.orders[0].update_time_ms += 1;
+        assert_eq!(
+            admit_pair(&local, &first, &repeat),
+            Err(FlatRecoveryError::Changed)
+        );
+    }
 }
