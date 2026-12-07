@@ -526,3 +526,94 @@ with its existing client CRL and named-token observation endpoint. No
 external hosts or production certificates are contacted. Real multi-host
 deployment, certificate rotation and account non-overlap qualification
 remain separate acceptance work.
+
+### Durable selected-fleet incident history
+
+Use the same independently selected fleet configuration and read-only
+viewer credentials with `scripts/record_fleet_incidents.py`. Each invocation
+records exactly one new sweep in a private local SQLite database. No
+historical account values are carried forward, and there is no action
+against an engine, acknowledgement endpoint or order gateway.
+
+```sh
+umask 077
+mkdir -m 700 /private/fleet/history
+python3 scripts/record_fleet_incidents.py record \
+  --config selected-fleet.json --config-sha256 "$FLEET_PIN" \
+  --history /private/fleet/history/incidents.sqlite
+```
+
+The configured endpoint scope, transport and credential checks are the
+same as the one-shot collector, including optional pinned mTLS. The
+new history records only selected session identity, health state,
+snapshot-valuation freshness and the digest of the exact sweep receipt.
+Raw account amounts, strategy parameters, bearer values, certificate
+paths and endpoint URLs are not persisted. Retain the original
+observation receipt separately if a later reviewer needs to establish
+the preimage of its digest.
+
+Each sweep has local start/completion timestamps, a consecutive
+sequence number, previous sweep digest and separately derived changes
+on two axes. Health is one of unavailable, unknown, halted, blocked,
+degraded, initializing, reconciling or running. The snapshot axis
+distinguishes unavailable, not fresh, fresh but unpriced and fresh
+priced. An absent or unauthorized endpoint becomes unavailable, not
+running, and never a fabricated recovery. A transition from unavailable
+to running is only an observed state on the next successful sweep; its
+actual event time is unknown. A gap exceeding 30 seconds is explicitly
+marked. No interval between samples is claimed as continuous coverage.
+
+The database admits at most 4,096 sweeps, each bounded to 32 KiB,
+with a 160 MiB file/page ceiling. A private caller-owned directory
+and singly linked regular 0600 database are required. SQLite's
+DELETE rollback journal and FULL synchronous transaction are used.
+A write lock is obtained before polling any endpoint; concurrent
+collectors serialize or refuse without collecting. Failed collection,
+noncausal or overlapping wall clocks, incorrect configuration, corrupt
+history and capacity exhaustion fail closed. All valid committed
+observations, including completely unavailable sweeps, return exit zero;
+the exit code is not an all-healthy indicator. A refusal returns one.
+No automatic deletion, compaction or rotation discards old entries.
+
+Independently retain each committed head digest. On the next append
+use it as a compare-and-append guard:
+
+```sh
+python3 scripts/record_fleet_incidents.py record \
+  --config selected-fleet.json --config-sha256 "$FLEET_PIN" \
+  --history /private/fleet/history/incidents.sqlite \
+  --head-sha256 "$PREVIOUS_HEAD"
+```
+
+The initial head is 64 zeros. A mismatched head refuses before
+sending network requests. To review the complete retained history
+offline, with no viewer credentials or network requests:
+
+```sh
+python3 scripts/record_fleet_incidents.py inspect \
+  --config selected-fleet.json --config-sha256 "$FLEET_PIN" \
+  --history /private/fleet/history/incidents.sqlite \
+  --head-sha256 "$RETAINED_HEAD"
+```
+
+Inspection replays the full bounded sequence and recomputes the
+domain-separated digests, timestamps, configuration scope and derived
+changes. If a head is supplied, it must match exactly. Without an
+independent head pin, local hash chaining cannot detect deletion of
+a valid suffix or deliberate rewriting of the entire history.
+A config change or full history requires a new separately retained
+database; there is no implicit migration or preservation claim across
+files. Keep ancestors trusted and do not replace or edit the database
+while a collector is active. A hot rollback journal after an interrupted
+writer may need a subsequent read/write record invocation to recover;
+read-only inspection refuses if SQLite cannot recover it read-only.
+
+This is a local incident observation history, not an immutable external
+archive, complete source event log, regulatory account consolidation,
+proof of network authenticity, or authorization. Independent custody,
+multi-host incident response, actual deployment/certificate rotation
+and physical operator display remain to be qualified. The integration
+tests use only disposable local HTTP sessions and SQLite stores; they
+exercise repeated sweeps, distinct scope, unauthorized/unavailable
+states, recovery observations, concurrent serialization, actual
+uncommitted process exit, invalid inputs and chain/head tampering.
