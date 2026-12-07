@@ -363,3 +363,81 @@ Deterministic tests exercise endpoint admission, strict schema parsing,
 freshness and session/occurrence isolation, and actual local HTTP
 poll/acknowledgement with an authenticated response fixture. Physical display
 review and deployment against an actual live engine remain separate.
+
+## Authenticated selected-session fleet observations
+
+A separate headless monitoring surface, GET `/session/observation`,
+returns a versioned minimal observation for an identified paper or live
+session. A configured named viewer or operator token is required; open
+development mode and shared-token identities are refused. It exposes
+neither account balances nor raw order or health messages. It has no
+control or acknowledgement method. The response is explicitly
+`Cache-Control: no-store`.
+
+The engine distinguishes a closed snapshot channel, future-dated,
+stale and fresh snapshots. Financial components are provided only
+for a fresh priced snapshot with a valid explicit equity currency.
+Health flags describe the local gate observation, not the state of all
+external dependencies or trading authorization.
+
+Prepare a private independently selected configuration:
+
+```json
+{
+  "schema_version": 1,
+  "sessions": [
+    {
+      "session_id": "alpha",
+      "mode": "paper",
+      "network": null,
+      "endpoint": "http://127.0.0.1:8765/session/observation",
+      "token_env": "APEXES_FLEET_TOKEN_ALPHA"
+    },
+    {
+      "session_id": "beta",
+      "mode": "live",
+      "network": "testnet",
+      "endpoint": "https://monitor.example:443/session/observation",
+      "token_env": "APEXES_FLEET_TOKEN_BETA"
+    }
+  ]
+}
+```
+
+Provision distinct named viewer credentials in the referenced protected
+environment variables. Select at most 16 sessions with unique session
+IDs, endpoints and credential references. Use a literal loopback
+address for HTTP; remote endpoints require TLS with the system trust
+store and explicit ports. Redirects, environment proxies, query
+strings and URL credentials are refused. Pin the configuration bytes
+before use:
+
+```sh
+umask 077
+python3 scripts/collect_fleet_observations.py \
+  --config fleet.json --config-sha256 "$FLEET_CONFIG_SHA256" > fleet-observation.json
+```
+
+The collector samples all selected endpoints concurrently and checks
+the exact session identity, mode and network, schema, response size,
+clock and freshness. It uses short connection/read timeouts and
+rejects slow completed observations. Clocks must be synchronized;
+future observations and observations older than five seconds refuse.
+Snapshot age is checked again at rollup completion. Failed sessions
+remain visible as unavailable without old financial values.
+
+Subtotals group by mode, network and explicit currency, with included
+and omitted counts. Exact signed decimal arithmetic does not round or
+convert currencies. Missing P&L from any included session makes that
+component unavailable rather than silently partial. Health counts
+remain independent. Exit 0 indicates all selected sessions supplied
+fresh priced observations, exit 2 indicates partial/unavailable
+financial coverage, and exit 1 refuses the configuration or invocation.
+Exit 0 does not mean every session is healthy.
+
+These are selected-session observations, not consolidated account
+balances: overlapping accounts or allocations are not independently
+verified, and the snapshot is not atomic across sessions. Neither the
+rollup nor its output grants trading authorization. The command does
+not control an engine. Actual remote TLS deployment, account
+non-overlap and multi-host incident qualification remain open.
