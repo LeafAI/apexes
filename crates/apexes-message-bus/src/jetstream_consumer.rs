@@ -9,6 +9,7 @@ use async_nats::{
     },
 };
 use futures::StreamExt;
+use sha2::{Digest, Sha256};
 use std::{
     marker::PhantomData,
     sync::atomic::{AtomicBool, Ordering},
@@ -36,7 +37,7 @@ impl JetStreamConsumer {
         durable: String,
         timeout: Duration,
     ) -> Result<Self, String> {
-        Self::bind_inner(client, scope, durable, timeout, false).await
+        Self::bind_inner(client, scope, durable, timeout, false, None).await
     }
 
     /// Opt-in point-in-time policy guard. Recheck the admitted stream and
@@ -50,7 +51,34 @@ impl JetStreamConsumer {
         durable: String,
         timeout: Duration,
     ) -> Result<Self, String> {
-        Self::bind_inner(client, scope, durable, timeout, true).await
+        Self::bind_inner(client, scope, durable, timeout, true, None).await
+    }
+
+    /// Rebind to the independently selected original stream/consumer
+    /// incarnation and serialized policy. Never learn a new pin on a
+    /// mismatch. A successful rebind is still only a point-in-time
+    /// observation, not an atomic broker fence or distributed lock.
+    pub async fn bind_guarded_pinned(
+        client: async_nats::Client,
+        scope: DurableScope,
+        durable: String,
+        timeout: Duration,
+        expected_sha256: &str,
+    ) -> Result<Self, String> {
+        validate_policy_sha256(expected_sha256)?;
+        Self::bind_inner(client, scope, durable, timeout, true, Some(expected_sha256)).await
+    }
+
+    /// Observe the currently admitted identity again, without issuing a
+    /// pull or ACK. Retain the resulting pin independently of the local
+    /// journal; it is not an attestation of broker provenance or completeness.
+    pub async fn observe_policy_sha256(&self) -> Result<String, String> {
+        let guard = self
+            .guard
+            .as_ref()
+            .ok_or("guarded consumer required for policy observation")?;
+        guard.check().await?;
+        guard.expected.sha256(&guard.scope, &guard.durable)
     }
 
     async fn bind_inner(
@@ -59,6 +87,7 @@ impl JetStreamConsumer {
         durable: String,
         timeout: Duration,
         guarded: bool,
+        expected_sha256: Option<&str>,
     ) -> Result<Self, String> {
         if durable.is_empty()
             || durable.len() > 64
@@ -94,6 +123,15 @@ impl JetStreamConsumer {
             refused: AtomicBool::new(false),
             timeout,
         });
+        if let Some(pin) = expected_sha256 {
+            let guard = guard
+                .as_ref()
+                .ok_or("guarded consumer required for policy pin")?;
+            if guard.expected.sha256(&scope, &durable)? != pin {
+                return Err("JetStream independently selected policy pin differs".into());
+            }
+            guard.check().await?;
+        }
         Ok(Self {
             consumer,
             scope,
@@ -213,6 +251,31 @@ fn validate_consumer(
     Ok(())
 }
 
+/// Only canonical lowercase SHA-256 selections are accepted.
+pub fn validate_policy_sha256(value: &str) -> Result<(), String> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("invalid JetStream policy SHA-256 selection".into());
+    }
+    Ok(())
+}
+
+const MAX_POLICY_BYTES: usize = 256 * 1024;
+
+fn digest_policy(mut value: serde_json::Value) -> Result<String, String> {
+    // Config metadata maps can arrive in arbitrary key order. Recursively
+    // sort object keys, while preserving semantically significant arrays.
+    value.sort_all_objects();
+    let bytes = serde_json::to_vec(&value).map_err(|_| "encode JetStream policy selection")?;
+    if bytes.len() > MAX_POLICY_BYTES {
+        return Err("JetStream policy selection exceeds byte bound".into());
+    }
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PolicyIdentity {
     stream_created_ns: i128,
@@ -229,6 +292,24 @@ impl PolicyIdentity {
             stream_config: stream.config.clone(),
             consumer_config: consumer.config.clone(),
         }
+    }
+
+    fn sha256(&self, scope: &DurableScope, durable: &str) -> Result<String, String> {
+        // Encode timestamp nanoseconds as strings to avoid cross-language
+        // integer truncation. Scope includes venue and symbol, not just
+        // stream/subject names. Only supported client config fields enter
+        // the pin; unknown future server fields cannot be attested.
+        let value = serde_json::to_value((
+            "apexes-jetstream-consumer-policy-v1",
+            scope.identity()?,
+            durable,
+            self.stream_created_ns.to_string(),
+            self.consumer_created_ns.to_string(),
+            &self.stream_config,
+            &self.consumer_config,
+        ))
+        .map_err(|_| "encode JetStream policy identity")?;
+        digest_policy(value)
     }
 }
 
@@ -389,6 +470,36 @@ async fn confirm_ack<E>(
 #[cfg(test)]
 mod ack_tests {
     use super::*;
+
+    #[test]
+    fn policy_hash_canonicalizes_nested_object_keys_but_not_arrays() {
+        let first: serde_json::Value =
+            serde_json::from_str(r#"{"z":{"b":2,"a":1},"a":[1,2]}"#).unwrap();
+        let reordered: serde_json::Value =
+            serde_json::from_str(r#"{"a":[1,2],"z":{"a":1,"b":2}}"#).unwrap();
+        let changed: serde_json::Value =
+            serde_json::from_str(r#"{"a":[2,1],"z":{"a":1,"b":2}}"#).unwrap();
+        let expected = format!("{:x}", Sha256::digest(br#"{"a":[1,2],"z":{"a":1,"b":2}}"#));
+        assert_eq!(digest_policy(first).unwrap(), expected);
+        assert_eq!(digest_policy(reordered).unwrap(), expected);
+        assert_ne!(digest_policy(changed).unwrap(), expected);
+        assert!(digest_policy(serde_json::json!("x".repeat(MAX_POLICY_BYTES))).is_err());
+    }
+
+    #[test]
+    fn canonical_policy_selection_rejects_missing_or_noncanonical_digest() {
+        assert!(validate_policy_sha256(&"0123456789abcdef".repeat(4)).is_ok());
+        for value in [
+            "".into(),
+            "0".repeat(63),
+            "0".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+            "é".repeat(32),
+        ] {
+            assert!(validate_policy_sha256(&value).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn typed_ack_confirmation_preserves_success_and_masks_transport_details() {

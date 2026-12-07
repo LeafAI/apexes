@@ -56,7 +56,6 @@ impl DurableScope {
         &self.stream
     }
 
-    #[cfg(unix)]
     pub(crate) fn identity(&self) -> Result<String, String> {
         serde_json::to_string(&(
             "apexes-outbox-v1",
