@@ -2,12 +2,12 @@
 import copy
 import hashlib
 import json
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 import canary_approval as approval
@@ -39,6 +39,7 @@ class AuthorizedReleaseTests(unittest.TestCase):
             "start": 100, "end": 200, "samples": 100, "errors": 0,
             "p99_ms": 50, "feed_fresh": True, "reconciled": True,
             "shadow_only": True,
+            "transport": {"scheme": "http", "hostname": "127.0.0.1", "port": 9000},
         }
         self.registry = {"version": 1, "namespace": "shadow-eu", "identities": []}
         self.keys = {}
@@ -117,6 +118,16 @@ class AuthorizedReleaseTests(unittest.TestCase):
             reviewer_key=reviewer_key, reviewer_signature=reviewer_sig,
         )
 
+    def test_approved_promotion_refuses_legacy_health_without_transport_binding(self):
+        args = self.args()
+        legacy = json.loads(args.health.read_bytes())
+        legacy.pop("transport")
+        args.health.write_bytes(audit.canonical(legacy))
+        before = self.database.read_bytes()
+        with self.assertRaisesRegex(ValueError, "transport-bound authenticated health"):
+            coordinator.execute(args, now=210)
+        self.assertEqual(self.database.read_bytes(), before)
+
     def test_signed_promotion_is_atomic_with_artifact_receipt_and_shadow_only(self):
         args = self.args()
         result = coordinator.execute(args, now=210)
@@ -142,6 +153,23 @@ class AuthorizedReleaseTests(unittest.TestCase):
         args = self.args(signature_override=corrupt)
         before = self.database.read_bytes()
         with self.assertRaises(ValueError):
+            coordinator.execute(args, now=210)
+        self.assertEqual(self.database.read_bytes(), before)
+        self.assertEqual(policy.Journal.inspect_existing(self.database, self.stable), self.state)
+
+    def test_signed_statement_binds_remote_health_transport_identity(self):
+        self.health["transport"] = {
+            "scheme": "https", "hostname": "engine.internal", "port": 9443,
+            "ca_sha256": "a" * 64,
+            "client_certificate_sha256": "b" * 64,
+            "tls_min_version": "1.2",
+        }
+        args = self.args()
+        health = json.loads(args.health.read_text())
+        health["transport"]["ca_sha256"] = "c" * 64
+        args.health.write_bytes(audit.canonical(health))
+        before = self.database.read_bytes()
+        with self.assertRaisesRegex(ValueError, "signed statement"):
             coordinator.execute(args, now=210)
         self.assertEqual(self.database.read_bytes(), before)
         self.assertEqual(policy.Journal.inspect_existing(self.database, self.stable), self.state)
