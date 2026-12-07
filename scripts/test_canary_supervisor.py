@@ -122,6 +122,21 @@ class ShadowSupervisorTests(unittest.TestCase):
         self.assertEqual(value["env"]["APEXES_CANARY_RELEASE_ID"], identity(self.candidate))
         self.assertFalse(result["deployment_authorized"])
 
+    def test_expected_policy_mismatch_refuses_before_stopping_running_shadow(self):
+        self.start()
+        original = supervisor.read_state(self.state)
+        expected = Journal.inspect_existing(self.database, self.stable)
+        changed = dict(expected, generation=expected["generation"] + 1)
+        with self.assertRaisesRegex(ValueError, "policy changed before fenced shadow switch"):
+            supervisor.switch_shadow(
+                self.database, self.stable, self.artifacts, self.state, self.lock,
+                self.workdir, "stable", expected_policy=changed,
+            )
+        current = supervisor.status(self.state, self.lock)
+        self.assertTrue(current["process_alive"])
+        self.assertEqual(current["state"]["fence"], original["fence"])
+        self.assertEqual(current["state"]["release_id"], original["release_id"])
+
     def test_start_binds_a_valid_workload_identity_to_the_shadow_child(self):
         result = supervisor.start(
             self.database, self.stable, self.artifacts, self.state, self.lock,

@@ -794,6 +794,42 @@ is a single-host shadow process integration step only; #274 remains In Progress
 until safe atomic live deployment switching and independent production
 recovery/rollback drills are implemented and qualified.
 
+### Following approved stable-policy changes (schema v2)
+
+Schema v1 remains the fixed-role service described above. Schema v2 adds an
+explicit `follow_policy` boolean. Set it to `true` only for a workload whose
+role is `stable`; candidate-following mode is refused. The canonical config
+uses the same private owner-only file and the same path/root constraints:
+
+```json
+{"artifact_root":"/var/lib/apexes/releases","database":"/var/lib/apexes-canary/policy.db","follow_policy":true,"genesis_release":"/etc/apexes-canary/genesis.json","lock_root":"/run/apexes-canary/locks","poll_interval_ms":500,"role":"stable","schema_version":2,"state_root":"/var/lib/apexes-canary/state","work_root":"/var/lib/apexes-canary/work","workload_id":"shadow-engine-a"}
+```
+
+In this opt-in mode the wrapper reads the policy journal in a read-only,
+consistent snapshot and verifies the complete retained event chain. It watches
+only for a change to the selected `stable` release. A candidate-stage update
+does not restart the child. A stable change is followed only when the exact
+journal event is a `promote` or `rollback` carrying the independently verified
+two-person actor/reviewer receipt; the receipt must bind the event operation,
+policy generation and pre-transition state. Unsigned low-level edits, missing
+or inconsistent evidence, and policy races fail closed.
+
+For an approved change the existing process-group supervisor stops the prior
+shadow child and starts the selected stable artifact under a strictly newer
+fencing generation. The supervisor checks that the policy snapshot is still
+exactly the one approved both before the old child is stopped and immediately
+before the replacement child is released from its startup gate. The service
+then verifies the new process identity, fence and release digest before
+reporting the new status to systemd. A changed journal during the switch is
+refused; it never launches a release selected from a newer unreviewed state.
+
+This is still a single-host **shadow-only** process switch. It does not change a
+live binary/config pointer, grant deployment or order authority, route live
+orders, coordinate multiple hosts, or prove exchange/account reconciliation.
+The journal's approval receipt explicitly retains
+`deployment_authorized=false`. Production live switching and independent
+rollback/recovery drills remain open work under #274.
+
 CI runs the wrapper contract tests on every build and checks the unit's
 required directives and section/key syntax. Run `systemd-analyze verify` on the
 target Linux host before enabling the unit. CI does not install a system

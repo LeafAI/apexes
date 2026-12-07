@@ -12,7 +12,15 @@ import time
 from pathlib import Path
 
 import canary_supervisor as supervisor
-from canary_release import IDENT, canonical, read_document, release, require
+from canary_release import (
+    IDENT,
+    Journal,
+    canonical,
+    identity,
+    read_document,
+    release,
+    require,
+)
 from production_release_gate import identity as file_identity
 from production_release_gate import unique_pairs
 
@@ -128,25 +136,40 @@ def _absolute_path(value, label):
 
 
 def validate_config(value):
-    require(
-        type(value) is dict and set(value) == CONFIG_FIELDS,
-        "invalid systemd config fields",
-    )
-    require(
-        type(value["schema_version"]) is int and value["schema_version"] == 1,
-        "unsupported systemd workload config",
-    )
+    require(type(value) is dict, "invalid systemd config fields")
+    schema = value.get("schema_version")
+    require(type(schema) is int, "unsupported systemd workload config")
+    if schema == 1:
+        require(set(value) == CONFIG_FIELDS, "invalid systemd config fields")
+        follow_policy = False
+    elif schema == 2:
+        require(
+            set(value) == CONFIG_FIELDS | {"follow_policy"},
+            "invalid systemd config fields",
+        )
+        require(
+            type(value["follow_policy"]) is bool,
+            "follow_policy must be an explicit boolean",
+        )
+        follow_policy = value["follow_policy"]
+    else:
+        raise ValueError("unsupported systemd workload config")
     require(
         type(value["workload_id"]) is str and IDENT.fullmatch(value["workload_id"]),
         "invalid systemd workload identity",
     )
     require(value["role"] in ("stable", "candidate"), "invalid shadow release role")
     require(
+        not follow_policy or value["role"] == "stable",
+        "policy-following service must follow the stable role",
+    )
+    require(
         type(value["poll_interval_ms"]) is int
         and 100 <= value["poll_interval_ms"] <= 5000,
         "systemd service polling interval is outside its bound",
     )
     result = dict(value)
+    result["follow_policy"] = follow_policy
     for name in (
         "database",
         "genesis_release",
@@ -310,6 +333,60 @@ def workload_paths(config, *, create=True, create_workdir=True):
     )
 
 
+def _validate_stable_change(policy_state, change):
+    """Require the replay-verified event to carry the trusted 2-party receipt."""
+    require(
+        type(change) is dict
+        and set(change) == {"generation", "operation", "command", "stable"}
+        and type(change["generation"]) is int
+        and 1 <= change["generation"] <= policy_state["generation"]
+        and type(change["operation"]) is str
+        and IDENT.fullmatch(change["operation"]),
+        "stable release changed without a retained policy event",
+    )
+    command = change["command"]
+    require(
+        type(command) is dict and command.get("kind") in ("promote", "rollback"),
+        "stable release changed outside promotion or rollback",
+    )
+    receipt = command.get("approval_verification")
+    require(
+        type(receipt) is dict
+        and receipt.get("approval_verified") is True
+        and receipt.get("deployment_authorized") is False
+        and receipt.get("journal_mutated") is False,
+        "stable release change lacks independently verified approval",
+    )
+    require(
+        type(command.get("generation")) is int
+        and receipt.get("generation") == command["generation"]
+        and receipt.get("operation") == change["operation"]
+        and change["generation"] == command["generation"] + 1,
+        "stable release approval does not bind its journal event",
+    )
+    require(
+        release(change["stable"]) == policy_state["stable"],
+        "stable release approval does not match the current policy",
+    )
+    return receipt
+
+
+def _stable_policy_snapshot(config, genesis, policy_reader):
+    reader = policy_reader or Journal.inspect_existing_with_stable_change
+    state, change = reader(config["database"], genesis)
+    require(
+        type(state) is dict
+        and type(state.get("generation")) is int
+        and state["generation"] >= 0
+        and "stable" in state
+        and release(state["stable"]) == state["stable"],
+        "invalid policy snapshot",
+    )
+    if state["stable"] != genesis:
+        _validate_stable_change(state, change)
+    return state, change
+
+
 def run_service(
     config,
     instance,
@@ -319,6 +396,7 @@ def run_service(
     supervisor_api=supervisor,
     environ=None,
     monotonic=time.monotonic,
+    policy_reader=None,
 ):
     """Start and monitor one fenced shadow; systemd owns restart/kill boundaries."""
     config = validate_config(config)
@@ -330,6 +408,13 @@ def run_service(
     environ = os.environ if environ is None else environ
     state_path, lock_path, workdir = workload_paths(config)
     genesis = release(read_document(config["genesis_release"]))
+    follow_policy = config["follow_policy"]
+    active_policy = None
+    if follow_policy:
+        active_policy, _last_change = _stable_policy_snapshot(
+            config, genesis, policy_reader
+        )
+    start_kwargs = {"expected_policy": active_policy} if follow_policy else {}
     started = supervisor_api.start(
         config["database"],
         genesis,
@@ -337,10 +422,18 @@ def run_service(
         state_path,
         lock_path,
         workdir,
-        config["role"],
+        "stable" if follow_policy else config["role"],
         config["workload_id"],
+        **start_kwargs,
     )
     initial = started["state"]
+    if follow_policy:
+        require(
+            started.get("shadow_only") is True
+            and started.get("deployment_authorized") is False
+            and initial.get("release_id") == identity(active_policy["stable"]),
+            "initial policy-following child did not start the selected shadow stable release",
+        )
     fence = initial["fence"]
     poll_seconds = config["poll_interval_ms"] / 1000
     watchdog_seconds = watchdog_interval(environ)
@@ -375,6 +468,52 @@ def run_service(
             ):
                 notify(f"STATUS=shadow workload {instance} exited or lost its fence")
                 return 1
+            if follow_policy:
+                next_policy, last_change = _stable_policy_snapshot(
+                    config, genesis, policy_reader
+                )
+                if next_policy != active_policy:
+                    if next_policy["stable"] != active_policy["stable"]:
+                        _validate_stable_change(next_policy, last_change)
+                        switched = supervisor_api.switch_shadow(
+                            config["database"],
+                            genesis,
+                            config["artifact_root"],
+                            state_path,
+                            lock_path,
+                            workdir,
+                            "stable",
+                            config["workload_id"],
+                            expected_policy=next_policy,
+                        )
+                        next_state = switched["state"]
+                        require(
+                            switched.get("shadow_only") is True
+                            and switched.get("deployment_authorized") is False
+                            and next_state.get("phase") == "running"
+                            and type(next_state.get("fence")) is int
+                            and next_state["fence"] > fence
+                            and next_state.get("release_id")
+                            == identity(next_policy["stable"]),
+                            "policy-following shadow switch did not establish the selected fenced release",
+                        )
+                        observed = supervisor_api.status(state_path, lock_path)
+                        require(
+                            observed["process_alive"] is True
+                            and observed["state"].get("fence") == next_state["fence"]
+                            and observed["state"].get("release_id")
+                            == identity(next_policy["stable"]),
+                            "policy-following shadow child failed post-switch verification",
+                        )
+                        initial = next_state
+                        fence = next_state["fence"]
+                        require(
+                            notify(
+                                f"STATUS=shadow workload {instance} follows approved stable release fence {fence}"
+                            ),
+                            "systemd rejected policy-following status",
+                        )
+                    active_policy = next_policy
             now = monotonic()
             if next_watchdog is not None and now >= next_watchdog:
                 require(notify("WATCHDOG=1"), "systemd watchdog notification failed")

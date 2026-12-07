@@ -66,6 +66,81 @@ class CanaryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Journal(self.path, C)
 
+    def test_read_only_inspection_retains_only_last_stable_changing_event(self):
+        state, change = Journal.inspect_existing_with_stable_change(self.path, A)
+        self.assertEqual(state, self.j.read())
+        self.assertIsNone(change)
+
+        self.j.apply_intent("stage-signed", {
+            "kind": "stage", "actor": "operator", "release": B, "basis_points": 500,
+        }, 100)
+        staged, stage_change = Journal.inspect_existing_with_stable_change(self.path, A)
+        self.assertEqual(staged["stable"], A)
+        self.assertIsNone(stage_change)
+
+        def authorization(current, command, _updated):
+            state_digest = hashlib.sha256(
+                (canonical(current) + "\n").encode("ascii")
+            ).hexdigest()
+            return {
+                "version": 1,
+                "operation": "promote-signed",
+                "namespace": "production",
+                "generation": current["generation"],
+                "statement_sha256": "1" * 64,
+                "decision_sha256": "2" * 64,
+                "registry_sha256": "3" * 64,
+                "state_sha256": state_digest,
+                "reviewed_at": 141,
+                "signatures": {
+                    "actor": {"identity": "actor-one", "key_sha256": "4" * 64,
+                               "signature_sha256": "5" * 64},
+                    "reviewer": {"identity": "reviewer-one", "key_sha256": "6" * 64,
+                                  "signature_sha256": "7" * 64},
+                },
+                "approval_verified": True,
+                "deployment_authorized": False,
+                "journal_mutated": False,
+            }
+
+        promoted = self.j.apply_intent(
+            "promote-signed",
+            {
+                "kind": "promote", "actor": "actor-one", "reviewer": "reviewer-one",
+                "health": {
+                    "release_id": identity(B), "generation": 1, "start": 100,
+                    "end": 140, "samples": 100, "errors": 0, "p99_ms": 10,
+                    "feed_fresh": True, "reconciled": True, "shadow_only": True,
+                },
+            },
+            141,
+            authorization_check=authorization,
+        )
+        self.assertEqual(promoted["decision_state"]["stable"], B)
+        replayed, last_change = Journal.inspect_existing_with_stable_change(self.path, A)
+        self.assertEqual(replayed["stable"], B)
+        self.assertEqual(last_change["generation"], 2)
+        self.assertEqual(last_change["operation"], "promote-signed")
+        self.assertEqual(last_change["command"]["kind"], "promote")
+        self.assertTrue(last_change["command"]["approval_verification"]["approval_verified"])
+
+        self.j.apply_intent("stage-after-promotion", {
+            "kind": "stage", "actor": "operator", "release": C, "basis_points": 100,
+        }, 142)
+        after_stage, retained_change = Journal.inspect_existing_with_stable_change(self.path, A)
+        self.assertEqual(after_stage["stable"], B)
+        self.assertEqual(retained_change, last_change)
+
+    def test_low_level_apply_cannot_forge_coordinator_approval_receipt(self):
+        command = {
+            "kind": "promote", "generation": 0, "actor": "operator", "reviewer": "reviewer",
+            "health": self.promote_command()["health"],
+            "approval_verification": {"approval_verified": True},
+        }
+        with self.assertRaisesRegex(ValueError, "coordinator-generated"):
+            self.j.apply("forged-approval", command, 141)
+        self.assertEqual(self.j.read()["generation"], 0)
+
     def test_operator_intents_bind_current_generation_and_retry_exact_rollback(self):
         staged = self.j.apply_intent("stage-intent", {
             "kind": "stage", "actor": "operator", "release": B, "basis_points": 500,

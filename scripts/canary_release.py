@@ -301,11 +301,18 @@ class Journal:
         return connection()
 
     @staticmethod
-    def replay(db, expected_genesis):
+    def replay_with_stable_change(db, expected_genesis):
+        """Replay the journal and retain the last event that changed stable.
+
+        The event is returned only after the complete chain, approval receipt
+        bindings, and retained states have been replay-verified. It is evidence
+        for a shadow-only watcher, not deployment authorization.
+        """
         validate_schema(db)
         rows = db.execute("SELECT singleton, state FROM genesis LIMIT 2").fetchall()
         require(rows == [(1, expected_genesis)], "genesis mismatch")
         state = json.loads(expected_genesis)
+        last_stable_change = None
         rows = db.execute("SELECT sequence, operation, command, observed_at, state FROM events ORDER BY sequence LIMIT 10001")
         for index, (seq, op, encoded, at, retained) in enumerate(rows, 1):
             require(index <= 10000 and type(seq) is int and seq == index
@@ -316,12 +323,24 @@ class Journal:
             from production_release_gate import unique_pairs
             command = json.loads(encoded, object_pairs_hook=unique_pairs)
             require(canonical(command) == encoded, "noncanonical command")
+            previous = state
             state = transition(state, command, at)
             if "approval_verification" in command:
                 require(command["approval_verification"]["operation"] == op,
                         "approval operation does not match journal event")
             require(canonical(state) == retained, "journal replay mismatch")
-        return state
+            if state["stable"] != previous["stable"]:
+                last_stable_change = {
+                    "generation": state["generation"],
+                    "operation": op,
+                    "command": command,
+                    "stable": state["stable"],
+                }
+        return state, last_stable_change
+
+    @staticmethod
+    def replay(db, expected_genesis):
+        return Journal.replay_with_stable_change(db, expected_genesis)[0]
 
     def read(self):
         with self.connect() as db:
@@ -329,22 +348,29 @@ class Journal:
             return self.replay(db, self.expected_genesis)
 
     @classmethod
-    def inspect_existing(cls, path, stable):
-        """Read one coherent policy snapshot without creating or updating a journal."""
+    def inspect_existing_with_stable_change(cls, path, stable):
+        """Read policy state and last stable-changing event in one read snapshot."""
         uri = Path(path).absolute().as_uri() + "?mode=ro"
         db = sqlite3.connect(uri, uri=True, timeout=5)
         try:
             configure_connection(db)
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
-            return cls.replay(db, canonical(initial(stable)))
+            return cls.replay_with_stable_change(db, canonical(initial(stable)))
         finally:
             db.close()
 
+    @classmethod
+    def inspect_existing(cls, path, stable):
+        """Read one coherent policy snapshot without creating or updating a journal."""
+        return cls.inspect_existing_with_stable_change(path, stable)[0]
+
     def apply(self, operation, command, now):
         require(isinstance(operation, str) and IDENT.fullmatch(operation), "invalid operation ID")
-        require(isinstance(command, dict) and "artifact_verification" not in command,
-                "artifact verification receipts are coordinator-generated")
+        require(isinstance(command, dict)
+                and "artifact_verification" not in command
+                and "approval_verification" not in command,
+                "artifact and approval verification receipts are coordinator-generated")
         encoded = canonical(command)
         require(len(encoded) <= 8192, "oversized command")
         with self.connect() as db:
