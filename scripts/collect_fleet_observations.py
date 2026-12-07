@@ -15,6 +15,7 @@ import urllib.request
 import attest_execution_export as attestation
 import canary_audit as audit
 import relay_session_alerts as relay
+import fleet_mtls
 import review_spot_trade_aggregates as decimal
 
 MAX_CONFIG = 32768
@@ -56,16 +57,22 @@ def scope(mode, network):
 def config(raw):
     value = audit.parse(raw, MAX_CONFIG)
     fields(value, ("schema_version", "sessions"))
-    require(type(value["schema_version"]) is int and value["schema_version"] == 1,
+    require(type(value["schema_version"]) is int and value["schema_version"] in (1, 2),
             "unsupported fleet configuration")
     sessions = value["sessions"]
     require(type(sessions) is list and 1 <= len(sessions) <= MAX_SESSIONS, "invalid fleet size")
     ids, endpoints, credentials = set(), set(), set()
     for row in sessions:
-        fields(row, ("session_id", "mode", "network", "endpoint", "token_env"))
+        keys = ("session_id", "mode", "network", "endpoint", "token_env")
+        fields(row, keys if value["schema_version"] == 1 else (*keys, "tls"))
         sid = relay.label(row["session_id"])
         scope(row["mode"], row["network"])
         ep = endpoint(row["endpoint"])
+        if value["schema_version"] == 2:
+            if ep[0] == "https":
+                fleet_mtls.bundle_selection(row["tls"])
+            else:
+                require(row["tls"] is None, "TLS identity must not be sent over HTTP")
         name = row["token_env"]
         require(type(name) is str and re.fullmatch(r"APEXES_FLEET_TOKEN_[A-Z0-9_]{1,64}", name),
                 "invalid token environment reference")
@@ -132,8 +139,17 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def fetch(selected, token):
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+def fetch(selected, token, tls_context=None):
+    handlers = [urllib.request.ProxyHandler({}), NoRedirect()]
+    if endpoint(selected["endpoint"])[0] == "https":
+        if tls_context is None:
+            require(selected.get("tls") is None, "selected mTLS context unavailable")
+            tls_context = fleet_mtls.default_context()
+        handlers.append(urllib.request.HTTPSHandler(context=tls_context))
+    else:
+        require(tls_context is None and selected.get("tls") is None,
+                "TLS context forbidden for HTTP")
+    opener = urllib.request.build_opener(*handlers)
     request = urllib.request.Request(selected["endpoint"], method="GET",
         headers={"Authorization": "Bearer " + token, "Accept": "application/json",
                  "Accept-Encoding": "identity"})
@@ -231,11 +247,32 @@ def run(args, environment=os.environ, loader=fetch):
         selected = config(raw)
     tokens = [relay.token(environment, row["token_env"]) for row in selected]
     require(len(set(tokens)) == len(tokens), "fleet tokens must be distinct")
+    # Reject any unsafe or incomplete selected credential before sending
+    # requests to any member of the fleet. TLS contexts are never shared
+    # between distinct selected sessions.
+    contexts = [fleet_mtls.context(row["tls"]) if row.get("tls") is not None else None
+                for row in selected]
+    def query(row, token, ctx):
+        if loader is fetch:
+            return collect_one(row, token, lambda r, t: fetch(r, t, ctx))
+        return collect_one(row, token, loader)
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected)) as pool:
-        pending = [pool.submit(collect_one, row, token, loader) for row, token in zip(selected, tokens)]
+        pending = [pool.submit(query, row, token, ctx)
+                   for row, token, ctx in zip(selected, tokens, contexts)]
         observations = [task.result() for task in pending]
     receipt = rollup(selected, observations, time.time_ns())
     receipt["config_sha256"] = attestation.sha(raw)
+    if any("tls" in row for row in selected):
+        receipt["schema_version"] = 2
+        # Record selected transport only; do not claim a failed connection
+        # authenticated, or disclose the credential file paths.
+        for item, row in zip(receipt["sessions"], selected, strict=True):
+            tls = row["tls"]
+            item["selected_transport"] = "mutual_tls" if tls is not None else "loopback_http"
+            if tls is not None:
+                item["server_ca_sha256"] = tls["server_ca"]["sha256"]
+                item["client_cert_sha256"] = tls["client_cert"]["sha256"]
     sys.stdout.buffer.write(audit.canonical(receipt))
     counts = receipt["counts"]
     return 0 if counts["fresh_priced"] == counts["configured"] else 2

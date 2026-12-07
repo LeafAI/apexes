@@ -441,3 +441,88 @@ verified, and the snapshot is not atomic across sessions. Neither the
 rollup nor its output grants trading authorization. The command does
 not control an engine. Actual remote TLS deployment, account
 non-overlap and multi-host incident qualification remain open.
+
+### Direct mutual-TLS engine observations
+
+Version 2 of the fleet configuration supports the engine's existing
+direct mutual-TLS listener (see [network-mtls.md](network-mtls.md)).
+Version 1 retains ordinary HTTPS with system trust and loopback HTTP.
+In version 2, every HTTPS selection requires its own explicitly
+selected server CA and client certificate/key bundle. Local HTTP
+selections must set `tls` to null; a TLS identity cannot be used for
+an HTTP endpoint. There is no fallback from mutual TLS to ordinary
+HTTPS or HTTP.
+
+For example, the remote selection can be configured as follows (replace
+the example paths and digests with independently provisioned values):
+
+```json
+{
+  "schema_version": 2,
+  "sessions": [
+    {
+      "session_id": "alpha",
+      "mode": "live",
+      "network": "testnet",
+      "endpoint": "https://monitor.example:443/session/observation",
+      "token_env": "APEXES_FLEET_TOKEN_ALPHA",
+      "tls": {
+        "server_ca": {
+          "path": "/private/fleet/alpha/server-ca.pem",
+          "sha256": "<SHA-256 of the selected CA PEM bytes>"
+        },
+        "client_cert": {
+          "path": "/private/fleet/alpha/client.pem",
+          "sha256": "<SHA-256 of the selected client chain PEM bytes>"
+        },
+        "client_key": "/private/fleet/alpha/client-key.pem"
+      }
+    }
+  ]
+}
+```
+
+Pin the CA and client chain's exact PEM bytes independently (the
+fingerprints are of files, not DER certificate fingerprints), and pin
+the full configuration as before. The client key must match the leaf
+certificate. Use a named viewer token for application-layer authorization;
+the client certificate does not replace the token. A private CA bundle
+is used exclusively for the selected remote session, not combined with
+the system trust roots. TLS 1.2 or newer and hostname verification are
+mandatory. The existing engine listener enforces its dedicated client
+CA and current client CRL; the collector does not perform additional
+server-certificate revocation or SPKI pinning. Reprovision the selected
+CA bundle and its pin when the server trust authority changes.
+
+All bundle files must be absolute, caller-owned singly linked regular
+files (at most 256 KiB each), with no symlink at the leaf or immediate
+parent, and in a caller-owned private directory. Keep their ancestors
+trusted. The key must be mode 0400 or 0600. Before any network request,
+the collector reads and checks all selected bundles and verifies the
+certificate/key pairing through the TLS library. Python's SSL API loads
+client identity from files: a private temporary directory holds exclusive
+0600 copies of the checked certificate and key, unlinked before the TLS
+context is used. This is not secure erasure; use a trusted temporary
+filesystem, preferably memory-backed, where required by credential policy.
+Encrypted keys are refused rather than prompting. Python cannot guarantee
+zeroization of private-key bytes in process memory. No TLS key log is
+enabled, including when SSLKEYLOGFILE is set. Do not reuse deployment
+keys in tests.
+
+The version-2 result retains the same financial and health semantics
+and adds the selected transport and public certificate/CA file digests
+for each selected session. These identify the configured trust and
+client identity, not proof of successful authentication for unavailable
+rows. Paths, key bytes and bearer tokens are not emitted. A bad bundle
+refuses the entire collection before contacting any endpoint. A
+connection, certificate, hostname, revocation or bearer refusal marks
+that session unavailable and retains the usual partial-coverage status.
+Version-1 output remains unchanged.
+
+Tests exercise disposable OpenSSL certificates, real mutually
+authenticated HTTP, bad CA/hostname/client identity, credential
+admission, no redirects or proxy use, and a direct Rust engine listener
+with its existing client CRL and named-token observation endpoint. No
+external hosts or production certificates are contacted. Real multi-host
+deployment, certificate rotation and account non-overlap qualification
+remain separate acceptance work.
