@@ -169,3 +169,86 @@ tests (30), UI launcher tests (16), promoted-source digest refusal test,
 formatting and strict workspace checks are tracked with PR CI. This does not
 close F07.01: authenticated approval/activation ingress, independent historical
 dataset qualification and live rollback/position reconciliation remain open.
+
+## Authenticated local promotion control (#264)
+
+The `apexes-promotion-control` executable serves an independently
+selected, validated live launch and intended engine binary. It never
+starts an engine, resolves exchange credentials, or places orders.
+The service accepts only a loopback bind. For a remote operator use a
+separately authenticated encrypted tunnel and trusted local provisioning;
+do not expose the plaintext listener publicly.
+
+Provision the existing PostgreSQL promotion schema using the migration
+principal, then give this service the restricted runtime principal. It
+requires `PromotionStore::new_runtime` rather than creating tables on
+startup. Use an already provisioned ClickHouse registry with a read-only
+principal; the registry connection runs no DDL. The launcher, binary,
+research artifacts, registry and database are trusted administrative
+inputs, not HTTP request fields. The launch file is bounded to 1 MiB
+and the strategy file to 4 MiB. Supply the actual absolute path to the
+intended engine executable, not the control executable.
+
+Configure `APEXES_PROMOTION_TOKENS` with distinct named credentials
+(`name:operator:token`, comma-separated). Provision secrets outside
+shell history and logs. For example, with a securely provisioned
+environment and separate named approver/activator:
+
+```sh
+apexes-promotion-control --launch /trusted/launch.json \
+  --engine /trusted/bin/apexes-engine --approver reviewer \
+  --activator operator --bind 127.0.0.1:8765
+```
+
+The explicit approver and activator allowlists must be disjoint,
+nonempty, and correspond to actual configured named operators.
+Legacy shared tokens, viewer credentials, absent authentication, and
+non-allowlisted names have no promotion authority. Authenticate using
+the normal bearer header. Authentication is checked before JSON
+extraction; request bodies are limited to 4096 bytes.
+
+- `GET /promotion/selection`: returns the exact release binding, its
+  domain-separated SHA-256 digest (`release_sha256`), the current
+  journal generation and optional active/previous release digests.
+  Only allowlisted operators can inspect this selection.
+- `POST /promotion/approve`: requires `operation`, `approval_id`,
+  `reason`, `action` ("promote" or "rollback"),
+  `expected_generation`, `expires_at_ms` (UTC epoch milliseconds)
+  and the independently reviewed `release_sha256`.
+- `POST /promotion/activate`: requires a distinct `operation`,
+  `approval_id`, `action`, `expected_generation` and
+  `release_sha256`. The operator must match the activation allowlist.
+  Actor and approver are derived from authentication, never supplied
+  in the body. Unknown request fields are refused.
+
+Every operation reloads the exact registry version, accepted retained
+validation receipt, canonical launch configuration, strategy source and
+actual engine executable digest. It refuses any difference from the
+requested release digest. Approval expiry, exact binding, expected
+generation, distinct actor/approver, and rollback eligibility are
+enforced atomically by the existing journal with database time.
+An in-flight live runtime lease still blocks mutation. A single
+operation is admitted at a time in this service; concurrent operations
+return 503 rather than accumulating a queue. PostgreSQL lock and
+statement timeouts are 5 and 30 seconds respectively.
+
+A successful mutation returns a historical `journal_decision: applied`;
+it is not proof of a running engine or fresh authorization after later
+journal changes. Refused journal decisions and changed selections
+return 409; unavailable evidence, database failure or uncertain outcome
+return 503. Retry an uncertain result with the identical operation ID,
+actor and evidence and inspect the current generation. The journal's
+exact-operation deduplication is retained; do not reuse an operation ID
+with new evidence. Read and successful mutation responses use no-store.
+Accepted and refused journal commands retain authenticated actor identity
+in the existing durable audit history. Authentication failures do not
+write to the promotion journal.
+
+The service authenticates trusted configured identities; it is not
+host attestation, a general user directory, release deployment, or
+a substitute for protecting the database and underlying artifacts.
+Real production datasets, remote operator deployment, live rollback
+and position reconciliation still require qualification. HTTP tests use
+an injected journal backend to cover authorization and wire admission;
+the existing registry tests cover actual receipt validation and journal
+replay independently.

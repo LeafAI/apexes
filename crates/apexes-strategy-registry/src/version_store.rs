@@ -64,6 +64,14 @@ pub struct VersionStore {
 }
 
 impl VersionStore {
+    /// Connect to an already provisioned registry without running DDL.
+    /// Read-only enforcement belongs to the configured ClickHouse principal.
+    pub fn connect_existing(url: &str) -> Self {
+        Self {
+            client: Client::default().with_url(url),
+        }
+    }
+
     /// Connects to ClickHouse at `url` and ensures both tables exist
     /// (`CREATE TABLE IF NOT EXISTS`), matching
     /// `apexes_storage::StorageWriter::new`'s established pattern.
