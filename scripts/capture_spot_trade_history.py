@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Capture exact read-only Binance Spot myTrades responses for offline review.
 
-Explicit HMAC credential scope, fixed HTTPS endpoints, no order methods.
+Explicit HMAC or pinned Ed25519 agent credential scope, fixed HTTPS endpoints, no order methods.
 The capture receipt is a local observation, not an exchange attestation.
 """
 import argparse
@@ -21,6 +21,7 @@ import urllib.request
 import attest_execution_export as attestation
 import canary_audit as audit
 import review_spot_trade_aggregates as review
+import spot_capture_agent as agent
 
 HOSTS = {"mainnet": "https://api.binance.com",
          "testnet": "https://testnet.binance.vision"}
@@ -35,7 +36,7 @@ fields = attestation.exact_fields
 
 def credential(value):
     require(type(value) is str and re.fullmatch(r"[A-Za-z0-9]{16,256}", value),
-            "invalid HMAC credential")
+            "invalid capture credential")
     return value
 
 
@@ -46,10 +47,19 @@ def credential_digest(network, key):
 
 def selection_config(raw, statement):
     config = audit.parse(raw, MAX_CONFIG)
-    fields(config, ("schema_version", "network", "account_scope_sha256",
-                    "api_key_sha256", "symbols", "window"))
-    require(type(config["schema_version"]) is int and config["schema_version"] == 1
-            and config["network"] in HOSTS, "unsupported capture configuration")
+    require(type(config) is dict and type(config.get("schema_version")) is int,
+            "unsupported capture configuration")
+    common = ("schema_version", "network", "account_scope_sha256",
+              "api_key_sha256", "symbols", "window")
+    if config["schema_version"] == 1:
+        fields(config, common)
+    elif config["schema_version"] == 2:
+        fields(config, (*common, "signing", "agent_key_sha256"))
+        require(config["signing"] == "ed25519_agent", "unsupported capture signer")
+        audit.sha(config["agent_key_sha256"])
+    else:
+        raise ValueError("unsupported capture configuration")
+    require(config["network"] in HOSTS, "unsupported capture network")
     audit.sha(config["account_scope_sha256"])
     audit.sha(config["api_key_sha256"])
     require(statement["report_kind"] == "window"
@@ -74,6 +84,7 @@ class Client:
         self.host = HOSTS[network]
         self.api_key = credential(api_key)
         self.secret = credential(secret).encode("ascii")
+        self.signer = lambda query: hmac.new(self.secret, query, hashlib.sha256).hexdigest()
         self.opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), NoRedirect())
 
@@ -120,9 +131,20 @@ class Client:
             ("recvWindow", RECV_WINDOW), ("timestamp", timestamp),
         ]
         query = urllib.parse.urlencode(params)
-        signature = hmac.new(self.secret, query.encode("ascii"), hashlib.sha256).hexdigest()
-        return self.get("/api/v3/myTrades", query + "&signature=" + signature,
+        started = time.monotonic()
+        signature = self.signer(query.encode("ascii"))
+        require(time.monotonic() - started <= 3, "capture signature too slow")
+        return self.get("/api/v3/myTrades", query + "&" + urllib.parse.urlencode({"signature": signature}),
                         authenticated=True, maximum=review.MAX_PAGE_BYTES)
+
+
+class AgentClient(Client):
+    def __init__(self, network, api_key, signer):
+        self.host = HOSTS[network]
+        self.api_key = credential(api_key)
+        self.signer = signer.sign
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), NoRedirect())
 
 
 def capture(config, statement, client):
@@ -180,6 +202,11 @@ def publish(directory, config_raw, manifest, pages):
             "venue_coverage_verified": False,
             "capture_count": len(pages),
         }
+        config = audit.parse(config_raw, MAX_CONFIG)
+        if config["schema_version"] == 2:
+            receipt["schema_version"] = 2
+            receipt["signing"] = "ed25519_agent"
+            receipt["agent_key_sha256"] = config["agent_key_sha256"]
         path = directory / "capture-receipt.json"
         audit.write_exclusive(path, audit.canonical(receipt))
         written.append(path)
@@ -197,7 +224,8 @@ def publish(directory, config_raw, manifest, pages):
         raise
 
 
-def run(args, environment=os.environ, client_factory=Client):
+def run(args, environment=os.environ, client_factory=Client,
+        agent_factory=agent.Agent, agent_client_factory=AgentClient):
     with ExitStack() as stack:
         def read(path, maximum, pin):
             return stack.enter_context(audit.pinned_regular(path, maximum, pin))[0]
@@ -211,11 +239,17 @@ def run(args, environment=os.environ, client_factory=Client):
         review.oms_amounts(report, set(config["symbols"]))
         output_parent(args.output_dir)
         key = credential(environment.get(KEY_ENV))
-        secret = credential(environment.get(SECRET_ENV))
         require(credential_digest(config["network"], key) == config["api_key_sha256"],
                 "credential selection mismatch")
-        require(key != secret, "invalid distinct credential")
-        client = client_factory(config["network"], key, secret)
+        if config["schema_version"] == 1:
+            require(agent.SOCKET_ENV not in environment, "ambiguous capture signer")
+            secret = credential(environment.get(SECRET_ENV))
+            require(key != secret, "invalid distinct credential")
+            client = client_factory(config["network"], key, secret)
+        else:
+            require(SECRET_ENV not in environment, "ambiguous capture signer")
+            signer = agent_factory(environment.get(agent.SOCKET_ENV), config["agent_key_sha256"])
+            client = agent_client_factory(config["network"], key, signer)
         manifest, pages = capture(config, statement, client)
     publish(args.output_dir, config_raw, manifest, pages)
     return 0
