@@ -170,28 +170,33 @@ class Bundle:
         self.check()
 
 
+def review_bundle_in_stack(stack, directory, manifest_pin, selected, policy, prior):
+    """Review while retaining evidence custody in the caller-owned stack."""
+    bundle = Bundle(stack, directory)
+    leaf = bundle.leaf(stack, MANIFEST, manifest_pin, MAX_MANIFEST)
+    manifest = parse_manifest(leaf.bytes(), manifest_pin, selected, policy, prior)
+    raw = {}
+    pins = {}
+    for role in audit.ROLES:
+        entry = manifest["inputs"][role]
+        pins[role] = entry["sha256"]
+        raw[role] = bundle.leaf(stack, NAMES[role], pins[role], role_limit(role)).bytes()
+        require(record(raw[role]) == entry, "bundle input metadata differs")
+    result = audit.review_bytes(raw, pins, manifest["process_exit_status"],
+                                selected, policy, prior)
+    entry = manifest["report"]
+    report = bundle.leaf(stack, REPORT, entry["sha256"], MAX_REPORT).bytes()
+    require(record(report) == entry and report == canonical(result),
+            "recorded review differs from recomputation")
+    bundle.finish()
+    return summary(manifest_pin, result), bundle
+
+
 def review_bundle(directory, manifest_pin, selected, policy, prior):
     """Manifest pin and original scope/checkpoint come from independent custody."""
     with ExitStack() as stack:
-        bundle = Bundle(stack, directory)
-        leaf = bundle.leaf(stack, MANIFEST, manifest_pin, MAX_MANIFEST)
-        manifest = parse_manifest(leaf.bytes(), manifest_pin, selected, policy, prior)
-        raw = {}
-        pins = {}
-        for role in audit.ROLES:
-            entry = manifest["inputs"][role]
-            pins[role] = entry["sha256"]
-            raw[role] = bundle.leaf(stack, NAMES[role], pins[role], role_limit(role)).bytes()
-            require(record(raw[role]) == entry, "bundle input metadata differs")
-        result = audit.review_bytes(raw, pins, manifest["process_exit_status"],
-                                    selected, policy, prior)
-        entry = manifest["report"]
-        report = bundle.leaf(stack, REPORT, entry["sha256"], MAX_REPORT).bytes()
-        require(record(report) == entry and report == canonical(result),
-                "recorded review differs from recomputation")
-        bundle.finish()
-        return summary(manifest_pin, result)
-
+        result, _ = review_bundle_in_stack(stack, directory, manifest_pin, selected, policy, prior)
+        return result
 
 def publish_bundle(destination, selections, statuses, selected, policy, prior):
     """Copy only exact selected bytes; never mutate source or replace destination."""
