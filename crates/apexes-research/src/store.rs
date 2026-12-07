@@ -40,7 +40,7 @@ impl ResearchStore {
             ));
         }
         let file = File::open(path).map_err(|e| io("open artifact", e))?;
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
         file.take(MAX_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| io("read artifact", e))?;
@@ -48,6 +48,9 @@ impl ResearchStore {
             return Err(invalid("artifact exceeds 64 MiB"));
         }
         let artifact: Artifact = serde_json::from_slice(&bytes)?;
+        drop(bytes);
+        // Preserve canonical identity checking for both canonical and
+        // historically accepted noncanonical JSON file representations.
         if artifact.id()? != id {
             return Err(ResearchError::Integrity);
         }
@@ -56,39 +59,50 @@ impl ResearchStore {
 
     pub fn put(&self, artifact: &Artifact) -> Result<String, ResearchError> {
         artifact.validate()?;
-        let encoded = artifact.encoded()?;
-        let id = format!("{:x}", Sha256::digest(&encoded));
-        let destination = self.path(&id)?;
+        let encoding = artifact.encoding()?;
         let temporary = self.root.join(format!(".pending-{}", uuid::Uuid::new_v4()));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temporary)
             .map_err(|e| io("create temporary artifact", e))?;
-        let published = self.publish(
-            &mut file,
-            &temporary,
-            &destination,
-            artifact,
-            (&id, &encoded),
-        );
+        let published = (|| {
+            // Hash the exact same chunks that are successfully written to the
+            // private temporary file. Never allocate the entire encoded JSON.
+            let mut digest = Sha256::new();
+            encoding.emit(|chunk| {
+                file.write_all(chunk).map_err(|e| io("write artifact", e))?;
+                digest.update(chunk);
+                Ok(())
+            })?;
+            if file
+                .metadata()
+                .map_err(|e| io("inspect temporary artifact", e))?
+                .len()
+                != encoding.len() as u64
+            {
+                return Err(ResearchError::Integrity);
+            }
+            file.sync_all().map_err(|e| io("sync artifact", e))?;
+            let id = format!("{:x}", digest.finalize());
+            let destination = self.path(&id)?;
+            self.publish(&temporary, &destination, artifact, &id)?;
+            Ok(id)
+        })();
+        drop(file);
         let cleanup = fs::remove_file(&temporary).map_err(|e| io("remove temporary artifact", e));
-        published?;
+        let id = published?;
         cleanup?;
         Ok(id)
     }
 
     fn publish(
         &self,
-        file: &mut File,
         temporary: &Path,
         destination: &Path,
         artifact: &Artifact,
-        (id, encoded): (&str, &[u8]),
+        id: &str,
     ) -> Result<(), ResearchError> {
-        file.write_all(encoded)
-            .map_err(|e| io("write artifact", e))?;
-        file.sync_all().map_err(|e| io("sync artifact", e))?;
         match fs::hard_link(temporary, destination) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {

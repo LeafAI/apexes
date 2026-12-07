@@ -286,3 +286,72 @@ The separate pinned binary replay/portable closure qualification passed.
 The earlier nested representation was rejected by the same 64 MiB cap;
 this result does not increase either cap or assert that every report
 with 100,000 fills fits all applicable byte limits.
+
+## Bounded streaming artifact publication and identity
+
+The store preserves the exact original schema-1 canonical JSON wire
+representation and SHA-256 content identity, including both result
+revisions. It no longer needs a full encoded JSON copy when computing
+an artifact ID or publishing its bytes. A small serialized metadata
+header uses the existing field order and escaping; the numeric content
+array is emitted in bounded 16 KiB chunks using the exact decimal
+representation of each possible byte. The writer checks the predicted
+encoded length before allocating a pending file, refuses sizes above
+64 MiB, and checks the actual emitted byte count against the predicted
+length. The metadata header has its existing independent field/count
+bounds. No encoding version, input identity or content cap is changed.
+
+Publication feeds the same chunks to both the file and SHA-256. It
+checks the resulting file size, synchronizes the pending file and
+publishes via the existing same-directory atomic non-replacing hard
+link. Existing destinations are still verified for canonical identity
+and exact artifact equality. Concurrent identical publications agree
+on the same ID; corrupt destinations are never overwritten. A failed
+publication removes its pending file when possible. Store directory
+synchronization and all previous trusted-directory assumptions remain.
+
+Reads retain the bounded JSON parser and artifact field validation.
+The encoded file buffer is released before canonical hashing, which
+uses the same chunk emitter instead of allocating another large JSON
+array. Historically accepted noncanonical JSON files (for example,
+pretty-printed artifacts) are still verified against their canonical
+identity, not their raw file digest. Such files are not rewritten.
+This avoids weakening identity checks in exchange for speed. The
+decoder still retains the parsed artifact and temporarily holds the
+bounded original encoded file; this is not a constant-memory parser
+or a change to portable closure serialization.
+
+Ordinary tests independently compare the streamed bytes with the
+derived serde JSON representation across every possible byte value,
+all artifact kinds, mixed payloads, escaped/unicode metadata,
+chunk-boundary positions and large metadata. They exercise sink
+failure, canonical identity versus a noncanonical raw-file hash,
+concurrent publication, oversized preflight and existing-file
+corruption. Run the explicit capacity checks with sufficient private
+temporary storage:
+
+```sh
+cargo test --locked -p apexes-research --lib \
+  artifact::streaming_tests::exact_encoded_limit_is_admitted_and_one_byte_more_refused \
+  -- --ignored --exact
+cargo test --locked -p apexes-research --test research \
+  compact_result_preserves_pinned_replay_and_portable_closure -- --ignored --exact
+cargo test --locked -p apexes-ui --test compact_report -- --ignored --nocapture
+```
+
+The first test admits an exact 64 MiB canonical representation, then
+refuses the oversized variant. The others qualify the retained compact
+result replay/portable closure and actual 100,000-fill synthetic
+report admission through the store. These are storage and headless
+rendering checks, not historical market performance, production
+execution or physical-display claims.
+
+Observed on runner-racknerd on 2026-12-08, unoptimized test build:
+the same synthetic 100,000-fill report retained 12,050,311 output bytes
+and 40,502,460 encoded artifact bytes. Publication took 3,685 ms,
+viewer admission 5,472 ms and first headless frame 202 ms. The earlier
+compact-receipt qualification recorded 4,979 ms, 7,158 ms and 243 ms
+respectively. Both observations passed all retained report checks;
+these single-run timings are not a controlled benchmark or production
+latency guarantee. Exact-boundary and compact portable replay
+qualifications also passed.
