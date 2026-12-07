@@ -264,9 +264,16 @@ def _ensure_private_directory(path, *, create):
                     "systemd state/work directories must be private owner directories",
                 )
             else:
+                mode = info.st_mode
+                safe_private_parent = mode & 0o022 == 0
+                safe_sticky_shared_parent = (
+                    info.st_uid == 0
+                    and mode & stat.S_ISVTX != 0
+                    and mode & stat.S_IWOTH != 0
+                )
                 require(
-                    info.st_mode & 0o022 == 0,
-                    "systemd path parent must not be group- or world-writable",
+                    safe_private_parent or safe_sticky_shared_parent,
+                    "systemd path parent must be private or root-owned sticky shared storage",
                 )
             os.close(descriptor)
             descriptor = child

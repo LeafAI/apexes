@@ -207,6 +207,18 @@ class CanarySystemdServiceTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
         self.assertEqual(info.st_uid, os.getuid())
 
+    def test_system_tmp_parent_is_accepted_only_with_root_owned_sticky_bit(self):
+        shared = Path("/tmp")
+        info = shared.lstat()
+        if info.st_uid == 0 and info.st_mode & stat.S_ISVTX:
+            target = shared / f"apexes-canary-test-{os.getpid()}"
+            service._ensure_private_directory(target, create=True)
+            target.rmdir()
+        else:
+            self.skipTest(
+                "host temp directory is not a root-owned sticky shared directory"
+            )
+
     def test_workload_directory_creation_refuses_symlinked_parent_components(self):
         real_root = self.root / "real-root"
         real_root.mkdir(mode=0o700)

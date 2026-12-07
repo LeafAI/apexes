@@ -762,7 +762,9 @@ world-writable. The exact fields are:
 identifier; `role` is either `stable` or `candidate`; polling is bounded to
 100–5000 milliseconds. The database and release root should be provisioned
 before starting the unit. The three writable roots must be distinct and must
-not overlap. Store policy DB/state/work files under the private state
+not overlap. Intermediate path components must be non-writable by group/other,
+except root-owned sticky shared directories such as `/tmp`; final writable
+roots must remain owned by `apexes` and mode `0700`. Store policy DB/state/work files under the private state
 `StateDirectory`, locks below `RuntimeDirectory`, and keep release artifacts
 read-only. Never make the policy DB, release directory or workload config
 writable by a different service principal.
