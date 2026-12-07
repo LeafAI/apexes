@@ -1,0 +1,450 @@
+"""Run one fenced, shadow-only canary workload under a systemd watchdog."""
+
+import argparse
+import json
+import os
+import signal
+import socket
+import stat
+import sys
+import threading
+import time
+from pathlib import Path
+
+import canary_supervisor as supervisor
+from canary_release import IDENT, canonical, read_document, release, require
+from production_release_gate import identity as file_identity
+from production_release_gate import unique_pairs
+
+MAX_CONFIG_BYTES = 32 * 1024
+MAX_NOTIFY_BYTES = 4096
+MAX_WATCHDOG_USEC = 600_000_000
+CONFIG_FIELDS = {
+    "schema_version",
+    "workload_id",
+    "role",
+    "database",
+    "genesis_release",
+    "artifact_root",
+    "state_root",
+    "lock_root",
+    "work_root",
+    "poll_interval_ms",
+}
+
+
+def _directory_identity(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_uid,
+        stat.S_IMODE(info.st_mode),
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def read_config(path):
+    """Read one owner-only systemd workload config without following links."""
+    path = Path(path).absolute()
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parent_before = os.fstat(parent)
+        require(
+            stat.S_ISDIR(parent_before.st_mode)
+            and parent_before.st_uid in (0, os.getuid())
+            and parent_before.st_mode & 0o022 == 0,
+            "systemd workload config directory must be owner-controlled",
+        )
+        descriptor = os.open(
+            path.name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=parent,
+        )
+        try:
+            before = os.fstat(descriptor)
+            require(
+                stat.S_ISREG(before.st_mode)
+                and before.st_uid == os.getuid()
+                and before.st_nlink == 1
+                and before.st_mode & 0o077 == 0,
+                "systemd workload config must be a private singly-linked owner file",
+            )
+            require(
+                0 < before.st_size <= MAX_CONFIG_BYTES, "invalid systemd config size"
+            )
+            data = bytearray()
+            while len(data) <= MAX_CONFIG_BYTES:
+                block = os.read(descriptor, min(8192, MAX_CONFIG_BYTES + 1 - len(data)))
+                if not block:
+                    break
+                data.extend(block)
+            after = os.fstat(descriptor)
+            named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            parent_after = os.fstat(parent)
+            require(
+                file_identity(before) == file_identity(after) == file_identity(named),
+                "systemd workload config identity changed",
+            )
+            require(
+                _directory_identity(parent_before)
+                == _directory_identity(parent_after)
+                == _directory_identity(path.parent.lstat()),
+                "systemd workload config directory changed",
+            )
+            require(0 < len(data) <= MAX_CONFIG_BYTES, "invalid systemd config bytes")
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(parent)
+    try:
+        value = json.loads(
+            bytes(data).decode("utf-8"),
+            object_pairs_hook=unique_pairs,
+            parse_float=lambda _item: (_ for _ in ()).throw(
+                ValueError("noninteger config")
+            ),
+            parse_constant=lambda _item: (_ for _ in ()).throw(
+                ValueError("invalid config number")
+            ),
+        )
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError("invalid systemd workload config JSON") from error
+    require(
+        canonical(value).encode("utf-8") == bytes(data), "noncanonical systemd config"
+    )
+    return validate_config(value)
+
+
+def _absolute_path(value, label):
+    require(type(value) is str and 1 <= len(value) <= 2048, f"invalid {label} path")
+    path = Path(value)
+    require(
+        path.is_absolute() and ".." not in path.parts,
+        f"{label} path must be absolute and normalized",
+    )
+    require(str(path) == value, f"{label} path is not canonical")
+    return path
+
+
+def validate_config(value):
+    require(
+        type(value) is dict and set(value) == CONFIG_FIELDS,
+        "invalid systemd config fields",
+    )
+    require(
+        type(value["schema_version"]) is int and value["schema_version"] == 1,
+        "unsupported systemd workload config",
+    )
+    require(
+        type(value["workload_id"]) is str and IDENT.fullmatch(value["workload_id"]),
+        "invalid systemd workload identity",
+    )
+    require(value["role"] in ("stable", "candidate"), "invalid shadow release role")
+    require(
+        type(value["poll_interval_ms"]) is int
+        and 100 <= value["poll_interval_ms"] <= 5000,
+        "systemd service polling interval is outside its bound",
+    )
+    result = dict(value)
+    for name in (
+        "database",
+        "genesis_release",
+        "artifact_root",
+        "state_root",
+        "lock_root",
+        "work_root",
+    ):
+        result[name] = _absolute_path(value[name], name)
+    writable_roots = (result["state_root"], result["lock_root"], result["work_root"])
+    require(
+        len(set(writable_roots)) == len(writable_roots),
+        "systemd state, lock and work roots must be distinct",
+    )
+    for left in writable_roots:
+        require(
+            not any(
+                left in right.parents or right in left.parents
+                for right in writable_roots
+                if right != left
+            ),
+            "systemd state, lock and work roots must not overlap",
+        )
+    return result
+
+
+def notify_systemd(message, environ=None):
+    """Send a bounded sd_notify datagram to the service manager."""
+    environ = os.environ if environ is None else environ
+    address = environ.get("NOTIFY_SOCKET")
+    require(
+        type(address) is str and address and len(address.encode()) <= 107,
+        "systemd notify socket is unavailable",
+    )
+    require(
+        message.isascii() and 0 < len(message) <= MAX_NOTIFY_BYTES,
+        "invalid systemd notification",
+    )
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    require(
+        address.startswith(("/", "\0")),
+        "systemd notify socket must be local",
+    )
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+        channel.settimeout(1.0)
+        channel.connect(address)
+        channel.sendall(message.encode("ascii"))
+    return True
+
+
+def watchdog_interval(environ=None):
+    environ = os.environ if environ is None else environ
+    raw = environ.get("WATCHDOG_USEC")
+    if raw is None:
+        return None
+    require(raw.isdigit(), "invalid systemd watchdog interval")
+    microseconds = int(raw)
+    require(
+        0 < microseconds <= MAX_WATCHDOG_USEC,
+        "systemd watchdog interval is outside its bound",
+    )
+    expected_pid = environ.get("WATCHDOG_PID")
+    if expected_pid is not None:
+        require(
+            expected_pid.isdigit() and int(expected_pid) == os.getpid(),
+            "systemd watchdog is assigned to a different process",
+        )
+    return microseconds / 2_000_000
+
+
+def _ensure_private_directory(path, *, create):
+    """Create/verify a private directory by walking every component no-follow."""
+    path = Path(path)
+    require(
+        path.is_absolute() and ".." not in path.parts,
+        "systemd directory path must be absolute and normalized",
+    )
+    descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for index, component in enumerate(path.parts[1:]):
+            final = index == len(path.parts) - 2
+            try:
+                child = os.open(
+                    component,
+                    os.O_RDONLY
+                    | os.O_DIRECTORY
+                    | os.O_NOFOLLOW
+                    | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=descriptor,
+                )
+            except FileNotFoundError:
+                require(create, "systemd state/work directory does not exist")
+                try:
+                    os.mkdir(component, mode=0o700, dir_fd=descriptor)
+                except FileExistsError:
+                    # Another workload may have safely created this shared
+                    # private root at the same time; validate it after opening.
+                    pass
+                child = os.open(
+                    component,
+                    os.O_RDONLY
+                    | os.O_DIRECTORY
+                    | os.O_NOFOLLOW
+                    | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=descriptor,
+                )
+            info = os.fstat(child)
+            require(
+                stat.S_ISDIR(info.st_mode), "systemd path component is not a directory"
+            )
+            if final:
+                require(
+                    info.st_uid == os.getuid() and info.st_mode & 0o077 == 0,
+                    "systemd state/work directories must be private owner directories",
+                )
+            else:
+                require(
+                    info.st_mode & 0o022 == 0,
+                    "systemd path parent must not be group- or world-writable",
+                )
+            os.close(descriptor)
+            descriptor = child
+        return path
+    finally:
+        os.close(descriptor)
+
+
+def workload_paths(config, *, create=True, create_workdir=True):
+    instance = config["workload_id"]
+    state_root = _ensure_private_directory(config["state_root"], create=create)
+    lock_root = _ensure_private_directory(config["lock_root"], create=create)
+    work_root = _ensure_private_directory(config["work_root"], create=create)
+    workdir = work_root / instance
+    if create and create_workdir:
+        try:
+            workdir.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+    if workdir.exists() or workdir.is_symlink():
+        info = workdir.lstat()
+        require(
+            stat.S_ISDIR(info.st_mode)
+            and info.st_uid == os.getuid()
+            and info.st_mode & 0o077 == 0,
+            "systemd workload workdir must be private and owner-controlled",
+        )
+    else:
+        require(not create_workdir, "systemd workload workdir was not created")
+    return (
+        state_root / f"{instance}.json",
+        lock_root / f"{instance}.lock",
+        workdir,
+    )
+
+
+def run_service(
+    config,
+    instance,
+    *,
+    notify=notify_systemd,
+    stop_event=None,
+    supervisor_api=supervisor,
+    environ=None,
+    monotonic=time.monotonic,
+):
+    """Start and monitor one fenced shadow; systemd owns restart/kill boundaries."""
+    config = validate_config(config)
+    require(
+        instance == config["workload_id"],
+        "systemd instance does not match workload config",
+    )
+    stop_event = stop_event or threading.Event()
+    environ = os.environ if environ is None else environ
+    state_path, lock_path, workdir = workload_paths(config)
+    genesis = release(read_document(config["genesis_release"]))
+    started = supervisor_api.start(
+        config["database"],
+        genesis,
+        config["artifact_root"],
+        state_path,
+        lock_path,
+        workdir,
+        config["role"],
+        config["workload_id"],
+    )
+    initial = started["state"]
+    fence = initial["fence"]
+    poll_seconds = config["poll_interval_ms"] / 1000
+    watchdog_seconds = watchdog_interval(environ)
+    tick = (
+        min(poll_seconds, watchdog_seconds)
+        if watchdog_seconds is not None
+        else poll_seconds
+    )
+    try:
+        observed = supervisor_api.status(state_path, lock_path)
+        require(
+            observed["process_alive"] is True
+            and observed["state"]["fence"] == fence
+            and observed["state"]["phase"] == "running",
+            "shadow child did not remain healthy through systemd startup",
+        )
+        require(
+            notify(f"READY=1\nSTATUS=shadow workload {instance} fence {fence}"),
+            "systemd did not accept READY notification",
+        )
+        next_watchdog = (
+            monotonic() + watchdog_seconds if watchdog_seconds is not None else None
+        )
+        while not stop_event.wait(tick):
+            observed = supervisor_api.status(state_path, lock_path)
+            state = observed["state"]
+            if (
+                observed["process_alive"] is not True
+                or state["fence"] != fence
+                or state["release_id"] != initial["release_id"]
+                or state["phase"] != "running"
+            ):
+                notify(f"STATUS=shadow workload {instance} exited or lost its fence")
+                return 1
+            now = monotonic()
+            if next_watchdog is not None and now >= next_watchdog:
+                require(notify("WATCHDOG=1"), "systemd watchdog notification failed")
+                next_watchdog = now + watchdog_seconds
+        notify("STOPPING=1")
+        supervisor_api.stop(state_path, lock_path)
+        notify(f"STATUS=shadow workload {instance} stopped cleanly")
+        return 0
+    except BaseException:
+        # The supervisor's stop operation independently checks the persisted
+        # PID, process-start token, process group and fence before signalling.
+        # If the child is already dead or has been replaced it refuses safely;
+        # systemd's cgroup cleanup and ExecStopPost then recover stale state.
+        try:
+            supervisor_api.stop(state_path, lock_path)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            pass
+        raise
+
+
+def recover_stale(config, instance, *, supervisor_api=supervisor):
+    config = validate_config(config)
+    require(
+        instance == config["workload_id"],
+        "systemd instance does not match workload config",
+    )
+    state_path, lock_path, _workdir = workload_paths(
+        config, create=True, create_workdir=False
+    )
+    return supervisor_api.recover(state_path, lock_path)
+
+
+def status(config, instance, *, supervisor_api=supervisor):
+    config = validate_config(config)
+    require(
+        instance == config["workload_id"],
+        "systemd instance does not match workload config",
+    )
+    state_path, lock_path, _workdir = workload_paths(
+        config, create=False, create_workdir=False
+    )
+    return supervisor_api.status(state_path, lock_path)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    sub = parser.add_subparsers(dest="action", required=True)
+    for action in ("run", "recover-stale", "status"):
+        command = sub.add_parser(action)
+        command.add_argument("--instance", required=True)
+    args = parser.parse_args(argv)
+    try:
+        config = read_config(args.config)
+        if args.action == "run":
+            stopped = threading.Event()
+            signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+            signal.signal(signal.SIGINT, lambda *_: stopped.set())
+            result = run_service(config, args.instance, stop_event=stopped)
+            return result
+        if args.action == "recover-stale":
+            result = recover_stale(config, args.instance)
+        else:
+            result = status(config, args.instance)
+        sys.stdout.buffer.write(canonical(result))
+        return 0
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        RuntimeError,
+        RecursionError,
+    ) as error:
+        print(f"systemd canary service refused: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

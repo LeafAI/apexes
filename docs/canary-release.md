@@ -720,6 +720,82 @@ CI exercises the S3 API contract against a local HTTPS fixture, including
 SigV4 request validation, private credentials, Object Lock preflight,
 conditional writes, retention enforcement and exact-version readback. CI does
 not contact a real cloud bucket or use production credentials.
+## systemd-managed shadow canary service (#274)
+
+`deploy/systemd/apexes-canary-shadow@.service` is an optional Linux service
+unit for one **shadow-only** workload instance. It wraps the existing fenced
+`canary_supervisor.py` process manager through
+`scripts/canary_systemd_service.py`. It does not enable live mode, submit
+orders, switch a live binary/config symlink, or authorize deployment. The
+workload role is restricted to `stable` or `candidate`; the underlying
+supervisor still launches each child with `--shadow-only`, `--orders-disabled`,
+`APEXES_LIVE_TRADING_DISABLED=1`, a workload identity and a monotonically
+increasing fencing generation.
+
+The wrapper validates a canonical owner-private JSON config, creates state,
+lock and work directories by walking path components without following
+symlinks, and starts exactly one workload under the existing process-group
+fence. `Type=notify` readiness is reported only after the supervisor confirms
+the child is still alive with the selected release and fence. When enabled,
+the systemd watchdog is pinged at half its advertised interval while the
+child's identity/generation remains healthy. A child exit or fencing mismatch
+causes a non-zero wrapper exit so systemd can clean up the remaining cgroup
+and perform a bounded restart. `ExecStopPost` invokes `recover-stale` after
+systemd's cgroup teardown; it never signals a stale/reused PID. Normal stop
+sends `STOPPING=1` and asks the fenced supervisor to terminate the process
+group. Restart attempts are limited to three within a 60-second window.
+
+### Instance configuration
+
+Install the service as the unprivileged `apexes` user/group. The unit uses
+`StateDirectory=apexes-canary` and `RuntimeDirectory=apexes-canary`; the
+wrapper creates these private child roots as needed. Put one canonical JSON
+file at `/etc/apexes/canary/workloads/<instance>.json`, owned by `apexes` and
+mode `0600`. Its parent directory must be owner-controlled and not group- or
+world-writable. The exact fields are:
+
+```json
+{"artifact_root":"/var/lib/apexes/releases","database":"/var/lib/apexes-canary/policy.db","genesis_release":"/etc/apexes-canary/genesis.json","lock_root":"/run/apexes-canary/locks","poll_interval_ms":500,"role":"candidate","schema_version":1,"state_root":"/var/lib/apexes-canary/state","work_root":"/var/lib/apexes-canary/work","workload_id":"shadow-engine-a"}
+```
+
+`workload_id` must exactly match the systemd instance name and be a valid
+identifier; `role` is either `stable` or `candidate`; polling is bounded to
+100–5000 milliseconds. The database and release root should be provisioned
+before starting the unit. The three writable roots must be distinct and must
+not overlap. Store policy DB/state/work files under the private state
+`StateDirectory`, locks below `RuntimeDirectory`, and keep release artifacts
+read-only. Never make the policy DB, release directory or workload config
+writable by a different service principal.
+
+### Install and operate
+
+```sh
+install -d -o root -g root -m 0755 /etc/apexes/canary/workloads
+install -o apexes -g apexes -m 0600 shadow-engine-a.json \
+  /etc/apexes/canary/workloads/shadow-engine-a.json
+install -o root -g root -m 0644 deploy/systemd/apexes-canary-shadow@.service \
+  /etc/systemd/system/apexes-canary-shadow@.service
+systemd-analyze verify /etc/systemd/system/apexes-canary-shadow@.service
+systemctl daemon-reload
+systemctl enable --now apexes-canary-shadow@shadow-engine-a.service
+systemctl status apexes-canary-shadow@shadow-engine-a.service
+journalctl -u apexes-canary-shadow@shadow-engine-a.service
+```
+
+Use `systemctl stop apexes-canary-shadow@shadow-engine-a.service` for a
+controlled stop. On a child failure the unit retries the same configured
+shadow role after five seconds, subject to the start limit; it does not choose
+or promote a new release. A successful wrapper exit is not evidence of live
+execution, a live policy transition, exchange/account reconciliation,
+external audit durability or production rollback readiness. The service unit
+is a single-host shadow process integration step only; #274 remains In Progress
+until safe atomic live deployment switching and independent production
+recovery/rollback drills are implemented and qualified.
+
+CI runs the wrapper contract tests on every build and checks the unit's
+required directives and section/key syntax. Run `systemd-analyze verify` on the
+target Linux host before enabling the unit. CI does not install a system
+service or launch a production workload.
 
 ## Independent signed shadow approval evidence
 

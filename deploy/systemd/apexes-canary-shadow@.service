@@ -1,0 +1,56 @@
+[Unit]
+Description=Apexes fenced shadow canary workload %i
+Documentation=file:/opt/apexes/docs/canary-release.md
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/apexes/canary/workloads/%i.json
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=apexes
+Group=apexes
+UMask=0077
+WorkingDirectory=/var/lib/apexes-canary
+StateDirectory=apexes-canary
+StateDirectoryMode=0700
+RuntimeDirectory=apexes-canary
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 /opt/apexes/scripts/canary_systemd_service.py --config /etc/apexes/canary/workloads/%i.json run --instance %i
+ExecStopPost=/usr/bin/python3 /opt/apexes/scripts/canary_systemd_service.py --config /etc/apexes/canary/workloads/%i.json recover-stale --instance %i
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=30s
+TimeoutStopSec=15s
+WatchdogSec=20s
+KillMode=mixed
+SendSIGKILL=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+RemoveIPC=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/apexes-canary /run/apexes-canary
+ReadOnlyPaths=/etc/apexes/canary /var/lib/apexes/releases /opt/apexes
+
+[Install]
+WantedBy=multi-user.target
