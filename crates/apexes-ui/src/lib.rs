@@ -22,6 +22,7 @@ pub mod preferences;
 pub mod report_workspace;
 pub mod server;
 pub mod session_overview;
+pub mod shared_alert_console;
 pub mod shell;
 pub mod shell_app;
 pub mod tabs;

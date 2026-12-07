@@ -327,3 +327,39 @@ or executes orders. Tests cover restart retry, bounded durable state,
 credential separation, real loopback HTTP, and TLS-verified local HTTPS
 delivery. Real external recipient setup and multi-host incident drills
 remain deployment qualification tasks.
+
+### Native console shared alerts
+
+The standalone operator console and each launcher-owned console now include
+a separate **Shared engine alerts (audited)** panel below the environment
+banner and trading controls. This panel uses the exact engine's authenticated
+HTTP session alert API, not the local alert acknowledgement preferences.
+Existing locally acknowledged conditions remain local and are not copied
+to the shared server state.
+
+A dedicated asynchronous worker per console polls once per second when the
+session WebSocket is connected. Requests are bounded to two seconds and
+64 KiB; the display requires a matching paper/live session identity and
+an observation no older than three seconds. Disconnected, expired,
+malformed, mismatched, unauthenticated or unavailable observations cannot
+produce an acknowledgement action. HTTPS is derived from WSS; cleartext HTTP
+is admitted only for a literal loopback WS endpoint. No redirects or
+environment proxy settings are followed, and the bearer header is marked
+sensitive. Unknown alert kinds or duplicate occurrence/kind identities
+refuse the complete observation rather than inventing a state.
+
+Clicking **Acknowledge on engine** submits the selected session and
+occurrence UUID only. The worker re-fetches and validates the exact active
+occurrence before posting. The engine still enforces named operator
+authorization and durable audit-before-ack. The UI does not optimistically
+mark the condition acknowledged; it refreshes and displays the server's
+actor and acknowledgement timestamp. Uncertain responses are not replayed;
+review the refreshed state before making another request. A bounded
+one-command channel, click expiry, and task cancellation when the console
+closes prevent accumulation of delayed actions. This panel does not issue
+trading commands, change risk controls or release HALT.
+
+Deterministic tests exercise endpoint admission, strict schema parsing,
+freshness and session/occurrence isolation, and actual local HTTP
+poll/acknowledgement with an authenticated response fixture. Physical display
+review and deployment against an actual live engine remain separate.
