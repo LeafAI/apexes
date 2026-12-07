@@ -7,6 +7,7 @@ use crate::{
 };
 use apexes_core::MarketEvent;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -19,6 +20,37 @@ const STATE: &str = "consumer.json";
 const STAGING: &str = ".consumer.tmp";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_EVENTS: usize = 1024;
+
+/// Independently retained checkpoint of an exact committed prefix. The
+/// count is a lower bound, not the total required journal length.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrefixCheckpoint {
+    pub count: u16,
+    pub sha256: String,
+}
+
+impl PrefixCheckpoint {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=MAX_EVENTS as u16).contains(&self.count) {
+            return Err("invalid inbox checkpoint count".into());
+        }
+        validate_policy_sha256(&self.sha256).map_err(|_| "invalid inbox checkpoint SHA-256".into())
+    }
+}
+
+/// Read-only local observation; no staging cleanup, broker request or ACK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PrefixObservation {
+    pub checkpoint: PrefixCheckpoint,
+    pub committed_high_water: u64,
+    pub staging_present: bool,
+}
+
+fn hash_frame(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_be_bytes());
+    hash.update(bytes);
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +73,43 @@ fn decode(scope: &DurableScope, sequence: u64, payload: &[u8]) -> Result<MarketE
 }
 
 impl Snapshot {
+    fn checkpoint(&self, count: u16) -> Result<PrefixCheckpoint, String> {
+        if !(1..=MAX_EVENTS as u16).contains(&count) || usize::from(count) > self.payloads.len() {
+            return Err("selected inbox checkpoint prefix is incomplete or out of bounds".into());
+        }
+        let mut hash = Sha256::new();
+        // Fixed domain, length-framed exact bytes, explicit version and
+        // pin presence, big-endian selected count. Append-only suffixes
+        // are intentionally not included in a retained checkpoint.
+        hash_frame(&mut hash, b"apexes-inbox-prefix-checkpoint-v1");
+        hash.update([self.version]);
+        hash_frame(&mut hash, self.scope.as_bytes());
+        hash_frame(&mut hash, self.durable.as_bytes());
+        match &self.policy_sha256 {
+            Some(pin) => {
+                hash.update([1]);
+                hash_frame(&mut hash, pin.as_bytes());
+            }
+            None => hash.update([0]),
+        }
+        hash.update(count.to_be_bytes());
+        for payload in self.payloads.iter().take(usize::from(count)) {
+            hash_frame(&mut hash, payload.as_bytes());
+        }
+        Ok(PrefixCheckpoint {
+            count,
+            sha256: format!("{:x}", hash.finalize()),
+        })
+    }
+
+    fn verify_checkpoint(&self, checkpoint: &PrefixCheckpoint) -> Result<(), String> {
+        checkpoint.validate()?;
+        if self.checkpoint(checkpoint.count)? != *checkpoint {
+            return Err("independently selected inbox checkpoint differs".into());
+        }
+        Ok(())
+    }
+
     fn validate(
         &self,
         scope: &DurableScope,
@@ -261,7 +330,7 @@ impl ConsumerInbox {
 
     /// Load and validate the full committed prefix before removing staging.
     pub fn open(directory: &Path, scope: DurableScope, durable: String) -> Result<Self, String> {
-        Self::open_inner(directory, scope, durable, None)
+        Self::open_inner(directory, scope, durable, None, None)
     }
 
     /// Open only the explicitly selected version-2 journal. Refuse an
@@ -273,7 +342,46 @@ impl ConsumerInbox {
         policy_sha256: &str,
     ) -> Result<Self, String> {
         validate_policy_sha256(policy_sha256)?;
-        Self::open_inner(directory, scope, durable, Some(policy_sha256))
+        Self::open_inner(directory, scope, durable, Some(policy_sha256), None)
+    }
+
+    /// Reopen only if the independently selected original prefix is
+    /// still present, before any cleanup of a potentially uncertain stage.
+    pub fn open_checkpointed(
+        directory: &Path,
+        scope: DurableScope,
+        durable: String,
+        policy_sha256: Option<&str>,
+        checkpoint: &PrefixCheckpoint,
+    ) -> Result<Self, String> {
+        checkpoint.validate()?;
+        Self::open_inner(directory, scope, durable, policy_sha256, Some(checkpoint))
+    }
+
+    /// Inspect committed prefix bytes with the cooperating lock held,
+    /// without deleting staging, creating a journal or contacting a broker.
+    /// If a prior checkpoint is selected it must still match.
+    pub fn inspect_prefix(
+        directory: &Path,
+        scope: DurableScope,
+        durable: String,
+        policy_sha256: Option<&str>,
+        checkpoint: Option<&PrefixCheckpoint>,
+        count: u16,
+    ) -> Result<PrefixObservation, String> {
+        let mut inbox = Self::read_selected(directory, scope, durable, policy_sha256, checkpoint)?;
+        let selected = inbox.prefix_checkpoint(count)?;
+        let staging_present = match fs::symlink_metadata(directory.join(STAGING)) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("inspect inbox staging: {e}")),
+        };
+        let committed_high_water = inbox.high_water()?;
+        Ok(PrefixObservation {
+            checkpoint: selected,
+            committed_high_water,
+            staging_present,
+        })
     }
 
     fn open_inner(
@@ -281,7 +389,33 @@ impl ConsumerInbox {
         scope: DurableScope,
         durable: String,
         policy_sha256: Option<&str>,
+        checkpoint: Option<&PrefixCheckpoint>,
     ) -> Result<Self, String> {
+        let inbox = Self::read_selected(directory, scope, durable, policy_sha256, checkpoint)?;
+        inbox.check_read()?;
+        sync_directory(directory)?;
+        match fs::remove_file(directory.join(STAGING)) {
+            Ok(()) => sync_directory(directory)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("remove uncommitted inbox staging: {e}")),
+        }
+        inbox.check_read()?;
+        Ok(inbox)
+    }
+
+    fn read_selected(
+        directory: &Path,
+        scope: DurableScope,
+        durable: String,
+        policy_sha256: Option<&str>,
+        checkpoint: Option<&PrefixCheckpoint>,
+    ) -> Result<Self, String> {
+        if let Some(pin) = policy_sha256 {
+            validate_policy_sha256(pin)?;
+        }
+        if let Some(checkpoint) = checkpoint {
+            checkpoint.validate()?;
+        }
         let file = lock(directory, &durable, false)?;
         let (bytes, stamp) =
             journal_files::read_stamped_snapshot(&directory.join(STATE), MAX_BYTES)?;
@@ -290,15 +424,10 @@ impl ConsumerInbox {
             return Err("noncanonical inbox state".into());
         }
         state.validate(&scope, &durable, policy_sha256)?;
-        sync_directory(directory)?;
-        match fs::remove_file(directory.join(STAGING)) {
-            Ok(()) => sync_directory(directory)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(format!("remove uncommitted inbox staging: {e}")),
+        if let Some(checkpoint) = checkpoint {
+            state.verify_checkpoint(checkpoint)?;
         }
-        file.verify(&directory.join(LOCK))?;
-        stamp.verify_bytes(&directory.join(STATE), MAX_BYTES, &bytes)?;
-        Ok(Self {
+        let inbox = Self {
             directory: directory.into(),
             lock: file,
             stamp,
@@ -306,7 +435,18 @@ impl ConsumerInbox {
             scope,
             state,
             poisoned: false,
-        })
+        };
+        inbox.check_read()?;
+        Ok(inbox)
+    }
+
+    /// Hash exactly the selected retained prefix, with continuity checked
+    /// before and after computing the observation.
+    pub fn prefix_checkpoint(&mut self, count: u16) -> Result<PrefixCheckpoint, String> {
+        self.verify_continuity()?;
+        let checkpoint = self.state.checkpoint(count)?;
+        self.verify_continuity()?;
+        Ok(checkpoint)
     }
 
     fn check(&self) -> Result<(), String> {
@@ -1035,3 +1175,6 @@ mod continuity_tests;
 
 #[cfg(test)]
 mod policy_tests;
+
+#[cfg(test)]
+mod checkpoint_tests;

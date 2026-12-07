@@ -11,23 +11,59 @@ mod unix {
         #[arg(long)]
         config: PathBuf,
         /// Initialize a new empty inbox; omitted means open existing only.
-        #[arg(long, conflicts_with = "inspect_policy")]
+        #[arg(long, conflicts_with_all = ["inspect_policy", "inspect_prefix"])]
         create: bool,
         /// Read-only policy observation. Does not open or create an inbox,
         /// pull a delivery, ACK, or alter the selected broker configuration.
-        #[arg(long, conflicts_with = "max_deliveries")]
+        #[arg(long, conflicts_with_all = ["max_deliveries", "inspect_prefix"])]
         inspect_policy: bool,
+        /// Inspect an existing committed local prefix; never connects to NATS.
+        #[arg(long, conflicts_with_all = ["max_deliveries", "timeout_seconds"])]
+        inspect_prefix: bool,
+        #[arg(long, requires = "inspect_prefix", required_if_eq("inspect_prefix", "true"), value_parser = clap::value_parser!(u16).range(1..=1024))]
+        checkpoint_count: Option<u16>,
         /// Maximum broker deliveries (including redeliveries).
-        #[arg(long, required_unless_present = "inspect_policy", value_parser = clap::value_parser!(u16).range(1..=1024))]
+        #[arg(long, required_unless_present_any = ["inspect_policy", "inspect_prefix"], value_parser = clap::value_parser!(u16).range(1..=1024))]
         max_deliveries: Option<u16>,
-        #[arg(long, value_parser = clap::value_parser!(u16).range(2..=30))]
-        timeout_seconds: u16,
+        #[arg(long, required_unless_present = "inspect_prefix", value_parser = clap::value_parser!(u16).range(2..=30))]
+        timeout_seconds: Option<u16>,
     }
 
     pub async fn run() -> Result<(), String> {
         let cli = Cli::parse();
         let config = InboxSelection::load(&cli.config)?;
-        let timeout = Duration::from_secs(cli.timeout_seconds.into());
+        if cli.inspect_prefix {
+            let count = cli
+                .checkpoint_count
+                .ok_or("explicit checkpoint count required")?;
+            let observation = config.inspect_prefix(count)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "version": "apexes-inbox-prefix-observation-v1",
+                    "stream": config.stream, "producer": config.producer,
+                    "symbol": config.symbol, "durable": config.durable,
+                    "network": config.network.to_string(),
+                    "policy_sha256": config.policy_sha256,
+                    "checkpoint": observation.checkpoint,
+                    "committed_high_water": observation.committed_high_water,
+                    "staging_present": observation.staging_present,
+                    "prior_checkpoint_matched": config.prefix_checkpoint.is_some(),
+                    "local_observation_only": true,
+                    "broker_provenance_verified": false,
+                    "broker_ack_state_verified": false,
+                    "staging_removed": false,
+                    "journal_mutated": false,
+                    "pull_attempted": false, "ack_attempted": false,
+                })
+            );
+            return Ok(());
+        }
+        let timeout = Duration::from_secs(
+            cli.timeout_seconds
+                .ok_or("explicit broker timeout required")?
+                .into(),
+        );
         if cli.inspect_policy {
             let consumer = config.bind_consumer(connect().await?, timeout).await?;
             let policy_sha256 = consumer.observe_policy_sha256().await?;
@@ -58,6 +94,7 @@ mod unix {
         // Lock existing local state before connecting. A newly created
         // journal must not appear if the independently selected pin refuses.
         let mut existing = if cli.create {
+            config.validate_creation()?;
             None
         } else {
             Some(config.open()?)
@@ -104,6 +141,50 @@ mod unix {
                 vec!["--inspect-policy", "--inspect-policy"],
             ] {
                 assert!(parse(&args).is_err());
+            }
+        }
+
+        #[test]
+        fn local_checkpoint_observation_has_no_broker_or_capture_options() {
+            let parse_local = |extra: &[&str]| {
+                Cli::try_parse_from(
+                    ["inbox", "--config", "selection.json"]
+                        .into_iter()
+                        .chain(extra.iter().copied()),
+                )
+            };
+            let cli = parse_local(&["--inspect-prefix", "--checkpoint-count", "1"]).unwrap();
+            assert!(cli.inspect_prefix);
+            assert_eq!(cli.checkpoint_count, Some(1));
+            assert!(cli.timeout_seconds.is_none());
+            for extra in [
+                vec!["--inspect-prefix"],
+                vec!["--checkpoint-count", "1"],
+                vec!["--inspect-prefix", "--checkpoint-count", "0"],
+                vec!["--inspect-prefix", "--checkpoint-count", "1025"],
+                vec![
+                    "--inspect-prefix",
+                    "--checkpoint-count",
+                    "1",
+                    "--timeout-seconds",
+                    "3",
+                ],
+                vec!["--inspect-prefix", "--checkpoint-count", "1", "--create"],
+                vec![
+                    "--inspect-prefix",
+                    "--checkpoint-count",
+                    "1",
+                    "--max-deliveries",
+                    "1",
+                ],
+                vec![
+                    "--inspect-prefix",
+                    "--checkpoint-count",
+                    "1",
+                    "--inspect-policy",
+                ],
+            ] {
+                assert!(parse_local(&extra).is_err(), "{extra:?}");
             }
         }
 
