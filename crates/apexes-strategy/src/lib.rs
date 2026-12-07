@@ -50,6 +50,9 @@ pub use funding_context::ObservedFundingContext;
 pub mod cost_context;
 pub use cost_context::{CostObservation, CostSource, FeeRole};
 
+pub mod live_depth_cost;
+pub use live_depth_cost::{LiveDepthCostContext, LiveDepthCostEstimate};
+
 pub mod crossing_context;
 pub use crossing_context::{ModeledCrossingContext, ModeledCrossingEstimate};
 

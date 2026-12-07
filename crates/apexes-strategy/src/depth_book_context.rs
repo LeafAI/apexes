@@ -123,7 +123,11 @@ impl DepthBookObservation {
         (notional > Decimal::ZERO).then_some(notional)
     }
 
-    fn walk_inputs(&self, side: Side, quantity: Decimal) -> Option<(Decimal, Decimal, Decimal)> {
+    pub(crate) fn walk_inputs(
+        &self,
+        side: Side,
+        quantity: Decimal,
+    ) -> Option<(Decimal, Decimal, Decimal)> {
         if quantity <= Decimal::ZERO || !self.is_fresh_and_valid() {
             return None;
         }
@@ -135,8 +139,19 @@ impl DepthBookObservation {
         let mut notional = Decimal::ZERO;
         for level in levels {
             let taken = remaining.min(level.quantity);
-            notional = notional.checked_add(level.price.checked_mul(taken)?)?;
-            remaining = remaining.checked_sub(taken)?;
+            let amount = level.price.checked_mul(taken)?;
+            let next_notional = notional.checked_add(amount)?;
+            let next_remaining = remaining.checked_sub(taken)?;
+            if amount <= Decimal::ZERO
+                || next_notional <= notional
+                || next_notional < amount
+                || (notional > Decimal::ZERO && next_notional == amount)
+                || next_remaining >= remaining
+            {
+                return None;
+            }
+            notional = next_notional;
+            remaining = next_remaining;
             if remaining.is_zero() {
                 break;
             }
@@ -148,7 +163,8 @@ impl DepthBookObservation {
         let bid = self.bids.first()?.price;
         let ask = self.asks.first()?.price;
         let midpoint = bid.checked_add(ask)?.checked_div(Decimal::TWO)?;
-        (midpoint > Decimal::ZERO).then_some((notional, vwap, midpoint))
+        (midpoint > bid && midpoint < ask && vwap > Decimal::ZERO)
+            .then_some((notional, vwap, midpoint))
     }
 }
 
