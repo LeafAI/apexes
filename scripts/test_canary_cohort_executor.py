@@ -1,12 +1,12 @@
 import hashlib
 import json
 import os
-from pathlib import Path
-import tempfile
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import canary_cohort_executor as executor
@@ -122,9 +122,20 @@ class ShadowCohortExecutorTests(unittest.TestCase):
             key = executor.workload_key(entry["workload_id"])
             observed = self.work_root / self.cohort_id / key / "observed.json"
             deadline = time.monotonic() + 3
-            while not observed.exists() and time.monotonic() < deadline:
+            child = None
+            last_error = None
+            while time.monotonic() < deadline:
+                try:
+                    child = json.loads(observed.read_text())
+                    if type(child) is dict and type(child.get("env")) is dict:
+                        break
+                    last_error = "child observation is incomplete"
+                except (OSError, json.JSONDecodeError) as error:
+                    # The child creates the leaf before its write is complete.
+                    last_error = f"{type(error).__name__}: {error}"
+                child = None
                 time.sleep(0.01)
-            child = json.loads(observed.read_text())
+            self.assertIsNotNone(child, f"child observation was not written: {last_error}")
             self.assertEqual(child["env"]["APEXES_CANARY_WORKLOAD_ID"], entry["workload_id"])
             self.assertEqual(child["env"]["APEXES_CANARY_RELEASE_ID"], entry["release_id"])
             self.assertEqual(child["env"]["APEXES_CANARY_SHADOW_ONLY"], "1")

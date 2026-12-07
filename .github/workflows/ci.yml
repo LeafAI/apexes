@@ -239,6 +239,8 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_canary_authorized_release.py -v
       - name: Test signed canary journal audit snapshots
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_canary_audit.py -v
+      - name: Test immutable external canary audit retention
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_canary_audit_s3.py -v
       - name: Independently verify retained funding provenance and accounting
         run: |
           set -euo pipefail
