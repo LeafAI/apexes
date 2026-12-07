@@ -1074,3 +1074,198 @@ fn global_fee_overflow_does_not_erase_individually_valid_groups() {
     assert_eq!(groups[0].fee, GroupFee::Total(rust_decimal::Decimal::MAX));
     assert_eq!(groups[1].fee, GroupFee::Total(dec!(1)));
 }
+
+/// Opt-in boundary qualification: independent safety ceilings must both be
+/// tested, rather than forcing an impossible combined payload over 16 MiB.
+fn limit_output(samples: usize, fills: usize) -> Value {
+    let mut data = output();
+    let base = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let timestamp = |i: usize| (base + chrono::TimeDelta::seconds(i as i64)).to_rfc3339();
+    data["equity_curve"] = Value::Array(
+        (0..samples)
+            .map(|i| json!([timestamp(i), if i % 2 == 0 { "100" } else { "99" }]))
+            .collect(),
+    );
+    data["trades"] = Value::Array(
+        (0..fills)
+            .map(|i| {
+                json!({
+                    "filled_at": timestamp(i * samples / fills.max(1)),
+                    "symbol": if i % 2 == 0 {"BTC"} else {"ETH"},
+                    "venue":"Binance",
+                    "side":if i % 4 < 2 {"Buy"} else {"Sell"},
+                    "price":"1","quantity":"1","fee":"0"
+                })
+            })
+            .collect(),
+    );
+    data["overall"]["trade_count"] = json!(fills);
+    data
+}
+
+fn profile_retained_pair(primary: ReportModel, comparison: ReportModel, label: &str) {
+    use apexes_core::Side;
+    use apexes_ui::backtest_report::{
+        FillFilter, FillSelection, SampleRange, TradeActivityProjection,
+    };
+    let samples = primary.equity().len();
+    let fills = primary.trades().len();
+    let comparison_fills = comparison.trades().len();
+    assert_eq!(comparison.equity().len(), samples);
+    let range = SampleRange::all(&primary);
+    for model in [&primary, &comparison] {
+        let selected = TradeActivityProjection::new(model, range).unwrap();
+        assert_eq!(selected.selected_fills, model.trades().len());
+        assert_eq!(
+            selected.selected_buys + selected.selected_sells,
+            model.trades().len()
+        );
+        let subset =
+            TradeActivityProjection::filtered(model, range, "BTC", Some(Side::Buy)).unwrap();
+        let exact = FillSelection::new(
+            model,
+            &FillFilter {
+                symbol: "BTC".into(),
+                side: Some(Side::Buy),
+                window: model.sample_window(range.first, range.last),
+            },
+        );
+        assert_eq!(subset.selected_fills, exact.len());
+    }
+    let started = std::time::Instant::now();
+    let mut harness =
+        Harness::builder().build_eframe(|_cc| ReportApp::new(primary, Some(comparison)).unwrap());
+    harness.step();
+    let first_ms = started.elapsed().as_millis();
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+        harness.step();
+    }
+    let warm_ms = started.elapsed().as_millis();
+    assert!(
+        harness
+            .query_all_by_label_contains("Cumulative fills by side")
+            .next()
+            .is_some()
+    );
+    eprintln!(
+        "report profile {label}: samples={samples}, primary_fills={fills}, comparison_fills={comparison_fills}, init_and_first_frame_ms={first_ms}, warm_20_frames_ms={warm_ms}"
+    );
+}
+
+#[test]
+#[ignore = "large retained receipts; run explicitly for capacity profiling"]
+fn retained_report_independent_capacity_limits() {
+    let fixture = Fixture::new();
+    // Exercise the 100k sample bound with high-cardinality drawdown episodes.
+    // The research store encodes nested byte arrays with a separate 64 MiB
+    // artifact ceiling; use a large retainable fill-heavy payload independently.
+    for (samples, fills, label) in [(100_000, 20_000, "sample-limit"), (4, 40_000, "fill-heavy")] {
+        let start = std::time::Instant::now();
+        let data = limit_output(samples, fills);
+        let bytes = serde_json::to_vec(&data).unwrap().len();
+        assert!(
+            bytes <= 16 * 1024 * 1024,
+            "fixture exceeds viewer byte limit: {bytes}"
+        );
+        let id = fixture.result(&fixture.experiment(label, "limit-dataset"), &data);
+        let mut changed = data;
+        changed["equity_curve"][1][1] = json!("98");
+        let other = fixture.result(
+            &fixture.experiment(&format!("{label}-comparison"), "limit-dataset"),
+            &changed,
+        );
+        drop(changed);
+        let retain_ms = start.elapsed().as_millis();
+        let start = std::time::Instant::now();
+        let primary = ReportModel::load(&fixture.store, &id).unwrap();
+        let comparison = ReportModel::load(&fixture.store, &other).unwrap();
+        assert_eq!(primary.equity().len(), samples);
+        assert_eq!(primary.trades().len(), fills);
+        eprintln!(
+            "report profile {label}: retained_bytes={bytes}, retain_pair_ms={retain_ms}, load_pair_ms={}",
+            start.elapsed().as_millis()
+        );
+        profile_retained_pair(primary, comparison, label);
+    }
+}
+
+#[test]
+fn shared_side_filter_updates_activity_and_exact_fill_views() {
+    let fixture = Fixture::new();
+    let mut primary = output();
+    let mut sell = primary["trades"][0].clone();
+    sell["side"] = json!("Sell");
+    primary["trades"].as_array_mut().unwrap().push(sell.clone());
+    let mut comparison = primary.clone();
+    comparison["trades"].as_array_mut().unwrap().push(sell);
+    let a = fixture.result(&fixture.experiment("filter-primary", "dataset"), &primary);
+    let b = fixture.result(
+        &fixture.experiment("filter-comparison", "dataset"),
+        &comparison,
+    );
+    let a = ReportModel::load(&fixture.store, &a).unwrap();
+    let b = ReportModel::load(&fixture.store, &b).unwrap();
+    let mut harness = Harness::builder()
+        .with_size([1400.0, 1800.0])
+        .build_eframe(|_cc| ReportApp::new(a, Some(b)).unwrap());
+    harness.run();
+    assert!(
+        harness
+            .query_all_by_label_contains(
+                "Primary: 2 (1 buys, 1 sells); comparison: 3 (1 buys, 2 sells)"
+            )
+            .next()
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("Filtered fills: 2 (1 buys, 1 sells)")
+            .next()
+            .is_some()
+    );
+    // The selectable side control is the first exact Sell label; the
+    // subsequent table contains a retained row with the same side.
+    harness.query_all_by_label("Sell").next().unwrap().click();
+    harness.run();
+    assert!(
+        harness
+            .query_all_by_label_contains(
+                "Primary: 1 (0 buys, 1 sells); comparison: 2 (0 buys, 2 sells)"
+            )
+            .next()
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("Filtered fills: 1 (0 buys, 1 sells)")
+            .next()
+            .is_some()
+    );
+    harness.get_by_label("Show comparison fills").click();
+    harness.run();
+    assert!(
+        harness
+            .query_all_by_label_contains("Filtered fills: 2 (0 buys, 2 sells)")
+            .next()
+            .is_some()
+    );
+    harness.get_by_label("Show comparison fills").click();
+    harness.run();
+    assert!(
+        harness
+            .query_all_by_label_contains("Filtered fills: 1 (0 buys, 1 sells)")
+            .next()
+            .is_some()
+    );
+    harness.get_by_label("All sides").click();
+    harness.run();
+    assert!(
+        harness
+            .query_all_by_label_contains(
+                "Primary: 2 (1 buys, 1 sells); comparison: 3 (1 buys, 2 sells)"
+            )
+            .next()
+            .is_some()
+    );
+}

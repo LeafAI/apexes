@@ -157,14 +157,10 @@ impl TradeActivityProjection {
             return None;
         }
         let window = model.sample_window(range.first, range.last)?;
-        let fills: Vec<_> = model
-            .fills_in_window(window)
-            .iter()
-            .filter(|trade| {
-                trade.symbol.contains(symbol_contains)
-                    && side.is_none_or(|selected| trade.side == selected)
-            })
-            .collect();
+        let fills = model.fills_in_window(window).iter().filter(|trade| {
+            trade.symbol.contains(symbol_contains)
+                && side.is_none_or(|selected| trade.side == selected)
+        });
         let origin = model.equity()[0].0;
         let elapsed_ns = |at: chrono::DateTime<chrono::Utc>,
                           from: chrono::DateTime<chrono::Utc>| {
@@ -179,7 +175,11 @@ impl TradeActivityProjection {
         let bucket_count = if span_ns == 0 {
             1
         } else {
-            fills.len().clamp(1, TRADE_ACTIVITY_BUCKET_LIMIT)
+            fills
+                .clone()
+                .take(TRADE_ACTIVITY_BUCKET_LIMIT)
+                .count()
+                .max(1)
         };
         let mut buys = vec![0usize; bucket_count];
         let mut sells = vec![0usize; bucket_count];
@@ -208,11 +208,9 @@ impl TradeActivityProjection {
         let peak_bucket_fills = buys
             .iter()
             .zip(&sells)
-            .map(|(buy, sell)| buy.checked_add(*sell))
-            .collect::<Option<Vec<_>>>()?
-            .into_iter()
-            .max()
-            .unwrap_or(0);
+            .try_fold(0usize, |peak, (buy, sell)| {
+                Some(peak.max(buy.checked_add(*sell)?))
+            })?;
         let start_seconds = elapsed_ns(window.start, origin) as f64 / 1_000_000_000.0;
         let mut buy_points = vec![[start_seconds, 0.0]];
         let mut sell_points = vec![[start_seconds, 0.0]];
@@ -364,6 +362,8 @@ impl FillSelection {
 #[derive(Default)]
 pub(super) struct FillCache {
     entry: Option<(String, FillFilter, FillSelection)>,
+    #[cfg(test)]
+    builds: usize,
 }
 
 impl FillCache {
@@ -375,8 +375,63 @@ impl FillCache {
         if !matches {
             let selection = FillSelection::new(model, &filter);
             self.entry = Some((model.id().to_owned(), filter, selection));
+            #[cfg(test)]
+            {
+                self.builds += 1;
+            }
         }
         &self.entry.as_ref().expect("selection initialized").2
+    }
+}
+
+/// Single-entry per immutable receipt. No historical filter results are
+/// retained. Changes to either receipt, the inclusive range, symbol or side
+/// invalidate the corresponding projection.
+#[derive(Default)]
+pub(super) struct ActivityCache {
+    entry: Option<ActivityEntry>,
+    #[cfg(test)]
+    builds: usize,
+}
+
+struct ActivityEntry {
+    id: String,
+    range: SampleRange,
+    symbol: String,
+    side: Option<Side>,
+    projection: TradeActivityProjection,
+}
+
+impl ActivityCache {
+    pub fn get(
+        &mut self,
+        model: &ReportModel,
+        range: SampleRange,
+        symbol: &str,
+        side: Option<Side>,
+    ) -> Option<&TradeActivityProjection> {
+        let matches = self.entry.as_ref().is_some_and(|entry| {
+            entry.id == model.id()
+                && entry.range == range
+                && entry.symbol == symbol
+                && entry.side == side
+        });
+        if !matches {
+            self.entry = None;
+            let projection = TradeActivityProjection::filtered(model, range, symbol, side)?;
+            self.entry = Some(ActivityEntry {
+                id: model.id().to_owned(),
+                range,
+                symbol: symbol.to_owned(),
+                side,
+                projection,
+            });
+            #[cfg(test)]
+            {
+                self.builds += 1;
+            }
+        }
+        self.entry.as_ref().map(|entry| &entry.projection)
     }
 }
 
@@ -436,6 +491,176 @@ impl PlotCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Use real immutable research receipts, not mocked model identities.
+    fn activity_models() -> (ReportModel, ReportModel) {
+        use apexes_research::{Artifact, ArtifactKind, Experiment, ResearchStore};
+        use std::collections::BTreeMap;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp = Cleanup(
+            std::env::temp_dir().join(format!("apexes-activity-cache-{}", uuid::Uuid::new_v4())),
+        );
+        let store = ResearchStore::new(&temp.0).unwrap();
+        let retain = |kind, name: &str| {
+            store
+                .put(
+                    &Artifact::new(kind, name, "1", BTreeMap::new(), name.as_bytes().to_vec())
+                        .unwrap(),
+                )
+                .unwrap()
+        };
+        let dataset = retain(ArtifactKind::Dataset, "dataset");
+        let config = retain(ArtifactKind::Configuration, "config");
+        let hypothesis = retain(ArtifactKind::Hypothesis, "hypothesis");
+        let build = |strategy: &str, count: usize| {
+            let experiment = Experiment::new(
+                retain(ArtifactKind::Strategy, strategy),
+                dataset.clone(),
+                hypothesis.clone(),
+                config.clone(),
+                "test-runtime",
+                42,
+            )
+            .unwrap();
+            let output = serde_json::json!({
+                "overall": {"total_pnl":"0","sharpe":"0","sortino":"0","calmar":"0","max_drawdown":"0","win_rate":"0","profit_factor":"0","turnover":"0","trade_count":count},
+                "equity_curve":[["2026-01-01T00:00:00Z","100"],["2026-01-01T00:00:01Z","99"],["2026-01-01T00:00:02Z","101"]],
+                "trades":(0..count).map(|index| serde_json::json!({
+                    "filled_at": if index < count / 3 {"2026-01-01T00:00:00Z"} else {"2026-01-01T00:00:01Z"},
+                    "symbol":if index%2==0 {"BTCUSDT"} else {"ETHUSDT"},
+                    "venue":"Binance", "side":if index%4<2 {"Buy"} else {"Sell"},
+                    "price":"100", "quantity":"1", "fee":"0", "fee_currency":"USDT"
+                })).collect::<Vec<_>>()
+            });
+            let id = store
+                .run(&experiment, |_| Ok(serde_json::to_vec(&output).unwrap()))
+                .unwrap();
+            ReportModel::load(&store, &id).unwrap()
+        };
+        (build("primary", 600), build("comparison", 17))
+    }
+
+    #[test]
+    fn separate_fill_caches_reuse_exact_attribution_when_switching_receipts() {
+        let (primary, comparison) = activity_models();
+        let mut caches = [FillCache::default(), FillCache::default()];
+        let filter = FillFilter {
+            symbol: String::new(),
+            side: None,
+            window: None,
+        };
+        for _ in 0..20 {
+            let a = caches[0].get(&primary, filter.clone());
+            assert_eq!(a.len(), 600);
+            assert_eq!(a.breakdown().fills(), 600);
+            assert_eq!(
+                a.page(&primary, a.last_page()).unwrap().count(),
+                FILL_PAGE_SIZE
+            );
+            let b = caches[1].get(&comparison, filter.clone());
+            assert_eq!(b.len(), 17);
+            assert_eq!(b.breakdown().fills(), 17);
+        }
+        assert_eq!(caches[0].builds, 1);
+        assert_eq!(caches[1].builds, 1);
+        let selected = FillFilter {
+            symbol: "BTC".into(),
+            side: Some(Side::Buy),
+            window: primary.sample_window(0, 0),
+        };
+        let direct = FillSelection::new(&primary, &selected);
+        let cached = caches[0].get(&primary, selected);
+        assert_eq!(cached.len(), direct.len());
+        assert_eq!(cached.summary(), direct.summary());
+        assert_eq!(cached.breakdown().fills(), direct.breakdown().fills());
+        assert_eq!(caches[0].builds, 2);
+        assert_eq!(caches[1].get(&comparison, filter).len(), 17);
+        assert_eq!(caches[1].builds, 1);
+    }
+
+    #[test]
+    fn activity_cache_rebuilds_only_on_exact_key_changes() {
+        let (primary, comparison) = activity_models();
+        let all = SampleRange::all(&primary);
+        let short = SampleRange { first: 1, last: 1 };
+        let mut cache = ActivityCache::default();
+        let expected = TradeActivityProjection::new(&primary, all).unwrap();
+        assert_eq!(cache.get(&primary, all, "", None), Some(&expected));
+        for _ in 0..100 {
+            assert_eq!(cache.get(&primary, all, "", None), Some(&expected));
+        }
+        assert_eq!(cache.builds, 1);
+        for (model, range, symbol, side) in [
+            (&primary, all, "BTC", None),
+            (&primary, all, "BTC", Some(Side::Buy)),
+            (&primary, short, "BTC", Some(Side::Buy)),
+            (&comparison, short, "BTC", Some(Side::Buy)),
+            (&comparison, all, "BTC", Some(Side::Buy)),
+            (&comparison, all, "missing", Some(Side::Buy)),
+        ] {
+            let expected = TradeActivityProjection::filtered(model, range, symbol, side).unwrap();
+            assert_eq!(cache.get(model, range, symbol, side), Some(&expected));
+        }
+        assert_eq!(cache.builds, 7);
+        let invalid = SampleRange { first: 2, last: 1 };
+        assert!(cache.get(&comparison, invalid, "", None).is_none());
+        assert!(cache.entry.is_none());
+        assert_eq!(cache.builds, 7);
+        assert_eq!(
+            cache
+                .get(&comparison, all, "", None)
+                .unwrap()
+                .selected_fills,
+            17
+        );
+        assert_eq!(cache.builds, 8);
+    }
+
+    #[test]
+    fn independent_activity_caches_preserve_comparison_and_empty_filter() {
+        let (primary, comparison) = activity_models();
+        let range = SampleRange::all(&primary);
+        let mut caches = [ActivityCache::default(), ActivityCache::default()];
+        for _ in 0..50 {
+            assert_eq!(
+                caches[0]
+                    .get(&primary, range, "", None)
+                    .unwrap()
+                    .selected_fills,
+                600
+            );
+            assert_eq!(
+                caches[1]
+                    .get(&comparison, range, "", None)
+                    .unwrap()
+                    .selected_fills,
+                17
+            );
+        }
+        assert_eq!(caches[0].builds, 1);
+        assert_eq!(caches[1].builds, 1);
+        assert_eq!(
+            caches[0]
+                .get(&primary, range, "missing", None)
+                .unwrap()
+                .selected_fills,
+            0
+        );
+        assert_eq!(
+            caches[1]
+                .get(&comparison, range, "", None)
+                .unwrap()
+                .selected_fills,
+            17
+        );
+        assert_eq!(caches[0].builds, 2);
+        assert_eq!(caches[1].builds, 1);
+    }
 
     #[test]
     fn exact_small_ranges_and_single_point() {
