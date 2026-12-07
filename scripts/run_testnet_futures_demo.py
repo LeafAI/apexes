@@ -28,6 +28,7 @@ ACTION_ENV = {
     # or source operator without the action must still refuse it itself.
     "audit-recovery-income": frozenset({RUNTIME, KEY, SECRET}),
     "audit-recovery-history": frozenset({RUNTIME, KEY, SECRET}),
+    "audit-recovery-flat": frozenset({RUNTIME, KEY, SECRET}),
     "execute": frozenset({RUNTIME, KEY, SECRET}),
 }
 GENERIC = frozenset({

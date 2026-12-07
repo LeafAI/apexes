@@ -59,6 +59,8 @@ enum Action {
     AuditRecoveryIncome(audit::AuditArgs),
     /// Explicit bounded authenticated recent order and trade history audit.
     AuditRecoveryHistory(audit::AuditArgs),
+    /// Read-only repeated flat history under the original owner lock.
+    AuditRecoveryFlat(audit::AuditArgs),
     /// Validate exact plan and execution selection offline, without credentials or ownership.
     PrepareExecute(execute::ExecuteArgs),
     /// Inspect the selected runtime claim prerequisites without a durable claim or venue access.
@@ -305,6 +307,7 @@ async fn run(action: Action) -> Result<u8, String> {
         Action::AuditRecovery(args) => return audit::run(args, audit::Scope::Known).await,
         Action::AuditRecoveryIncome(args) => return audit::run(args, audit::Scope::Income).await,
         Action::AuditRecoveryHistory(args) => return audit::run(args, audit::Scope::History).await,
+        Action::AuditRecoveryFlat(args) => return audit::run(args, audit::Scope::Flat).await,
         Action::PrepareExecute(args) => return execute::prepare(args).await,
         Action::CheckRuntime(args) => return execute::check_runtime(args).await,
         Action::Execute(args) => return execute::run(args).await,

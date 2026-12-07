@@ -50,6 +50,7 @@ ROLE_CASES = [
     (("execute", "config.json"), {select.RUNTIME, select.KEY, select.SECRET}),
     (("audit-recovery-income", "config.json"), {select.RUNTIME, select.KEY, select.SECRET}),
     (("audit-recovery-history", "config.json"), {select.RUNTIME, select.KEY, select.SECRET}),
+    (("audit-recovery-flat", "config.json"), {select.RUNTIME, select.KEY, select.SECRET}),
 ]
 
 
