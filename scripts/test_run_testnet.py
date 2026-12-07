@@ -94,6 +94,26 @@ chmod +x target/release/apexes-operator
         self.assertEqual(calls, ["clock", "ready", "build"])
         self.assertIn("no service, database or app started", result.stdout)
 
+    def test_explicit_spot_product_keeps_legacy_check_behavior(self):
+        self.state.touch()
+        for product in (("--product", "binance-spot-testnet"), ("--product=binance-spot-testnet",)):
+            with self.subTest(product=product):
+                self.log.unlink(missing_ok=True)
+                result, calls = self.run_launcher(*product, "--check")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, ["clock", "ready", "build"])
+
+    def test_demo_credentials_never_reach_spot_children(self):
+        self.state.touch()
+        original = (self.bin / "cargo").read_text()
+        original = original.replace("set -eu", "set -eu\n[[ -z $(compgen -e | grep '^APEXES_FUTURES_DEMO_' || true) ]] || exit 97", 1)
+        self.fake("cargo", original)
+        result, calls = self.run_launcher("--product", "binance-spot-testnet",
+            APEXES_FUTURES_DEMO_API_KEY="demo-key", APEXES_FUTURES_DEMO_API_SECRET="demo-secret",
+            APEXES_FUTURES_DEMO_DATABASE_URL="demo-db", APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL="demo-migration")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["clock", "ready", "build", "operator"])
+
     def test_inherited_exported_credentials_not_passed_to_build(self):
         self.state.touch()
         result, calls = self.run_launcher(API_KEY="old", API_SECRET="old", KEY_PAIR="old",

@@ -21,6 +21,7 @@ PREFIX = (
     b"crates/apexes-gateway-binance/src/futures_demo",
 )
 SCRIPT_NAMES = {
+    b"run-testnet.sh", b"run_testnet_futures_demo.py", b"test_run_testnet_product.py",
     b"stage_futures_demo_native.py", b"run_futures_demo_native.py",
     b"package_futures_demo_macos.py", b"qualify_futures_demo_macos.py",
     b"qualify_futures_demo_native.py", b"test_futures_demo_native.py",
