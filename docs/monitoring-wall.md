@@ -83,7 +83,9 @@ service.
 Remaining qualification: real Grafana rendering and multi-display
 kiosk review, sustained actual feed load/latency and error coverage,
 deployment-specific thresholds, alert routing and remote access
-qualification. This increment does not mark 9.6 done.
+qualification. Follow `docs/monitoring-wall-display-qualification.md` and
+complete the evidence template before marking 9.6 done. This increment does
+not mark 9.6 done.
 
 ### Histogram integrity (#497)
 
@@ -189,3 +191,31 @@ JSON dashboard bytes and the source recording-rule file. The fixture
 accelerates only the recording-rule evaluation interval to one second; every
 PromQL expression remains byte-for-byte unchanged. It does not run Grafana,
 verify rendered pixels, use real feeds or establish production thresholds.
+
+The runtime drill now also performs a bounded synthetic scrape-load phase
+against two engine fixtures and two gateway/engine-role fixtures, with 16
+concurrent authenticated scrape workers and 32 requests per target. It records
+per-target payload size, p50/p95/maximum scrape latency and aggregate request
+rate, refusing missing requests, unauthorized targets or oversized bodies.
+While Prometheus continues its one-second scrapes, eight concurrent query
+workers exercise six high-value panel/recording expressions for five seconds.
+The receipt records request throughput, p50/p95/maximum query latency, query
+counts by expression and per-target scrape progress. The synthetic gate
+requires at least 20 successful queries, query p95 below 1.5 seconds,
+scrape p95 below 1.5 seconds, each request below two seconds, and at least
+two fresh scrapes per target during the query phase. These thresholds are CI regression bounds for this small synthetic
+fixture, not production SLOs or real-feed capacity claims.
+
+2026-12-07 runtime load observation: the pinned Prometheus 3.16.0 executable
+was extracted from the digest-pinned image and the complete dashboard query
+drill passed on the runner. The synthetic exporter phase completed 128
+authenticated scrapes across four loopback targets with 16 workers at 102.82
+requests/second; the slowest target p95 was 1,239 ms and the maximum observed
+request was 1,239 ms. The five-second Prometheus query phase completed 54,269
+instant-vector queries with eight workers (10,852 requests/second), p95 1.73 ms,
+maximum 9.28 ms and zero errors; each target continued scraping five times.
+These are synthetic local observations on the runner's two-vCPU Colima VM,
+not real feed, Grafana rendering, physical-display, production-capacity or
+service-level evidence. The exact receipt is retained at
+`docs/evidence/monitoring-wall-synthetic-load-2026-12-07.json` and correctly
+retains `production_qualified` false.

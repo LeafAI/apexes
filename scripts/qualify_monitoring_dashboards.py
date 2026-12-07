@@ -9,6 +9,7 @@ It does not contact an Apexes engine, gateway, account or external service.
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import math
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -17,6 +18,7 @@ import socket
 import subprocess
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -30,6 +32,24 @@ VERSION = "3.16.0"
 DEADLINE = 35
 DASHBOARDS = ("execution", "gateway", "risk", "snapshot-work")
 BUCKETS = ("0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "+Inf")
+LOAD_SECONDS = 5
+LOAD_WORKERS = 8
+LOAD_MIN_QUERIES = 20
+LOAD_MAX_P95_MS = 1500
+LOAD_MAX_REQUEST_MS = 2000
+SCRAPE_LOAD_REQUESTS_PER_TARGET = 32
+SCRAPE_LOAD_WORKERS = 16
+SCRAPE_LOAD_MAX_P95_MS = 1500
+SCRAPE_LOAD_MAX_REQUEST_MS = 2000
+MAX_METRICS_BYTES = 2 * 1024 * 1024
+LOAD_QUERIES = (
+    "apexes_wall:engine_feed_state",
+    "apexes_wall:gateway_feed_state",
+    "apexes_wall:order_attempts_per_second",
+    "apexes_wall:order_nonaccepted_percent",
+    "apexes_wall:order_submit_p99_seconds",
+    "apexes_wall:gateway_received_per_second",
+)
 
 
 def require(condition, message):
@@ -254,6 +274,146 @@ def by_instance(results):
             for item in results}
 
 
+def percentile(values, percent):
+    require(bool(values), "cannot calculate a percentile without observations")
+    require(0 < percent <= 100, "percentile must be in (0, 100]")
+    ordered = sorted(values)
+    return ordered[math.ceil(percent / 100 * len(ordered)) - 1]
+
+
+def qualify_exporter_scrape_load(fixtures):
+    """Exercise authenticated synthetic exporter scrape paths concurrently."""
+    targets = [fixture for fixture in fixtures for _ in range(SCRAPE_LOAD_REQUESTS_PER_TARGET)]
+    latencies = {fixture.address: [] for fixture in fixtures}
+    byte_counts = {fixture.address: [] for fixture in fixtures}
+    lock = threading.Lock()
+
+    def scrape(fixture):
+        request = Request(
+            f"http://{fixture.address}/metrics",
+            headers={"Authorization": f"Bearer {TOKEN}", "Accept": "text/plain"},
+        )
+        started = time.monotonic()
+        with urlopen(request, timeout=2) as response:
+            require(response.status == 200, "synthetic exporter returned a non-200 response")
+            body = response.read(MAX_METRICS_BYTES + 1)
+        elapsed_ms = (time.monotonic() - started) * 1000
+        require(0 < len(body) <= MAX_METRICS_BYTES,
+                "synthetic exporter payload was empty or exceeded the scrape bound")
+        expected = (b"apexes_orders_submitted_total" if fixture.role == "engine"
+                    else b"apexes_gateway_events_received_total")
+        require(expected in body, "synthetic exporter omitted its role-specific metric")
+        with lock:
+            latencies[fixture.address].append(elapsed_ms)
+            byte_counts[fixture.address].append(len(body))
+        return fixture.address
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=SCRAPE_LOAD_WORKERS,
+                            thread_name_prefix="metrics-scrape") as pool:
+        completed = list(pool.map(scrape, targets))
+    elapsed = time.monotonic() - started
+    require(len(completed) == len(targets), "not all synthetic scrape requests completed")
+    per_target = {}
+    for fixture in fixtures:
+        values = latencies[fixture.address]
+        require(len(values) == SCRAPE_LOAD_REQUESTS_PER_TARGET,
+                f"synthetic target {fixture.address} lost scrape observations")
+        p95 = percentile(values, 95)
+        maximum = max(values)
+        require(p95 < SCRAPE_LOAD_MAX_P95_MS,
+                f"synthetic exporter p95 exceeded {SCRAPE_LOAD_MAX_P95_MS} ms: {p95:.1f}")
+        require(maximum < SCRAPE_LOAD_MAX_REQUEST_MS,
+                f"synthetic exporter request exceeded {SCRAPE_LOAD_MAX_REQUEST_MS} ms: {maximum:.1f}")
+        per_target[fixture.address] = {
+            "role": fixture.role,
+            "requests": len(values),
+            "payload_bytes_max": max(byte_counts[fixture.address]),
+            "latency_ms_p50": round(percentile(values, 50), 2),
+            "latency_ms_p95": round(p95, 2),
+            "latency_ms_max": round(maximum, 2),
+        }
+    return {
+        "requests": len(completed),
+        "workers": SCRAPE_LOAD_WORKERS,
+        "duration_seconds": round(elapsed, 3),
+        "requests_per_second": round(len(completed) / elapsed, 2),
+        "per_target": per_target,
+        "authenticated": True,
+        "payload_bounded": True,
+        "synthetic_only": True,
+    }
+
+
+def qualify_query_load(
+    base, fixtures, process, log, *, duration_seconds=LOAD_SECONDS,
+    workers=LOAD_WORKERS, min_queries=LOAD_MIN_QUERIES,
+    max_p95_ms=LOAD_MAX_P95_MS, max_request_ms=LOAD_MAX_REQUEST_MS,
+    min_scrapes=2,
+):
+    """Measure bounded Prometheus query latency under concurrent synthetic load."""
+    before = {fixture.address: fixture.scrapes for fixture in fixtures}
+    deadline = time.monotonic() + duration_seconds
+    latencies = []
+    counts = {expression: 0 for expression in LOAD_QUERIES}
+    errors = []
+    lock = threading.Lock()
+
+    def worker(worker_id):
+        index = worker_id
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError("Prometheus exited during concurrent query qualification")
+            expression = LOAD_QUERIES[index % len(LOAD_QUERIES)]
+            started = time.monotonic()
+            try:
+                values = query(base, expression)
+                require(bool(values), f"load query returned no data: {expression}")
+            except Exception as error:  # retained in the receipt as a failed qualification
+                with lock:
+                    errors.append(f"{expression}: {type(error).__name__}: {error}")
+                break
+            elapsed_ms = (time.monotonic() - started) * 1000
+            with lock:
+                latencies.append(elapsed_ms)
+                counts[expression] += 1
+            index += 1
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="prom-query") as pool:
+        futures = [pool.submit(worker, worker_id) for worker_id in range(workers)]
+        for future in futures:
+            future.result()
+    elapsed = time.monotonic() - started
+    require(not errors, "concurrent Prometheus queries failed: " + "; ".join(errors[:4]))
+    require(len(latencies) >= min_queries,
+            f"concurrent query load produced only {len(latencies)} observations")
+    p50 = percentile(latencies, 50)
+    p95 = percentile(latencies, 95)
+    maximum = max(latencies)
+    require(p95 < max_p95_ms,
+            f"Prometheus query p95 exceeded {max_p95_ms} ms: {p95:.1f}")
+    require(maximum < max_request_ms,
+            f"Prometheus query exceeded {max_request_ms} ms: {maximum:.1f}")
+    scrape_deltas = {fixture.address: fixture.scrapes - before[fixture.address]
+                     for fixture in fixtures}
+    require(all(delta >= min_scrapes for delta in scrape_deltas.values()),
+            "one or more synthetic feed targets did not continue scraping during query load")
+    return {
+        "duration_seconds": round(elapsed, 3),
+        "concurrent_workers": workers,
+        "query_count": len(latencies),
+        "query_requests_per_second": round(len(latencies) / elapsed, 2),
+        "query_latency_ms_p50": round(p50, 2),
+        "query_latency_ms_p95": round(p95, 2),
+        "query_latency_ms_max": round(maximum, 2),
+        "query_counts_by_expression": counts,
+        "synthetic_feed_scrapes_during_load": scrape_deltas,
+        "query_errors": len(errors),
+        "synthetic_only": True,
+    }
+
+
 def version_check(binary):
     result = subprocess.run([str(binary), "--version"], capture_output=True, text=True,
                             timeout=5, check=True,
@@ -436,7 +596,11 @@ def qualify(prometheus_binary):
             wait_for(ready, process, log, message="Prometheus did not become ready")
             panel_counts, panel_count, expression_count = wait_for_dashboard_panels(
                 base, queries, process, log)
+            scrape_load = qualify_exporter_scrape_load(
+                (engine_a, engine_b, engine_stale, gateway))
             initial = qualify_initial_metrics(base, engine_a, engine_b, engine_stale, gateway)
+            query_load = qualify_query_load(
+                base, (engine_a, engine_b, engine_stale, gateway), process, log)
             transitions = qualify_degraded_states(
                 base, engine_a, engine_b, engine_stale, gateway, process, log)
             return {
@@ -450,6 +614,8 @@ def qualify(prometheus_binary):
                 "dashboard_expressions_checked": expression_count,
                 "initial_panel_series": {f"{name}:{expression}": count
                                           for (name, expression), count in panel_counts.items()},
+                "concurrent_exporter_scrape_load": scrape_load,
+                "concurrent_query_load": query_load,
                 "healthy_engine_instances": sorted((engine_a.address, engine_b.address)),
                 "healthy_gateway_instances": [gateway.address],
                 "initial_engine_feed_states": initial["engine"],

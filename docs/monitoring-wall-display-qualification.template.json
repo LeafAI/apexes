@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "status": "not-run",
+  "production_qualified": false,
+  "source": {
+    "apexes_commit": "",
+    "dashboard_sha256": {
+      "execution": "",
+      "gateway": "",
+      "risk": "",
+      "snapshot_work": ""
+    },
+    "recording_rules_sha256": "",
+    "deployment_config_sha256": ""
+  },
+  "deployment": {
+    "grafana_version": "",
+    "prometheus_version": "",
+    "image_digests": [],
+    "access_mode": "",
+    "anonymous_access_denied": false,
+    "remote_access_uses_approved_tunnel": false
+  },
+  "displays": [
+    {
+      "dashboard_uid": "apexes-wall-execution",
+      "display_id": "",
+      "resolution": "",
+      "browser_zoom_percent": 100,
+      "kiosk_mode": false,
+      "screenshot_path": "",
+      "screenshot_sha256": "",
+      "review_status": "not-run"
+    },
+    {
+      "dashboard_uid": "apexes-wall-gateway",
+      "display_id": "",
+      "resolution": "",
+      "browser_zoom_percent": 100,
+      "kiosk_mode": false,
+      "screenshot_path": "",
+      "screenshot_sha256": "",
+      "review_status": "not-run"
+    },
+    {
+      "dashboard_uid": "apexes-wall-risk",
+      "display_id": "",
+      "resolution": "",
+      "browser_zoom_percent": 100,
+      "kiosk_mode": false,
+      "screenshot_path": "",
+      "screenshot_sha256": "",
+      "review_status": "not-run"
+    }
+  ],
+  "real_feed_observation": {
+    "source_class": "",
+    "started_at_utc": "",
+    "ended_at_utc": "",
+    "warmup_excluded_seconds": 0,
+    "engine_instances": 0,
+    "gateway_instances": 0,
+    "observed_samples": 0,
+    "observation_gaps": 0,
+    "approved_thresholds_reference": "",
+    "measurements": {
+      "event_throughput_per_second": null,
+      "order_attempts_per_second": null,
+      "fills_per_second": null,
+      "order_submit_p50_ms": null,
+      "order_submit_p95_ms": null,
+      "order_submit_p99_ms": null,
+      "technical_error_percent": null,
+      "nonaccepted_percent": null,
+      "prometheus_query_p95_ms": null,
+      "dashboard_refresh_p95_ms": null,
+      "scrape_failures": null,
+      "scrape_gaps": null,
+      "cpu_percent": null,
+      "memory_bytes": null
+    }
+  },
+  "degraded_and_recovery": {
+    "unauthorized_engine_scrape": "not-run",
+    "missing_feed_metric": "not-run",
+    "stale_feed_metric": "not-run",
+    "failed_gateway_scrape": "not-run",
+    "process_restart_and_recovery": "not-run",
+    "prometheus_or_grafana_reconnect": "not-run"
+  },
+  "alert_routing": {
+    "page_route": "not-run",
+    "warning_route": "not-run",
+    "firing_and_resolved_observed": "not-run",
+    "operator_acknowledgement": "not-run",
+    "viewer_role_is_read_only": "not-run"
+  },
+  "review": {
+    "reviewer": "",
+    "operations_owner": "",
+    "reviewed_at_utc": "",
+    "decision": "not-run",
+    "notes": ""
+  }
+}

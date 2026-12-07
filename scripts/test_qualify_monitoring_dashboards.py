@@ -2,6 +2,9 @@
 import hashlib
 from pathlib import Path
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -119,6 +122,116 @@ class FixtureTests(unittest.TestCase):
             urlopen(wrong_path, timeout=2)
         self.assertEqual(missing.exception.code, 404)
         missing.exception.close()
+
+    def test_concurrent_authenticated_scrapes_preserve_unique_monotonic_samples(self):
+        from urllib.request import Request, urlopen
+
+        def scrape(_index):
+            request = Request(
+                f"http://{self.engine.address}/metrics",
+                headers={"Authorization": "Bearer " + qualification.TOKEN},
+            )
+            with urlopen(request, timeout=2) as response:
+                body = response.read().decode("ascii")
+            line = next(line for line in body.splitlines()
+                        if line.startswith('apexes_orders_submitted_total{result="accepted"}'))
+            return int(line.rsplit(" ", 1)[1])
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            values = list(pool.map(scrape, range(64)))
+        self.assertEqual(self.engine.scrapes, 64)
+        self.assertEqual(sorted(values), list(range(100, 6401, 100)))
+
+    def test_concurrent_exporter_scrape_qualification_covers_each_role_and_target(self):
+        second_engine = qualification.MetricsFixture("engine")
+        second_gateway = qualification.MetricsFixture("gateway")
+        self.addCleanup(second_engine.close)
+        self.addCleanup(second_gateway.close)
+        result = qualification.qualify_exporter_scrape_load(
+            (self.engine, second_engine, self.gateway, second_gateway))
+        self.assertEqual(result["requests"], 128)
+        self.assertTrue(result["authenticated"])
+        self.assertTrue(result["payload_bounded"])
+        self.assertEqual(set(result["per_target"]), {
+            self.engine.address, second_engine.address,
+            self.gateway.address, second_gateway.address,
+        })
+        self.assertTrue(all(target["requests"] == 32
+                            for target in result["per_target"].values()))
+        self.assertEqual(self.engine.scrapes, 32)
+        self.assertEqual(second_engine.scrapes, 32)
+        self.assertEqual(self.gateway.scrapes, 32)
+        self.assertEqual(second_gateway.scrapes, 32)
+
+    def test_concurrent_exporter_scrape_qualification_refuses_unauthorized_target(self):
+        self.gateway.set_state(denied=True)
+        with self.assertRaises(Exception):
+            qualification.qualify_exporter_scrape_load((self.engine, self.gateway))
+
+    def test_latency_percentile_uses_nearest_rank_and_refuses_empty_samples(self):
+        self.assertEqual(qualification.percentile([9, 1, 4, 2, 8], 50), 4)
+        self.assertEqual(qualification.percentile([9, 1, 4, 2, 8], 95), 9)
+        with self.assertRaisesRegex(ValueError, "without observations"):
+            qualification.percentile([], 95)
+        with self.assertRaisesRegex(ValueError, "must be in"):
+            qualification.percentile([1, 2], 0)
+
+    def test_concurrent_query_load_records_latency_and_scrape_progress(self):
+        class Fixture:
+            address = "engine-load-fixture"
+            scrapes = 0
+
+        fixture = Fixture()
+        initial_scrapes = fixture.scrapes
+        stop = threading.Event()
+
+        def advance_scrapes():
+            while not stop.is_set():
+                fixture.scrapes += 1
+                stop.wait(0.02)
+
+        process = Mock()
+        process.poll.return_value = None
+        scraper = threading.Thread(target=advance_scrapes)
+        scraper.start()
+        try:
+            with patch.object(qualification, "query", return_value=[{"value": [1, "1"]}]) as query:
+                result = qualification.qualify_query_load(
+                    "http://prometheus.invalid", (fixture,), process, None,
+                    duration_seconds=0.15, workers=2, min_queries=5,
+                    max_p95_ms=500, max_request_ms=1000, min_scrapes=2,
+                )
+        finally:
+            stop.set()
+            scraper.join(timeout=1)
+        self.assertGreaterEqual(result["query_count"], 5)
+        self.assertEqual(result["query_errors"], 0)
+        recorded_scrapes = result["synthetic_feed_scrapes_during_load"][fixture.address]
+        self.assertGreaterEqual(recorded_scrapes, 2)
+        self.assertLessEqual(recorded_scrapes, fixture.scrapes - initial_scrapes)
+        self.assertEqual(sum(result["query_counts_by_expression"].values()), result["query_count"])
+
+    def test_concurrent_query_load_fails_closed_on_query_errors(self):
+        class Fixture:
+            address = "engine-failing-fixture"
+            scrapes = 10
+
+        process = Mock()
+        process.poll.return_value = None
+        with patch.object(qualification, "query", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "concurrent Prometheus queries failed"):
+                qualification.qualify_query_load(
+                    "http://prometheus.invalid", (Fixture(),), process, None,
+                    duration_seconds=0.05, workers=1, min_queries=1,
+                    max_p95_ms=500, max_request_ms=1000, min_scrapes=0,
+                )
+
+    def test_load_qualification_uses_fixed_query_budget_and_limits(self):
+        self.assertEqual(qualification.LOAD_WORKERS, 8)
+        self.assertEqual(qualification.LOAD_SECONDS, 5)
+        self.assertGreaterEqual(len(qualification.LOAD_QUERIES), 5)
+        self.assertLessEqual(qualification.LOAD_MAX_P95_MS, qualification.LOAD_MAX_REQUEST_MS)
+        self.assertLessEqual(qualification.SCRAPE_LOAD_MAX_P95_MS, qualification.SCRAPE_LOAD_MAX_REQUEST_MS)
 
     def test_version_check_requires_the_pinned_prometheus_release(self):
         with tempfile.TemporaryDirectory() as temporary:
