@@ -1,0 +1,1142 @@
+# Synthetic same-scrape ledger and abnormal-termination cases.
+rule_files:
+- ../../prometheus/alerts.yml
+evaluation_interval: 15s
+tests:
+- interval: 15s
+  input_series:
+  - series: up{job="apexes-gateway",instance="healthy"}
+    values: 1+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="healthy",mode="live"}
+    values: 3+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="healthy",mode="live"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="healthy",mode="live"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="healthy",mode="live",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="live",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="live",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="live",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="live",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="live",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="live",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="live",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="live",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="live",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="live",reason="handler_dropped"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="healthy",mode="replay_requested"}
+    values: 3+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="healthy",mode="replay_requested"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="healthy",mode="replay_requested"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="healthy",mode="replay_requested",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="replay_requested",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="replay_requested",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="replay_requested",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="replay_requested",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="replay_requested",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="replay_requested",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="replay_requested",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="replay_requested",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="replay_requested",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="replay_requested",reason="handler_dropped"}
+    values: 0+0x15
+  - series: up{job="apexes-gateway",instance="started-mismatch"}
+    values: 1+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="started-mismatch",mode="live"}
+    values: 4+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="started-mismatch",mode="live"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="started-mismatch",mode="live"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="started-mismatch",mode="live",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="live",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="live",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="live",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="live",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="live",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="live",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="live",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="live",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="live",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="live",reason="handler_dropped"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="started-mismatch",mode="replay_requested"}
+    values: 3+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="started-mismatch",mode="replay_requested"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="started-mismatch",mode="replay_requested"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="started-mismatch",mode="replay_requested",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="replay_requested",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="replay_requested",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="replay_requested",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="replay_requested",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="replay_requested",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="replay_requested",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="replay_requested",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="replay_requested",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="replay_requested",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="started-mismatch",mode="replay_requested",reason="handler_dropped"}
+    values: 0+0x15
+  - series: up{job="apexes-gateway",instance="count-mismatch"}
+    values: 1+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="count-mismatch",mode="live"}
+    values: 3+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="count-mismatch",mode="live"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="count-mismatch",mode="live"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="count-mismatch",mode="live",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="live",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="live",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="live",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="live",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="live",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="live",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="live",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="live",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="live",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="live",reason="handler_dropped"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="count-mismatch",mode="replay_requested"}
+    values: 3+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="count-mismatch",mode="replay_requested"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="count-mismatch",mode="replay_requested"}
+    values: 3+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="count-mismatch",mode="replay_requested",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="replay_requested",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="replay_requested",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="replay_requested",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="replay_requested",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="replay_requested",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="replay_requested",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="replay_requested",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="replay_requested",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="replay_requested",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="count-mismatch",mode="replay_requested",reason="handler_dropped"}
+    values: 0+0x15
+  - series: up{job="apexes-gateway",instance="inf-mismatch"}
+    values: 1+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="inf-mismatch",mode="live"}
+    values: 3+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="inf-mismatch",mode="live"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="inf-mismatch",mode="live"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="inf-mismatch",mode="live",le="+Inf"}
+    values: 3+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="live",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="live",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="live",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="live",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="live",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="live",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="live",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="live",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="live",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="live",reason="handler_dropped"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="inf-mismatch",mode="replay_requested"}
+    values: 3+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="inf-mismatch",mode="replay_requested"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="inf-mismatch",mode="replay_requested"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="inf-mismatch",mode="replay_requested",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="replay_requested",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="replay_requested",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="replay_requested",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="replay_requested",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="replay_requested",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="replay_requested",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="replay_requested",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="replay_requested",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="replay_requested",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="inf-mismatch",mode="replay_requested",reason="handler_dropped"}
+    values: 0+0x15
+  - series: up{job="apexes-gateway",instance="missing-reason"}
+    values: 1+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="missing-reason",mode="live"}
+    values: 3+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="missing-reason",mode="live"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="missing-reason",mode="live"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="missing-reason",mode="live",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="live",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="live",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="live",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="live",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="live",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="live",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="live",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="live",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="live",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="live",reason="handler_dropped"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="missing-reason",mode="replay_requested"}
+    values: 4+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="missing-reason",mode="replay_requested"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="missing-reason",mode="replay_requested"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="missing-reason",mode="replay_requested",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="replay_requested",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="replay_requested",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="replay_requested",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="replay_requested",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="replay_requested",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="replay_requested",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="replay_requested",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="replay_requested",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="missing-reason",mode="replay_requested",reason="source_closed"}
+    values: 0+0x15
+  - series: up{job="apexes-gateway",instance="duplicate-reason"}
+    values: 1+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="duplicate-reason",mode="live"}
+    values: 3+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="duplicate-reason",mode="live"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="duplicate-reason",mode="live"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="duplicate-reason",mode="live",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="live",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="live",reason="peer_close",unexpected="duplicate"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="live",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="live",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="live",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="live",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="live",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="live",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="live",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="live",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="live",reason="handler_dropped"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="duplicate-reason",mode="replay_requested"}
+    values: 3+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="duplicate-reason",mode="replay_requested"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="duplicate-reason",mode="replay_requested"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="duplicate-reason",mode="replay_requested",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="replay_requested",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="replay_requested",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="replay_requested",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="replay_requested",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="replay_requested",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="replay_requested",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="replay_requested",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="replay_requested",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="replay_requested",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="duplicate-reason",mode="replay_requested",reason="handler_dropped"}
+    values: 0+0x15
+  - series: up{job="apexes-gateway",instance="stale-metrics"}
+    values: 1+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="stale-metrics",mode="live"}
+    values: 3 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="stale-metrics",mode="live"}
+    values: 1 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="stale-metrics",mode="live"}
+    values: 2 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="stale-metrics",mode="live",le="+Inf"}
+    values: 2 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="live",reason="peer_close"}
+    values: 2 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="live",reason="peer_eof"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="live",reason="receive_failed"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="live",reason="send_failed"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="live",reason="serialization_failed"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="live",reason="replay_unavailable"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="live",reason="replay_failed"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="live",reason="lagged"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="live",reason="source_closed"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="live",reason="handler_dropped"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="stale-metrics",mode="replay_requested"}
+    values: 3 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="stale-metrics",mode="replay_requested"}
+    values: 1 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="stale-metrics",mode="replay_requested"}
+    values: 2 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="stale-metrics",mode="replay_requested",le="+Inf"}
+    values: 2 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="replay_requested",reason="peer_close"}
+    values: 2 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="replay_requested",reason="peer_eof"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="replay_requested",reason="receive_failed"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="replay_requested",reason="send_failed"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="replay_requested",reason="serialization_failed"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="replay_requested",reason="replay_unavailable"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="replay_requested",reason="replay_failed"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="replay_requested",reason="lagged"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="replay_requested",reason="source_closed"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-metrics",mode="replay_requested",reason="handler_dropped"}
+    values: 0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: up{job="apexes-gateway",instance="down"}
+    values: 1 0+0x14
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="down",mode="live"}
+    values: 4+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="down",mode="live"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="down",mode="live"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="down",mode="live",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="live",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="live",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="live",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="live",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="live",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="live",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="live",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="live",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="live",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="live",reason="handler_dropped"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="down",mode="replay_requested"}
+    values: 3+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="down",mode="replay_requested"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="down",mode="replay_requested"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="down",mode="replay_requested",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="replay_requested",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="replay_requested",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="replay_requested",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="replay_requested",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="replay_requested",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="replay_requested",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="replay_requested",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="replay_requested",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="replay_requested",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="replay_requested",reason="handler_dropped"}
+    values: 0+0x15
+  - series: up{job="apexes-gateway",instance="recover"}
+    values: 1+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="recover",mode="live"}
+    values: 3+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="recover",mode="live"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="recover",mode="live"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="recover",mode="live",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="live",reason="peer_close"}
+    values: _ _ _ _ _ 2+0x10
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="live",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="live",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="live",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="live",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="live",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="live",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="live",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="live",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="live",reason="handler_dropped"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="recover",mode="replay_requested"}
+    values: 3+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="recover",mode="replay_requested"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="recover",mode="replay_requested"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="recover",mode="replay_requested",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="replay_requested",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="replay_requested",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="replay_requested",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="replay_requested",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="replay_requested",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="replay_requested",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="replay_requested",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="replay_requested",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="replay_requested",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="recover",mode="replay_requested",reason="handler_dropped"}
+    values: 0+0x15
+  - series: up{job="apexes-gateway",instance="restart"}
+    values: 1+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="restart",mode="live"}
+    values: 3 3 0+0x13
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="restart",mode="live"}
+    values: 1 1 0+0x13
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="restart",mode="live"}
+    values: 2 2 0+0x13
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="restart",mode="live",le="+Inf"}
+    values: 2 2 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="live",reason="peer_close"}
+    values: 2 2 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="live",reason="peer_eof"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="live",reason="receive_failed"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="live",reason="send_failed"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="live",reason="serialization_failed"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="live",reason="replay_unavailable"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="live",reason="replay_failed"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="live",reason="lagged"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="live",reason="source_closed"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="live",reason="handler_dropped"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="restart",mode="replay_requested"}
+    values: 3 3 0+0x13
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="restart",mode="replay_requested"}
+    values: 1 1 0+0x13
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="restart",mode="replay_requested"}
+    values: 2 2 0+0x13
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="restart",mode="replay_requested",le="+Inf"}
+    values: 2 2 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="replay_requested",reason="peer_close"}
+    values: 2 2 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="replay_requested",reason="peer_eof"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="replay_requested",reason="receive_failed"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="replay_requested",reason="send_failed"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="replay_requested",reason="serialization_failed"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="replay_requested",reason="replay_unavailable"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="replay_requested",reason="replay_failed"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="replay_requested",reason="lagged"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="replay_requested",reason="source_closed"}
+    values: 0 0 0+0x13
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="restart",mode="replay_requested",reason="handler_dropped"}
+    values: 0 0 0+0x13
+  - series: up{job="apexes-gateway",instance="stale-up"}
+    values: 1 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="stale-up",mode="live"}
+    values: 4+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="stale-up",mode="live"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="stale-up",mode="live"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="stale-up",mode="live",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="live",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="live",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="live",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="live",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="live",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="live",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="live",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="live",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="live",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="live",reason="handler_dropped"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="stale-up",mode="replay_requested"}
+    values: 3+0x15
+  - series: apexes_gateway_sessions_active{job="apexes-gateway",instance="stale-up",mode="replay_requested"}
+    values: 1+0x15
+  - series: apexes_gateway_session_duration_seconds_count{job="apexes-gateway",instance="stale-up",mode="replay_requested"}
+    values: 2+0x15
+  - series: apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",instance="stale-up",mode="replay_requested",le="+Inf"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="replay_requested",reason="peer_close"}
+    values: 2+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="replay_requested",reason="peer_eof"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="replay_requested",reason="receive_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="replay_requested",reason="send_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="replay_requested",reason="serialization_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="replay_requested",reason="replay_unavailable"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="replay_requested",reason="replay_failed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="replay_requested",reason="lagged"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="replay_requested",reason="source_closed"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="replay_requested",reason="handler_dropped"}
+    values: 0+0x15
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="healthy",mode="live",reason="unknown"}
+    values: 99+0x15
+  - series: apexes_gateway_sessions_started_total{job="apexes-gateway",instance="healthy",mode="unknown"}
+    values: 99+0x15
+  alert_rule_test:
+  - eval_time: 0s
+    alertname: ApexesGatewaySessionLedgerMissing
+    exp_alerts: []
+  - eval_time: 0s
+    alertname: ApexesGatewaySessionLedgerInconsistent
+    exp_alerts: []
+  - eval_time: 45s
+    alertname: ApexesGatewaySessionLedgerMissing
+    exp_alerts: []
+  - eval_time: 45s
+    alertname: ApexesGatewaySessionLedgerInconsistent
+    exp_alerts: []
+  - eval_time: 1m
+    alertname: ApexesGatewaySessionLedgerMissing
+    exp_alerts:
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: missing-reason
+      exp_annotations:
+        summary: Apexes gateway session accounting telemetry is incomplete
+        description: A successful scrape lacks the expected current accounting series for both request modes; check exporter version and metric filtering.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: duplicate-reason
+      exp_annotations:
+        summary: Apexes gateway session accounting telemetry is incomplete
+        description: A successful scrape lacks the expected current accounting series for both request modes; check exporter version and metric filtering.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: recover
+      exp_annotations:
+        summary: Apexes gateway session accounting telemetry is incomplete
+        description: A successful scrape lacks the expected current accounting series for both request modes; check exporter version and metric filtering.
+  - eval_time: 1m
+    alertname: ApexesGatewaySessionLedgerInconsistent
+    exp_alerts:
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: started-mismatch
+        mode: live
+      exp_annotations:
+        summary: Apexes gateway session accounting does not reconcile
+        description: Current same-mode counts disagree; investigate metrics integrity before drawing session lifecycle conclusions.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: count-mismatch
+        mode: replay_requested
+      exp_annotations:
+        summary: Apexes gateway session accounting does not reconcile
+        description: Current same-mode counts disagree; investigate metrics integrity before drawing session lifecycle conclusions.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: inf-mismatch
+        mode: live
+      exp_annotations:
+        summary: Apexes gateway session accounting does not reconcile
+        description: Current same-mode counts disagree; investigate metrics integrity before drawing session lifecycle conclusions.
+  - eval_time: 1m15s
+    alertname: ApexesGatewaySessionLedgerMissing
+    exp_alerts:
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: missing-reason
+      exp_annotations:
+        summary: Apexes gateway session accounting telemetry is incomplete
+        description: A successful scrape lacks the expected current accounting series for both request modes; check exporter version and metric filtering.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: duplicate-reason
+      exp_annotations:
+        summary: Apexes gateway session accounting telemetry is incomplete
+        description: A successful scrape lacks the expected current accounting series for both request modes; check exporter version and metric filtering.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: stale-metrics
+      exp_annotations:
+        summary: Apexes gateway session accounting telemetry is incomplete
+        description: A successful scrape lacks the expected current accounting series for both request modes; check exporter version and metric filtering.
+  - eval_time: 1m15s
+    alertname: ApexesGatewaySessionLedgerInconsistent
+    exp_alerts:
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: started-mismatch
+        mode: live
+      exp_annotations:
+        summary: Apexes gateway session accounting does not reconcile
+        description: Current same-mode counts disagree; investigate metrics integrity before drawing session lifecycle conclusions.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: count-mismatch
+        mode: replay_requested
+      exp_annotations:
+        summary: Apexes gateway session accounting does not reconcile
+        description: Current same-mode counts disagree; investigate metrics integrity before drawing session lifecycle conclusions.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: inf-mismatch
+        mode: live
+      exp_annotations:
+        summary: Apexes gateway session accounting does not reconcile
+        description: Current same-mode counts disagree; investigate metrics integrity before drawing session lifecycle conclusions.
+  - eval_time: 3m
+    alertname: ApexesGatewaySessionLedgerMissing
+    exp_alerts:
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: missing-reason
+      exp_annotations:
+        summary: Apexes gateway session accounting telemetry is incomplete
+        description: A successful scrape lacks the expected current accounting series for both request modes; check exporter version and metric filtering.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: duplicate-reason
+      exp_annotations:
+        summary: Apexes gateway session accounting telemetry is incomplete
+        description: A successful scrape lacks the expected current accounting series for both request modes; check exporter version and metric filtering.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: stale-metrics
+      exp_annotations:
+        summary: Apexes gateway session accounting telemetry is incomplete
+        description: A successful scrape lacks the expected current accounting series for both request modes; check exporter version and metric filtering.
+  - eval_time: 3m
+    alertname: ApexesGatewaySessionLedgerInconsistent
+    exp_alerts:
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: started-mismatch
+        mode: live
+      exp_annotations:
+        summary: Apexes gateway session accounting does not reconcile
+        description: Current same-mode counts disagree; investigate metrics integrity before drawing session lifecycle conclusions.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: count-mismatch
+        mode: replay_requested
+      exp_annotations:
+        summary: Apexes gateway session accounting does not reconcile
+        description: Current same-mode counts disagree; investigate metrics integrity before drawing session lifecycle conclusions.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: inf-mismatch
+        mode: live
+      exp_annotations:
+        summary: Apexes gateway session accounting does not reconcile
+        description: Current same-mode counts disagree; investigate metrics integrity before drawing session lifecycle conclusions.
+- interval: 15s
+  input_series:
+  - series: up{job="apexes-gateway",instance="active"}
+    values: 1+0x24
+  - series: up{job="apexes-gateway",instance="down"}
+    values: 1 1 0+0x22
+  - series: up{job="apexes-gateway",instance="stale-sample"}
+    values: 1+0x24
+  - series: up{job="apexes-gateway",instance="stale-up"}
+    values: 1 1 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: up{job="apexes-gateway",instance="reset"}
+    values: 1+0x24
+  - series: up{job="apexes-gateway",instance="zero"}
+    values: 1+0x24
+  - series: up{job="apexes-gateway",instance="unknown"}
+    values: 1+0x24
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="live",reason="peer_close"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="live",reason="peer_eof"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="live",reason="receive_failed"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="live",reason="send_failed"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="live",reason="serialization_failed"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="live",reason="replay_unavailable"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="live",reason="replay_failed"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="live",reason="lagged"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="live",reason="source_closed"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="live",reason="handler_dropped"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="replay_requested",reason="peer_close"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="replay_requested",reason="peer_eof"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="replay_requested",reason="receive_failed"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="replay_requested",reason="send_failed"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="replay_requested",reason="serialization_failed"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="replay_requested",reason="replay_unavailable"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="replay_requested",reason="replay_failed"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="replay_requested",reason="lagged"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="replay_requested",reason="source_closed"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="active",mode="replay_requested",reason="handler_dropped"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="down",mode="live",reason="handler_dropped"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-sample",mode="live",reason="handler_dropped"}
+    values: 0 1 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="stale-up",mode="live",reason="handler_dropped"}
+    values: 0 1+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="reset",mode="live",reason="handler_dropped"}
+    values: 10 0+0x23
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="zero",mode="live",reason="handler_dropped"}
+    values: 0+0x24
+  - series: apexes_gateway_sessions_ended_total{job="apexes-gateway",instance="unknown",mode="unknown",reason="handler_dropped"}
+    values: 0 1+0x23
+  alert_rule_test:
+  - eval_time: 0s
+    alertname: ApexesGatewaySessionAbnormalTermination
+    exp_alerts: []
+  - eval_time: 15s
+    alertname: ApexesGatewaySessionAbnormalTermination
+    exp_alerts:
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: live
+        reason: serialization_failed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: live
+        reason: replay_failed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: live
+        reason: source_closed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: live
+        reason: handler_dropped
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: replay_requested
+        reason: serialization_failed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: replay_requested
+        reason: replay_failed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: replay_requested
+        reason: source_closed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: replay_requested
+        reason: handler_dropped
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: down
+        mode: live
+        reason: handler_dropped
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: stale-sample
+        mode: live
+        reason: handler_dropped
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: stale-up
+        mode: live
+        reason: handler_dropped
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+  - eval_time: 30s
+    alertname: ApexesGatewaySessionAbnormalTermination
+    exp_alerts:
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: live
+        reason: serialization_failed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: live
+        reason: replay_failed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: live
+        reason: source_closed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: live
+        reason: handler_dropped
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: replay_requested
+        reason: serialization_failed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: replay_requested
+        reason: replay_failed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: replay_requested
+        reason: source_closed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: replay_requested
+        reason: handler_dropped
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+  - eval_time: 1m15s
+    alertname: ApexesGatewaySessionAbnormalTermination
+    exp_alerts:
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: live
+        reason: serialization_failed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: live
+        reason: replay_failed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: live
+        reason: source_closed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: live
+        reason: handler_dropped
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: replay_requested
+        reason: serialization_failed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: replay_requested
+        reason: replay_failed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: replay_requested
+        reason: source_closed
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+    - exp_labels:
+        job: apexes-gateway
+        severity: warn
+        instance: active
+        mode: replay_requested
+        reason: handler_dropped
+      exp_annotations:
+        summary: Apexes gateway recorded an abnormal session termination
+        description: Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure.
+  - eval_time: 5m30s
+    alertname: ApexesGatewaySessionAbnormalTermination
+    exp_alerts: []
