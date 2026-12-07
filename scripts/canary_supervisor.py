@@ -20,7 +20,7 @@ import tempfile
 import time
 
 from canary_artifacts import verify_release_root
-from canary_release import HEX, Journal, canonical, identity, read_document, release, require
+from canary_release import HEX, IDENT, Journal, canonical, identity, read_document, release, require
 from production_release_gate import identity as file_identity, unique_pairs
 
 MAX_STATE = 64 * 1024
@@ -342,7 +342,7 @@ def await_child_identity(pid, timeout=STOP_TIMEOUT):
     raise ValueError("cannot establish child process identity")
 
 
-def launch_shadow(artifact, config, workdir, fence, release_id):
+def launch_shadow(artifact, config, workdir, fence, release_id, workload_id=None):
     """Fork a gated child so its durable PID/fence record precedes exec."""
     workdir = Path(workdir).absolute()
     info = workdir.lstat()
@@ -354,6 +354,10 @@ def launch_shadow(artifact, config, workdir, fence, release_id):
            "APEXES_CANARY_SHADOW_ONLY": "1", "APEXES_ORDERS_DISABLED": "1",
            "APEXES_LIVE_TRADING_DISABLED": "1", "APEXES_CANARY_FENCE": str(fence),
            "APEXES_CANARY_RELEASE_ID": release_id, "APEXES_CANARY_CONFIG": str(config)}
+    if workload_id is not None:
+        require(isinstance(workload_id, str) and IDENT.fullmatch(workload_id),
+                "invalid shadow workload identity")
+        env["APEXES_CANARY_WORKLOAD_ID"] = workload_id
     pid = os.fork()
     if pid == 0:
         try:
@@ -392,14 +396,14 @@ def launch_shadow(artifact, config, workdir, fence, release_id):
         raise
 
 
-def start_locked(database, genesis, artifact_root, state_path, workdir, role, state):
+def start_locked(database, genesis, artifact_root, state_path, workdir, role, state, workload_id=None):
     require(state["phase"] == "stopped", "a supervised shadow process is already recorded")
     policy = Journal.inspect_existing(database, genesis)
     selected = select_release(policy, role)
     verified = artifact_paths(artifact_root, selected)
     fence = state["fence"] + 1
     require(fence <= 2**63 - 1, "fencing generation exhausted")
-    pid, token, gate_fd = launch_shadow(*verified, workdir, fence, identity(selected))
+    pid, token, gate_fd = launch_shadow(*verified, workdir, fence, identity(selected), workload_id)
     now = int(time.time())
     running = {"schema_version": 1, "fence": fence, "phase": "starting",
                "release_id": identity(selected), "pid": pid,
@@ -433,13 +437,13 @@ def start_locked(database, genesis, artifact_root, state_path, workdir, role, st
     return {"state": running, "shadow_only": True, "deployment_authorized": False}
 
 
-def start(database, genesis, artifact_root, state_path, lock_path, workdir, role="candidate"):
+def start(database, genesis, artifact_root, state_path, lock_path, workdir, role="candidate", workload_id=None):
     with SupervisorLock(lock_path):
         return start_locked(database, genesis, artifact_root, state_path, workdir,
-                            role, read_state(state_path))
+                            role, read_state(state_path), workload_id)
 
 
-def switch_shadow(database, genesis, artifact_root, state_path, lock_path, workdir, role):
+def switch_shadow(database, genesis, artifact_root, state_path, lock_path, workdir, role, workload_id=None):
     """Stop the currently fenced shadow and start the selected policy role under one lock."""
     with SupervisorLock(lock_path):
         state = read_state(state_path)
@@ -452,7 +456,7 @@ def switch_shadow(database, genesis, artifact_root, state_path, lock_path, workd
             stopped.update(fence=state["fence"], updated_at=int(time.time()))
             write_state(state_path, stopped)
             state = stopped
-        return start_locked(database, genesis, artifact_root, state_path, workdir, role, state)
+        return start_locked(database, genesis, artifact_root, state_path, workdir, role, state, workload_id)
 
 
 def stop(state_path, lock_path):
@@ -507,24 +511,26 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     start_cmd = sub.add_parser("start-shadow")
     start_cmd.add_argument("--role", choices=("stable", "candidate"), default="candidate")
+    start_cmd.add_argument("--workload-id")
     sub.add_parser("stop-shadow")
     sub.add_parser("recover-stale")
     switch_cmd = sub.add_parser("switch-shadow", help="fenced shadow-only process switch")
     switch_cmd.add_argument("--role", choices=("stable", "candidate"), required=True)
+    switch_cmd.add_argument("--workload-id")
     sub.add_parser("status")
     args = parser.parse_args()
     try:
         genesis = release(read_document(args.genesis_release))
         if args.action == "start-shadow":
             result = start(args.database, genesis, args.artifact_root, args.state,
-                           args.lock, args.workdir, args.role)
+                           args.lock, args.workdir, args.role, args.workload_id)
         elif args.action == "stop-shadow":
             result = stop(args.state, args.lock)
         elif args.action == "recover-stale":
             result = recover(args.state, args.lock)
         elif args.action == "switch-shadow":
             result = switch_shadow(args.database, genesis, args.artifact_root,
-                                   args.state, args.lock, args.workdir, args.role)
+                                   args.state, args.lock, args.workdir, args.role, args.workload_id)
         else:
             result = status(args.state, args.lock)
         print(canonical(result))
