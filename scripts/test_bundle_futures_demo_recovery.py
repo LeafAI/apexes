@@ -15,7 +15,7 @@ import bundle_futures_demo_recovery as b
 import review_futures_demo_operator as r
 import review_futures_demo_recovery as v
 from test_review_futures_demo_operator import encoded
-from test_review_futures_demo_recovery import fixture
+from test_review_futures_demo_recovery import fixture, scoped_fixture
 
 
 class RecoveryBundleTests(unittest.TestCase):
@@ -75,6 +75,54 @@ class RecoveryBundleTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertEqual(path.read_bytes(), getattr(self.args, name).read_bytes())
         self.assertNotIn("observed_account", captured["local_review"])
+
+    def test_nested_history_receipt_bundle_roundtrip(self):
+        _, _, _, _, history = scoped_fixture()
+        self.set_bytes("audit", encoded(history))
+        result = self.capture()
+        self.assertEqual(result["local_evidence_status"], "local_consistent")
+        self.assertEqual(result, b.verify(self.args))
+        self.assert_no_authority(result)
+        review = result["local_review"]
+        self.assertEqual(review["review_version"], v.SCOPED_VERSION)
+        self.assertEqual(review["audit_scope"], "audit-recovery-history")
+        self.assertEqual(review["audit_sha256"], self.args.audit_sha256)
+        self.assertIs(review["bounded_receipt_consistency"][
+            "order_history_receipt_locally_consistent"], True)
+        self.assertEqual((self.args.output / b.AUDIT).read_bytes(), encoded(history))
+
+    def test_nested_income_receipt_bundle_roundtrip(self):
+        _, _, _, income, _ = scoped_fixture()
+        self.set_bytes("audit", encoded(income))
+        result = self.capture()
+        self.assertEqual(result["local_evidence_status"], "local_consistent")
+        self.assertEqual(result, b.verify(self.args))
+        self.assert_no_authority(result)
+        review = result["local_review"]
+        self.assertEqual(review["audit_scope"], "audit-recovery-income")
+        self.assertIs(review["bounded_receipt_consistency"][
+            "order_history_receipt_locally_consistent"], False)
+
+    def test_nested_inconsistent_history_preserved_without_positive_review(self):
+        _, _, _, _, history = scoped_fixture()
+        history["order_history_observation"]["orders"][0]["exchange_trade_ids"] = [999]
+        self.set_bytes("audit", encoded(history))
+        result = self.capture()
+        self.assertEqual(result["local_evidence_status"], "receipt_unusable")
+        self.assertIsNone(result["local_review"])
+        self.assertEqual(result, b.verify(self.args))
+        self.assert_no_authority(result)
+        self.assertEqual((self.args.output / b.AUDIT).read_bytes(), encoded(history))
+
+    def test_nested_success_receipt_with_failed_exit_not_admitted(self):
+        _, _, _, _, history = scoped_fixture()
+        self.set_bytes("audit", encoded(history))
+        self.args.audit_exit_code = 1
+        result = self.capture()
+        self.assertEqual(result["local_evidence_status"], "process_failed")
+        self.assertIsNone(result["local_review"])
+        self.assertEqual(result, b.verify(self.args))
+        self.assert_no_authority(result)
 
     def test_each_receipt_can_be_explicitly_missing(self):
         for missing in b.RECEIPTS:

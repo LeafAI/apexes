@@ -16,6 +16,12 @@ import review_futures_demo_operator as r
 VERSION = "apexes-futures-demo-recovery-review-v1"
 LOCAL_VERSION = "apexes-futures-demo-native-recovery-v1"
 AUDIT_VERSION = "apexes-futures-demo-authenticated-recovery-v1"
+INCOME_VERSION = "apexes-futures-demo-income-audit-v1"
+HISTORY_VERSION = "apexes-futures-demo-history-audit-v1"
+SCOPED_VERSION = "apexes-futures-demo-recovery-review-v2"
+INCOME_WINDOW = 7 * 24 * 60 * 60 * 1000
+HISTORY_WINDOW = 48 * 60 * 60 * 1000
+MAX_HISTORY_ROWS = 999
 MAX_ORDERS = 20
 MAX_FILLS = 10_000
 I64 = 2**63 - 1
@@ -53,6 +59,25 @@ IDENTITY_FIELDS = {
     "migration_database_sha256", "runtime_database_sha256",
 }
 TERMINAL = {"Filled", "Cancelled"}
+NON_AUTHORITY = AUTHORITY | {
+    "complete_exchange_history_verified", "atomic_exchange_snapshot_verified",
+    "uncommitted_suffix_written",
+}
+INCOME_AGREEMENT = "bounded_account_wide_income_observations_agree"
+HISTORY_AGREEMENT = "bounded_order_history_observations_agree"
+INCOME_FIELDS = NON_AUTHORITY | {
+    "income_audit_report_version", "action", "known_order_audit",
+    "income_observation", INCOME_AGREEMENT,
+}
+HISTORY_FIELDS = NON_AUTHORITY | {
+    "history_audit_report_version", "action", "income_audit",
+    "order_history_observation", HISTORY_AGREEMENT,
+}
+HISTORY_SCOPES = {
+    "regular_orders_account_wide_requested",
+    "trade_and_conditional_history_selected_symbol_only",
+    "income_rechecked_at_both_history_bounds",
+}
 
 
 def identifier(value, field):
@@ -303,6 +328,21 @@ def review(args, plan_bytes, local_bytes, audit_bytes):
         r.integer(getattr(args, key), 0, 0, key)
     local, audit = r.decode_artifact(local_bytes), r.decode_artifact(audit_bytes)
     validate_local(args, plan, local)
+    # The selected digest is always for the complete outer receipt, not a
+    # reserialized nested report. Dispatch only after exact-byte admission.
+    r.require(type(audit) is dict, "audit object")
+    action = audit.get("action")
+    if action == "audit-recovery-income":
+        known, scope = review_income(args, plan, local, audit)
+    elif action == "audit-recovery-history":
+        known, scope = review_history(args, plan, local, audit)
+    else:
+        return review_known(args, plan, local, audit)
+    return {**known, "review_version": SCOPED_VERSION,
+            "audit_scope": action, "bounded_receipt_consistency": scope}
+
+
+def review_known(args, plan, local, audit):
     r.keys(audit, AUDIT_FIELDS, "audit fields")
     r.require(audit["audit_report_version"] == AUDIT_VERSION and
               audit["action"] == "audit-recovery", "authenticated audit version/action")
@@ -354,6 +394,146 @@ def review(args, plan_bytes, local_bytes, audit_bytes):
         "exchange_provenance_verified": False, "complete_exchange_history_verified": False,
         "atomic_exchange_snapshot_verified": False, "uncommitted_suffix_written": False,
         **dict.fromkeys(AUTHORITY, False),
+    }
+
+
+
+def window(observation, baseline, maximum, minimum_end=None):
+    start = timestamp(observation["start_ms"], "observation start")
+    first = timestamp(observation["first_end_ms"], "first observation end")
+    second = timestamp(observation["second_end_ms"], "second observation end")
+    r.require(start == baseline and start <= first <= second
+              and second - start < maximum
+              and (minimum_end is None or minimum_end <= first),
+              "observation window")
+    # Both repeated reads were reported equal, so every retained row
+    # must have fit the earlier interval, not just the later one.
+    return start, first
+
+
+def owned_trades(local, known):
+    for order, remote in zip(local["orders"], known["remote_known_orders"]):
+        yield order, remote, order["fills"] + remote["uncommitted_suffix"]
+
+
+def review_income(args, plan, local, audit):
+    r.keys(audit, INCOME_FIELDS, "income audit fields")
+    r.require(audit["income_audit_report_version"] == INCOME_VERSION and
+              audit["action"] == "audit-recovery-income", "income version/action")
+    flags(audit, {INCOME_AGREEMENT}, NON_AUTHORITY)
+    known = audit["known_order_audit"]
+    result = review_known(args, plan, local, known)
+    baseline = local["startup_baseline"]
+    r.require(baseline is not None and result["wallet_baseline_arithmetic_agrees"],
+              "income requires original wallet baseline")
+    income = r.keys(audit["income_observation"], {
+        "start_ms", "first_end_ms", "second_end_ms", "rows",
+        "commission_usdt", "realized_pnl_usdt",
+    }, "income observation fields")
+    start, end = window(income, baseline["observed_at_ms"], INCOME_WINDOW)
+    expected = {}
+    with localcontext() as context:
+        context.prec = 100
+        for _, _, trades in owned_trades(local, known):
+            for trade in trades:
+                tid = trade["exchange_trade_id"]
+                r.require(start <= trade["filled_at_ms"] <= end, "income trade window")
+                expected[(tid, "COMMISSION")] = -amount(trade["fee_usdt"], "trade fee", 0)
+                expected[(tid, "REALIZED_PNL")] = amount(trade["realized_pnl_usdt"], "trade PnL")
+        matched, transactions = set(), set()
+        previous = None
+        totals = {"COMMISSION": Decimal(0), "REALIZED_PNL": Decimal(0)}
+        rows = sequence(income["rows"], MAX_HISTORY_ROWS, "income page bound")
+        for row in rows:
+            r.keys(row, {"income_type", "transaction_id", "exchange_trade_id",
+                         "amount_usdt", "time_ms"}, "income row fields")
+            kind = r.enum(row["income_type"], set(totals), "income type")
+            txn = r.integer(row["transaction_id"], 1, I64, "income transaction identity")
+            tid = r.integer(row["exchange_trade_id"], 1, I64, "income trade identity")
+            at = timestamp(row["time_ms"], "income time")
+            value = amount(row["amount_usdt"], "income amount")
+            key, tx = (tid, kind), (kind, txn)
+            r.require(start <= at <= end, "income row window")
+            r.require(tx not in transactions and key not in matched and
+                      key in expected and expected[key] == value,
+                      "income row contradicts owned trades")
+            r.require(previous is None or previous < tx, "income row order")
+            previous = tx
+            matched.add(key)
+            transactions.add(tx)
+            totals[kind] = bounded_decimal(totals[kind] + value, "income total overflow")
+        r.require(all(value == 0 or key in matched for key, value in expected.items()),
+                  "required nonzero income row missing")
+        fees, pnl = -totals["COMMISSION"], totals["REALIZED_PNL"]
+        projection = known["remote_projection"]
+        r.require(fees == amount(income["commission_usdt"], "income commission", 0)
+                  == amount(projection["fees_usdt"], "known commission", 0)
+                  and pnl == amount(income["realized_pnl_usdt"], "income realized PnL")
+                  == amount(projection["realized_pnl_usdt"], "known realized PnL"),
+                  "income totals mismatch")
+    return result, {
+        "income_row_count": len(rows),
+        "owned_trade_count": len(expected) // 2,
+        "income_start_ms": start,
+        "income_first_end_ms": end,
+        "income_second_end_ms": income["second_end_ms"],
+        "income_receipt_locally_consistent": True,
+        "order_history_receipt_locally_consistent": False,
+    }
+
+
+def review_history(args, plan, local, audit):
+    r.keys(audit, HISTORY_FIELDS, "history audit fields")
+    r.require(audit["history_audit_report_version"] == HISTORY_VERSION and
+              audit["action"] == "audit-recovery-history", "history version/action")
+    flags(audit, {HISTORY_AGREEMENT}, NON_AUTHORITY)
+    income = audit["income_audit"]
+    result, scope = review_income(args, plan, local, income)
+    known = income["known_order_audit"]
+    history = r.keys(audit["order_history_observation"], {
+        "start_ms", "first_end_ms", "second_end_ms", "orders",
+    } | HISTORY_SCOPES, "history observation fields")
+    flags(history, HISTORY_SCOPES, set())
+    start, end = window(history, scope["income_start_ms"], HISTORY_WINDOW,
+                        scope["income_second_end_ms"])
+    orders = sequence(history["orders"], MAX_HISTORY_ROWS, "history order page bound")
+    r.require(len(orders) == len(local["orders"]), "history order count")
+    count = 0
+    for observed, (order, remote, trades) in zip(orders, owned_trades(local, known)):
+        r.keys(observed, {
+            "client_order_id", "exchange_order_id", "status", "executed_quantity",
+            "created_at_ms", "updated_at_ms", "exchange_trade_ids",
+        }, "history order fields")
+        identity = identifier(observed["client_order_id"], "history client order")
+        exchange_id = r.integer(observed["exchange_order_id"], 1, I64, "history exchange order")
+        status = r.enum(observed["status"], TERMINAL, "history terminal status")
+        quantity = amount(observed["executed_quantity"], "history executed quantity", 0)
+        created = timestamp(observed["created_at_ms"], "history order creation")
+        updated = timestamp(observed["updated_at_ms"], "history order update")
+        r.require(identity == order["client_order_id"] and
+                  exchange_id == remote["exchange_order_id"] and status == remote["status"] and
+                  quantity == amount(remote["executed_quantity"], "known executed quantity", 0) and
+                  updated == remote["updated_at_ms"], "history order identity or state")
+        r.require(start <= created <= updated <= end and
+                  created >= order["created_at_ms"] - 2000, "history order window")
+        ids = sequence(observed["exchange_trade_ids"], MAX_HISTORY_ROWS, "history trade page bound")
+        for tid in ids:
+            r.integer(tid, 1, I64, "history trade identity")
+        r.require(ids == [trade["exchange_trade_id"] for trade in trades],
+                  "history trade identities mismatch")
+        count += len(ids)
+        r.require(count <= MAX_HISTORY_ROWS, "history total trade page bound")
+        # The venue trade timestamps are checked against its own creation
+        # time as well as the independently retained durable order time.
+        r.require(all(created <= trade["filled_at_ms"] <= updated for trade in trades),
+                  "history order/fill chronology")
+    return result, {
+        **scope, "history_start_ms": start, "history_first_end_ms": end,
+        "history_second_end_ms": history["second_end_ms"],
+        "history_order_count": len(orders), "history_trade_count": count,
+        "order_history_receipt_locally_consistent": True,
+        "regular_orders_account_wide_requested_in_receipt": True,
+        "trade_and_conditional_history_selected_symbol_only_in_receipt": True,
     }
 
 
