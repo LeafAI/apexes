@@ -231,15 +231,17 @@ filesystem snapshot or protection against journal replacement.
 CI runs them without production credentials.
 
 Signed, replayable journal snapshots are available through
-`scripts/canary_audit.py`; see the external audit section below. The snapshot
-and detached Ed25519 signature can be retained in an independently managed
-immutable store, but this CLI does not upload or verify remote retention.
+`scripts/canary_audit.py`; `scripts/canary_audit_s3.py` can now retain a
+reviewer-signed snapshot in a versioned S3 Object Lock bucket. The archive
+receipt is separate from the local snapshot and is issued only after the exact
+object version has been read back and its COMPLIANCE retention metadata
+verified.
 
-Remaining scope: enforceable execution sandboxing, authenticated actor and
-reviewer identity/approval, safe live binary/config switching, external
-immutable-store upload/retention, production service integration/restart and
-live rollback/reconciliation drills. Feature 10.4 remains In Progress until
-those live deployment and reconciliation gaps are closed.
+Remaining scope: enforceable execution sandboxing, enterprise actor/reviewer
+identity integration, safe live binary/config switching, production service
+integration/restart and live rollback/reconciliation drills. Feature 10.4
+remains In Progress until those live deployment and reconciliation gaps are
+closed.
 
 ## Offline artifact verification (#449)
 
@@ -604,6 +606,74 @@ of successful shutdown; the receipt remains `partial-stop` for operator
 reconciliation. The executor never accepts a live mode or order route and is
 not a multi-host orchestrator, live binary/config switch, external durable
 journal, exchange/account reconciliation or production rollback mechanism.
+
+## External immutable audit retention (#274)
+
+`scripts/canary_audit_s3.py` packages the exact canonical journal snapshot with
+the reviewer Ed25519 public key and detached signature, then uploads it as one
+object to an existing S3-compatible bucket. The destination must already have
+Object Lock enabled and bucket versioning enabled; this client never creates
+or changes buckets. The endpoint must be HTTPS. Public AWS endpoints use the
+system trust store; private S3-compatible endpoints can use a private PEM CA
+bundle pinned by SHA-256. Environment proxies and redirects are disabled.
+
+The AWS credential file is canonical UTF-8 JSON with exactly `version`,
+`access_key_id`, `secret_access_key`, and optional `session_token` fields. It
+must be owned by the current user, mode `0600` or stricter, and a singly linked
+regular file in an owner-controlled directory. Example field layout (replace
+placeholders locally; do not commit or log credentials):
+
+```json
+{"access_key_id":"<access-key-id>","secret_access_key":"<secret-access-key>","session_token":"<optional-session-token>","version":1}
+```
+
+Write that object as sorted compact JSON with a trailing newline, then run
+`chmod 600` on the credential file. The access key is used only for SigV4
+requests over HTTPS. Grant only `s3:GetBucketObjectLockConfiguration` and
+`s3:GetBucketVersioning` on the bucket, plus `s3:PutObject`, `s3:GetObject`,
+`s3:PutObjectRetention` and `s3:GetObjectRetention` for the selected audit
+prefix; do not grant bucket administration or delete permissions. The upload
+requests an object-level `COMPLIANCE` retention period and uses
+`If-None-Match: *`; an existing object is accepted only when its exact bytes,
+version, compliance mode and remaining retention meet the requested policy.
+Conflicting content, insufficient retention, an unversioned response or a
+missing retention header fails closed. Repeating an archive only succeeds
+when the existing object already satisfies the newly requested retention
+period; this client never shortens or extends an existing lock. The client
+verifies Object Lock and
+Versioning configuration before uploading, then HEADs the returned version and
+GETs that exact version for byte-for-byte readback.
+
+```sh
+python3 scripts/canary_audit_s3.py \
+  --snapshot /private/audit-snapshot.json \
+  --snapshot-sha256 "$SNAPSHOT_SHA256" \
+  --public-key /private/reviewer-ed25519-public.pem \
+  --reviewer-key-sha256 "$REVIEWER_KEY_SHA256" \
+  --signature /private/audit-snapshot.sig \
+  --credentials-file /private/s3-credentials.json \
+  --endpoint https://s3.us-east-1.amazonaws.com \
+  --region us-east-1 --bucket apexes-production-audit \
+  --namespace production --retention-days 3650 \
+  --receipt /private/audit-retention-receipt.json
+```
+
+For a private S3-compatible endpoint, additionally pass `--ca-file` and
+`--ca-sha256` for the exact CA bundle bytes. The object key is deterministic:
+`apexes-canary-audit/<namespace>/<snapshot-sha256>.json`. The receipt records
+the bucket, key, immutable version ID, reviewer fingerprint, object-lock mode,
+verified retention date and readback digest. It reports
+`external_durability_verified=true` only after the remote metadata and exact
+version bytes have been checked. Existing local snapshots remain
+`external_durability_verified=false`; the archive receipt is the external
+retention evidence. Receipt writes are exclusive and do not overwrite older
+evidence. This archive path never changes the policy journal or sets
+`deployment_authorized=true` / `production_qualified=true`.
+
+CI exercises the S3 API contract against a local HTTPS fixture, including
+SigV4 request validation, private credentials, Object Lock preflight,
+conditional writes, retention enforcement and exact-version readback. CI does
+not contact a real cloud bucket or use production credentials.
 
 ## Independent signed shadow approval evidence
 
