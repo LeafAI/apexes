@@ -385,3 +385,87 @@ successfully; old empty version-2 reports must be re-exported rather than
 silently interpreted as version 3. The underlying v2 journal digest algorithm,
 restricted export envelope version 1 and window producer version 1 remain
 unchanged.
+
+### Independently retained Spot trade aggregate comparison
+
+`scripts/review_spot_trade_aggregates.py` compares a selected restricted
+window export with separately retained Binance Spot `/api/v3/myTrades`
+response arrays. It performs no API requests, database mutations or order
+operations. Supply a trusted account-scope digest, an independently selected
+database and journal, and the entire intended symbol list. The OMS schema
+must represent that single account's corresponding activity; the reviewer
+must establish this externally because the report is schema-wide.
+
+Prepare a manifest with exactly these fields (digest placeholders below
+stand for independently pinned lowercase SHA-256 values):
+
+```json
+{
+  "schema_version": 1,
+  "kind": "binance_spot_mytrades_selection",
+  "account_scope_sha256": "<account scope digest>",
+  "database_identity_sha256": "<database identity digest>",
+  "journal_sha256": "<complete journal digest>",
+  "report_sha256": "<exact report file digest>",
+  "selection_sha256": "<exact selection file digest>",
+  "window": {
+    "start_inclusive": "2026-12-07T00:00:00Z",
+    "end_exclusive": "2026-12-07T00:00:01Z"
+  },
+  "captures": [
+    {
+      "symbol": "BTCUSDT",
+      "endpoint": "/api/v3/myTrades",
+      "start_time_ms": 1796601600000,
+      "end_time_ms_inclusive": 1796601600999,
+      "limit": 1000,
+      "response_sha256": "<exact raw response digest>"
+    }
+  ]
+}
+```
+
+Store each unmodified response array as `<SYMBOL>.json` in a private
+capture directory. Use a query with the exact selected symbol, inclusive
+start and end milliseconds, and limit 1000; the inclusive end equals
+the OMS exclusive end minus one millisecond. Do not use a query with
+additional filters or combine pages. The supported interval is at most
+24 hours, with millisecond-aligned boundaries. A response containing
+1000 rows refuses: split the review into smaller independently exported
+and captured intervals rather than assuming completeness. A non-saturated
+response is still not proof of complete venue history. Do not omit inactive
+symbols that belong to the selected account scope. The tool admits at most
+64 symbols and 2 MiB of response bytes per symbol.
+
+```sh
+umask 077
+python3 scripts/review_spot_trade_aggregates.py \
+  --selection selection.json --selection-sha256 "$SELECTION_SHA256" \
+  --report report.json --report-sha256 "$REPORT_SHA256" \
+  --manifest captures.json --manifest-sha256 "$MANIFEST_SHA256" \
+  --capture-dir /trusted/spot-trades --output aggregate-review.json
+```
+
+The command validates the existing export producer schema, exact selected
+window, complete-snapshot journal digest, raw response digests, unique
+trade IDs within each symbol and exact native decimal inputs. It refuses
+non-Spot or unselected OMS instruments, unavailable amounts, inconsistent
+fill counts and duplicate local fill IDs. Both sides are compared by
+symbol, fill/trade count and base quantity; fees are compared by native
+asset, excluding zero amounts. Integer fixed-point arithmetic avoids
+rounding even when summing multiple rows. Differences use OMS minus venue.
+The private exclusive receipt includes each selected response digest,
+row count, exact totals and deltas, and the original report's warning
+status. Exit 0 denotes matching selected aggregates with a reconciled
+local snapshot; exit 2 denotes a difference or local snapshot warning;
+exit 1 refuses admission or output and creates no successful receipt.
+
+This is **aggregate comparison, not per-trade reconciliation**. Matching
+totals cannot detect every offsetting discrepancy or establish that the
+reported database and supplied venue account correspond, that the query
+metadata is authentic, or that all exchange fills were captured. These
+properties, independent external custody and regulatory acceptance remain
+unverified. The receipt explicitly reports them as false. The command
+requires real separately acquired responses for operational use; local
+tests exercise controlled wire-format fixtures and do not qualify a
+real venue account.
