@@ -5,7 +5,7 @@ An unavailable sample is not a recovery. This local history neither proves
 continuous availability between sweeps nor changes an engine's state.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import os
 from pathlib import Path
@@ -17,6 +17,7 @@ import time
 import canary_audit as audit
 import collect_fleet_observations as fleet
 import relay_session_alerts as relay
+import fleet_receipt_archive as receipts
 
 MAX_SWEEPS = 4096
 MAX_ROW = 32768
@@ -221,7 +222,9 @@ def replay(connection, rows, pin, *, retain=False):
 
 def record(args, collector=fleet.collect):
     rows = selected(args)
-    with database(args.history, write=True) as connection:
+    archive_path = getattr(args, "receipt_archive", None)
+    archive_context = receipts.open_archive(archive_path) if archive_path is not None else nullcontext()
+    with database(args.history, write=True) as connection, archive_context as archive:
         initialize(connection, args.config_sha256, True)
         count, previous, prev_digest, _ = replay(connection, rows, args.config_sha256)
         head_pin = getattr(args, "head_sha256", None)
@@ -229,21 +232,33 @@ def record(args, collector=fleet.collect):
             audit.sha(head_pin)
             require(head_pin == prev_digest, "independently selected history head differs")
         require(count < MAX_SWEEPS, "history full; select a new independently retained history")
+        if archive is not None:
+            archive.capacity(additional=receipts.MAX_RECEIPT)
         begin = time.time_ns()
         require(previous is None or begin > previous["completed_ns"], "noncausal sweep clock")
         # Serialize concurrent collectors before sending any read requests.
         # Invalid credentials or collection failure roll back the transaction.
         receipt, end = collector(args)
+        receipt_bytes = audit.canonical(receipt)
+        if archive_path is not None:
+            receipt = receipts.validate(receipt_bytes, rows, args.config_sha256, end)
         states = projection(receipt, rows, args.config_sha256)
         check_states(states, rows)
         body = make_body(count + 1, prev_digest, args.config_sha256, begin, end,
-                         states, previous, sha(audit.canonical(receipt)))
+                         states, previous, sha(receipt_bytes))
         raw = audit.canonical(body)
         require(len(raw) <= MAX_ROW, "history row exceeds bound")
         digest = sha(DOMAIN + raw)
+        if archive_path is not None:
+            # First durably retain the exact preimage, then append the
+            # journal reference. A failed DB commit may leave an orphan,
+            # never a successful new entry with a missing preimage.
+            require(archive.retain(receipt_bytes) == body["fleet_receipt_sha256"],
+                    "archive digest differs")
         connection.execute("INSERT INTO sweeps VALUES (?,?,?)", (count + 1, raw, digest))
     return {"schema_version": 1, "kind": "fleet_incident_sweep", "body": body,
             "sha256": digest, "previous_head_pin_matches": head_pin is not None,
+            "receipt_archived": archive_path is not None,
             "continuous_coverage": False, "trading_authorization": False,
             "acknowledgement_authorized": False}
 
@@ -265,16 +280,57 @@ def inspect(args):
             "acknowledgement_authorized": False}
 
 
+def review_archive(args):
+    """Offline, selected full-history verification; no credentials or writes."""
+    require(getattr(args, "receipt_archive", None) is not None,
+            "receipt archive required")
+    pin = audit.sha(args.head_sha256)
+    rows = selected(args)
+    with database(args.history, write=False) as connection:
+        initialize(connection, args.config_sha256, False)
+        count, _, digest, entries = replay(connection, rows, args.config_sha256, retain=True)
+        require(count > 0 and digest == pin, "selected nonempty history head differs")
+        with receipts.open_archive(args.receipt_archive) as archive:
+            files = archive.capacity()
+            referenced = set()
+            for entry in entries:
+                body = entry["body"]
+                source = body["fleet_receipt_sha256"]
+                raw = archive.read(source)
+                receipt = receipts.validate(raw, rows, args.config_sha256, body["completed_ns"])
+                require(projection(receipt, rows, args.config_sha256) == body["states"],
+                        "receipt incident projection differs")
+                referenced.add(source)
+            # Orphans can exist after an interrupted database publication.
+            # They are not claimed as observations or silently deleted.
+            require(archive.capacity() == files, "archive changed during review")
+    return {"schema_version": 1, "kind": "fleet_incident_receipt_review",
+            "config_sha256": args.config_sha256, "head_sha256": digest,
+            "sweep_count": count, "referenced_receipt_count": len(referenced),
+            "unreferenced_file_count": files - len(referenced),
+            "exact_receipt_preimages_verified": True,
+            "incident_projections_verified": True, "head_pin_matches": True,
+            "continuous_coverage": False, "source_authenticity_verified": False,
+            "independent_custody_verified": False, "trading_authorization": False,
+            "acknowledgement_authorized": False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("record", "inspect"))
+    parser.add_argument("command", choices=("record", "inspect", "review-archive"))
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--config-sha256", required=True)
     parser.add_argument("--history", type=Path, required=True)
     parser.add_argument("--head-sha256", help="independently retained head to inspect or extend")
+    parser.add_argument("--receipt-archive", type=Path, help="private directory; contains sensitive receipt values")
     args = parser.parse_args()
     try:
-        result = record(args) if args.command == "record" else inspect(args)
+        require(args.command != "inspect" or args.receipt_archive is None,
+                "use review-archive to verify receipt preimages")
+        if args.command == "review-archive":
+            result = review_archive(args)
+        else:
+            result = record(args) if args.command == "record" else inspect(args)
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError,
             sqlite3.Error, relay.Refused):
         print("Fleet incident history refused", file=sys.stderr)
