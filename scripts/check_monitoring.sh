@@ -1,10 +1,37 @@
 #!/usr/bin/env bash
-# Offline CI: validate configuration and synthetic alerts; start no Apexes service.
+# Offline CI: validate configuration and synthetic alerts; start no Apexes trading services.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD"
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+# Keep bind-mounted test secrets under the repository: macOS/Colima cannot
+# necessarily share the private /var/folders temp root with Docker Desktop.
+mkdir -p "$root/target"
+tmp="$(mktemp -d "$root/target/apexes-monitoring-ci.XXXXXX")"
+chmod 0700 "$tmp"
+container=""
+grafana_project="apexes-wall-ci-${GITHUB_RUN_ID:-local}-$$"
+grafana_started=0
+cleanup() {
+    local status=$?
+    if [[ "$status" -ne 0 && "$grafana_started" == 1 ]]; then
+        docker compose -p "$grafana_project" \
+            -f docker-compose.yml -f docker-compose.monitoring.yml \
+            -f docker-compose.gateway-metrics.yml --profile monitoring \
+            logs --tail=80 prometheus grafana >&2 || true
+    fi
+    if [[ "$grafana_started" == 1 ]]; then
+        docker compose -p "$grafana_project" \
+            -f docker-compose.yml -f docker-compose.monitoring.yml \
+            -f docker-compose.gateway-metrics.yml --profile monitoring \
+            down -v --remove-orphans >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$container" ]]; then
+        docker rm "$container" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$tmp"
+    return "$status"
+}
+trap cleanup EXIT
 # Test values only; never use these as actual deployment credentials.
 printf 'ci-only-metrics-token\n' > "$tmp/token"
 printf 'ci-only-admin-password\n' > "$tmp/password"
@@ -61,14 +88,27 @@ docker run --rm --network none --entrypoint /bin/promtool \
 docker run --rm --network none --entrypoint /bin/promtool \
     -v "$root:/repo:ro" "$image" test rules /repo/deploy/monitoring/wall/rules.test.yml
 
+# Start only the pinned monitoring components. No Apexes engine, gateway,
+# Postgres, ClickHouse or trading process is started by this qualification.
+# The live Grafana API check validates provisioned dashboard configuration,
+# read-only wall access, datasource identity, exact query targets and layout.
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_monitoring_grafana.py -v
+grafana_started=1
+docker compose -p "$grafana_project" \
+    -f docker-compose.yml -f docker-compose.monitoring.yml \
+    -f docker-compose.gateway-metrics.yml --profile monitoring \
+    up -d prometheus grafana
+python3 -B scripts/qualify_monitoring_grafana.py \
+    --url http://127.0.0.1:3000 --password-file "$tmp/password" \
+    | tee "$tmp/grafana-wall.json"
+
 # Run the exact image's Prometheus executable on the CI host against an
 # ephemeral loopback fixture. The extraction container is never started.
 python3 -B -m unittest discover -s scripts -p test_qualify_monitoring_delivery.py -v
 container=$(docker create --network none "$image")
-trap 'docker rm "$container" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
 docker cp "$container:/bin/prometheus" "$tmp/prometheus"
 docker rm "$container" >/dev/null
-trap 'rm -rf "$tmp"' EXIT
+container=""
 chmod 0700 "$tmp/prometheus"
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_monitoring_dashboards.py -v
 python3 -B scripts/qualify_monitoring_dashboards.py --prometheus "$tmp/prometheus" | tee "$tmp/dashboards.json"

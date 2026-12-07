@@ -46,6 +46,43 @@ class DisplayQualificationChecklistTests(unittest.TestCase):
         self.assertEqual(receipt["concurrent_query_load"]["query_errors"], 0)
         self.assertTrue(all(value == 5 for value in receipt["concurrent_query_load"]["synthetic_feed_scrapes_during_load"].values()))
 
+    def test_live_grafana_api_receipt_is_exactly_bound_and_not_production_signoff(self):
+        receipt = json.loads(
+            (ROOT / "docs/evidence/monitoring-wall-grafana-api-2026-12-07.json").read_text()
+        )
+        self.assertEqual(receipt["schema_version"], 1)
+        self.assertEqual(receipt["grafana_version"], "13.3.2")
+        self.assertEqual(receipt["dashboard_count"], 5)
+        self.assertEqual(receipt["panel_count"], 40)
+        self.assertEqual(receipt["query_target_count"], 52)
+        self.assertIs(receipt["authentication_required"], True)
+        self.assertIs(receipt["datasource_read_only"], True)
+        self.assertIs(receipt["wall_dashboards_read_only"], True)
+        self.assertIs(receipt["synthetic_only"], True)
+        self.assertIs(receipt["production_qualified"], False)
+        dashboard_ids = {item["uid"] for item in receipt["dashboards"]}
+        self.assertEqual(dashboard_ids, {
+            "apexes-engine", "apexes-wall-execution", "apexes-wall-gateway",
+            "apexes-wall-risk", "apexes-gateway-snapshot-work",
+        })
+        wall = [item for item in receipt["dashboards"] if item["uid"] != "apexes-engine"]
+        self.assertTrue(all(item["editable"] is False for item in wall))
+        engine = next(item for item in receipt["dashboards"] if item["uid"] == "apexes-engine")
+        self.assertIs(engine["editable"], True)
+        self.assertNotIn("ci-only-admin-password", json.dumps(receipt))
+        self.assertNotIn("grafana-api-check-password", json.dumps(receipt))
+
+    def test_ci_starts_only_monitoring_services_for_grafana_api_check_and_cleans_them(self):
+        script = (ROOT / "scripts/check_monitoring.sh").read_text()
+        self.assertIn("--profile monitoring", script)
+        self.assertIn("up -d prometheus grafana", script)
+        self.assertIn("down -v --remove-orphans", script)
+        self.assertIn("logs --tail=80 prometheus grafana", script)
+        self.assertIn('return "$status"', script)
+        self.assertIn("scripts/qualify_monitoring_grafana.py", script)
+        self.assertIn("test_qualify_monitoring_grafana.py", script)
+        self.assertIn("apexes-monitoring-ci.XXXXXX", script)
+
     def test_runbook_refuses_synthetic_or_partial_evidence_as_production_signoff(self):
         runbook = (ROOT / "docs/monitoring-wall-display-qualification.md").read_text()
         for required in (
