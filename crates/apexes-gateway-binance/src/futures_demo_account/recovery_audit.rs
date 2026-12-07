@@ -194,7 +194,7 @@ fn compare_wallet(expected: Option<Decimal>, actual: Decimal) -> Result<bool, Re
 }
 
 impl BinanceFuturesDemoAccount {
-    async fn recovery_sample(
+    pub(super) async fn recovery_sample(
         &self,
         policy: &DemoStartupPolicy,
         quantity: Decimal,

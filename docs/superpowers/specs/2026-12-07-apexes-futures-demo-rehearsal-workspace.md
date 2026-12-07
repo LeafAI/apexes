@@ -6,7 +6,7 @@ not a trading launcher, database setup wizard or authenticated test. It
 creates a portable private directory with the selected source and exact
 configuration, actual offline plan/preparation stdout, and a manifest.
 It never calls provision, observe, check-runtime, execute, inspect-recovery
-or audit-recovery. It never supplies credentials to the native process.
+or audit-recovery-income or audit-recovery. It never supplies credentials to the native process.
 
 ## Explicit inputs
 

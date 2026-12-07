@@ -91,4 +91,11 @@ bash "$WRAPPER" audit-recovery 'config files/plan.json' "${setup_flags[@]}" "${a
 mapfile -t args < "$APEXES_TEST_ARGV"
 [[ "${args[7]}" == audit-recovery && "${args[8]}" == "$TMP/config files/plan.json" ]]
 [[ "${args[*]:9}" == "${setup_flags[*]} ${audit_flags[*]}" ]]
+refuse audit-recovery-income 'config files/plan.json' "${setup_flags[@]}"
+refuse audit-recovery-income 'config files/plan.json' "${setup_flags[@]}" --confirm-epoch 1
+refuse audit-recovery-income 'config files/plan.json' "${setup_flags[@]}" "${audit_flags[@]}" --max-orders 1
+bash "$WRAPPER" audit-recovery-income 'config files/plan.json' "${setup_flags[@]}" "${audit_flags[@]}"
+mapfile -t args < "$APEXES_TEST_ARGV"
+[[ "${args[7]}" == audit-recovery-income && "${args[8]}" == "$TMP/config files/plan.json" ]]
+[[ "${args[*]:9}" == "${setup_flags[*]} ${audit_flags[*]}" ]]
 echo 'Futures demo wrapper argument boundary passed (fake cargo)'
