@@ -1920,6 +1920,47 @@ impl CoherentRecoverySelection {
         Ok(())
     }
 
+    /// Load the exact checkpoint-bound durable capture and its ordered fills
+    /// from one coherent store snapshot. This is read-only; fills are parsed
+    /// through the same strict conversion used by isolated ledger replay.
+    pub async fn inspect_durable_capture_with_fills(
+        &self,
+        store: &mut OrderStore,
+        ems_postgres_url: &str,
+    ) -> Result<
+        (
+            apexes_backtest::observation_receipt::CapturedObservations,
+            Vec<Fill>,
+        ),
+        CoherentInspectionError,
+    > {
+        self.encode()?;
+        let snapshot = store
+            .inspect_coherent_recovery(
+                self.predecessor.receipt(),
+                &self.boundary,
+                self.predecessor.owner_fingerprint(),
+                ems_postgres_url,
+            )
+            .await?;
+        let fills = snapshot
+            .fills
+            .into_iter()
+            .map(Fill::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| CoherentInspectionError::Fill)?;
+        let bytes = snapshot
+            .capture
+            .ok_or(crate::ObservationEvidenceError::Encoding)?;
+        let capture = apexes_backtest::observation_receipt::CapturedObservations::decode_durable(
+            &bytes,
+            self.predecessor.receipt().cursor,
+            self.boundary.checkpoint.cursor,
+        )
+        .map_err(crate::ObservationEvidenceError::History)?;
+        Ok((capture, fills))
+    }
+
     /// Load the exact checkpoint-bound durable capture. This is read-only
     /// and may describe unsupported risk slots; no restoration is performed.
     pub async fn inspect_durable_capture(

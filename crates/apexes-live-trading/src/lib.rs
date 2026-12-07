@@ -43,7 +43,15 @@ mod recovery_rounding;
 pub use recovery_fee::{ThirdAssetFeeEvidence, ThirdAssetFeeRate};
 pub mod continued_timer_diagnostic;
 pub mod managed_timer_stop;
+mod recovery_atomic_state;
 pub mod recovery_ledger;
+pub use recovery_atomic_state::{
+    AtomicStrategyCheckpoint, AtomicStrategyLedgerError, AtomicStrategyLedgerInput,
+    AtomicStrategyLedgerSegment, PreparedAtomicStrategyLedgerRecovery,
+    PreparedRepeatableAtomicStrategyLedgerRecovery, RepeatableAtomicStrategyLedgerInput,
+    inspect_atomic_strategy_ledger_handoff, prepare_atomic_strategy_ledger_handoff,
+    prepare_repeatable_atomic_strategy_ledger_recovery,
+};
 pub mod recovery_lineage_account;
 pub mod recovery_lineage_account_retention;
 pub mod recovery_lineage_freshness;
@@ -219,8 +227,8 @@ mod recovery_successor;
 pub use recovery_successor::{
     ReceiptBoundSuccessorRun, SeededRiskSuccessorQualification, SeededRiskSuccessorRun,
     SuccessorContinuityError, SuccessorInspectionError, SuccessorRun, inspect_offline_successor,
-    inspect_receipt_bound_risk_successor, inspect_receipt_bound_successor,
-    inspect_seeded_risk_successor,
+    inspect_offline_successor_with_restored_ledger, inspect_receipt_bound_risk_successor,
+    inspect_receipt_bound_successor, inspect_seeded_risk_successor,
 };
 
 mod account_reconciliation;
