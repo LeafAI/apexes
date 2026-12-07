@@ -8,6 +8,7 @@
 mod artifact;
 mod closure;
 mod experiment;
+mod result_wire;
 mod runtime;
 mod store;
 

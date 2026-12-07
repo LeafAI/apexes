@@ -2,6 +2,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use crate::artifact::MAX_BYTES;
 use crate::{Artifact, ResearchError, invalid, validate_id};
 
@@ -53,7 +55,9 @@ impl ResearchStore {
     }
 
     pub fn put(&self, artifact: &Artifact) -> Result<String, ResearchError> {
-        let id = artifact.id()?;
+        artifact.validate()?;
+        let encoded = artifact.encoded()?;
+        let id = format!("{:x}", Sha256::digest(&encoded));
         let destination = self.path(&id)?;
         let temporary = self.root.join(format!(".pending-{}", uuid::Uuid::new_v4()));
         let mut file = OpenOptions::new()
@@ -61,7 +65,13 @@ impl ResearchStore {
             .create_new(true)
             .open(&temporary)
             .map_err(|e| io("create temporary artifact", e))?;
-        let published = self.publish(&mut file, &temporary, &destination, artifact, &id);
+        let published = self.publish(
+            &mut file,
+            &temporary,
+            &destination,
+            artifact,
+            (&id, &encoded),
+        );
         let cleanup = fs::remove_file(&temporary).map_err(|e| io("remove temporary artifact", e));
         published?;
         cleanup?;
@@ -74,9 +84,9 @@ impl ResearchStore {
         temporary: &Path,
         destination: &Path,
         artifact: &Artifact,
-        id: &str,
+        (id, encoded): (&str, &[u8]),
     ) -> Result<(), ResearchError> {
-        file.write_all(&artifact.encoded()?)
+        file.write_all(encoded)
             .map_err(|e| io("write artifact", e))?;
         file.sync_all().map_err(|e| io("sync artifact", e))?;
         match fs::hard_link(temporary, destination) {
