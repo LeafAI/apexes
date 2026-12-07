@@ -3,6 +3,7 @@
 use super::{KEY, PlanConfirmation, RUNTIME_URL, SECRET, print, recovery, required};
 use apexes_gateway_binance::futures_demo_account::{
     BinanceFuturesDemoAccount, recovery_audit::AuthenticatedRecoveryReport,
+    recovery_income::AuthenticatedIncomeReport,
 };
 use apexes_oms::futures_demo_ownership::recovery::{
     RecoveryAuditLock, RecoveryEvidence, RecoveryPhase,
@@ -106,7 +107,55 @@ fn report(local: Value, remote: &AuthenticatedRecoveryReport) -> Result<Value, S
     }))
 }
 
-pub(super) async fn run(args: AuditArgs) -> Result<u8, String> {
+fn income_report(local: Value, remote: &AuthenticatedIncomeReport) -> Result<Value, String> {
+    let known = report(local, &remote.known)?;
+    let income = &remote.income;
+    if !remote.known.wallet_baseline_verified
+        || income.commission_usdt != remote.known.projection.fees_usdt
+        || income.realized_pnl_usdt != remote.known.projection.realized_pnl_usdt
+    {
+        return Err("income audit projection or authority mismatch".into());
+    }
+    let rows = income
+        .rows
+        .iter()
+        .map(|row| {
+            json!({
+                "income_type": row.kind.as_str(),
+                "transaction_id": row.transaction_id,
+                "exchange_trade_id": row.trade_id,
+                "amount_usdt": row.amount_usdt.to_string(),
+                "time_ms": row.time_ms,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "income_audit_report_version": "apexes-futures-demo-income-audit-v1",
+        "action": "audit-recovery-income",
+        "known_order_audit": known,
+        "income_observation": {
+            "start_ms": income.start_ms,
+            "first_end_ms": income.first_end_ms,
+            "second_end_ms": income.second_end_ms,
+            "rows": rows,
+            "commission_usdt": income.commission_usdt.to_string(),
+            "realized_pnl_usdt": income.realized_pnl_usdt.to_string(),
+        },
+        "bounded_account_wide_income_observations_agree": true,
+        "complete_exchange_history_verified": false,
+        "atomic_exchange_snapshot_verified": false,
+        "uncommitted_suffix_written": false,
+        "owner_marker_changed": false,
+        "ownership_reserved": false,
+        "strategy_execution_enabled": false,
+        "authenticated_demo_qualification_claimed": false,
+        "ownership_release_authorized": false,
+        "resume_authorized": false,
+        "automatic_restart_allowed": false,
+    }))
+}
+
+pub(super) async fn run(args: AuditArgs, with_income: bool) -> Result<u8, String> {
     if args.confirm_epoch <= 0 || args.confirm_session_id.is_nil() {
         return Err("explicit positive original epoch and nonnil session required".into());
     }
@@ -127,21 +176,34 @@ pub(super) async fn run(args: AuditArgs) -> Result<u8, String> {
     selected
         .verify_account(&account)
         .map_err(|e| e.to_string())?;
-    let remote = account
-        .audit_unresolved_recovery(
-            &selected.policy,
-            &selected.summary.configuration_sha256,
-            &mut guard,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    let local = recovery::selected_report(&selected, &confirmed, guard.evidence());
+    let output = if with_income {
+        let remote = account
+            .audit_unresolved_income(
+                &selected.policy,
+                &selected.summary.configuration_sha256,
+                &mut guard,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        income_report(local, &remote)?
+    } else {
+        let remote = account
+            .audit_unresolved_recovery(
+                &selected.policy,
+                &selected.summary.configuration_sha256,
+                &mut guard,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        report(local, &remote)?
+    };
     verify_marker(
         guard.evidence(),
         args.confirm_epoch,
         args.confirm_session_id,
     )?;
-    let local = recovery::selected_report(&selected, &confirmed, guard.evidence());
-    print(report(local, &remote)?)?;
+    print(output)?;
     Ok(0)
 }
 
@@ -248,6 +310,66 @@ mod tests {
         ] {
             assert_eq!(result[field], false, "{field}");
         }
+    }
+
+    #[test]
+    fn income_report_never_promotes_bounded_observations_into_authority() {
+        use apexes_gateway_binance::futures_demo_account::recovery_income::{
+            IncomeKind, RecoveryIncomeEvidence, RecoveryIncomeRow,
+        };
+        let session = Uuid::new_v4();
+        let mut audit = AuthenticatedIncomeReport {
+            known: remote(session),
+            income: RecoveryIncomeEvidence {
+                start_ms: 1_800_000_000_000,
+                first_end_ms: 1_800_000_000_100,
+                second_end_ms: 1_800_000_000_200,
+                rows: vec![RecoveryIncomeRow {
+                    kind: IncomeKind::Commission,
+                    transaction_id: 1,
+                    trade_id: 2,
+                    amount_usdt: Decimal::new(-4, 2),
+                    time_ms: 1_800_000_000_010,
+                }],
+                commission_usdt: Decimal::new(4, 2),
+                realized_pnl_usdt: Decimal::new(-25, 3),
+            },
+        };
+        let local = json!({"epoch":7,"session_id":session});
+        let result = income_report(local.clone(), &audit).unwrap();
+        assert_eq!(
+            result["income_observation"]["rows"][0]["income_type"],
+            "COMMISSION"
+        );
+        assert_eq!(
+            result["income_observation"]["rows"][0]["amount_usdt"],
+            "-0.04"
+        );
+        assert_eq!(result["known_order_audit"]["local_snapshot"], local);
+        assert_eq!(
+            result["bounded_account_wide_income_observations_agree"],
+            true
+        );
+        for field in [
+            "complete_exchange_history_verified",
+            "atomic_exchange_snapshot_verified",
+            "uncommitted_suffix_written",
+            "owner_marker_changed",
+            "ownership_reserved",
+            "strategy_execution_enabled",
+            "authenticated_demo_qualification_claimed",
+            "ownership_release_authorized",
+            "resume_authorized",
+            "automatic_restart_allowed",
+        ] {
+            assert_eq!(result[field], false, "{field}");
+            assert_eq!(result["known_order_audit"][field], false, "{field}");
+        }
+        audit.known.wallet_baseline_verified = false;
+        assert!(income_report(local.clone(), &audit).is_err());
+        audit.known.wallet_baseline_verified = true;
+        audit.income.commission_usdt = Decimal::ZERO;
+        assert!(income_report(local, &audit).is_err());
     }
 
     #[test]

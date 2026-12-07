@@ -709,8 +709,25 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         unclaimed, 0,
         "a stale manager watermark must not consume the claim"
     );
-    let manager_registry =
-        registry_with(Arc::new(MockExecutionGateway::new()), Arc::new(SteadyFeed));
+    // The initial SteadyFeed emits constant-price trades. Resume with exactly
+    // one distinct price and keep the stream open until the observation stop.
+    // A saturated rolling window must evict its oldest sample, not grow.
+    let resumed_trade = MarketEvent::Trade(apexes_core::TradeEvent {
+        symbol: "BTCUSDT".into(),
+        venue: Venue::Binance,
+        price: dec!(101),
+        quantity: dec!(1),
+        side: None,
+        trade_id: Some("resumed-ems-checkpoint-trade".into()),
+        timestamp: chrono::Utc.with_ymd_and_hms(2026, 1, 1, 1, 0, 0).unwrap(),
+    });
+    let manager_registry = registry_with(
+        Arc::new(MockExecutionGateway::new()),
+        Arc::new(MockMarketDataProvider {
+            events: vec![resumed_trade.clone()],
+            keep_open: true,
+        }),
+    );
     let restored_risk_checker = make_risk_checker();
     manager_registry
         .register::<Arc<apexes_risk::CompositeRiskChecker>, ()>((), restored_risk_checker.clone())
@@ -831,15 +848,45 @@ async fn completed_ems_parent_callbacks_and_child_journal_commit_as_one_boundary
         .market_monitor
         .as_ref()
         .expect("the resumed capture retains its independent market monitor");
-    assert_eq!(resumed_market.symbols.len(), retained_market.symbols.len());
     assert_eq!(
-        resumed_market.symbols[0].last_price,
-        retained_market.symbols[0].last_price
+        restored_market_trade_count.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "exactly one post-restart market trade must be admitted"
     );
+    assert_eq!(retained_market.symbols.len(), 1);
+    let retained_samples = retained_market.symbols[0].volatility.sample_count();
+    assert!((1..=market_config.volatility_window).contains(&retained_samples));
+
+    // Replay the known constant-price retained prefix in a separate monitor.
+    // Compare complete accumulator state before and after the distinct trade:
+    // this catches a reset, missing sample, or double update, including when
+    // the original three-sample window was already full.
+    let (_, mut expected_events, expected_read) =
+        apexes_risk::MarketConditionMonitor::new(market_config.clone()).split();
+    let MarketEvent::Trade(mut prior_trade) = resumed_trade.clone() else {
+        unreachable!("fixture uses a trade");
+    };
+    prior_trade.price = dec!(100);
+    prior_trade.trade_id = None;
+    for _ in 0..retained_samples {
+        apexes_risk::MarketConditionEventMonitor::on_market_event(
+            &mut expected_events,
+            &MarketEvent::Trade(prior_trade.clone()),
+        )
+        .unwrap();
+    }
+    assert_eq!(expected_read.inspect_checkpoint().unwrap(), retained_market);
+    apexes_risk::MarketConditionEventMonitor::on_market_event(&mut expected_events, &resumed_trade)
+        .unwrap();
+    assert_eq!(
+        resumed_market,
+        &expected_read.inspect_checkpoint().unwrap(),
+        "the post-restart trade must advance the exact retained rolling state"
+    );
+    assert_eq!(resumed_market.symbols[0].last_price, dec!(101));
     assert_eq!(
         resumed_market.symbols[0].volatility.sample_count(),
-        retained_market.symbols[0].volatility.sample_count() + 1,
-        "the post-restart trade must extend, not reset, the retained warm-up window"
+        (retained_samples + 1).min(market_config.volatility_window),
     );
     assert_eq!(resumed_capture, next_capture);
     assert_eq!(

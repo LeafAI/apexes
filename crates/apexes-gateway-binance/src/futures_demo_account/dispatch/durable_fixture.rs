@@ -70,6 +70,9 @@ struct Exchange {
     ambiguous_delete: bool,
     wrong_wallet: bool,
     altered_prefix: bool,
+    income_reads: u32,
+    unsupported_income: bool,
+    change_income: bool,
     paths: Vec<String>,
 }
 impl Default for Exchange {
@@ -86,6 +89,9 @@ impl Default for Exchange {
             ambiguous_delete: false,
             wrong_wallet: false,
             altered_prefix: false,
+            income_reads: 0,
+            unsupported_income: false,
+            change_income: false,
             paths: Vec::new(),
         }
     }
@@ -126,6 +132,42 @@ impl Exchange {
                 "qty":"0.06","price":"1000","commission":"0.06","commissionAsset":"USDT","realizedPnl":"0","time":self.update_ms}));
         }
         json!(rows)
+    }
+    fn income(&mut self, query: &str) -> Option<Value> {
+        let start: i64 = field(query, "startTime")?.parse().ok()?;
+        let end: i64 = field(query, "endTime")?.parse().ok()?;
+        if start <= 0
+            || end < start
+            || field(query, "limit") != Some("1000")
+            || field(query, "symbol").is_some()
+            || field(query, "incomeType").is_some()
+        {
+            return None;
+        }
+        self.income_reads += 1;
+        let mut rows = Vec::new();
+        for (trade, time, commission) in
+            [(1, self.partial_ms, "-0.04"), (2, self.update_ms, "-0.06")]
+        {
+            if (start..=end).contains(&time) && self.phase == Phase::Filled {
+                let id = if self.change_income && self.income_reads.is_multiple_of(2) {
+                    trade + 100
+                } else {
+                    trade
+                };
+                rows.push(
+                    json!({"symbol":"BTCUSDT","incomeType":"COMMISSION","income":commission,
+                    "asset":"USDT","time":time,"tranId":id,"tradeId":trade.to_string()}),
+                );
+            }
+        }
+        if self.unsupported_income {
+            rows.push(
+                json!({"symbol":"","incomeType":"TRANSFER","income":"0","asset":"USDT",
+                "time":end,"tranId":99,"tradeId":""}),
+            );
+        }
+        Some(json!(rows))
     }
     fn account(&self) -> Value {
         let (wallet, available, initial, maint, positions) = if self.phase == Phase::Filled {
@@ -253,6 +295,12 @@ impl Respond for VenueFixture {
                     return ResponseTemplate::new(400);
                 }
                 state.trades()
+            }
+            ("GET", "/fapi/v1/income") => {
+                let Some(rows) = state.income(query) else {
+                    return ResponseTemplate::new(400);
+                };
+                rows
             }
             ("DELETE", "/fapi/v1/order") => {
                 state.deletes += 1;
@@ -829,4 +877,98 @@ async fn private_pump_overflow_invalidates_boundary_instead_of_dropping_and_cont
     assert!(f.session.stage_next_update().await.is_err());
     assert_eq!(f.db.phase().await, "observing");
     f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL with role creation"]
+async fn recovery_income_audits_remote_suffix_and_refuses_changed_or_foreign_flows() {
+    use crate::futures_demo_account::recovery_income::RecoveryIncomeError;
+    use apexes_oms::futures_demo_ownership::{
+        FuturesDemoOwnershipError, recovery::RecoveryAuditLock,
+    };
+    let mut f = Fixture::start().await;
+    assert!(matches!(
+        f.session.dispatch(&intent()).await.unwrap(),
+        DemoDispatchOutcome::Acknowledged { .. }
+    ));
+    f.hint(Phase::Partial, 1).await.unwrap();
+    f.mutate(|state| state.advance(Phase::Filled));
+    assert_eq!(f.db.counts().await, (1, 1, 1));
+    let Fixture {
+        mut db,
+        session,
+        peer,
+        exchange,
+        _server,
+        ..
+    } = f;
+    let DemoDispatchSession {
+        account,
+        lease,
+        pump,
+        configuration_sha256,
+        ..
+    } = session;
+    drop(lease);
+    drop(pump);
+    assert_eq!(peer.key_requests(), ["POST"]);
+    drop(peer);
+    let mut guard = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match RecoveryAuditLock::acquire(&db.runtime_url, &db.runtime_identity, &db.owner).await
+            {
+                Ok(guard) => break guard,
+                Err(FuturesDemoOwnershipError::Busy) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("original recovery guard refused: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let before = guard.evidence().clone();
+    let report = account
+        .audit_unresolved_income(&policy(), &configuration_sha256, &mut guard)
+        .await
+        .unwrap();
+    assert_eq!(report.known.projection.missing_fill_count, 1);
+    assert_eq!(report.income.commission_usdt, dec!(0.10));
+    assert_eq!(report.income.realized_pnl_usdt, Decimal::ZERO);
+    assert_eq!(report.income.rows.len(), 2);
+    assert!(!report.known.resume_authorized);
+    assert_eq!(guard.evidence(), &before);
+    {
+        let mut state = exchange.lock().unwrap();
+        assert_eq!(state.income_reads, 2);
+        state.change_income = true;
+    }
+    assert_eq!(
+        account
+            .audit_unresolved_income(&policy(), &configuration_sha256, &mut guard)
+            .await,
+        Err(RecoveryIncomeError::Changed)
+    );
+    {
+        let mut state = exchange.lock().unwrap();
+        state.change_income = false;
+        state.unsupported_income = true;
+    }
+    assert_eq!(
+        account
+            .audit_unresolved_income(&policy(), &configuration_sha256, &mut guard)
+            .await,
+        Err(RecoveryIncomeError::Flow)
+    );
+    guard.verify_unchanged().await.unwrap();
+    assert_eq!(guard.evidence(), &before);
+    drop(guard);
+    assert_eq!(db.counts().await, (1, 1, 1));
+    assert_eq!(db.phase().await, "execution_unresolved");
+    {
+        let state = exchange.lock().unwrap();
+        assert_eq!((state.posts, state.deletes), (1, 0));
+        assert_eq!(state.income_reads, 5);
+    }
+    db.cleanup().await;
 }
