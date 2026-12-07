@@ -328,12 +328,21 @@ mod tests {
     }
 
     fn make_fixture() -> (TempDir, PathBuf) {
+        make_fixture_with_loopback(false)
+    }
+
+    fn make_fixture_with_loopback(loopback: bool) -> (TempDir, PathBuf) {
         let temp = TempDir::new().unwrap();
         let pki = temp.path().join("pki");
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let code = "import sys; sys.path.insert(0, 'scripts'); from mtls_fixture import create_fixture; create_fixture(sys.argv[1])";
+        let code = "import sys; sys.path.insert(0, 'scripts'); from mtls_fixture import create_fixture; create_fixture(sys.argv[1], sys.argv[2] == 'true')";
         let status = Command::new("python3")
-            .args(["-c", code, pki.to_str().unwrap()])
+            .args([
+                "-c",
+                code,
+                pki.to_str().unwrap(),
+                if loopback { "true" } else { "false" },
+            ])
             .current_dir(root)
             .status()
             .unwrap();
@@ -511,6 +520,115 @@ mod tests {
             "wrong server name was accepted"
         );
         server.abort();
+    }
+
+    // Exercise the actual headless collector through the existing Rust
+    // server TLS/CRL implementation and named-token observation route.
+    #[tokio::test]
+    async fn fleet_collector_observes_direct_engine_mtls_with_revocation() {
+        use sha2::{Digest, Sha256};
+        let (temp, pki) = make_fixture_with_loopback(true);
+        let config = EngineTlsConfig::from_paths(
+            &pki.join("server.crt"),
+            &pki.join("server.key"),
+            &pki.join("client-ca.crt"),
+            &pki.join("client-ca.crl"),
+        )
+        .unwrap();
+        let mut snapshot = empty_snapshot();
+        snapshot.identity = Some(apexes_backtest::SessionIdentity {
+            session_id: "alpha".into(),
+            mode: "paper".into(),
+            network: None,
+            strategy: "drift".into(),
+            fee_label: None,
+            equity_currency: Some("USDT".into()),
+        });
+        snapshot.equity = rust_decimal::Decimal::new(12345, 2);
+        let (_handle, command_tx, snapshot_rx) =
+            ControlHandle::new(Duration::from_millis(500), snapshot);
+        let (stop_tx, _stop_rx) = tokio::sync::oneshot::channel();
+        let app = crate::build_app_secured(
+            command_tx,
+            snapshot_rx,
+            stop_tx,
+            None,
+            crate::ServerSecurity {
+                tokens: Some(Arc::new(
+                    TokenSet::from_spec("reader:viewer:mtls-test-token-0123456789").unwrap(),
+                )),
+                audit: None,
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_mtls(listener, app, config));
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let config_path = temp.path().join("fleet.json");
+        let results = tokio::task::spawn_blocking(move || {
+            let pin = |path: &Path| format!("{:x}", Sha256::digest(fs::read(path).unwrap()));
+            let mut results = Vec::new();
+            for (identity, trust, token) in [
+                ("valid", "server-ca", "mtls-test-token-0123456789"),
+                ("revoked", "server-ca", "mtls-test-token-0123456789"),
+                ("expired", "server-ca", "mtls-test-token-0123456789"),
+                ("foreign", "server-ca", "mtls-test-token-0123456789"),
+                ("valid", "foreign-ca", "mtls-test-token-0123456789"),
+                ("valid", "server-ca", "incorrect-token-0123456789"),
+            ] {
+                let ca = pki.join(format!("{trust}.crt"));
+                let cert = pki.join(format!("{identity}.crt"));
+                let key = pki.join(format!("{identity}.key"));
+                let raw = serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 2, "sessions": [{
+                        "session_id": "alpha", "mode": "paper", "network": null,
+                        "endpoint": format!("https://{address}/session/observation"),
+                        "token_env": "APEXES_FLEET_TOKEN_ALPHA",
+                        "tls": {
+                            "server_ca": {"path": ca, "sha256": pin(&ca)},
+                            "client_cert": {"path": cert, "sha256": pin(&cert)},
+                            "client_key": key,
+                        }
+                    }]
+                }))
+                .unwrap();
+                fs::write(&config_path, &raw).unwrap();
+                let output = Command::new("python3")
+                    .arg("-B")
+                    .arg(root.join("scripts/collect_fleet_observations.py"))
+                    .arg("--config")
+                    .arg(&config_path)
+                    .arg("--config-sha256")
+                    .arg(format!("{:x}", Sha256::digest(&raw)))
+                    .env("APEXES_FLEET_TOKEN_ALPHA", token)
+                    .output()
+                    .unwrap();
+                results.push(output);
+            }
+            results
+        })
+        .await
+        .unwrap();
+        server.abort();
+        for (index, result) in results.iter().enumerate() {
+            assert_eq!(
+                result.status.code(),
+                Some(if index == 0 { 0 } else { 2 }),
+                "collector outcome {index}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(
+                receipt["counts"]["available"],
+                if index == 0 { 1 } else { 0 }
+            );
+            assert_eq!(receipt["sessions"][0]["selected_transport"], "mutual_tls");
+            if index == 0 {
+                assert_eq!(receipt["subtotals"][0]["equity"], "123.45");
+            } else {
+                assert!(receipt["sessions"][0]["observation"].is_null());
+            }
+        }
     }
 
     #[test]
