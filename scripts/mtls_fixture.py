@@ -12,7 +12,7 @@ def openssl(root, *args):
     return result.stdout
 
 
-def create_fixture(root):
+def create_fixture(root, loopback_san=False):
     root = Path(root)
     root.mkdir(mode=0o700)
     previous = os.umask(0o077)
@@ -71,7 +71,10 @@ extendedKeyUsage = clientAuth
                        "keyUsage=critical,digitalSignature\n"
                        f"extendedKeyUsage={usage}\n")
                 if name == "server":
-                    ext += "subjectAltName=DNS:apexes-control.local,IP:127.0.0.1\n"
+                    ext += "subjectAltName=DNS:apexes-control.local"
+                    if loopback_san:
+                        ext += ",IP:127.0.0.1"
+                    ext += "\n"
                 (root / "ext.cnf").write_text(ext)
                 openssl(root, "x509", "-req", "-in", f"{name}.csr",
                         "-CA", f"{ca}.crt", "-CAkey", f"{ca}.key",

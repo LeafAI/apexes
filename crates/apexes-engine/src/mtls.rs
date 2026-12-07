@@ -328,12 +328,21 @@ mod tests {
     }
 
     fn make_fixture() -> (TempDir, PathBuf) {
+        make_fixture_with_loopback(false)
+    }
+
+    fn make_fixture_with_loopback(loopback: bool) -> (TempDir, PathBuf) {
         let temp = TempDir::new().unwrap();
         let pki = temp.path().join("pki");
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let code = "import sys; sys.path.insert(0, 'scripts'); from mtls_fixture import create_fixture; create_fixture(sys.argv[1])";
+        let code = "import sys; sys.path.insert(0, 'scripts'); from mtls_fixture import create_fixture; create_fixture(sys.argv[1], sys.argv[2] == 'true')";
         let status = Command::new("python3")
-            .args(["-c", code, pki.to_str().unwrap()])
+            .args([
+                "-c",
+                code,
+                pki.to_str().unwrap(),
+                if loopback { "true" } else { "false" },
+            ])
             .current_dir(root)
             .status()
             .unwrap();
@@ -518,7 +527,7 @@ mod tests {
     #[tokio::test]
     async fn fleet_collector_observes_direct_engine_mtls_with_revocation() {
         use sha2::{Digest, Sha256};
-        let (temp, pki) = make_fixture();
+        let (temp, pki) = make_fixture_with_loopback(true);
         let config = EngineTlsConfig::from_paths(
             &pki.join("server.crt"),
             &pki.join("server.key"),
