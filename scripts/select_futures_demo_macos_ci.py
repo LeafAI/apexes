@@ -31,6 +31,7 @@ SCRIPT_NAMES = {
     b"review_futures_demo_operator.py", b"bundle_futures_demo_evidence.py",
     b"review_futures_demo_setup.py", b"bundle_futures_demo_setup.py",
     b"review_futures_demo_recovery.py", b"bundle_futures_demo_recovery.py",
+    b"rehearse_futures_demo_recovery.py", b"test_rehearse_futures_demo_recovery.py",
     b"prepare_futures_demo_workspace.py", b"test_prepare_futures_demo_workspace.py",
     b"test_review_futures_demo_recovery.py", b"test_bundle_futures_demo_recovery.py",
 }
