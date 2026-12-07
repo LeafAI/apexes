@@ -48,6 +48,8 @@ use axum::middleware::Next;
 use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::routing::{get, post};
+#[path = "fleet_observation.rs"]
+mod fleet_observation;
 #[path = "shared_alerts.rs"]
 mod shared_alerts;
 use futures::{SinkExt, StreamExt};
@@ -174,6 +176,7 @@ pub fn build_app_secured(
         .route("/session/ws", get(session_ws_handler))
         .route("/metrics", get(metrics_handler))
         .route("/session/alerts", get(shared_alerts::list_alerts))
+        .route("/session/observation", get(fleet_observation::observe))
         .route(
             "/session/alerts/acknowledge",
             post(shared_alerts::acknowledge_alert)

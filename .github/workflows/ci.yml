@@ -41,6 +41,8 @@ jobs:
         run: bash scripts/check_monitoring.sh
       - name: Test external session alert relay
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_relay_session_alerts.py -v
+      - name: Test selected-session fleet observation collector
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_collect_fleet_observations.py -v
       - name: Qualify isolated Grafana wall provisioning
         timeout-minutes: 5
         run: |
